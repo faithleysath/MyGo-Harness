@@ -4,9 +4,14 @@ use crate::id::AttachmentId;
 
 const MIB: usize = 1024 * 1024;
 pub(crate) const TASK_BYTES: usize = 52 * MIB;
+pub(crate) const MAX_TEXT_BYTES: usize = 256 * 1024;
+const MAX_RAW_TEXT_BYTES: usize = 8 * MIB;
+const BG_HEAD_BYTES: usize = 64 * 1024;
+const BG_TAIL_RESERVE_BYTES: usize = 192 * 1024 - 128;
 const GLOBAL_BYTES: usize = 192 * MIB;
 static OUTPUT_BUDGET: Semaphore = Semaphore::const_new(GLOBAL_BYTES);
 
+#[derive(Clone)]
 pub enum Part {
     Text(String),
     Attachment {
@@ -24,6 +29,7 @@ pub enum Part {
 pub struct Blocks {
     pub parts: Vec<Part>,
     reserved: usize,
+    text_bytes: usize,
 }
 
 impl Drop for Blocks {
@@ -33,6 +39,10 @@ impl Drop for Blocks {
 }
 
 impl Blocks {
+    pub fn text_bytes(&self) -> usize {
+        self.text_bytes
+    }
+
     fn reserve(&mut self, bytes: usize) -> Result<(), String> {
         let bytes = bytes.saturating_add(128);
         // The VM checks the script's block count before appending its console output.
@@ -46,11 +56,19 @@ impl Blocks {
         self.reserved += bytes;
         Ok(())
     }
+    fn reserve_text(&mut self, len: usize) -> Result<(), String> {
+        if len > MAX_RAW_TEXT_BYTES.saturating_sub(self.text_bytes) {
+            return Err("task text output budget exceeded".into());
+        }
+        self.reserve(len)?;
+        self.text_bytes += len;
+        Ok(())
+    }
     pub fn push_text(&mut self, text: String) -> Result<(), String> {
         if text.trim().is_empty() {
             return Err("expected nonempty text".into());
         }
-        self.reserve(text.len())?;
+        self.reserve_text(text.len())?;
         self.parts.push(Part::Text(text));
         Ok(())
     }
@@ -60,7 +78,7 @@ impl Blocks {
         } else {
             "Console output:\n"
         };
-        self.reserve(prefix.len() + logs.len())
+        self.reserve_text(prefix.len() + logs.len())
             .map_err(|e| format!("{e}\n\nConsole output:\n{logs}"))?;
         let text = if prefix.is_empty() {
             logs
@@ -69,6 +87,48 @@ impl Blocks {
         };
         self.parts.push(Part::Text(text));
         Ok(())
+    }
+    /// Clone parts with combined text truncated to head+tail if it exceeds `MAX_TEXT_BYTES`.
+    pub fn with_truncated_text(&self) -> Vec<Part> {
+        if self.text_bytes <= MAX_TEXT_BYTES {
+            return self.parts.clone();
+        }
+        let mut combined = String::with_capacity(self.text_bytes);
+        let mut out = Vec::with_capacity(self.parts.len());
+        let mut text_slot = None;
+        for part in &self.parts {
+            match part {
+                Part::Text(t) => {
+                    if text_slot.is_none() {
+                        text_slot = Some(out.len());
+                        out.push(Part::Text(String::new()));
+                    } else {
+                        combined.push('\n');
+                    }
+                    combined.push_str(t);
+                }
+                other => out.push(other.clone()),
+            }
+        }
+        if let Some(slot) = text_slot {
+            let total = combined.len();
+            let head_end = combined.floor_char_boundary(BG_HEAD_BYTES);
+            let tail_start = combined
+                .ceil_char_boundary(total.saturating_sub(BG_TAIL_RESERVE_BYTES))
+                .max(head_end);
+            let omitted = tail_start - head_end;
+            let truncated = if omitted > 0 {
+                format!(
+                    "{}\n... [text output truncated: omitted {omitted} bytes of {total} total] ...\n{}",
+                    &combined[..head_end],
+                    &combined[tail_start..]
+                )
+            } else {
+                combined
+            };
+            out[slot] = Part::Text(truncated);
+        }
+        out
     }
     pub fn push_attachment(&mut self, kind: String, id: AttachmentId) -> Result<(), String> {
         if !matches!(kind.as_str(), "image" | "audio" | "video") {

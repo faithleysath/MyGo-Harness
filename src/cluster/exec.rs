@@ -800,6 +800,12 @@ enum ExecReq {
     },
     ListTasks {
         session_id: SessionId,
+        #[serde(default)]
+        include_output: bool,
+    },
+    GetTask {
+        session_id: SessionId,
+        task_id: String,
     },
     KillTask {
         session_id: SessionId,
@@ -852,6 +858,9 @@ enum ExecResp {
     },
     Tasks {
         tasks: Value,
+    },
+    Task {
+        task: Value,
     },
     TaskKilled {
         result: Value,
@@ -2238,7 +2247,7 @@ impl ExecPlane {
         })
     }
 
-    pub async fn list_tasks(&self, sid: SessionId) -> Result<Value> {
+    pub async fn list_tasks(&self, sid: SessionId, include_output: bool) -> Result<Value> {
         if self.presence.local_owner(sid).is_none()
             && let Some(peer_id) = self.remote_runner_id(sid)
         {
@@ -2251,7 +2260,10 @@ impl ExecPlane {
             match self
                 .exec_rpc(
                     &peer_id,
-                    &ExecReq::ListTasks { session_id: sid },
+                    &ExecReq::ListTasks {
+                        session_id: sid,
+                        include_output,
+                    },
                     EXEC_SHORT_TIMEOUT,
                 )
                 .await?
@@ -2263,7 +2275,46 @@ impl ExecPlane {
         self.db
             .call(move |s| {
                 session(&s.conn, sid)?;
-                Ok(codemode::session_tasks_snapshot(s, sid))
+                Ok(codemode::session_tasks_snapshot(s, sid, include_output))
+            })
+            .await
+    }
+
+    pub async fn get_task(&self, sid: SessionId, tid: String) -> Result<Value> {
+        let id = crate::tools::task_id(&tid).map_err(Error::bad)?;
+        if self.presence.local_owner(sid).is_none()
+            && let Some(peer_id) = self.remote_runner_id(sid)
+        {
+            if !self.net.is_peer_online(&peer_id) {
+                return Err(Error(
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    format!("session is active on node {peer_id}, which is not directly reachable from this node"),
+                ));
+            }
+            match self
+                .exec_rpc(
+                    &peer_id,
+                    &ExecReq::GetTask {
+                        session_id: sid,
+                        task_id: tid,
+                    },
+                    EXEC_SHORT_TIMEOUT,
+                )
+                .await?
+            {
+                ExecResp::Task { task } => return Ok(task),
+                _ => return Err(Error::internal("unexpected remote GetTask response")),
+            }
+        }
+        self.db
+            .call(move |s| {
+                session(&s.conn, sid)?;
+                codemode::get_task_status(s, sid, id)?.ok_or_else(|| {
+                    Error(
+                        axum::http::StatusCode::NOT_FOUND,
+                        "unknown codemode task in this session".into(),
+                    )
+                })
             })
             .await
     }
@@ -2782,18 +2833,51 @@ impl ExecServer {
                 };
                 Self::send_reply(&mut send, &resp).await;
             }
-            ExecReq::ListTasks { session_id } => {
+            ExecReq::ListTasks {
+                session_id,
+                include_output,
+            } => {
                 let resp = match self
                     .app
                     .db
                     .call(move |s| {
                         session(&s.conn, session_id)?;
-                        Ok(codemode::session_tasks_snapshot(s, session_id))
+                        Ok(codemode::session_tasks_snapshot(
+                            s,
+                            session_id,
+                            include_output,
+                        ))
                     })
                     .await
                 {
                     Ok(tasks) => ExecResp::Tasks { tasks },
                     Err(e) => Self::to_wire_err(e),
+                };
+                Self::send_reply(&mut send, &resp).await;
+            }
+            ExecReq::GetTask {
+                session_id,
+                task_id,
+            } => {
+                let resp = match crate::tools::task_id(&task_id).map_err(Error::bad) {
+                    Err(e) => Self::to_wire_err(e),
+                    Ok(id) => match self
+                        .app
+                        .db
+                        .call(move |s| {
+                            session(&s.conn, session_id)?;
+                            codemode::get_task_status(s, session_id, id)?.ok_or_else(|| {
+                                Error(
+                                    axum::http::StatusCode::NOT_FOUND,
+                                    "unknown codemode task in this session".into(),
+                                )
+                            })
+                        })
+                        .await
+                    {
+                        Ok(task) => ExecResp::Task { task },
+                        Err(e) => Self::to_wire_err(e),
+                    },
                 };
                 Self::send_reply(&mut send, &resp).await;
             }

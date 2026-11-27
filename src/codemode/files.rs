@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
     time::UNIX_EPOCH,
 };
@@ -67,6 +67,21 @@ pub(crate) async fn execute_local(
                     io::Error::new(io::ErrorKind::FileTooLarge, "input exceeds 8 MiB").into(),
                 );
             }
+            let (offset, length) = if op == "fs.read" {
+                let offset = opt_safe_u64(args, "offset")?;
+                let length = opt_safe_u64(args, "length")?;
+                if stream && (offset.is_some() || length.is_some()) {
+                    return Err("offset and length require a buffered read".into());
+                }
+                if length.is_some_and(|n| n > BODY_LIMIT as u64) {
+                    return Err(
+                        io::Error::new(io::ErrorKind::FileTooLarge, "file read exceeds 8 MiB").into(),
+                    );
+                }
+                (offset, length)
+            } else {
+                (None, None)
+            };
             let owned_path = resolved.into_owned();
             let cancel = cancel.clone();
             let streams = streams.cloned();
@@ -93,12 +108,16 @@ pub(crate) async fn execute_local(
                 }
                 Ok(Reply {
                     value: Value::Null,
-                    data: Some(read_buffered(file, &cancel)?),
+                    data: Some(read_buffered(file, offset, length, &cancel)?),
                 })
             })
             .await
             .map_err(|e| format!("{op}: {e}"))?
             .map_err(|e: HostError| e.context(format!("{op} {}", path.display())));
+        }
+        "fs.realpath" => {
+            let canonical = tokio::fs::canonicalize(resolved).await.map_err(at_path)?;
+            Value::String(canonical.to_string_lossy().into_owned())
         }
         "fs.readDir" => {
             let streams = streams.ok_or("fs.readDir requires stream RPC")?;
@@ -261,6 +280,19 @@ pub(crate) fn resolve_path<'a>(
     Ok(Cow::Owned(home.join(path)))
 }
 
+pub(crate) fn opt_safe_u64(args: &Value, key: &str) -> Result<Option<u64>, HostError> {
+    args.get(key)
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            v.as_u64()
+                .filter(|n| *n <= 9_007_199_254_740_991)
+                .ok_or_else(|| {
+                    HostError::from(format!("{key} must be a nonnegative safe integer"))
+                })
+        })
+        .transpose()
+}
+
 pub(crate) fn flag(args: &Value, key: &str, default: bool) -> Result<bool, HostError> {
     match args.get(key) {
         Some(v) => v
@@ -370,24 +402,53 @@ fn open_regular(path: &Path, access: Access, cancel: &CancellationToken) -> io::
     Ok(file)
 }
 
-fn read_buffered(mut file: File, cancel: &CancellationToken) -> io::Result<Vec<u8>> {
+fn read_buffered(
+    mut file: File,
+    offset: Option<u64>,
+    length: Option<u64>,
+    cancel: &CancellationToken,
+) -> io::Result<Vec<u8>> {
     let too_large = || io::Error::new(io::ErrorKind::FileTooLarge, "file exceeds 8 MiB");
     let size = file.metadata()?.len();
-    if size > BODY_LIMIT as u64 {
-        return Err(too_large());
+    let start = offset.unwrap_or(0);
+    if start >= size || length == Some(0) {
+        return Ok(Vec::new());
     }
-    let mut data = Vec::with_capacity(size as usize);
+    let available = size - start;
+    let limit = match length {
+        Some(n) if n > BODY_LIMIT as u64 => return Err(too_large()),
+        Some(n) => n as usize,
+        None => {
+            if available > BODY_LIMIT as u64 {
+                return Err(too_large());
+            }
+            BODY_LIMIT
+        }
+    };
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))?;
+    }
+    let mut data = Vec::with_capacity((available.min(limit as u64)) as usize);
     let mut chunk = [0; CHUNK];
     loop {
         check_cancel(cancel)?;
-        let n = match file.read(&mut chunk) {
+        let to_read = if length.is_some() {
+            let left = limit - data.len();
+            if left == 0 {
+                return Ok(data);
+            }
+            chunk.len().min(left)
+        } else {
+            chunk.len()
+        };
+        let n = match file.read(&mut chunk[..to_read]) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             n => n?,
         };
         if n == 0 {
             return Ok(data);
         }
-        if n > BODY_LIMIT - data.len() {
+        if n > limit - data.len() {
             return Err(too_large());
         }
         data.extend_from_slice(&chunk[..n]);

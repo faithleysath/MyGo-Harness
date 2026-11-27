@@ -46,6 +46,19 @@ const WARNINGS: [Duration; 2] = [Duration::from_secs(3600), Duration::from_secs(
 const KILL_WAIT: Duration = Duration::from_secs(3);
 const MAX_TASKS: usize = 256;
 const MAX_SESSION_TASKS: usize = 32;
+const FOREGROUND_RESERVE_SESSION: usize = 2;
+const FOREGROUND_RESERVE_GLOBAL: usize = 16;
+
+fn task_limits(background: bool) -> (usize, usize) {
+    if background {
+        (MAX_TASKS, MAX_SESSION_TASKS)
+    } else {
+        (
+            MAX_TASKS + FOREGROUND_RESERVE_GLOBAL,
+            MAX_SESSION_TASKS + FOREGROUND_RESERVE_SESSION,
+        )
+    }
+}
 
 pub struct Engine {
     pool: vm::Pool,
@@ -166,10 +179,11 @@ struct VmSlot {
     _worker: TaskTrackerToken,
 }
 impl VmSlot {
-    fn reserve(app: &App, sid: SessionId) -> std::result::Result<Self, String> {
+    fn reserve(app: &App, sid: SessionId, background: bool) -> std::result::Result<Self, String> {
+        let (max_global, max_session) = task_limits(background);
         let mut counts = app.codemode.vm_counts.lock().unwrap();
-        if counts.values().sum::<usize>() >= MAX_TASKS
-            || counts.get(&sid).copied().unwrap_or(0) >= MAX_SESSION_TASKS
+        if counts.values().sum::<usize>() >= max_global
+            || counts.get(&sid).copied().unwrap_or(0) >= max_session
         {
             return Err("task capacity reached".into());
         }
@@ -249,7 +263,10 @@ impl Host {
     }
     pub async fn emit(&self, blocks: Blocks) -> std::result::Result<ItemId, String> {
         if self.trigger {
-            return Err("emitEvent is not available in trigger_code; return from trigger_code to finish waiting".into());
+            return Err("session.emit is not available in trigger_code; return from trigger_code to finish waiting".into());
+        }
+        if blocks.text_bytes() > output::MAX_TEXT_BYTES {
+            return Err("event text exceeds 256 KiB limit".into());
         }
         let sid = self.sid;
         let origin = self.origin;
@@ -280,7 +297,7 @@ impl Host {
                     ));
                 }
                 let tx = s.conn.transaction()?;
-                let content = ledger::materialize(&tx, sid, &blocks)?;
+                let content = ledger::materialize(&tx, sid, &blocks.parts)?;
                 let id = ledger::event(&tx, sid, origin, "message", &content, true)?;
                 tx.commit()?;
                 let task = s.tasks.get_mut(&origin).expect("task checked above");
@@ -326,8 +343,7 @@ fn event_saved(s: &mut Store, app: &App, sid: SessionId, id: ItemId, notify: boo
 }
 
 struct KillWait {
-    call: Call,
-    committed: oneshot::Sender<()>,
+    reply: oneshot::Sender<Value>,
     until: Instant,
 }
 pub struct Task {
@@ -342,6 +358,7 @@ pub struct Task {
     warning: usize,
     background: bool,
     reason: Option<&'static str>,
+    stop_error: Option<&'static str>,
     step_hard: CancellationToken,
     cancel: CancellationToken,
     changed: Arc<Notify>,
@@ -425,7 +442,7 @@ pub fn count_session_tasks(s: &Store, sid: SessionId) -> usize {
     s.task_counts.get(&sid).copied().unwrap_or(0)
 }
 
-pub fn session_tasks_snapshot(s: &Store, sid: SessionId) -> Value {
+pub fn session_tasks_snapshot(s: &Store, sid: SessionId, include_output: bool) -> Value {
     let mut tasks: Vec<_> = s.tasks.values().filter(|t| t.origin.sid == sid).collect();
     tasks.sort_unstable_by_key(|t| t.origin.id);
     Value::Array(
@@ -433,11 +450,22 @@ pub fn session_tasks_snapshot(s: &Store, sid: SessionId) -> Value {
             .into_iter()
             .map(|t| {
                 let mut info = t.info();
-                t.live.lock().unwrap().snapshot(&mut info, true);
+                if include_output {
+                    t.live.lock().unwrap().snapshot(&mut info, true);
+                }
                 info
             })
             .collect(),
     )
+}
+
+pub fn get_task_status(s: &Store, sid: SessionId, id: ItemId) -> Result<Option<Value>> {
+    let val = full_status(s, sid, id)?;
+    if val.get("status").and_then(Value::as_str) == Some("not_found") {
+        Ok(None)
+    } else {
+        Ok(Some(val))
+    }
 }
 
 pub fn stop_task(s: &mut Store, sid: SessionId, id: ItemId) -> Option<Value> {
@@ -465,15 +493,7 @@ pub fn shutdown_tasks(s: &mut Store, hard: bool) -> Result<()> {
 }
 
 fn task_list(s: &Store, sid: SessionId) -> Value {
-    let mut tasks: Vec<_> = s.tasks.values().filter(|t| t.origin.sid == sid).collect();
-    tasks.sort_unstable_by_key(|t| t.origin.id);
-    json!({"tasks": tasks.into_iter().map(Task::info).collect::<Vec<_>>()})
-}
-
-pub async fn list(app: App, call: Call) -> Result<()> {
-    app.db
-        .call(move |s| call.reply(s, task_list(s, call.sid)))
-        .await
+    session_tasks_snapshot(s, sid, false)
 }
 
 fn full_status(s: &Store, sid: SessionId, id: ItemId) -> Result<Value> {
@@ -489,35 +509,44 @@ fn full_status(s: &Store, sid: SessionId, id: ItemId) -> Result<Value> {
 fn owned(s: &Store, sid: SessionId, id: ItemId) -> Option<&Task> {
     s.tasks.get(&id).filter(|t| t.origin.sid == sid)
 }
-fn inactive(call: &Call, s: &mut Store, id: ItemId) -> Result<()> {
-    call.reply(s, json!({"id":id.task_id(),"status":"not_active"}))
-}
 
-pub async fn status(app: App, call: Call, id: ItemId, hard: CancellationToken) -> Result<()> {
-    app.db
+pub(super) async fn status_from_host(
+    host: &Host,
+    id: ItemId,
+) -> std::result::Result<Value, HostError> {
+    let sid = host.sid;
+    let trigger = host.trigger;
+    host.app
+        .db
         .call(move |s| {
-            if hard.is_cancelled() {
-                return Ok(());
+            if trigger {
+                return full_status(s, sid, id);
             }
-            let Some(task) = s.tasks.get(&id).filter(|t| t.origin.sid == call.sid) else {
-                let body = ledger::task_status(&s.conn, call.sid, id, true)?;
-                return call.reply(s, body);
+            let Some(task) = owned(s, sid, id) else {
+                return ledger::task_status(&s.conn, sid, id, true);
             };
             let mut info = task.info();
             let mut live = task.live.lock().unwrap();
-            let fingerprint = live.fingerprint(task.reason.is_some(), task.background, *task.deadline.borrow());
+            let fingerprint = live.fingerprint(
+                task.reason.is_some(),
+                task.background,
+                *task.deadline.borrow(),
+            );
             let unchanged = task.last_status_fingerprint.as_ref() == Some(&fingerprint);
             live.snapshot(&mut info, !unchanged);
             drop(live);
             if unchanged {
                 info["unchanged_since_last_status"] = json!(true);
-                info["message"] = json!("No new output or state change since the last status check. Call codemode_wait ({} for completion/events, or with trigger_code for live output) instead of polling codemode_task_status.");
+                info["message"] = json!(
+                    "No new output or state change since the last status check. Call codemode_wait ({} for completion/events, or with trigger_code for live output) instead of polling task.status."
+                );
+            } else {
+                s.tasks.get_mut(&id).unwrap().last_status_fingerprint = Some(fingerprint);
             }
-            call.reply(s, info)?;
-            s.tasks.get_mut(&id).unwrap().last_status_fingerprint = Some(fingerprint);
-            Ok(())
+            Ok(info)
         })
         .await
+        .map_err(|e| HostError::from(e.to_string()))
 }
 
 struct Wait {
@@ -602,11 +631,23 @@ impl Wait {
     fn save_trigger(&self, s: &mut Store, outcome: Outcome) -> Result<()> {
         let sid = self.call.sid;
         let tx = s.conn.transaction()?;
-        let (parts, error) = match ledger::materialize(&tx, sid, &outcome.output) {
-            Ok(Value::Array(parts)) => (parts, outcome.error),
-            Ok(_) => return Err(Error::internal("expected codemode result blocks")),
-            Err(e) if e.0.is_client_error() => (Vec::new(), Some(e.1)),
-            Err(e) => return Err(e),
+        let (parts, error) = if outcome.error.is_none()
+            && outcome.output.text_bytes() > output::MAX_TEXT_BYTES
+        {
+            (
+                Vec::new(),
+                Some(format!(
+                    "text output ({} bytes) exceeds 256 KiB limit; filter, slice, or summarize inside codemode before returning",
+                    outcome.output.text_bytes()
+                )),
+            )
+        } else {
+            match ledger::materialize(&tx, sid, &outcome.output.parts) {
+                Ok(Value::Array(parts)) => (parts, outcome.error),
+                Ok(_) => return Err(Error::internal("expected codemode result blocks")),
+                Err(e) if e.0.is_client_error() => (Vec::new(), Some(e.1)),
+                Err(e) => return Err(e),
+            }
         };
         let waited_ms = self.start.elapsed().as_millis();
         let summary = match error {
@@ -631,7 +672,7 @@ impl Wait {
         cancel: CancellationToken,
     ) -> std::result::Result<oneshot::Receiver<Outcome>, String> {
         let (_, lease) = watch::channel(self.start + WAIT_LIMIT);
-        let slot = VmSlot::reserve(app, self.call.sid)?;
+        let slot = VmSlot::reserve(app, self.call.sid, false)?;
         let host = Host::new(app, &self.call, lease, cancel.clone(), true);
         let (done, finish) = oneshot::channel();
         app.codemode.pool.submit(Job {
@@ -728,72 +769,93 @@ pub async fn wait(
     }
 }
 
-pub async fn renew(
-    app: App,
-    call: Call,
+pub(super) async fn renew_from_host(
+    host: &Host,
     id: ItemId,
     seconds: u32,
-    hard: CancellationToken,
-) -> Result<()> {
-    app.db
+) -> std::result::Result<Value, HostError> {
+    if host.trigger {
+        return Err("task.renew is not available in trigger_code".into());
+    }
+    if id == host.origin {
+        return Err("a task cannot renew its own lease".into());
+    }
+    if !(1..=86400).contains(&seconds) {
+        return Err("durationSeconds must be between 1 and 86400".into());
+    }
+    let sid = host.sid;
+    host.app
+        .db
         .call(move |s| {
-            if hard.is_cancelled() {
-                return Ok(());
-            }
-            let Some(task) = owned(s, call.sid, id) else {
-                return inactive(&call, s, id);
+            let Some(task) = owned(s, sid, id) else {
+                return Ok(json!({"id": id.task_id(), "status": "not_active"}));
             };
             let now = Instant::now();
             if s.closing || task.reason.is_some() || now >= *task.deadline.borrow() {
-                return call.reply(
-                    s,
-                    json!({"status":"error", "error":"task is stopping or expired"}),
-                );
+                return Ok(json!({"status": "error", "error": "task is stopping or expired"}));
             }
-            if task_superseded(&s.conn, s.reset_gen(call.sid), task)? {
+            if task_superseded(&s.conn, s.reset_gen(sid), task)? {
                 return Err(Error::conflict("session superseded"));
             }
             let duration = Duration::from_secs(seconds.into());
             let expires = task.started_at + (now + duration - task.created);
             let response = json!({
-                "id": id.task_id(), "status":"renewed",
+                "id": id.task_id(), "status": "renewed",
                 "expires_at": expires.to_rfc3339(), "remaining_seconds": seconds
             });
             let tx = s.conn.transaction()?;
-            ledger::invalidate(&tx, call.sid, id)?;
-            let saved = call.save(&tx, &Value::String(response.to_string()), false)?;
+            ledger::invalidate(&tx, sid, id)?;
             tx.commit()?;
             s.tasks.get_mut(&id).unwrap().lease(now, duration);
-            notice(s, call.sid, saved);
-            Ok(())
+            Ok(response)
         })
         .await
+        .map_err(|e| HostError::from(e.to_string()))
 }
 
-pub async fn kill(app: App, call: Call, id: ItemId, hard: CancellationToken) -> Result<()> {
+pub(super) async fn kill_from_host(
+    host: &Host,
+    id: ItemId,
+) -> std::result::Result<Value, HostError> {
+    if host.trigger {
+        return Err("task.kill is not available in trigger_code".into());
+    }
+    let sid = host.sid;
+    let self_kill = id == host.origin;
     let (tx, rx) = oneshot::channel();
-    app.db
+    let immediate = host
+        .app
+        .db
         .call(move |s| {
-            if hard.is_cancelled() {
-                return Ok(());
-            }
-            let Some(task) = s.tasks.get_mut(&id).filter(|t| t.origin.sid == call.sid) else {
-                return inactive(&call, s, id);
+            let Some(task) = s.tasks.get_mut(&id).filter(|t| t.origin.sid == sid) else {
+                return Ok(Some(json!({"id": id.task_id(), "status": "not_active"})));
             };
-            if task.reason.is_some() {
-                return call.reply(s, json!({"status":"stopping","id":id.task_id()}));
+            if task.reason.is_some() || self_kill {
+                if self_kill {
+                    task.stop(if task.expired() { "expired" } else { "killed" });
+                }
+                return Ok(Some(json!({"id": id.task_id(), "status": "stopping"})));
             }
             task.stop(if task.expired() { "expired" } else { "killed" });
             task.kill = Some(KillWait {
-                call,
-                committed: tx,
+                reply: tx,
                 until: Instant::now() + KILL_WAIT,
             });
-            Ok(())
+            Ok(None)
         })
-        .await?;
-    let _ = rx.await;
-    Ok(())
+        .await
+        .map_err(|e| HostError::from(e.to_string()))?;
+    if let Some(reply) = immediate {
+        return Ok(reply);
+    }
+    tokio::select! {
+        biased;
+        _ = host.cancel.cancelled() => Err("cancelled".into()),
+        res = rx => match res {
+            Ok(reply) => Ok(reply),
+            Err(_) => Ok(json!({"id": id.task_id(), "status": "stopping"})),
+        },
+    }
 }
 
 pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) -> Result<()> {
@@ -804,9 +866,10 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
         if control.is_cancelled() {
             return Ok(());
         }
+        let (max_global, max_session) = task_limits(script.background);
         if s.closing
-            || s.tasks.len() >= MAX_TASKS
-            || count_session_tasks(s, call.sid) >= MAX_SESSION_TASKS
+            || s.tasks.len() >= max_global
+            || count_session_tasks(s, call.sid) >= max_session
         {
             return call.reply(
                 s,
@@ -830,7 +893,7 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
         let id = call.id;
         let sid = call.sid;
         let changed = Arc::new(Notify::new());
-        let slot = match VmSlot::reserve(&app, sid) {
+        let slot = match VmSlot::reserve(&app, sid, script.background) {
             Ok(slot) => slot,
             Err(error) => return call.reply(s, json!({"status":"error","error":error})),
         };
@@ -847,6 +910,7 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
             warning: 0,
             background: script.background,
             reason: None,
+            stop_error: None,
             step_hard: control,
             cancel: cancel.clone(),
             changed: changed.clone(),
@@ -902,23 +966,32 @@ fn tick(s: &mut Store, app: &App, id: ItemId) -> Result<Option<Instant>> {
     }
     let now = Instant::now();
     if s.tasks[&id].kill.as_ref().is_some_and(|k| now >= k.until) {
-        let saved = {
-            let k = s.tasks[&id].kill.as_ref().unwrap();
-            k.call.save(
-                &s.conn,
-                &Value::String(json!({"status":"stopping","id":id.task_id()}).to_string()),
-                false,
-            )?
-        };
         let task = s.tasks.get_mut(&id).unwrap();
-        let _ = task.kill.take().unwrap().committed.send(());
-        notice(s, sid, saved);
+        let _ = task
+            .kill
+            .take()
+            .unwrap()
+            .reply
+            .send(json!({"id": id.task_id(), "status": "stopping"}));
     }
-    let receipt = {
+    let can_detach = {
         let task = &s.tasks[&id];
-        (task.can_detach(s.closing) && now >= task.created + FRONT_WAIT).then(|| task.receipt())
+        task.can_detach(s.closing) && now >= task.created + FRONT_WAIT
     };
-    if let Some(receipt) = receipt {
+    if can_detach {
+        let bg_total = s.tasks.values().filter(|t| t.background).count();
+        let bg_session = s
+            .tasks
+            .values()
+            .filter(|t| t.background && t.origin.sid == sid)
+            .count();
+        if bg_total >= MAX_TASKS || bg_session >= MAX_SESSION_TASKS {
+            let task = s.tasks.get_mut(&id).unwrap();
+            task.stop_error = Some("task capacity reached");
+            task.stop("failed");
+            return Ok(task.next_timer(s.closing));
+        }
+        let receipt = s.tasks[&id].receipt();
         let saved = s.tasks[&id].origin.save(&s.conn, &receipt, true)?;
         let task = s.tasks.get_mut(&id).unwrap();
         task.background = true;
@@ -940,7 +1013,7 @@ fn tick(s: &mut Store, app: &App, id: ItemId) -> Result<Option<Instant>> {
     if crossed > 0 {
         let mut info = task.info();
         info["message"] = json!(
-            "Lease expiring. Renew with codemode_task_renew or stop with codemode_task_kill."
+            "Lease expiring. Renew with task.renew(id, durationSeconds) or stop with task.kill(id) in codemode."
         );
         info["threshold_seconds"] = json!(WARNINGS[task.warning + crossed - 1].as_secs());
         let content = json!([{"type":"text","text":info.to_string()}]);
@@ -1059,34 +1132,58 @@ fn complete(
         s.wake_waiters(sid);
         task.delivered();
         if let Some(k) = task.kill {
-            let _ = k.committed.send(());
+            let _ = k.reply.send(json!({"id": id.task_id(), "status": "not_active"}));
         }
         return Ok(());
     }
     let task = &s.tasks[&id];
     let tx = s.conn.transaction()?;
-    let status = task.reason.unwrap_or_else(|| {
+    let mut err_msg = task
+        .stop_error
+        .map(str::to_owned)
+        .or_else(|| result.error.clone());
+    let mut status = task.reason.unwrap_or_else(|| {
         if task.expired() {
             "expired"
-        } else if result.error.is_some() {
+        } else if err_msg.is_some() {
             "failed"
         } else {
             "succeeded"
         }
     });
     let duration_ms = task.created.elapsed().as_millis();
+    // A hard pause can settle the original call while the VM is still being reclaimed.
+    let original_pending = !task.background && ledger::tool_id(&tx, sid, id)?.is_none();
+    let truncated_parts;
+    let parts_slice = if err_msg.is_none() && result.output.text_bytes() > output::MAX_TEXT_BYTES {
+        if task.background {
+            truncated_parts = result.output.with_truncated_text();
+            truncated_parts.as_slice()
+        } else {
+            if task.reason.is_none() {
+                status = "failed";
+            }
+            err_msg = Some(format!(
+                "text output ({} bytes) exceeds 256 KiB limit; filter, slice, or summarize inside codemode before returning",
+                result.output.text_bytes()
+            ));
+            &[]
+        }
+    } else {
+        result.output.parts.as_slice()
+    };
     let mut summary = json!({
         "id": id.task_id(),
         "status": status,
         "duration_ms": duration_ms,
     });
-    if let Some(e) = &result.error {
+    if let Some(e) = &err_msg {
         summary["error"] = json!(e);
     }
-    // A hard pause can settle the original call while the VM is still being reclaimed.
-    let original_pending = !task.background && ledger::tool_id(&tx, sid, id)?.is_none();
-    let materialized = if task.background || original_pending || task.kill.is_some() {
-        ledger::materialize(&tx, sid, &result.output)
+    let materialized = if !parts_slice.is_empty()
+        && (task.background || original_pending || task.kill.is_some())
+    {
+        ledger::materialize(&tx, sid, parts_slice)
     } else {
         Ok(Value::Array(Vec::new()))
     };
@@ -1102,9 +1199,17 @@ fn complete(
         }
         Err(e) => return Err(e),
     };
+    if summary["status"] == "succeeded" && summary.get("error").is_none() && parts.is_empty() {
+        summary["hint"] = json!(
+            "Script returned undefined with no console output; use return or console.log to emit a result."
+        );
+    }
+    let kill_reply = task
+        .kill
+        .as_ref()
+        .map(|_| ledger::completed_status_view(id, &summary, &parts));
     let mut saved = Vec::with_capacity(2);
-    let (content, text_output) =
-        pack_output(summary, parts, original_pending || task.kill.is_some());
+    let (content, text_output) = pack_output(summary, parts, original_pending);
     let wire = text_output.as_ref().unwrap_or(&content);
     ledger::invalidate(&tx, sid, id)?;
     if task.background {
@@ -1114,15 +1219,12 @@ fn complete(
     } else if original_pending {
         saved.push((task.origin.save(&tx, wire, false)?, false));
     }
-    if let Some(k) = &task.kill {
-        saved.push((k.call.save(&tx, wire, false)?, false));
-    }
     tx.commit()?;
     let mut task = remove_task(s, id);
     s.wake_waiters(sid);
     task.delivered();
     if let Some(k) = task.kill {
-        let _ = k.committed.send(());
+        let _ = k.reply.send(kill_reply.expect("kill_reply built"));
     }
     for (item, wake) in saved {
         event_saved(s, app, sid, item, wake);

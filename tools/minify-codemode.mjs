@@ -4,7 +4,7 @@ import { join } from "node:path";
 // QuickJS evaluates the resulting expression and receives the function itself.
 const transpiler = new Bun.Transpiler({ loader: "js", minifyWhitespace: true });
 const prefix = "export default ";
-for (const file of ["bootstrap.js", "decoder.js"]) {
+for (const file of ["bootstrap.js", "decoder.js", "webapi.js"]) {
   const source = await Bun.file(join("src", "codemode", file)).text();
   const output = transpiler.transformSync(prefix + source);
   if (!output.startsWith(prefix)) throw new Error("unexpected Bun output for " + file);

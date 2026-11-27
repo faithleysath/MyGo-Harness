@@ -1,5 +1,6 @@
 use super::{Blocks, Host, HostError, Job, Outcome, Reply};
 use crate::id::AttachmentId;
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use rquickjs::{
     AsyncContext, AsyncRuntime, Ctx, Error, Exception, Function, Object, Persistent, Promise,
     Result as JsResult, String as JsString, TypedArray, Value, context::EvalOptions,
@@ -441,6 +442,7 @@ fn install<'js>(ctx: &Ctx<'js>, scope: &Rc<Scope>, resolvers: &Rc<Resolvers>) ->
     })?;
     let decoder: Function = ctx.eval(include_str!(concat!(env!("OUT_DIR"), "/decoder.js")))?;
     decoder.call::<_, ()>((decode.clone(), encode))?;
+    install_web_apis(ctx)?;
     let task_id = (!scope.host.trigger).then(|| scope.host.origin.task_id());
     let init: Function = ctx.eval(include_str!(concat!(env!("OUT_DIR"), "/bootstrap.js")))?;
     init.call((
@@ -451,6 +453,242 @@ fn install<'js>(ctx: &Ctx<'js>, scope: &Rc<Scope>, resolvers: &Rc<Resolvers>) ->
         log,
         scope.host.sid.as_str(),
         task_id,
+    ))
+}
+
+fn url_state_value<'js>(ctx: &Ctx<'js>, u: &reqwest::Url) -> JsResult<Value<'js>> {
+    let hostname = u.host_str().unwrap_or("");
+    let port = u.port().map(|p| p.to_string()).unwrap_or_default();
+    let host = if port.is_empty() {
+        hostname.to_owned()
+    } else {
+        format!("{hostname}:{port}")
+    };
+    let search = match u.query() {
+        Some(q) if !q.is_empty() => format!("?{q}"),
+        _ => String::new(),
+    };
+    let hash = match u.fragment() {
+        Some(f) if !f.is_empty() => format!("#{f}"),
+        _ => String::new(),
+    };
+    let json = serde_json::json!({
+        "href": u.as_str(),
+        "origin": u.origin().ascii_serialization(),
+        "protocol": format!("{}:", u.scheme()),
+        "username": u.username(),
+        "password": u.password().unwrap_or(""),
+        "host": host,
+        "hostname": hostname,
+        "port": port,
+        "pathname": u.path(),
+        "search": search,
+        "hash": hash,
+    });
+    ctx.json_parse(json.to_string())
+}
+
+fn split_host_port(value: &str) -> (&str, Option<&str>) {
+    if let Some(rest) = value.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        let after = &rest[end + 1..];
+        let host = &value[..end + 2];
+        if let Some(port) = after.strip_prefix(':') {
+            return (host, Some(port));
+        }
+        return (host, None);
+    }
+    if let Some((host, port)) = value.rsplit_once(':')
+        && !host.contains(':')
+    {
+        return (host, Some(port));
+    }
+    (value, None)
+}
+
+fn install_web_apis<'js>(ctx: &Ctx<'js>) -> JsResult<()> {
+    let parse_url = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, input: String, base: Option<String>| {
+            let url = match base {
+                Some(b) => {
+                    let base = reqwest::Url::parse(&b)
+                        .map_err(|e| Exception::throw_type(&ctx, &format!("Invalid base URL: {e}")))?;
+                    base.join(&input)
+                        .map_err(|e| Exception::throw_type(&ctx, &format!("Invalid URL: {e}")))?
+                }
+                None => reqwest::Url::parse(&input)
+                    .map_err(|e| Exception::throw_type(&ctx, &format!("Invalid URL: {e}")))?,
+            };
+            url_state_value(&ctx, &url)
+        },
+    )?;
+    let update_url = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, href: String, field: String, value: String| {
+            let url = if field == "href" {
+                reqwest::Url::parse(&value)
+                    .map_err(|e| Exception::throw_type(&ctx, &format!("Invalid URL: {e}")))?
+            } else {
+                let mut url = reqwest::Url::parse(&href)
+                    .map_err(|e| Exception::throw_type(&ctx, &format!("Invalid URL: {e}")))?;
+                match field.as_str() {
+                    "protocol" => {
+                        let scheme = value.split(':').next().unwrap_or(&value);
+                        let _ = url.set_scheme(scheme);
+                    }
+                    "username" => {
+                        let _ = url.set_username(&value);
+                    }
+                    "password" => {
+                        let _ = url.set_password((!value.is_empty()).then_some(value.as_str()));
+                    }
+                    "host" => {
+                        let (host, port) = split_host_port(&value);
+                        if !host.is_empty() && url.set_host(Some(host)).is_ok()
+                            && let Some(port) = port
+                        {
+                            if port.is_empty() {
+                                let _ = url.set_port(None);
+                            } else if let Ok(p) = port.parse::<u16>() {
+                                let _ = url.set_port(Some(p));
+                            }
+                        }
+                    }
+                    "hostname" => {
+                        if !value.is_empty() {
+                            let _ = url.set_host(Some(value.as_str()));
+                        }
+                    }
+                    "port" => {
+                        if value.is_empty() {
+                            let _ = url.set_port(None);
+                        } else if let Ok(p) = value.parse::<u16>() {
+                            let _ = url.set_port(Some(p));
+                        }
+                    }
+                    "pathname" => {
+                        url.set_path(&value);
+                    }
+                    "search" => {
+                        let q = value.strip_prefix('?').unwrap_or(&value);
+                        url.set_query((!q.is_empty()).then_some(q));
+                    }
+                    "hash" => {
+                        let h = value.strip_prefix('#').unwrap_or(&value);
+                        url.set_fragment((!h.is_empty()).then_some(h));
+                    }
+                    _ => {}
+                }
+                url
+            };
+            url_state_value(&ctx, &url)
+        },
+    )?;
+    let parse_params = Function::new(ctx.clone(), |ctx: Ctx<'js>, query: String| {
+        let pairs: Vec<(String, String)> = form_urlencoded::parse(query.as_bytes())
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        let json = serde_json::to_string(&pairs)
+            .map_err(|e| Exception::throw_message(&ctx, &e.to_string()))?;
+        ctx.json_parse(json)
+    })?;
+    let format_params = Function::new(ctx.clone(), |ctx: Ctx<'js>, pairs: Value<'js>| -> JsResult<String> {
+        let arr = pairs
+            .as_array()
+            .ok_or_else(|| Exception::throw_type(&ctx, "expected pairs array"))?;
+        let mut ser = form_urlencoded::Serializer::new(String::new());
+        for i in 0..arr.len() {
+            let pair_val: Value<'js> = arr.get(i)?;
+            let pair = pair_val
+                .as_array()
+                .ok_or_else(|| Exception::throw_type(&ctx, "expected [key, value] pair"))?;
+            let k: String = pair.get(0)?;
+            let v: String = pair.get(1)?;
+            ser.append_pair(&k, &v);
+        }
+        Ok(ser.finish())
+    })?;
+    let atob = Function::new(ctx.clone(), |ctx: Ctx<'js>, text: JsString<'js>| {
+        let raw = text.to_cstring()?;
+        let bytes = string_bytes(&raw);
+        let mut clean = Vec::with_capacity(bytes.len());
+        for &b in bytes {
+            if !matches!(b, b'\t' | b'\n' | 0x0c | b'\r' | b' ') {
+                clean.push(b);
+            }
+        }
+        if clean.len() > base64::encoded_len(IO_BYTES, true).unwrap_or(usize::MAX) {
+            return Err(Exception::throw_range(&ctx, "atob input exceeds 8 MiB"));
+        }
+        let eq_count = clean.iter().rev().take_while(|&&b| b == b'=').count();
+        if eq_count > 2 {
+            return Err(Exception::throw_type(
+                &ctx,
+                "The string to be decoded is not correctly encoded.",
+            ));
+        }
+        if eq_count == 0 {
+            match clean.len() % 4 {
+                1 => {
+                    return Err(Exception::throw_type(
+                        &ctx,
+                        "The string to be decoded is not correctly encoded.",
+                    ));
+                }
+                2 => clean.extend_from_slice(b"=="),
+                3 => clean.push(b'='),
+                _ => {}
+            }
+        } else if clean.len() % 4 != 0 {
+            return Err(Exception::throw_type(
+                &ctx,
+                "The string to be decoded is not correctly encoded.",
+            ));
+        }
+        let decoded = BASE64_STANDARD.decode(&clean).map_err(|_| {
+            Exception::throw_type(&ctx, "The string to be decoded is not correctly encoded.")
+        })?;
+        if decoded.len() > IO_BYTES {
+            return Err(Exception::throw_range(&ctx, "atob output exceeds 8 MiB"));
+        }
+        let out: String = decoded.into_iter().map(char::from).collect();
+        JsString::from_str(ctx, &out)
+    })?;
+    let btoa = Function::new(ctx.clone(), |ctx: Ctx<'js>, text: JsString<'js>| {
+        let raw = text.to_cstring()?;
+        let bytes = string_bytes(&raw);
+        let s = std::str::from_utf8(bytes).map_err(|_| {
+            Exception::throw_type(
+                &ctx,
+                "The string to be encoded contains characters outside of the Latin1 range.",
+            )
+        })?;
+        let mut out = Vec::with_capacity(s.len());
+        for ch in s.chars() {
+            let code = ch as u32;
+            if code > 0xff {
+                return Err(Exception::throw_type(
+                    &ctx,
+                    "The string to be encoded contains characters outside of the Latin1 range.",
+                ));
+            }
+            if out.len() >= IO_BYTES {
+                return Err(Exception::throw_range(&ctx, "btoa input exceeds 8 MiB"));
+            }
+            out.push(code as u8);
+        }
+        Ok(BASE64_STANDARD.encode(&out))
+    })?;
+    let webapi: Function = ctx.eval(include_str!(concat!(env!("OUT_DIR"), "/webapi.js")))?;
+    webapi.call((
+        parse_url,
+        update_url,
+        parse_params,
+        format_params,
+        atob,
+        btoa,
     ))
 }
 
@@ -514,24 +752,69 @@ fn raw_binary(value: &Value<'_>) -> bool {
 const BINARY_HINT: &str =
     "raw binary data must be wrapped in an image, audio or video block or decoded with TextDecoder";
 
-fn block_candidate(value: &Value<'_>) -> JsResult<bool> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockKind {
+    NotBlock,
+    StrictBlock,
+    EmptyTextBlock,
+    McpBlob,
+}
+
+fn classify_block(value: &Value<'_>) -> JsResult<BlockKind> {
     let Some(object) = value.as_object() else {
-        return Ok(false);
+        return Ok(BlockKind::NotBlock);
     };
     if value.is_array() || value.is_function() || raw_binary(value) {
-        return Ok(false);
+        return Ok(BlockKind::NotBlock);
     }
-    let kind: Value = object.get("type")?;
-    if let Some(kind) = kind.as_string()
-        && matches!(
-            kind.to_string()?.as_str(),
-            "text" | "audio" | "image" | "video"
-        )
-    {
-        return Ok(true);
+    let mut keys = Vec::with_capacity(3);
+    for key in object.keys::<JsString>() {
+        if keys.len() >= 3 {
+            return Ok(BlockKind::NotBlock);
+        }
+        keys.push(key?.to_string()?);
     }
-    Ok(object.contains_key("attachment_id")?
-        || (object.contains_key("mime_type")? && object.get::<_, Value>("data")?.is_object()))
+    let kind_val: Value = object.get("type")?;
+    let Some(kind_js) = kind_val.as_string() else {
+        return Ok(BlockKind::NotBlock);
+    };
+    let kind = kind_js.to_string()?;
+    match kind.as_str() {
+        "text" if keys.len() == 2 && keys.iter().any(|k| k == "text") => {
+            let text_val: Value = object.get("text")?;
+            let Some(text_js) = text_val.as_string() else {
+                return Ok(BlockKind::NotBlock);
+            };
+            let text = text_js.to_string()?;
+            Ok(if text.trim().is_empty() {
+                BlockKind::EmptyTextBlock
+            } else {
+                BlockKind::StrictBlock
+            })
+        }
+        "image" | "audio" | "video" => {
+            if keys.len() == 2 && keys.iter().any(|k| k == "attachment_id") {
+                let att_val: Value = object.get("attachment_id")?;
+                if att_val.is_string() {
+                    return Ok(BlockKind::StrictBlock);
+                }
+            } else if keys.len() == 3
+                && keys.iter().any(|k| k == "mime_type")
+                && keys.iter().any(|k| k == "data")
+            {
+                let mime_val: Value = object.get("mime_type")?;
+                let data_val: Value = object.get("data")?;
+                if mime_val.is_string() && raw_binary(&data_val) {
+                    return Ok(BlockKind::StrictBlock);
+                }
+            }
+            Ok(BlockKind::NotBlock)
+        }
+        "blob" if object.get::<_, Value>("data").is_ok_and(|v| raw_binary(&v)) => {
+            Ok(BlockKind::McpBlob)
+        }
+        _ => Ok(BlockKind::NotBlock),
+    }
 }
 
 fn blocks<'js>(ctx: &Ctx<'js>, value: Value<'js>, returning: bool) -> JsResult<Blocks> {
@@ -566,9 +849,15 @@ fn blocks<'js>(ctx: &Ctx<'js>, value: Value<'js>, returning: bool) -> JsResult<B
             }
         })
     };
-    if returning && block_candidate(&value)? {
-        strict_part(&mut blocks, value)?;
-        return Ok(blocks);
+    if returning {
+        match classify_block(&value)? {
+            BlockKind::EmptyTextBlock => return Ok(blocks),
+            BlockKind::StrictBlock | BlockKind::McpBlob => {
+                strict_part(&mut blocks, value)?;
+                return Ok(blocks);
+            }
+            BlockKind::NotBlock => {}
+        }
     }
     if let Some(array) = value.as_array() {
         // Array::len assumes a small integer; QuickJS also permits huge sparse arrays.
@@ -581,11 +870,12 @@ fn blocks<'js>(ctx: &Ctx<'js>, value: Value<'js>, returning: bool) -> JsResult<B
         }
         let len = len as usize;
         let mut strict = !returning;
-        if returning {
-            for index in 0..len.min(1025) {
+        if returning && (1..=1024).contains(&len) {
+            strict = true;
+            for index in 0..len {
                 let item: Value = array.get(index)?;
-                if raw_binary(&item) || block_candidate(&item)? {
-                    strict = true;
+                if classify_block(&item)? == BlockKind::NotBlock {
+                    strict = false;
                     break;
                 }
             }
@@ -598,7 +888,11 @@ fn blocks<'js>(ctx: &Ctx<'js>, value: Value<'js>, returning: bool) -> JsResult<B
                 ));
             }
             for index in 0..len {
-                strict_part(&mut blocks, array.get(index)?)?;
+                let item: Value = array.get(index)?;
+                if returning && classify_block(&item)? == BlockKind::EmptyTextBlock {
+                    continue;
+                }
+                strict_part(&mut blocks, item)?;
             }
             return Ok(blocks);
         }

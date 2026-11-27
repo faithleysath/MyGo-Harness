@@ -13,50 +13,49 @@ fn definition(name: &str, description: &str, properties: Value, required: &[&str
 }
 
 pub fn definitions() -> Value {
-    let id = json!({"type":"string", "description":"Task ID from this session (cm_...)."});
     json!([
         definition(
             "codemode",
             concat!(
                 "Execute JavaScript as an async function body in a fresh QuickJS runtime. Top-level await and return work.\n\n",
                 "Runtime:\n",
-                "- 96 MiB RAM, 256 KiB stack; no fetch, URL, Buffer or setTimeout; use built-in APIs, TextEncoder, TextDecoder, Date, console and await sleep(ms).\n",
+                "- 96 MiB RAM, 256 KiB stack; no fetch, Buffer or setTimeout; use built-in APIs, URL, URLSearchParams, atob, btoa, TextEncoder, TextDecoder, Date, console and await sleep(ms).\n",
                 "- At most 16 concurrent host calls or open streams per task (32 I/O slots globally); use a node's proc.exec for heavy CPU or memory work.\n",
                 "- Native file and HTTP APIs work on nodes without shell utilities.\n\n",
                 "Cluster (cluster):\n",
-                "- There are no bare global fs, http, proc, mcp, or mygo.request APIs; every host capability is accessed via a node handle.\n",
+                "- There are no bare global fs, http, proc, mcp, or mygo APIs; every host capability is accessed via a node handle.\n",
                 "- await cluster.nodes() returns [{id,name,description,os,arch,online}] sorted by (name, id) (e.g. os: 'macos'|'linux'|'windows', arch: 'aarch64'|'x86_64').\n",
                 "- const n = cluster.node(target) creates a handle for a node by exact id or unique name, exposing n.fs, n.http, n.proc, n.mcp, and n.mygo.\n",
                 "- Node resolution/transport errors set error.code: ENODENOTFOUND (unknown target), ENODEAMBIGUOUS (duplicate name; pass id), ENODEUNREACH (node offline or disconnected mid-call).\n\n",
                 "Files (n.fs):\n",
-                "- Relative file paths resolve from the target node's service user home directory.\n",
-                "- n.fs.read/write handle regular files only: await n.fs.read(path) for bytes, {encoding:'utf8'} for text, or {stream:true} for an async iterable of Uint8Array chunks.\n",
+                "- Relative file paths resolve from the target node's service user home directory; await n.fs.realpath(path) resolves a canonical path.\n",
+                "- n.fs.read/write handle regular files only: await n.fs.read(path) for bytes, {encoding:'utf8'} for text, {offset,length} for a buffered byte slice (up to 8 MiB), or {stream:true} for an async iterable of Uint8Array chunks.\n",
                 "- await n.fs.write(path,textOrBytesOrStream,{append}) returns bytes written. Streams work across nodes: await b.fs.write(dst,await a.fs.read(src,{stream:true})).\n",
                 "- for await (const {name,type} of n.fs.readDir(path)) iterates one directory. await n.fs.stat(path,{followSymlinks}) returns {type,size,mtimeMs}; types are file, directory, symlink or other.\n",
                 "- await n.fs.mkdir(path,{recursive}), n.fs.rename(from,to), n.fs.remove(path,{recursive}). File errors have a code such as ENOENT, EACCES or EXDEV.\n\n",
                 "HTTP (n.http):\n",
-                "- await n.http.request({url,method,headers,body,timeout_ms,stream}) executes from node n (string header values, text/Uint8Array/stream body, no auto-redirects) and returns status, headers and body.\n",
+                "- await n.http.request({url,method,headers,body,timeoutMs,stream,followRedirects}) executes from node n (string header values, text/Uint8Array/stream/JSON-object body; followRedirects defaults to false and strips auth/cookie headers across origins) and returns status, headers and body.\n",
                 "- A buffered response has byte body and synchronous text()/json(). stream:true returns headers early and a single-use async byte iterable. Buffered reads and bodies are limited to 8 MiB.\n",
                 "- Use for await on streams; break closes them, or call await body.return() to discard an unread response.\n",
                 "- Use new TextDecoder().decode(chunk,{stream:true}) with the same decoder for each chunk, then decoder.decode() to flush.\n\n",
                 "Processes (n.proc):\n",
-                "- await n.proc.exec(program,args,{cwd,env,stdin,timeout_ms}) runs an executable directly on node n (cwd defaults to the target node's service user home directory; no shell; text/Uint8Array stdin; on Windows nodes .bat/.cmd require cmd.exe), kills its process group on exit, and returns {exit_code,signal,timed_out,stdout,stderr,truncated} (1 MiB cap per stream; on timeout, kills the process group and returns timed_out: true with captured output).\n\n",
+                "- await n.proc.exec(program,args,{cwd,env,stdin,timeoutMs}) runs an executable directly on node n (cwd defaults to the target node's service user home directory; no shell; text/Uint8Array stdin; on Windows nodes .bat/.cmd require cmd.exe), kills its process group on exit, and returns {exit_code,signal,timed_out,stdout,stderr,truncated} (1 MiB head+tail cap per stream; on timeout, kills the process group and returns timed_out: true with captured output).\n\n",
                 "MCP (n.mcp):\n",
-                "- await n.mcp.servers() lists enabled MCP servers on node n (both cluster-shared and node-local) by name and description. await n.mcp.tools(server,{query?,cursor?}) returns {tools,nextCursor} with names, descriptions and inputSchema; pass nextCursor as cursor to continue.\n",
-                "- await n.mcp.call(server,tool,args) calls by exact names with an object on node n (session-isolated) and returns {content,structuredContent?,isError}. Check isError for tool failures; mid-call disconnect fails without replaying.\n",
+                "- await n.mcp.servers() lists enabled MCP servers on node n (both cluster-shared and node-local) as [{id,name,description,shared}]. await n.mcp.tools(server,{query?,cursor?}) returns {tools,nextCursor} with names, descriptions and inputSchema; pass nextCursor as cursor to continue.\n",
+                "- await n.mcp.call(server,tool,args) calls by exact server name/id and tool name with an object on node n (session-isolated) and returns {content,structuredContent?,isError}. Check isError for tool failures; mid-call disconnect fails without replaying.\n",
                 "- n.mcp.resources(server,{cursor?}), n.mcp.resourceTemplates(server,{cursor?}) and n.mcp.prompts(server,{cursor?}) return one page under resources, resourceTemplates or prompts plus nextCursor.\n",
                 "- await n.mcp.readResource(server,uri) returns {contents:[{uri,mimeType?,content}]}. Expand a template's uriTemplate into a concrete URI first.\n",
                 "- await n.mcp.getPrompt(server,name,args?) accepts string argument values and returns {description?,messages:[{role,content}]}.\n",
                 "- MCP text and image/audio/video blocks are ready to return or emit. Binary data is Uint8Array. Other resource types give {type:'blob',mime_type,data} for script use. Save up to 8 MiB with n.fs.write(path,block.data); larger blobs can stream via await n.fs.write(path,(async function*(){yield block.data})()).\n",
                 "- A resource_link has a uri to read explicitly; an embedded resource has resource.content. Return just the blocks or JSON fields you select. Example: return (await n.mcp.getPrompt(server,name)).messages[0].content.\n\n",
-                "Tasks & MyGo (task, mygo, n.mygo):\n",
-                "- await task.list() lists active tasks in this session; await task.status(id) returns the full live snapshot or final summary (calls share a 100ms throttle).\n",
-                "- mygo.sessionId and mygo.taskId identify the current session and task.\n",
-                "- await n.mygo.request({path,method,headers,body,timeout_ms,stream}) calls node n's internal MyGo HTTP API (no host or token needed; plain objects/JSON bodies serialize with application/json; stream:true is required for SSE endpoints such as /sessions/{sid}/events).\n",
+                "Session, Tasks & MyGo (session, task, n.mygo):\n",
+                "- session.id identifies this session; await session.emit(textOrBlocks) queues a separate event in this session (rate-limited: burst 8, 1/s refill, max 128 queued messages per session; nonempty; max 256 KiB text).\n",
+                "- task.id identifies this task; await task.list() returns an array of active tasks in this session; await task.status(id) returns a live snapshot (with console, running_commands, running_mcp_calls; unchanged checks collapse repeat text) or final summary (calls share a 100ms throttle).\n",
+                "- await task.kill(id) stops an active task and its managed commands (returns final status if reaped within 3s, else 'stopping'). await task.renew(id, durationSeconds) replaces another live task's remaining lease (1..=86400; initial lease is 2h; cannot renew self).\n",
+                "- await n.mygo.request({path,method,headers,body,timeoutMs,stream}) calls node n's internal MyGo HTTP API (no host or token needed; plain objects serialize with application/json; stream:true is required for SSE endpoints such as /sessions/{sid}/events).\n",
                 "- Read /openapi.json via n.mygo.request for all routes and schemas (sessions, messages, run/pause, history, context, events, providers, models, cluster, mcp, calls, attachments).\n\n",
-                "Output & events:\n",
-                "- Return text, JSON-serializable values, or one or more content blocks (task output budget: 52 MiB). Wrap binary data in a media block. Console output (latest 256 KiB) accompanies the result.\n",
-                "- await emitEvent(textOrBlocks) queues a separate event in this session (rate-limited: burst 8, 1/s refill, max 128 queued messages per session; nonempty).\n",
+                "Output:\n",
+                "- Return text, JSON-serializable values, or content blocks (256 KiB text budget: foreground errors if exceeded so filter/slice in JS; background truncates head+tail; 52 MiB media budget). Console output (latest 256 KiB) accompanies the result.\n",
                 "- Blocks: {type:'text',text} (nonempty), {type:'image'|'audio'|'video',attachment_id}, or {type:'image'|'audio'|'video',mime_type,data:Uint8Array} (up to 50 MiB, when supported by the session model)."
             ),
             json!({
@@ -67,12 +66,6 @@ pub fn definitions() -> Value {
             &["code"]
         ),
         definition(
-            "codemode_task_list",
-            "List active codemode tasks in this session, including tasks stopping.",
-            json!({}),
-            &[]
-        ),
-        definition(
             "codemode_wait",
             concat!(
                 "Wait in the current step for active codemode tasks, task events, or user messages without polling. ",
@@ -81,63 +74,20 @@ pub fn definitions() -> Value {
             ),
             json!({"trigger_code":{"type":"string", "description":concat!(
                 "Optional one-shot nonempty async JS body up to 256 KiB (omit when simply waiting for task completion/events). ",
-                "Same runtime as codemode (cluster.nodes/node, task.status/list, mygo.sessionId, sleep; no emitEvent, mygo.taskId is null). ",
+                "Same runtime as codemode (cluster.nodes/node, task.list/status, session.id, URL, URLSearchParams, atob, btoa, sleep; no session.emit, task.kill, or task.renew; task.id is null). ",
                 "Not a periodic callback: returning any value (including null/undefined) or reaching the end wakes immediately with reason 'trigger', return value, and console output—write your own loop to poll a custom condition. ",
                 "Keep side-effect-free (never recovered or replayed if interrupted). ",
                 "Example: while (true) { const s = await task.status('cm_01h455vb4pex5vsknk084sn02q'); if (s.running_commands?.some(c => /ERR/.test(c.stderr))) return s; await sleep(500); }"
             )}}),
             &[]
-        ),
-        definition(
-            "codemode_task_status",
-            "Inspect one task's current or final state. Live snapshots include console output, running_commands (with target node and live stdout/stderr), and running_mcp_calls (with target node and phase). A live task with unchanged output and state omits repeat text and returns unchanged_since_last_status: true. A completion event already queued for the next step is reported with delivery: queued. Use for on-demand inspection; call codemode_wait instead of polling.",
-            json!({"id":id}),
-            &["id"]
-        ),
-        definition(
-            "codemode_task_kill",
-            "Stop a task and its managed commands. Returns the final result if reaped within three seconds; otherwise a completion event follows.",
-            json!({"id":id}),
-            &["id"]
-        ),
-        definition(
-            "codemode_task_renew",
-            "Replace a live task's remaining lease with this duration, starting now. The initial lease is two hours.",
-            json!({
-                "id":id,
-                "duration_seconds":{
-                    "type":"integer",
-                    "minimum":1,
-                    "maximum":86400,
-                    "description":"New remaining lease duration from now, in seconds (1 to 86400)."
-                }
-            }),
-            &["id", "duration_seconds"]
         )
     ])
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Empty {}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Target {
-    id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Wait {
     trigger_code: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Renewal {
-    id: String,
-    duration_seconds: u32,
 }
 
 #[derive(Deserialize)]
@@ -152,11 +102,7 @@ pub struct Script {
 
 enum Action {
     Run(Script),
-    List,
-    Status(ItemId),
     Wait(Option<String>),
-    Kill(ItemId),
-    Renew(ItemId, u32),
 }
 
 pub(crate) fn task_id(id: &str) -> std::result::Result<ItemId, String> {
@@ -180,11 +126,6 @@ fn action(name: &str, arguments: &str) -> std::result::Result<Action, String> {
             }
             Ok(Action::Run(script))
         }
-        "codemode_task_list" => {
-            let _: Empty = parse(arguments)?;
-            Ok(Action::List)
-        }
-        "codemode_task_status" => Ok(Action::Status(task_id(&parse::<Target>(arguments)?.id)?)),
         "codemode_wait" => {
             let code = parse::<Wait>(arguments)?.trigger_code;
             if code
@@ -194,14 +135,6 @@ fn action(name: &str, arguments: &str) -> std::result::Result<Action, String> {
                 return Err("expected nonempty trigger_code up to 256 KiB".into());
             }
             Ok(Action::Wait(code))
-        }
-        "codemode_task_kill" => Ok(Action::Kill(task_id(&parse::<Target>(arguments)?.id)?)),
-        "codemode_task_renew" => {
-            let r: Renewal = parse(arguments)?;
-            if !(1..=86400).contains(&r.duration_seconds) {
-                return Err("duration_seconds must be between 1 and 86400".into());
-            }
-            Ok(Action::Renew(task_id(&r.id)?, r.duration_seconds))
         }
         _ => Err(format!("unknown tool {name}")),
     }
@@ -219,11 +152,7 @@ pub async fn execute(
     }
     match action(name, arguments) {
         Ok(Action::Run(script)) => codemode::run(app, call, script, hard).await,
-        Ok(Action::Status(id)) => codemode::status(app, call, id, hard).await,
         Ok(Action::Wait(code)) => codemode::wait(app, call, code, hard).await,
-        Ok(Action::List) => codemode::list(app, call).await,
-        Ok(Action::Kill(id)) => codemode::kill(app, call, id, hard).await,
-        Ok(Action::Renew(id, seconds)) => codemode::renew(app, call, id, seconds, hard).await,
         Err(e) => {
             app.db
                 .call(move |s| {

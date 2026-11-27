@@ -1,5 +1,6 @@
 use std::{
     borrow::Cow,
+    collections::VecDeque,
     io,
     path::{Path, PathBuf},
     pin::Pin,
@@ -8,7 +9,10 @@ use std::{
 
 use axum::{
     body::{Body, Bytes},
-    http::{HeaderMap, Request, Uri, header},
+    http::{
+        HeaderMap, Request, Uri,
+        header::{self, HeaderName, HeaderValue},
+    },
 };
 use futures_util::{StreamExt, TryStreamExt, stream::BoxStream};
 use reqwest::{Method, Url};
@@ -79,8 +83,8 @@ pub async fn execute(
                 .map_err(|e| HostError::from(e.to_string()))?;
             return Ok(Reply::value(Value::Array(nodes)));
         }
-        "task.list" | "task.status" | "upload.open" | "stream.next" | "stream.write"
-        | "stream.finish" | "sleep" => {
+        "task.list" | "task.status" | "task.kill" | "task.renew" | "upload.open"
+        | "stream.next" | "stream.write" | "stream.finish" | "sleep" => {
             return execute_orchestration(host, op, &args, data).await;
         }
         _ => {}
@@ -151,12 +155,37 @@ async fn execute_orchestration(
                         tokio::time::sleep_until(at + Duration::from_millis(100)).await;
                     }
                     *last = Some(tokio::time::Instant::now());
-                    let sid = host.sid;
-                    let value = host.app.db.call(move |s| match id {
-                        Some(id) => super::full_status(s, sid, id),
-                        None => Ok(super::task_list(s, sid)),
-                    }).await.map_err(|e| e.to_string())?;
-                    Ok(Reply::value(value))
+                    drop(last);
+                    match id {
+                        Some(id) => super::status_from_host(host, id).await.map(Reply::value),
+                        None => {
+                            let sid = host.sid;
+                            host.app
+                                .db
+                                .call(move |s| Ok(super::task_list(s, sid)))
+                                .await
+                                .map(Reply::value)
+                                .map_err(|e| HostError::from(e.to_string()))
+                        }
+                    }
+                }
+                "task.kill" => {
+                    let id = crate::tools::task_id(string(args, "id")?)?;
+                    super::kill_from_host(host, id).await.map(Reply::value)
+                }
+                "task.renew" => {
+                    let id = crate::tools::task_id(string(args, "id")?)?;
+                    let raw = args
+                        .get("durationSeconds")
+                        .and_then(Value::as_u64)
+                        .ok_or("durationSeconds must be an integer between 1 and 86400")?;
+                    let seconds = u32::try_from(raw)
+                        .ok()
+                        .filter(|s| (1..=86400).contains(s))
+                        .ok_or("durationSeconds must be between 1 and 86400")?;
+                    super::renew_from_host(host, id, seconds)
+                        .await
+                        .map(Reply::value)
                 }
                 "upload.open" | "stream.next" | "stream.write" | "stream.finish" => {
                     host.streams.execute(op, &args["id"], data).await
@@ -220,12 +249,12 @@ fn string<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
 }
 
 pub(crate) fn timeout(args: &Value) -> Result<Option<Duration>, String> {
-    args.get("timeout_ms")
+    args.get("timeoutMs")
         .map(|v| {
             v.as_u64()
                 .filter(|ms| *ms > 0 && *ms <= 9_007_199_254_740_991)
                 .map(Duration::from_millis)
-                .ok_or_else(|| "timeout_ms must be a positive safe integer".to_owned())
+                .ok_or_else(|| "timeoutMs must be a positive safe integer".to_owned())
         })
         .transpose()
 }
@@ -318,7 +347,7 @@ async fn deliver_prepared_http(
 pub(crate) async fn execute_http_prepared(
     client: &reqwest::Client,
     args: &Value,
-    upload: Option<(BoxUploadStream, Option<CancellationToken>)>,
+    mut upload: Option<(BoxUploadStream, Option<CancellationToken>)>,
     data: Option<Vec<u8>>,
     stream_mode: bool,
 ) -> Result<PreparedHttpResponse, HostError> {
@@ -326,34 +355,105 @@ pub(crate) async fn execute_http_prepared(
     if !matches!(url.scheme(), "http" | "https") {
         return Err("http.request requires an HTTP(S) URL".into());
     }
-    let mut request = client.request(parse_method(args)?, url);
+    let follow_redirects = match args.get("followRedirects") {
+        None => false,
+        Some(v) => v.as_bool().ok_or("followRedirects must be a boolean")?,
+    };
+    if follow_redirects && upload.is_some() {
+        return Err("followRedirects is not supported with streaming request bodies".into());
+    }
+    let mut req_headers = Vec::new();
     if let Some(headers) = args.get("headers") {
         for (name, value) in headers.as_object().ok_or("headers must be an object")? {
-            request = request.header(name, value.as_str().ok_or("header values must be strings")?);
+            let hname = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|e| format!("invalid header name: {e}"))?;
+            let hval = HeaderValue::from_str(
+                value.as_str().ok_or("header values must be strings")?,
+            )
+            .map_err(|e| format!("invalid header value: {e}"))?;
+            req_headers.push((hname, hval));
         }
     }
     let duration = timeout(args)?;
     let stream_deadline = duration.map(|d| (tokio::time::Instant::now() + d, "timeout: http.request"));
-    if let Some(duration) = duration {
-        request = request.timeout(duration);
-    }
-    let mut upload_closed = None;
-    if let Some((stream, closed)) = upload {
-        request = request.body(reqwest::Body::wrap_stream(stream));
-        upload_closed = closed;
-    } else if let Some(data) = data {
-        request = request.body(data);
-    }
-    let closed = async {
-        match upload_closed {
-            Some(closed) => closed.cancelled().await,
-            None => std::future::pending().await,
+    let mut current_url = url;
+    let mut current_method = parse_method(args)?;
+    let mut current_body = data.map(Bytes::from);
+    let mut redirects = 0u8;
+    const MAX_REDIRECTS: u8 = 10;
+    let response = loop {
+        let mut request = client.request(current_method.clone(), current_url.clone());
+        for (name, value) in &req_headers {
+            request = request.header(name, value);
         }
-    };
-    let response = tokio::select! {
-        biased;
-        _ = closed => return Err("upload stopped".into()),
-        reply = request.send() => reply.map_err(network_error)?,
+        if let Some((at, label)) = stream_deadline {
+            let remaining = at.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(label.into());
+            }
+            request = request.timeout(remaining);
+        }
+        let mut upload_closed = None;
+        if let Some((stream, closed)) = upload.take() {
+            request = request.body(reqwest::Body::wrap_stream(stream));
+            upload_closed = closed;
+        } else if follow_redirects {
+            if let Some(body) = &current_body {
+                request = request.body(body.clone());
+            }
+        } else if let Some(body) = current_body.take() {
+            request = request.body(body);
+        }
+        let closed = async {
+            match upload_closed {
+                Some(closed) => closed.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        let resp = tokio::select! {
+            biased;
+            _ = closed => return Err("upload stopped".into()),
+            reply = request.send() => reply.map_err(network_error)?,
+        };
+        let status = resp.status();
+        if follow_redirects && matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            let Some(location) = resp.headers().get(header::LOCATION) else {
+                break resp;
+            };
+            let location = location
+                .to_str()
+                .map_err(|_| "http.request: invalid redirect Location header")?;
+            if redirects >= MAX_REDIRECTS {
+                return Err("http.request: too many redirects".into());
+            }
+            redirects += 1;
+            let next_url = current_url
+                .join(location)
+                .map_err(|e| format!("http.request: invalid redirect URL: {e}"))?;
+            if !matches!(next_url.scheme(), "http" | "https") {
+                return Err("http.request: redirect target must be HTTP(S)".into());
+            }
+            if next_url.origin() != current_url.origin() {
+                req_headers.retain(|(name, _)| {
+                    !matches!(
+                        name.as_str(),
+                        "authorization" | "proxy-authorization" | "cookie"
+                    )
+                });
+            }
+            let drop_body = status.as_u16() == 303
+                || (matches!(status.as_u16(), 301 | 302) && current_method == Method::POST);
+            if drop_body {
+                current_method = Method::GET;
+                current_body = None;
+                req_headers.retain(|(name, _)| {
+                    !matches!(name.as_str(), "content-length" | "content-type")
+                });
+            }
+            current_url = next_url;
+            continue;
+        }
+        break resp;
     };
     let status = response.status().as_u16();
     let headers_map = response.headers().clone();
@@ -609,23 +709,38 @@ async fn command_local(
     .await
 }
 
+pub(crate) fn program_not_found_error(program: &str, error: &io::Error) -> String {
+    let hint = if program.bytes().any(|b| {
+        b.is_ascii_whitespace() || matches!(b, b'|' | b'&' | b';' | b'>' | b'<' | b'$' | b'`')
+    }) {
+        " (proc.exec does not invoke a shell; pass arguments as an array or run sh/bash/cmd.exe explicitly)"
+    } else {
+        ""
+    };
+    format!("program_not_found: {program}: {error}{hint}")
+}
+
 pub(super) async fn drain(
     mut reader: impl AsyncRead + Unpin,
     finished: &CancellationToken,
     preview: Option<(&CommandPreview<'_>, Stream)>,
 ) -> io::Result<(String, bool)> {
+    const HEAD_LIMIT: usize = 256 * 1024;
+    const TAIL_LIMIT: usize = OUTPUT_LIMIT - HEAD_LIMIT;
     let deadline = async {
         finished.cancelled().await;
         tokio::time::sleep(DRAIN_GRACE).await;
     };
     tokio::pin!(deadline);
-    let mut bytes = Vec::new();
-    let mut truncated = false;
+    let mut head = Vec::new();
+    let mut tail = VecDeque::new();
+    let mut dropped: u64 = 0;
+    let mut timed_out_drain = false;
     let mut chunk = [0; 8192];
     loop {
         let n = tokio::select! {
             biased;
-            _ = &mut deadline => { truncated = true; break; }
+            _ = &mut deadline => { timed_out_drain = true; break; }
             n = reader.read(&mut chunk) => n?,
         };
         if n == 0 {
@@ -634,9 +749,65 @@ pub(super) async fn drain(
         if let Some((command, stream)) = &preview {
             command.append(stream, &chunk[..n]);
         }
-        let keep = n.min(OUTPUT_LIMIT - bytes.len());
-        bytes.extend_from_slice(&chunk[..keep]);
-        truncated |= keep < n;
+        let mut slice = &chunk[..n];
+        if head.len() < HEAD_LIMIT {
+            let take = slice.len().min(HEAD_LIMIT - head.len());
+            head.extend_from_slice(&slice[..take]);
+            slice = &slice[take..];
+        }
+        if !slice.is_empty() {
+            if slice.len() >= TAIL_LIMIT {
+                let excess = slice.len() - TAIL_LIMIT;
+                dropped = dropped.saturating_add(tail.len() as u64 + excess as u64);
+                tail.clear();
+                tail.extend(&slice[excess..]);
+            } else {
+                let over = (tail.len() + slice.len()).saturating_sub(TAIL_LIMIT);
+                if over > 0 {
+                    tail.drain(..over);
+                    dropped = dropped.saturating_add(over as u64);
+                }
+                tail.extend(slice);
+            }
+        }
     }
-    Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
+    if dropped == 0 {
+        head.extend(tail);
+        return Ok((String::from_utf8_lossy(&head).into_owned(), timed_out_drain));
+    }
+    let tail_bytes = tail.make_contiguous();
+    let skip_tail = tail_bytes
+        .iter()
+        .take(3)
+        .take_while(|b| **b & 0xc0 == 0x80)
+        .count();
+    dropped = dropped.saturating_add(skip_tail as u64);
+    let mut i = head.len();
+    while i > 0 && head.len() - i <= 3 && (head[i - 1] & 0xc0) == 0x80 {
+        i -= 1;
+    }
+    let mut head_end = head.len();
+    if i > 0 && head[i - 1] >= 0xc0 {
+        let lead_idx = i - 1;
+        let b = head[lead_idx];
+        let width = if b < 0xe0 {
+            2
+        } else if b < 0xf0 {
+            3
+        } else if b < 0xf8 {
+            4
+        } else {
+            0
+        };
+        if width > head.len() - lead_idx {
+            head_end = lead_idx;
+            dropped = dropped.saturating_add((head.len() - lead_idx) as u64);
+        }
+    }
+    let out = format!(
+        "{}\n... [truncated {dropped} bytes] ...\n{}",
+        String::from_utf8_lossy(&head[..head_end]),
+        String::from_utf8_lossy(&tail_bytes[skip_tail..])
+    );
+    Ok((out, true))
 }

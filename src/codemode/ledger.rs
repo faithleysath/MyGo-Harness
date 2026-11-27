@@ -1,7 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use super::{Blocks, Part};
+use super::Part;
 use crate::{
     Error, Result,
     cluster::ledger::{
@@ -212,6 +212,49 @@ pub fn starting_sibling(conn: &Connection, sid: SessionId, call: ItemId) -> Resu
     )?.query_row((sid, call), |r| r.get(0))?)
 }
 
+pub fn completed_status_view(id: ItemId, summary: &Value, content: &[Value]) -> Value {
+    let mut info = json!({
+        "id": id.task_id(),
+        "state": "completed",
+        "status": match summary["status"].as_str() {
+            Some("error") | None => "failed",
+            Some(status) => status,
+        }
+    });
+    if let Some(duration_ms) = summary.get("duration_ms").filter(|v| v.is_number()) {
+        info["duration_ms"] = duration_ms.clone();
+    }
+    if let Some(error) = summary.get("error") {
+        info["error"] = error.clone();
+    }
+    if let Some(hint) = summary.get("hint") {
+        info["hint"] = hint.clone();
+    }
+    let mut preview = String::new();
+    let attachments = content.iter().filter(|part| part["type"] != "text").count();
+    let mut truncated = false;
+    let texts = summary["output"]
+        .as_str()
+        .into_iter()
+        .chain(content.iter().filter_map(|part| part["text"].as_str()));
+    for text in texts {
+        const LIMIT: usize = 64 * 1024;
+        if !preview.is_empty() && preview.len() < LIMIT {
+            preview.push('\n');
+        }
+        let keep = text.floor_char_boundary(LIMIT - preview.len());
+        preview.push_str(&text[..keep]);
+        if keep < text.len() {
+            truncated = true;
+            break;
+        }
+    }
+    info["output"] = Value::String(preview);
+    info["output_truncated"] = json!(truncated);
+    info["attachment_count"] = json!(attachments);
+    info
+}
+
 pub fn task_status(conn: &Connection, sid: SessionId, origin: ItemId, fold_queued: bool) -> Result<Value> {
     let id = origin.task_id();
     let row: Option<(Option<Value>, Option<Value>, bool)> = conn.prepare_cached(
@@ -244,13 +287,13 @@ pub fn task_status(conn: &Connection, sid: SessionId, origin: ItemId, fold_queue
         .unwrap_or_default();
     let summary: Value = serde_json::from_str(header)
         .unwrap_or_else(|_| json!({"status":"interrupted","error":header}));
-    let mut info = json!({"id":id,"state":"completed","status":match summary["status"].as_str() {
-        Some("error") | None => "failed", Some(status) => status,
-    }});
-    if let Some(duration_ms) = summary.get("duration_ms").filter(|v| v.is_number()) {
-        info["duration_ms"] = duration_ms.clone();
-    }
     if queued {
+        let mut info = json!({"id":id,"state":"completed","status":match summary["status"].as_str() {
+            Some("error") | None => "failed", Some(status) => status,
+        }});
+        if let Some(duration_ms) = summary.get("duration_ms").filter(|v| v.is_number()) {
+            info["duration_ms"] = duration_ms.clone();
+        }
         if let Some(error) = summary["error"].as_str() {
             info["error"] = json!(&error[..error.floor_char_boundary(512)]);
         }
@@ -259,33 +302,7 @@ pub fn task_status(conn: &Connection, sid: SessionId, origin: ItemId, fold_queue
             json!("Completion event is already queued and will be delivered in the next step.");
         return Ok(info);
     }
-    if let Some(error) = summary.get("error") {
-        info["error"] = error.clone();
-    }
-    let mut preview = String::new();
-    let content = parts.get(1..).unwrap_or_default();
-    let attachments = content.iter().filter(|part| part["type"] != "text").count();
-    let mut truncated = false;
-    let texts = summary["output"]
-        .as_str()
-        .into_iter()
-        .chain(content.iter().filter_map(|part| part["text"].as_str()));
-    for text in texts {
-        const LIMIT: usize = 64 * 1024;
-        if !preview.is_empty() && preview.len() < LIMIT {
-            preview.push('\n');
-        }
-        let keep = text.floor_char_boundary(LIMIT - preview.len());
-        preview.push_str(&text[..keep]);
-        if keep < text.len() {
-            truncated = true;
-            break;
-        }
-    }
-    info["output"] = Value::String(preview);
-    info["output_truncated"] = json!(truncated);
-    info["attachment_count"] = json!(attachments);
-    Ok(info)
+    Ok(completed_status_view(origin, &summary, parts.get(1..).unwrap_or_default()))
 }
 
 pub fn pending_messages(conn: &Connection, sid: SessionId) -> Result<usize> {
@@ -308,7 +325,7 @@ fn modalities(conn: &Connection, sid: SessionId) -> Result<Value> {
     )?.query_row([sid], |r| r.get(0))?)
 }
 
-pub fn materialize(conn: &Connection, sid: SessionId, blocks: &Blocks) -> Result<Value> {
+pub fn materialize(conn: &Connection, sid: SessionId, parts_in: &[Part]) -> Result<Value> {
     if conn.is_autocommit() {
         return Err(Error::internal(
             "codemode output requires a delivery transaction",
@@ -318,8 +335,8 @@ pub fn materialize(conn: &Connection, sid: SessionId, blocks: &Blocks) -> Result
     // outer transaction. Roll back any attachments created before that error.
     conn.execute_batch("SAVEPOINT codemode_blocks")?;
     let result = (|| {
-        let mut parts = Vec::with_capacity(blocks.parts.len());
-        for part in &blocks.parts {
+        let mut parts = Vec::with_capacity(parts_in.len());
+        for part in parts_in {
             let block = match part {
                 Part::Text(text) => json!({"type":"text","text":text}),
                 Part::Attachment { kind, id } => json!({"type":kind,"attachment_id":id}),

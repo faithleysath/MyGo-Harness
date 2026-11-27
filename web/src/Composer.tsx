@@ -34,6 +34,8 @@ export interface ComposerProps {
   uploading: boolean;
   sending: boolean;
   tasks: ActiveTask[];
+  tasksOpen: boolean;
+  onToggleTasksOpen: (open: boolean) => void;
   queuedCount: number;
   summary: CallsSummary | null;
   clusterNodes?: ClusterNodeOption[];
@@ -62,6 +64,8 @@ export function Composer({
   uploading,
   sending,
   tasks,
+  tasksOpen,
+  onToggleTasksOpen,
   queuedCount,
   summary,
   clusterNodes = [],
@@ -77,7 +81,6 @@ export function Composer({
   onOpenUsage,
 }: ComposerProps) {
   const { t } = useI18n();
-  const [tasksOpen, setTasksOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
   const dragDepthRef = useRef(0);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -157,7 +160,7 @@ export function Composer({
           <button
             type="button"
             class="tasks-bar-head"
-            onClick={() => setTasksOpen((v) => !v)}
+            onClick={() => onToggleTasksOpen(!tasksOpen)}
           >
             <span class="pulse-dot" />
             <span>

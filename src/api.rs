@@ -68,7 +68,7 @@ pub fn routes(app: App) -> Router {
         .route("/sessions/{sid}/context", get(context))
         .route("/sessions/{sid}/events", get(events::subscribe))
         .route("/sessions/{sid}/tasks", get(list_tasks))
-        .route("/sessions/{sid}/tasks/{tid}", delete(kill_task))
+        .route("/sessions/{sid}/tasks/{tid}", get(get_task).delete(kill_task))
         .merge(crate::cluster::api::routes())
         .merge(crate::catalog::routes())
         .merge(crate::mcp::routes())
@@ -954,11 +954,32 @@ async fn context(
     Ok(json_response(body, &view))
 }
 
-async fn list_tasks(State(app): State<App>, Path(sid): Path<SessionId>) -> Result<Json<Value>> {
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ListTasksQuery {
+    #[serde(default)]
+    include_output: bool,
+}
+
+async fn list_tasks(
+    State(app): State<App>,
+    Path(sid): Path<SessionId>,
+    Query(q): Query<ListTasksQuery>,
+) -> Result<Json<Value>> {
     if app.exec.presence().known_peer_count() > 0 {
         app.cluster.ensure_session_watched(sid).await?;
     }
-    app.exec.list_tasks(sid).await.map(Json)
+    app.exec.list_tasks(sid, q.include_output).await.map(Json)
+}
+
+async fn get_task(
+    State(app): State<App>,
+    Path((sid, tid)): Path<(SessionId, String)>,
+) -> Result<Json<Value>> {
+    if app.exec.presence().known_peer_count() > 0 {
+        app.cluster.ensure_session_watched(sid).await?;
+    }
+    app.exec.get_task(sid, tid).await.map(Json)
 }
 
 async fn kill_task(

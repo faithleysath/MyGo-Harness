@@ -482,6 +482,9 @@ function App() {
   const [draft, setDraft] = useState<ActiveDraft | null>(null);
   const [retryNotice, setRetryNotice] = useState<RetryNotice | null>(null);
   const [tasks, setTasks] = useState<ActiveTask[]>([]);
+  const [tasksOpen, setTasksOpen] = useState(false);
+  const tasksOpenRef = useRef(false);
+  tasksOpenRef.current = tasksOpen;
   const [summary, setSummary] = useState<CallsSummary | null>(null);
   const [callsById, setCallsById] = useState<Map<string, LlmCallInfo>>(() => new Map());
   const [contextRefreshNonce, setContextRefreshNonce] = useState(0);
@@ -790,6 +793,8 @@ function App() {
   useEffect(() => {
     const epoch = ++sessionEpochRef.current;
     setLoadingMore(false);
+    setTasksOpen(false);
+    tasksOpenRef.current = false;
     itemsRef.current = [];
     callsByIdRef.current = new Map();
     setCallsById(new Map());
@@ -827,7 +832,7 @@ function App() {
           const [queued, sum, tlist] = await Promise.all([
             apiFetch<HistoryItem[]>(`/sessions/${sid}/messages?status=queued&limit=200`),
             apiFetch<CallsSummary>(`/calls/summary?session_id=${encodeURIComponent(sid)}`),
-            apiFetch<ActiveTask[]>(`/sessions/${sid}/tasks`),
+            apiFetch<ActiveTask[]>(`/sessions/${sid}/tasks${tasksOpenRef.current ? "?include_output=true" : ""}`),
           ]);
           if (disposed || sessionEpochRef.current !== epoch || activeIdRef.current !== sid) return;
           setQueuedIds(new Set(queued.map((m) => m.id)));
@@ -1084,15 +1089,29 @@ function App() {
   useEffect(() => {
     if (!shouldPollTasks || !activeId) return;
     const sid = activeId;
+    const query = tasksOpen ? "?include_output=true" : "";
     const timer = setInterval(() => {
-      apiFetch<ActiveTask[]>(`/sessions/${sid}/tasks`)
+      apiFetch<ActiveTask[]>(`/sessions/${sid}/tasks${query}`)
         .then((list) => {
           if (activeIdRef.current === sid) setTasks(list);
         })
         .catch(() => {});
     }, 2000);
     return () => clearInterval(timer);
-  }, [shouldPollTasks, activeId]);
+  }, [shouldPollTasks, activeId, tasksOpen]);
+
+  const onToggleTasksOpen = (open: boolean) => {
+    tasksOpenRef.current = open;
+    setTasksOpen(open);
+    if (open && activeId) {
+      const sid = activeId;
+      apiFetch<ActiveTask[]>(`/sessions/${sid}/tasks?include_output=true`)
+        .then((list) => {
+          if (activeIdRef.current === sid) setTasks(list);
+        })
+        .catch(() => {});
+    }
+  };
 
   const modelsById = useMemo(() => new Map(models.map((m) => [m.id, m])), [models]);
 
@@ -1497,6 +1516,8 @@ function App() {
                       uploading={Boolean(uploadingBySid[activeSession.id])}
                       sending={Boolean(sendingBySid[activeSession.id])}
                       tasks={tasks}
+                      tasksOpen={tasksOpen}
+                      onToggleTasksOpen={onToggleTasksOpen}
                       queuedCount={queuedIds.size}
                       summary={summary}
                       clusterNodes={clusterNodes}

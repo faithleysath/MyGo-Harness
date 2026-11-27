@@ -69,14 +69,14 @@ pub(super) async fn execute(
             return Ok(SpawnOutcome::TimedOut);
         }
         command.spawn().map(SpawnOutcome::Child).map_err(|e| {
-            let code = if e.kind() == io::ErrorKind::NotFound
+            let program = command.get_program().to_string_lossy();
+            if e.kind() == io::ErrorKind::NotFound
                 && command.get_current_dir().is_none_or(|cwd| cwd.is_dir())
             {
-                "program_not_found"
+                super::io::program_not_found_error(&program, &e)
             } else {
-                "spawn_failed"
-            };
-            format!("{code}: {}: {e}", command.get_program().to_string_lossy())
+                format!("spawn_failed: {program}: {e}")
+            }
         })
     })
     .await

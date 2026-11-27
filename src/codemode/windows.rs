@@ -360,7 +360,7 @@ fn launch(
     let environment = environment(opts).map_err(failed)?;
     let path = executable(program, &cwd, opts).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
-            format!("program_not_found: {program}: {e}")
+            super::io::program_not_found_error(program, &e)
         } else {
             failed(e)
         }

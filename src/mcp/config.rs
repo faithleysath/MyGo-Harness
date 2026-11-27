@@ -248,13 +248,18 @@ pub(super) fn endpoint(conn: &Connection, name: &str) -> Result<Endpoint> {
 }
 pub(super) fn enabled_servers(conn: &Connection) -> Result<Value> {
     let mut stmt = conn.prepare_cached(
-        "SELECT name,description FROM mcp_servers WHERE deleted=0 AND enabled=1 ORDER BY name",
+        "SELECT id,name,description,shared FROM mcp_servers WHERE deleted=0 AND enabled=1 ORDER BY name, id",
     )?;
     let mut rows = stmt.query([])?;
     let mut servers = Vec::new();
     let mut bytes = 2;
     while let Some(row) = rows.next()? {
-        let server = json!({"name":row.get::<_,String>(0)?,"description":row.get::<_,String>(1)?});
+        let server = json!({
+            "id": row.get::<_, String>(0)?,
+            "name": row.get::<_, String>(1)?,
+            "description": row.get::<_, String>(2)?,
+            "shared": row.get::<_, bool>(3)?,
+        });
         bytes += server.to_string().len() + 1;
         if bytes > super::BYTE_LIMIT {
             return Err(Error::bad("MCP server list exceeds byte limit"));

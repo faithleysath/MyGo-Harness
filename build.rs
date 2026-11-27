@@ -70,7 +70,7 @@ fn git_build() -> Option<String> {
 
 fn embed_codemode() {
     let out = env::var_os("OUT_DIR").expect("Cargo OUT_DIR");
-    let files = ["bootstrap.js", "decoder.js"];
+    let files = ["bootstrap.js", "decoder.js", "webapi.js"];
     for file in files {
         println!("cargo::rerun-if-changed=src/codemode/{file}");
     }

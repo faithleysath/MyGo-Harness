@@ -1247,6 +1247,11 @@ pub(crate) async fn execute_remote(
             if args.get("encoding").is_some() {
                 return Err("encoding requires a buffered utf8 read".into());
             }
+            if files::opt_safe_u64(&args, "offset")?.is_some()
+                || files::opt_safe_u64(&args, "length")?.is_some()
+            {
+                return Err("offset and length require a buffered read".into());
+            }
             if data.is_some() {
                 return Err("fs.read does not take data in this mode".into());
             }
