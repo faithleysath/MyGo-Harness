@@ -6,7 +6,7 @@ MyGo-Bot 是一个用 Rust（`1.100.0`，edition 2024）编写的极简常驻 Ag
 
 1. **可停可续、可分叉的 DAG 两本账循环**：流水账 `items` 只增不删，排好序的历史写成上下文 DAG `context_nodes` 并按当前分支头 `active_head` 投影到 `active_context`；配合门外信箱 `pending_inputs`、只增结账集 `turn_settled`（推导出 `needs_model`），以及分享稳态 `status` 与本机叠加态 `local_status` 的拆分，把软硬暂停、重试、退出与分支切换统一起来。
 2. **单网络线配独占记账员 + 私人集群**：整个进程一条单线程 Tokio 事件循环接网，一条独占 `sqlite` 线程握着 `mygo.sqlite3`，绝不跨网络 I/O 持锁，靠“顺手拼车”与“不可变快照切片”扛住高并发；组网后全群对等，拆成互不打架的 CRDT 数据同步与“连通图 Gossip 占有 + 多跳轻量互斥”两条协奏轨道。
-3. **最小完备原语的云化 `codemode` 沙箱**：模型手头只有 `codemode`、原地等信的 `codemode_wait` 和任务遥控器；所有对文件、命令、HTTP、MCP 和节点自身 API 的操作全部收进 `cluster.node(target)`，跑在受监管的 QuickJS 工人线程池里并按需经 `mygo/cap/1` 跨节点执行。
+3. **最小完备原语的云化 `codemode` 沙箱**：模型手头只有 `codemode` 与原地等信的 `codemode_wait` 两把外层工具；会话事件与任务管控收归沙箱内的 `session` 与 `task` 命名空间，所有对文件、命令、HTTP、MCP 和节点自身 API 的操作全部收进 `cluster.node(target)`，跑在受监管的 QuickJS 工人线程池里并按需经 `mygo/cap/1` 跨节点执行。
 
 ---
 
@@ -35,11 +35,11 @@ flowchart TB
     ApiLayer <-->|"集群控制 / 远端执行与 SSE 中继"| Cluster["iroh QUIC 私有集群（按需绑定：mygo/cluster/1 同步、mygo/cap/1 能力转发、mygo/exec/1 占有 Gossip、多跳探测与 SSE 中继、mygo/join/1 入群准入）"]
     Cluster <-->|"NotifyDirty / CatalogSync & SessionSync 与 256 KiB 分块"| Sqlite
 
-    Agent -->|"6 个 codemode* 工具"| Pool["JS 工人线程池（默认 min(核数, 4)）"]
+    Agent -->|"2 个工具（codemode / codemode_wait）"| Pool["JS 工人线程池（默认 min(核数, 4)）"]
 
     subgraph Sandbox["QuickJS 车间（每任务 96 MiB 内存 / 256 KiB 栈）"]
         Pool --> VM["QuickJS 异步脚本 + 64 微任务轮转"]
-        VM -->|"cluster.node(target) 本地直调或经 mygo/cap/1 转发 / sleep / emitEvent"| HostIO["宿主管控 I/O（node.fs / node.http / node.proc；全局 32 槽位 / 128 流句柄）"]
+        VM -->|"cluster.node(target)（本地或 mygo/cap/1）/ task.* / session.emit / sleep"| HostIO["宿主管控 I/O（node.fs / node.http / node.proc；全局 32 槽位 / 128 流句柄）"]
         VM -->|"node.mygo.request（免 Token 直调）"| InternalApi["目标节点内部路由（含 /openapi.json）"]
         VM -->|"node.mcp.*"| McpPool["按会话隔离的 MCP 连接池（上限 64 条）"]
     end
@@ -59,10 +59,10 @@ flowchart TB
 | 第 1 篇 | [核心抽象与 Agent 循环](01-agent-loop.md) | 对话怎么存、怎么推着走、怎么安全停和崩后收残局 | `items`、`context_nodes` DAG 与 `active_context` 投影、投信与点火分离、`step`、`steer`、`pending_inputs` 与 `turn_settled`、双轨状态拆分、叶节点分支切换、软/硬暂停、重试、优雅退出、按 `input_head` 归属恢复 |
 | 第 2 篇 | [底层底座：单记账员、合批落盘、流式读写与防重](02-storage-and-concurrency.md) | 只有一个记账员，为什么多人并发投信、翻账、删会话不堵不乱 | 单线程运行时 + 独占 `sqlite` 线程、容量 64 通道、32 笔顺手拼车与 `savepoint`、运行世代核验、`JsonRows` 不可变快照分页 + `X-History-View`、`Idempotency-Key` 规范等价类、`v1` 无跨表外键防重、规范墓碑删会话 |
 | 第 3 篇 | [模型目录、多模态附件与精确计费](03-catalog-media-and-billing.md) | 怎么管多家模型、按需同步大文件媒体、不差一厘钱地算账 | 供应商/模型目录与软归档、原子 `endpoint_ts`、四道校验铁门、显式选模、50 MiB 有界流式附件（上传配额、256 KiB 分块拉取、`blob_open` 实时 Base64 展开）、`llm_calls` 与 `cost_nano_usd` 结算 |
-| 第 4 篇 | [Codemode 上篇：最小完备原语、独立车间与宿主能力](04-codemode-sandbox.md) | 怎么让模型写 JS 安全干重活，既不冻住主线程也不留孤儿进程 | JS 工人池与 QuickJS 隔离、`cluster.node(target)` 云化句柄、`TextDecoder`/`TextEncoder`、跨节点流句柄与背压、`fs`/`http`/`proc.exec` 进程笼、`node.mygo.request`、`savepoint` 出力 |
-| 第 5 篇 | [Codemode 下篇：前后台分流、原地等信、实时透视与租期恢复](05-codemode-lifecycle.md) | 脚本跑久了怎么办、没跑完怎么不轮询等信、怎么查进度和防死循环 | 90 秒后台欠条、`codemode_event` 与 `wake`、门外双信箱分叉、`codemode_wait` 唤醒弦与 `trigger_code` 探针、`LiveState` 指纹去重、2 小时租期与 `invalidated_warnings`、3 秒等遗言 |
+| 第 4 篇 | [Codemode 上篇：最小完备原语、独立车间与宿主能力](04-codemode-sandbox.md) | 怎么让模型写 JS 安全干重活，既不冻住主线程也不留孤儿进程 | JS 工人池与 QuickJS 隔离、`cluster`/`session`/`task` 冻结命名空间、Web 标准全局（`TextEncoder`/`TextDecoder`、`URL`/`URLSearchParams`、`atob`/`btoa`）、跨节点流句柄与背压、`fs`（字节切片与 `realpath`）/`http`（可选重定向）/`proc.exec`（进程笼与 1 MiB 首尾保留）、`node.mygo.request`、256 KiB 文本 / 52 MiB 媒体双预算与 `savepoint` 落盘 |
+| 第 5 篇 | [Codemode 下篇：前后台分流、原地等信、实时透视与租期恢复](05-codemode-lifecycle.md) | 脚本跑久了怎么办、没跑完怎么不轮询等信、怎么查进度和防死循环 | 两把外层工具与沙箱内 `task.*`、前后台双轨配额与前台应急预留、90 秒后台欠条、`codemode_event` 与 `wake`、门外双信箱分叉、`codemode_wait` 唤醒弦与 `trigger_code` 探针、`LiveState` 指纹去重、2 小时租期与 `invalidated_warnings`、3 秒等遗言 |
 | 第 6 篇 | [外部工具扩展：MCP 协议、双传输与 OAuth 2.1](06-mcp-and-oauth.md) | 脚本怎么连外部工具，怎么防泄密、防 SSRF、并发和跨节点刷新不丢令牌 | 按会话懒连接池、Streamable HTTP 两阶段握手、Stdio 两槽预占、`BinaryData` 打包、错误脱敏与未知结果语义、诊断体检、OAuth 2.1 全链路、`EpochLwwAction` 纪元时间戳、`shared` 开关与跨节点刷新协调 |
-| 第 7 篇 | [实时流、HTTP API、内置文档与 WebUI](07-realtime-api-and-webui.md) | 打字机实时流怎么不错不漏、前端怎么同步状态、接口怎么暴露 | 两级 SSE（持久 64 + 临时 256）与 `NEXT_SEQ` 定序、`ALPN mygo/exec/1` 跨节点中继、37 路径 / 52 操作接口全景、三条路由面、Scalar 文档、gzip 内嵌 Preact WebUI、`knownView` 防混页状态机 |
+| 第 7 篇 | [实时流、HTTP API、内置文档与 WebUI](07-realtime-api-and-webui.md) | 打字机实时流怎么不错不漏、前端怎么同步状态、接口怎么暴露 | 两级 SSE（持久 64 + 临时 256）与 `NEXT_SEQ` 定序、`ALPN mygo/exec/1` 跨节点中继、37 路径 / 53 操作接口全景、三条路由面、Scalar 文档、gzip 内嵌 Preact WebUI、`knownView` 防混页状态机 |
 | 第 8 篇 | [私有集群：无冲突同步与连通图 Gossip 协作](08-cluster-sync-and-execution.md) | 多台设备组群后，数据怎么自动合流不打架，同一连通网内怎么防撞车、断网孤岛又如何自由运行 | 单机按需绑定 QUIC、`mygo/join/1` 入群与 `leave` 退群、PEX 采样与地址变更监听、半格律 CRDT（HLC LWW + 因果向量 + `pruned_context_nodes` + 256 KiB 分块）、三档 21 张表、直接 Fork 与分支剪除、路径向量 Gossip 占有、递减预算 `CheckOccupancy` + `RelaySessionSync` |
 | 第 9 篇 | [部署运维、压测验证、瘦身发布与评测体系](09-deployment-testing-and-tooling.md) | 怎么打包上线、注册系统服务、跑压测和真刀真枪做对比评测 | 启动握手管道、Token 保密、Unix Socket、`install` 与 `launchd`/`systemd`、版本与 UPX/DMG 瘦身、26 场景压测核账、Harbor 59 题评测 |
 

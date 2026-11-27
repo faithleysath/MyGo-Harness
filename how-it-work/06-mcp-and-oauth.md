@@ -1,6 +1,6 @@
 # 06 · 外部工具扩展：MCP 协议、双传输与 OAuth 2.1
 
-模型手头始终只有那 6 个 `codemode*` 工具，那如果想接入联网搜索、数据库查询、内部工单系统这类外部 MCP（Model Context Protocol）服务，难道要把每个外部工具都塞进模型工具列表里吗？
+模型手头始终只有 `codemode` 与 `codemode_wait` 两把外层工具，那如果想接入联网搜索、数据库查询、内部工单系统这类外部 MCP（Model Context Protocol）服务，难道要把每个外部工具都塞进模型工具列表里吗？
 
 如果真那么干，挂上五个 MCP 服务、上百个工具的 schema 就先把上下文挤爆了；而且模型调一个远端工具拿回几兆结果再写回本地，全得经大模型吐字中转，慢得要命。MyGo-Bot 的做法完全顺着第 4 篇的逻辑：**把 `mcp.*` 也做成递进 QuickJS 车间里的基础原语。**
 
@@ -8,7 +8,7 @@
 
 ## 先看脚本里怎么找到并调用远端工具
 
-拿一次实际的联网搜索来说。用户问了 SQLite 3.50.0 的发布日期和两个新函数的名字。模型手里仍是那 6 个工具，它先调 `codemode`，在脚本里用 `await cluster.nodes()` 找到合适节点，再用 `const node = cluster.node(target)` 取出节点句柄问一句 `await node.mcp.servers()`（或者用同节点的 `await node.mcp.tools('exa')` 看工具有哪些、需要填什么参数；目录大时可传 `{ query: 'search' }` 筛选或传 `nextCursor` 翻页）。宿主从**目标节点** SQLite 的 `mcp_servers` 表读出已启用服务（**同时包含全集群共享与该节点本地私有的 MCP 服务**），这一步根本不用连远端 MCP 服务端。
+拿一次实际的联网搜索来说。用户问了 SQLite 3.50.0 的发布日期和两个新函数的名字。模型手里仍是那两把外层工具，它先调 `codemode`，在脚本里用 `await cluster.nodes()` 找到合适节点，再用 `const node = cluster.node(target)` 取出节点句柄，调用 `await node.mcp.servers()` 列出可用服务（返回 `[{ id, name, description, shared }]`，或者直接用 `await node.mcp.tools('exa')` 看工具有哪些、需要填什么参数；目录大时可传 `{ query: 'search' }` 筛选或传 `nextCursor` 翻页）。宿主从**目标节点** SQLite 的 `mcp_servers` 表读出已启用服务（**同时包含全集群共享与该节点本地私有的 MCP 服务**），这一步根本不用连远端 MCP 服务端。
 
 Exa 的 `web_search_exa` 要求脚本用 `query` 写想找什么，用 `objective` 写希望从结果里核实什么。摸清参数后，模型在脚本里直接调用：
 
@@ -72,7 +72,7 @@ Exa 返回的第一条就是 SQLite 官方发布说明，模型据此答出 2025
 ### 1. 八个节点 MCP 接口与翻页保护
 
 节点句柄上的 `node.mcp` 对象不止能调工具，覆盖 MCP 三大原语的全部 8 个方法（[src/mcp/capabilities.rs](../src/mcp/capabilities.rs)）：
-- `node.mcp.servers()`、`node.mcp.tools(server, { query?, cursor? })`、`node.mcp.call(server, tool, args?)`
+- `node.mcp.servers()`（返回 `[{ id, name, description, shared }]`）、`node.mcp.tools(server, { query?, cursor? })`、`node.mcp.call(server, tool, args?)`
 - `node.mcp.resources(server, { cursor? })`、`node.mcp.resourceTemplates(server, { cursor? })`、`node.mcp.readResource(server, uri)`
 - `node.mcp.prompts(server, { cursor? })`、`node.mcp.getPrompt(server, name, args?)`（参数值要求全是字符串）
 
@@ -82,7 +82,7 @@ Exa 返回的第一条就是 SQLite 官方发布说明，模型据此答出 2025
 
 当远端返回图片、音频、视频或二进制资源时，宿主先拦截掉 MyGo 暂不支持的 `input_required` 和服务端后台 `task` 扩展（`resultType` 必须是缺省或 `"complete"`）。然后把响应里所有解码出来的 Base64 字节紧凑拼成一整块连续缓冲区 **`BinaryData`**，再通过 `bootstrap.js` 里的 `mcpResult` 精准地只把受信任内容槽位里的 `[start, end]` 偏移量替换成 `bytes.subarray(start, end)`（`structuredContent` 和 `resource_link` 绝不篡改）。
 
-- 具体合法的 `image/*`、`audio/*`、`video/*` 块会变成跟第 4 篇完全同款的块，脚本可以直接 `return` 或 `emitEvent` 喂给多模态模型；
+- 具体合法的 `image/*`、`audio/*`、`video/*` 块会变成跟第 4 篇完全同款的块，脚本可以直接 `return` 或通过 `session.emit` 喂给多模态模型；
 - 其余 MIME 类型（如 PDF 或 `application/octet-stream`）变成 **`{ type: 'blob', mime_type, data: Uint8Array }`**，供脚本就地分析或用 `node.fs.write` 落盘，禁止直接扔进模型输出；
 - 整套解码受限于 **16 MiB** 线协议总长（`WIRE_LIMIT`）、**2 MiB** 元数据 JSON 壳（`BYTE_LIMIT`）、单块 **50 MiB** 与单次回复 **52 MiB** 预算。
 

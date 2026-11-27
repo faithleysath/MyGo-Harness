@@ -63,7 +63,7 @@ MyGo-Bot 把会话引擎拆得非常干净：**先把账目和排队分开，再
 一旦点火成功（本机进入 `running`），Worker 会一轮接一轮跑下去，直到活干完为止。每一趟的具体动作如下：
 
 1. **收信并开单**：Worker 通过 `write_for_run` 组提交事务把门外有效的排队消息接上 `active_head`，并在 `llm_calls` 经 [src/calls.rs](../src/calls.rs) 开出一张 `in_flight` 调用单，同时**钉死本轮的上下文终点与分支头 `input_head`**（若运行中途远端同步切走了分支，[src/cluster/sync.rs](../src/cluster/sync.rs) 里的 `abort_active_session_worker` 会立刻拦停旧 Worker）。
-2. **流式问模型**：拿着截至 `input_end_position` 的 `active_context` 和 6 个内置 `codemode*` 工具定义，向 `{base_url}/responses` 发流式请求（`stream: true, store: false`）。
+2. **流式问模型**：拿着截至 `input_end_position` 的 `active_context` 和 2 个内置工具定义（`codemode` 与 `codemode_wait`），向 `{base_url}/responses` 发流式请求（`stream: true, store: false`）。
 3. **边读流边派工具**：响应 SSE 飞回来时，一边推实时打字机流，一边盯着完整输出项——一旦收齐 `function_call`，不等整段话说完、也不等别的工具完，立刻写入流水账并异步 `spawn` 出去跑。
 4. **无工具顺手合写优化**：如果这一轮没派任何工具，收到最后一条回答时若缓冲里已经躺着 `response.completed`，就把写回复、登记 `turn_settled`、结清 `llm_calls` 账单和切回 `idle`（或暂停）合并进同一次 SQLite 提交，白省一趟刷盘。
 5. **工具收尾归档**：模型流和本批所有工具都交卷后，记账员严格按发起调用时的顺序，把 `(function_call, function_call_output)` 成对追加进 `context_nodes` 与 `active_context`。
