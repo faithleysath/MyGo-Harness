@@ -346,11 +346,9 @@ unsafe extern "system" fn window_proc(
     match msg {
         TRAY_MESSAGE if lparam as u32 == WM_RBUTTONUP => {
             TRAY_EVENTS.fetch_or(1, Ordering::Release);
-            return 0;
         }
         TRAY_MESSAGE if lparam as u32 == WM_LBUTTONDBLCLK => {
             TRAY_EVENTS.fetch_or(2, Ordering::Release);
-            return 0;
         }
         WORK_MESSAGE => {
             WORK_READY.store(true, Ordering::Release);
@@ -360,9 +358,12 @@ unsafe extern "system" fn window_proc(
             unsafe { PostQuitMessage(0) };
             return 0;
         }
-        _ => {}
+        _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    // GetMessageW can dispatch a sent tray callback and keep waiting. A posted
+    // message makes it return so the outer loop can handle the pending click.
+    unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
+    0
 }
 
 /// Notify an existing user-session launcher after the installed executable is published.
