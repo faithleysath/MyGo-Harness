@@ -3,14 +3,13 @@ use std::{
     io,
     mem::size_of,
     os::windows::process::CommandExt,
-    process::{Command, ExitCode},
+    process::{Command, ExitCode, Stdio},
     ptr::{null, null_mut},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
-    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -18,7 +17,7 @@ use windows_sys::Win32::{
         WPARAM,
     },
     System::{
-        Console::GetConsoleWindow,
+        Console::{FreeConsole, GetConsoleWindow},
         LibraryLoader::GetModuleHandleW,
         Threading::{CREATE_NO_WINDOW, CreateMutexW},
     },
@@ -32,9 +31,9 @@ use windows_sys::Win32::{
             DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, LoadIconW,
             MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
             MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-            SW_HIDE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD,
-            TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY,
-            WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+            SW_SHOWNORMAL, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+            TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL,
+            WM_RBUTTONUP, WNDCLASSW,
         },
     },
 };
@@ -45,14 +44,11 @@ const UPDATE_MESSAGE: &str = "MyGOHarness.Launcher.BinaryUpdated";
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const WORK_MESSAGE: u32 = WM_APP + 2;
 const OPEN: usize = 1;
-const INSTALL_SERVICE: usize = 2;
-const REMOVE_SERVICE: usize = 3;
-const START_SERVICE: usize = 4;
-const STOP_SERVICE: usize = 5;
-const INSTALL_LAUNCHER: usize = 6;
-const REMOVE_LAUNCHER: usize = 7;
-const UPDATE: usize = 8;
-const EXIT: usize = 9;
+const UPDATE: usize = 2;
+const START_SERVICE: usize = 3;
+const STOP_SERVICE: usize = 4;
+const EXIT: usize = 5;
+const UNINSTALL: usize = 6;
 
 static UPDATE_MESSAGE_ID: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_MESSAGE_ID: AtomicU32 = AtomicU32::new(0);
@@ -66,7 +62,7 @@ type WorkResult = io::Result<Option<&'static str>>;
 struct State {
     icon: NOTIFYICONDATAW,
     result: Arc<Mutex<Option<WorkResult>>>,
-    busy: bool,
+    work: Option<usize>,
     restart: bool,
     exit_requested: bool,
 }
@@ -109,7 +105,8 @@ fn service_action(action: service::Action) -> io::Result<()> {
 }
 
 fn open_webui() -> io::Result<()> {
-    let (address, token) = service::runtime(install::Scope::User)?;
+    let info = service::runtime(install::Scope::User)?;
+    let (address, token) = (info.listen, info.token);
     if !address.ip().is_loopback() || token.is_empty() {
         return Err(io::Error::other(
             "The service did not provide a valid local address and token.",
@@ -135,50 +132,18 @@ fn open_webui() -> io::Result<()> {
     Ok(())
 }
 
-fn wait_and_open() -> io::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        match service::runtime(install::Scope::User) {
-            Ok(_) => return open_webui(),
-            Err(err) if Instant::now() >= deadline => return Err(err),
-            Err(_) => thread::sleep(Duration::from_millis(250)),
-        }
-    }
-}
-
-fn bootstrap() -> WorkResult {
-    let scope = install::Scope::User;
-    if install::launcher_installed()? || service::is_running(scope)? {
-        return Ok(None);
-    }
-    install::install(scope)?;
-    if !service::is_installed(scope)? {
-        service_action(service::Action::Install)?;
-    }
-    if !service::is_running(scope)? {
-        service_action(service::Action::Start)?;
-    }
-    wait_and_open()?;
-    Ok(None)
-}
-
 fn perform(action: usize) -> WorkResult {
     let scope = install::Scope::User;
     match action {
-        0 => bootstrap(),
+        0 => {
+            if service::bootstrap_launcher(scope)? {
+                open_webui()?;
+            }
+            Ok(None)
+        }
         OPEN => {
             open_webui()?;
             Ok(None)
-        }
-        INSTALL_SERVICE => {
-            service_action(service::Action::Install)?;
-            Ok(Some("Service installed."))
-        }
-        REMOVE_SERVICE => {
-            service_action(service::Action::Uninstall {
-                remove_binary: false,
-            })?;
-            Ok(Some("Service removed."))
         }
         START_SERVICE => {
             service_action(service::Action::Start)?;
@@ -188,13 +153,11 @@ fn perform(action: usize) -> WorkResult {
             service_action(service::Action::Stop)?;
             Ok(Some("Service stopped."))
         }
-        INSTALL_LAUNCHER => {
-            install::install(scope)?;
-            Ok(Some("Launcher installed."))
-        }
-        REMOVE_LAUNCHER => {
-            install::remove_launcher(scope)?;
-            Ok(Some("Launcher removed."))
+        UNINSTALL => {
+            service_action(service::Action::Uninstall {
+                remove_binary: true,
+            })?;
+            Ok(None)
         }
         UPDATE => {
             if update::run(scope, None, None)? {
@@ -208,10 +171,10 @@ fn perform(action: usize) -> WorkResult {
 }
 
 fn start_work(hwnd: HWND, state: &mut State, action: usize) {
-    if state.busy {
+    if state.work.is_some() {
         return;
     }
-    state.busy = true;
+    state.work = Some(action);
     let result = Arc::clone(&state.result);
     let hwnd = hwnd as usize;
     thread::spawn(move || {
@@ -239,72 +202,62 @@ fn menu_item(
 
 fn show_menu(hwnd: HWND, state: &mut State) {
     let scope = install::Scope::User;
-    let installed = service::is_installed(scope).ok();
-    let (running, status) = if state.busy {
-        (None, "Working…".to_owned())
-    } else {
-        match service::runtime(scope) {
-            Ok((addr, _)) => (Some(true), format!("Service running — {addr}")),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                let status = match installed {
-                    Some(true) => "Service stopped",
-                    Some(false) => "Service not installed",
-                    None => "Service status unavailable",
-                };
-                (Some(false), status.to_owned())
+    let idle = state.work.is_none();
+    let runtime = service::runtime(scope);
+    let (running, status) = match &runtime {
+        Ok(_) => (Some(true), "Service running"),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            match service::is_installed(scope) {
+                Ok(true) => (Some(false), "Service stopped"),
+                Ok(false) => (None, "Service not installed"),
+                Err(_) => (None, "Service unavailable"),
             }
-            Err(_) => (None, "Service status unavailable".to_owned()),
         }
+        Err(_) => (None, "Service unavailable"),
     };
-    let launcher_installed = install::launcher_installed().ok();
+    let info = runtime.as_ref().ok();
+    let address = info.map_or_else(|| "—".to_owned(), |info| info.listen.to_string());
+    // Build metadata is available via --version; keep the release labels compact here.
+    fn release(version: &str) -> &str {
+        version
+            .split_once('+')
+            .map_or(version, |(release, _)| release)
+    }
+    let tray = release(crate::VERSION);
+    let service = info.map_or("—", |info| info.version.as_deref().map_or("?", release));
+    let version = if service == tray {
+        format!("Service / Tray  {tray}")
+    } else {
+        format!("Service {service} · Tray {tray}")
+    };
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
             return;
         }
-        menu_item(menu, 0, &status, false);
+        menu_item(menu, 0, status, false);
+        menu_item(menu, 0, &format!("Listen  {address}"), false);
+        menu_item(menu, 0, &version, false);
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        menu_item(menu, OPEN, "Open WebUI", running == Some(true));
-        menu_item(
-            menu,
-            INSTALL_SERVICE,
-            "Install service",
-            installed == Some(false) && !state.busy,
-        );
-        menu_item(
-            menu,
-            REMOVE_SERVICE,
-            "Uninstall service",
-            installed == Some(true) && !state.busy,
-        );
-        menu_item(
-            menu,
-            START_SERVICE,
-            "Start service",
-            installed == Some(true) && running == Some(false),
-        );
-        menu_item(menu, STOP_SERVICE, "Stop service", running == Some(true));
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        menu_item(
-            menu,
-            INSTALL_LAUNCHER,
-            "Install launcher",
-            launcher_installed == Some(false) && !state.busy,
-        );
-        menu_item(
-            menu,
-            REMOVE_LAUNCHER,
-            "Uninstall launcher",
-            launcher_installed == Some(true) && !state.busy,
-        );
-        menu_item(menu, UPDATE, "Check for updates", !state.busy);
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        menu_item(menu, UPDATE, "Check for updates", idle);
+        if running == Some(true) {
+            menu_item(menu, STOP_SERVICE, "Stop service", idle);
+        } else {
+            menu_item(
+                menu,
+                START_SERVICE,
+                "Start service",
+                idle && running == Some(false),
+            );
+        }
         menu_item(menu, EXIT, "Exit tray", true);
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        menu_item(menu, UNINSTALL, "Uninstall MyGo Harness", idle);
         let mut point = POINT::default();
         GetCursorPos(&mut point);
         SetForegroundWindow(hwnd);
@@ -387,10 +340,19 @@ pub fn run() -> io::Result<()> {
 
 fn run_inner() -> io::Result<()> {
     unsafe {
-        let console = GetConsoleWindow();
-        if !console.is_null() {
-            ShowWindow(console, SW_HIDE);
+        if !GetConsoleWindow().is_null() {
+            // Windows Terminal owns the visible tab. Let the console process exit
+            // and show tray dialogs from a process with no console attached.
+            FreeConsole();
+            Command::new(std::env::current_exe()?)
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            return Ok(());
         }
+        install::cleanup_old();
         let mutex = CreateMutexW(null(), 0, wide(MUTEX).as_ptr());
         if mutex.is_null() {
             return Err(io::Error::last_os_error());
@@ -458,7 +420,7 @@ fn run_inner() -> io::Result<()> {
         let mut state = Box::new(State {
             icon: icon_data,
             result: Arc::new(Mutex::new(None)),
-            busy: false,
+            work: None,
             restart: false,
             exit_requested: false,
         });
@@ -486,15 +448,16 @@ fn run_inner() -> io::Result<()> {
                     .unwrap_or_else(|e| e.into_inner())
                     .take();
                 if let Some(completed) = completed {
-                    state.busy = false;
+                    let action = state.work.take();
                     match completed {
+                        Ok(_) if action == Some(UNINSTALL) => state.exit_requested = true,
                         Ok(Some(text)) if !state.exit_requested => message(text, false),
                         Ok(_) => {}
                         Err(err) => message(&err.to_string(), true),
                     }
                 }
             }
-            if (state.restart || state.exit_requested) && !state.busy {
+            if (state.restart || state.exit_requested) && state.work.is_none() {
                 break Ok(());
             }
             let tray = TRAY_EVENTS.swap(0, Ordering::Acquire);

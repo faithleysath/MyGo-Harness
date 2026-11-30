@@ -158,11 +158,11 @@ fn settings(
     }
     #[cfg(windows)]
     if managed && service::is_running(scope)? {
-        let (listen, token) = service::runtime(scope)?;
+        let info = service::runtime(scope)?;
         return runtime.block_on(live_settings(
             reqwest::Client::builder(),
-            format!("http://{listen}"),
-            Some(token),
+            format!("http://{}", info.listen),
+            Some(info.token),
         ));
     }
     if !path.try_exists()? {

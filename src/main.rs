@@ -413,9 +413,12 @@ impl DaemonOptions {
 }
 
 fn main() -> ExitCode {
+    let command = parse();
     #[cfg(windows)]
-    install::cleanup_old();
-    let options = match parse() {
+    if !matches!(command, Ok(Cli::Launcher)) {
+        install::cleanup_old();
+    }
+    let options = match command {
         Ok(Cli::Run(options)) => options,
         Ok(Cli::Exit(code)) => return code,
         #[cfg(windows)]

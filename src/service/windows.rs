@@ -70,10 +70,11 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 const IPC_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Serialize, Deserialize)]
-struct RuntimeInfo {
+pub(crate) struct RuntimeInfo {
     pid: u32,
-    listen: SocketAddr,
-    token: String,
+    pub(crate) listen: SocketAddr,
+    pub(crate) token: String,
+    pub(crate) version: Option<String>,
 }
 
 fn current_user_sid() -> io::Result<String> {
@@ -213,6 +214,7 @@ pub fn publish_runtime(
         pid: std::process::id(),
         listen,
         token: token.to_string(),
+        version: Some(crate::VERSION.to_owned()),
     });
     let limit = Arc::new(Semaphore::new(8));
     tokio::spawn(async move {
@@ -469,9 +471,8 @@ fn request(scope: Scope, stop: bool) -> io::Result<(RuntimeInfo, OwnedHandle)> {
         .map_err(|_| io::Error::other("service IPC thread failed"))?
 }
 
-pub fn runtime(scope: Scope) -> io::Result<(SocketAddr, String)> {
-    let (info, _) = request(scope, false)?;
-    Ok((info.listen, info.token))
+pub(crate) fn runtime(scope: Scope) -> io::Result<RuntimeInfo> {
+    request(scope, false).map(|(info, _)| info)
 }
 
 pub fn is_running(scope: Scope) -> io::Result<bool> {
@@ -735,10 +736,32 @@ fn logs(scope: Scope, lines: NonZeroUsize, follow: bool) -> io::Result<ExitCode>
     Ok(ExitCode::SUCCESS)
 }
 
+/// Repair pre-existing launcher-only and service-only installations on tray startup.
+pub(crate) fn bootstrap_launcher(scope: Scope) -> io::Result<bool> {
+    let _lock = install::service_lock(scope)?;
+    let registered = is_installed(scope)?;
+    let launcher = install::launcher_installed()?;
+    let binary = scope.binary()?.try_exists()?;
+    if launcher && binary && registered && script_path(scope)?.try_exists()? {
+        return Ok(false);
+    }
+    if !launcher || !binary {
+        install::install_launcher_locked(scope, !registered)?;
+    }
+    register(scope)?;
+    start(scope)?;
+    Ok(true)
+}
+
 pub fn run(scope: Scope, action: Action) -> io::Result<ExitCode> {
     scope.check()?;
     match action {
-        Action::InstallBinary => install::install(scope)?,
+        Action::InstallBinary => {
+            let _lock = install::service_lock(scope)?;
+            is_installed(scope)?;
+            install::install_launcher_locked(scope, true)?;
+            register(scope)?;
+        }
         Action::Install => {
             let _lock = install::service_lock(scope)?;
             register(scope)?;

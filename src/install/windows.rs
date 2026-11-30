@@ -626,9 +626,8 @@ pub(crate) fn ensure_binary(scope: Scope) -> io::Result<()> {
     Ok(())
 }
 
-pub fn install(scope: Scope) -> io::Result<()> {
+pub(crate) fn install_launcher_locked(scope: Scope, replace_binary: bool) -> io::Result<()> {
     scope.check()?;
-    let _lock = service_lock(scope)?;
     let already_installed = launcher_installed()?;
     let paths = shortcut_paths()?;
     if !already_installed {
@@ -641,8 +640,10 @@ pub fn install(scope: Scope) -> io::Result<()> {
             }
         }
     }
-    ensure_binary(scope)?;
     let binary = scope.binary()?;
+    if replace_binary || !binary.try_exists()? {
+        ensure_binary(scope)?;
+    }
     let mut path_added = false;
     let result: io::Result<()> = (|| {
         for path in &paths {
@@ -774,12 +775,6 @@ pub(crate) fn remove_binary(scope: Scope) -> io::Result<()> {
     // The helper owns deletion of the renamed executable after all images close.
     tombstone.disable_cleanup(true);
     Ok(())
-}
-
-pub fn remove_launcher(scope: Scope) -> io::Result<()> {
-    scope.check()?;
-    let _lock = service_lock(scope)?;
-    remove_launcher_locked(scope)
 }
 
 pub(crate) fn remove_launcher_locked(scope: Scope) -> io::Result<()> {
