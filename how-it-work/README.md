@@ -1,6 +1,6 @@
-# How MyGo-Bot Works
+# How MyGO Harness Works
 
-MyGo-Bot 是一个用 Rust（`1.100.0`，edition 2024）编写的极简常驻 Agent 运行框架。单机开机即自成 1 节点私有集群（按需绑定 `iroh` QUIC），连上同伴后基于半格律 CRDT 与上下文 DAG 无冲突同步数据，并支持跨节点能力调度与控制/执行面分离。
+MyGO Harness 是一个用 Rust（`1.100.0`，edition 2024）编写的极简常驻 Agent 运行框架。单机开机即自成 1 节点私有集群（按需绑定 `iroh` QUIC），连上同伴后基于半格律 CRDT 与上下文 DAG 无冲突同步数据，并支持跨节点能力调度与控制/执行面分离。
 
 剥到骨子里，整套架构只靠三根柱子撑住全部复杂度：
 
@@ -29,7 +29,7 @@ flowchart TB
         ApiLayer -->|"容量 64 通道（顺手拼车 <= 32 笔）"| Sqlite["sqlite 专用线程（WAL + 独占锁）"]
         ApiLayer --> Agent["Agent 循环 Worker（按会话跟踪）"]
         Agent <--> Sqlite
-        Agent -->|"POST /responses（流式 SSE）"| Upstream["上游大模型（OpenAI Responses API）"]
+        Agent -->|"流式 SSE（Responses / Chat / Messages）"| Upstream["上游大模型（OpenAI Responses / Chat Completions / Anthropic Messages）"]
     end
 
     ApiLayer <-->|"集群控制 / 远端执行与 SSE 中继"| Cluster["iroh QUIC 私有集群（按需绑定：mygo/cluster/1 同步、mygo/cap/1 能力转发、mygo/exec/1 占有 Gossip、多跳探测与 SSE 中继、mygo/join/1 入群准入）"]
@@ -58,13 +58,13 @@ flowchart TB
 | :--- | :--- | :--- | :--- |
 | 第 1 篇 | [核心抽象与 Agent 循环](01-agent-loop.md) | 对话怎么存、怎么推着走、怎么安全停和崩后收残局 | `items`、`context_nodes` DAG 与 `active_context` 投影、投信与点火分离、`step`、`steer`、`pending_inputs` 与 `turn_settled`、双轨状态拆分、叶节点分支切换、软/硬暂停、重试、优雅退出、按 `input_head` 归属恢复 |
 | 第 2 篇 | [底层底座：单记账员、合批落盘、流式读写与防重](02-storage-and-concurrency.md) | 只有一个记账员，为什么多人并发投信、翻账、删会话不堵不乱 | 单线程运行时 + 独占 `sqlite` 线程、容量 64 通道、32 笔顺手拼车与 `savepoint`、运行世代核验、`JsonRows` 不可变快照分页 + `X-History-View`、`Idempotency-Key` 规范等价类、`v1` 无跨表外键防重、规范墓碑删会话 |
-| 第 3 篇 | [模型目录、多模态附件与精确计费](03-catalog-media-and-billing.md) | 怎么管多家模型、按需同步大文件媒体、不差一厘钱地算账 | 供应商/模型目录与软归档、原子 `endpoint_ts`、四道校验铁门、显式选模、50 MiB 有界流式附件（上传配额、256 KiB 分块拉取、`blob_open` 实时 Base64 展开）、`llm_calls` 与 `cost_nano_usd` 结算 |
+| 第 3 篇 | [模型目录、多模态附件与精确计费](03-catalog-media-and-billing.md) | 怎么管多家模型、按需同步大文件媒体、不差一厘钱地算账 | 三协议供应商与 `models.dev` 在线预设/拉取、独立 `protocol_ts` / `max_output_ts`、四道校验铁门、50 MiB 有界流式附件、双口径缓存与 `cost_nano_usd` 结算 |
 | 第 4 篇 | [Codemode 上篇：最小完备原语、独立车间与宿主能力](04-codemode-sandbox.md) | 怎么让模型写 JS 安全干重活，既不冻住主线程也不留孤儿进程 | JS 工人池与 QuickJS 隔离、`cluster`/`session`/`task` 冻结命名空间、Web 标准全局（`TextEncoder`/`TextDecoder`、`URL`/`URLSearchParams`、`atob`/`btoa`）、跨节点流句柄与背压、`fs`（字节切片与 `realpath`）/`http`（可选重定向）/`proc.exec`（进程笼与 1 MiB 首尾保留）、`node.mygo.request`、256 KiB 文本 / 52 MiB 媒体双预算与 `savepoint` 落盘 |
 | 第 5 篇 | [Codemode 下篇：前后台分流、原地等信、实时透视与租期恢复](05-codemode-lifecycle.md) | 脚本跑久了怎么办、没跑完怎么不轮询等信、怎么查进度和防死循环 | 两把外层工具与沙箱内 `task.*`、前后台双轨配额与前台应急预留、90 秒后台欠条、`codemode_event` 与 `wake`、门外双信箱分叉、`codemode_wait` 唤醒弦与 `trigger_code` 探针、`LiveState` 指纹去重、2 小时租期与 `invalidated_warnings`、3 秒等遗言 |
 | 第 6 篇 | [外部工具扩展：MCP 协议、双传输与 OAuth 2.1](06-mcp-and-oauth.md) | 脚本怎么连外部工具，怎么防泄密、防 SSRF、并发和跨节点刷新不丢令牌 | 按会话懒连接池、Streamable HTTP 两阶段握手、Stdio 两槽预占、`BinaryData` 打包、错误脱敏与未知结果语义、诊断体检、OAuth 2.1 全链路、`EpochLwwAction` 纪元时间戳、`shared` 开关与跨节点刷新协调 |
 | 第 7 篇 | [实时流、HTTP API、内置文档与 WebUI](07-realtime-api-and-webui.md) | 打字机实时流怎么不错不漏、前端怎么同步状态、接口怎么暴露 | 两级 SSE（持久 64 + 临时 256）与 `NEXT_SEQ` 定序、`ALPN mygo/exec/1` 跨节点中继、37 路径 / 53 操作接口全景、三条路由面、Scalar 文档、gzip 内嵌 Preact WebUI、`knownView` 防混页状态机 |
 | 第 8 篇 | [私有集群：无冲突同步与连通图 Gossip 协作](08-cluster-sync-and-execution.md) | 多台设备组群后，数据怎么自动合流不打架，同一连通网内怎么防撞车、断网孤岛又如何自由运行 | 单机按需绑定 QUIC、`mygo/join/1` 入群与 `leave` 退群、PEX 采样与地址变更监听、半格律 CRDT（HLC LWW + 因果向量 + `pruned_context_nodes` + 256 KiB 分块）、三档 21 张表、直接 Fork 与分支剪除、路径向量 Gossip 占有、递减预算 `CheckOccupancy` + `RelaySessionSync` |
-| 第 9 篇 | [部署运维与瘦身发布](09-deployment-testing-and-tooling.md) | 怎么打包上线、注册系统服务和极限瘦身发布 | 启动握手管道、Token 保密、Unix Socket、`install` 与 `launchd`/`systemd`、版本与 UPX/DMG 瘦身 |
+| 第 9 篇 | [部署运维与瘦身发布](09-deployment-testing-and-tooling.md) | 怎么跨平台安装、自更新、托管服务与自动发版 | 启动握手管道、Token 保密、三平台 CLI 与 `mygo update`（`BLAKE3SUMS`）、Windows 一体化托盘启动器、`install.sh`、GitHub Actions 多平台 UPX/DMG 瘦身发布 |
 
 ---
 

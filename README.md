@@ -1,62 +1,104 @@
-# MyGo-Bot
-
-这是一个用 Rust 编写的极简常驻 Agent 运行框架。开箱是一个带有内嵌 WebUI、OpenAPI 文档、SQLite 只增账本与 QuickJS 工具沙箱的单进程服务；多台机器用邀请码组群后，能自动通过 `iroh` QUIC 同步状态、跨节点调度能力并实现控制面与执行面分离。
-
----
-
-## 快速上手（3 步跑起来）
-
-1. **启动服务**：
-   - 临时试跑：`mygo daemon`（后台运行，当前目录下生成 `mygo.sqlite3` 与 `./mygo.log`）或 `mygo daemon --foreground`（前台直接看日志）；
-   - 安装成开机自启服务（macOS / Linux）：
-     ```bash
-     mygo install
-     mygo service install
-     mygo service start
-     ```
-2. **获取地址与 Token**：默认监听 `127.0.0.1:26946`（端口被占会顺延）。执行 `mygo service status` 可看当前监听地址与自动生成的一次性 Bearer Token（未传 `--token` 时不会落盘）。
-3. **打开网页开聊**：浏览器访问 `http://127.0.0.1:26946/` 输入 Token（或走免密 Unix Socket），先在左下角 **Models** 添加一个兼容 OpenAI Responses API 的供应商和模型，即可新建会话开始对话；回环地址下访问 `http://127.0.0.1:26946/docs` 可直接浏览交互式 API 文档。
-
----
-
-## 常用命令行与可选参数
-
-- 服务维护：`mygo service status | stop | restart | logs [-n 行数] [-f] | uninstall`（系统级管理与卸载加 `--system`；`mygo uninstall` 一并卸载二进制）。
-- `mygo daemon` 常用选项：
-  - `--foreground`：前台运行，日志打到 `stderr`；
-  - `--listen <IP:PORT>`：固定 HTTP/SSE 监听地址（端口填 `0` 自动分配）；
-  - `--token <TOKEN>`：指定 TCP 访问密码（Bearer Token）；
-  - `--js-threads <COUNT>`：设置 JS 沙箱工人线程数（默认按 CPU 核数最多 4 条）；
-  - `--unix-socket <PATH>` / `--no-unix-socket`：自定义或禁用免 Token 本地 Unix Socket（仅 Unix）。
-- **私有集群参数（默认全部可省略）**：
-  - 单机默认**按需延迟绑定** QUIC 端点——平时不开额外 UDP 端口，直到在 WebUI / API 生成邀请码或加入集群才启动；
-  - `--cluster-local`：禁用公共中继与 DNS 发现，仅走局域网或本机直连；
-  - `--cluster-bind <IP:PORT>`：显式固定 `iroh` QUIC 集群 UDP 端口。
+<div align="center">
+  <img src="assets/logo.svg" alt="MyGO Harness Logo" width="84" height="84" />
+  <h1>MyGO Harness</h1>
+  <p>
+    <strong>A minimal, single-binary Rust AI agent harness with an embedded WebUI, QuickJS codemode sandbox, and zero-config P2P multi-node clustering.</strong>
+  </p>
+  <p>
+    <a href="https://github.com/faithleysath/mygo-harness/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/faithleysath/mygo-harness/ci.yml?branch=main&style=flat&label=CI" alt="CI" /></a>
+    <a href="https://github.com/faithleysath/mygo-harness/releases"><img src="https://img.shields.io/github/v/release/faithleysath/mygo-harness?include_prereleases&style=flat&color=4d6bfe" alt="Release" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat" alt="License" /></a>
+    <img src="https://img.shields.io/badge/rust-1.100.0-orange?style=flat&logo=rust&logoColor=white" alt="Rust 1.100.0" />
+    <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey?style=flat" alt="Platforms" />
+  </p>
+  <p>
+    <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+    &nbsp;&nbsp;|&nbsp;&nbsp;
+    <a href="#quick-start">Quick Start</a> · <a href="#highlights">Highlights</a> · <a href="#cli-reference">CLI</a> · <a href="#architecture">Architecture</a>
+  </p>
+</div>
 
 ---
 
-## 工作原理文档（How MyGo-Bot Works）
+**MyGO Harness** ships as a single, self-contained Rust executable—no Node, Python, or Docker required. Run it on one machine or link your Mac, NAS, and cloud VPS into a private peer-to-peer cluster with an invite code. Ask a question in the embedded WebUI and the agent writes async JavaScript inside a QuickJS sandbox to orchestrate files, processes, HTTP, and MCP tools across nodes—and keeps working in the background even after you close the browser.
 
-想深入了解内部状态机、单线程 SQLite 合批记账、QuickJS 原语、MCP OAuth 与无冲突集群设计，请从 [架构文档总览](how-it-work/README.md) 开始读（共 9 篇，由浅入深）：
+## Highlights
 
-1. [01 · 核心抽象与 Agent 循环](how-it-work/01-agent-loop.md)
-2. [02 · 底层底座：单记账员、合批落盘、流式读写与防重](how-it-work/02-storage-and-concurrency.md)
-3. [03 · 模型目录、多模态附件与精确计费](how-it-work/03-catalog-media-and-billing.md)
-4. [04 · Codemode 上篇：最小完备原语、独立车间与宿主能力](how-it-work/04-codemode-sandbox.md)
-5. [05 · Codemode 下篇：前后台分流、原地等信、实时透视与租期恢复](how-it-work/05-codemode-lifecycle.md)
-6. [06 · 外部工具扩展：MCP 协议、双传输与 OAuth 2.1](how-it-work/06-mcp-and-oauth.md)
-7. [07 · 实时流、HTTP API、内置文档与 WebUI](how-it-work/07-realtime-api-and-webui.md)
-8. [08 · 私有集群：无冲突同步与连通图 Gossip 协作](how-it-work/08-cluster-sync-and-execution.md)
-9. [09 · 部署运维与瘦身发布](how-it-work/09-deployment-testing-and-tooling.md)
+- **Single Binary, Low Footprint**: Pure Rust daemon with an embedded Preact WebUI (~60 KB gzipped), interactive OpenAPI docs (`/docs`), and a single-writer append-only SQLite ledger.
+- **Minimal 2-Tool `codemode` Harness**: Exposes only `codemode` and `codemode_wait` to the model. Multi-step file, process, HTTP, and MCP workflows—including direct cross-node streaming—run in one script without wasting round-trip tokens.
+- **Zero-Config Private P2P Cluster**: Peer nodes connect over `iroh` QUIC with invite codes, converge conflict-free via semilattice CRDTs and a context DAG, and separate control from execution without a master node or quorum.
+- **Multi-Protocol Models & Visual Pricing**: Native support for **OpenAI Responses**, **OpenAI Chat Completions**, and **Anthropic Messages**; online provider presets and pricing via [`models.dev`](https://models.dev/), one-click remote `/models` discovery, a visual PriceBook editor, and exact integer nano-USD billing.
+- **First-Class MCP Support**: Both `stdio` and `streamable-http` transports with OAuth 2.1, scoped per-node or shared across the cluster.
 
 ---
 
-## 主要技术栈
+## Quick Start
 
-- Rust 1.100.0（`axum` 提供 HTTP/SSE、`reqwest` 对接 OpenAI Responses API、`rquickjs` 驱动 JS 车间）
-- 私有 P2P 集群（`iroh` QUIC `mygo/{cluster,exec,cap,join}/1`、半格律 CRDT 与上下文 DAG、BLAKE3 鉴权与分块校验）
-- SQLite（`rusqlite`，独占记账与全链路流式读写）与零膨胀 Preact WebUI
+### macOS & Linux
 
-## 许可证
+Install the binary and start the background service in one line:
 
-MIT
+```sh
+curl -fsSL https://raw.githubusercontent.com/faithleysath/mygo-harness/main/install.sh | sh
+```
+
+Once installed, manage everything directly with `mygo` (no need to re-run the install script):
+
+```sh
+mygo service status   # show WebUI URL and one-time Bearer token
+mygo update           # verify BLAKE3 checksum and self-update in place
+mygo uninstall        # remove the service and executable
+```
+
+### Windows
+
+Download `mygo-x86_64-pc-windows-msvc.exe` from [GitHub Releases](https://github.com/faithleysath/mygo-harness/releases) and **double-click it**:
+
+- On first launch, the built-in tray launcher installs `mygo.exe` to your user directory, adds it to `PATH`, creates shortcuts, starts the background service, and **automatically opens the WebUI signed in**.
+- Afterward, control the service, check for updates, or open the WebUI anytime from the system tray menu—or use the exact same `mygo` CLI in PowerShell / Terminal.
+
+### Quick Trial (No Service Install)
+
+```sh
+mygo daemon               # run in background (writes ./mygo.sqlite3 and ./mygo.log)
+mygo daemon --foreground  # run attached to terminal and log to stderr
+```
+
+Default listen address is `127.0.0.1:26946` (auto-increments if busy). Open the WebUI, pick a provider preset in **Settings → Models**, paste your API key, fetch models, and start chatting. Interactive API docs are available at `http://127.0.0.1:26946/docs`.
+
+---
+
+## CLI Reference
+
+| Command | Description |
+| --- | --- |
+| `mygo daemon [OPTIONS]` | Run the HTTP/SSE server (`--foreground`, `--listen <IP:PORT>`, `--token <TOKEN>`, `--js-threads <N>`, `--cluster-local`, `--cluster-bind <IP:PORT>`, Unix `--unix-socket` / `--no-unix-socket`) |
+| `mygo install [--system]` | Install the `mygo` executable (user scope by default) |
+| `mygo uninstall [--system]` | Unregister the service and remove the executable |
+| `mygo service [--system] <ACTION>` | Manage the background service: `install`, `start`, `stop`, `status`, `restart`, `logs [-n N] [-f]`, `uninstall` |
+| `mygo update [--system]` | Check for updates, verify `BLAKE3SUMS`, atomically replace `mygo`, and restart the running service (`--channel stable\|prerelease`, `--source <REPO_OR_URL>`) |
+
+---
+
+## Architecture
+
+Deep-dive documentation covering the state machine, batched SQLite ledger, QuickJS primitives, MCP OAuth, and conflict-free P2P clustering (currently in Chinese, 9 chapters):
+
+> [How MyGO Harness Works — Table of Contents](how-it-work/README.md)
+
+1. [01 · Core Abstractions & Agent Loop](how-it-work/01-agent-loop.md)
+2. [02 · Storage, Batching, Streaming & Deduplication](how-it-work/02-storage-and-concurrency.md)
+3. [03 · Model Catalog, Media & Exact Billing](how-it-work/03-catalog-media-and-billing.md)
+4. [04 · Codemode (Part 1): Minimal Primitives & Host Capabilities](how-it-work/04-codemode-sandbox.md)
+5. [05 · Codemode (Part 2): Foreground/Background, Wait & Leases](how-it-work/05-codemode-lifecycle.md)
+6. [06 · External Tools: MCP Dual Transports & OAuth 2.1](how-it-work/06-mcp-and-oauth.md)
+7. [07 · Realtime Streams, HTTP API, OpenAPI & WebUI](how-it-work/07-realtime-api-and-webui.md)
+8. [08 · Private Cluster: CRDT Sync & Gossip Execution](how-it-work/08-cluster-sync-and-execution.md)
+9. [09 · Deployment, Cross-Platform Services & Slim Releases](how-it-work/09-deployment-testing-and-tooling.md)
+
+## Tech Stack & License
+
+- **Core**: Rust 1.100.0 (`axum`, `reqwest`, `rquickjs`, `rusqlite`)
+- **P2P Cluster**: `iroh` QUIC (`mygo/{cluster,exec,cap,join}/1`), semilattice CRDTs, context DAG, BLAKE3
+- **WebUI**: Zero-bloat Preact + TypeScript embedded in the binary
+- **License**: [MIT](LICENSE)
