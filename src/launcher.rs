@@ -245,6 +245,7 @@ fn show_menu(hwnd: HWND, state: &mut State) {
         menu_item(menu, 0, &version, false);
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         menu_item(menu, UPDATE, "Check for updates", idle);
+        menu_item(menu, OPEN, "Open WebUI", idle && running == Some(true));
         if running == Some(true) {
             menu_item(menu, STOP_SERVICE, "Stop service", idle);
         } else {
