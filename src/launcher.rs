@@ -255,9 +255,9 @@ fn show_menu(hwnd: HWND, state: &mut State) {
                 idle && running == Some(false),
             );
         }
-        menu_item(menu, EXIT, "Exit tray", true);
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
         menu_item(menu, UNINSTALL, "Uninstall MyGo Harness", idle);
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        menu_item(menu, EXIT, "Exit tray", true);
         let mut point = POINT::default();
         GetCursorPos(&mut point);
         SetForegroundWindow(hwnd);
