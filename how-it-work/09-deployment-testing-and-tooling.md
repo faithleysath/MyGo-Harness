@@ -1,6 +1,6 @@
-# 09 · 部署运维、压测验证、瘦身发布与评测体系
+# 09 · 部署运维与瘦身发布
 
-把程序的核心机制写完只是完成了一半，另一半决定了它能不能稳稳落地跑在生产机器上、能不能放心大改而不算糊涂账、以及跟同类前沿 Agent 放在同一道考题里到底几斤几两。这一篇把 MyGo-Bot 从启动命令、原生服务托管、极限瘦身构建，到 26 场景并发压测与 59 题横向评测一次讲透。
+把程序的核心机制写完只是完成了一半，另一半决定了它能不能稳稳落地跑在生产机器上。这一篇把 MyGo-Bot 的启动命令、原生服务托管与极限瘦身构建一次讲透。
 
 ---
 
@@ -66,44 +66,6 @@
   - **Linux**：UPX 压缩版 `mygo-<target>` + 基于压缩前 ELF `objdump -p` 抽取的依赖清单 `mygo-<target>.requirements.json`；
   - **macOS**：UPX 压缩版 `mygo-<target>.upx` + 用 `upx -d` 还原、逐字节与原二进制比对一致后打进 HFS+ LZMA 镜像的 `mygo-<target>.dmg`（确保挂载就能直接合法执行）；
   - **Windows**：UPX 压缩版 `mygo-<target>.exe`。
-
----
-
-## 26 场景并发压测与 SQLite 铁证核验
-
-为了证明第 1、2 篇吹下的“绝不算乱账、不丢记录、不堵车”不是纸上谈兵，仓库在 `examples/stress/` 下自带了一整套端到端压测夹具，通过 `mise run stress` 直接拉起 Release 二进制、独立临时目录、Unix Socket 与进程内模拟大模型进行对撞测试：
-
-```sh
-mise run stress --scenarios hot-enqueue,duplicate-run,idempotency,long-context,fanout --concurrency 1,16 --iterations 2
-```
-
-### 覆盖全部死角的 26 个压测场景
-
-内置三档模板：`smoke`（跑齐全部 **26 个**场景，4 并发）、`full`（**25 个**场景，刻意剔除高并发下会耗尽本机临时端口的 `sse-churn`，跑 `1,16,64,256` 四级并发）、`soak`（5 个核心场景在 64 并发下长跑 300 秒）：
-
-| 类别 | 场景名称 | 专门撞向哪个机关 |
-| :--- | :--- | :--- |
-| **基础与投信**（9） | `read`、`sessions`、`enqueue`、`hot-enqueue`、`large-enqueue`、`mixed`、`idempotency`、`withdraw`、`invalid` | 单会话热点 32 笔顺手拼车、64 KiB 大消息、同 `Idempotency-Key` 并发重投与 409 冲突、幂等撤回、边界 400/404 |
-| **单轮与多轮循环**（8） | `turn`、`slow-turn`、`chunked-turn`、`multi-turn`、`enqueue-running`、`held-sse`、`long-context`、`tools` | 100ms 延迟回合、跨 SSE 帧半截断包、`steer` 运行中插话、长驻大量 SSE 连接广播、128 KiB 长上下文流式喂入与 `/history`/`/context` 分页对比、并行 2 个 `codemode`（含 UTC/本地时区日期） |
-| **并发与广播**（3） | `duplicate-run`、`fanout`、`sse-churn` | 同一会话 4 并发 `/run` 拆批防重跑、8 路持久订阅扇出、`resync`/断线补课 |
-| **容错、暂停与崩坏**（6） | `retry-http`、`retry-eof`、`retry-exhausted`、`pause-soft`、`pause-hard`、`restart` | `429`/`503` 重试、半路断流重试、连败 4 次耗尽暂停、软暂停收尾、硬暂停立刻停、`SIGKILL` 强杀重启后批量恢复与内存对比 |
-
-### 怎么抓出藏起来的延迟与糊涂账？
-
-- **闭环并发 vs 开环定速（`--rate`）**：默认固定并发度是“每个虚拟客户端等上一单做完才发下一单”，真遇到服务端卡顿发压会自动减速掩盖延迟（协同遗漏问题）。加上 `--rate` 后改成严格按时钟排定到达时刻硬塞，延迟从**理论计划出发点**算起——要是调度器本身迟到超过 **5 毫秒**直接记 `missed_schedule`，并发槽全满就记 `dropped_capacity`，而且把原始微秒用对数直方图精确落桶汇报 P50 / P95 / P99，配合每 **100ms** 一次的真实进程 RSS 采样。
-- **收尾直接开库查铁证**：每轮测完优雅停机后，夹具不只是看 HTTP 有没有返回 200，而是**以只读模式直接打开 `mygo.sqlite3`**，核验 `PRAGMA quick_check == "ok"`、`pragma_foreign_key_check == 0`、每一笔 `user_message` / `assistant_message` / `function_call` / `function_call_output` / `withdrawal` 条数和发压账本一模一样，所有不该挂起的会话全回 `idle`——**只要盘上多记或少记了一条，照样当场判失败。**
-
----
-
-## 真实环境端到端对比评测（`tools/frontier-eval/`）
-
-压测测的是 MyGo 自己的调度和记账开销；真正放进真实 Linux 编程和运维任务里好不好使，还得跟同类前沿 Agent 真刀真枪比一比。
-
-`mise run eval` 驱动了一套跑在 **Harbor 0.24** 上的自动化对比评测流水线，把 59 道固定镜像摘要和任务包摘要的 `terminal-bench` 实战题（`tasks.tsv`）送进隔离的 `linux/amd64` Docker 容器里，用完全相同的模型、推理档位、上下文配置和资源限制，让 **MyGo-Bot** 和基准对照 **Stock Pi（`pi-coding-agent@1.4.0`）** 同台作答：
-
-- **可移植隔离打包（`pack-mygo.sh`）**：为了不被不同题目的老旧 Linux 基础镜像里的 glibc 或 OpenSSL 版本卡住，脚本在 `rust:1.100.0-bookworm` 容器里编好 `mygo`，顺着 `ldd` 把所有动态库连同 `ld-linux-x86-64.so.2` 加载器一起打进 `mygo.tgz`；
-- **无污染考场运行**：考场容器里用独立的临时 `/tmp/mygo-frontier-*` 状态目录和 Unix Socket 启动 `mygo`，只留一个符号链接 `mygo.sqlite3 -> <state>/state.db` 跑测试，交卷后把账本 `items.jsonl`、全部费用流水 `llm_calls.jsonl` 捞出来并拆干净符号链接；
-- **离线轨迹对照报告（`compare.py`）**：严密按 `(task, attempt)` 对齐生成单页交互式 `comparison.html`（大段 Base64 自动脱敏截断），直接把两边得分、失败测试点、镜像拉取异常、每阶段耗时、每步工具参数与结果以及完整 token 消耗摆在一起对比。
 
 ---
 

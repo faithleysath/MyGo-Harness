@@ -64,7 +64,7 @@ flowchart TB
 | 第 6 篇 | [外部工具扩展：MCP 协议、双传输与 OAuth 2.1](06-mcp-and-oauth.md) | 脚本怎么连外部工具，怎么防泄密、防 SSRF、并发和跨节点刷新不丢令牌 | 按会话懒连接池、Streamable HTTP 两阶段握手、Stdio 两槽预占、`BinaryData` 打包、错误脱敏与未知结果语义、诊断体检、OAuth 2.1 全链路、`EpochLwwAction` 纪元时间戳、`shared` 开关与跨节点刷新协调 |
 | 第 7 篇 | [实时流、HTTP API、内置文档与 WebUI](07-realtime-api-and-webui.md) | 打字机实时流怎么不错不漏、前端怎么同步状态、接口怎么暴露 | 两级 SSE（持久 64 + 临时 256）与 `NEXT_SEQ` 定序、`ALPN mygo/exec/1` 跨节点中继、37 路径 / 53 操作接口全景、三条路由面、Scalar 文档、gzip 内嵌 Preact WebUI、`knownView` 防混页状态机 |
 | 第 8 篇 | [私有集群：无冲突同步与连通图 Gossip 协作](08-cluster-sync-and-execution.md) | 多台设备组群后，数据怎么自动合流不打架，同一连通网内怎么防撞车、断网孤岛又如何自由运行 | 单机按需绑定 QUIC、`mygo/join/1` 入群与 `leave` 退群、PEX 采样与地址变更监听、半格律 CRDT（HLC LWW + 因果向量 + `pruned_context_nodes` + 256 KiB 分块）、三档 21 张表、直接 Fork 与分支剪除、路径向量 Gossip 占有、递减预算 `CheckOccupancy` + `RelaySessionSync` |
-| 第 9 篇 | [部署运维、压测验证、瘦身发布与评测体系](09-deployment-testing-and-tooling.md) | 怎么打包上线、注册系统服务、跑压测和真刀真枪做对比评测 | 启动握手管道、Token 保密、Unix Socket、`install` 与 `launchd`/`systemd`、版本与 UPX/DMG 瘦身、26 场景压测核账、Harbor 59 题评测 |
+| 第 9 篇 | [部署运维与瘦身发布](09-deployment-testing-and-tooling.md) | 怎么打包上线、注册系统服务和极限瘦身发布 | 启动握手管道、Token 保密、Unix Socket、`install` 与 `launchd`/`systemd`、版本与 UPX/DMG 瘦身 |
 
 ---
 

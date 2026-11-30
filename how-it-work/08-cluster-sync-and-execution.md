@@ -143,4 +143,4 @@ Gossip 白板本质是异步传话，路上总有几十毫秒延迟——如果�
 
 ---
 
-**上一篇**：[07 · 实时流、HTTP API、内置文档与 WebUI](07-realtime-api-and-webui.md) · **返回目录**：[总览](README.md) · **下一篇**：[09 · 部署运维、压测验证、瘦身发布与评测体系](09-deployment-testing-and-tooling.md)
+**上一篇**：[07 · 实时流、HTTP API、内置文档与 WebUI](07-realtime-api-and-webui.md) · **返回目录**：[总览](README.md) · **下一篇**：[09 · 部署运维与瘦身发布](09-deployment-testing-and-tooling.md)
