@@ -1,9 +1,13 @@
 import type { TargetedSubmitEvent } from "preact";
-import { useEffect, useMemo, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { ApiError, apiFetch, errorMessage, formatAbsTime, formatCost, formatDuration, formatTokens, totalInputTokens } from "./api.ts";
 import { formatRelTimeLoc, statusText, useI18n } from "./i18n.ts";
 import type { LocalePref } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
+import { ModelImport } from "./ModelImport.tsx";
+import { PricingEditor } from "./PricingEditor.tsx";
+import type { PriceBook } from "./PricingEditor.tsx";
+import { matchingPresets, modelMetadata, presetKey, protocols, providerPresets, uniqueBestPreset } from "./providerPresets.ts";
 import { buildMcpPayload, createMcpForm } from "./state.ts";
 import { CopyBtn } from "./Timeline.tsx";
 import type {
@@ -21,17 +25,13 @@ import type {
   McpToolPolicy,
   McpTransport,
   ModelInfo,
+  PresetCatalog,
+  PresetProvider,
   ProviderInfo,
   ProviderProtocol,
   SessionInfo,
   ThemePref,
 } from "./types.ts";
-
-const protocols: Record<ProviderProtocol, { name: string; baseUrl: string; modalities: string[] }> = {
-  "openai-responses": { name: "OpenAI Responses", baseUrl: "https://api.openai.com/v1", modalities: ["text", "image", "audio", "video"] },
-  "openai-chat": { name: "OpenAI Chat Completions", baseUrl: "https://api.openai.com/v1", modalities: ["text", "image", "audio"] },
-  "anthropic-messages": { name: "Anthropic Messages", baseUrl: "https://api.anthropic.com", modalities: ["text", "image"] },
-};
 
 interface ProviderFormState {
   original?: ProviderInfo;
@@ -43,13 +43,17 @@ interface ProviderFormState {
 }
 
 interface ModelFormState {
+  instance: number;
+  pricingRevision: number;
   id: string | null;
+  original?: ModelInfo;
   provider_id: string;
   model_key: string;
   context_window_tokens: number | string;
+  max_output_tokens: number | string;
   input_modalities: string[];
   reasoning_efforts: string;
-  pricingText: string;
+  pricing: PriceBook | null;
 }
 
 function ModelsTab({
@@ -66,11 +70,109 @@ function ModelsTab({
   const [err, setErr] = useState("");
   const [provForm, setProvForm] = useState<ProviderFormState | null>(null);
   const [modelForm, setModelForm] = useState<ModelFormState | null>(null);
+  const [catalog, setCatalog] = useState<PresetCatalog | null>(null);
+  const [catalogWarning, setCatalogWarning] = useState("");
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [presetQuery, setPresetQuery] = useState("");
+  const [presetKeyCleared, setPresetKeyCleared] = useState(false);
+  const [matchNotice, setMatchNotice] = useState("");
+  const [matchChoices, setMatchChoices] = useState<PresetProvider[]>([]);
+  const [matchChoice, setMatchChoice] = useState("");
+  const [matching, setMatching] = useState(false);
+  const [modelSaving, setModelSaving] = useState(false);
+  const [importView, setImportView] = useState<{ providerId: string; source: "remote" | "preset"; instance: number } | null>(null);
+  const [importing, setImporting] = useState(false);
+  const catalogCache = useRef<PresetCatalog | null>(null);
+  const catalogRequest = useRef<Promise<PresetCatalog | null> | null>(null);
+  const formSequence = useRef(0);
+  const importSequence = useRef(0);
+  const importBusy = useRef(false);
+  const matchingLock = useRef(false);
+  const modelSaveLock = useRef(false);
+  const modelFormRef = useRef(modelForm);
+  modelFormRef.current = modelForm;
 
   const providersById = useMemo(() => new Map(providers.map((p) => [p.id, p])), [providers]);
   const visibleProviders = showArchived ? providers : providers.filter((p) => !p.archived_at);
   const visibleModels = showArchived ? models : models.filter((m) => !m.archived_at && !m.provider_archived_at);
   const modelProvider = modelForm && providersById.get(modelForm.provider_id);
+  const importProvider = importView && providersById.get(importView.providerId);
+  const presets = useMemo(() => providerPresets(catalog), [catalog]);
+  const filteredPresets = useMemo(() => {
+    const query = presetQuery.trim().toLowerCase();
+    return presets.filter((p) => !query || `${p.name} ${p.id} ${p.base_url} ${p.protocol}`.toLowerCase().includes(query));
+  }, [presets, presetQuery]);
+
+  const loadPresets = (refresh = false): Promise<PresetCatalog | null> => {
+    if (catalogRequest.current) return catalogRequest.current;
+    if (!refresh && catalogCache.current) return Promise.resolve(catalogCache.current);
+    setCatalogLoading(true);
+    const request = apiFetch<PresetCatalog>(`/catalog/presets${refresh ? "?refresh=1" : ""}`)
+      .then((data) => {
+        catalogCache.current = data;
+        setCatalog(data);
+        setCatalogWarning(data.warning || "");
+        return data;
+      })
+      .catch((error) => {
+        setCatalogWarning(`${t("Catalog unavailable; built-in presets are available.")} ${errorMessage(error)}`);
+        return null;
+      })
+      .finally(() => { catalogRequest.current = null; setCatalogLoading(false); });
+    catalogRequest.current = request;
+    return request;
+  };
+
+  const openModelForm = (form: Omit<ModelFormState, "instance" | "pricingRevision">) => {
+    setMatchNotice("");
+    setMatchChoices([]);
+    setMatchChoice("");
+    setModelForm({ ...form, instance: ++formSequence.current, pricingRevision: 0 });
+  };
+  const closeModelForm = () => {
+    formSequence.current++;
+    setModelForm(null);
+    setMatchNotice("");
+  };
+
+  const matchModel = async () => {
+    const form = modelForm;
+    const provider = form && providersById.get(form.provider_id);
+    if (!form || !provider || matchingLock.current) return;
+    if (!form.model_key.trim()) { setMatchNotice(t("Enter a model key first.")); return; }
+    matchingLock.current = true;
+    setMatching(true);
+    setMatchNotice("");
+    try {
+      const data = await loadPresets();
+      const current = modelFormRef.current;
+      if (!current || current.instance !== form.instance || current.provider_id !== form.provider_id || current.model_key !== form.model_key) return;
+      if (!data) { setMatchNotice(t("Could not load the models.dev catalog.")); return; }
+      const choices = matchingPresets(provider, data.providers).map(({ preset }) => preset);
+      const chosen = choices.find((preset) => presetKey(preset) === matchChoice) || uniqueBestPreset(provider, data.providers);
+      if (!chosen && choices.length > 1) {
+        setMatchChoices(choices);
+        setMatchNotice(t("Several providers match. Select one before matching."));
+        return;
+      }
+      const match = chosen?.models.find((model) => model.model_key === form.model_key);
+      if (!match) { setMatchNotice(t("No matching model was found in models.dev.")); return; }
+      const metadata = modelMetadata(match, provider.protocol);
+      setModelForm((previous) => previous && previous.instance === form.instance && previous.provider_id === form.provider_id && previous.model_key === form.model_key ? {
+        ...previous,
+        context_window_tokens: metadata.context_window_tokens ?? previous.context_window_tokens,
+        max_output_tokens: metadata.max_output_tokens ?? previous.max_output_tokens,
+        input_modalities: metadata.input_modalities,
+        reasoning_efforts: metadata.reasoning_efforts.join(", "),
+        pricing: metadata.pricing ?? previous.pricing,
+        pricingRevision: previous.pricingRevision + 1,
+      } : previous);
+      setMatchNotice(t("Model details filled from models.dev."));
+    } finally {
+      matchingLock.current = false;
+      setMatching(false);
+    }
+  };
 
   const run = async (fn: () => Promise<void>) => {
     setErr("");
@@ -103,31 +205,43 @@ function ModelsTab({
   const saveModel = (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     const f = modelForm;
-    if (!f) return;
-    let pricing: unknown = null;
-    if (f.pricingText.trim()) {
-      try {
-        pricing = JSON.parse(f.pricingText);
-      } catch {
-        setErr(t("Pricing must be valid JSON"));
-        return;
-      }
-    }
+    if (!f || modelSaveLock.current) return;
     const body = {
       provider_id: f.provider_id,
       model_key: f.model_key,
       context_window_tokens: f.context_window_tokens ? Number(f.context_window_tokens) : null,
+      max_output_tokens: f.max_output_tokens ? Number(f.max_output_tokens) : null,
       input_modalities: f.input_modalities,
       reasoning_efforts: f.reasoning_efforts
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean),
-      pricing,
+      pricing: f.pricing,
     };
+    const original = f.original && {
+      provider_id: f.original.provider_id,
+      model_key: f.original.model_key,
+      context_window_tokens: f.original.context_window_tokens,
+      max_output_tokens: f.original.max_output_tokens,
+      input_modalities: f.original.input_modalities,
+      reasoning_efforts: f.original.reasoning_efforts,
+      pricing: f.original.pricing,
+    };
+    const patch = original && Object.fromEntries(Object.entries(body).filter(([key, value]) =>
+      JSON.stringify(value) !== JSON.stringify(original[key as keyof typeof original]),
+    ));
+    if (f.id && patch && Object.keys(patch).length === 0) { closeModelForm(); return; }
+    modelSaveLock.current = true;
+    setModelSaving(true);
     void run(async () => {
-      if (f.id) await apiFetch(`/models/${f.id}`, { method: "PATCH", body });
-      else await apiFetch("/models", { method: "POST", body });
-      setModelForm(null);
+      try {
+        if (f.id) await apiFetch(`/models/${f.id}`, { method: "PATCH", body: patch || body });
+        else await apiFetch("/models", { method: "POST", body });
+        if (formSequence.current === f.instance) closeModelForm();
+      } finally {
+        modelSaveLock.current = false;
+        setModelSaving(false);
+      }
     });
   };
 
@@ -146,7 +260,7 @@ function ModelsTab({
             <button
               type="button"
               class="btn-ghost btn-xs"
-              onClick={() => setProvForm({ name: "", protocol: "openai-responses", base_url: "", api_key: "", clearKey: false })}
+              onClick={() => { setPresetQuery(""); setPresetKeyCleared(false); setProvForm({ name: "", protocol: "openai-responses", base_url: "", api_key: "", clearKey: false }); void loadPresets(); }}
             >
               {t("+ Provider")}
             </button>
@@ -154,6 +268,39 @@ function ModelsTab({
         </div>
         {provForm && (
           <form class="form-box" onSubmit={saveProvider}>
+            {!provForm.original && (
+              <div class="grid-2">
+                <label class="field">
+                  <span>{t("Search providers")}</span>
+                  <input type="search" value={presetQuery} onInput={(event) => setPresetQuery(event.currentTarget.value)} placeholder={t("Provider name or ID…")} />
+                </label>
+                <label class="field">
+                  <span>{t("Provider preset")}</span>
+                  <select value="" onChange={(event) => {
+                    if (event.currentTarget.value === "__custom__") {
+                      setPresetKeyCleared(!!provForm.api_key);
+                      setProvForm({ ...provForm, name: "", protocol: "openai-responses", base_url: "", api_key: "" });
+                      return;
+                    }
+                    const preset = presets.find((p) => presetKey(p) === event.currentTarget.value);
+                    if (preset) {
+                      let sameOrigin = false;
+                      try { sameOrigin = new URL(provForm.base_url).origin === new URL(preset.base_url).origin; } catch {}
+                      const cleared = !!provForm.api_key && !sameOrigin;
+                      setPresetKeyCleared(cleared);
+                      setProvForm({ ...provForm, name: preset.name, protocol: preset.protocol, base_url: preset.base_url, api_key: cleared ? "" : provForm.api_key });
+                    }
+                  }}>
+                    <option value="">{t("Choose a preset or enter details below")}</option>
+                    <option value="__custom__">{t("Custom provider")}</option>
+                    {filteredPresets.map((preset) => <option key={presetKey(preset)} value={presetKey(preset)}>{preset.name} · {protocols[preset.protocol].name}</option>)}
+                  </select>
+                </label>
+              </div>
+            )}
+            {!provForm.original && presetKeyCleared && <div class="model-import-warning" role="status">{t("API key cleared because the provider endpoint changed.")}</div>}
+            {!provForm.original && catalogLoading && <div class="muted small" role="status">{t("Loading…")}</div>}
+            {!provForm.original && catalogWarning && <div class="model-import-warning" role="status">{catalogWarning} <button type="button" class="link-btn" onClick={() => void loadPresets(true)}>{t("Try again")}</button></div>}
             <div class="grid-2">
               <label class="field">
                 <span>{t("Name")}</span>
@@ -191,13 +338,15 @@ function ModelsTab({
             <div class="empty-hint small">{t("No providers configured yet.")}</div>
           )}
           {visibleProviders.map((p) => (
-            <div key={p.id} class="list-row">
+            <div key={p.id} class="list-row model-provider-row">
               <div>
                 <strong>{p.name}</strong>{" "}
                 {p.archived_at && <span class="pill">{t("archived")}</span>}
                 <div class="muted small">{protocols[p.protocol].name} · {p.base_url} · {p.has_api_key ? t("key set") : t("no key")}</div>
               </div>
-              <div class="row gap-1">
+              <div class="model-provider-actions">
+                {!p.archived_at && <button type="button" class="btn-ghost btn-xs" disabled={importing} onClick={() => { if (!importBusy.current) setImportView({ providerId: p.id, source: "remote", instance: ++importSequence.current }); }}>{t("Fetch Models")}</button>}
+                {!p.archived_at && <button type="button" class="btn-ghost btn-xs" disabled={importing} onClick={() => { if (!importBusy.current) setImportView({ providerId: p.id, source: "preset", instance: ++importSequence.current }); }}>{t("Import from models.dev")}</button>}
                 <button type="button" class="btn-ghost btn-xs" onClick={() => setProvForm({ original: p, name: p.name, protocol: p.protocol, base_url: p.base_url, api_key: "", clearKey: false })}>
                   {t("Edit")}
                 </button>
@@ -214,6 +363,7 @@ function ModelsTab({
             </div>
           ))}
         </div>
+        {importView && importProvider && <ModelImport key={importView.instance} provider={importProvider} source={importView.source} models={models} loadPresets={loadPresets} onRefresh={onRefresh} onClose={() => setImportView(null)} onBusyChange={(busy) => { importBusy.current = busy; setImporting(busy); }} />}
       </section>
 
       <section class="panel">
@@ -224,14 +374,15 @@ function ModelsTab({
             class="btn-ghost btn-xs"
             disabled={visibleProviders.filter((p) => !p.archived_at).length === 0}
             onClick={() =>
-              setModelForm({
+              openModelForm({
                 id: null,
                 provider_id: visibleProviders.find((p) => !p.archived_at)?.id || "",
                 model_key: "",
                 context_window_tokens: "",
+                max_output_tokens: "",
                 input_modalities: ["text"],
                 reasoning_efforts: "low, medium, high",
-                pricingText: "",
+                pricing: null,
               })
             }
           >
@@ -243,7 +394,7 @@ function ModelsTab({
             <div class="grid-2">
               <label class="field">
                 <span>{t("Provider")}</span>
-                <select value={modelForm.provider_id} onChange={(e) => setModelForm({ ...modelForm, provider_id: e.currentTarget.value })}>
+                <select value={modelForm.provider_id} onChange={(e) => { setMatchChoices([]); setMatchChoice(""); setMatchNotice(""); setModelForm({ ...modelForm, provider_id: e.currentTarget.value }); }}>
                   {visibleProviders.filter((p) => !p.archived_at).map((p) => (
                     <option key={p.id} value={p.id}>{p.name}</option>
                   ))}
@@ -258,10 +409,25 @@ function ModelsTab({
                 <input type="number" min="1" placeholder={t("optional")} value={modelForm.context_window_tokens} onInput={(e) => setModelForm({ ...modelForm, context_window_tokens: e.currentTarget.value })} />
               </label>
               <label class="field">
+                <span>{t("Max output tokens")}</span>
+                <input type="number" min="1" step="1" placeholder={t("optional")} value={modelForm.max_output_tokens} onInput={(e) => setModelForm({ ...modelForm, max_output_tokens: e.currentTarget.value })} />
+              </label>
+              <label class="field">
                 <span>{t("Efforts (comma-separated)")}</span>
                 <input value={modelForm.reasoning_efforts} onInput={(e) => setModelForm({ ...modelForm, reasoning_efforts: e.currentTarget.value })} />
               </label>
             </div>
+            <div class="row gap-1">
+              <button type="button" class="btn-ghost btn-xs" disabled={matching} onClick={() => void matchModel()}>{matching ? t("Matching…") : t("Match from models.dev")}</button>
+              {matchNotice && <span class="muted small" role="status">{matchNotice}</span>}
+            </div>
+            {matchChoices.length > 1 && <label class="field">
+              <span>{t("Catalog provider")}</span>
+              <select value={matchChoice} onChange={(event) => { setMatchChoice(event.currentTarget.value); setMatchNotice(""); }}>
+                <option value="">{t("Select a matching provider")}</option>
+                {matchChoices.map((preset) => <option key={presetKey(preset)} value={presetKey(preset)}>{preset.name} ({preset.id})</option>)}
+              </select>
+            </label>}
             <div class="row gap-2">
               {["text", "image", "audio", "video"].map((mod) => (
                 <label key={mod} class="check-row">
@@ -280,13 +446,10 @@ function ModelsTab({
                 </label>
               ))}
             </div>
-            <label class="field">
-              <span>{t("Pricing JSON (optional)")}</span>
-              <textarea rows={2} value={modelForm.pricingText} onInput={(e) => setModelForm({ ...modelForm, pricingText: e.currentTarget.value })} />
-            </label>
+            <PricingEditor key={`${modelForm.instance}:${modelForm.pricingRevision}`} value={modelForm.pricing} onChange={(pricing) => setModelForm((previous) => previous && previous.instance === modelForm.instance ? { ...previous, pricing } : previous)} />
             <div class="row gap-1">
-              <button type="submit" class="btn-primary btn-xs">{t("Save")}</button>
-              <button type="button" class="btn-ghost btn-xs" onClick={() => setModelForm(null)}>{t("Cancel")}</button>
+              <button type="submit" class="btn-primary btn-xs" disabled={modelSaving}>{t("Save")}</button>
+              <button type="button" class="btn-ghost btn-xs" onClick={closeModelForm}>{t("Cancel")}</button>
             </div>
           </form>
         )}
@@ -314,14 +477,16 @@ function ModelsTab({
                     type="button"
                     class="btn-ghost btn-xs"
                     onClick={() =>
-                      setModelForm({
+                      openModelForm({
                         id: m.id,
+                        original: m,
                         provider_id: m.provider_id,
                         model_key: m.model_key,
-                        context_window_tokens: m.context_window_tokens || "",
+                        context_window_tokens: m.context_window_tokens ?? "",
+                        max_output_tokens: m.max_output_tokens ?? "",
                         input_modalities: m.input_modalities,
                         reasoning_efforts: m.reasoning_efforts.join(", "),
-                        pricingText: m.pricing ? JSON.stringify(m.pricing) : "",
+                        pricing: m.pricing,
                       })
                     }
                   >

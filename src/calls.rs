@@ -17,9 +17,9 @@ use serde_json::Value;
 
 // Called inside the transaction which pins the session's input prefix.
 pub fn begin(conn: &Connection, sid: SessionId, end: i64) -> Result<Input> {
-    let (model_id, model, url, key, effort, prices, head, protocol) = conn
+    let (model_id, model, url, key, effort, prices, head, protocol, max_output_tokens) = conn
         .prepare_cached(
-            "SELECT m.id,m.model_key,p.base_url,p.api_key,s.reasoning_effort,m.pricing,s.active_head,p.protocol
+            "SELECT m.id,m.model_key,p.base_url,p.api_key,s.reasoning_effort,m.pricing,s.active_head,p.protocol,m.max_output_tokens
              FROM sessions s JOIN llm_models m ON m.id=s.model_id JOIN llm_providers p ON p.id=m.provider_id WHERE s.id=? AND s.deleted=0",
         )?
         .query_row([sid], |r| {
@@ -32,6 +32,7 @@ pub fn begin(conn: &Connection, sid: SessionId, end: i64) -> Result<Input> {
                 r.get::<_, Option<Value>>(5)?,
                 r.get::<_, Option<crate::id::ContextNodeId>>(6)?,
                 r.get(7)?,
+                r.get(8)?,
             ))
         })?;
     if end > 0 {
@@ -85,6 +86,7 @@ pub fn begin(conn: &Connection, sid: SessionId, end: i64) -> Result<Input> {
         model,
         base_url: url,
         api_key: key,
+        max_output_tokens,
         effort,
         end,
         head,

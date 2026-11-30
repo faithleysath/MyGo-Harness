@@ -77,6 +77,7 @@ pub struct Input {
     pub model: String,
     pub base_url: String,
     pub api_key: Option<String>,
+    pub max_output_tokens: Option<i64>,
     pub effort: Option<String>,
     pub end: i64,
     pub head: Option<ContextNodeId>,

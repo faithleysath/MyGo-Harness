@@ -93,20 +93,25 @@ pub(super) async fn body(db: Db, sid: SessionId, input: &Input) -> Result<reqwes
             }
         }
         Protocol::AnthropicMessages => {
-            fields["max_tokens"] = json!(4096);
+            let max_tokens = input.max_output_tokens.unwrap_or(32000);
+            fields["max_tokens"] = json!(max_tokens);
             if let Some(effort) = effort {
                 let budget = thinking_budget(effort).ok_or_else(|| {
                     Error::bad(
                         "anthropic-messages reasoning_effort must be none, low, medium or high",
                     )
                 })?;
-                fields["max_tokens"] = json!(4096 + budget);
                 if budget == 0 {
                     fields["thinking"] = json!({"type":"disabled"});
                 } else if adaptive_thinking(&input.model) {
                     fields["thinking"] = json!({"type":"adaptive"});
                     fields["output_config"] = json!({"effort":effort});
                 } else {
+                    if max_tokens <= i64::from(budget) {
+                        return Err(Error::bad(format!(
+                            "max_output_tokens must exceed the {budget} token thinking budget for {effort} reasoning"
+                        )));
+                    }
                     fields["thinking"] = json!({"type":"enabled","budget_tokens":budget});
                 }
             }

@@ -1174,6 +1174,21 @@ details[open] > summary .chev, .chev.open { transform: rotate(90deg); }
 .item-list { display: flex; flex-direction: column; gap: 8px; }
 .list-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 7px 0; border-top: 1px solid var(--border); }
 .list-row:first-child { border-top: none; }
+.model-provider-actions, .model-import-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.model-provider-row > div:first-child { min-width: 0; overflow-wrap: anywhere; }
+.model-import-heading { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.model-import-warning { padding: 7px 10px; border-radius: 7px; background: var(--warn-soft); color: var(--ink); font-size: 12px; overflow-wrap: anywhere; }
+.model-import-list { max-height: 320px; overflow-y: auto; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); }
+.model-import-item { padding: 9px; border-top: 1px solid var(--border); }
+.model-import-item:first-child { border-top: 0; }
+.model-import-choice { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; }
+.model-import-choice input { margin: 3px 0 0; flex: 0 0 auto; }
+.model-import-description { display: flex; flex-direction: column; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.model-import-item .err-inline { margin: 7px 0 0 20px; }
+@media (max-width: 600px) {
+  .model-provider-actions { justify-content: flex-start; }
+  .model-provider-row { align-items: flex-start; flex-direction: column; }
+}
 
 .probe-box { padding: 8px 10px; border-radius: 7px; border: 1px solid var(--border); }
 .probe-ok { background: var(--ok-soft); border-color: transparent; }

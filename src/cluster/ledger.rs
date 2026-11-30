@@ -196,21 +196,14 @@ pub fn seed_hlc_from_db(conn: &Connection) -> Result<()> {
         }
     }
     {
-        let (a, b, c, d, e, f): (
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        ) = conn.query_row(
-            "SELECT max(identity_ts), max(context_window_ts), max(input_modalities_ts),
+        let timestamps: [Option<String>; 7] = conn.query_row(
+            "SELECT max(identity_ts), max(context_window_ts), max(max_output_ts), max(input_modalities_ts),
                     max(reasoning_efforts_ts), max(pricing_ts), max(archived_ts)
              FROM llm_models",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?]),
         )?;
-        for ts in [a, b, c, d, e, f].into_iter().flatten() {
+        for ts in timestamps.into_iter().flatten() {
             observe_hlc(&ts);
         }
     }
@@ -416,6 +409,8 @@ pub struct ModelWire {
     pub identity_ts: String,
     pub context_window_tokens: Option<i64>,
     pub context_window_ts: String,
+    pub max_output_tokens: Option<i64>,
+    pub max_output_ts: String,
     pub input_modalities: String,
     pub input_modalities_ts: String,
     pub reasoning_efforts: String,
@@ -1947,6 +1942,7 @@ pub fn merge_model_wire(conn: &Connection, w: &ModelWire) -> Result<(bool, Optio
     for ts in [
         &w.identity_ts,
         &w.context_window_ts,
+        &w.max_output_ts,
         &w.input_modalities_ts,
         &w.reasoning_efforts_ts,
         &w.pricing_ts,
@@ -1960,6 +1956,7 @@ pub fn merge_model_wire(conn: &Connection, w: &ModelWire) -> Result<(bool, Optio
         .prepare_cached(
             "SELECT provider_id, model_key, identity_ts,
                     context_window_tokens, context_window_ts,
+                    max_output_tokens, max_output_ts,
                     input_modalities, input_modalities_ts,
                     reasoning_efforts, reasoning_efforts_ts,
                     pricing, pricing_ts, archived_at, archived_ts
@@ -1972,14 +1969,16 @@ pub fn merge_model_wire(conn: &Connection, w: &ModelWire) -> Result<(bool, Optio
                 r.get::<_, String>(2)?,
                 r.get::<_, Option<i64>>(3)?,
                 r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
+                r.get::<_, Option<i64>>(5)?,
                 r.get::<_, String>(6)?,
                 r.get::<_, String>(7)?,
                 r.get::<_, String>(8)?,
-                r.get::<_, Option<String>>(9)?,
+                r.get::<_, String>(9)?,
                 r.get::<_, String>(10)?,
-                r.get::<_, Option<i64>>(11)?,
+                r.get::<_, Option<String>>(11)?,
                 r.get::<_, String>(12)?,
+                r.get::<_, Option<i64>>(13)?,
+                r.get::<_, String>(14)?,
             ))
         })
         .optional()?;
@@ -1990,6 +1989,8 @@ pub fn merge_model_wire(conn: &Connection, w: &ModelWire) -> Result<(bool, Optio
         identity_ts,
         cw,
         cw_ts,
+        max_output,
+        max_output_ts,
         modalities,
         modalities_ts,
         efforts,
@@ -2005,6 +2006,8 @@ pub fn merge_model_wire(conn: &Connection, w: &ModelWire) -> Result<(bool, Optio
             w.identity_ts.clone(),
             w.context_window_tokens,
             w.context_window_ts.clone(),
+            w.max_output_tokens,
+            w.max_output_ts.clone(),
             w.input_modalities.clone(),
             w.input_modalities_ts.clone(),
             w.reasoning_efforts.clone(),
@@ -2020,6 +2023,8 @@ pub fn merge_model_wire(conn: &Connection, w: &ModelWire) -> Result<(bool, Optio
             mut identity_ts,
             mut cw,
             mut cw_ts,
+            mut max_output,
+            mut max_output_ts,
             mut modalities,
             mut modalities_ts,
             mut efforts,
@@ -2039,6 +2044,12 @@ pub fn merge_model_wire(conn: &Connection, w: &ModelWire) -> Result<(bool, Optio
                 &w.identity_ts,
             );
             changed |= lww_take(&mut cw, &mut cw_ts, w.context_window_tokens, &w.context_window_ts);
+            changed |= lww_take(
+                &mut max_output,
+                &mut max_output_ts,
+                w.max_output_tokens,
+                &w.max_output_ts,
+            );
             changed |= lww_take(
                 &mut modalities,
                 &mut modalities_ts,
@@ -2067,6 +2078,8 @@ pub fn merge_model_wire(conn: &Connection, w: &ModelWire) -> Result<(bool, Optio
                 identity_ts,
                 cw,
                 cw_ts,
+                max_output,
+                max_output_ts,
                 modalities,
                 modalities_ts,
                 efforts,
@@ -2084,13 +2097,15 @@ pub fn merge_model_wire(conn: &Connection, w: &ModelWire) -> Result<(bool, Optio
         "INSERT INTO llm_models(
             id, provider_id, model_key, identity_ts,
             context_window_tokens, context_window_ts,
+            max_output_tokens, max_output_ts,
             input_modalities, input_modalities_ts,
             reasoning_efforts, reasoning_efforts_ts,
             pricing, pricing_ts, archived_at, archived_ts, sync_rev
-         ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(id) DO UPDATE SET
             provider_id=excluded.provider_id, model_key=excluded.model_key, identity_ts=excluded.identity_ts,
             context_window_tokens=excluded.context_window_tokens, context_window_ts=excluded.context_window_ts,
+            max_output_tokens=excluded.max_output_tokens, max_output_ts=excluded.max_output_ts,
             input_modalities=excluded.input_modalities, input_modalities_ts=excluded.input_modalities_ts,
             reasoning_efforts=excluded.reasoning_efforts, reasoning_efforts_ts=excluded.reasoning_efforts_ts,
             pricing=excluded.pricing, pricing_ts=excluded.pricing_ts,
@@ -2104,6 +2119,8 @@ pub fn merge_model_wire(conn: &Connection, w: &ModelWire) -> Result<(bool, Optio
         identity_ts,
         cw,
         cw_ts,
+        max_output,
+        max_output_ts,
         modalities,
         modalities_ts,
         efforts,
@@ -3450,8 +3467,8 @@ pub fn read_catalog_delta(
         let mut stmt = conn.prepare_cached(
             "SELECT id, sync_rev,
                     length(CAST(model_key AS BLOB)) + length(CAST(input_modalities AS BLOB))
-                    + length(CAST(reasoning_efforts AS BLOB))
-                    + coalesce(length(CAST(pricing AS BLOB)), 0) + 256
+                    + length(CAST(reasoning_efforts AS BLOB)) + length(CAST(max_output_ts AS BLOB))
+                    + coalesce(length(CAST(pricing AS BLOB)), 0) + 320
              FROM llm_models WHERE sync_rev > ?1
              ORDER BY sync_rev ASC, id ASC LIMIT ?2",
         )?;
@@ -3551,6 +3568,7 @@ pub fn read_catalog_delta(
     let mut model_stmt = conn.prepare_cached(
         "SELECT id, provider_id, model_key, identity_ts,
                 context_window_tokens, context_window_ts,
+                max_output_tokens, max_output_ts,
                 input_modalities, input_modalities_ts,
                 reasoning_efforts, reasoning_efforts_ts,
                 pricing, pricing_ts, archived_at, archived_ts, sync_rev
@@ -3587,15 +3605,17 @@ pub fn read_catalog_delta(
                             identity_ts: r.get(3)?,
                             context_window_tokens: r.get(4)?,
                             context_window_ts: r.get(5)?,
-                            input_modalities: r.get(6)?,
-                            input_modalities_ts: r.get(7)?,
-                            reasoning_efforts: r.get(8)?,
-                            reasoning_efforts_ts: r.get(9)?,
-                            pricing: r.get(10)?,
-                            pricing_ts: r.get(11)?,
-                            archived_at: r.get(12)?,
-                            archived_ts: r.get(13)?,
-                            sync_rev: r.get(14)?,
+                            max_output_tokens: r.get(6)?,
+                            max_output_ts: r.get(7)?,
+                            input_modalities: r.get(8)?,
+                            input_modalities_ts: r.get(9)?,
+                            reasoning_efforts: r.get(10)?,
+                            reasoning_efforts_ts: r.get(11)?,
+                            pricing: r.get(12)?,
+                            pricing_ts: r.get(13)?,
+                            archived_at: r.get(14)?,
+                            archived_ts: r.get(15)?,
+                            sync_rev: r.get(16)?,
                         })
                     })
                     .optional()?

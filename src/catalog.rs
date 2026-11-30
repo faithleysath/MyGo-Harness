@@ -16,6 +16,11 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
+mod discovery;
+mod presets;
+
+pub use discovery::Discovery;
+
 type Document = Json<Map<String, Value>>;
 pub fn routes() -> Router<App> {
     Router::new()
@@ -27,6 +32,7 @@ pub fn routes() -> Router<App> {
                 .delete(archive_provider),
         )
         .route("/providers/{id}/restore", post(restore_provider))
+        .merge(discovery::routes())
         .route("/models", get(list_models).post(create_model))
         .route(
             "/models/{id}",
@@ -216,12 +222,7 @@ fn unsupported_capability<'a>(
     mut modalities: impl Iterator<Item = &'a str>,
     mut efforts: impl Iterator<Item = &'a str>,
 ) -> Option<String> {
-    let modality = match protocol {
-        Protocol::OpenaiResponses => return None,
-        Protocol::OpenaiChat => modalities.find(|&m| !matches!(m, "text" | "image" | "audio")),
-        Protocol::AnthropicMessages => modalities.find(|&m| !matches!(m, "text" | "image")),
-    };
-    if let Some(m) = modality {
+    if let Some(m) = modalities.find(|m| !supports_modality(protocol, m)) {
         return Some(format!("{} does not support {m} input", protocol.as_str()));
     }
     efforts.find(|e| !protocol.supports_effort(e)).map(|e| {
@@ -230,6 +231,15 @@ fn unsupported_capability<'a>(
             protocol.as_str()
         )
     })
+}
+
+fn supports_modality(protocol: Protocol, modality: &str) -> bool {
+    match modality {
+        "text" | "image" => true,
+        "audio" => protocol != Protocol::AnthropicMessages,
+        "video" => protocol == Protocol::OpenaiResponses,
+        _ => false,
+    }
 }
 
 fn check_provider_models(conn: &Connection, id: ProviderId, protocol: Protocol) -> Result<()> {
@@ -258,6 +268,22 @@ struct Provider {
     api_key: Option<String>,
     #[serde(default)]
     protocol: Protocol,
+}
+
+impl Provider {
+    fn load(conn: &Connection, id: ProviderId) -> Result<Self> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT name,base_url,api_key,protocol FROM llm_providers WHERE id=?",
+        )?;
+        Ok(stmt.query_row([id], |r| {
+            Ok(Self {
+                name: r.get(0)?,
+                base_url: r.get(1)?,
+                api_key: r.get(2)?,
+                protocol: r.get(3)?,
+            })
+        })?)
+    }
 }
 
 const PROVIDER: &str =
@@ -326,22 +352,7 @@ fn save_provider(
     id: Option<ProviderId>,
     fields: Document,
 ) -> Result<ProviderInfo> {
-    let old = id
-        .map(|id| {
-            conn.query_row(
-                "SELECT name,base_url,api_key,protocol FROM llm_providers WHERE id=?",
-                [id],
-                |r| {
-                    Ok(Provider {
-                        name: r.get(0)?,
-                        base_url: r.get(1)?,
-                        api_key: r.get(2)?,
-                        protocol: r.get(3)?,
-                    })
-                },
-            )
-        })
-        .transpose()?;
+    let old = id.map(|id| Provider::load(conn, id)).transpose()?;
     let has_name = fields.contains_key("name");
     let has_base_url = fields.contains_key("base_url");
     let has_api_key = fields.contains_key("api_key");
@@ -459,13 +470,14 @@ struct Model {
     provider_id: ProviderId,
     model_key: String,
     context_window_tokens: Option<i64>,
+    max_output_tokens: Option<i64>,
     input_modalities: Vec<String>,
     #[serde(default)]
     reasoning_efforts: Vec<String>,
     pricing: Option<Value>,
 }
 
-const MODEL: &str = "SELECT id,provider_id,model_key,context_window_tokens,input_modalities,reasoning_efforts,pricing,archived_at,provider_archived_at FROM model_catalog";
+const MODEL: &str = "SELECT id,provider_id,model_key,context_window_tokens,max_output_tokens,input_modalities,reasoning_efforts,pricing,archived_at,provider_archived_at FROM model_catalog";
 
 fn string_array(row: &Row, index: usize) -> rusqlite::Result<Vec<String>> {
     let raw: String = row.get(index)?;
@@ -479,9 +491,10 @@ impl Model {
             provider_id: row.get(1)?,
             model_key: row.get(2)?,
             context_window_tokens: row.get(3)?,
-            input_modalities: string_array(row, 4)?,
-            reasoning_efforts: string_array(row, 5)?,
-            pricing: row.get(6)?,
+            max_output_tokens: row.get(4)?,
+            input_modalities: string_array(row, 5)?,
+            reasoning_efforts: string_array(row, 6)?,
+            pricing: row.get(7)?,
         })
     }
 
@@ -493,6 +506,9 @@ impl Model {
             return Err(Error::bad(
                 "expected positive context_window_tokens or null",
             ));
+        }
+        if self.max_output_tokens.is_some_and(|n| n <= 0) {
+            return Err(Error::bad("expected positive max_output_tokens or null"));
         }
         let mut seen = HashSet::new();
         if self.input_modalities.is_empty()
@@ -572,6 +588,7 @@ struct ModelInfo {
     provider_id: ProviderId,
     model_key: String,
     context_window_tokens: Option<i64>,
+    max_output_tokens: Option<i64>,
     input_modalities: Vec<String>,
     reasoning_efforts: Vec<String>,
     pricing: Option<Value>,
@@ -586,11 +603,12 @@ fn public_model(row: &Row) -> rusqlite::Result<ModelInfo> {
         provider_id: model.provider_id,
         model_key: model.model_key,
         context_window_tokens: model.context_window_tokens,
+        max_output_tokens: model.max_output_tokens,
         input_modalities: model.input_modalities,
         reasoning_efforts: model.reasoning_efforts,
         pricing: model.pricing,
-        archived_at: row.get(7)?,
-        provider_archived_at: row.get(8)?,
+        archived_at: row.get(8)?,
+        provider_archived_at: row.get(9)?,
     })
 }
 
@@ -620,6 +638,7 @@ fn save_model(conn: &Connection, id: Option<ModelId>, fields: Document) -> Resul
         .transpose()?;
     let has_identity = fields.contains_key("provider_id") || fields.contains_key("model_key");
     let has_cw = fields.contains_key("context_window_tokens");
+    let has_max_output = fields.contains_key("max_output_tokens");
     let has_modalities = fields.contains_key("input_modalities");
     let has_efforts = fields.contains_key("reasoning_efforts");
     let has_pricing = fields.contains_key("pricing");
@@ -666,32 +685,36 @@ fn save_model(conn: &Connection, id: Option<ModelId>, fields: Document) -> Resul
     let ts = crate::cluster::ledger::tick_hlc(conn)?;
     let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
     let is_new = old.is_none();
-    let id_ts = (is_new || has_identity).then(|| ts.as_str());
-    let cw_ts = (is_new || has_cw).then(|| ts.as_str());
-    let mod_ts = (is_new || has_modalities).then(|| ts.as_str());
-    let eff_ts = (is_new || has_efforts).then(|| ts.as_str());
-    let price_ts = (is_new || has_pricing).then(|| ts.as_str());
+    let id_ts = (is_new || has_identity).then_some(ts.as_str());
+    let cw_ts = (is_new || has_cw).then_some(ts.as_str());
+    let max_output_ts = (is_new || has_max_output).then_some(ts.as_str());
+    let mod_ts = (is_new || has_modalities).then_some(ts.as_str());
+    let eff_ts = (is_new || has_efforts).then_some(ts.as_str());
+    let price_ts = (is_new || has_pricing).then_some(ts.as_str());
     let id: ModelId = conn
         .query_row(
             "INSERT INTO llm_models(
                 id,provider_id,model_key,identity_ts,
                 context_window_tokens,context_window_ts,
+                max_output_tokens,max_output_ts,
                 input_modalities,input_modalities_ts,
                 reasoning_efforts,reasoning_efforts_ts,
                 pricing,pricing_ts,sync_rev
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
              ON CONFLICT(id) DO UPDATE SET
                provider_id=excluded.provider_id,
                model_key=excluded.model_key,
-               identity_ts=coalesce(?14, llm_models.identity_ts),
+               identity_ts=coalesce(?16, llm_models.identity_ts),
                context_window_tokens=excluded.context_window_tokens,
-               context_window_ts=coalesce(?15, llm_models.context_window_ts),
+               context_window_ts=coalesce(?17, llm_models.context_window_ts),
+               max_output_tokens=excluded.max_output_tokens,
+               max_output_ts=coalesce(?18, llm_models.max_output_ts),
                input_modalities=excluded.input_modalities,
-               input_modalities_ts=coalesce(?16, llm_models.input_modalities_ts),
+               input_modalities_ts=coalesce(?19, llm_models.input_modalities_ts),
                reasoning_efforts=excluded.reasoning_efforts,
-               reasoning_efforts_ts=coalesce(?17, llm_models.reasoning_efforts_ts),
+               reasoning_efforts_ts=coalesce(?20, llm_models.reasoning_efforts_ts),
                pricing=excluded.pricing,
-               pricing_ts=coalesce(?18, llm_models.pricing_ts),
+               pricing_ts=coalesce(?21, llm_models.pricing_ts),
                sync_rev=excluded.sync_rev
              RETURNING id",
             params![
@@ -700,6 +723,8 @@ fn save_model(conn: &Connection, id: Option<ModelId>, fields: Document) -> Resul
                 model.model_key,
                 ts,
                 model.context_window_tokens,
+                ts,
+                model.max_output_tokens,
                 ts,
                 json!(model.input_modalities),
                 ts,
@@ -710,6 +735,7 @@ fn save_model(conn: &Connection, id: Option<ModelId>, fields: Document) -> Resul
                 rev,
                 id_ts,
                 cw_ts,
+                max_output_ts,
                 mod_ts,
                 eff_ts,
                 price_ts

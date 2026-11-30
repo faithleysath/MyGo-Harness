@@ -101,6 +101,7 @@ struct App {
     codemode: Arc<codemode::Engine>,
     client: reqwest::Client,
     mcp_probes: Arc<tokio::sync::Semaphore>,
+    discovery: Arc<catalog::Discovery>,
     streams: events::Hub,
     stopping: CancellationToken,
     workers: TaskTracker,
@@ -559,6 +560,7 @@ async fn serve(
         let app = App {
             codemode: Arc::new(codemode::Engine::new(threads, make_client()?)?),
             mcp_probes: Arc::new(tokio::sync::Semaphore::new(4)),
+            discovery: Arc::default(),
             db,
             cluster,
             exec: exec.clone(),

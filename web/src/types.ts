@@ -1,3 +1,5 @@
+import type { PriceBook } from "./PricingEditor.tsx";
+
 export type Theme = "light" | "dark";
 export type ThemePref = "system" | "light" | "dark";
 export type MainTab = "chat" | "trace" | "context";
@@ -87,11 +89,45 @@ export interface ModelInfo {
   provider_id: string;
   model_key: string;
   context_window_tokens: number | null;
+  max_output_tokens: number | null;
   input_modalities: string[];
   reasoning_efforts: string[];
-  pricing: Record<string, unknown> | null;
+  pricing: PriceBook | null;
   archived_at: number | null;
   provider_archived_at: number | null;
+}
+
+export interface CatalogModel {
+  model_key: string;
+  name: string;
+  context_window_tokens: number | null;
+  max_output_tokens: number | null;
+  input_modalities: string[];
+  reasoning_efforts: string[];
+  pricing: PriceBook | null;
+}
+
+export interface PresetProvider {
+  id: string;
+  name: string;
+  protocol: ProviderProtocol;
+  base_url: string;
+  models: CatalogModel[];
+}
+
+export interface PresetCatalog {
+  providers: PresetProvider[];
+  warning: string | null;
+}
+
+export interface RemoteModel extends CatalogModel {
+  exists: boolean;
+  matched: boolean;
+}
+
+export interface RemoteModels {
+  models: RemoteModel[];
+  warning: string | null;
 }
 
 export type McpTransport = "streamable-http" | "stdio";
