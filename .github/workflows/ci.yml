@@ -16,7 +16,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  webui-and-scripts:
+  web:
     name: WebUI & Scripts
     runs-on: ubuntu-24.04
     steps:
@@ -24,21 +24,27 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
 
-      - name: Build WebUI and verify embedded assets are up to date
+      - name: Build WebUI assets
         run: |
           cd web
           bun install --frozen-lockfile
           bun run build
-          cd ..
-          git diff --exit-code -- src/webui/
 
       - name: Check install.sh and release.py syntax
         run: |
           sh -n install.sh
-          python3 -m py_compile tools/release.py
+          python3 -m py_compile scripts/release.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: webui-assets
+          path: src/webui/*
+          retention-days: 1
+          if-no-files-found: error
 
   rust-check:
     name: Rust Check (${{ matrix.target }})
+    needs: web
     strategy:
       fail-fast: false
       matrix:
@@ -52,6 +58,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: webui-assets
+          path: src/webui
 
       - name: Install Linux system libraries
         if: runner.os == 'Linux'
@@ -68,4 +79,6 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Cargo check
+        env:
+          MYGO_WEBUI_PREBUILT: "1"
         run: cargo check --locked --target ${{ matrix.target }}

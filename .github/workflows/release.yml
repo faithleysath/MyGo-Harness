@@ -19,8 +19,40 @@ env:
   UPX_VERSION: "5.3.0"
 
 jobs:
+  web:
+    name: Build Web & Codemode Assets
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Build WebUI and minify codemode scripts
+        run: |
+          cd web
+          bun install --frozen-lockfile
+          bun run build
+          cd ..
+          mkdir -p .prebuilt/codemode
+          bun scripts/minify-codemode.mjs .prebuilt/codemode
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: webui-assets
+          path: src/webui/*
+          retention-days: 1
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codemode-assets
+          path: .prebuilt/codemode/*
+          retention-days: 1
+          if-no-files-found: error
+
   build:
     name: Build (${{ matrix.target }})
+    needs: web
     strategy:
       fail-fast: false
       matrix:
@@ -28,15 +60,19 @@ jobs:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             upx_arch: amd64_linux
+            no_upx: false
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             upx_arch: arm64_linux
+            no_upx: false
           - os: macos-15
             target: aarch64-apple-darwin
             upx_arch: ""
+            no_upx: true
           - os: macos-15
             target: x86_64-apple-darwin
             upx_arch: ""
+            no_upx: true
           - os: windows-2022
             target: x86_64-pc-windows-msvc
             upx_arch: win64
@@ -51,7 +87,15 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: webui-assets
+          path: src/webui
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: codemode-assets
+          path: .prebuilt/codemode
 
       - name: Install Linux dependencies and UPX
         if: runner.os == 'Linux'
@@ -59,16 +103,10 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libsqlite3-dev binutils xz-utils curl
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libsqlite3-dev xz-utils curl
           curl -fsSL "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/upx-${UPX_VERSION}-${{ matrix.upx_arch }}.tar.xz" -o /tmp/upx.tar.xz
           tar -xf /tmp/upx.tar.xz -C /tmp
           sudo install -m 755 "/tmp/upx-${UPX_VERSION}-${{ matrix.upx_arch }}/upx" /usr/local/bin/upx
-          upx --version
-
-      - name: Install macOS UPX
-        if: runner.os == 'macOS'
-        run: |
-          brew install upx
           upx --version
 
       - name: Install Windows UPX
@@ -107,6 +145,8 @@ jobs:
         env:
           MYGO_RELEASE_REPO: ${{ github.repository }}
           MYGO_RELEASE_VERSION: ${{ steps.ver.outputs.tag }}
+          MYGO_WEBUI_PREBUILT: "1"
+          MYGO_CODEMODE_DIR: ${{ github.workspace }}/.prebuilt/codemode
           NO_UPX: ${{ matrix.no_upx }}
         run: |
           set -euo pipefail
@@ -114,9 +154,9 @@ jobs:
             unset MYGO_RELEASE_VERSION
           fi
           if [ "${NO_UPX}" = "true" ]; then
-            python3 tools/release.py --target "${{ matrix.target }}" --no-upx
+            python3 scripts/release.py --target "${{ matrix.target }}" --no-upx
           else
-            python3 tools/release.py --target "${{ matrix.target }}"
+            python3 scripts/release.py --target "${{ matrix.target }}"
           fi
 
       - uses: actions/upload-artifact@v4
@@ -139,6 +179,7 @@ jobs:
         with:
           path: release-artifacts
           merge-multiple: true
+          pattern: dist-*
 
       - name: Verify required assets and generate BLAKE3SUMS & SHA256SUMS
         run: |

@@ -2,5 +2,6 @@
 /mygo.sqlite3*
 /mygo.log
 /target/
+/src/webui/
 /web/node_modules/
 /.task/

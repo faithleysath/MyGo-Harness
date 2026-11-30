@@ -71,13 +71,25 @@ fn git_build() -> Option<String> {
 fn embed_codemode() {
     let out = env::var_os("OUT_DIR").expect("Cargo OUT_DIR");
     let files = ["bootstrap.js", "decoder.js", "webapi.js"];
+    println!("cargo::rerun-if-env-changed=MYGO_CODEMODE_DIR");
+    if let Some(prebuilt) = env::var_os("MYGO_CODEMODE_DIR") {
+        let dir = Path::new(&prebuilt);
+        for file in files {
+            let src = dir.join(file);
+            println!("cargo::rerun-if-changed={}", src.display());
+            std::fs::copy(&src, Path::new(&out).join(file)).unwrap_or_else(|err| {
+                panic!("copy prebuilt codemode script {}: {err}", src.display())
+            });
+        }
+        return;
+    }
     for file in files {
         println!("cargo::rerun-if-changed=src/codemode/{file}");
     }
-    println!("cargo::rerun-if-changed=tools/minify-codemode.mjs");
+    println!("cargo::rerun-if-changed=scripts/minify-codemode.mjs");
     if env::var("PROFILE").as_deref() == Ok("release") {
         match Command::new("bun")
-            .arg("tools/minify-codemode.mjs")
+            .arg("scripts/minify-codemode.mjs")
             .arg(&out)
             .status()
         {
@@ -98,7 +110,92 @@ fn embed_codemode() {
     }
 }
 
+fn ensure_webui() {
+    println!("cargo::rerun-if-env-changed=MYGO_WEBUI_PREBUILT");
+    let outputs = [
+        Path::new("src/webui/index.html"),
+        Path::new("src/webui/app.js.gz"),
+        Path::new("src/webui/app.css.gz"),
+    ];
+    let all_present = outputs.iter().all(|p| p.is_file());
+    if env::var("MYGO_WEBUI_PREBUILT").as_deref() == Ok("1") {
+        assert!(
+            all_present,
+            "MYGO_WEBUI_PREBUILT=1 is set but src/webui/ artifacts are missing"
+        );
+        for p in outputs {
+            println!("cargo::rerun-if-changed={}", p.display());
+        }
+        return;
+    }
+
+    let mut latest_src = None;
+    for path in [
+        Path::new("web/build.mjs"),
+        Path::new("web/package.json"),
+        Path::new("web/tsconfig.json"),
+    ] {
+        println!("cargo::rerun-if-changed={}", path.display());
+        if let Ok(mtime) = std::fs::metadata(path).and_then(|m| m.modified()) {
+            latest_src = Some(latest_src.map_or(mtime, |cur| std::cmp::max(cur, mtime)));
+        }
+    }
+    println!("cargo::rerun-if-changed=web/src");
+    if let Ok(entries) = std::fs::read_dir("web/src") {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            println!("cargo::rerun-if-changed={}", path.display());
+            if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
+                latest_src = Some(latest_src.map_or(mtime, |cur| std::cmp::max(cur, mtime)));
+            }
+        }
+    }
+
+    let oldest_out = outputs
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+        .min();
+    let needs_build = !all_present
+        || matches!((latest_src, oldest_out), (Some(src), Some(out)) if src > out);
+    if !needs_build {
+        return;
+    }
+
+    if !Path::new("web/node_modules").is_dir() {
+        let install = Command::new("bun")
+            .args(["install", "--frozen-lockfile"])
+            .current_dir("web")
+            .status();
+        match install {
+            Ok(status) if status.success() => {}
+            Ok(status) => panic!("bun install failed in web/: {status}"),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                panic!(
+                    "WebUI assets are missing or outdated in src/webui/; install Bun and run 'cd web && bun install && bun run build'"
+                );
+            }
+            Err(err) => panic!("starting bun install: {err}"),
+        }
+    }
+
+    let build = Command::new("bun")
+        .args(["run", "build"])
+        .current_dir("web")
+        .status();
+    match build {
+        Ok(status) if status.success() => {}
+        Ok(status) => panic!("bun run build failed in web/: {status}"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            panic!(
+                "WebUI assets are missing or outdated in src/webui/; install Bun and run 'cd web && bun install && bun run build'"
+            );
+        }
+        Err(err) => panic!("starting bun run build: {err}"),
+    }
+}
+
 fn main() {
+    ensure_webui();
     embed_codemode();
     println!("cargo::rerun-if-env-changed=MYGO_RELEASE_REPO");
     println!("cargo::rerun-if-env-changed=MYGO_RELEASE_API");
