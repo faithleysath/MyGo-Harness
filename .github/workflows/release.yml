@@ -1,0 +1,182 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing SemVer tag to build (dry-run without publishing unless tag matches ref)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  UPX_VERSION: "5.3.0"
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            upx_arch: amd64_linux
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            upx_arch: arm64_linux
+          - os: macos-15
+            target: aarch64-apple-darwin
+            upx_arch: ""
+          - os: macos-15
+            target: x86_64-apple-darwin
+            upx_arch: ""
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            upx_arch: win64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Install Linux dependencies and UPX
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libsqlite3-dev binutils xz-utils curl
+          curl -fsSL "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/upx-${UPX_VERSION}-${{ matrix.upx_arch }}.tar.xz" -o /tmp/upx.tar.xz
+          tar -xf /tmp/upx.tar.xz -C /tmp
+          sudo install -m 755 "/tmp/upx-${UPX_VERSION}-${{ matrix.upx_arch }}/upx" /usr/local/bin/upx
+          upx --version
+
+      - name: Install macOS UPX
+        if: runner.os == 'macOS'
+        run: |
+          brew install upx
+          upx --version
+
+      - name: Install Windows UPX
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $url = "https://github.com/upx/upx/releases/download/v$env:UPX_VERSION/upx-$env:UPX_VERSION-${{ matrix.upx_arch }}.zip"
+          Invoke-WebRequest -Uri $url -OutFile "$env:TEMP\upx.zip"
+          Expand-Archive -Path "$env:TEMP\upx.zip" -DestinationPath "$env:TEMP\upx" -Force
+          $upxDir = Join-Path "$env:TEMP\upx" "upx-$env:UPX_VERSION-${{ matrix.upx_arch }}"
+          Add-Content -Path $env:GITHUB_PATH -Value $upxDir
+
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Resolve release version
+        id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG=""
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and pack release artifacts
+        shell: bash
+        env:
+          MYGO_RELEASE_REPO: ${{ github.repository }}
+          MYGO_RELEASE_VERSION: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MYGO_RELEASE_VERSION}" ]; then
+            unset MYGO_RELEASE_VERSION
+          fi
+          python3 tools/release.py --target "${{ matrix.target }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Verify required assets and generate BLAKE3SUMS & SHA256SUMS
+        run: |
+          python3 -m pip install --quiet blake3
+          python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+          import blake3
+
+          root = Path("release-artifacts")
+          required = [
+              "mygo-x86_64-unknown-linux-gnu",
+              "mygo-aarch64-unknown-linux-gnu",
+              "mygo-aarch64-apple-darwin",
+              "mygo-x86_64-apple-darwin",
+              "mygo-x86_64-pc-windows-msvc.exe",
+          ]
+          missing = [name for name in required if not (root / name).is_file()]
+          if missing:
+              raise SystemExit(f"Missing required release assets: {missing}")
+
+          files = sorted(
+              p for p in root.iterdir()
+              if p.is_file() and p.name not in {"BLAKE3SUMS", "SHA256SUMS"}
+          )
+          b3_lines = []
+          sha_lines = []
+          for p in files:
+              data = p.read_bytes()
+              b3_lines.append(f"{blake3.blake3(data).hexdigest()}  {p.name}\n")
+              sha_lines.append(f"{hashlib.sha256(data).hexdigest()}  {p.name}\n")
+
+          (root / "BLAKE3SUMS").write_text("".join(b3_lines), encoding="utf-8")
+          (root / "SHA256SUMS").write_text("".join(sha_lines), encoding="utf-8")
+          print("Generated BLAKE3SUMS and SHA256SUMS for", len(files), "files.")
+          PY
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          EXTRA_FLAGS=""
+          case "$TAG" in
+            *-*) EXTRA_FLAGS="--prerelease" ;;
+          esac
+          gh release create "$TAG" release-artifacts/* \
+            --title "MyGO Harness $TAG" \
+            --generate-notes \
+            $EXTRA_FLAGS

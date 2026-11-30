@@ -1,0 +1,304 @@
+#!/bin/sh
+# MyGO Harness installer for macOS and Linux.
+# Usage:
+#   curl -fsSL https://raw.githubusercontent.com/faithleysath/mygo-harness/main/install.sh | sh
+#
+# Optional environment variables:
+#   MYGO_RELEASE_SOURCE   GitHub "owner/repo", repo URL, or Releases API JSON URL
+#                         (default: faithleysath/mygo-harness)
+#   MYGO_RELEASE_CHANNEL  "stable" (default) or "prerelease"
+#   MYGO_SYSTEM           Set to 1 for system-wide install/service (requires root/sudo)
+#   MYGO_NO_START         Set to 1 to skip service install/start after binary install
+
+set -eu
+
+DEFAULT_REPO="faithleysath/mygo-harness"
+RELEASE_SOURCE="${MYGO_RELEASE_SOURCE:-$DEFAULT_REPO}"
+RELEASE_CHANNEL="${MYGO_RELEASE_CHANNEL:-stable}"
+
+say() {
+    printf '%s\n' "$*"
+}
+
+err() {
+    printf 'error: %s\n' "$*" >&2
+    exit 1
+}
+
+need_cmd() {
+    command -v "$1" >/dev/null 2>&1 || err "required command not found: $1"
+}
+
+detect_target() {
+    os="$(uname -s)"
+    arch="$(uname -m)"
+    case "$os" in
+        Darwin)
+            case "$arch" in
+                arm64|aarch64) printf '%s' "aarch64-apple-darwin" ;;
+                x86_64|amd64)  printf '%s' "x86_64-apple-darwin" ;;
+                *) err "unsupported macOS architecture: $arch" ;;
+            esac
+            ;;
+        Linux)
+            case "$arch" in
+                x86_64|amd64)  printf '%s' "x86_64-unknown-linux-gnu" ;;
+                aarch64|arm64) printf '%s' "aarch64-unknown-linux-gnu" ;;
+                *) err "unsupported Linux architecture: $arch" ;;
+            esac
+            ;;
+        *)
+            err "unsupported operating system: $os (Windows users should download the .exe directly)"
+            ;;
+    esac
+}
+
+resolve_api_url() {
+    src="$1"
+    case "$src" in
+        http://*|https://*)
+            trimmed="${src%/}"
+            case "$trimmed" in
+                https://github.com/*/*)
+                    rest="${trimmed#https://github.com/}"
+                    rest="${rest%.git}"
+                    case "$rest" in
+                        */*/*) printf '%s' "$trimmed" ;;
+                        */*)   printf 'https://api.github.com/repos/%s/releases' "$rest" ;;
+                        *)     err "invalid GitHub repository URL: $src" ;;
+                    esac
+                    ;;
+                *)
+                    printf '%s' "$trimmed"
+                    ;;
+            esac
+            ;;
+        */*)
+            printf 'https://api.github.com/repos/%s/releases' "$src"
+            ;;
+        *)
+            err "invalid MYGO_RELEASE_SOURCE: $src"
+            ;;
+    esac
+}
+
+download() {
+    url="$1"
+    dest="$2"
+    accept="${3:-}"
+    if command -v curl >/dev/null 2>&1; then
+        if [ -n "$accept" ]; then
+            curl -fsSL --connect-timeout 15 --max-time 300 -H "Accept: $accept" -H "User-Agent: mygo-installer" "$url" -o "$dest"
+        else
+            curl -fsSL --connect-timeout 15 --max-time 300 -H "User-Agent: mygo-installer" "$url" -o "$dest"
+        fi
+    elif command -v wget >/dev/null 2>&1; then
+        if [ -n "$accept" ]; then
+            wget -q --timeout=30 --header="Accept: $accept" --user-agent="mygo-installer" -O "$dest" "$url"
+        else
+            wget -q --timeout=30 --user-agent="mygo-installer" -O "$dest" "$url"
+        fi
+    else
+        err "curl or wget is required to download MyGO Harness"
+    fi
+}
+
+select_release() {
+    releases_json="$1"
+    asset_name="$2"
+    channel="$3"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$releases_json" "$asset_name" "$channel" <<'PY'
+import json
+import re
+import sys
+
+path, asset_name, channel = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(path, "r", encoding="utf-8") as fh:
+    releases = json.load(fh)
+if isinstance(releases, dict):
+    releases = [releases]
+if not isinstance(releases, list):
+    sys.exit("release API did not return a JSON array")
+
+semver_re = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
+
+def pre_key(pre):
+    if pre is None:
+        return (1, ())
+    parts = []
+    for ident in pre.split("."):
+        if ident.isdigit():
+            parts.append((0, int(ident), ""))
+        else:
+            parts.append((1, 0, ident))
+    return (0, tuple(parts))
+
+best = None
+for rel in releases:
+    if not isinstance(rel, dict) or rel.get("draft"):
+        continue
+    tag = rel.get("tag_name") or ""
+    m = semver_re.match(tag)
+    if not m:
+        continue
+    major, minor, patch, pre = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)
+    is_pre = bool(rel.get("prerelease")) or (pre is not None)
+    if channel == "stable" and is_pre:
+        continue
+    assets = rel.get("assets") or []
+    by_name = {a.get("name"): a.get("browser_download_url") for a in assets if isinstance(a, dict)}
+    bin_url = by_name.get(asset_name)
+    if not bin_url:
+        continue
+    key = (major, minor, patch, pre_key(pre))
+    if best is None or key > best[0]:
+        best = (
+            key,
+            tag,
+            bin_url,
+            by_name.get("BLAKE3SUMS") or "",
+            by_name.get("SHA256SUMS") or "",
+        )
+
+if best is None:
+    sys.exit(f"no matching {channel} release found for {asset_name}")
+
+print(best[1])
+print(best[2])
+print(best[3])
+print(best[4])
+PY
+    else
+        err "python3 is required to parse the GitHub Releases index"
+    fi
+}
+
+lookup_checksum() {
+    manifest="$1"
+    filename="$2"
+    awk -v target="$filename" '
+        NF >= 2 {
+            name = $0
+            sub(/^[0-9a-fA-F]+[[:space:]]+/, "", name)
+            if (name == target) {
+                print tolower($1)
+                count++
+            }
+        }
+        END {
+            if (count != 1) exit 1
+        }
+    ' "$manifest"
+}
+
+verify_checksum() {
+    file="$1"
+    asset_name="$2"
+    b3_url="$3"
+    sha_url="$4"
+    tmpdir="$5"
+
+    if [ -n "$b3_url" ] && command -v b3sum >/dev/null 2>&1; then
+        manifest="$tmpdir/BLAKE3SUMS"
+        download "$b3_url" "$manifest"
+        expected="$(lookup_checksum "$manifest" "$asset_name")" || err "missing or duplicate BLAKE3SUMS entry for $asset_name"
+        actual="$(b3sum "$file" | awk '{print tolower($1)}')"
+        [ "$actual" = "$expected" ] || err "BLAKE3 checksum mismatch for $asset_name"
+        say "Verified BLAKE3 checksum."
+        return 0
+    fi
+
+    if [ -n "$sha_url" ]; then
+        manifest="$tmpdir/SHA256SUMS"
+        download "$sha_url" "$manifest"
+        expected="$(lookup_checksum "$manifest" "$asset_name")" || err "missing or duplicate SHA256SUMS entry for $asset_name"
+        if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "$file" | awk '{print tolower($1)}')"
+        elif command -v shasum >/dev/null 2>&1; then
+            actual="$(shasum -a 256 "$file" | awk '{print tolower($1)}')"
+        else
+            err "neither b3sum, sha256sum, nor shasum is available to verify download integrity"
+        fi
+        [ "$actual" = "$expected" ] || err "SHA256 checksum mismatch for $asset_name"
+        say "Verified SHA256 checksum."
+        return 0
+    fi
+
+    err "release does not provide a verifiable checksum manifest (need b3sum for BLAKE3SUMS or SHA256SUMS)"
+}
+
+main() {
+    case "$RELEASE_CHANNEL" in
+        stable|prerelease) ;;
+        *) err "MYGO_RELEASE_CHANNEL must be 'stable' or 'prerelease'" ;;
+    esac
+
+    target="$(detect_target)"
+    asset_name="mygo-$target"
+    api_url="$(resolve_api_url "$RELEASE_SOURCE")"
+
+    tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/mygo-install.XXXXXX")"
+    trap 'rm -rf "$tmpdir"' EXIT INT TERM
+
+    say "Checking $RELEASE_CHANNEL release for $target..."
+    releases_file="$tmpdir/releases.json"
+    download "$api_url" "$releases_file" "application/vnd.github+json"
+
+    selection="$tmpdir/selection.txt"
+    select_release "$releases_file" "$asset_name" "$RELEASE_CHANNEL" > "$selection"
+    tag="$(sed -n '1p' "$selection")"
+    bin_url="$(sed -n '2p' "$selection")"
+    b3_url="$(sed -n '3p' "$selection")"
+    sha_url="$(sed -n '4p' "$selection")"
+
+    say "Downloading MyGO Harness $tag ($asset_name)..."
+    bin_file="$tmpdir/$asset_name"
+    download "$bin_url" "$bin_file"
+    verify_checksum "$bin_file" "$asset_name" "$b3_url" "$sha_url" "$tmpdir"
+    chmod 755 "$bin_file"
+
+    scope_flag=""
+    install_dir="${HOME}/.local/bin"
+    if [ "${MYGO_SYSTEM:-0}" = "1" ]; then
+        scope_flag="--system"
+        install_dir="/usr/local/bin"
+    fi
+
+    if [ -n "$scope_flag" ]; then
+        "$bin_file" install "$scope_flag"
+    else
+        "$bin_file" install
+    fi
+
+    installed_bin="$install_dir/mygo"
+    if [ "${MYGO_NO_START:-0}" != "1" ]; then
+        if [ -n "$scope_flag" ]; then
+            "$installed_bin" service "$scope_flag" install
+            "$installed_bin" service "$scope_flag" start
+            "$installed_bin" service "$scope_flag" status || true
+        else
+            "$installed_bin" service install
+            "$installed_bin" service start
+            "$installed_bin" service status || true
+        fi
+    fi
+
+    case ":${PATH:-}:" in
+        *":$install_dir:"*) ;;
+        *)
+            say ""
+            say "Add $install_dir to your PATH to run 'mygo' directly:"
+            say "  export PATH=\"$install_dir:\$PATH\""
+            ;;
+    esac
+
+    say ""
+    say "MyGO Harness $tag installed successfully."
+    say "Next steps:"
+    say "  mygo service status   # view WebUI address and Bearer token"
+    say "  mygo update           # update directly without re-running this script"
+    say "  mygo uninstall        # remove the service and executable"
+}
+
+main "$@"

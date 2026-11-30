@@ -66,14 +66,14 @@ def linux_requirements(executable, artifact):
     return path
 
 
-def release(target, host):
+def release(target, host, use_upx=True):
     mac = target.endswith("-apple-darwin")
     if not (mac or "-linux-" in target or "-windows-" in target):
         raise SystemExit(f"Unsupported release target: {target}")
     if mac and sys.platform != "darwin":
         raise SystemExit("Build macOS disk images on a Mac with hdiutil")
-    if not shutil.which("upx"):
-        raise SystemExit("Install UPX 5.3 or later on PATH to package a release")
+    if use_upx and not shutil.which("upx"):
+        raise SystemExit("Install UPX 5.3 or later on PATH to package a release (or pass --no-upx)")
 
     executable = build(target)
     dist = executable.parent / "dist"
@@ -81,28 +81,51 @@ def release(target, host):
     with tempfile.TemporaryDirectory(prefix=".pack-", dir=dist) as tmp:
         stage = Path(tmp)
         name = f"mygo-{target}"
-        packed = stage / (name + (".upx" if mac else executable.suffix))
-        options = ["--force-macos"] if mac else []
-        subprocess.run(["upx", "--best", *options, "-o", packed, executable], check=True)
-        subprocess.run(["upx", "-t", packed], check=True)
-        artifacts = [packed]
-        if "-linux-" in target:
-            artifacts.append(linux_requirements(executable, packed))
-        runnable = packed
-        if mac:
-            # Current macOS can run the original signed Mach-O directly from a compressed image.
-            volume = stage / "volume"
-            volume.mkdir()
-            runnable = volume / "mygo"
-            subprocess.run(["upx", "-d", "-o", runnable, packed], check=True)
-            if not filecmp.cmp(executable, runnable, shallow=False):
-                raise SystemExit("UPX did not restore the original Mach-O byte for byte")
-            image = stage / (name + ".dmg")
-            subprocess.run([
-                "hdiutil", "create", "-quiet", "-fs", "HFS+", "-format", "ULMO",
-                "-volname", "MyGO Harness", "-srcfolder", volume, image,
-            ], check=True)
-            artifacts.append(image)
+        raw_name = name + executable.suffix
+        if use_upx:
+            packed = stage / (name + (".upx" if mac else executable.suffix))
+            options = ["--force-macos"] if mac else []
+            subprocess.run(["upx", "--best", *options, "-o", packed, executable], check=True)
+            subprocess.run(["upx", "-t", packed], check=True)
+            artifacts = [packed]
+            if "-linux-" in target:
+                artifacts.append(linux_requirements(executable, packed))
+            runnable = packed
+            if mac:
+                # Current macOS can run the original signed Mach-O directly from a compressed image
+                # and mygo update / install.sh require the runnable bare Mach-O asset.
+                volume = stage / "volume"
+                volume.mkdir()
+                runnable = volume / "mygo"
+                subprocess.run(["upx", "-d", "-o", runnable, packed], check=True)
+                if not filecmp.cmp(executable, runnable, shallow=False):
+                    raise SystemExit("UPX did not restore the original Mach-O byte for byte")
+                bare = stage / raw_name
+                shutil.copy2(runnable, bare)
+                artifacts.append(bare)
+                image = stage / (name + ".dmg")
+                subprocess.run([
+                    "hdiutil", "create", "-quiet", "-fs", "HFS+", "-format", "ULMO",
+                    "-volname", "MyGO Harness", "-srcfolder", volume, image,
+                ], check=True)
+                artifacts.append(image)
+        else:
+            bare = stage / raw_name
+            shutil.copy2(executable, bare)
+            artifacts = [bare]
+            if "-linux-" in target:
+                artifacts.append(linux_requirements(executable, bare))
+            runnable = bare
+            if mac:
+                volume = stage / "volume"
+                volume.mkdir()
+                shutil.copy2(executable, volume / "mygo")
+                image = stage / (name + ".dmg")
+                subprocess.run([
+                    "hdiutil", "create", "-quiet", "-fs", "HFS+", "-format", "ULMO",
+                    "-volname", "MyGO Harness", "-srcfolder", volume, image,
+                ], check=True)
+                artifacts.append(image)
         if target == host:
             subprocess.run([runnable, "--version"], check=True, timeout=15)
         for artifact in artifacts:
@@ -114,7 +137,8 @@ def release(target, host):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", help="Rust target triple (defaults to CARGO_BUILD_TARGET or the host)")
+    parser.add_argument("--no-upx", action="store_true", help="Skip UPX compression and export the bare executable")
     args = parser.parse_args()
     version = subprocess.check_output(["rustc", "-vV"], text=True)
     host = next(line.split()[1] for line in version.splitlines() if line.startswith("host: "))
-    release(args.target or os.environ.get("CARGO_BUILD_TARGET") or host, host)
+    release(args.target or os.environ.get("CARGO_BUILD_TARGET") or host, host, use_upx=not args.no_upx)
