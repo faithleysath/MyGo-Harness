@@ -214,6 +214,48 @@ fn installed_version(path: &Path) -> io::Result<String> {
         .ok_or_else(|| io::Error::other("invalid installed version"))
 }
 
+#[cfg(target_os = "macos")]
+fn extract_dmg_binary(dmg: &Path, dir: &Path) -> io::Result<tempfile::NamedTempFile> {
+    struct DetachGuard(PathBuf);
+    impl Drop for DetachGuard {
+        fn drop(&mut self) {
+            let _ = Command::new("hdiutil")
+                .args(["detach", "-quiet", "-force"])
+                .arg(&self.0)
+                .status();
+        }
+    }
+
+    let mount = tempfile::Builder::new()
+        .prefix(".mygo-dmg-")
+        .tempdir_in(dir)?;
+    let status = Command::new("hdiutil")
+        .args([
+            "attach",
+            "-nobrowse",
+            "-readonly",
+            "-noverify",
+            "-noautoopen",
+            "-quiet",
+            "-mountpoint",
+        ])
+        .arg(mount.path())
+        .arg(dmg)
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "failed to mount macOS release image ({status})"
+        )));
+    }
+    let _detach = DetachGuard(mount.path().to_path_buf());
+    let mut src = fs::File::open(mount.path().join("mygo"))?;
+    let mut dst = tempfile::Builder::new()
+        .prefix(".mygo-update-")
+        .tempfile_in(dir)?;
+    io::copy(&mut src, dst.as_file_mut())?;
+    Ok(dst)
+}
+
 pub fn run(scope: Scope, channel: Option<String>, source: Option<String>) -> io::Result<bool> {
     scope.check()?;
     let target = env!("MYGO_TARGET");
@@ -224,13 +266,18 @@ pub fn run(scope: Scope, channel: Option<String>, source: Option<String>) -> io:
             | "x86_64-apple-darwin"
             | "aarch64-apple-darwin"
             | "x86_64-pc-windows-msvc"
+            | "aarch64-pc-windows-msvc"
     ) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!("no release asset for {target}"),
         ));
     }
-    let asset = format!("mygo-{target}{}", env::consts::EXE_SUFFIX);
+    let asset = if cfg!(target_os = "macos") {
+        format!("mygo-{target}.dmg")
+    } else {
+        format!("mygo-{target}{}", env::consts::EXE_SUFFIX)
+    };
     let installed = scope.binary()?;
     let dest = if installed.try_exists()? {
         installed
@@ -279,7 +326,17 @@ pub fn run(scope: Scope, channel: Option<String>, source: Option<String>) -> io:
         ));
     }
     let restart = service::is_installed(scope)? && service::is_running(scope)?;
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let extracted = extract_dmg_binary(file.path(), dir)?;
+        extracted
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o755))?;
+        extracted.as_file().sync_all()?;
+        extracted.persist(&dest).map_err(|e| e.error)?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         use std::os::unix::fs::PermissionsExt;
         file.as_file()

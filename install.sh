@@ -235,11 +235,21 @@ main() {
     esac
 
     target="$(detect_target)"
-    asset_name="mygo-$target"
+    case "$target" in
+        *-apple-darwin) asset_name="mygo-$target.dmg" ;;
+        *)              asset_name="mygo-$target" ;;
+    esac
     api_url="$(resolve_api_url "$RELEASE_SOURCE")"
 
     tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/mygo-install.XXXXXX")"
-    trap 'rm -rf "$tmpdir"' EXIT INT TERM
+    mount_dir=""
+    cleanup() {
+        if [ -n "$mount_dir" ] && [ -d "$mount_dir" ]; then
+            hdiutil detach -quiet -force "$mount_dir" >/dev/null 2>&1 || true
+        fi
+        rm -rf "$tmpdir"
+    }
+    trap cleanup EXIT INT TERM
 
     say "Checking $RELEASE_CHANNEL release for $target..."
     releases_file="$tmpdir/releases.json"
@@ -253,9 +263,25 @@ main() {
     sha_url="$(sed -n '4p' "$selection")"
 
     say "Downloading MyGo Harness $tag ($asset_name)..."
-    bin_file="$tmpdir/$asset_name"
-    download "$bin_url" "$bin_file"
-    verify_checksum "$bin_file" "$asset_name" "$b3_url" "$sha_url" "$tmpdir"
+    downloaded_file="$tmpdir/$asset_name"
+    download "$bin_url" "$downloaded_file"
+    verify_checksum "$downloaded_file" "$asset_name" "$b3_url" "$sha_url" "$tmpdir"
+
+    case "$asset_name" in
+        *.dmg)
+            need_cmd hdiutil
+            mount_dir="$tmpdir/mount"
+            mkdir -p "$mount_dir"
+            hdiutil attach -nobrowse -readonly -noverify -noautoopen -quiet -mountpoint "$mount_dir" "$downloaded_file"
+            bin_file="$tmpdir/mygo"
+            cp "$mount_dir/mygo" "$bin_file"
+            hdiutil detach -quiet -force "$mount_dir" >/dev/null 2>&1 || true
+            mount_dir=""
+            ;;
+        *)
+            bin_file="$downloaded_file"
+            ;;
+    esac
     chmod 755 "$bin_file"
 
     scope_flag=""

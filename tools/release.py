@@ -87,45 +87,40 @@ def release(target, host, use_upx=True):
             options = ["--force-macos"] if mac else []
             subprocess.run(["upx", "--best", *options, "-o", packed, executable], check=True)
             subprocess.run(["upx", "-t", packed], check=True)
-            artifacts = [packed]
-            if "-linux-" in target:
-                artifacts.append(linux_requirements(executable, packed))
-            runnable = packed
             if mac:
-                # Current macOS can run the original signed Mach-O directly from a compressed image
-                # and mygo update / install.sh require the runnable bare Mach-O asset.
+                # Current macOS can run the original signed Mach-O directly from a compressed image.
                 volume = stage / "volume"
                 volume.mkdir()
                 runnable = volume / "mygo"
                 subprocess.run(["upx", "-d", "-o", runnable, packed], check=True)
                 if not filecmp.cmp(executable, runnable, shallow=False):
                     raise SystemExit("UPX did not restore the original Mach-O byte for byte")
-                bare = stage / raw_name
-                shutil.copy2(runnable, bare)
-                artifacts.append(bare)
                 image = stage / (name + ".dmg")
                 subprocess.run([
                     "hdiutil", "create", "-quiet", "-fs", "HFS+", "-format", "ULMO",
                     "-volname", "MyGo Harness", "-srcfolder", volume, image,
                 ], check=True)
-                artifacts.append(image)
+                artifacts = [image]
+            else:
+                runnable = packed
+                artifacts = [packed]
         else:
-            bare = stage / raw_name
-            shutil.copy2(executable, bare)
-            artifacts = [bare]
-            if "-linux-" in target:
-                artifacts.append(linux_requirements(executable, bare))
-            runnable = bare
             if mac:
                 volume = stage / "volume"
                 volume.mkdir()
-                shutil.copy2(executable, volume / "mygo")
+                runnable = volume / "mygo"
+                shutil.copy2(executable, runnable)
                 image = stage / (name + ".dmg")
                 subprocess.run([
                     "hdiutil", "create", "-quiet", "-fs", "HFS+", "-format", "ULMO",
                     "-volname", "MyGo Harness", "-srcfolder", volume, image,
                 ], check=True)
-                artifacts.append(image)
+                artifacts = [image]
+            else:
+                bare = stage / raw_name
+                shutil.copy2(executable, bare)
+                runnable = bare
+                artifacts = [bare]
         if target == host:
             subprocess.run([runnable, "--version"], check=True, timeout=15)
         for artifact in artifacts:

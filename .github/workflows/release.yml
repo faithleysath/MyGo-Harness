@@ -40,6 +40,11 @@ jobs:
           - os: windows-2022
             target: x86_64-pc-windows-msvc
             upx_arch: win64
+            no_upx: false
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            upx_arch: ""
+            no_upx: true
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -67,7 +72,7 @@ jobs:
           upx --version
 
       - name: Install Windows UPX
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && !matrix.no_upx
         shell: pwsh
         run: |
           $url = "https://github.com/upx/upx/releases/download/v$env:UPX_VERSION/upx-$env:UPX_VERSION-${{ matrix.upx_arch }}.zip"
@@ -102,12 +107,17 @@ jobs:
         env:
           MYGO_RELEASE_REPO: ${{ github.repository }}
           MYGO_RELEASE_VERSION: ${{ steps.ver.outputs.tag }}
+          NO_UPX: ${{ matrix.no_upx }}
         run: |
           set -euo pipefail
           if [ -z "${MYGO_RELEASE_VERSION}" ]; then
             unset MYGO_RELEASE_VERSION
           fi
-          python3 tools/release.py --target "${{ matrix.target }}"
+          if [ "${NO_UPX}" = "true" ]; then
+            python3 tools/release.py --target "${{ matrix.target }}" --no-upx
+          else
+            python3 tools/release.py --target "${{ matrix.target }}"
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
@@ -142,9 +152,10 @@ jobs:
           required = [
               "mygo-x86_64-unknown-linux-gnu",
               "mygo-aarch64-unknown-linux-gnu",
-              "mygo-aarch64-apple-darwin",
-              "mygo-x86_64-apple-darwin",
+              "mygo-aarch64-apple-darwin.dmg",
+              "mygo-x86_64-apple-darwin.dmg",
               "mygo-x86_64-pc-windows-msvc.exe",
+              "mygo-aarch64-pc-windows-msvc.exe",
           ]
           missing = [name for name in required if not (root / name).is_file()]
           if missing:
