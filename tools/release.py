@@ -1,4 +1,4 @@
-"""Build MyGo-Bot and pack release artifacts for the requested Rust target."""
+"""Build MyGO Harness and pack release artifacts for the requested Rust target."""
 
 import argparse
 import filecmp
@@ -100,7 +100,7 @@ def release(target, host):
             image = stage / (name + ".dmg")
             subprocess.run([
                 "hdiutil", "create", "-quiet", "-fs", "HFS+", "-format", "ULMO",
-                "-volname", "MyGo-Bot", "-srcfolder", volume, image,
+                "-volname", "MyGO Harness", "-srcfolder", volume, image,
             ], check=True)
             artifacts.append(image)
         if target == host:

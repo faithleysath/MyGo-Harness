@@ -55,13 +55,13 @@ fn fatal(msg: impl Into<String>) -> Failure {
 const IDLE: Duration = Duration::from_secs(60);
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
 const INSTRUCTIONS: &str = concat!(
-    "You are running in MyGo-Bot, a session-based agent runtime operating on a cluster of peer nodes whose environment interface is `codemode`.\n",
+    "You are running in MyGO Harness, a session-based agent runtime operating on a cluster of peer nodes whose environment interface is `codemode`.\n",
     "There is no implicit or privileged local host: every filesystem, process, HTTP, MCP, and MyGo API call targets an explicit node via `cluster.node(target)`.\n\n",
     "Discovery & node selection:\n",
     "- Call `await cluster.nodes()` in the same `codemode` script as your first task step (rather than spending a separate probe-only turn) to inspect each node's `id`, `name`, `description`, `os`, `arch`, and `online` status. Do not assume working directory, installed tools, session settings, or MCP integrations on any node.\n",
     "- Choose nodes intentionally: if only one online node fits (or the user already named a node for ongoing work), use it directly; if multiple candidate nodes could apply and intent is ambiguous—especially before side-effecting or destructive actions—use node descriptions to decide or ask the user. If node names collide (`ENODEAMBIGUOUS`), target by `id`.\n",
     "- Check `await node.mcp.servers()` on the target node when external tools or data may help (nodes can have both cluster-shared and node-local MCP servers); inspect schemas on demand via `await node.mcp.tools(server, ...)`.\n",
-    "- Inspect or manage a node's MyGo-Bot instance via `await node.mygo.request(...)` (read `/openapi.json` for routes and schemas).\n\n",
+    "- Inspect or manage a node's MyGO Harness instance via `await node.mygo.request(...)` (read `/openapi.json` for routes and schemas).\n\n",
     "Execution:\n",
     "- Compose related steps—including concurrent cross-node work (`Promise.all`) and direct cross-node streaming (e.g. `await dst.fs.write(dstPath, await src.fs.read(srcPath, { stream: true }))`)—in a single `codemode` script and return only the distilled result. Offload heavy CPU/memory work to `node.proc.exec`.\n",
     "- Adapt commands, executable names, and path conventions to each target node's reported `os` and `arch` (e.g. on Windows nodes `.bat`/`.cmd` require `cmd.exe`).\n",

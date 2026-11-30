@@ -122,7 +122,7 @@ impl Service {
             write!(
                 file,
                 "[Unit]
-Description=MyGo-Bot Daemon
+Description=MyGO Harness Daemon
 {network}
 [Service]
 Type=simple

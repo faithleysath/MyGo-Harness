@@ -62,16 +62,25 @@ export function Icon({ n, s = 15, cls }: { n: IconName; s?: number; cls?: string
 
 export function BrandMark({ size = 24 }: { size?: number }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 32 32" class="brand-svg" aria-hidden="true">
-      <rect width="32" height="32" rx="8" fill="currentColor" />
+    <svg width={size} height={size} viewBox="0 0 64 64" class="brand-svg" aria-hidden="true">
+      <rect x="2" y="2" width="60" height="60" rx="15" fill="var(--surface-2)" stroke="var(--border)" stroke-width="2" />
       <path
-        d="M9 22V10l7 7 7-7v12"
-        fill="none"
-        stroke="var(--accent-ink)"
-        stroke-width="2.6"
-        stroke-linecap="round"
-        stroke-linejoin="round"
+        d="M17 18.5C17 16.567 18.567 15 20.5 15H24.2C25.35 15 26.42 15.56 27.08 16.5L30.8 21.8V35.2L22.6 23.8C22.15 23.18 21.43 22.8 20.66 22.8H17V18.5Z"
+        fill="var(--ink)"
       />
+      <path
+        d="M17 25.5H20.3C21.1 25.5 21.85 25.88 22.32 26.52L24.5 29.5V45.5C24.5 47.433 22.933 49 21 49H20.5C18.567 49 17 47.433 17 45.5V25.5Z"
+        fill="var(--ink)"
+      />
+      <path
+        d="M47 18.5C47 16.567 45.433 15 43.5 15H39.8C38.65 15 37.58 15.56 36.92 16.5L33.2 21.8V35.2L41.4 23.8C41.85 23.18 42.57 22.8 43.34 22.8H47V18.5Z"
+        fill="var(--ink)"
+      />
+      <path
+        d="M47 25.5H43.7C42.9 25.5 42.15 25.88 41.68 26.52L39.5 29.5V45.5C39.5 47.433 41.067 49 43 49H43.5C45.433 49 47 47.433 47 45.5V25.5Z"
+        fill="var(--ink)"
+      />
+      <rect x="28" y="40.5" width="8" height="8.5" rx="2.2" fill="var(--accent)" />
     </svg>
   );
 }

@@ -105,8 +105,8 @@ function TokenGate({ onSuccess }: { onSuccess: () => void }) {
       <form class="gate-card" onSubmit={submit}>
         <div class="brand">
           <BrandMark size={26} />
-          <span class="brand-name">MyGo</span>
-          <span class="brand-tag">BOT</span>
+          <span class="brand-name">MyGO</span>
+          <span class="brand-tag">HARNESS</span>
         </div>
         <p class="muted">{t("Enter the daemon TCP Bearer token to connect.")}</p>
         {err && <div class="err-inline">{err}</div>}
@@ -1580,8 +1580,8 @@ function App() {
                 <div class="welcome-card">
                   <div class="brand">
                     <BrandMark size={28} />
-                    <span class="brand-name">MyGo</span>
-                    <span class="brand-tag">BOT</span>
+                    <span class="brand-name">MyGO</span>
+                    <span class="brand-tag">HARNESS</span>
                   </div>
                   <p class="muted">{t("Select a session from the sidebar or create a new one.")}</p>
                   {models.filter((m) => !m.archived_at && !m.provider_archived_at).length === 0 && (

@@ -837,7 +837,7 @@ fn client_meta(protocol_version: &str) -> Value {
     json!({
         "io.modelcontextprotocol/protocolVersion": protocol_version,
         "io.modelcontextprotocol/clientInfo": {
-            "name": "mygo-bot",
+            "name": "mygo-harness",
             "version": crate::VERSION,
         },
         "io.modelcontextprotocol/clientCapabilities": {},
@@ -985,7 +985,7 @@ impl Client {
                     "protocolVersion": "2025-11-25",
                     "capabilities": {},
                     "clientInfo": {
-                        "name": "mygo-bot",
+                        "name": "mygo-harness",
                         "version": crate::VERSION,
                     }
                 });

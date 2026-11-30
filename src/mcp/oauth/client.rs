@@ -679,7 +679,7 @@ impl OAuthHttp {
         let reg_url = metadata.registration_endpoint.as_deref().ok_or_else(fail)?;
         let mut current = Url::parse(reg_url).map_err(|_| fail())?;
         let mut payload = serde_json::json!({
-            "client_name": "MyGo-Bot",
+            "client_name": "MyGO Harness",
             "redirect_uris": [redirect_uri],
             "grant_types": ["authorization_code", "refresh_token"],
             "token_endpoint_auth_method": "none",

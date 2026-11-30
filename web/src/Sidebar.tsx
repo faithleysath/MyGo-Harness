@@ -80,8 +80,8 @@ export function Sidebar({
         <div class="sidebar-head">
           <div class="brand">
             <BrandMark size={22} />
-            <span class="brand-name">MyGo</span>
-            <span class="brand-tag">BOT</span>
+            <span class="brand-name">MyGO</span>
+            <span class="brand-tag">HARNESS</span>
           </div>
           <div class="row gap-1">
             <button

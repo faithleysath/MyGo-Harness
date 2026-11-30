@@ -1,5 +1,5 @@
 [package]
-name = "mygo-bot"
+name = "mygo-harness"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
