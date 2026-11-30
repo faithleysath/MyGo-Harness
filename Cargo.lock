@@ -713,9 +713,9 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.15"
+version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
+checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
 name = "fixedbitset"
@@ -1702,6 +1702,7 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "chrono",
+ "find-msvc-tools",
  "form_urlencoded",
  "futures-util",
  "getrandom 0.4.3",
@@ -1713,6 +1714,7 @@ dependencies = [
  "rquickjs",
  "rusqlite",
  "rustix",
+ "semver",
  "serde",
  "serde_json",
  "subtle",

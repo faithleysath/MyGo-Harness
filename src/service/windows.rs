@@ -1,0 +1,808 @@
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    fs::{self, File},
+    io::{self, IsTerminal, Read, Seek, SeekFrom, Write},
+    mem::size_of,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    num::NonZeroUsize,
+    os::windows::{
+        ffi::OsStringExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
+    path::PathBuf,
+    process::{Command, ExitCode, Stdio},
+    ptr::null_mut,
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
+    sync::{Semaphore, oneshot},
+};
+use windows_sys::Win32::{
+    Foundation::{
+        ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_BUSY, ERROR_SUCCESS, INVALID_HANDLE_VALUE, LocalFree,
+        WAIT_OBJECT_0,
+    },
+    NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCP_STATE_LISTEN, MIB_TCPROW_OWNER_PID,
+        TCP_TABLE_OWNER_PID_LISTENER,
+    },
+    Networking::WinSock::AF_INET,
+    Security::{
+        Authorization::{
+            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        },
+        GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    },
+    Storage::FileSystem::SYNCHRONIZE,
+    System::{
+        Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        },
+        Pipes::GetNamedPipeServerProcessId,
+        Registry::REG_SZ,
+        Threading::{
+            GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW, WaitForSingleObject,
+        },
+    },
+};
+
+use super::Action;
+use crate::install::{self, Key, Scope, wide};
+
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE: &str = "MyGO Harness";
+const SERVICE_ENV: &str = "MYGO_SERVICE_CHILD";
+const SCRIPT: &str = "service-start.vbs";
+const LOG: &str = "mygo.log";
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+const START_TIMEOUT: Duration = Duration::from_secs(30);
+const STOP_TIMEOUT: Duration = Duration::from_secs(20);
+const IPC_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Serialize, Deserialize)]
+struct RuntimeInfo {
+    pid: u32,
+    listen: SocketAddr,
+    token: String,
+}
+
+fn current_user_sid() -> io::Result<String> {
+    let mut raw = null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut needed = 0u32;
+    unsafe {
+        GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut memory = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            memory.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let user = unsafe { &*memory.as_ptr().cast::<TOKEN_USER>() };
+    let mut text = null_mut();
+    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let sid = unsafe {
+        let mut length = 0;
+        while *text.add(length) != 0 {
+            length += 1;
+        }
+        let value =
+            String::from_utf16(std::slice::from_raw_parts(text, length)).map_err(io::Error::other);
+        LocalFree(text.cast());
+        value?
+    };
+    Ok(sid)
+}
+
+fn pipe_name() -> io::Result<String> {
+    Ok(format!(
+        r"\\.\pipe\MyGOHarness.Service.{}",
+        current_user_sid()?
+    ))
+}
+
+fn secure_pipe(name: &str, first: bool) -> io::Result<NamedPipeServer> {
+    let sid = current_user_sid()?;
+    let sddl = wide(OsStr::new(&format!("D:P(A;;GA;;;{sid})")));
+    let mut descriptor = null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mut attrs = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let result = unsafe {
+        ServerOptions::new()
+            .first_pipe_instance(first)
+            .reject_remote_clients(true)
+            .create_with_security_attributes_raw(
+                name,
+                (&mut attrs as *mut SECURITY_ATTRIBUTES).cast(),
+            )
+    };
+    unsafe {
+        LocalFree(descriptor);
+    }
+    result
+}
+
+fn direct_parent_pid() -> io::Result<u32> {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut present = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
+    while present != 0 {
+        if entry.th32ProcessID == std::process::id() {
+            return Ok(entry.th32ParentProcessID);
+        }
+        present = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
+    }
+    Err(io::Error::other(
+        "could not determine the service process parent",
+    ))
+}
+
+/// Called only from the running daemon's Tokio runtime after its listener is ready.
+pub fn publish_runtime(
+    listen: SocketAddr,
+    token: Arc<str>,
+) -> io::Result<Option<oneshot::Receiver<()>>> {
+    // Descendants inherit the environment; only the direct daemon launched by
+    // `service start` may claim the service pipe.
+    let Some(parent) = env::var_os(SERVICE_ENV).and_then(|s| s.to_str()?.parse::<u32>().ok())
+    else {
+        return Ok(None);
+    };
+    if parent == 0 || direct_parent_pid()? != parent {
+        return Ok(None);
+    }
+    if listen.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) || listen.port() == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Windows user service must listen on 127.0.0.1",
+        ));
+    }
+    let name = pipe_name()?;
+    // First-instance creation prevents another process from joining a pre-existing pipe.
+    let first = secure_pipe(&name, true)?;
+    let (tx, rx) = oneshot::channel();
+    let signal = Arc::new(Mutex::new(Some(tx)));
+    let info = Arc::new(RuntimeInfo {
+        pid: std::process::id(),
+        listen,
+        token: token.to_string(),
+    });
+    let limit = Arc::new(Semaphore::new(8));
+    tokio::spawn(async move {
+        let mut waiting = first;
+        loop {
+            if let Err(error) = waiting.connect().await {
+                tracing::error!(%error, "Windows service IPC failed");
+                break;
+            }
+            let next = match secure_pipe(&name, false) {
+                Ok(next) => next,
+                Err(error) => {
+                    tracing::error!(%error, "Windows service IPC failed");
+                    break;
+                }
+            };
+            let connection = std::mem::replace(&mut waiting, next);
+            let Ok(permit) = limit.clone().try_acquire_owned() else {
+                continue;
+            };
+            let info = info.clone();
+            let signal = signal.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let _ =
+                    tokio::time::timeout(IPC_TIMEOUT, serve_connection(connection, info, signal))
+                        .await;
+            });
+        }
+    });
+    Ok(Some(rx))
+}
+
+async fn serve_connection(
+    mut pipe: NamedPipeServer,
+    info: Arc<RuntimeInfo>,
+    signal: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+) -> io::Result<()> {
+    let mut payload = serde_json::to_vec(&*info).map_err(io::Error::other)?;
+    payload.push(b'\n');
+    pipe.write_all(&payload).await?;
+    let mut reader = BufReader::new(&mut pipe);
+    let mut command = Vec::new();
+    (&mut reader)
+        .take(16)
+        .read_until(b'\n', &mut command)
+        .await?;
+    if command == b"stop\n" {
+        reader.get_mut().write_all(b"ok\n").await?;
+        if let Some(sender) = signal.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = sender.send(());
+        }
+    }
+    Ok(())
+}
+
+fn process_identity(pid: u32, binary: &std::path::Path) -> io::Result<OwnedHandle> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
+    if process.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    let mut buffer = vec![0u16; 32768];
+    let mut length = buffer.len() as u32;
+    if unsafe {
+        QueryFullProcessImageNameW(process.as_raw_handle(), 0, buffer.as_mut_ptr(), &mut length)
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    buffer.truncate(length as usize);
+    let actual = OsString::from_wide(&buffer);
+    let mut old = binary.as_os_str().to_os_string();
+    old.push(".old");
+    if !install::same_path(&actual, binary.as_os_str()) && !install::same_path(&actual, &old) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "service pipe belongs to a different executable",
+        ));
+    }
+    Ok(process)
+}
+
+fn verify_listener(info: &RuntimeInfo) -> io::Result<()> {
+    let SocketAddr::V4(addr) = info.listen else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "service address is not IPv4 loopback",
+        ));
+    };
+    if *addr.ip() != Ipv4Addr::LOCALHOST
+        || addr.port() == 0
+        || info.token.is_empty()
+        || info.token.len() > 4096
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid service runtime information",
+        ));
+    }
+    let mut size = 0u32;
+    let first = unsafe {
+        GetExtendedTcpTable(
+            null_mut(),
+            &mut size,
+            0,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if first != ERROR_INSUFFICIENT_BUFFER && first != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(first as i32));
+    }
+    for _ in 0..4 {
+        if !(4..=16 * 1024 * 1024).contains(&size) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid TCP table size",
+            ));
+        }
+        let mut memory = vec![0u32; (size as usize).div_ceil(size_of::<u32>())];
+        let result = unsafe {
+            GetExtendedTcpTable(
+                memory.as_mut_ptr().cast(),
+                &mut size,
+                0,
+                AF_INET as u32,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if result == ERROR_INSUFFICIENT_BUFFER {
+            continue;
+        }
+        if result != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(result as i32));
+        }
+        if size < size_of::<u32>() as u32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid TCP table",
+            ));
+        }
+        let count = memory[0] as usize;
+        let Some(required) = count
+            .checked_mul(size_of::<MIB_TCPROW_OWNER_PID>())
+            .and_then(|n| n.checked_add(size_of::<u32>()))
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid TCP table",
+            ));
+        };
+        if required > size as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid TCP table",
+            ));
+        }
+        let rows = unsafe {
+            std::slice::from_raw_parts(memory.as_ptr().add(1).cast::<MIB_TCPROW_OWNER_PID>(), count)
+        };
+        if rows.iter().any(|row| {
+            row.dwState == MIB_TCP_STATE_LISTEN as u32
+                && row.dwOwningPid == info.pid
+                && row.dwLocalAddr == u32::from_ne_bytes(addr.ip().octets())
+                && u16::from_be(row.dwLocalPort as u16) == addr.port()
+        }) {
+            return Ok(());
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "service process does not own the reported TCP listener",
+        ));
+    }
+    Err(io::Error::other("TCP listener table changed repeatedly"))
+}
+
+async fn query(stop: bool, binary: PathBuf) -> io::Result<(RuntimeInfo, OwnedHandle)> {
+    let name = pipe_name()?;
+    let mut pipe = loop {
+        match ClientOptions::new().open(&name) {
+            Ok(pipe) => break pipe,
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                tokio::time::sleep(Duration::from_millis(30)).await
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let mut pid = 0u32;
+    if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let process = process_identity(pid, &binary)?;
+    let mut reader = BufReader::new(&mut pipe);
+    let mut bytes = Vec::new();
+    (&mut reader)
+        .take(8192)
+        .read_until(b'\n', &mut bytes)
+        .await?;
+    if bytes.last() != Some(&b'\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid service IPC response",
+        ));
+    }
+    let info: RuntimeInfo = serde_json::from_slice(&bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if info.pid != pid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "service pipe process identity changed",
+        ));
+    }
+    verify_listener(&info)?;
+    if stop {
+        reader.get_mut().write_all(b"stop\n").await?;
+        let mut answer = Vec::new();
+        (&mut reader)
+            .take(16)
+            .read_until(b'\n', &mut answer)
+            .await?;
+        if answer != b"ok\n" {
+            return Err(io::Error::other("service did not acknowledge stop request"));
+        }
+    }
+    Ok((info, process))
+}
+
+fn request(scope: Scope, stop: bool) -> io::Result<(RuntimeInfo, OwnedHandle)> {
+    scope.check()?;
+    let binary = scope.binary()?;
+    // Callers can already be inside a Tokio runtime. Keep the synchronous CLI/tray API
+    // independent of it instead of attempting to nest runtimes on the same thread.
+    thread::Builder::new()
+        .name("mygo-service-ipc".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(async {
+                tokio::time::timeout(IPC_TIMEOUT, query(stop, binary))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out connecting to the service",
+                        )
+                    })?
+            })
+        })?
+        .join()
+        .map_err(|_| io::Error::other("service IPC thread failed"))?
+}
+
+pub fn runtime(scope: Scope) -> io::Result<(SocketAddr, String)> {
+    let (info, _) = request(scope, false)?;
+    Ok((info.listen, info.token))
+}
+
+pub fn is_running(scope: Scope) -> io::Result<bool> {
+    match request(scope, false) {
+        Ok(_) => Ok(true),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub fn data_dir(scope: Scope) -> io::Result<PathBuf> {
+    scope.check()?;
+    install::local_data()
+}
+
+fn script_path(scope: Scope) -> io::Result<PathBuf> {
+    Ok(data_dir(scope)?.join(SCRIPT))
+}
+fn run_command(scope: Scope) -> io::Result<OsString> {
+    let root = env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let executable = root.join(r"System32\wscript.exe");
+    let script = script_path(scope)?;
+    let mut command = OsString::from("\"");
+    command.push(executable);
+    command.push("\" //B //Nologo \"");
+    command.push(script);
+    command.push("\"");
+    Ok(command)
+}
+
+pub fn is_installed(scope: Scope) -> io::Result<bool> {
+    scope.check()?;
+    let Some(key) = Key::open(RUN_KEY, false, false)? else {
+        return Ok(false);
+    };
+    let Some((_, command)) = key.string(RUN_VALUE)? else {
+        return Ok(false);
+    };
+    if command != run_command(scope)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "a different startup entry already uses the MyGO Harness name",
+        ));
+    }
+    Ok(true)
+}
+
+fn register(scope: Scope) -> io::Result<()> {
+    scope.check()?;
+    let already_installed = is_installed(scope)?;
+    let binary = scope.binary()?;
+    if !binary.try_exists()? {
+        install::ensure_binary(scope)?;
+    }
+    if !fs::metadata(&binary)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "service executable is not a regular file",
+        ));
+    }
+    fs::create_dir_all(data_dir(scope)?)?;
+    // Resolve the executable relative to the script: user paths never become script source.
+    let contents = "Set f = CreateObject(\"Scripting.FileSystemObject\")\r\nSet s = CreateObject(\"WScript.Shell\")\r\nb = f.BuildPath(f.GetParentFolderName(WScript.ScriptFullName), \"bin\\mygo.exe\")\r\ns.Run Chr(34) & b & Chr(34) & \" service start\", 0, False\r\n";
+    fs::write(script_path(scope)?, contents)?;
+    if !already_installed {
+        Key::open(RUN_KEY, true, true)?.unwrap().set_string(
+            RUN_VALUE,
+            &run_command(scope)?,
+            REG_SZ,
+        )?;
+    }
+    println!("installed user service");
+    Ok(())
+}
+
+fn start(scope: Scope) -> io::Result<()> {
+    scope.check()?;
+    if !is_installed(scope)? {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "service is not installed; run `mygo service install`",
+        ));
+    }
+    if is_running(scope)? {
+        println!("service is already running");
+        return Ok(());
+    }
+    let dir = data_dir(scope)?;
+    fs::create_dir_all(&dir)?;
+    let log = crate::daemon::open_log(&dir.join(LOG))?;
+    let binary = scope.binary()?;
+    let mut child = {
+        let _binary_lock = install::binary_lock(&binary)?;
+        Command::new(binary)
+            .args(["daemon", "--foreground", "--listen", "127.0.0.1:0"])
+            .env(SERVICE_ENV, std::process::id().to_string())
+            .current_dir(&dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log))
+            .spawn()?
+    };
+    let deadline = Instant::now() + START_TIMEOUT;
+    loop {
+        match request(scope, false) {
+            Ok((info, _)) if info.pid == child.id() => {
+                println!("service started");
+                return Ok(());
+            }
+            Ok(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "another process claimed the service pipe",
+                ));
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                ()
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+        if let Some(status) = child.try_wait()? {
+            return Err(io::Error::other(format!(
+                "service exited with {status}; see {}",
+                dir.join(LOG).display()
+            )));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "service did not become ready; see {}",
+                    dir.join(LOG).display()
+                ),
+            ));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn stop(scope: Scope) -> io::Result<()> {
+    scope.check()?;
+    let (_, process) = match request(scope, true) {
+        Ok(value) => value,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            println!("service is already stopped");
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    if unsafe { WaitForSingleObject(process.as_raw_handle(), STOP_TIMEOUT.as_millis() as u32) }
+        != WAIT_OBJECT_0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "timed out waiting for the service to stop",
+        ));
+    }
+    println!("service stopped");
+    Ok(())
+}
+
+fn unregister(scope: Scope) -> io::Result<()> {
+    scope.check()?;
+    stop(scope)?;
+    if is_installed(scope)? {
+        if let Some(key) = Key::open(RUN_KEY, true, false)? {
+            key.delete(RUN_VALUE)?;
+        }
+    }
+    match fs::remove_file(script_path(scope)?) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    if !install::launcher_installed()? {
+        install::remove_binary(scope)?;
+    }
+    println!("uninstalled service");
+    Ok(())
+}
+
+fn logs(scope: Scope, lines: NonZeroUsize, follow: bool) -> io::Result<ExitCode> {
+    let path = data_dir(scope)?.join(LOG);
+    let mut file = match File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            println!("no log at {} yet", path.display());
+            return Ok(ExitCode::SUCCESS);
+        }
+        Err(e) => return Err(e),
+    };
+    let end = file.seek(SeekFrom::End(0))?;
+    let mut cursor = end;
+    let mut remaining = lines.get();
+    let mut trailing = true;
+    let mut buffer = [0u8; 8192];
+    'chunks: while cursor > 0 {
+        let take = cursor.min(buffer.len() as u64) as usize;
+        cursor -= take as u64;
+        file.seek(SeekFrom::Start(cursor))?;
+        file.read_exact(&mut buffer[..take])?;
+        for i in (0..take).rev() {
+            if trailing && buffer[i] == b'\n' {
+                trailing = false;
+                continue;
+            }
+            trailing = false;
+            if buffer[i] == b'\n' {
+                remaining -= 1;
+                if remaining == 0 {
+                    cursor += i as u64 + 1;
+                    break 'chunks;
+                }
+            }
+        }
+    }
+    file.seek(SeekFrom::Start(cursor))?;
+    let stdout = io::stdout();
+    let mut output = stdout.lock();
+    io::copy(&mut file, &mut output)?;
+    output.flush()?;
+    if follow {
+        loop {
+            let pos = file.stream_position()?;
+            if file.metadata()?.len() < pos {
+                file.seek(SeekFrom::Start(0))?;
+            }
+            io::copy(&mut file, &mut output)?;
+            output.flush()?;
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn run(scope: Scope, action: Action) -> io::Result<ExitCode> {
+    scope.check()?;
+    match action {
+        Action::InstallBinary => install::install(scope)?,
+        Action::Install => {
+            let _lock = install::service_lock(scope)?;
+            register(scope)?;
+        }
+        Action::Start => {
+            let _lock = install::service_lock(scope)?;
+            start(scope)?;
+        }
+        Action::Stop => {
+            let _lock = install::service_lock(scope)?;
+            stop(scope)?;
+        }
+        Action::Restart => {
+            let _lock = install::service_lock(scope)?;
+            stop(scope)?;
+            start(scope)?;
+        }
+        Action::Status => {
+            println!(
+                "Executable: {}\nData: {}\nLogs: {}",
+                scope.binary()?.display(),
+                data_dir(scope)?.display(),
+                data_dir(scope)?.join(LOG).display()
+            );
+            if !is_installed(scope)? {
+                println!("State: not installed");
+                return Ok(ExitCode::from(3));
+            }
+            match request(scope, false) {
+                Ok((info, _)) => {
+                    println!(
+                        "State: running\nPID: {}\nListen: http://{}",
+                        info.pid, info.listen
+                    );
+                    if io::stdout().is_terminal() {
+                        println!("Token: {}", info.token);
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    println!("State: stopped");
+                    return Ok(ExitCode::from(3));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Action::Logs { lines, follow } => return logs(scope, lines, follow),
+        Action::Uninstall {
+            remove_binary: true,
+        } => {
+            let _lock = install::service_lock(scope)?;
+            unregister(scope)?;
+            install::remove_launcher_locked(scope)?;
+        }
+        Action::Uninstall {
+            remove_binary: false,
+        } => {
+            let _lock = install::service_lock(scope)?;
+            unregister(scope)?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}

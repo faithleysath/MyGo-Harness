@@ -33,14 +33,31 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing = { version = "0.1", features = ["release_max_level_info"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 
+[target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
+semver = "1.0.28"
+
+[build-dependencies]
+semver = "1.0.28"
+
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 native-tls = { version = "0.2.18", features = ["alpn"] }
 
+[target.'cfg(windows)'.build-dependencies]
+find-msvc-tools = "0.1.16"
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock",
+    "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem",
+    "Win32_System_Com", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes",
+    "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 # Generate SQLite bindings and leave the choice of Windows import library to build.rs.
 libsqlite3-sys = { version = "0.40", features = ["in_gecko"] }
 

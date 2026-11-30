@@ -7,6 +7,7 @@ import {
   apiFetchWithHeaders,
   connectSse,
   consumeHashToken,
+  discardHashToken,
   errorMessage,
   getToken,
   makeIdempotencyKey,
@@ -60,6 +61,8 @@ import type {
   SubmittedComposerSnapshot,
   ThemePref,
 } from "./types.ts";
+
+consumeHashToken();
 
 const EMPTY_ITEMS: HistoryItem[] = [];
 
@@ -602,15 +605,16 @@ function App() {
 
   useEffect(() => {
     setUnauthorizedHandler(() => setAuthed(false));
-    consumeHashToken();
     apiFetch<ClusterStatus>("/cluster", { token: getToken() })
       .then((status) => {
         setClusterStatus(status);
         setAuthed(true);
       })
       .catch((e) => {
-        if (e instanceof ApiError && e.status === 401) setAuthed(false);
-        else setBannerErr(errorMessage(e));
+        if (e instanceof ApiError && e.status === 401) {
+          discardHashToken();
+          setAuthed(false);
+        } else setBannerErr(errorMessage(e));
       });
   }, []);
 

@@ -8,18 +8,25 @@ mod daemon;
 mod docs;
 mod events;
 mod id;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg_attr(windows, path = "install/windows.rs")]
 mod install;
+#[cfg(windows)]
+mod launcher;
 mod mcp;
 mod media;
 mod model;
 mod pricing;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod release_config;
+use release_config::release_source;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod service;
 #[cfg(unix)]
 mod socket;
 mod store;
 mod tools;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod update;
 mod webui;
 
 use axum::{
@@ -119,8 +126,8 @@ const HELP_SOCKET_OPTIONS: &str = "";
 const HELP: &str = concat!(
     "Usage: mygo <COMMAND> [OPTIONS]\n\nCommands:\n  daemon     Run the HTTP and SSE API\n",
     cfg_select! {
-        any(target_os = "macos", target_os = "linux") => {
-            "  install    Install the executable\n  uninstall  Unregister the service and remove the executable\n  service    Manage the system service\n"
+        any(target_os = "macos", target_os = "linux", windows) => {
+            "  update     Check for and install a verified release\n  install    Install the executable\n  uninstall  Unregister the service and remove the executable\n  service    Manage the system service\n"
         }
         _ => { "" }
     },
@@ -160,8 +167,12 @@ struct DaemonOptions {
 
 enum Cli {
     Run(DaemonOptions),
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     Manage(install::Scope, service::Action),
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    Update(install::Scope, Option<String>, Option<String>),
+    #[cfg(windows)]
+    Launcher,
     Exit(ExitCode),
 }
 
@@ -228,8 +239,13 @@ fn take_str_value(
 fn parse() -> std::result::Result<Cli, String> {
     let mut args = std::env::args_os().skip(1);
     let Some(command) = args.next() else {
-        println!("{HELP}");
-        return Ok(Cli::Exit(ExitCode::SUCCESS));
+        cfg_select! {
+            windows => { return Ok(Cli::Launcher); }
+            _ => {
+                println!("{HELP}");
+                return Ok(Cli::Exit(ExitCode::SUCCESS));
+            }
+        }
     };
     match command.to_str() {
         Some("-h" | "--help" | "-V" | "--version") => {
@@ -243,10 +259,11 @@ fn parse() -> std::result::Result<Cli, String> {
             }
         }
         Some("daemon") => return DaemonOptions::parse(args),
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        Some("update") => return update::parse(args),
         Some(name @ ("install" | "uninstall" | "service")) => {
             cfg_select! {
-                any(target_os = "macos", target_os = "linux") => { return service::parse(name, args); }
-                windows => { return Err(format!("{name} is not supported on Windows yet")); }
+                any(target_os = "macos", target_os = "linux", windows) => { return service::parse(name, args); }
                 _ => { return Err(format!("{name} is not supported on this platform")); }
             }
         }
@@ -399,11 +416,34 @@ impl DaemonOptions {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    install::cleanup_old();
     let options = match parse() {
         Ok(Cli::Run(options)) => options,
         Ok(Cli::Exit(code)) => return code,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(windows)]
+        Ok(Cli::Launcher) => {
+            return launcher::run().map_or_else(
+                |e| {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                },
+                |()| ExitCode::SUCCESS,
+            );
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        Ok(Cli::Update(scope, channel, source)) => {
+            return update::run(scope, channel, source).map_or_else(
+                |e| {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                },
+                |_| ExitCode::SUCCESS,
+            );
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         Ok(Cli::Manage(scope, action)) => {
+            #[cfg(unix)]
             let system_query = scope == install::Scope::System
                 && matches!(
                     action,
@@ -411,6 +451,7 @@ fn main() -> ExitCode {
                 );
             return service::run(scope, action).unwrap_or_else(|err| {
                 eprintln!("error: {err}");
+                #[cfg(unix)]
                 if system_query && err.kind() == io::ErrorKind::PermissionDenied {
                     eprintln!("try this query with sudo");
                 }
@@ -588,7 +629,18 @@ async fn serve(
     let routes = api::routes(app.clone());
     let web = webui::routes();
     let docs = listen.ip().is_loopback().then(docs::routes);
+    #[cfg(not(windows))]
     let signal = shutdown_signal()?;
+    #[cfg(windows)]
+    let signal = {
+        let service_stop = service::publish_runtime(listen, Arc::from(token.as_str()))?;
+        async move {
+            match service_stop {
+                Some(stop) => stop.await.map_err(io::Error::other),
+                None => shutdown_signal()?.await,
+            }
+        }
+    };
     daemon::Ready {
         listen,
         #[cfg(unix)]

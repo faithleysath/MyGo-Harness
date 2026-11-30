@@ -4,6 +4,7 @@ use crate::{
     codemode, events,
     events::Notice,
     id::{ContextNodeId, ItemId, ModelId, SessionId},
+    release_config::ReleaseSettings,
     store::{self, Session, SessionStatus, session},
 };
 use axum::{
@@ -54,6 +55,10 @@ pub async fn authorize_tcp(
 pub fn routes(app: App) -> Router {
     Router::new()
         .route("/events", get(events::subscribe_global))
+        .route(
+            "/settings/release",
+            get(get_release_settings).put(put_release_settings),
+        )
         .route("/sessions", get(list_sessions).post(create_session))
         .route(
             "/sessions/{sid}",
@@ -80,6 +85,36 @@ pub fn routes(app: App) -> Router {
 
 pub fn internal_routes(app: App) -> Router {
     routes(app).merge(crate::docs::openapi_route())
+}
+
+async fn get_release_settings(State(app): State<App>) -> Result<Json<ReleaseSettings>> {
+    let settings = app.db.call(|s| Ok(ReleaseSettings::read(&s.conn)?)).await?;
+    Ok(Json(settings))
+}
+
+async fn put_release_settings(
+    State(app): State<App>,
+    Json(settings): Json<ReleaseSettings>,
+) -> Result<Json<ReleaseSettings>> {
+    if !matches!(settings.release_channel.as_str(), "stable" | "prerelease") {
+        return Err(Error::bad("invalid release channel"));
+    }
+    crate::release_source(&settings.release_source)
+        .map_err(|_| Error::bad("invalid release source"))?;
+    let settings = app
+        .db
+        .call(move |s| {
+            let changed = s.conn.execute(
+                "UPDATE local_node SET release_channel=?1, release_source=?2 WHERE id=1",
+                params![settings.release_channel, settings.release_source],
+            )?;
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows.into());
+            }
+            Ok(settings)
+        })
+        .await?;
+    Ok(Json(settings))
 }
 
 type Document = Json<Map<String, Value>>;

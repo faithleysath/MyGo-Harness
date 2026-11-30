@@ -81,7 +81,7 @@ fn runtime_dir(uid: u32) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-fn default_path() -> io::Result<PathBuf> {
+pub fn default_path() -> io::Result<PathBuf> {
     let uid = geteuid().as_raw();
     let dir = runtime_dir(uid)?;
     let meta = fs::symlink_metadata(&dir)?;

@@ -1,6 +1,7 @@
 import type { SseStatus } from "./types.ts";
 
 const TOKEN_KEY = "mygo_token";
+let hashToken: string | undefined;
 let onUnauthorized: () => void = () => {};
 
 export class ApiError extends Error {
@@ -21,6 +22,7 @@ export function setUnauthorizedHandler(fn: () => void): void {
 }
 
 export function getToken(): string {
+  if (hashToken !== undefined) return hashToken;
   try {
     return localStorage.getItem(TOKEN_KEY) || "";
   } catch {
@@ -29,23 +31,22 @@ export function getToken(): string {
 }
 
 export function setToken(token: string): void {
+  hashToken = undefined;
   try {
     if (token) localStorage.setItem(TOKEN_KEY, token);
     else localStorage.removeItem(TOKEN_KEY);
   } catch {}
 }
 
-export function consumeHashToken(): string {
-  const hash = location.hash || "";
-  if (!hash.startsWith("#")) return "";
-  const params = new URLSearchParams(hash.slice(1));
-  const token = params.get("token");
-  if (!token) return "";
-  setToken(token);
-  params.delete("token");
-  const rest = params.toString();
-  history.replaceState(null, "", location.pathname + location.search + (rest ? "#" + rest : ""));
-  return token;
+export function consumeHashToken(): void {
+  const params = new URLSearchParams(location.hash.slice(1));
+  if (!params.has("token")) return;
+  hashToken = params.get("token") || "";
+  history.replaceState(null, "", location.pathname + location.search);
+}
+
+export function discardHashToken(): void {
+  if (hashToken !== undefined) hashToken = "";
 }
 
 export function makeIdempotencyKey(): string {

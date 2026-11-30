@@ -283,7 +283,9 @@ CREATE TABLE local_node (
     db_epoch TEXT NOT NULL CHECK (db_epoch != ''),
     meta_seq INTEGER NOT NULL DEFAULT 1 CHECK (meta_seq > 0),
     membership_gen INTEGER NOT NULL DEFAULT 1 CHECK (membership_gen > 0),
-    catalog_rev INTEGER NOT NULL DEFAULT 0 CHECK (catalog_rev >= 0)
+    catalog_rev INTEGER NOT NULL DEFAULT 0 CHECK (catalog_rev >= 0),
+    release_channel TEXT NOT NULL DEFAULT 'stable' CHECK (release_channel IN ('stable','prerelease')),
+    release_source TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE cluster_peers (
@@ -315,4 +317,4 @@ CREATE TABLE watched_sessions (
     session_id TEXT PRIMARY KEY
 ) WITHOUT ROWID;
 
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;

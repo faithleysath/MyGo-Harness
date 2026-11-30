@@ -76,7 +76,11 @@ fn embed_codemode() {
     }
     println!("cargo::rerun-if-changed=tools/minify-codemode.mjs");
     if env::var("PROFILE").as_deref() == Ok("release") {
-        match Command::new("bun").arg("tools/minify-codemode.mjs").arg(&out).status() {
+        match Command::new("bun")
+            .arg("tools/minify-codemode.mjs")
+            .arg(&out)
+            .status()
+        {
             Ok(status) if status.success() => return,
             Ok(status) => panic!("Bun could not minify codemode scripts: {status}"),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -86,16 +90,43 @@ fn embed_codemode() {
         }
     }
     for file in files {
-        std::fs::copy(Path::new("src/codemode").join(file), Path::new(&out).join(file))
-            .expect("copy codemode script");
+        std::fs::copy(
+            Path::new("src/codemode").join(file),
+            Path::new(&out).join(file),
+        )
+        .expect("copy codemode script");
     }
 }
 
 fn main() {
     embed_codemode();
+    println!("cargo::rerun-if-env-changed=MYGO_RELEASE_REPO");
+    println!("cargo::rerun-if-env-changed=MYGO_RELEASE_API");
+    let repo = env::var("MYGO_RELEASE_REPO").unwrap_or_else(|_| "faithleysath/mygo-harness".into());
+    let api = env::var("MYGO_RELEASE_API")
+        .unwrap_or_else(|_| format!("https://api.github.com/repos/{repo}/releases"));
+    assert!(
+        !api.chars().any(char::is_control),
+        "invalid MYGO_RELEASE_API"
+    );
+    println!("cargo::rustc-env=MYGO_DEFAULT_RELEASE_API={api}");
+    println!(
+        "cargo::rustc-env=MYGO_TARGET={}",
+        env::var("TARGET").unwrap()
+    );
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-env-changed=MYGO_BUILD");
-    let mut version = env::var("CARGO_PKG_VERSION").unwrap();
+    println!("cargo::rerun-if-env-changed=MYGO_RELEASE_VERSION");
+    let mut version = match env::var("MYGO_RELEASE_VERSION") {
+        Ok(tag) => {
+            let parsed = semver::Version::parse(tag.strip_prefix('v').unwrap_or(&tag))
+                .expect("MYGO_RELEASE_VERSION must be a semantic release version");
+            assert!(parsed.build.is_empty(), "use MYGO_BUILD for build metadata");
+            parsed.to_string()
+        }
+        Err(env::VarError::NotPresent) => env::var("CARGO_PKG_VERSION").unwrap(),
+        Err(e) => panic!("invalid MYGO_RELEASE_VERSION: {e}"),
+    };
     let build =
         env::var_os("MYGO_BUILD").map_or_else(git_build, |value| {
             let value = value.to_str().expect("MYGO_BUILD must be UTF-8").trim();
@@ -115,6 +146,7 @@ fn main() {
     }
     println!("cargo::rustc-env=MYGO_VERSION={version}");
     if env::var_os("CARGO_CFG_WINDOWS").is_some() {
+        embed_windows_icon();
         // WinSQLite uses stdcall on x86. rusqlite needs the standard C ABI there.
         let library = if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86") {
             "sqlite3"
@@ -123,4 +155,81 @@ fn main() {
         };
         println!("cargo::rustc-link-lib=dylib={library}");
     }
+}
+
+#[cfg(windows)]
+fn windows_sdk_rc() -> Option<std::ffi::OsString> {
+    // The compiler runs on the build host, even when its target is another architecture.
+    [env::consts::ARCH, "x86_64", "x86"]
+        .into_iter()
+        .filter_map(find_msvc_tools::find_windows_sdk)
+        .flat_map(|sdk| {
+            sdk.path()
+                .map(|path| path.join("rc.exe"))
+                .collect::<Vec<_>>()
+        })
+        .find(|path| path.is_file())
+        .map(|path| path.into_os_string())
+}
+
+#[cfg(not(windows))]
+fn windows_sdk_rc() -> Option<std::ffi::OsString> {
+    None
+}
+
+fn embed_windows_icon() {
+    println!("cargo::rerun-if-changed=mygo.rc");
+    println!("cargo::rerun-if-changed=src/mygo.ico");
+    let target = env::var("TARGET").expect("Cargo TARGET");
+    let keys = [
+        format!("RC_{target}"),
+        format!("RC_{}", target.replace('-', "_")),
+        "TARGET_RC".into(),
+        "RC".into(),
+    ];
+    for key in &keys {
+        println!("cargo::rerun-if-env-changed={key}");
+    }
+    let msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    let compiler = keys.iter().find_map(env::var_os).unwrap_or_else(|| {
+        if msvc {
+            windows_sdk_rc().unwrap_or_else(|| {
+                if cfg!(windows) {
+                    "rc.exe".into()
+                } else {
+                    "llvm-rc".into()
+                }
+            })
+        } else {
+            format!("{}-w64-mingw32-windres", target.split('-').next().unwrap()).into()
+        }
+    });
+    let output = Path::new(&env::var_os("OUT_DIR").expect("Cargo OUT_DIR")).join(if msvc {
+        "mygo-icon.res"
+    } else {
+        "mygo-icon.o"
+    });
+    let mut command = Command::new(&compiler);
+    if msvc {
+        command.arg("/fo").arg(&output).arg("mygo.rc");
+    } else {
+        let arch = env::var("CARGO_CFG_TARGET_ARCH").expect("Cargo target architecture");
+        let format = match arch.as_str() {
+            "x86_64" => "pe-x86-64",
+            "x86" => "pe-i386",
+            "aarch64" => "aarch64-w64-mingw32",
+            _ => panic!("unsupported Windows resource target: {arch}"),
+        };
+        command
+            .args(["--target", format, "-i", "mygo.rc", "-O", "coff", "-o"])
+            .arg(&output);
+    }
+    let status = command.status().unwrap_or_else(|err| {
+        panic!("could not start Windows resource compiler {compiler:?}: {err}")
+    });
+    assert!(
+        status.success(),
+        "Windows resource compiler {compiler:?} failed: {status}"
+    );
+    println!("cargo::rustc-link-arg-bin=mygo={}", output.display());
 }

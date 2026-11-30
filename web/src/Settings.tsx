@@ -1467,6 +1467,89 @@ function ClusterTab({ onClusterChanged }: { onClusterChanged: () => void }) {
   );
 }
 
+interface ReleaseSettings {
+  release_channel: "stable" | "prerelease";
+  release_source: string;
+}
+
+function ReleaseSettingsPanel() {
+  const { t } = useI18n();
+  const [settings, setSettings] = useState<ReleaseSettings | null>(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+
+  const load = async () => {
+    setLoading(true);
+    setError("");
+    try {
+      setSettings(await apiFetch<ReleaseSettings>("/settings/release"));
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => { void load(); }, []);
+
+  const save = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!settings || saving) return;
+    setSaving(true);
+    setError("");
+    setSaved(false);
+    try {
+      setSettings(await apiFetch<ReleaseSettings>("/settings/release", {
+        method: "PUT",
+        body: { ...settings, release_source: settings.release_source.trim() },
+      }));
+      setSaved(true);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <section class="panel">
+      <div class="panel-head"><h4>{t("Software updates")}</h4></div>
+      <p class="muted small">{t("These settings apply only to this node. Command-line options and environment variables take precedence.")}</p>
+      {error && <div class="err-inline" role="alert">{error}</div>}
+      {loading && <div class="muted small" role="status">{t("Loading…")}</div>}
+      {!loading && !settings && <button type="button" class="btn-ghost btn-xs" onClick={() => void load()}>{t("Try again")}</button>}
+      {settings && (
+        <form class="form-box" onSubmit={save}>
+          <label class="field">
+            <span>{t("Release channel")}</span>
+            <select value={settings.release_channel} disabled={saving} onChange={(e) => {
+              setSettings({ ...settings, release_channel: e.currentTarget.value as ReleaseSettings["release_channel"] });
+              setSaved(false);
+            }}>
+              <option value="stable">{t("Stable releases")}</option>
+              <option value="prerelease">{t("Include prereleases")}</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>{t("Release source")}</span>
+            <input value={settings.release_source} disabled={saving} autoComplete="off" placeholder="owner/repository or https://…" onInput={(e) => {
+              setSettings({ ...settings, release_source: e.currentTarget.value });
+              setSaved(false);
+            }} />
+            <span class="muted small">{t("Leave blank to use the built-in default source.")}</span>
+          </label>
+          <div class="row gap-1">
+            <button type="submit" class="btn-primary btn-xs" disabled={saving}>{saving ? t("Saving…") : t("Save")}</button>
+            {saved && <span class="muted small" role="status">{t("Saved")}</span>}
+          </div>
+        </form>
+      )}
+    </section>
+  );
+}
+
 export type SettingsTabId = "models" | "mcp" | "cluster" | "usage" | "general";
 
 export interface SettingsProps {
@@ -1553,6 +1636,7 @@ export function Settings({
           )}
           {tab === "general" && (
             <div class="tab-stack">
+              <ReleaseSettingsPanel />
               <div class="panel list-row">
                 <div>
                   <strong>{t("Language")}</strong>
