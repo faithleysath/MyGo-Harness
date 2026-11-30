@@ -177,6 +177,6 @@ jobs:
             *-*) EXTRA_FLAGS="--prerelease" ;;
           esac
           gh release create "$TAG" release-artifacts/* \
-            --title "MyGO Harness $TAG" \
+            --title "MyGo Harness $TAG" \
             --generate-notes \
             $EXTRA_FLAGS

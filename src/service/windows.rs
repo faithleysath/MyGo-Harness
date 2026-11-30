@@ -60,7 +60,7 @@ use super::Action;
 use crate::install::{self, Key, Scope, wide};
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE: &str = "MyGO Harness";
+const RUN_VALUE: &str = "MyGo Harness";
 const SERVICE_ENV: &str = "MYGO_SERVICE_CHILD";
 const SCRIPT: &str = "service-start.vbs";
 const LOG: &str = "mygo.log";
@@ -522,7 +522,7 @@ pub fn is_installed(scope: Scope) -> io::Result<bool> {
     if command != run_command(scope)? {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "a different startup entry already uses the MyGO Harness name",
+            "a different startup entry already uses the MyGo Harness name",
         ));
     }
     Ok(true)

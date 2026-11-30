@@ -2,7 +2,7 @@
 
 模型手头始终只有 `codemode` 与 `codemode_wait` 两把外层工具，那如果想接入联网搜索、数据库查询、内部工单系统这类外部 MCP（Model Context Protocol）服务，难道要把每个外部工具都塞进模型工具列表里吗？
 
-如果真那么干，挂上五个 MCP 服务、上百个工具的 schema 就先把上下文挤爆了；而且模型调一个远端工具拿回几兆结果再写回本地，全得经大模型吐字中转，慢得要命。MyGO Harness 的做法完全顺着第 4 篇的逻辑：**把 `mcp.*` 也做成递进 QuickJS 车间里的基础原语。**
+如果真那么干，挂上五个 MCP 服务、上百个工具的 schema 就先把上下文挤爆了；而且模型调一个远端工具拿回几兆结果再写回本地，全得经大模型吐字中转，慢得要命。MyGo Harness 的做法完全顺着第 4 篇的逻辑：**把 `mcp.*` 也做成递进 QuickJS 车间里的基础原语。**
 
 ---
 
@@ -101,7 +101,7 @@ Exa 返回的第一条就是 SQLite 官方发布说明，模型据此答出 2025
 
 ## OAuth 2.1 全链路：防 SSRF、并发刷新与世代号
 
-企业级远端 HTTP MCP 服务往往不能配死静态 Key，而是要走标准的 **MCP OAuth 2.1**。MyGO Harness 在 `src/mcp/oauth/` 下实现了一套非常硬核的完整客户端：
+企业级远端 HTTP MCP 服务往往不能配死静态 Key，而是要走标准的 **MCP OAuth 2.1**。MyGo Harness 在 `src/mcp/oauth/` 下实现了一套非常硬核的完整客户端：
 
 ```
   1. 启动登录 POST /oauth/login（检查当前未授权 -> 写入唯一 generation 世代号）
@@ -138,7 +138,7 @@ Exa 返回的第一条就是 SQLite 官方发布说明，模型据此答出 2025
 
 ## 单服务集群同步开关（`shared`）与跨节点 OAuth 刷新协调
 
-不是所有 MCP 都适合发给集群每台机器（比如绑定本机目录的 `stdio` 工具）。MyGO Harness 在单服务粒度用 **`shared`** 字段切清边界：
+不是所有 MCP 都适合发给集群每台机器（比如绑定本机目录的 `stdio` 工具）。MyGo Harness 在单服务粒度用 **`shared`** 字段切清边界：
 
 1. **双态控制与临时态隔离（[src/cluster/ledger.rs](../src/cluster/ledger.rs)、[src/mcp/config.rs](../src/mcp/config.rs)）**：
    - `shared = false` 时配置与 OAuth 全留本机（`sync_rev = 0`）；

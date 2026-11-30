@@ -24,8 +24,15 @@ if (!result.success) {
   process.exit(1);
 }
 
+function deterministicGzip(buf) {
+  const gz = gzipSync(buf, { level: 9 });
+  // Normalize RFC 1952 OS byte (index 9) so macOS/Linux/Windows builds are byte-identical.
+  if (gz.length >= 10) gz[9] = 0xff;
+  return gz;
+}
+
 const jsRaw = Buffer.from(await result.outputs[0].arrayBuffer());
-const jsGz = gzipSync(jsRaw, { level: 9 });
+const jsGz = deterministicGzip(jsRaw);
 writeFileSync(resolve(outDir, "app.js.gz"), jsGz);
 
 function minifyCss(css) {
@@ -93,7 +100,7 @@ function minifyCss(css) {
 
 const cssSrc = readFileSync(resolve(here, "src/style.css"), "utf8");
 const cssRaw = Buffer.from(minifyCss(cssSrc), "utf8");
-const cssGz = gzipSync(cssRaw, { level: 9 });
+const cssGz = deterministicGzip(cssRaw);
 writeFileSync(resolve(outDir, "app.css.gz"), cssGz);
 
 const html = readFileSync(resolve(here, "src/index.html"), "utf8")

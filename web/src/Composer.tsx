@@ -258,7 +258,7 @@ export function Composer({
           placeholder={
             running
               ? t("Steer running session (queues for next step)…")
-              : t("Message MyGO… (Enter to send, Shift+Enter for newline)")
+              : t("Message MyGo… (Enter to send, Shift+Enter for newline)")
           }
           onInput={(e) => onChangeText(session.id, e.currentTarget.value)}
           onKeyDown={onKeyDown}

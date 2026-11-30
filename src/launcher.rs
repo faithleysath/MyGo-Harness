@@ -87,7 +87,7 @@ fn message(text: &str, error: bool) {
         MessageBoxW(
             null_mut(),
             wide(text).as_ptr(),
-            wide("MyGO Harness").as_ptr(),
+            wide("MyGo Harness").as_ptr(),
             MB_OK
                 | if error {
                     MB_ICONERROR
@@ -200,7 +200,7 @@ fn perform(action: usize) -> WorkResult {
             if update::run(scope, None, None)? {
                 Ok(Some("Update installed. The tray launcher will restart."))
             } else {
-                Ok(Some("MyGO Harness is already up to date."))
+                Ok(Some("MyGo Harness is already up to date."))
             }
         }
         _ => Ok(None),
@@ -397,7 +397,7 @@ fn run_inner() -> io::Result<()> {
         let exists = GetLastError() == ERROR_ALREADY_EXISTS;
         let guard = Handle(mutex);
         if exists {
-            message("MyGO Harness is already running in the system tray.", false);
+            message("MyGo Harness is already running in the system tray.", false);
             return Ok(());
         }
         let instance = GetModuleHandleW(null());
@@ -429,7 +429,7 @@ fn run_inner() -> io::Result<()> {
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
-            wide("MyGO Harness").as_ptr(),
+            wide("MyGo Harness").as_ptr(),
             0,
             0,
             0,
@@ -452,7 +452,7 @@ fn run_inner() -> io::Result<()> {
             hIcon: icon,
             ..Default::default()
         };
-        let tip = wide("MyGO Harness");
+        let tip = wide("MyGo Harness");
         icon_data.szTip[..tip.len()].copy_from_slice(&tip);
         let mut state = Box::new(State {
             icon: icon_data,
@@ -466,7 +466,7 @@ fn run_inner() -> io::Result<()> {
             return Err(io::Error::other("Could not add the system tray icon."));
         }
         message(
-            "MyGO Harness is running in the system tray. Right-click its icon to manage it.",
+            "MyGo Harness is running in the system tray. Right-click its icon to manage it.",
             false,
         );
         start_work(hwnd, &mut state, 0);

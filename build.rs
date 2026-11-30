@@ -102,7 +102,7 @@ fn main() {
     embed_codemode();
     println!("cargo::rerun-if-env-changed=MYGO_RELEASE_REPO");
     println!("cargo::rerun-if-env-changed=MYGO_RELEASE_API");
-    let repo = env::var("MYGO_RELEASE_REPO").unwrap_or_else(|_| "faithleysath/mygo-harness".into());
+    let repo = env::var("MYGO_RELEASE_REPO").unwrap_or_else(|_| "faithleysath/MyGo-Harness".into());
     let api = env::var("MYGO_RELEASE_API")
         .unwrap_or_else(|_| format!("https://api.github.com/repos/{repo}/releases"));
     assert!(

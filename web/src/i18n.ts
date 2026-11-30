@@ -115,7 +115,7 @@ const ZH = {
   "Payload JSON": "Payload JSON",
   "LIVE": "实时",
   "Context window": "上下文占用",
-  "Message MyGO… (Enter to send, Shift+Enter for newline)": "发送消息给 MyGO…（Enter 发送，Shift+Enter 换行）",
+  "Message MyGo… (Enter to send, Shift+Enter for newline)": "发送消息给 MyGo…（Enter 发送，Shift+Enter 换行）",
   "Steer running session (queues for next step)…": "引导运行中的会话（将排队到下一步）…",
   "Add media": "添加图片或音视频",
   "Uploading…": "上传中…",

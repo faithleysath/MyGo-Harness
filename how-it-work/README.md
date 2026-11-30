@@ -1,6 +1,6 @@
-# How MyGO Harness Works
+# How MyGo Harness Works
 
-MyGO Harness 是一个用 Rust（`1.100.0`，edition 2024）编写的极简常驻 Agent 运行框架。单机开机即自成 1 节点私有集群（按需绑定 `iroh` QUIC），连上同伴后基于半格律 CRDT 与上下文 DAG 无冲突同步数据，并支持跨节点能力调度与控制/执行面分离。
+MyGo Harness 是一个用 Rust（`1.100.0`，edition 2024）编写的极简常驻 Agent 运行框架。单机开机即自成 1 节点私有集群（按需绑定 `iroh` QUIC），连上同伴后基于半格律 CRDT 与上下文 DAG 无冲突同步数据，并支持跨节点能力调度与控制/执行面分离。
 
 剥到骨子里，整套架构只靠三根柱子撑住全部复杂度：
 

@@ -1,34 +1,34 @@
 <p align="center">
-  <img src="assets/logo.svg" width="52" alt="MyGO Harness" />
+  <img src="assets/logo.svg" width="52" alt="MyGo Harness" />
 </p>
 
-<h1 align="center">MyGO Harness</h1>
+<h1 align="center">MyGo Harness</h1>
 
 <p align="center">
   极简单二进制 Rust 常驻 AI Agent 框架，内置 P2P 私有集群。
 </p>
 
 <p align="center">
-  <a href="https://github.com/faithleysath/mygo-harness/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/faithleysath/mygo-harness/ci.yml?branch=main&label=CI" alt="CI" /></a>
-  <a href="https://github.com/faithleysath/mygo-harness/releases"><img src="https://img.shields.io/github/v/release/faithleysath/mygo-harness?include_prereleases" alt="Release" /></a>
+  <a href="https://github.com/faithleysath/MyGo-Harness/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/faithleysath/MyGo-Harness/ci.yml?branch=main&label=CI" alt="CI" /></a>
+  <a href="https://github.com/faithleysath/MyGo-Harness/releases"><img src="https://img.shields.io/github/v/release/faithleysath/MyGo-Harness?include_prereleases" alt="Release" /></a>
   <a href="how-it-work/README.md"><img src="https://img.shields.io/badge/架构文档-9%20篇-4d6bfe" alt="Architecture" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/faithleysath/mygo-harness" alt="MIT License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/faithleysath/MyGo-Harness" alt="MIT License" /></a>
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://github.com/faithleysath/mygo-harness/releases">Releases</a> · <a href="how-it-work/README.md">架构原理</a>
+  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://github.com/faithleysath/MyGo-Harness/releases">Releases</a> · <a href="how-it-work/README.md">架构原理</a>
 </p>
 
 ---
 
-**MyGO Harness** 是一个零外部运行时依赖（无需 Node、Python 或 Docker）的单二进制 Rust 常驻 Agent 框架，开箱自带内嵌 Preact WebUI、交互式 OpenAPI 文档（`/docs`）、单记账员 SQLite 账本、QuickJS `codemode` 代码车间与零配置 `iroh` QUIC 私有集群。用邀请码把 Mac、NAS、云端 VPS 连成一个群，在网页里一句话跨机器跑任务，关掉浏览器它仍在后台持续运转。
+**MyGo Harness** 是一个零外部运行时依赖（无需 Node、Python 或 Docker）的单二进制 Rust 常驻 Agent 框架，开箱自带内嵌 Preact WebUI、交互式 OpenAPI 文档（`/docs`）、单记账员 SQLite 账本、QuickJS `codemode` 代码车间与零配置 `iroh` QUIC 私有集群。用邀请码把 Mac、NAS、云端 VPS 连成一个群，在网页里一句话跨机器跑任务，关掉浏览器它仍在后台持续运转。
 
 ### 快速上手
 
 在 **macOS**（Apple Silicon / Intel）或 **Linux**（`x86_64` / `arm64`）上一行安装并启动后台服务：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/faithleysath/mygo-harness/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/faithleysath/MyGo-Harness/main/install.sh | sh
 ```
 
 装完后直接用 `mygo` 完成日常管理，无需再跑安装脚本：
@@ -39,7 +39,7 @@ mygo update           # 自动校验 BLAKE3SUMS 并原地更新
 mygo uninstall        # 一并卸载后台服务与可执行文件
 ```
 
-在 **Windows** 上，从 [GitHub Releases](https://github.com/faithleysath/mygo-harness/releases) 下载 `mygo-x86_64-pc-windows-msvc.exe` 并直接双击——内置托盘启动器会自动完成用户级安装、写入 `PATH`、启动后台服务并免密打开 WebUI。
+在 **Windows** 上，从 [GitHub Releases](https://github.com/faithleysath/MyGo-Harness/releases) 下载 `mygo-x86_64-pc-windows-msvc.exe` 并直接双击——内置托盘启动器会自动完成用户级安装、写入 `PATH`、启动后台服务并免密打开 WebUI。
 
 也可以不装服务直接临时试跑（默认监听 `127.0.0.1:26946`，交互式接口文档位于 `/docs`）：
 
@@ -59,7 +59,7 @@ mygo daemon --foreground  # 前台运行，日志输出到 stderr
 
 ### 架构与文档
 
-9 篇由浅入深的底层原理讲解见 [**How MyGO Harness Works**](how-it-work/README.md)：
+9 篇由浅入深的底层原理讲解见 [**How MyGo Harness Works**](how-it-work/README.md)：
 
 1. [核心抽象与 Agent 循环](how-it-work/01-agent-loop.md) · [底层底座与合批流式读写](how-it-work/02-storage-and-concurrency.md) · [模型目录、附件与计费](how-it-work/03-catalog-media-and-billing.md)
 2. [Codemode 沙箱与宿主能力](how-it-work/04-codemode-sandbox.md) · [前后台分流、等信与租期](how-it-work/05-codemode-lifecycle.md) · [MCP 双传输与 OAuth 2.1](how-it-work/06-mcp-and-oauth.md)

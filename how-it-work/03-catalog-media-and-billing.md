@@ -6,7 +6,7 @@
 2. **多模态大文件把账本撑爆了**：每发一次图片就把几兆 Base64 塞进对话流水账，翻个历史列表都要搬几十兆文字。
 3. **算钱算成一笔糊涂账**：供应商中途调价、分峰谷时段、缓存写入有的算进普通输入有的单独计费，再叠加浮点数 `0.1 + 0.2` 舍入误差，对账永远差几分钱。
 
-MyGO Harness 用“目录四道铁门 + 附件分表实时展开 + 开跑冻快照、纯整数按十亿分之一美元算账”把这三摊事清清楚楚地管了起来。
+MyGo Harness 用“目录四道铁门 + 附件分表实时展开 + 开跑冻快照、纯整数按十亿分之一美元算账”把这三摊事清清楚楚地管了起来。
 
 ---
 
@@ -44,7 +44,7 @@ MyGO Harness 用“目录四道铁门 + 附件分表实时展开 + 开跑冻快�
 
 ## 多模态附件：内容寻址存门牌、按需分块拉字节、发上游才现包 Base64
 
-图片、音频、视频动辄几兆甚至几十兆，MyGO Harness 坚决不把原始二进制直接塞进 `items` 表的 JSON 里，也不在集群同步会话时盲目把整包大文件到处预先拷贝，而是用 `attachments` 表单独托管（[src/media.rs](../src/media.rs)、[src/cluster/sync.rs](../src/cluster/sync.rs)）：
+图片、音频、视频动辄几兆甚至几十兆，MyGo Harness 坚决不把原始二进制直接塞进 `items` 表的 JSON 里，也不在集群同步会话时盲目把整包大文件到处预先拷贝，而是用 `attachments` 表单独托管（[src/media.rs](../src/media.rs)、[src/cluster/sync.rs](../src/cluster/sync.rs)）：
 
 1. **上传存门牌（`POST /attachments`）**：
    - Body 直接传原始二进制，单文件上限 **50 MiB**，请求头必须带单个具体、无 `*` 通配符的 `image/*`、`audio/*` 或 `video/*` `Content-Type`；
@@ -105,7 +105,7 @@ PriceBook（强制 timezone = "UTC"）
 - 价目表里写的是“美元 / 百万 token”，换算成每单个 token 的 `nano-USD`，刚好就是把小数点右移 **3** 位（乘以 `1000`）！
 - 计算时把字符串拆成整数部分和小数部分，用 `u128` 累加整数纳美分，小数位超过 3 位的余数放进一个 `Vec<u8>` 逐位做十进制乘法和进位，最后只在十分位满 `5` 时向上四舍五入 `1` 纳美元——**全程零浮点运算**，哪怕几百万 token 也能精确到十亿分之一美元。
 
-在拆解上游返回的 `usage` 时，不同厂商对“提示词缓存”的汇报口径不一，MyGO Harness 用一套双口径规则防错：
+在拆解上游返回的 `usage` 时，不同厂商对“提示词缓存”的汇报口径不一，MyGo Harness 用一套双口径规则防错：
 - **没有单独收缓存写入费的模型**（比如 DeepSeek 风格，只报 `input_tokens` 和 `cached_tokens`，缓存写入按普通输入收费）：只要当前阶梯没配正数 `cache_write` 费率，程序就把 `cache_write_tokens` 记为 `0`，稳妥算出 `input_uncached_tokens = input_tokens - cache_read_tokens`；
 - **单独配了正数 `cache_write` 费率的模型**（比如按较高/较低写入单价单独计费的厂商）：程序强要求上游响应的 `input_tokens_details.cache_write_tokens` 必须明确给出数值；如果缺了这个字段，程序**宁可让 `cost_nano_usd` 保持 `NULL`**（算入未计价统计），也绝不把缓存写入混成普通输入瞎算一通。同样，只要出现 `cache_read + cache_write > input_tokens` 这种自相矛盾的计数，也置空不记假账。
 

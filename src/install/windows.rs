@@ -50,11 +50,11 @@ use windows_sys::{
     core::GUID,
 };
 
-const APP_KEY: &str = "Software\\MyGO Harness";
+const APP_KEY: &str = "Software\\MyGo Harness";
 const LAUNCHER_VALUE: &str = "Launcher";
 const PATH_ADDED_VALUE: &str = "LauncherPathAdded";
 const ENV_KEY: &str = "Environment";
-const LINK_NAME: &str = "MyGO Harness.lnk";
+const LINK_NAME: &str = "MyGo Harness.lnk";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 // Keep a share-delete handle so an already running tray can reinstall itself
@@ -116,7 +116,7 @@ pub(crate) fn local_data() -> io::Result<PathBuf> {
     env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .map(|p| p.join("MyGO Harness"))
+        .map(|p| p.join("MyGo Harness"))
         .ok_or_else(|| io::Error::other("LOCALAPPDATA must be an absolute path"))
 }
 
@@ -636,7 +636,7 @@ pub fn install(scope: Scope) -> io::Result<()> {
             if path.try_exists()? {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    "a MyGO Harness shortcut already exists; remove or rename it before installing",
+                    "a MyGo Harness shortcut already exists; remove or rename it before installing",
                 ));
             }
         }

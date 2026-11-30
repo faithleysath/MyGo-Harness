@@ -1,34 +1,34 @@
 <p align="center">
-  <img src="assets/logo.svg" width="52" alt="MyGO Harness" />
+  <img src="assets/logo.svg" width="52" alt="MyGo Harness" />
 </p>
 
-<h1 align="center">MyGO Harness</h1>
+<h1 align="center">MyGo Harness</h1>
 
 <p align="center">
   Minimal, single-binary Rust AI agent harness with P2P clustering.
 </p>
 
 <p align="center">
-  <a href="https://github.com/faithleysath/mygo-harness/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/faithleysath/mygo-harness/ci.yml?branch=main&label=CI" alt="CI" /></a>
-  <a href="https://github.com/faithleysath/mygo-harness/releases"><img src="https://img.shields.io/github/v/release/faithleysath/mygo-harness?include_prereleases" alt="Release" /></a>
+  <a href="https://github.com/faithleysath/MyGo-Harness/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/faithleysath/MyGo-Harness/ci.yml?branch=main&label=CI" alt="CI" /></a>
+  <a href="https://github.com/faithleysath/MyGo-Harness/releases"><img src="https://img.shields.io/github/v/release/faithleysath/MyGo-Harness?include_prereleases" alt="Release" /></a>
   <a href="how-it-work/README.md"><img src="https://img.shields.io/badge/architecture-9%20chapters-4d6bfe" alt="Architecture" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/faithleysath/mygo-harness" alt="MIT License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/faithleysath/MyGo-Harness" alt="MIT License" /></a>
 </p>
 
 <p align="center">
-  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://github.com/faithleysath/mygo-harness/releases">Releases</a> · <a href="how-it-work/README.md">Architecture</a>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://github.com/faithleysath/MyGo-Harness/releases">Releases</a> · <a href="how-it-work/README.md">Architecture</a>
 </p>
 
 ---
 
-**MyGO Harness** is a self-contained Rust daemon—no Node, Python, or Docker required—shipping with an embedded Preact WebUI, interactive OpenAPI docs (`/docs`), a single-writer SQLite ledger, a QuickJS `codemode` sandbox, and zero-config `iroh` QUIC peer-to-peer clustering. Link your Mac, NAS, and cloud VPS with an invite code, run multi-node tasks from the browser, and let background agents keep working after you close the tab.
+**MyGo Harness** is a self-contained Rust daemon—no Node, Python, or Docker required—shipping with an embedded Preact WebUI, interactive OpenAPI docs (`/docs`), a single-writer SQLite ledger, a QuickJS `codemode` sandbox, and zero-config `iroh` QUIC peer-to-peer clustering. Link your Mac, NAS, and cloud VPS with an invite code, run multi-node tasks from the browser, and let background agents keep working after you close the tab.
 
 ### Quick Start
 
 Install the prebuilt binary and start the background service on **macOS** (Apple Silicon / Intel) or **Linux** (`x86_64` / `arm64`):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/faithleysath/mygo-harness/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/faithleysath/MyGo-Harness/main/install.sh | sh
 ```
 
 Once installed, manage everything directly with `mygo` (no need to re-run the install script):
@@ -39,7 +39,7 @@ mygo update           # verify BLAKE3SUMS and self-update in place
 mygo uninstall        # remove the service and executable
 ```
 
-On **Windows**, download `mygo-x86_64-pc-windows-msvc.exe` from [GitHub Releases](https://github.com/faithleysath/mygo-harness/releases) and double-click it—the built-in tray launcher installs `mygo.exe` to your user directory, adds `PATH`, starts the background service, and opens the WebUI signed in automatically.
+On **Windows**, download `mygo-x86_64-pc-windows-msvc.exe` from [GitHub Releases](https://github.com/faithleysath/MyGo-Harness/releases) and double-click it—the built-in tray launcher installs `mygo.exe` to your user directory, adds `PATH`, starts the background service, and opens the WebUI signed in automatically.
 
 Or try it locally without installing a service (default `127.0.0.1:26946`, OpenAPI at `/docs`):
 
@@ -59,7 +59,7 @@ mygo daemon --foreground  # foreground mode, logs to stderr
 
 ### Architecture & Documentation
 
-Read the 9-chapter deep dive in [**How MyGO Harness Works**](how-it-work/README.md) (Chinese):
+Read the 9-chapter deep dive in [**How MyGo Harness Works**](how-it-work/README.md) (Chinese):
 
 1. [Core Abstractions & Agent Loop](how-it-work/01-agent-loop.md) · [Storage, Batching & Streaming](how-it-work/02-storage-and-concurrency.md) · [Catalog, Media & Billing](how-it-work/03-catalog-media-and-billing.md)
 2. [Codemode Sandbox](how-it-work/04-codemode-sandbox.md) · [Codemode Lifecycle & Wait](how-it-work/05-codemode-lifecycle.md) · [MCP & OAuth 2.1](how-it-work/06-mcp-and-oauth.md)

@@ -1,18 +1,18 @@
 #!/bin/sh
-# MyGO Harness installer for macOS and Linux.
+# MyGo Harness installer for macOS and Linux.
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/faithleysath/mygo-harness/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/faithleysath/MyGo-Harness/main/install.sh | sh
 #
 # Optional environment variables:
 #   MYGO_RELEASE_SOURCE   GitHub "owner/repo", repo URL, or Releases API JSON URL
-#                         (default: faithleysath/mygo-harness)
+#                         (default: faithleysath/MyGo-Harness)
 #   MYGO_RELEASE_CHANNEL  "stable" (default) or "prerelease"
 #   MYGO_SYSTEM           Set to 1 for system-wide install/service (requires root/sudo)
 #   MYGO_NO_START         Set to 1 to skip service install/start after binary install
 
 set -eu
 
-DEFAULT_REPO="faithleysath/mygo-harness"
+DEFAULT_REPO="faithleysath/MyGo-Harness"
 RELEASE_SOURCE="${MYGO_RELEASE_SOURCE:-$DEFAULT_REPO}"
 RELEASE_CHANNEL="${MYGO_RELEASE_CHANNEL:-stable}"
 
@@ -99,7 +99,7 @@ download() {
             wget -q --timeout=30 --user-agent="mygo-installer" -O "$dest" "$url"
         fi
     else
-        err "curl or wget is required to download MyGO Harness"
+        err "curl or wget is required to download MyGo Harness"
     fi
 }
 
@@ -252,7 +252,7 @@ main() {
     b3_url="$(sed -n '3p' "$selection")"
     sha_url="$(sed -n '4p' "$selection")"
 
-    say "Downloading MyGO Harness $tag ($asset_name)..."
+    say "Downloading MyGo Harness $tag ($asset_name)..."
     bin_file="$tmpdir/$asset_name"
     download "$bin_url" "$bin_file"
     verify_checksum "$bin_file" "$asset_name" "$b3_url" "$sha_url" "$tmpdir"
@@ -294,7 +294,7 @@ main() {
     esac
 
     say ""
-    say "MyGO Harness $tag installed successfully."
+    say "MyGo Harness $tag installed successfully."
     say "Next steps:"
     say "  mygo service status   # view WebUI address and Bearer token"
     say "  mygo update           # update directly without re-running this script"
