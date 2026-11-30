@@ -1,0 +1,484 @@
+//! Chat and Messages send deltas without a final copy of each output item.
+//! Keep bounded drafts until the protocol confirms the turn, so a truncated
+//! tool call can never run. Responses supplies complete items itself.
+use super::{DeltaBatcher, Failure, Protocol, fatal, upstream_error};
+use crate::calls::Report;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+type Result<T> = std::result::Result<T, Failure>;
+
+pub(super) struct Decoder {
+    state: State,
+    drafts: Drafts,
+}
+
+enum State {
+    Chat(Chat),
+    Messages(Messages),
+}
+
+#[derive(Default)]
+struct Drafts {
+    blocks: Vec<Block>,
+    bytes: usize,
+}
+
+struct Block {
+    kind: Kind,
+    content: String,
+}
+
+enum Kind {
+    Text,
+    Refusal,
+    Thinking { signature: String },
+    Redacted,
+    Tool { id: String, name: String },
+}
+
+impl Kind {
+    fn delta_field(&self) -> Option<&'static str> {
+        match self {
+            Self::Text | Self::Refusal => Some("text"),
+            Self::Thinking { .. } => Some("reasoning"),
+            Self::Tool { .. } => Some("arguments"),
+            Self::Redacted => None,
+        }
+    }
+}
+
+impl Drafts {
+    fn charge(&mut self, len: usize) -> Result<()> {
+        self.bytes += len;
+        if self.bytes > super::FRAME_LIMIT {
+            return Err(fatal("accumulated model output exceeds size limit"));
+        }
+        Ok(())
+    }
+
+    fn start(&mut self, kind: Kind, sink: &mut DeltaBatcher<'_>) -> Result<usize> {
+        let index = self.blocks.len();
+        if index >= 1024 {
+            return Err(fatal("too many model output blocks"));
+        }
+        let (tag, name, id) = match &kind {
+            Kind::Text | Kind::Refusal => ("message", None, None),
+            Kind::Thinking { .. } | Kind::Redacted => ("reasoning", None, None),
+            Kind::Tool { id, name } => {
+                self.charge(id.len() + name.len())?;
+                ("function_call", Some(name.clone()), Some(id.clone()))
+            }
+        };
+        sink.flush();
+        sink.streams
+            .item_started(sink.sid, sink.call_id, index as u32, tag.into(), name, id);
+        self.blocks.push(Block {
+            kind,
+            content: String::new(),
+        });
+        Ok(index)
+    }
+
+    fn append(&mut self, index: usize, text: &str, sink: &mut DeltaBatcher<'_>) -> Result<()> {
+        self.charge(text.len())?;
+        let block = &mut self.blocks[index];
+        block.content.push_str(text);
+        if let Some(field) = block.kind.delta_field() {
+            sink.push(index as u32, field, text);
+        }
+        Ok(())
+    }
+}
+
+impl Block {
+    fn into_item(self, protocol: Protocol) -> Result<Value> {
+        let mut item = match self.kind {
+            Kind::Text | Kind::Refusal => {
+                let (kind, field) = if matches!(self.kind, Kind::Refusal) {
+                    ("refusal", "refusal")
+                } else {
+                    ("output_text", "text")
+                };
+                let mut item =
+                    json!({"type":"message","role":"assistant","content":[{"type":kind}]});
+                item["content"][0][field] = self.content.into();
+                return Ok(item);
+            }
+            Kind::Tool { id, name } => {
+                if id.is_empty() || name.is_empty() {
+                    return Err(fatal("incomplete tool call ID or name"));
+                }
+                if protocol == Protocol::AnthropicMessages
+                    && !serde_json::from_str::<&serde_json::value::RawValue>(&self.content)
+                        .is_ok_and(|raw| raw.get().starts_with('{'))
+                {
+                    return Err(fatal("Anthropic tool input must be a JSON object"));
+                }
+                let mut item = json!({"type":"function_call","call_id":id,"name":name});
+                item["arguments"] = self.content.into();
+                return Ok(item);
+            }
+            Kind::Thinking { signature } => {
+                if protocol == Protocol::AnthropicMessages && signature.is_empty() {
+                    return Err(fatal("missing Anthropic thinking signature"));
+                }
+                let mut item = json!({"type":"reasoning","summary":[{"type":"summary_text"}]});
+                item["summary"][0]["text"] = self.content.into();
+                if !signature.is_empty() {
+                    item["signature"] = signature.into();
+                }
+                item
+            }
+            Kind::Redacted => {
+                let mut item = json!({"type":"reasoning","summary":[]});
+                item["redacted_data"] = self.content.into();
+                item
+            }
+        };
+        item["protocol"] = protocol.as_str().into();
+        Ok(item)
+    }
+}
+
+impl Decoder {
+    pub(super) fn new(protocol: Protocol) -> Option<Self> {
+        let state = match protocol {
+            Protocol::OpenaiResponses => return None,
+            Protocol::OpenaiChat => State::Chat(Chat::default()),
+            Protocol::AnthropicMessages => State::Messages(Messages::default()),
+        };
+        Some(Self {
+            state,
+            drafts: Drafts::default(),
+        })
+    }
+
+    pub(super) fn take_items(&mut self) -> Result<Vec<(usize, Value)>> {
+        if !self
+            .drafts
+            .blocks
+            .iter()
+            .any(|block| matches!(block.kind, Kind::Text | Kind::Refusal | Kind::Tool { .. }))
+        {
+            return Err(fatal("model completed without an answer or tool call"));
+        }
+        let protocol = match self.state {
+            State::Chat(_) => Protocol::OpenaiChat,
+            State::Messages(_) => Protocol::AnthropicMessages,
+        };
+        let mut items = std::mem::take(&mut self.drafts.blocks)
+            .into_iter()
+            .map(|b| b.into_item(protocol))
+            .collect::<Result<Vec<_>>>()?;
+        // A Chat choice is one assistant message. Persist reasoning, text and tools
+        // in replay order even when the upstream interleaves their first deltas.
+        // Keep the original draft index so the corresponding UI item is cleared.
+        Ok(match &self.state {
+            State::Chat(chat) => [chat.thinking, chat.text, chat.refusal]
+                .into_iter()
+                .flatten()
+                .chain(chat.tools.values().copied())
+                .map(|index| (index, items[index].take()))
+                .collect(),
+            State::Messages(_) => items.into_iter().enumerate().collect(),
+        })
+    }
+
+    pub(super) fn frame(
+        &mut self,
+        data: &str,
+        sink: &mut DeltaBatcher<'_>,
+        report: &mut Report,
+        key: Option<&str>,
+    ) -> Result<bool> {
+        if data == "[DONE]" {
+            return match &self.state {
+                State::Chat(chat) => match chat.finish {
+                    Some(Ok(())) => Ok(true),
+                    Some(Err(reason)) => Err(fatal(reason)),
+                    None => Err(Failure::Transient("missing chat finish_reason".into())),
+                },
+                _ => Err(Failure::Transient("incomplete model stream".into())),
+            };
+        }
+        let mut event: Value =
+            serde_json::from_str(data).map_err(|_| fatal("invalid model event JSON"))?;
+        if !event["error"].is_null() || event["type"] == "error" {
+            let error = &event["error"];
+            let transient = matches!(
+                error["type"].as_str(),
+                Some("overloaded_error" | "rate_limit_error" | "api_error" | "timeout_error")
+            ) || error["code"]
+                .as_u64()
+                .is_some_and(|c| matches!(c, 408 | 429 | 500..=599));
+            return Err(upstream_error(
+                "model stream error",
+                error["message"]
+                    .as_str()
+                    .unwrap_or("upstream request unsuccessful"),
+                key,
+                transient,
+            ));
+        }
+        match &mut self.state {
+            State::Chat(chat) => {
+                chat.frame(&mut event, &mut self.drafts, sink, report)?;
+                Ok(false)
+            }
+            State::Messages(messages) => {
+                // Incremental usage objects merge into the raw report; bound their combined size.
+                if event["type"] == "message_delta" && event["usage"].is_object() {
+                    self.drafts.charge(data.len())?;
+                }
+                messages.frame(&mut event, &mut self.drafts, sink, report)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Chat {
+    text: Option<usize>,
+    refusal: Option<usize>,
+    thinking: Option<usize>,
+    tools: BTreeMap<u64, usize>,
+    // A final usage-only chunk may follow a length or content-filter stop.
+    finish: Option<std::result::Result<(), &'static str>>,
+}
+
+impl Chat {
+    fn frame(
+        &mut self,
+        event: &mut Value,
+        drafts: &mut Drafts,
+        sink: &mut DeltaBatcher<'_>,
+        report: &mut Report,
+    ) -> Result<()> {
+        if report.response_id.is_none() {
+            report.response_id = event["id"].as_str().map(str::to_owned);
+        }
+        if event["usage"].is_object() {
+            report.usage = Some(event["usage"].take());
+        }
+        let choices = event["choices"]
+            .as_array()
+            .ok_or_else(|| fatal("missing chat choices"))?;
+        // Usage-only chunks have no choices. We request a single completion.
+        let Some(choice) = choices
+            .iter()
+            .find(|c| c["index"].as_u64().unwrap_or(0) == 0)
+        else {
+            return Ok(());
+        };
+        if self.finish.is_some() {
+            return Err(fatal("chat delta after finish_reason"));
+        }
+        let delta = &choice["delta"];
+        for (slot, fragment, kind) in [
+            (
+                &mut self.thinking,
+                delta["reasoning_content"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| delta["reasoning"].as_str()),
+                Kind::Thinking {
+                    signature: String::new(),
+                },
+            ),
+            (&mut self.text, delta["content"].as_str(), Kind::Text),
+            (&mut self.refusal, delta["refusal"].as_str(), Kind::Refusal),
+        ] {
+            if let Some(fragment) = fragment.filter(|s| !s.is_empty()) {
+                let index = match *slot {
+                    Some(index) => index,
+                    None => *slot.insert(drafts.start(kind, sink)?),
+                };
+                drafts.append(index, fragment, sink)?;
+            }
+        }
+        for call in delta["tool_calls"].as_array().into_iter().flatten() {
+            let wire_index = call["index"]
+                .as_u64()
+                .ok_or_else(|| fatal("missing chat tool_call index"))?;
+            let id_fragment = call["id"].as_str().unwrap_or_default();
+            let name_fragment = call["function"]["name"].as_str().unwrap_or_default();
+            let slot = match self.tools.entry(wire_index) {
+                std::collections::btree_map::Entry::Vacant(slot) => *slot.insert(drafts.start(
+                    Kind::Tool {
+                        id: id_fragment.into(),
+                        name: name_fragment.into(),
+                    },
+                    sink,
+                )?),
+                std::collections::btree_map::Entry::Occupied(slot) => {
+                    let index = *slot.get();
+                    drafts.charge(id_fragment.len() + name_fragment.len())?;
+                    let Kind::Tool { id, name } = &mut drafts.blocks[index].kind else {
+                        unreachable!()
+                    };
+                    id.push_str(id_fragment);
+                    name.push_str(name_fragment);
+                    index
+                }
+            };
+            if let Some(args) = call["function"]["arguments"].as_str() {
+                drafts.append(slot, args, sink)?;
+            }
+        }
+        self.finish = choice["finish_reason"].as_str().map(|reason| match reason {
+            "stop" | "tool_calls" => Ok(()),
+            "length" => Err("chat completion reached its token limit"),
+            "content_filter" => Err("chat completion stopped by content filter"),
+            _ => Err("unsupported chat finish_reason"),
+        });
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Messages {
+    started: bool,
+    active: Option<usize>,
+    finished: bool,
+}
+
+impl Messages {
+    fn start_block(
+        &mut self,
+        b: &Value,
+        drafts: &mut Drafts,
+        sink: &mut DeltaBatcher<'_>,
+    ) -> Result<()> {
+        let (kind, initial) = match b["type"].as_str() {
+            Some("text") => (Kind::Text, b["text"].as_str()),
+            Some("thinking") => {
+                let sig = b["signature"].as_str().unwrap_or_default();
+                drafts.charge(sig.len())?;
+                (
+                    Kind::Thinking {
+                        signature: sig.into(),
+                    },
+                    b["thinking"].as_str(),
+                )
+            }
+            Some("redacted_thinking") => (Kind::Redacted, b["data"].as_str()),
+            Some("tool_use") => (
+                Kind::Tool {
+                    id: b["id"].as_str().unwrap_or_default().into(),
+                    name: b["name"].as_str().unwrap_or_default().into(),
+                },
+                None,
+            ),
+            _ => return Err(fatal("unsupported Anthropic content block")),
+        };
+        let slot = drafts.start(kind, sink)?;
+        self.active = Some(slot);
+        if let Some(s) = initial {
+            drafts.append(slot, s, sink)?;
+        }
+        if b["input"].as_object().is_some_and(|o| !o.is_empty()) {
+            drafts.append(slot, &b["input"].to_string(), sink)?;
+        }
+        Ok(())
+    }
+
+    fn append_delta(
+        &self,
+        slot: usize,
+        delta: &Value,
+        drafts: &mut Drafts,
+        sink: &mut DeltaBatcher<'_>,
+    ) -> Result<()> {
+        let field = match (&drafts.blocks[slot].kind, delta["type"].as_str()) {
+            (Kind::Text, Some("text_delta")) => "text",
+            (Kind::Thinking { .. }, Some("thinking_delta")) => "thinking",
+            (Kind::Tool { .. }, Some("input_json_delta")) => "partial_json",
+            (Kind::Thinking { .. }, Some("signature_delta")) => {
+                let sig = delta["signature"]
+                    .as_str()
+                    .ok_or_else(|| fatal("missing thinking signature delta"))?;
+                drafts.charge(sig.len())?;
+                if let Kind::Thinking { signature } = &mut drafts.blocks[slot].kind {
+                    signature.push_str(sig);
+                }
+                return Ok(());
+            }
+            _ => return Err(fatal("unexpected Anthropic content delta")),
+        };
+        let text = delta[field]
+            .as_str()
+            .ok_or_else(|| fatal("missing Anthropic delta value"))?;
+        drafts.append(slot, text, sink)
+    }
+
+    fn frame(
+        &mut self,
+        event: &mut Value,
+        drafts: &mut Drafts,
+        sink: &mut DeltaBatcher<'_>,
+        report: &mut Report,
+    ) -> Result<bool> {
+        let index = event["index"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok());
+        match event["type"].as_str() {
+            Some("ping") => (),
+            Some("message_start") if !self.started => {
+                self.started = true;
+                report.response_id = event["message"]["id"].as_str().map(str::to_owned);
+                if event["message"]["usage"].is_object() {
+                    report.usage = Some(event["message"]["usage"].take());
+                }
+            }
+            Some("content_block_start")
+                if self.started
+                    && !self.finished
+                    && self.active.is_none()
+                    && index == Some(drafts.blocks.len()) =>
+            {
+                self.start_block(&event["content_block"], drafts, sink)?;
+            }
+            Some("content_block_delta") if self.active.is_some() && self.active == index => {
+                self.append_delta(self.active.unwrap(), &event["delta"], drafts, sink)?;
+            }
+            Some("content_block_stop") if self.active.is_some() && self.active == index => {
+                let slot = self.active.take().unwrap();
+                if matches!(drafts.blocks[slot].kind, Kind::Tool { .. })
+                    && drafts.blocks[slot].content.is_empty()
+                {
+                    drafts.append(slot, "{}", sink)?;
+                }
+                sink.flush();
+            }
+            Some("message_delta") if self.started && self.active.is_none() => {
+                if let Value::Object(usage) = event["usage"].take() {
+                    let saved = report.usage.get_or_insert_with(|| json!({}));
+                    saved.as_object_mut().unwrap().extend(usage);
+                }
+                match event["delta"]["stop_reason"].as_str() {
+                    None => (),
+                    Some("end_turn" | "stop_sequence" | "tool_use" | "refusal") => {
+                        self.finished = true
+                    }
+                    Some("max_tokens" | "model_context_window_exceeded") => {
+                        return Err(fatal("Anthropic response reached its token limit"));
+                    }
+                    Some(_) => return Err(fatal("unsupported Anthropic stop_reason")),
+                }
+            }
+            Some("message_stop") if self.finished && self.active.is_none() => return Ok(true),
+            Some(
+                "message_start"
+                | "content_block_start"
+                | "content_block_delta"
+                | "content_block_stop"
+                | "message_delta"
+                | "message_stop",
+            )
+            | None => return Err(fatal("unexpected Anthropic event sequence")),
+            Some(_) => (), // Ignore future informational event types.
+        }
+        Ok(false)
+    }
+}

@@ -156,6 +156,7 @@ const ZH = {
   "Default": "默认",
   "Providers": "供应商",
   "+ Provider": "+ 供应商",
+  "Protocol": "协议",
   "Name": "名称",
   "Base URL": "Base URL",
   "API Key": "API Key",

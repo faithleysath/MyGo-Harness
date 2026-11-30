@@ -15,6 +15,7 @@ use crate::{
         self, AttachmentId, CallId, ContextNodeId, ItemId, McpServerId, ModelId, ProviderId,
         SessionId,
     },
+    model::Protocol,
     store::{Session, SessionStatus, session},
 };
 
@@ -185,12 +186,12 @@ pub fn tick_hlc(conn: &Connection) -> Result<String> {
 
 pub fn seed_hlc_from_db(conn: &Connection) -> Result<()> {
     {
-        let (a, b, c): (Option<String>, Option<String>, Option<String>) = conn.query_row(
-            "SELECT max(name_ts), max(endpoint_ts), max(archived_ts) FROM llm_providers",
+        let timestamps: [Option<String>; 4] = conn.query_row(
+            "SELECT max(name_ts), max(endpoint_ts), max(protocol_ts), max(archived_ts) FROM llm_providers",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
         )?;
-        for ts in [a, b, c].into_iter().flatten() {
+        for ts in timestamps.into_iter().flatten() {
             observe_hlc(&ts);
         }
     }
@@ -400,6 +401,8 @@ pub struct ProviderWire {
     pub base_url: String,
     pub api_key: Option<String>,
     pub endpoint_ts: String,
+    pub protocol: Protocol,
+    pub protocol_ts: String,
     pub archived_at: Option<i64>,
     pub archived_ts: String,
     pub sync_rev: i64,
@@ -1856,88 +1859,84 @@ pub fn load_mcp_wire(conn: &Connection, id: McpServerId) -> Result<Option<McpSer
         .optional()?)
 }
 
+const PROVIDER_WIRE: &str = "SELECT id,name,name_ts,base_url,api_key,endpoint_ts,protocol,protocol_ts,
+                                    archived_at,archived_ts,sync_rev FROM llm_providers WHERE id=?1";
+
+fn provider_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderWire> {
+    Ok(ProviderWire {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        name_ts: r.get(2)?,
+        base_url: r.get(3)?,
+        api_key: r.get(4)?,
+        endpoint_ts: r.get(5)?,
+        protocol: r.get(6)?,
+        protocol_ts: r.get(7)?,
+        archived_at: r.get(8)?,
+        archived_ts: r.get(9)?,
+        sync_rev: r.get(10)?,
+    })
+}
+
 pub fn merge_provider_wire(
     conn: &Connection,
     w: &ProviderWire,
 ) -> Result<(bool, Option<ProviderId>)> {
     id::observe_id(w.id);
-    for ts in [&w.name_ts, &w.endpoint_ts, &w.archived_ts] {
+    for ts in [&w.name_ts, &w.endpoint_ts, &w.protocol_ts, &w.archived_ts] {
         validate_hlc(ts)?;
         observe_hlc(ts);
     }
 
-    let local = conn
-        .prepare_cached(
-            "SELECT name, name_ts, base_url, api_key, endpoint_ts, archived_at, archived_ts
-             FROM llm_providers WHERE id=?",
-        )?
-        .query_row([w.id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, Option<i64>>(5)?,
-                r.get::<_, String>(6)?,
-            ))
-        })
+    let mut local = conn
+        .prepare_cached(PROVIDER_WIRE)?
+        .query_row([w.id], provider_wire_from_row)
         .optional()?;
-
-    let (name, name_ts, base_url, api_key, endpoint_ts, archived_at, archived_ts) = match local {
-        None => (
-            w.name.clone(),
-            w.name_ts.clone(),
-            w.base_url.clone(),
-            w.api_key.clone(),
-            w.endpoint_ts.clone(),
-            w.archived_at,
-            w.archived_ts.clone(),
-        ),
-        Some((
-            mut name,
-            mut name_ts,
-            mut base_url,
-            mut api_key,
-            mut endpoint_ts,
-            mut archived_at,
-            mut archived_ts,
-        )) => {
-            let mut changed = false;
-            changed |= lww_take(&mut name, &mut name_ts, w.name.clone(), &w.name_ts);
+    let merged = match local.as_mut() {
+        None => w,
+        Some(p) => {
+            let mut changed = lww_take(&mut p.name, &mut p.name_ts, w.name.clone(), &w.name_ts);
             changed |= lww_take_pair(
-                &mut base_url,
-                &mut api_key,
-                &mut endpoint_ts,
+                &mut p.base_url,
+                &mut p.api_key,
+                &mut p.endpoint_ts,
                 w.base_url.clone(),
                 w.api_key.clone(),
                 &w.endpoint_ts,
             );
             changed |= lww_take(
-                &mut archived_at,
-                &mut archived_ts,
+                &mut p.protocol,
+                &mut p.protocol_ts,
+                w.protocol,
+                &w.protocol_ts,
+            );
+            changed |= lww_take(
+                &mut p.archived_at,
+                &mut p.archived_ts,
                 w.archived_at,
                 &w.archived_ts,
             );
             if !changed {
                 return Ok((false, None));
             }
-            (name, name_ts, base_url, api_key, endpoint_ts, archived_at, archived_ts)
+            p
         }
     };
 
     let rev = next_catalog_rev(conn)?;
     conn.prepare_cached(
-        "INSERT INTO llm_providers(id,name,name_ts,base_url,api_key,endpoint_ts,archived_at,archived_ts,sync_rev)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+        "INSERT INTO llm_providers(id,name,name_ts,base_url,api_key,endpoint_ts,protocol,protocol_ts,archived_at,archived_ts,sync_rev)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
          ON CONFLICT(id) DO UPDATE SET
            name=excluded.name, name_ts=excluded.name_ts,
            base_url=excluded.base_url, api_key=excluded.api_key, endpoint_ts=excluded.endpoint_ts,
+           protocol=excluded.protocol, protocol_ts=excluded.protocol_ts,
            archived_at=excluded.archived_at, archived_ts=excluded.archived_ts,
            sync_rev=excluded.sync_rev",
     )?
     .execute(params![
-        w.id, name, name_ts, base_url, api_key, endpoint_ts, archived_at, archived_ts, rev
+        merged.id, merged.name, merged.name_ts, merged.base_url, merged.api_key, merged.endpoint_ts,
+        merged.protocol, merged.protocol_ts, merged.archived_at, merged.archived_ts, rev
     ])?;
     Ok((true, Some(w.id)))
 }
@@ -3430,7 +3429,7 @@ pub fn read_catalog_delta(
         let mut stmt = conn.prepare_cached(
             "SELECT id, sync_rev,
                     length(CAST(name AS BLOB)) + length(CAST(base_url AS BLOB))
-                    + coalesce(length(CAST(api_key AS BLOB)), 0) + 192
+                    + coalesce(length(CAST(api_key AS BLOB)), 0) + length(protocol) + length(protocol_ts) + 192
              FROM llm_providers WHERE sync_rev > ?1
              ORDER BY sync_rev ASC, id ASC LIMIT ?2",
         )?;
@@ -3548,10 +3547,7 @@ pub fn read_catalog_delta(
         selected.push(meta.key);
     }
 
-    let mut prov_stmt = conn.prepare_cached(
-        "SELECT id, name, name_ts, base_url, api_key, endpoint_ts, archived_at, archived_ts, sync_rev
-         FROM llm_providers WHERE id=?1",
-    )?;
+    let mut prov_stmt = conn.prepare_cached(PROVIDER_WIRE)?;
     let mut model_stmt = conn.prepare_cached(
         "SELECT id, provider_id, model_key, identity_ts,
                 context_window_tokens, context_window_ts,
@@ -3575,19 +3571,7 @@ pub fn read_catalog_delta(
         match key {
             CatalogKey::Provider(id) => {
                 if let Some(p) = prov_stmt
-                    .query_row([id], |r| {
-                        Ok(ProviderWire {
-                            id: r.get(0)?,
-                            name: r.get(1)?,
-                            name_ts: r.get(2)?,
-                            base_url: r.get(3)?,
-                            api_key: r.get(4)?,
-                            endpoint_ts: r.get(5)?,
-                            archived_at: r.get(6)?,
-                            archived_ts: r.get(7)?,
-                            sync_rev: r.get(8)?,
-                        })
-                    })
+                    .query_row([id], provider_wire_from_row)
                     .optional()?
                 {
                     delta.providers.push(p);

@@ -71,9 +71,12 @@ export interface ClusterSyncSummary {
   sessions_updated: number;
 }
 
+export type ProviderProtocol = "openai-responses" | "openai-chat" | "anthropic-messages";
+
 export interface ProviderInfo {
   id: string;
   name: string;
+  protocol: ProviderProtocol;
   base_url: string;
   has_api_key: boolean;
   archived_at: number | null;

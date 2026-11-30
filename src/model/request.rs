@@ -1,0 +1,122 @@
+use std::sync::OnceLock;
+
+use serde_json::{Value, json};
+
+use super::{INSTRUCTIONS, Input, Protocol};
+use crate::{Error, Result, id::SessionId, media, store::Db, tools};
+
+// Only the model and effort vary between calls. Cache the instructions and tool schemas
+// in wire format so a retry or a long-running tool loop need not reserialize them.
+fn static_fields(protocol: Protocol) -> &'static [u8] {
+    static CHAT: OnceLock<Vec<u8>> = OnceLock::new();
+    static MESSAGES: OnceLock<Vec<u8>> = OnceLock::new();
+    let cache = match protocol {
+        Protocol::OpenaiChat => &CHAT,
+        Protocol::AnthropicMessages => &MESSAGES,
+        Protocol::OpenaiResponses => unreachable!(),
+    };
+    cache.get_or_init(|| {
+        let definitions = tools::definitions();
+        let tools: Vec<Value> = definitions
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| match protocol {
+                Protocol::OpenaiChat => json!({"type":"function","function":{
+                    "name":tool["name"], "description":tool["description"],
+                    "parameters":tool["parameters"], "strict":tool["strict"]
+                }}),
+                Protocol::AnthropicMessages => json!({"name":tool["name"],
+                    "description":tool["description"], "input_schema":tool["parameters"]
+                }),
+                Protocol::OpenaiResponses => unreachable!(),
+            })
+            .collect();
+        let mut bytes = br#","stream":true,"tools":"#.to_vec();
+        serde_json::to_writer(&mut bytes, &tools).unwrap();
+        if matches!(protocol, Protocol::OpenaiChat) {
+            bytes.extend_from_slice(br#","stream_options":{"include_usage":true},"messages":["#);
+            let system = json!({"role":"system","content":INSTRUCTIONS});
+            serde_json::to_writer(&mut bytes, &system).unwrap();
+        } else {
+            bytes.extend_from_slice(br#","system":"#);
+            let system =
+                json!([{"type":"text","text":INSTRUCTIONS,"cache_control":{"type":"ephemeral"}}]);
+            serde_json::to_writer(&mut bytes, &system).unwrap();
+            bytes.extend_from_slice(br#","messages":["#);
+        }
+        bytes
+    })
+}
+
+// Official Claude IDs gained adaptive thinking in 4.6. Older IDs and private model
+// aliases use the Messages API's original fixed-budget form.
+fn adaptive_thinking(model: &str) -> bool {
+    let Some(name) = model.strip_prefix("claude-") else {
+        return false;
+    };
+    let mut fields = name.split('-');
+    let family = fields.next();
+    let major = fields.next();
+    if family == Some("mythos") && major == Some("preview") {
+        return true;
+    }
+    let major = major.and_then(|n| n.parse::<u8>().ok()).unwrap_or(0);
+    let minor = fields
+        .next()
+        .and_then(|n| n.parse::<u8>().ok())
+        .unwrap_or(0);
+    matches!(
+        family,
+        Some("opus" | "sonnet" | "haiku" | "fable" | "mythos")
+    ) && (major, minor) >= (4, 6)
+}
+
+pub(super) fn thinking_budget(effort: &str) -> Option<u32> {
+    match effort {
+        "none" => Some(0),
+        "low" => Some(1024),
+        "medium" => Some(4096),
+        "high" => Some(8192),
+        _ => None,
+    }
+}
+
+pub(super) async fn body(db: Db, sid: SessionId, input: &Input) -> Result<reqwest::Body> {
+    let protocol = input.protocol;
+    let mut fields = json!({"model":input.model});
+    let effort = input.effort.as_deref();
+    match protocol {
+        Protocol::OpenaiChat => {
+            if let Some(effort) = effort {
+                fields["reasoning_effort"] = json!(effort);
+            }
+        }
+        Protocol::AnthropicMessages => {
+            fields["max_tokens"] = json!(4096);
+            if let Some(effort) = effort {
+                let budget = thinking_budget(effort).ok_or_else(|| {
+                    Error::bad(
+                        "anthropic-messages reasoning_effort must be none, low, medium or high",
+                    )
+                })?;
+                fields["max_tokens"] = json!(4096 + budget);
+                if budget == 0 {
+                    fields["thinking"] = json!({"type":"disabled"});
+                } else if adaptive_thinking(&input.model) {
+                    fields["thinking"] = json!({"type":"adaptive"});
+                    fields["output_config"] = json!({"effort":effort});
+                } else {
+                    fields["thinking"] = json!({"type":"enabled","budget_tokens":budget});
+                }
+            }
+        }
+        Protocol::OpenaiResponses => {
+            return Err(Error::internal("unexpected Responses request encoder"));
+        }
+    }
+    let mut prefix = serde_json::to_vec(&fields).map_err(|e| Error::internal(e.to_string()))?;
+    prefix.pop(); // The static fields continue the same object and open its messages array.
+    prefix.extend_from_slice(static_fields(protocol));
+    media::messages_input(db, sid, input.end, input.head, prefix, protocol).await
+}

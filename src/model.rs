@@ -1,15 +1,18 @@
+mod completion;
+mod request;
+mod responses;
+
 use crate::{
     App, Error, Result,
     calls::Report,
     id::{CallId, ContextNodeId, SessionId},
-    store::{self, Db},
-    tools,
+    store, tools,
 };
 use futures_util::{StreamExt, TryStreamExt};
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
-use serde_json::{Value, json};
-use std::{io, sync::OnceLock, time::Duration};
+use serde_json::Value;
+use std::{io, time::Duration};
 use tokio::{
     task::JoinSet,
     time::{Instant, timeout, timeout_at},
@@ -20,7 +23,56 @@ use tokio_util::{
     sync::CancellationToken,
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Protocol {
+    #[default]
+    OpenaiResponses,
+    OpenaiChat,
+    AnthropicMessages,
+}
+
+impl Protocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenaiResponses => "openai-responses",
+            Self::OpenaiChat => "openai-chat",
+            Self::AnthropicMessages => "anthropic-messages",
+        }
+    }
+
+    pub fn supports_effort(self, effort: &str) -> bool {
+        self != Self::AnthropicMessages || request::thinking_budget(effort).is_some()
+    }
+
+    fn url(self, base: &str) -> String {
+        let base = base.trim_end_matches('/');
+        let path = match self {
+            Self::OpenaiResponses => "/responses",
+            Self::OpenaiChat => "/chat/completions",
+            Self::AnthropicMessages if base.ends_with("/v1") => "/messages",
+            Self::AnthropicMessages => "/v1/messages",
+        };
+        format!("{base}{path}")
+    }
+}
+
+impl rusqlite::types::FromSql for Protocol {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        use serde::de::value::{Error, StrDeserializer};
+        Self::deserialize(StrDeserializer::<Error>::new(value.as_str()?))
+            .map_err(|err| rusqlite::types::FromSqlError::Other(Box::new(err)))
+    }
+}
+
+impl rusqlite::ToSql for Protocol {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        Ok(self.as_str().into())
+    }
+}
+
 pub struct Input {
+    pub protocol: Protocol,
     pub call_id: CallId,
     pub model: String,
     pub base_url: String,
@@ -52,6 +104,39 @@ impl From<Error> for Failure {
 fn fatal(msg: impl Into<String>) -> Failure {
     Failure::Fatal(Error::internal(msg))
 }
+fn send_error(error: reqwest::Error) -> Failure {
+    // A local history or attachment error can surface after reqwest starts the upload.
+    let mut source = std::error::Error::source(&error);
+    while let Some(err) = source {
+        if let Some(local) = err.downcast_ref::<Error>() {
+            return Failure::Fatal(local.clone());
+        }
+        source = err.source();
+    }
+    Failure::Transient(error.without_url().to_string())
+}
+
+fn upstream_error(kind: &str, detail: &str, key: Option<&str>, transient: bool) -> Failure {
+    let limit = crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES;
+    let end = detail.floor_char_boundary(
+        limit
+            .saturating_add(key.map_or(0, str::len))
+            .min(detail.len()),
+    );
+    let detail = &detail[..end];
+    let redacted = match key.filter(|k| !k.is_empty()) {
+        Some(key) => detail.replace(key, "[redacted]"),
+        None => detail.to_owned(),
+    };
+    let detail =
+        crate::calls::truncate_utf8(&redacted, crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES);
+    let message = format!("{kind}: {detail}");
+    if transient {
+        Failure::Transient(message)
+    } else {
+        fatal(message)
+    }
+}
 const IDLE: Duration = Duration::from_secs(60);
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
 const INSTRUCTIONS: &str = concat!(
@@ -73,38 +158,6 @@ const INSTRUCTIONS: &str = concat!(
     "- Compute aggregations and unit conversions inside `codemode` with consistent units instead of doing mental arithmetic in the final reply.\n",
     "- Before recommending destructive or maintenance shell commands to the user, verify unfamiliar subcommands read-only on the intended node (e.g. checking tool availability or `--help`) rather than guessing flags."
 );
-
-async fn body(db: Db, sid: SessionId, input: &Input) -> Result<reqwest::Body> {
-    static STATIC_TOOLS_AND_DEV: OnceLock<Vec<u8>> = OnceLock::new();
-    let tools_and_dev = STATIC_TOOLS_AND_DEV.get_or_init(|| {
-        let tools = serde_json::to_string(&tools::definitions()).expect("serialize tool definitions");
-        let dev = json!({"role":"developer","content":[{"type":"input_text","text":INSTRUCTIONS}]})
-            .to_string();
-        format!(r#","tools":{tools},"stream":true,"store":false,"input":[{dev}"#).into_bytes()
-    });
-    let mut prefix = Vec::with_capacity(tools_and_dev.len() + 128);
-    prefix.extend_from_slice(b"{\"model\":");
-    serde_json::to_writer(&mut prefix, &input.model)
-        .map_err(|e| Error::internal(format!("encode model name: {e}")))?;
-    if let Some(e) = &input.effort {
-        prefix.extend_from_slice(b",\"reasoning\":{\"effort\":");
-        serde_json::to_writer(&mut prefix, e)
-            .map_err(|err| Error::internal(format!("encode effort: {err}")))?;
-        prefix.push(b'}');
-    }
-    prefix.extend_from_slice(tools_and_dev);
-    crate::media::model_input(db, sid, input.end, input.head, prefix).await
-}
-#[derive(Deserialize)]
-struct Frame {
-    #[serde(rename = "type")]
-    kind: String,
-    item: Option<Value>,
-    output_index: Option<u32>,
-    delta: Option<String>,
-    message: Option<String>,
-    response: Option<ResponseMetadata>,
-}
 
 struct DeltaBatcher<'a> {
     streams: &'a crate::events::Hub,
@@ -156,43 +209,39 @@ impl<'a> DeltaBatcher<'a> {
     }
 }
 
-// Responses terminal events may repeat the whole model output. Deserialize only billing metadata.
-#[derive(Deserialize)]
-struct ResponseMetadata {
-    id: Option<String>,
-    usage: Option<Value>,
-    error: Option<Value>,
-}
-impl Frame {
-    fn observe(&mut self, report: &mut Report) {
-        if let Some(r) = &mut self.response {
-            if let Some(id) = r.id.take() {
-                report.response_id = Some(id);
-            }
-            if let Some(usage) = r.usage.take() {
-                report.usage = Some(usage);
-            }
-        }
-    }
+struct Turn<'a> {
+    app: &'a App,
+    sid: SessionId,
+    input: &'a Input,
+    out: &'a mut Output,
+    hard: &'a CancellationToken,
+    run_gen: u64,
+    batcher: DeltaBatcher<'a>,
 }
 
-// Fragmented or multiline events use the regular parser.
-fn completed_in_buffer(buffer: &[u8]) -> Option<Frame> {
-    let mut lines = buffer.split_inclusive(|&byte| byte == b'\n');
-    let mut line = lines.next()?;
-    if line.starts_with(b"event:") {
-        if line.len() - 1 > FRAME_LIMIT || std::str::from_utf8(line).is_err() {
-            return None;
+impl Turn<'_> {
+    async fn save(&mut self, index: u32, item: Value, last: bool) -> Result<()> {
+        if last && !self.out.tools && has_answer(&item) {
+            self.out.answer = true;
+            self.out.final_item = Some(item);
+            self.out.final_output_index = Some(index);
+        } else {
+            self.app
+                .accept(
+                    self.sid,
+                    self.input.call_id,
+                    item,
+                    self.out,
+                    self.hard,
+                    self.run_gen,
+                )
+                .await?;
+            self.app
+                .streams
+                .finish_item(self.sid, self.input.call_id, index);
         }
-        line = lines.next()?;
+        Ok(())
     }
-    let data = line.strip_prefix(b"data:")?;
-    if !matches!(lines.next(), Some(b"\n" | b"\r\n")) || line.len() - 1 > FRAME_LIMIT {
-        return None;
-    }
-    serde_json::from_slice::<Frame>(data)
-        .ok()
-        .filter(|f| f.kind == "response.completed")
 }
 
 fn has_answer(item: &Value) -> bool {
@@ -215,23 +264,33 @@ impl App {
         run_gen: u64,
     ) -> std::result::Result<(), Failure> {
         out.current_head = input.head;
-        let body = body(self.db.clone(), sid, &input).await?;
+        let protocol = input.protocol;
+        out.report.protocol = protocol;
+        let body = match protocol {
+            Protocol::OpenaiResponses => responses::body(self.db.clone(), sid, &input).await?,
+            _ => request::body(self.db.clone(), sid, &input).await?,
+        };
         let mut request = self
             .client
-            .post(format!(
-                "{}/responses",
-                input.base_url.trim_end_matches('/')
-            ))
+            .post(protocol.url(&input.base_url))
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream")
             .body(body);
-        if let Some(key) = input.api_key {
+        if protocol == Protocol::AnthropicMessages {
+            request = request.header("anthropic-version", "2023-06-01");
+            if let Some(key) = &input.api_key {
+                let mut header = reqwest::header::HeaderValue::from_str(key)
+                    .map_err(|_| fatal("invalid Anthropic API key header"))?;
+                header.set_sensitive(true);
+                request = request.header("x-api-key", header);
+            }
+        } else if let Some(key) = &input.api_key {
             request = request.bearer_auth(key);
         }
         let res = timeout(Duration::from_secs(30), request.send())
             .await
             .map_err(|_| Failure::Transient("model response timeout".into()))?
-            .map_err(|e| Failure::Transient(e.without_url().to_string()))?;
+            .map_err(send_error)?;
         let status = res.status();
         out.report.http_status = Some(status.as_u16());
         if !status.is_success() {
@@ -254,7 +313,10 @@ impl App {
                     .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/event-stream"))
             })
         {
-            return Err(fatal("expected a Responses event stream"));
+            return Err(fatal(format!(
+                "expected a {} event stream",
+                protocol.as_str()
+            )));
         }
         let bytes = res.bytes_stream().map_err(io::Error::other);
         let mut lines = FramedRead::new(
@@ -262,10 +324,19 @@ impl App {
             LinesCodec::new_with_max_length(FRAME_LIMIT),
         );
         let mut data = String::new();
+        let mut completion = completion::Decoder::new(protocol);
         let mut deadline = Instant::now() + IDLE;
-        let mut batcher = DeltaBatcher::new(&self.streams, sid, input.call_id);
+        let mut turn = Turn {
+            app: self,
+            sid,
+            input: &input,
+            out,
+            hard,
+            run_gen,
+            batcher: DeltaBatcher::new(&self.streams, sid, input.call_id),
+        };
         loop {
-            let flush_at = batcher.flush_at;
+            let flush_at = turn.batcher.flush_at;
             let line = tokio::select! {
                 biased;
                 _ = async {
@@ -274,13 +345,13 @@ impl App {
                         None => std::future::pending().await,
                     }
                 } => {
-                    batcher.flush();
+                    turn.batcher.flush();
                     continue;
                 }
                 line = timeout_at(deadline, lines.next()) => {
                     line.map_err(|_| Failure::Transient("model stream idle timeout".into()))?
                         .ok_or_else(|| Failure::Transient("incomplete model stream".into()))?
-                        .map_err(|e| Failure::Transient(e.to_string()))?
+                        .map_err(|_| Failure::Transient("model stream read failed".into()))?
                 }
             };
             if line.starts_with(':') {
@@ -298,74 +369,23 @@ impl App {
             if !line.is_empty() || data.is_empty() {
                 continue;
             }
-            if data.trim_end() == "[DONE]" {
-                return Err(Failure::Transient("missing response.completed".into()));
-            }
-            let mut frame: Frame = serde_json::from_str(&data)
-                .map_err(|e| fatal(format!("invalid model event: {e}")))?;
-            frame.observe(&mut out.report);
-            match frame.kind.as_str() {
-                "response.completed" => {
-                    batcher.flush();
+            if let Some(decoder) = completion.as_mut() {
+                if decoder.frame(
+                    data.trim_end(),
+                    &mut turn.batcher,
+                    &mut turn.out.report,
+                    input.api_key.as_deref(),
+                )? {
+                    turn.batcher.flush();
+                    let mut items = decoder.take_items()?.into_iter().peekable();
+                    while let Some((index, item)) = items.next() {
+                        turn.save(index as u32, item, items.peek().is_none())
+                            .await?;
+                    }
                     return Ok(());
                 }
-                "response.failed" | "response.incomplete" | "error" => {
-                    batcher.flush();
-                    let detail = frame
-                        .response
-                        .as_ref()
-                        .and_then(|r| r.error.as_ref())
-                        .and_then(|e| e.get("message"))
-                        .and_then(Value::as_str)
-                        .or(frame.message.as_deref())
-                        .unwrap_or("model request unsuccessful");
-                    return Err(fatal(format!("{}: {detail}", frame.kind)));
-                }
-                "response.output_item.added" => {
-                    batcher.flush();
-                    if let Some(item) = frame.item {
-                        let idx = frame.output_index.unwrap_or(0);
-                        let kind = item["type"].as_str().unwrap_or("message").to_owned();
-                        let name = item["name"].as_str().map(str::to_owned);
-                        let call_id_str = item["call_id"].as_str().map(str::to_owned);
-                        self.streams
-                            .item_started(sid, input.call_id, idx, kind, name, call_id_str);
-                    }
-                }
-                "response.output_text.delta" | "response.refusal.delta" => {
-                    if let Some(delta) = frame.delta.as_deref() {
-                        batcher.push(frame.output_index.unwrap_or(0), "text", delta);
-                    }
-                }
-                "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                    if let Some(delta) = frame.delta.as_deref() {
-                        batcher.push(frame.output_index.unwrap_or(0), "reasoning", delta);
-                    }
-                }
-                "response.function_call_arguments.delta" => {
-                    if let Some(delta) = frame.delta.as_deref() {
-                        batcher.push(frame.output_index.unwrap_or(0), "arguments", delta);
-                    }
-                }
-                "response.output_item.done" => {
-                    batcher.flush();
-                    let idx = frame.output_index.unwrap_or(0);
-                    let item = frame.item.ok_or_else(|| fatal("missing output item"))?;
-                    if !out.tools
-                        && has_answer(&item)
-                        && let Some(mut terminal) = completed_in_buffer(lines.read_buffer())
-                    {
-                        terminal.observe(&mut out.report);
-                        out.answer = true;
-                        out.final_item = Some(item);
-                        out.final_output_index = Some(idx);
-                        return Ok(());
-                    }
-                    self.accept(sid, input.call_id, item, out, hard, run_gen)
-                        .await?;
-                    self.streams.finish_item(sid, input.call_id, idx);
-                }
-                _ => (),
+            } else if turn.responses_frame(&data, lines.read_buffer()).await? {
+                return Ok(());
             }
             data.clear();
             deadline = Instant::now() + IDLE;
@@ -402,7 +422,9 @@ impl App {
                     run_gen,
                     move |conn| {
                         let cur_head: Option<ContextNodeId> = conn
-                            .prepare_cached("SELECT active_head FROM sessions WHERE id=? AND deleted=0")?
+                            .prepare_cached(
+                                "SELECT active_head FROM sessions WHERE id=? AND deleted=0",
+                            )?
                             .query_row([sid], |r| r.get(0))?;
                         if cur_head != expected_head {
                             return Err(Error::conflict("session branch changed during execution"));

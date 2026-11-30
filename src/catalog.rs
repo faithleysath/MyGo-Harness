@@ -1,7 +1,9 @@
 use crate::{
     App, Error, Result,
     id::{Id, ModelId, Prefix, ProviderId},
-    media, pricing,
+    media,
+    model::Protocol,
+    pricing,
 };
 use axum::{
     Json, Router,
@@ -183,17 +185,69 @@ async fn restore_model(State(app): State<App>, Path(id): Path<ModelId>) -> Resul
 }
 
 pub fn available_capabilities(conn: &Connection, id: ModelId) -> Result<(Value, Value)> {
-    let (available, modalities, efforts) = conn
+    let (available, modalities, efforts, protocol) = conn
         .prepare_cached(
-            "SELECT available,input_modalities,reasoning_efforts FROM model_catalog WHERE id=?",
+            "SELECT available,input_modalities,reasoning_efforts,protocol FROM model_catalog WHERE id=?",
         )?
-        .query_row([id], |r| Ok((r.get::<_, bool>(0)?, r.get(1)?, r.get(2)?)))?;
+        .query_row([id], |r| Ok((r.get::<_, bool>(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
     if !available {
         return Err(Error::conflict(format!(
             "model {id} or its provider is archived; select another model"
         )));
     }
+    // Independent catalog edits can converge to an incompatible provider/model pair.
+    if let Some(reason) = unsupported_capability(protocol, options(&modalities), options(&efforts))
+    {
+        return Err(Error::conflict(format!("model {id}: {reason}")));
+    }
     Ok((modalities, efforts))
+}
+
+fn options(value: &Value) -> impl Iterator<Item = &str> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
+fn unsupported_capability<'a>(
+    protocol: Protocol,
+    mut modalities: impl Iterator<Item = &'a str>,
+    mut efforts: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    let modality = match protocol {
+        Protocol::OpenaiResponses => return None,
+        Protocol::OpenaiChat => modalities.find(|&m| !matches!(m, "text" | "image" | "audio")),
+        Protocol::AnthropicMessages => modalities.find(|&m| !matches!(m, "text" | "image")),
+    };
+    if let Some(m) = modality {
+        return Some(format!("{} does not support {m} input", protocol.as_str()));
+    }
+    efforts.find(|e| !protocol.supports_effort(e)).map(|e| {
+        format!(
+            "{} does not support reasoning_effort {e}",
+            protocol.as_str()
+        )
+    })
+}
+
+fn check_provider_models(conn: &Connection, id: ProviderId, protocol: Protocol) -> Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id,input_modalities,reasoning_efforts FROM llm_models WHERE provider_id=? ORDER BY id",
+    )?;
+    let mut rows = stmt.query([id])?;
+    while let Some(row) = rows.next()? {
+        let modalities = row.get(1)?;
+        let efforts = row.get(2)?;
+        if let Some(reason) =
+            unsupported_capability(protocol, options(&modalities), options(&efforts))
+        {
+            let model_id: ModelId = row.get(0)?;
+            return Err(Error::conflict(format!("model {model_id}: {reason}")));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -202,16 +256,19 @@ struct Provider {
     name: String,
     base_url: String,
     api_key: Option<String>,
+    #[serde(default)]
+    protocol: Protocol,
 }
 
 const PROVIDER: &str =
-    "SELECT id,name,base_url,coalesce(api_key,'')<>'',archived_at FROM llm_providers";
+    "SELECT id,name,base_url,protocol,coalesce(api_key,'')<>'',archived_at FROM llm_providers";
 
 #[derive(Serialize)]
 struct ProviderInfo {
     id: ProviderId,
     name: String,
     base_url: String,
+    protocol: Protocol,
     has_api_key: bool,
     archived_at: Option<i64>,
 }
@@ -221,8 +278,9 @@ fn public_provider(row: &Row) -> rusqlite::Result<ProviderInfo> {
         id: row.get(0)?,
         name: row.get(1)?,
         base_url: row.get(2)?,
-        has_api_key: row.get(3)?,
-        archived_at: row.get(4)?,
+        protocol: row.get(3)?,
+        has_api_key: row.get(4)?,
+        archived_at: row.get(5)?,
     })
 }
 
@@ -271,13 +329,14 @@ fn save_provider(
     let old = id
         .map(|id| {
             conn.query_row(
-                "SELECT name,base_url,api_key FROM llm_providers WHERE id=?",
+                "SELECT name,base_url,api_key,protocol FROM llm_providers WHERE id=?",
                 [id],
                 |r| {
                     Ok(Provider {
                         name: r.get(0)?,
                         base_url: r.get(1)?,
                         api_key: r.get(2)?,
+                        protocol: r.get(3)?,
                     })
                 },
             )
@@ -286,6 +345,7 @@ fn save_provider(
     let has_name = fields.contains_key("name");
     let has_base_url = fields.contains_key("base_url");
     let has_api_key = fields.contains_key("api_key");
+    let has_protocol = fields.contains_key("protocol");
     let provider = document(old.as_ref(), fields)?;
     let url =
         reqwest::Url::parse(&provider.base_url).map_err(|_| Error::bad("invalid base_url"))?;
@@ -319,6 +379,13 @@ fn save_provider(
         Some(id) => id,
         None => ProviderId::new()?,
     };
+    if provider.protocol != Protocol::OpenaiResponses
+        && old
+            .as_ref()
+            .is_some_and(|p| p.protocol != provider.protocol)
+    {
+        check_provider_models(conn, id, provider.protocol)?;
+    }
     let clash: bool = conn
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM llm_providers WHERE name=?1 AND archived_at IS NULL AND id!=?2)",
@@ -332,18 +399,21 @@ fn save_provider(
     let ts = crate::cluster::ledger::tick_hlc(conn)?;
     let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
     let api_key = provider.api_key.filter(|k| !k.is_empty());
-    let name_ts = (old.is_none() || has_name).then(|| ts.as_str());
-    let endpoint_ts = (old.is_none() || has_base_url || has_api_key).then(|| ts.as_str());
+    let name_ts = (old.is_none() || has_name).then_some(ts.as_str());
+    let endpoint_ts = (old.is_none() || has_base_url || has_api_key).then_some(ts.as_str());
+    let protocol_ts = (old.is_none() || has_protocol).then_some(ts.as_str());
     let id: ProviderId = conn
         .query_row(
-            "INSERT INTO llm_providers(id,name,name_ts,base_url,api_key,endpoint_ts,sync_rev)
-             VALUES(?1,?2,?3,?4,?5,?6,?7)
+            "INSERT INTO llm_providers(id,name,name_ts,base_url,api_key,endpoint_ts,protocol,protocol_ts,sync_rev)
+             VALUES(?1,?2,?3,?4,?5,?3,?6,?3,?7)
              ON CONFLICT(id) DO UPDATE SET
                name=excluded.name,
                name_ts=coalesce(?8, llm_providers.name_ts),
                base_url=excluded.base_url,
                api_key=excluded.api_key,
                endpoint_ts=coalesce(?9, llm_providers.endpoint_ts),
+               protocol=excluded.protocol,
+               protocol_ts=coalesce(?10, llm_providers.protocol_ts),
                sync_rev=excluded.sync_rev
              RETURNING id",
             params![
@@ -352,10 +422,11 @@ fn save_provider(
                 ts,
                 provider.base_url,
                 api_key,
-                ts,
+                provider.protocol,
                 rev,
                 name_ts,
-                endpoint_ts
+                endpoint_ts,
+                protocol_ts
             ],
             |r| r.get(0),
         )
@@ -554,22 +625,26 @@ fn save_model(conn: &Connection, id: Option<ModelId>, fields: Document) -> Resul
     let has_pricing = fields.contains_key("pricing");
     let model = document(old.as_ref(), fields)?;
     model.validate()?;
-    if old
-        .as_ref()
-        .is_none_or(|previous| previous.provider_id != model.provider_id)
+    let (protocol, archived) = conn
+        .prepare_cached("SELECT protocol,archived_at IS NOT NULL FROM llm_providers WHERE id=?")?
+        .query_row([model.provider_id], |r| {
+            Ok((r.get(0)?, r.get::<_, bool>(1)?))
+        })
+        .optional()?
+        .ok_or_else(|| Error::bad("unknown provider_id"))?;
+    if archived
+        && old
+            .as_ref()
+            .is_none_or(|previous| previous.provider_id != model.provider_id)
     {
-        let archived: Option<bool> = conn
-            .query_row(
-                "SELECT archived_at IS NOT NULL FROM llm_providers WHERE id=?",
-                [model.provider_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match archived {
-            Some(false) => (),
-            Some(true) => return Err(Error::conflict("cannot add models to an archived provider")),
-            None => return Err(Error::bad("unknown provider_id")),
-        }
+        return Err(Error::conflict("cannot add models to an archived provider"));
+    }
+    if let Some(reason) = unsupported_capability(
+        protocol,
+        model.input_modalities.iter().map(String::as_str),
+        model.reasoning_efforts.iter().map(String::as_str),
+    ) {
+        return Err(Error::bad(reason));
     }
     if let (Some(id), Some(old)) = (id, old.as_ref()) {
         model.check_update(conn, id, old)?;

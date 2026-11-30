@@ -143,9 +143,7 @@ fn add_scaled_cost(
         .chain(fraction.as_bytes()[..take].iter().copied())
         .chain(std::iter::repeat_n(b'0', pad))
     {
-        int_val = int_val
-            .checked_mul(10)?
-            .checked_add(u128::from(b - b'0'))?;
+        int_val = int_val.checked_mul(10)?.checked_add(u128::from(b - b'0'))?;
     }
     *sum_int = sum_int.checked_add(int_val.checked_mul(qty)?)?;
 
@@ -370,14 +368,45 @@ fn match_tier(snapshot: &mut Value, input: i64) -> Option<Rates> {
     None
 }
 
-pub fn settle(snapshot: Option<Value>, usage: Option<&Value>) -> Settlement {
+pub fn settle(
+    protocol: crate::model::Protocol,
+    snapshot: Option<Value>,
+    usage: Option<&Value>,
+) -> Settlement {
+    use crate::model::Protocol;
     let mut result = Settlement {
         snapshot,
         ..Default::default()
     };
     let Some(usage) = usage else { return result };
-    result.output_tokens = count(&usage["output_tokens"]);
-    let input = count(&usage["input_tokens"]);
+    // Messages reports three disjoint input counters. The tier is based on their sum.
+    if protocol == Protocol::AnthropicMessages {
+        let optional_count = |key: &str| usage.get(key).map_or(Some(0), count);
+        result.input_uncached_tokens = count(&usage["input_tokens"]);
+        result.cache_read_tokens = optional_count("cache_read_input_tokens");
+        result.cache_write_tokens = optional_count("cache_creation_input_tokens");
+        result.output_tokens = count(&usage["output_tokens"]);
+        let total = result
+            .input_uncached_tokens
+            .and_then(|n| n.checked_add(result.cache_read_tokens?))
+            .and_then(|n| n.checked_add(result.cache_write_tokens?));
+        let rates = result
+            .snapshot
+            .as_mut()
+            .and_then(|saved| match_tier(saved, total?));
+        result.cost_nano_usd = rates.as_ref().and_then(|rates| result.cost(rates));
+        return result;
+    }
+    let (input, details, output) = match protocol {
+        Protocol::OpenaiChat => (
+            "prompt_tokens",
+            "prompt_tokens_details",
+            "completion_tokens",
+        ),
+        _ => ("input_tokens", "input_tokens_details", "output_tokens"),
+    };
+    result.output_tokens = count(&usage[output]);
+    let input = count(&usage[input]);
     let rates = result
         .snapshot
         .as_mut()
@@ -386,8 +415,11 @@ pub fn settle(snapshot: Option<Value>, usage: Option<&Value>) -> Settlement {
         .as_ref()
         .and_then(|r| r.cache_write.as_deref())
         .is_some_and(is_positive_decimal);
-    let details = &usage["input_tokens_details"];
-    result.cache_read_tokens = count(&details["cached_tokens"]);
+    let details = &usage[details];
+    result.cache_read_tokens = match details.get("cached_tokens") {
+        None if protocol == Protocol::OpenaiChat => count(&usage["prompt_cache_hit_tokens"]),
+        value => value.and_then(count),
+    };
     if input == Some(0) && details.is_null() {
         result.cache_read_tokens = Some(0);
     }
@@ -408,4 +440,3 @@ pub fn settle(snapshot: Option<Value>, usage: Option<&Value>) -> Settlement {
     result.cost_nano_usd = rates.as_ref().and_then(|rates| result.cost(rates));
     result
 }
-

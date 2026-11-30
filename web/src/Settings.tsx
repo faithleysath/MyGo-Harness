@@ -22,13 +22,21 @@ import type {
   McpTransport,
   ModelInfo,
   ProviderInfo,
+  ProviderProtocol,
   SessionInfo,
   ThemePref,
 } from "./types.ts";
 
+const protocols: Record<ProviderProtocol, { name: string; baseUrl: string; modalities: string[] }> = {
+  "openai-responses": { name: "OpenAI Responses", baseUrl: "https://api.openai.com/v1", modalities: ["text", "image", "audio", "video"] },
+  "openai-chat": { name: "OpenAI Chat Completions", baseUrl: "https://api.openai.com/v1", modalities: ["text", "image", "audio"] },
+  "anthropic-messages": { name: "Anthropic Messages", baseUrl: "https://api.anthropic.com", modalities: ["text", "image"] },
+};
+
 interface ProviderFormState {
-  id: string | null;
+  original?: ProviderInfo;
   name: string;
+  protocol: ProviderProtocol;
   base_url: string;
   api_key: string;
   clearKey: boolean;
@@ -62,6 +70,7 @@ function ModelsTab({
   const providersById = useMemo(() => new Map(providers.map((p) => [p.id, p])), [providers]);
   const visibleProviders = showArchived ? providers : providers.filter((p) => !p.archived_at);
   const visibleModels = showArchived ? models : models.filter((m) => !m.archived_at && !m.provider_archived_at);
+  const modelProvider = modelForm && providersById.get(modelForm.provider_id);
 
   const run = async (fn: () => Promise<void>) => {
     setErr("");
@@ -77,12 +86,16 @@ function ModelsTab({
     e.preventDefault();
     const f = provForm;
     if (!f) return;
-    const body: Record<string, unknown> = { name: f.name, base_url: f.base_url };
+    const body: Record<string, unknown> = {};
+    if (f.name !== f.original?.name) body.name = f.name;
+    if (f.protocol !== f.original?.protocol) body.protocol = f.protocol;
+    // Bind a replacement key to the endpoint shown in the form.
+    if (f.base_url !== f.original?.base_url || f.api_key !== "") body.base_url = f.base_url;
     if (f.api_key !== "") body.api_key = f.api_key;
     else if (f.clearKey) body.api_key = null;
     void run(async () => {
-      if (f.id) await apiFetch(`/providers/${f.id}`, { method: "PATCH", body });
-      else await apiFetch("/providers", { method: "POST", body });
+      if (!f.original) await apiFetch("/providers", { method: "POST", body });
+      else if (Object.keys(body).length) await apiFetch(`/providers/${f.original.id}`, { method: "PATCH", body });
       setProvForm(null);
     });
   };
@@ -133,7 +146,7 @@ function ModelsTab({
             <button
               type="button"
               class="btn-ghost btn-xs"
-              onClick={() => setProvForm({ id: null, name: "", base_url: "", api_key: "", clearKey: false })}
+              onClick={() => setProvForm({ name: "", protocol: "openai-responses", base_url: "", api_key: "", clearKey: false })}
             >
               {t("+ Provider")}
             </button>
@@ -147,15 +160,21 @@ function ModelsTab({
                 <input required value={provForm.name} onInput={(e) => setProvForm({ ...provForm, name: e.currentTarget.value })} />
               </label>
               <label class="field">
+                <span>{t("Protocol")}</span>
+                <select value={provForm.protocol} onChange={(e) => setProvForm({ ...provForm, protocol: e.currentTarget.value as ProviderProtocol })}>
+                  {Object.entries(protocols).map(([value, { name }]) => <option key={value} value={value}>{name}</option>)}
+                </select>
+              </label>
+              <label class="field">
                 <span>{t("Base URL")}</span>
-                <input required placeholder="https://api.openai.com/v1" value={provForm.base_url} onInput={(e) => setProvForm({ ...provForm, base_url: e.currentTarget.value })} />
+                <input required placeholder={protocols[provForm.protocol].baseUrl} value={provForm.base_url} onInput={(e) => setProvForm({ ...provForm, base_url: e.currentTarget.value })} />
+              </label>
+              <label class="field">
+                <span>{t("API Key")} {provForm.original ? t("(leave blank to keep)") : ""}</span>
+                <input type="password" value={provForm.api_key} onInput={(e) => setProvForm({ ...provForm, api_key: e.currentTarget.value })} />
               </label>
             </div>
-            <label class="field">
-              <span>{t("API Key")} {provForm.id ? t("(leave blank to keep)") : ""}</span>
-              <input type="password" value={provForm.api_key} onInput={(e) => setProvForm({ ...provForm, api_key: e.currentTarget.value })} />
-            </label>
-            {provForm.id && (
+            {provForm.original && (
               <label class="check-row">
                 <input type="checkbox" checked={provForm.clearKey} onChange={(e) => setProvForm({ ...provForm, clearKey: e.currentTarget.checked })} />
                 {t("Clear stored key")}
@@ -176,10 +195,10 @@ function ModelsTab({
               <div>
                 <strong>{p.name}</strong>{" "}
                 {p.archived_at && <span class="pill">{t("archived")}</span>}
-                <div class="muted small">{p.base_url} · {p.has_api_key ? t("key set") : t("no key")}</div>
+                <div class="muted small">{protocols[p.protocol].name} · {p.base_url} · {p.has_api_key ? t("key set") : t("no key")}</div>
               </div>
               <div class="row gap-1">
-                <button type="button" class="btn-ghost btn-xs" onClick={() => setProvForm({ id: p.id, name: p.name, base_url: p.base_url, api_key: "", clearKey: false })}>
+                <button type="button" class="btn-ghost btn-xs" onClick={() => setProvForm({ original: p, name: p.name, protocol: p.protocol, base_url: p.base_url, api_key: "", clearKey: false })}>
                   {t("Edit")}
                 </button>
                 {p.archived_at ? (
@@ -249,6 +268,7 @@ function ModelsTab({
                   <input
                     type="checkbox"
                     checked={modelForm.input_modalities.includes(mod)}
+                    disabled={!!modelProvider && !protocols[modelProvider.protocol].modalities.includes(mod) && !modelForm.input_modalities.includes(mod)}
                     onChange={(e) => {
                       const next = e.currentTarget.checked
                         ? [...modelForm.input_modalities, mod]

@@ -5,6 +5,8 @@ CREATE TABLE llm_providers (
     base_url TEXT NOT NULL,
     api_key TEXT,
     endpoint_ts TEXT NOT NULL DEFAULT '',
+    protocol TEXT NOT NULL DEFAULT 'openai-responses' CHECK (protocol IN ('openai-responses','openai-chat','anthropic-messages')),
+    protocol_ts TEXT NOT NULL DEFAULT '',
     archived_at INTEGER,
     archived_ts TEXT NOT NULL DEFAULT '',
     sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0)
@@ -42,6 +44,7 @@ SELECT m.id,
        m.pricing,
        m.archived_at,
        p.archived_at AS provider_archived_at,
+       p.protocol,
        (m.archived_at IS NULL AND p.archived_at IS NULL) AS available
 FROM llm_models m
 JOIN llm_providers p ON p.id = m.provider_id;

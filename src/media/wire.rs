@@ -1,93 +1,63 @@
 use axum::body::Bytes;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use futures_util::{StreamExt, pin_mut};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::io::{self, Write};
 
-use super::{AttachmentBlob, ContentBlock, at_part, check_mime};
-use crate::{Error, Result, id::{ContextNodeId, SessionId}, store::Db};
+use super::{
+    AttachmentBlob, at_part,
+    messages::{Messages, event_label},
+    parts::parts,
+};
+use crate::{
+    Error, Result,
+    id::{CallId, ContextNodeId, SessionId},
+    model::Protocol,
+    store::Db,
+};
 
-// Offsets refer to the JSON before inserting any base64. They are recorded while
-// serializing real content fields, so arbitrary strings can never act as markers.
-struct Page {
-    json: Vec<u8>,
-    blobs: Vec<(usize, AttachmentBlob)>,
-    position: i64,
+// Offsets refer to the JSON before inserting base64. Only real content fields
+// create an offset, so arbitrary user or model text can never act as a marker.
+pub(super) struct Page {
+    pub(super) json: Vec<u8>,
+    pub(super) blobs: Vec<(usize, AttachmentBlob)>,
+}
+
+struct Fragment;
+impl serde_json::ser::Formatter for Fragment {
+    fn begin_string<W: ?Sized + Write>(&mut self, _: &mut W) -> io::Result<()> {
+        Ok(())
+    }
+    fn end_string<W: ?Sized + Write>(&mut self, _: &mut W) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl Page {
-    fn value(&mut self, value: &impl serde::Serialize) -> Result<()> {
+    pub(super) fn value(&mut self, value: &(impl Serialize + ?Sized)) -> Result<()> {
         serde_json::to_writer(&mut self.json, value).map_err(|e| Error::internal(e.to_string()))
     }
 
-    fn part(&mut self, conn: &Connection, part: &Value) -> Result<()> {
-        let (kind, id) = match ContentBlock::parse(part)? {
-            ContentBlock::Text { text, .. } => {
-                return self.value(&json!({"type":"input_text","text":text}));
-            }
-            ContentBlock::Media {
-                kind,
-                attachment_id,
-            } => (kind.as_str(), attachment_id),
-        };
-        let (mime, blob) = AttachmentBlob::lookup(conn, id).map_err(|err| {
-            if err.0 == axum::http::StatusCode::NOT_FOUND {
-                Error::bad(format!("attachment {id} does not exist"))
-            } else {
-                err
-            }
-        })?;
-        check_mime(kind, id, &mime)?;
-        let essence = mime.split(';').next().unwrap_or(&mime);
-        let url = format!("data:{essence};base64,");
-        let (url_key, block) = if kind == "image" {
-            (
-                "image_url",
-                json!({"type":"input_image","image_url":url,"detail":"auto"}),
-            )
-        } else {
-            let extension = match essence {
-                "audio/mpeg" => "mp3",
-                "audio/x-wav" | "audio/vnd.wave" => "wav",
-                "audio/mp4" => "m4a",
-                "video/quicktime" => "mov",
-                other => other.split_once('/').map_or("bin", |(_, ext)| ext),
-            };
-            (
-                "file_data",
-                json!({"type":"input_file","filename":format!("attachment-{id}.{extension}"),"file_data":url}),
-            )
-        };
-        self.json.push(b'{');
-        for (i, (key, value)) in block.as_object().unwrap().iter().enumerate() {
-            if i != 0 {
-                self.json.push(b',');
-            }
-            self.value(key)?;
-            self.json.push(b':');
-            self.value(value)?;
-            if key == url_key {
-                self.blobs.push((self.json.len() - 1, blob)); // immediately before the closing quote
-            }
-        }
-        self.json.push(b'}');
-        Ok(())
+    // Write a string fragment directly into an open JSON string, escaping it exactly once.
+    pub(super) fn fragment(&mut self, value: &str) -> Result<()> {
+        value
+            .serialize(&mut serde_json::Serializer::with_formatter(
+                &mut self.json,
+                Fragment,
+            ))
+            .map_err(|e| Error::internal(e.to_string()))
     }
 
-    fn message(&mut self, conn: &Connection, kind: &str, mut payload: Value) -> Result<()> {
+    fn responses_message(
+        &mut self,
+        conn: &Connection,
+        kind: &str,
+        mut payload: Value,
+    ) -> Result<()> {
         if kind == "codemode_event" {
-            let source = format!(
-                "Codemode {} event from {} (sequence {}).",
-                payload["event"]
-                    .as_str()
-                    .ok_or_else(|| Error::internal("missing event kind"))?,
-                payload["task_id"]
-                    .as_str()
-                    .ok_or_else(|| Error::internal("missing task ID"))?,
-                payload["sequence"]
-                    .as_i64()
-                    .ok_or_else(|| Error::internal("missing event sequence"))?
-            );
+            let source = event_label(&payload)?;
             let mut content = payload["content"].take();
             content
                 .as_array_mut()
@@ -127,7 +97,8 @@ impl Page {
                 {
                     self.value(part)?;
                 } else {
-                    self.part(conn, part).map_err(|e| at_part(index, e))?;
+                    self.part(conn, Protocol::OpenaiResponses, part)
+                        .map_err(|e| at_part(index, e))?;
                 }
             }
             self.json.push(b']');
@@ -136,57 +107,231 @@ impl Page {
         Ok(())
     }
 
-    fn read(
-        conn: &Connection,
-        sid: SessionId,
-        after: i64,
-        end: i64,
-        pinned_head: Option<ContextNodeId>,
-        prefix: Vec<u8>,
-    ) -> Result<Self> {
-        let cur_head: Option<ContextNodeId> = conn
-            .prepare_cached("SELECT node_id FROM active_context WHERE session_id=?1 AND position=?2")?
-            .query_row((sid, end), |r| r.get(0))
+    fn responses(&mut self, conn: &Connection, kind: &str, row: &Row<'_>) -> Result<()> {
+        let raw = row
+            .get_ref(2)?
+            .as_bytes()
+            .map_err(|e| Error::internal(e.to_string()))?;
+        if matches!(kind, "reasoning" | "assistant_message") {
+            #[derive(Deserialize)]
+            struct Source {
+                id: Option<serde::de::IgnoredAny>,
+                protocol: Option<String>,
+            }
+            let src: Source =
+                serde_json::from_slice(raw).map_err(|e| Error::internal(e.to_string()))?;
+            if kind == "reasoning"
+                && matches!(
+                    src.protocol.as_deref(),
+                    Some("openai-chat" | "anthropic-messages")
+                )
+            {
+                return Ok(());
+            }
+            if kind == "assistant_message" && src.id.is_none() {
+                let payload: Value = row.get(2)?;
+                self.json
+                    .extend_from_slice(br#",{"role":"assistant","content":""#);
+                self.join_text(parts(&payload["content"])?, br#"\n"#)?;
+                self.json.extend_from_slice(br#""}"#);
+                return Ok(());
+            }
+        }
+        self.json.push(b','); // the Responses prefix already contains the developer message
+        if matches!(
+            kind,
+            "user_message" | "function_call_output" | "codemode_event"
+        ) {
+            self.responses_message(conn, kind, row.get(2)?)?;
+        } else {
+            self.json.extend_from_slice(raw);
+        }
+        Ok(())
+    }
+}
+
+// The ledger publishes call A, result A, call B, result B. Both Messages APIs
+// require all sibling calls in one assistant message, followed by all results.
+// Replay the result range by position instead of retaining any payloads or images.
+enum Pass {
+    Items,
+    Calls {
+        id: Option<CallId>,
+        first_result: Option<i64>,
+        outstanding: i64,
+    },
+    Results {
+        last: i64,
+        first_media: Option<i64>,
+    },
+    Media {
+        last: i64,
+    },
+}
+
+struct History {
+    sid: SessionId,
+    end: i64,
+    head: Option<ContextNodeId>,
+    after: i64,
+    pass: Pass,
+    protocol: Protocol,
+    messages: Messages,
+}
+
+impl History {
+    fn limit(&self) -> i64 {
+        match self.pass {
+            Pass::Results { last, .. } | Pass::Media { last } => last,
+            _ => self.end,
+        }
+    }
+
+    fn finish_pass(&mut self) -> Result<bool> {
+        match self.pass {
+            Pass::Items => return Ok(true),
+            Pass::Calls {
+                first_result: Some(first),
+                outstanding: 0,
+                ..
+            } => {
+                self.pass = Pass::Results {
+                    last: self.after,
+                    first_media: None,
+                };
+                self.after = first - 1;
+            }
+            Pass::Calls { .. } => {
+                return Err(Error::bad(
+                    "incomplete tool call or missing result in model history",
+                ));
+            }
+            Pass::Results {
+                last,
+                first_media: Some(first),
+            } => {
+                self.pass = Pass::Media { last };
+                self.after = first - 1;
+            }
+            Pass::Results { .. } | Pass::Media { .. } => self.pass = Pass::Items,
+        }
+        Ok(false)
+    }
+
+    // A false return means the next row belongs to a different turn. Seek back
+    // for this turn's deferred results; the next turn is read again afterwards.
+    fn row(&mut self, page: &mut Page, conn: &Connection, row: &Row<'_>) -> Result<bool> {
+        let pos: i64 = row.get(0)?;
+        if pos != self.after + 1 {
+            return Err(Error::conflict("missing row in saved history"));
+        }
+        let kind = row
+            .get_ref(1)?
+            .as_str()
+            .map_err(|e| Error::internal(e.to_string()))?;
+        if matches!(self.protocol, Protocol::OpenaiResponses) {
+            page.responses(conn, kind, row)?;
+        } else {
+            let call: Option<CallId> = row.get(3)?;
+            match &mut self.pass {
+                Pass::Items => {
+                    if kind == "function_call" {
+                        self.pass = Pass::Calls {
+                            id: call,
+                            first_result: None,
+                            outstanding: 1,
+                        };
+                    } else if kind == "function_call_output" {
+                        return Err(Error::bad(
+                            "tool result has no preceding tool call in model history",
+                        ));
+                    }
+                    self.messages.item(page, conn, kind, &row.get(2)?, call)?;
+                }
+                Pass::Calls {
+                    id,
+                    first_result,
+                    outstanding,
+                } => {
+                    // Forks clear llm_call_id. Non-tool rows still separate their tool groups.
+                    if kind == "function_call_output" {
+                        first_result.get_or_insert(pos);
+                        *outstanding -= 1;
+                    } else if kind == "function_call" && *id == call {
+                        *outstanding += 1;
+                        self.messages.item(page, conn, kind, &row.get(2)?, call)?;
+                    } else {
+                        self.finish_pass()?;
+                        return Ok(false);
+                    }
+                }
+                Pass::Results { first_media, .. } => {
+                    if kind == "function_call_output"
+                        && self.messages.result(page, conn, &row.get(2)?, false)?
+                    {
+                        first_media.get_or_insert(pos);
+                    }
+                }
+                Pass::Media { .. } => {
+                    if kind == "function_call_output" {
+                        self.messages.result(page, conn, &row.get(2)?, true)?;
+                    }
+                }
+            }
+        }
+        self.after = pos;
+        Ok(true)
+    }
+
+    fn read(mut self, conn: &Connection, prefix: Vec<u8>) -> Result<(Page, Option<Self>)> {
+        let cur: Option<ContextNodeId> = conn
+            .prepare_cached(
+                "SELECT node_id FROM active_context WHERE session_id=?1 AND position=?2",
+            )?
+            .query_row((self.sid, self.end), |r| r.get(0))
             .optional()?;
-        if cur_head != pinned_head {
+        if cur != self.head {
             return Err(Error::conflict(
                 "session branch changed while streaming model input",
             ));
         }
-        let mut page = Self {
+        let mut page = Page {
             json: prefix,
             blobs: Vec::new(),
-            position: after,
         };
+        let mut remaining = 256;
         let mut stmt = conn.prepare_cached(
-            "SELECT c.position,i.payload,i.kind FROM active_context c JOIN items i ON i.id=c.item_id
-             WHERE c.session_id=? AND c.position>? AND c.position<=? ORDER BY c.position LIMIT 256",
+            "SELECT c.position,i.kind,i.payload,i.llm_call_id FROM active_context c JOIN items i ON i.id=c.item_id
+             WHERE c.session_id=? AND c.position>? AND c.position<=? ORDER BY c.position LIMIT ?",
         )?;
-        let mut rows = stmt.query((sid, after, end))?;
-        while let Some(row) = rows.next()? {
-            page.json.push(b','); // follows the developer message, even in the first page
-            match row.get_ref(2)?.as_str().ok() {
-                Some(kind @ ("user_message" | "function_call_output" | "codemode_event")) => {
-                    page.message(conn, kind, row.get(1)?)?;
+        loop {
+            if self.after == self.limit() {
+                if self.finish_pass()? {
+                    self.messages.close(&mut page);
+                    page.json.extend_from_slice(b"]}");
+                    return Ok((page, None));
                 }
-                _ => page.json.extend_from_slice(
-                    row.get_ref(1)?
-                        .as_bytes()
-                        .map_err(|e| Error::internal(e.to_string()))?,
-                ),
+                continue;
             }
-            page.position = row.get(0)?;
-            if page.json.len() >= 64 * 1024 || !page.blobs.is_empty() {
-                break;
+            if remaining == 0 || page.json.len() >= 64 * 1024 || !page.blobs.is_empty() {
+                return Ok((page, Some(self)));
+            }
+            let mut rows = stmt.query((self.sid, self.after, self.limit(), remaining))?;
+            let mut row = rows
+                .next()?
+                .ok_or_else(|| Error::internal("missing row in saved history"))?;
+            loop {
+                remaining -= 1;
+                if !self.row(&mut page, conn, row)?
+                    || page.json.len() >= 64 * 1024
+                    || !page.blobs.is_empty()
+                {
+                    break;
+                }
+                let Some(next) = rows.next()? else { break };
+                row = next;
             }
         }
-        if page.position == after {
-            return Err(Error::internal("missing row in saved history"));
-        }
-        if page.position == end {
-            page.json.extend_from_slice(b"]}");
-        }
-        Ok(page)
     }
 }
 
@@ -194,17 +339,35 @@ pub(crate) async fn model_input(
     db: Db,
     sid: SessionId,
     end: i64,
-    pinned_head: Option<ContextNodeId>,
+    head: Option<ContextNodeId>,
+    prefix: Vec<u8>,
+) -> Result<reqwest::Body> {
+    messages_input(db, sid, end, head, prefix, Protocol::OpenaiResponses).await
+}
+
+pub(crate) async fn messages_input(
+    db: Db,
+    sid: SessionId,
+    end: i64,
+    head: Option<ContextNodeId>,
     mut prefix: Vec<u8>,
+    protocol: Protocol,
 ) -> Result<reqwest::Body> {
     if end == 0 {
         prefix.extend_from_slice(b"]}");
         return Ok(prefix.into());
     }
-    let mut page = db
-        .call(move |s| Page::read(&s.conn, sid, 0, end, pinned_head, prefix))
-        .await?;
-    if page.position == end && page.blobs.is_empty() {
+    let history = History {
+        sid,
+        end,
+        head,
+        after: 0,
+        pass: Pass::Items,
+        protocol,
+        messages: Messages::new(protocol),
+    };
+    let (mut page, mut next) = db.call(move |s| history.read(&s.conn, prefix)).await?;
+    if next.is_none() && page.blobs.is_empty() {
         return Ok(page.json.into());
     }
     let stream = async_stream::try_stream! {
@@ -220,12 +383,10 @@ pub(crate) async fn model_input(
                     yield Bytes::from(BASE64_STANDARD.encode(bytes?));
                 }
             }
-            yield json;
-            let after = page.position;
-            if after == end { break; }
-            page = db.call(move |s| Page::read(&s.conn, sid, after, end, pinned_head, Vec::new())).await?;
+            if !json.is_empty() { yield json; }
+            let Some(history) = next else { break };
+            (page, next) = db.call(move |s| history.read(&s.conn, Vec::new())).await?;
         }
     };
-    // Give try_stream's error a concrete type for reqwest's boxed body.
     Ok(reqwest::Body::wrap_stream(stream.map(|r: Result<Bytes>| r)))
 }

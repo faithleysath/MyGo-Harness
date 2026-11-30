@@ -17,9 +17,9 @@ use serde_json::Value;
 
 // Called inside the transaction which pins the session's input prefix.
 pub fn begin(conn: &Connection, sid: SessionId, end: i64) -> Result<Input> {
-    let (model_id, model, url, key, effort, prices, head) = conn
+    let (model_id, model, url, key, effort, prices, head, protocol) = conn
         .prepare_cached(
-            "SELECT m.id,m.model_key,p.base_url,p.api_key,s.reasoning_effort,m.pricing,s.active_head
+            "SELECT m.id,m.model_key,p.base_url,p.api_key,s.reasoning_effort,m.pricing,s.active_head,p.protocol
              FROM sessions s JOIN llm_models m ON m.id=s.model_id JOIN llm_providers p ON p.id=m.provider_id WHERE s.id=? AND s.deleted=0",
         )?
         .query_row([sid], |r| {
@@ -31,6 +31,7 @@ pub fn begin(conn: &Connection, sid: SessionId, end: i64) -> Result<Input> {
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, Option<Value>>(5)?,
                 r.get::<_, Option<crate::id::ContextNodeId>>(6)?,
+                r.get(7)?,
             ))
         })?;
     if end > 0 {
@@ -80,6 +81,7 @@ pub fn begin(conn: &Connection, sid: SessionId, end: i64) -> Result<Input> {
     crate::cluster::ledger::stage_catalog();
     Ok(Input {
         call_id,
+        protocol,
         model,
         base_url: url,
         api_key: key,
@@ -122,6 +124,7 @@ pub(crate) fn clamp_response_id(id: Option<String>) -> Option<String> {
 
 #[derive(Default)]
 pub struct Report {
+    pub protocol: crate::model::Protocol,
     pub response_id: Option<String>,
     pub http_status: Option<u16>,
     pub usage: Option<Value>,
@@ -148,7 +151,7 @@ impl Report {
                 &origin_node_id,
             )?;
             let full_usage = self.usage.filter(Value::is_object);
-            let bill = pricing::settle(snapshot, full_usage.as_ref());
+            let bill = pricing::settle(self.protocol, snapshot, full_usage.as_ref());
             let stored_usage = clamp_raw_usage(full_usage);
             let stored_reason = reason.map(|r| truncate_utf8(r, MAX_STORED_ERROR_SUMMARY_BYTES));
             let stored_response_id = clamp_response_id(self.response_id);

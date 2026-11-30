@@ -1,0 +1,360 @@
+use rusqlite::Connection;
+use serde_json::{Value, value::RawValue};
+
+use super::{
+    at_part,
+    parts::{parts, text},
+    wire::Page,
+};
+use crate::{Error, Result, id::CallId, model::Protocol};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Open {
+    Closed,
+    UserBlocks,
+    AssistantBlocks,
+    ChatReasoning,
+    ChatText,
+    ChatTools,
+}
+
+// A message can span any number of SQLite pages. Keep only its open JSON field
+// between reads, including when it contains many adjacent messages or parallel tools.
+pub(super) struct Messages {
+    protocol: Protocol,
+    open: Open,
+    emitted: bool,
+    assistant_call: Option<CallId>,
+    chat_text: bool,
+}
+
+pub(super) fn event_label(payload: &Value) -> Result<String> {
+    Ok(format!(
+        "Codemode {} event from {} (sequence {}).",
+        field(payload, "event")?,
+        field(payload, "task_id")?,
+        payload["sequence"]
+            .as_i64()
+            .ok_or_else(|| Error::internal("missing event sequence"))?
+    ))
+}
+
+fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
+    value[key]
+        .as_str()
+        .ok_or_else(|| Error::bad(format!("missing {key} in model history")))
+}
+
+impl Page {
+    pub(super) fn join_text(&mut self, content: &[Value], separator: &[u8]) -> Result<()> {
+        for (i, part) in content.iter().enumerate() {
+            if i > 0 {
+                self.json.extend_from_slice(separator);
+            }
+            self.fragment(
+                text(part)
+                    .ok_or_else(|| at_part(i, Error::bad("expected text in model history")))?,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn content_array(
+        &mut self,
+        conn: &Connection,
+        protocol: Protocol,
+        content: &[Value],
+        label: Option<&str>,
+    ) -> Result<()> {
+        self.json.push(b'[');
+        if let Some(label) = label {
+            self.text_block(label)?;
+        }
+        for (i, part) in content.iter().enumerate() {
+            if i > 0 || label.is_some() {
+                self.json.push(b',');
+            }
+            self.part(conn, protocol, part)
+                .map_err(|err| at_part(i, err))?;
+        }
+        self.json.push(b']');
+        Ok(())
+    }
+}
+
+impl Messages {
+    pub(super) fn new(protocol: Protocol) -> Self {
+        Self {
+            protocol,
+            open: Open::Closed,
+            emitted: matches!(protocol, Protocol::OpenaiChat),
+            assistant_call: None,
+            chat_text: false,
+        }
+    }
+
+    fn end_field(&self, page: &mut Page) {
+        match self.open {
+            Open::ChatReasoning | Open::ChatText => page.json.push(b'"'),
+            Open::UserBlocks | Open::AssistantBlocks | Open::ChatTools => page.json.push(b']'),
+            Open::Closed => (),
+        }
+    }
+
+    pub(super) fn close(&mut self, page: &mut Page) {
+        if self.open != Open::Closed {
+            self.end_field(page);
+            if self.open == Open::ChatReasoning && !self.chat_text {
+                page.json.extend_from_slice(br#","content":"""#);
+            }
+            page.json.push(b'}');
+            self.open = Open::Closed;
+            self.chat_text = false;
+        }
+    }
+
+    fn block(&mut self, page: &mut Page, role: Open) {
+        if self.open == role {
+            page.json.push(b',');
+            return;
+        }
+        self.close(page);
+        if self.emitted {
+            page.json.push(b',');
+        }
+        self.emitted = true;
+        page.json.extend_from_slice(match role {
+            Open::UserBlocks => br#"{"role":"user","content":["#,
+            Open::AssistantBlocks => br#"{"role":"assistant","content":["#,
+            _ => unreachable!(),
+        });
+        self.open = role;
+    }
+
+    fn chat_field(&mut self, page: &mut Page, call: Option<CallId>, next: Open) {
+        if self.assistant_call != call
+            || self.open == Open::ChatTools && next != Open::ChatTools
+            || self.chat_text && self.open != Open::ChatText && next == Open::ChatText
+        {
+            self.close(page);
+        }
+        if self.open == next {
+            if next == Open::ChatTools {
+                page.json.push(b',');
+            }
+            return;
+        }
+        if self.open == Open::Closed {
+            page.json.extend_from_slice(br#",{"role":"assistant""#);
+        }
+        self.end_field(page);
+        page.json.extend_from_slice(match next {
+            Open::ChatReasoning => br#", "reasoning_content":""#,
+            Open::ChatText => br#", "content":""#,
+            Open::ChatTools => br#", "tool_calls":["#,
+            _ => unreachable!(),
+        });
+        self.open = next;
+        self.chat_text |= next == Open::ChatText;
+        self.assistant_call = call;
+    }
+
+    fn user(
+        &mut self,
+        page: &mut Page,
+        conn: &Connection,
+        content: &[Value],
+        label: Option<&str>,
+    ) -> Result<()> {
+        if matches!(self.protocol, Protocol::OpenaiChat) {
+            self.close(page);
+            page.json
+                .extend_from_slice(br#",{"role":"user","content":"#);
+            if content.iter().all(|part| text(part).is_some()) {
+                page.json.push(b'"');
+                if let Some(label) = label {
+                    page.fragment(label)?;
+                    if !content.is_empty() {
+                        page.json.extend_from_slice(br#"\n"#);
+                    }
+                }
+                page.join_text(content, br#"\n"#)?;
+                page.json.push(b'"');
+            } else {
+                page.content_array(conn, self.protocol, content, label)?;
+            }
+            page.json.push(b'}');
+        } else {
+            if let Some(label) = label {
+                self.block(page, Open::UserBlocks);
+                page.text_block(label)?;
+            }
+            for (i, part) in content.iter().enumerate() {
+                self.block(page, Open::UserBlocks);
+                page.part(conn, self.protocol, part)
+                    .map_err(|e| at_part(i, e))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn item(
+        &mut self,
+        page: &mut Page,
+        conn: &Connection,
+        kind: &str,
+        payload: &Value,
+        call: Option<CallId>,
+    ) -> Result<()> {
+        let chat = matches!(self.protocol, Protocol::OpenaiChat);
+        match kind {
+            "user_message" | "codemode_event" => {
+                let label = (kind == "codemode_event")
+                    .then(|| event_label(payload))
+                    .transpose()?;
+                self.user(page, conn, parts(&payload["content"])?, label.as_deref())?;
+            }
+            "assistant_message" => {
+                let content = parts(&payload["content"])?;
+                if chat {
+                    self.chat_field(page, call, Open::ChatText);
+                    page.join_text(content, br#"\n"#)?;
+                } else {
+                    for (i, part) in content.iter().enumerate() {
+                        self.block(page, Open::AssistantBlocks);
+                        page.text_block(text(part).ok_or_else(|| {
+                            at_part(i, Error::bad("expected assistant text or refusal"))
+                        })?)?;
+                    }
+                }
+            }
+            "reasoning" if chat && payload["protocol"] == "openai-chat" => {
+                self.chat_field(page, call, Open::ChatReasoning);
+                page.join_text(parts(&payload["summary"])?, b"")?;
+            }
+            "reasoning" if !chat && payload["protocol"] == "anthropic-messages" => {
+                self.block(page, Open::AssistantBlocks);
+                if let Some(data) = payload["redacted_data"].as_str() {
+                    page.json
+                        .extend_from_slice(br#"{"type":"redacted_thinking","data":"#);
+                    page.value(data)?;
+                } else {
+                    let signature = payload["signature"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            Error::bad(
+                                "cannot replay an Anthropic thinking block without its signature",
+                            )
+                        })?;
+                    page.json
+                        .extend_from_slice(br#"{"type":"thinking","thinking":""#);
+                    page.join_text(parts(&payload["summary"])?, b"")?;
+                    page.json.extend_from_slice(br#"","signature":"#);
+                    page.value(signature)?;
+                }
+                page.json.push(b'}');
+            }
+            "reasoning" => (), // Signed/encrypted reasoning belongs to its source protocol.
+            "function_call" => {
+                let id = field(payload, "call_id")?;
+                let name = field(payload, "name")?;
+                let args = field(payload, "arguments")?;
+                if chat {
+                    self.chat_field(page, call, Open::ChatTools);
+                    page.json.extend_from_slice(br#"{"type":"function","id":"#);
+                    page.value(id)?;
+                    page.json.extend_from_slice(br#", "function":{"name":"#);
+                    page.value(name)?;
+                    page.json.extend_from_slice(br#", "arguments":"#);
+                    page.value(args)?;
+                    page.json.extend_from_slice(b"}}");
+                } else {
+                    let args = serde_json::from_str::<&RawValue>(args)
+                        .ok()
+                        .filter(|v| v.get().starts_with('{'))
+                        .ok_or_else(|| {
+                            Error::bad("cannot replay tool_use: arguments must be a JSON object")
+                        })?;
+                    self.block(page, Open::AssistantBlocks);
+                    page.json.extend_from_slice(br#"{"type":"tool_use","id":"#);
+                    page.value(id)?;
+                    page.json.extend_from_slice(br#", "name":"#);
+                    page.value(name)?;
+                    page.json.extend_from_slice(br#", "input":"#);
+                    page.json.extend_from_slice(args.get().as_bytes());
+                    page.json.push(b'}');
+                }
+            }
+            _ => {
+                return Err(Error::bad(format!(
+                    "cannot replay history item {kind} into this model protocol"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    // Chat tool replies accept text only. Keep tool-produced text in its original
+    // role and send only the media in a labeled user message after every sibling reply.
+    pub(super) fn result(
+        &mut self,
+        page: &mut Page,
+        conn: &Connection,
+        payload: &Value,
+        replay_media: bool,
+    ) -> Result<bool> {
+        let id = field(payload, "call_id")?;
+        let output = &payload["output"];
+        let content = parts(output)?;
+        if matches!(self.protocol, Protocol::OpenaiChat) {
+            let media = content.iter().any(|part| text(part).is_none());
+            if replay_media {
+                if media {
+                    self.close(page);
+                    page.json
+                        .extend_from_slice(br#",{"role":"user","content":["#);
+                    page.text_block(&format!("Media returned by tool call {id}:"))?;
+                    for (i, part) in content
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| text(p).is_none())
+                    {
+                        page.json.push(b',');
+                        page.part(conn, self.protocol, part)
+                            .map_err(|err| at_part(i, err))?;
+                    }
+                    page.json.extend_from_slice(b"]}");
+                }
+                return Ok(false);
+            }
+            self.close(page);
+            page.json
+                .extend_from_slice(br#",{"role":"tool","tool_call_id":"#);
+            page.value(id)?;
+            page.json.extend_from_slice(br#", "content":""#);
+            for (i, part) in content.iter().enumerate() {
+                if i > 0 {
+                    page.json.extend_from_slice(br#"\n"#);
+                }
+                page.fragment(
+                    text(part).unwrap_or("[Media in the following message for this tool call.]"),
+                )?;
+            }
+            page.json.extend_from_slice(br#""}"#);
+            return Ok(media);
+        }
+        self.block(page, Open::UserBlocks);
+        page.json
+            .extend_from_slice(br#"{"type":"tool_result","tool_use_id":"#);
+        page.value(id)?;
+        page.json.extend_from_slice(br#", "content":"#);
+        if let Some(s) = output.as_str() {
+            page.value(s)?;
+        } else {
+            page.content_array(conn, self.protocol, content, None)?;
+        }
+        page.json.push(b'}');
+        Ok(false)
+    }
+}
