@@ -626,7 +626,7 @@ pub(crate) fn ensure_binary(scope: Scope) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn install_launcher_locked(scope: Scope, replace_binary: bool) -> io::Result<()> {
+pub(crate) fn install_launcher_locked(scope: Scope) -> io::Result<()> {
     scope.check()?;
     let already_installed = launcher_installed()?;
     let paths = shortcut_paths()?;
@@ -640,10 +640,8 @@ pub(crate) fn install_launcher_locked(scope: Scope, replace_binary: bool) -> io:
             }
         }
     }
+    ensure_binary(scope)?;
     let binary = scope.binary()?;
-    if replace_binary || !binary.try_exists()? {
-        ensure_binary(scope)?;
-    }
     let mut path_added = false;
     let result: io::Result<()> = (|| {
         for path in &paths {

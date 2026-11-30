@@ -746,7 +746,7 @@ pub(crate) fn bootstrap_launcher(scope: Scope) -> io::Result<bool> {
         return Ok(false);
     }
     if !launcher || !binary {
-        install::install_launcher_locked(scope, !registered)?;
+        install::install_launcher_locked(scope)?;
     }
     register(scope)?;
     start(scope)?;
@@ -759,7 +759,7 @@ pub fn run(scope: Scope, action: Action) -> io::Result<ExitCode> {
         Action::InstallBinary => {
             let _lock = install::service_lock(scope)?;
             is_installed(scope)?;
-            install::install_launcher_locked(scope, true)?;
+            install::install_launcher_locked(scope)?;
             register(scope)?;
         }
         Action::Install => {
