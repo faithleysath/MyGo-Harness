@@ -17,15 +17,12 @@ mod mcp;
 mod media;
 mod model;
 mod pricing;
-mod release_config;
-use release_config::release_source;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod service;
 #[cfg(unix)]
 mod socket;
 mod store;
 mod tools;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod update;
 mod webui;
 

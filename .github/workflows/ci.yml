@@ -32,7 +32,7 @@ jobs:
 
       - name: Check install.sh and release.py syntax
         run: |
-          sh -n install.sh
+          sh -n scripts/install.sh
           python3 -m py_compile scripts/release.py
 
       - uses: actions/upload-artifact@v4

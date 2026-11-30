@@ -4,7 +4,7 @@ use crate::{
     codemode, events,
     events::Notice,
     id::{ContextNodeId, ItemId, ModelId, SessionId},
-    release_config::ReleaseSettings,
+    update::config::ReleaseSettings,
     store::{self, Session, SessionStatus, session},
 };
 use axum::{
@@ -99,7 +99,7 @@ async fn put_release_settings(
     if !matches!(settings.release_channel.as_str(), "stable" | "prerelease") {
         return Err(Error::bad("invalid release channel"));
     }
-    crate::release_source(&settings.release_source)
+    crate::update::config::release_source(&settings.release_source)
         .map_err(|_| Error::bad("invalid release source"))?;
     let settings = app
         .db

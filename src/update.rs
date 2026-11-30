@@ -1,7 +1,14 @@
+pub mod config;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod release;
 
-use crate::{Cli, install::Scope, release_config::ReleaseSettings, release_source, service};
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+use crate::{Cli, install::Scope, service};
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+use config::{ReleaseSettings, release_source};
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use rusqlite::{Connection, OpenFlags};
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use std::{
     env,
     ffi::OsString,
@@ -11,12 +18,14 @@ use std::{
     time::Duration,
 };
 
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 const HELP: &str =
     "Usage: mygo update [--system] [--channel <stable|prerelease>] [--source <URL_OR_REPO>]
 
 Check for a verified release and restart the service if it is running.
 Options override MYGO_RELEASE_CHANNEL / MYGO_RELEASE_SOURCE and local settings.";
 
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
     let mut scope = Scope::User;
     let mut channel = None;

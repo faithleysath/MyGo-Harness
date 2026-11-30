@@ -28,7 +28,7 @@
 Install the prebuilt binary and start the background service on **macOS** (Apple Silicon / Intel) or **Linux** (`x86_64` / `arm64`):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/faithleysath/MyGo-Harness/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/faithleysath/MyGo-Harness/main/scripts/install.sh | sh
 ```
 
 Once installed, manage everything directly with `mygo` (no need to re-run the install script):

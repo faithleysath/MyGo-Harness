@@ -275,8 +275,8 @@ fn windows_sdk_rc() -> Option<std::ffi::OsString> {
 }
 
 fn embed_windows_icon() {
-    println!("cargo::rerun-if-changed=mygo.rc");
-    println!("cargo::rerun-if-changed=src/mygo.ico");
+    println!("cargo::rerun-if-changed=assets/mygo.rc");
+    println!("cargo::rerun-if-changed=assets/mygo.ico");
     let target = env::var("TARGET").expect("Cargo TARGET");
     let keys = [
         format!("RC_{target}"),
@@ -308,7 +308,7 @@ fn embed_windows_icon() {
     });
     let mut command = Command::new(&compiler);
     if msvc {
-        command.arg("/fo").arg(&output).arg("mygo.rc");
+        command.arg("/fo").arg(&output).arg("assets/mygo.rc");
     } else {
         let arch = env::var("CARGO_CFG_TARGET_ARCH").expect("Cargo target architecture");
         let format = match arch.as_str() {
@@ -318,7 +318,7 @@ fn embed_windows_icon() {
             _ => panic!("unsupported Windows resource target: {arch}"),
         };
         command
-            .args(["--target", format, "-i", "mygo.rc", "-O", "coff", "-o"])
+            .args(["--target", format, "-i", "assets/mygo.rc", "-O", "coff", "-o"])
             .arg(&output);
     }
     let status = command.status().unwrap_or_else(|err| {

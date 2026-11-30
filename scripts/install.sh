@@ -1,7 +1,7 @@
 #!/bin/sh
 # MyGo Harness installer for macOS and Linux.
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/faithleysath/MyGo-Harness/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/faithleysath/MyGo-Harness/main/scripts/install.sh | sh
 #
 # Optional environment variables:
 #   MYGO_RELEASE_SOURCE   GitHub "owner/repo", repo URL, or Releases API JSON URL
