@@ -1,6 +1,5 @@
 use crate::{
     App, Error, Result, calls,
-    events::Notice,
     id::{ItemId, SessionId},
     model::{self, Failure},
     store::{self, Session, SessionStatus, Store, session},
@@ -13,7 +12,6 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 use std::time::Duration;
-use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Default)]
@@ -231,7 +229,6 @@ impl App {
                             let notices = recovered
                                 .into_iter()
                                 .try_for_each(|id| s.item_saved(sid, id));
-                            let channel = s.channel(sid);
                             let run_gen = s.bump_run_gen(sid);
                             let control = Control {
                                 soft: CancellationToken::new(),
@@ -248,7 +245,7 @@ impl App {
                             s.notify_status(sid, "running", "", updated_at);
                             let tracker = worker.workers.clone();
                             // A committed start owns a worker even if the client left or a notice failed.
-                            tracker.spawn(worker.run(sid, control, channel));
+                            tracker.spawn(worker.run(sid, control));
                             notices?;
                         }
                     }
@@ -372,8 +369,8 @@ impl App {
         crate::mcp::close(&self.db).await
     }
 
-    async fn run(self, sid: SessionId, control: Control, channel: broadcast::Sender<Notice>) {
-        let outcome = self.run_loop(sid, &control, &channel).await;
+    async fn run(self, sid: SessionId, control: Control) {
+        let outcome = self.run_loop(sid, &control).await;
         if let Err(problem) = outcome {
             let settled = self
                 .db
@@ -393,12 +390,7 @@ impl App {
         }
     }
 
-    async fn run_loop(
-        &self,
-        sid: SessionId,
-        control: &Control,
-        channel: &broadcast::Sender<Notice>,
-    ) -> Result<()> {
+    async fn run_loop(&self, sid: SessionId, control: &Control) -> Result<()> {
         let mut retries = 0;
         let mut attempt = 0u64;
         let run_gen = control.run_gen;
@@ -545,8 +537,8 @@ impl App {
             match streamed {
                 Err(Failure::Transient(reason)) if retries < 3 => {
                     retries += 1;
-                    Notice::publish(
-                        channel,
+                    self.streams.publish_session(
+                        sid,
                         "attempt.retry",
                         json!({"attempt":attempt,"reason":reason}),
                     );

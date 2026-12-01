@@ -11,7 +11,7 @@ use std::{
 use axum::body::{Body, Bytes};
 use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
     Error, Result,
@@ -26,7 +26,7 @@ use crate::{
             session_scope,
         },
     },
-    events::Notice,
+    events::Hub,
     id::{CallId, ContextNodeId, ItemId, ModelId, SessionId},
     media::ValidationCache,
 };
@@ -206,19 +206,16 @@ pub struct Store {
     pub hlc: HlcClock,
     pub staged: StagedSignals,
     pub validation_cache: ValidationCache,
-    pub instance_id: String,
     pub presence: Arc<PresenceState>,
     pub pending_wakes: HashSet<SessionId>,
     pub active: HashMap<SessionId, Control>,
     pub tasks: HashMap<ItemId, crate::codemode::Task>,
     pub task_counts: HashMap<SessionId, usize>,
     pub mcp: crate::mcp::Connections,
-    pub channels: HashMap<SessionId, broadcast::WeakSender<Notice>>,
     pub wake_sequences: HashMap<SessionId, watch::Sender<u64>>,
     pub session_run_gen: HashMap<SessionId, u64>,
     pub session_reset_gen: HashMap<SessionId, u64>,
-    pub session_view_rev: HashMap<SessionId, u64>,
-    pub global_events: broadcast::Sender<Notice>,
+    pub streams: Hub,
     pub sync_tx: Arc<ClusterSignal>,
     pub closing: bool,
 }
@@ -226,7 +223,7 @@ pub struct Store {
 impl Db {
     pub fn open(
         path: &Path,
-        global_events: broadcast::Sender<Notice>,
+        streams: Hub,
         sync_tx: Arc<ClusterSignal>,
         presence: Arc<PresenceState>,
     ) -> Result<Self> {
@@ -261,10 +258,6 @@ impl Db {
         }
         let mut hlc = HlcClock::default();
         hlc.seed_from_db(&tx)?;
-        let mut instance_raw = [0u8; 8];
-        getrandom::fill(&mut instance_raw)
-            .map_err(|_| Error::internal("entropy unavailable"))?;
-        let instance_id: String = instance_raw.iter().map(|b| format!("{b:02x}")).collect();
         let local = crate::cluster::identity::load_local_node(&tx)?;
         let local_node_id = local.node_id.clone();
         presence.set_local_node_id(local_node_id.clone());
@@ -327,19 +320,16 @@ impl Db {
                     hlc,
                     staged: StagedSignals::default(),
                     validation_cache,
-                    instance_id,
                     presence,
                     pending_wakes: HashSet::new(),
                     active: HashMap::new(),
                     tasks: HashMap::new(),
                     task_counts: HashMap::new(),
                     mcp: Default::default(),
-                    channels: HashMap::new(),
                     wake_sequences: HashMap::new(),
                     session_run_gen: HashMap::new(),
                     session_reset_gen: HashMap::new(),
-                    session_view_rev: HashMap::new(),
-                    global_events,
+                    streams,
                     sync_tx,
                     closing: false,
                 };
@@ -650,14 +640,11 @@ impl Store {
     }
 
     pub fn view_token(&self, sid: SessionId) -> String {
-        let rev = self.session_view_rev.get(&sid).copied().unwrap_or(1);
-        format!("{}:{rev}", self.instance_id)
+        self.streams.view_token(sid)
     }
 
     pub fn bump_view_rev(&mut self, sid: SessionId) -> String {
-        let next = self.session_view_rev.get(&sid).copied().unwrap_or(1) + 1;
-        self.session_view_rev.insert(sid, next);
-        format!("{}:{next}", self.instance_id)
+        self.streams.bump_view_rev(sid)
     }
 
     fn commit_batch(&mut self, batch: &mut Vec<Write>) {
@@ -760,26 +747,15 @@ impl Store {
         rx
     }
 
-    pub fn channel(&mut self, sid: SessionId) -> broadcast::Sender<Notice> {
-        if let Some(sender) = self.channels.get(&sid).and_then(|w| w.upgrade()) {
-            return sender;
-        }
-        self.channels.retain(|_, w| w.strong_count() > 0);
-        let (sender, _) = broadcast::channel(64);
-        self.channels.insert(sid, sender.downgrade());
-        sender
-    }
-
     pub fn item_saved(&self, sid: SessionId, id: ItemId) -> Result<()> {
-        if let Some(channel) = self.channels.get(&sid).and_then(|w| w.upgrade())
-            && channel.receiver_count() > 0
-        {
+        if self.streams.has_session_subscribers(sid) {
             let mut stmt = self.conn.prepare_cached(
                 "SELECT id,kind,payload,target_id,llm_call_id FROM items WHERE id=?",
             )?;
-            Notice::publish_serializable(
-                &channel,
+            self.streams.publish_session_serializable(
+                sid,
                 "item.saved",
+                Some(id),
                 &stmt.query_row([id], history_row)?,
             );
         }
@@ -787,7 +763,7 @@ impl Store {
     }
 
     pub fn publish_global(&self, name: &'static str, data: Value) {
-        Notice::publish(&self.global_events, name, data);
+        self.streams.publish_global(name, data);
     }
 
     pub fn status(&mut self, sid: SessionId, state: &str, reason: &str) -> Result<()> {
@@ -911,13 +887,9 @@ impl Store {
     }
 
     pub fn notify_status(&self, sid: SessionId, state: &str, reason: &str, updated_at: i64) {
-        let channel = self
-            .channels
-            .get(&sid)
-            .and_then(|w| w.upgrade())
-            .filter(|ch| ch.receiver_count() > 0);
-        let has_global = self.global_events.receiver_count() > 0;
-        if channel.is_none() && !has_global {
+        let has_session = self.streams.has_session_subscribers(sid);
+        let has_global = self.streams.has_global_subscribers();
+        if !has_session && !has_global {
             return;
         }
         #[derive(serde::Serialize)]
@@ -937,10 +909,11 @@ impl Store {
         }
         let runner_node_id = self.effective_runner_node_id(sid);
         let runner_ref = runner_node_id.as_deref();
-        if let Some(channel) = channel {
-            Notice::publish_serializable(
-                &channel,
+        if has_session {
+            self.streams.publish_session_serializable(
+                sid,
                 "session.status",
+                None,
                 &StatusNotice {
                     status: state,
                     reason,
@@ -950,8 +923,7 @@ impl Store {
             );
         }
         if has_global {
-            Notice::publish_serializable(
-                &self.global_events,
+            self.streams.publish_global_serializable(
                 "session.status",
                 &GlobalStatusNotice {
                     id: sid,

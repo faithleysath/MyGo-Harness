@@ -2600,7 +2600,7 @@ fn publish_catalog_merge(
     for &sid in &outcome.deleted_sessions {
         abort_active_session_worker(s, streams, sid);
         s.mcp.forget_session(sid);
-        s.channels.remove(&sid);
+        s.streams.remove_session(sid);
         s.wake_sequences.remove(&sid);
         s.publish_global("session.deleted", json!({ "id": sid }));
     }
@@ -2609,21 +2609,17 @@ fn publish_catalog_merge(
         if outcome.switched_sessions.contains(&sid) {
             abort_active_session_worker(s, streams, sid);
             let view = s.bump_view_rev(sid);
-            if let Some(ch) = s.channels.get(&sid).and_then(|w| w.upgrade()) {
-                crate::events::Notice::publish(&ch, "session.reset", json!({ "view": view }));
-            }
+            s.streams
+                .publish_session(sid, "session.reset", json!({ "view": view }));
         } else if outcome.resync_sessions.contains(&sid) {
             let view = s.bump_view_rev(sid);
-            if let Some(ch) = s.channels.get(&sid).and_then(|w| w.upgrade()) {
-                crate::events::Notice::publish(&ch, "resync", json!({ "view": view }));
-            }
+            s.streams
+                .publish_session(sid, "resync", json!({ "view": view }));
         }
         if let Ok(info) = session(&s.conn, sid) {
             let view = s.session_view(info);
             let data = json!(view);
-            if let Some(ch) = s.channels.get(&sid).and_then(|w| w.upgrade()) {
-                crate::events::Notice::publish(&ch, "session.updated", data.clone());
-            }
+            s.streams.publish_session(sid, "session.updated", data.clone());
             s.publish_global("session.created", data.clone());
             s.publish_global("session.updated", data);
         }
@@ -2643,7 +2639,7 @@ fn publish_session_merge(
     if outcome.deleted {
         abort_active_session_worker(s, streams, sid);
         s.mcp.forget_session(sid);
-        s.channels.remove(&sid);
+        s.streams.remove_session(sid);
         s.wake_sequences.remove(&sid);
         s.publish_global("session.deleted", json!({ "id": sid }));
         return Ok(());
@@ -2651,9 +2647,8 @@ fn publish_session_merge(
     s.wake_waiters(sid);
     if outcome.reset_view {
         let view = s.bump_view_rev(sid);
-        if let Some(ch) = s.channels.get(&sid).and_then(|w| w.upgrade()) {
-            crate::events::Notice::publish(&ch, "session.reset", json!({ "view": view }));
-        }
+        s.streams
+            .publish_session(sid, "session.reset", json!({ "view": view }));
     } else {
         if outcome.out_of_order_view {
             let _ = s.bump_view_rev(sid);
@@ -2665,9 +2660,7 @@ fn publish_session_merge(
     if let Ok(info) = session(&s.conn, sid) {
         let view = s.session_view(info);
         let data = json!(view);
-        if let Some(ch) = s.channels.get(&sid).and_then(|w| w.upgrade()) {
-            crate::events::Notice::publish(&ch, "session.updated", data.clone());
-        }
+        s.streams.publish_session(sid, "session.updated", data.clone());
         s.publish_global("session.updated", data);
     }
     Ok(())

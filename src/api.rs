@@ -2,7 +2,6 @@ use crate::{
     App, Error, ErrorBody, Result, agent,
     cluster::exec::{DeleteGateGuard, WriterTarget},
     events,
-    events::Notice,
     id::{ContextNodeId, ItemId, ModelId, SessionId},
     update::config::ReleaseSettings,
     store::{self, Session, SessionStatus, session},
@@ -201,9 +200,8 @@ async fn create_session(
             },
             |s, created| {
                 let view = s.session_view(created);
-                if s.global_events.receiver_count() > 0 {
-                    Notice::publish_serializable(&s.global_events, "session.created", &view);
-                }
+                s.streams
+                    .publish_global_serializable("session.created", &view);
                 Ok(view)
             },
         )
@@ -346,15 +344,12 @@ pub(crate) async fn patch_session_local(
                 if switched_branch {
                     let view = s.bump_view_rev(sid);
                     s.bump_reset_gen(sid);
-                    if let Some(channel) = s.channels.get(&sid).and_then(|w| w.upgrade()) {
-                        Notice::publish(&channel, "session.reset", json!({ "view": view }));
-                    }
+                    s.streams
+                        .publish_session(sid, "session.reset", json!({ "view": view }));
                 }
                 let view = s.session_view(updated);
                 let data = json!(view);
-                if let Some(channel) = s.channels.get(&sid).and_then(|w| w.upgrade()) {
-                    Notice::publish(&channel, "session.updated", data.clone());
-                }
+                s.streams.publish_session(sid, "session.updated", data.clone());
                 s.publish_global("session.updated", data);
                 Ok(view)
             },
@@ -464,9 +459,8 @@ async fn fork_session(
             },
             |s, created| {
                 let view = s.session_view(created);
-                if s.global_events.receiver_count() > 0 {
-                    Notice::publish_serializable(&s.global_events, "session.created", &view);
-                }
+                s.streams
+                    .publish_global_serializable("session.created", &view);
                 Ok(view)
             },
         )
@@ -512,9 +506,7 @@ async fn finish_delete_branch(
             let updated = session(&s.conn, sid)?;
             let view = s.session_view(updated);
             let data = json!(view);
-            if let Some(channel) = s.channels.get(&sid).and_then(|w| w.upgrade()) {
-                Notice::publish(&channel, "session.updated", data.clone());
-            }
+            s.streams.publish_session(sid, "session.updated", data.clone());
             s.publish_global("session.updated", data);
             Ok(view)
         })
@@ -555,7 +547,7 @@ async fn finish_delete(app: App, sid: SessionId, delete_gate: DeleteGateGuard) -
             }
             s.transaction(|tx| crate::cluster::ledger::tombstone_session(tx, sid))?;
             s.mcp.forget_session(sid);
-            s.channels.remove(&sid);
+            s.streams.remove_session(sid);
             s.wake_sequences.remove(&sid);
             s.bump_run_gen(sid);
             s.bump_reset_gen(sid);
@@ -565,7 +557,6 @@ async fn finish_delete(app: App, sid: SessionId, delete_gate: DeleteGateGuard) -
         .await;
     delete_gate.release_now().await;
     res?;
-    app.streams.remove_session(sid);
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -620,12 +620,12 @@ async fn serve(
             let builder = builder.tls_backend_preconfigured(tls.clone());
             builder.build()
         };
-        let streams = events::Hub::default();
+        let streams = events::Hub::new()?;
         let signal = Arc::new(cluster::ClusterSignal::new());
         let presence = cluster::exec::PresenceState::new();
         let db = Db::open(
             Path::new("mygo.sqlite3"),
-            streams.global_sender(),
+            streams.clone(),
             signal.clone(),
             presence.clone(),
         )?;

@@ -3623,7 +3623,7 @@ impl ExecServer {
                 ev = stream.next(&self.app) => ev,
             };
             match next {
-                NextSessionNotice::Event { event, data } => {
+                NextSessionNotice::Event { event, data, .. } => {
                     if write_exec_frame(
                         &mut send,
                         &ExecResp::SseEvent {

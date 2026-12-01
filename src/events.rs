@@ -1,7 +1,7 @@
 use crate::{
-    App, Result,
+    App, Error, Result,
     cluster::exec::RelayedEvent,
-    id::{CallId, SessionId},
+    id::{CallId, ItemId, SessionId},
     store::session,
 };
 use axum::{
@@ -17,12 +17,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     convert::Infallible,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::sync::broadcast::{
@@ -33,43 +30,17 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_DRAFT_FIELD_BYTES: usize = 256 * 1024;
 const GLOBAL_CHANNEL_CAPACITY: usize = 256;
-const EPHEMERAL_CHANNEL_CAPACITY: usize = 256;
-static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
+const SESSION_CHANNEL_CAPACITY: usize = 256;
 
 #[derive(Clone)]
 pub struct Notice {
     seq: u64,
     name: &'static str,
+    item_id: Option<ItemId>,
     data: Arc<str>,
 }
 
 impl Notice {
-    pub fn publish(channel: &broadcast::Sender<Self>, name: &'static str, data: Value) {
-        if channel.receiver_count() > 0 {
-            let _ = channel.send(Self {
-                seq: NEXT_SEQ.fetch_add(1, Ordering::AcqRel),
-                name,
-                data: data.to_string().into(),
-            });
-        }
-    }
-
-    pub fn publish_serializable<T: Serialize>(
-        channel: &broadcast::Sender<Self>,
-        name: &'static str,
-        data: &T,
-    ) {
-        if channel.receiver_count() > 0
-            && let Ok(text) = serde_json::to_string(data)
-        {
-            let _ = channel.send(Self {
-                seq: NEXT_SEQ.fetch_add(1, Ordering::AcqRel),
-                name,
-                data: text.into(),
-            });
-        }
-    }
-
     fn into_event(self) -> Event {
         Event::default().event(self.name).data(self.data.as_ref())
     }
@@ -112,12 +83,24 @@ struct SessionStream {
     tx: Option<broadcast::WeakSender<Notice>>,
     draft: Option<ActiveDraft>,
     last_cleared: Option<CallId>,
+    next_seq: u64,
 }
 
-enum DraftRecovery {
-    Snapshot(Value),
-    Clear(CallId),
-    None,
+impl SessionStream {
+    fn send(&mut self, name: &'static str, item_id: Option<ItemId>, data: Arc<str>) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        if let Some(tx) = self.tx.as_ref().and_then(|w| w.upgrade())
+            && tx.receiver_count() > 0
+        {
+            let _ = tx.send(Notice {
+                seq,
+                name,
+                item_id,
+                data,
+            });
+        }
+    }
 }
 
 fn draft_snapshot(draft: &ActiveDraft) -> Value {
@@ -127,83 +110,187 @@ fn draft_snapshot(draft: &ActiveDraft) -> Value {
     })
 }
 
+#[derive(Default)]
+struct HubState {
+    sessions: HashMap<SessionId, SessionStream>,
+    view_revs: HashMap<SessionId, u64>,
+}
+
 struct HubInner {
     global: broadcast::Sender<Notice>,
-    sessions: Mutex<HashMap<SessionId, SessionStream>>,
+    instance_id: String,
+    state: Mutex<HubState>,
 }
 
 #[derive(Clone)]
 pub struct Hub(Arc<HubInner>);
 
-impl Default for Hub {
-    fn default() -> Self {
-        let (global, _) = broadcast::channel(GLOBAL_CHANNEL_CAPACITY);
-        Self(Arc::new(HubInner {
-            global,
-            sessions: Mutex::default(),
-        }))
-    }
-}
-
 impl Hub {
-    pub fn global_sender(&self) -> broadcast::Sender<Notice> {
-        self.0.global.clone()
+    pub fn new() -> Result<Self> {
+        let mut raw = [0u8; 8];
+        getrandom::fill(&mut raw).map_err(|_| Error::internal("entropy unavailable"))?;
+        let instance_id: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let (global, _) = broadcast::channel(GLOBAL_CHANNEL_CAPACITY);
+        Ok(Self(Arc::new(HubInner {
+            global,
+            instance_id,
+            state: Mutex::default(),
+        })))
     }
 
     pub fn subscribe_global(&self) -> (broadcast::Sender<Notice>, broadcast::Receiver<Notice>) {
         (self.0.global.clone(), self.0.global.subscribe())
     }
 
-    fn subscribe_delta(
+    pub fn has_global_subscribers(&self) -> bool {
+        self.0.global.receiver_count() > 0
+    }
+
+    pub fn publish_global(&self, name: &'static str, data: Value) {
+        if self.0.global.receiver_count() > 0 {
+            let _ = self.0.global.send(Notice {
+                seq: 0,
+                name,
+                item_id: None,
+                data: data.to_string().into(),
+            });
+        }
+    }
+
+    pub fn publish_global_serializable<T: Serialize>(&self, name: &'static str, data: &T) {
+        if self.0.global.receiver_count() > 0
+            && let Ok(text) = serde_json::to_string(data)
+        {
+            let _ = self.0.global.send(Notice {
+                seq: 0,
+                name,
+                item_id: None,
+                data: text.into(),
+            });
+        }
+    }
+
+    pub fn view_token(&self, sid: SessionId) -> String {
+        let rev = self
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .view_revs
+            .get(&sid)
+            .copied()
+            .unwrap_or(1);
+        format!("{}:{rev}", self.0.instance_id)
+    }
+
+    pub fn bump_view_rev(&self, sid: SessionId) -> String {
+        let mut state = self.0.state.lock().unwrap();
+        let next = state.view_revs.get(&sid).copied().unwrap_or(1) + 1;
+        state.view_revs.insert(sid, next);
+        format!("{}:{next}", self.0.instance_id)
+    }
+
+    pub fn has_session_subscribers(&self, sid: SessionId) -> bool {
+        let state = self.0.state.lock().unwrap();
+        state
+            .sessions
+            .get(&sid)
+            .and_then(|s| s.tx.as_ref())
+            .and_then(|w| w.upgrade())
+            .is_some_and(|tx| tx.receiver_count() > 0)
+    }
+
+    pub fn publish_session(&self, sid: SessionId, name: &'static str, data: Value) {
+        let mut state = self.0.state.lock().unwrap();
+        if let Some(entry) = state.sessions.get_mut(&sid)
+            && entry
+                .tx
+                .as_ref()
+                .and_then(|w| w.upgrade())
+                .is_some_and(|tx| tx.receiver_count() > 0)
+        {
+            entry.send(name, None, data.to_string().into());
+        }
+    }
+
+    pub fn publish_session_serializable<T: Serialize>(
+        &self,
+        sid: SessionId,
+        name: &'static str,
+        item_id: Option<ItemId>,
+        data: &T,
+    ) {
+        let mut state = self.0.state.lock().unwrap();
+        if let Some(entry) = state.sessions.get_mut(&sid)
+            && entry
+                .tx
+                .as_ref()
+                .and_then(|w| w.upgrade())
+                .is_some_and(|tx| tx.receiver_count() > 0)
+            && let Ok(text) = serde_json::to_string(data)
+        {
+            entry.send(name, item_id, text.into());
+        }
+    }
+
+    fn subscribe_session(
         &self,
         sid: SessionId,
     ) -> (
         broadcast::Sender<Notice>,
         broadcast::Receiver<Notice>,
         Option<Value>,
+        String,
         u64,
     ) {
-        let mut sessions = self.0.sessions.lock().unwrap();
-        let entry = sessions.entry(sid).or_default();
+        let mut state = self.0.state.lock().unwrap();
+        let rev = state.view_revs.get(&sid).copied().unwrap_or(1);
+        let view = format!("{}:{rev}", self.0.instance_id);
+        let entry = state.sessions.entry(sid).or_default();
         let tx = match entry.tx.as_ref().and_then(|w| w.upgrade()) {
             Some(tx) => tx,
             None => {
-                let (tx, _) = broadcast::channel(EPHEMERAL_CHANNEL_CAPACITY);
+                let (tx, _) = broadcast::channel(SESSION_CHANNEL_CAPACITY);
                 entry.tx = Some(tx.downgrade());
                 tx
             }
         };
         let rx = tx.subscribe();
-        let min_seq = NEXT_SEQ.load(Ordering::Acquire);
+        let draft_seq = entry.next_seq;
         let snapshot = entry
             .draft
             .as_ref()
             .filter(|d| !d.items.is_empty())
             .map(draft_snapshot);
-        (tx, rx, snapshot, min_seq)
+        (tx, rx, snapshot, view, draft_seq)
     }
 
-    fn recovery(&self, sid: SessionId) -> (DraftRecovery, u64) {
-        let sessions = self.0.sessions.lock().unwrap();
-        let min_seq = NEXT_SEQ.load(Ordering::Acquire);
-        let recovery = match sessions.get(&sid) {
-            Some(entry) => {
-                if let Some(d) = &entry.draft {
-                    DraftRecovery::Snapshot(draft_snapshot(d))
-                } else if let Some(call_id) = entry.last_cleared {
-                    DraftRecovery::Clear(call_id)
-                } else {
-                    DraftRecovery::None
-                }
-            }
-            None => DraftRecovery::None,
+    fn lag_recovery(&self, sid: SessionId) -> (String, Option<(Cow<'static, str>, Arc<str>)>, u64) {
+        let state = self.0.state.lock().unwrap();
+        let rev = state.view_revs.get(&sid).copied().unwrap_or(1);
+        let view = format!("{}:{rev}", self.0.instance_id);
+        let Some(entry) = state.sessions.get(&sid) else {
+            return (view, None, 0);
         };
-        (recovery, min_seq)
+        let recovery = if let Some(d) = &entry.draft {
+            Some((
+                Cow::Borrowed("stream.snapshot"),
+                Arc::from(draft_snapshot(d).to_string()),
+            ))
+        } else {
+            entry.last_cleared.map(|call_id| {
+                (
+                    Cow::Borrowed("stream.clear"),
+                    Arc::from(json!({"llm_call_id": call_id}).to_string()),
+                )
+            })
+        };
+        (view, recovery, entry.next_seq)
     }
 
     pub fn start_call(&self, sid: SessionId, llm_call_id: CallId) {
-        let mut sessions = self.0.sessions.lock().unwrap();
-        let entry = sessions.entry(sid).or_default();
+        let mut state = self.0.state.lock().unwrap();
+        let entry = state.sessions.entry(sid).or_default();
         entry.draft = Some(ActiveDraft {
             llm_call_id,
             items: BTreeMap::new(),
@@ -219,8 +306,8 @@ impl Hub {
         name: Option<String>,
         call_id: Option<String>,
     ) {
-        let mut sessions = self.0.sessions.lock().unwrap();
-        let entry = sessions.entry(sid).or_default();
+        let mut state = self.0.state.lock().unwrap();
+        let entry = state.sessions.entry(sid).or_default();
         let draft = entry.draft.get_or_insert_with(|| ActiveDraft {
             llm_call_id,
             items: BTreeMap::new(),
@@ -235,17 +322,24 @@ impl Hub {
             output_index,
             DraftItem::new(output_index, kind.clone(), name.clone(), call_id.clone()),
         );
-        if let Some(tx) = entry.tx.as_ref().and_then(|w| w.upgrade()) {
-            Notice::publish(
-                &tx,
+        if entry
+            .tx
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .is_some_and(|tx| tx.receiver_count() > 0)
+        {
+            entry.send(
                 "item.started",
+                None,
                 json!({
                     "llm_call_id": llm_call_id,
                     "output_index": output_index,
                     "kind": kind,
                     "name": name,
                     "call_id": call_id,
-                }),
+                })
+                .to_string()
+                .into(),
             );
         }
     }
@@ -261,8 +355,8 @@ impl Hub {
         if delta.is_empty() {
             return;
         }
-        let mut sessions = self.0.sessions.lock().unwrap();
-        let entry = sessions.entry(sid).or_default();
+        let mut state = self.0.state.lock().unwrap();
+        let entry = state.sessions.entry(sid).or_default();
         let draft = entry.draft.get_or_insert_with(|| ActiveDraft {
             llm_call_id,
             items: BTreeMap::new(),
@@ -290,23 +384,30 @@ impl Hub {
             let keep = delta.floor_char_boundary(MAX_DRAFT_FIELD_BYTES - target.len());
             target.push_str(&delta[..keep]);
         }
-        if let Some(tx) = entry.tx.as_ref().and_then(|w| w.upgrade()) {
-            Notice::publish(
-                &tx,
+        if entry
+            .tx
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .is_some_and(|tx| tx.receiver_count() > 0)
+        {
+            entry.send(
                 "item.delta",
+                None,
                 json!({
                     "llm_call_id": llm_call_id,
                     "output_index": output_index,
                     "field": field,
                     "delta": delta,
-                }),
+                })
+                .to_string()
+                .into(),
             );
         }
     }
 
     pub fn finish_item(&self, sid: SessionId, llm_call_id: CallId, output_index: u32) {
-        let mut sessions = self.0.sessions.lock().unwrap();
-        let Some(entry) = sessions.get_mut(&sid) else {
+        let mut state = self.0.state.lock().unwrap();
+        let Some(entry) = state.sessions.get_mut(&sid) else {
             return;
         };
         if let Some(draft) = &mut entry.draft
@@ -317,8 +418,8 @@ impl Hub {
     }
 
     pub fn clear_call(&self, sid: SessionId, llm_call_id: CallId, emit_clear: bool) {
-        let mut sessions = self.0.sessions.lock().unwrap();
-        if let Some(entry) = sessions.get_mut(&sid)
+        let mut state = self.0.state.lock().unwrap();
+        if let Some(entry) = state.sessions.get_mut(&sid)
             && entry
                 .draft
                 .as_ref()
@@ -328,12 +429,20 @@ impl Hub {
             entry.last_cleared = Some(llm_call_id);
             if emit_clear
                 && !old.items.is_empty()
-                && let Some(tx) = entry.tx.as_ref().and_then(|w| w.upgrade())
+                && entry
+                    .tx
+                    .as_ref()
+                    .and_then(|w| w.upgrade())
+                    .is_some_and(|tx| tx.receiver_count() > 0)
             {
-                Notice::publish(&tx, "stream.clear", json!({"llm_call_id": llm_call_id}));
+                entry.send(
+                    "stream.clear",
+                    None,
+                    json!({"llm_call_id": llm_call_id}).to_string().into(),
+                );
             }
         }
-        Self::remove_idle_stream(&mut sessions, sid);
+        Self::remove_idle_stream(&mut state.sessions, sid);
     }
 
     fn remove_idle_stream(sessions: &mut HashMap<SessionId, SessionStream>, sid: SessionId) {
@@ -346,7 +455,9 @@ impl Hub {
     }
 
     pub fn remove_session(&self, sid: SessionId) {
-        self.0.sessions.lock().unwrap().remove(&sid);
+        let mut state = self.0.state.lock().unwrap();
+        state.sessions.remove(&sid);
+        state.view_revs.remove(&sid);
     }
 }
 
@@ -373,41 +484,10 @@ pub async fn subscribe_global(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
-fn take_older_deltas(
-    buffered_delta: &mut Option<Notice>,
-    delta_rx: &mut broadcast::Receiver<Notice>,
-    delta_open: &mut bool,
-    min_seq: u64,
-    before_seq: u64,
-) -> (Vec<Notice>, bool) {
-    let mut ready = Vec::new();
-    if let Some(b) = buffered_delta.as_ref()
-        && b.seq < before_seq
-    {
-        let b = buffered_delta.take().unwrap();
-        if b.seq >= min_seq {
-            ready.push(b);
-        }
-    }
-    while buffered_delta.is_none() && *delta_open {
-        match delta_rx.try_recv() {
-            Ok(m) if m.seq < min_seq => continue,
-            Ok(m) if m.seq < before_seq => ready.push(m),
-            Ok(m) => *buffered_delta = Some(m),
-            Err(TryRecvError::Lagged(_)) => {
-                *buffered_delta = None;
-                return (Vec::new(), true);
-            }
-            Err(TryRecvError::Empty) => break,
-            Err(TryRecvError::Closed) => *delta_open = false,
-        }
-    }
-    (ready, false)
-}
-
 pub enum NextSessionNotice {
     Event {
         event: Cow<'static, str>,
+        item_id: Option<ItemId>,
         data: Arc<str>,
     },
     ClusterActive,
@@ -416,25 +496,20 @@ pub enum NextSessionNotice {
 
 pub struct SessionEventStream {
     sid: SessionId,
-    _channel: broadcast::Sender<Notice>,
-    rx: broadcast::Receiver<Notice>,
     hub: Hub,
-    delta_sender: Option<broadcast::Sender<Notice>>,
-    delta_rx: broadcast::Receiver<Notice>,
+    sender: Option<broadcast::Sender<Notice>>,
+    rx: broadcast::Receiver<Notice>,
     initial_payload: String,
     initial_view: String,
     initial_snapshot: Option<Arc<str>>,
-    buffered_delta: Option<Notice>,
-    queued: VecDeque<(Cow<'static, str>, Arc<str>)>,
-    delta_open: bool,
-    delta_lagged: bool,
     min_seq: u64,
+    queued: VecDeque<NextSessionNotice>,
 }
 
 impl Drop for SessionEventStream {
     fn drop(&mut self) {
-        drop(self.delta_sender.take());
-        Hub::remove_idle_stream(&mut self.hub.0.sessions.lock().unwrap(), self.sid);
+        drop(self.sender.take());
+        Hub::remove_idle_stream(&mut self.hub.0.state.lock().unwrap().sessions, self.sid);
     }
 }
 
@@ -450,32 +525,32 @@ impl SessionEventStream {
                 };
                 let initial = s.session_view(info);
                 let payload = serde_json::to_string(&initial)
-                    .map_err(|e| crate::Error::internal(e.to_string()))?;
-                let initial_view = s.view_token(sid);
-                let channel = s.channel(sid);
-                let rx = channel.subscribe();
-                Ok(Some((channel, rx, payload, initial_view)))
+                    .map_err(|e| Error::internal(e.to_string()))?;
+                let (sender, rx, snapshot, initial_view, draft_seq) =
+                    s.streams.subscribe_session(sid);
+                Ok(Some((
+                    sender,
+                    rx,
+                    payload,
+                    initial_view,
+                    snapshot,
+                    draft_seq,
+                )))
             })
             .await?;
-        let Some((channel, rx, initial_payload, initial_view)) = opened else {
+        let Some((sender, rx, initial_payload, initial_view, snapshot, draft_seq)) = opened else {
             return Ok(None);
         };
-        let (delta_tx, delta_rx, snapshot, min_seq) = app.streams.subscribe_delta(sid);
         Ok(Some(Self {
             sid,
-            _channel: channel,
-            rx,
             hub: app.streams.clone(),
-            delta_sender: Some(delta_tx),
-            delta_rx,
+            sender: Some(sender),
+            rx,
             initial_payload,
             initial_view,
             initial_snapshot: snapshot.map(|s| Arc::from(s.to_string())),
-            buffered_delta: None,
+            min_seq: draft_seq,
             queued: VecDeque::new(),
-            delta_open: true,
-            delta_lagged: false,
-            min_seq,
         }))
     }
 
@@ -491,196 +566,44 @@ impl SessionEventStream {
         self.initial_snapshot.take()
     }
 
-    fn push_notice(&mut self, notice: Notice) {
-        self.queued
-            .push_back((Cow::Borrowed(notice.name), notice.data));
-    }
-
-    async fn resync_payload(&self, app: &App) -> Arc<str> {
-        let sid = self.sid;
-        let view = app
-            .db
-            .call(move |s| Ok(s.view_token(sid)))
-            .await
-            .unwrap_or_default();
-        Arc::from(json!({ "view": view }).to_string())
-    }
-
     pub async fn next(&mut self, app: &App) -> NextSessionNotice {
-        self.next_inner(app, None).await
+        self.next_inner(&app.stopping, None).await
     }
 
     async fn next_or_cluster(
         &mut self,
-        app: &App,
+        stopping: &CancellationToken,
         cluster_rx: &mut tokio::sync::watch::Receiver<bool>,
     ) -> NextSessionNotice {
-        self.next_inner(app, Some(cluster_rx)).await
+        self.next_inner(stopping, Some(cluster_rx)).await
     }
 
+    // Cancel-safe: every .await is a cancel-safe select over stopping/cluster_rx/rx.recv,
+    // and lag recovery runs synchronously via Hub with no .await after recv() resolves.
     async fn next_inner(
         &mut self,
-        app: &App,
+        stopping: &CancellationToken,
         mut cluster_rx: Option<&mut tokio::sync::watch::Receiver<bool>>,
     ) -> NextSessionNotice {
         loop {
-            if let Some((event, data)) = self.queued.pop_front() {
-                return NextSessionNotice::Event { event, data };
-            }
-            while self.delta_lagged {
-                if app.stopping.is_cancelled() {
-                    return NextSessionNotice::Closed;
-                }
-                self.buffered_delta = None;
-                loop {
-                    match self.rx.try_recv() {
-                        Ok(d) => {
-                            self.push_notice(d);
-                        }
-                        Err(TryRecvError::Lagged(_)) => {
-                            let data = self.resync_payload(app).await;
-                            self.queued.push_back((Cow::Borrowed("resync"), data));
-                        }
-                        Err(TryRecvError::Closed) => {
-                            if let Some((event, data)) = self.queued.pop_front() {
-                                return NextSessionNotice::Event { event, data };
-                            }
-                            return NextSessionNotice::Closed;
-                        }
-                        Err(TryRecvError::Empty) => break,
-                    }
-                }
-                if let Some((event, data)) = self.queued.pop_front() {
-                    return NextSessionNotice::Event { event, data };
-                }
-                let (recovery, new_min_seq) = app.streams.recovery(self.sid);
-                self.min_seq = self.min_seq.max(new_min_seq);
-                let mut relagged = false;
-                while self.buffered_delta.is_none() && self.delta_open {
-                    match self.delta_rx.try_recv() {
-                        Ok(m) if m.seq < self.min_seq => continue,
-                        Ok(m) => self.buffered_delta = Some(m),
-                        Err(TryRecvError::Lagged(_)) => {
-                            relagged = true;
-                            break;
-                        }
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Closed) => self.delta_open = false,
-                    }
-                }
-                if relagged {
-                    continue;
-                }
-                match self.rx.try_recv() {
-                    Ok(d) => {
-                        return NextSessionNotice::Event {
-                            event: Cow::Borrowed(d.name),
-                            data: d.data,
-                        };
-                    }
-                    Err(TryRecvError::Lagged(_)) => {
-                        return NextSessionNotice::Event {
-                            event: Cow::Borrowed("resync"),
-                            data: self.resync_payload(app).await,
-                        };
-                    }
-                    Err(TryRecvError::Closed) => return NextSessionNotice::Closed,
-                    Err(TryRecvError::Empty) => {}
-                }
-                self.delta_lagged = false;
-                match recovery {
-                    DraftRecovery::Snapshot(snap) => {
-                        return NextSessionNotice::Event {
-                            event: Cow::Borrowed("stream.snapshot"),
-                            data: Arc::from(snap.to_string()),
-                        };
-                    }
-                    DraftRecovery::Clear(call_id) => {
-                        return NextSessionNotice::Event {
-                            event: Cow::Borrowed("stream.clear"),
-                            data: Arc::from(json!({"llm_call_id": call_id}).to_string()),
-                        };
-                    }
-                    DraftRecovery::None => {}
-                }
-            }
-            while self.buffered_delta.is_some() {
-                match self.rx.try_recv() {
-                    Ok(d) => {
-                        let (older, lagged) = take_older_deltas(
-                            &mut self.buffered_delta,
-                            &mut self.delta_rx,
-                            &mut self.delta_open,
-                            self.min_seq,
-                            d.seq,
-                        );
-                        for m in older {
-                            self.push_notice(m);
-                        }
-                        self.push_notice(d);
-                        if lagged {
-                            self.delta_lagged = true;
-                            self.buffered_delta = None;
-                            break;
-                        }
-                        if let Some((event, data)) = self.queued.pop_front() {
-                            return NextSessionNotice::Event { event, data };
-                        }
-                    }
-                    Err(TryRecvError::Lagged(_)) => {
-                        self.buffered_delta = None;
-                        self.delta_lagged = true;
-                        return NextSessionNotice::Event {
-                            event: Cow::Borrowed("resync"),
-                            data: self.resync_payload(app).await,
-                        };
-                    }
-                    Err(TryRecvError::Closed) => {
-                        if let Some(b) = self.buffered_delta.take()
-                            && b.seq >= self.min_seq
-                        {
-                            return NextSessionNotice::Event {
-                                event: Cow::Borrowed(b.name),
-                                data: b.data,
-                            };
-                        }
-                        return NextSessionNotice::Closed;
-                    }
-                    Err(TryRecvError::Empty) => {
-                        let b = self.buffered_delta.take().unwrap();
-                        if b.seq >= self.min_seq {
-                            return NextSessionNotice::Event {
-                                event: Cow::Borrowed(b.name),
-                                data: b.data,
-                            };
-                        }
-                    }
-                }
-            }
-            if let Some((event, data)) = self.queued.pop_front() {
-                return NextSessionNotice::Event { event, data };
-            }
-            if self.delta_lagged {
-                continue;
+            if let Some(ev) = self.queued.pop_front() {
+                return ev;
             }
             enum Incoming {
-                Durable(std::result::Result<Notice, RecvError>),
-                Delta(std::result::Result<Notice, RecvError>),
+                Msg(std::result::Result<Notice, RecvError>),
                 ClusterChanged(std::result::Result<(), tokio::sync::watch::error::RecvError>),
             }
             let received = match cluster_rx.as_deref_mut() {
                 Some(rx_cluster) => tokio::select! {
                     biased;
-                    _ = app.stopping.cancelled() => return NextSessionNotice::Closed,
+                    _ = stopping.cancelled() => return NextSessionNotice::Closed,
                     res = rx_cluster.changed() => Incoming::ClusterChanged(res),
-                    msg = self.rx.recv() => Incoming::Durable(msg),
-                    msg = self.delta_rx.recv(), if self.delta_open => Incoming::Delta(msg),
+                    msg = self.rx.recv() => Incoming::Msg(msg),
                 },
                 None => tokio::select! {
                     biased;
-                    _ = app.stopping.cancelled() => return NextSessionNotice::Closed,
-                    msg = self.rx.recv() => Incoming::Durable(msg),
-                    msg = self.delta_rx.recv(), if self.delta_open => Incoming::Delta(msg),
+                    _ = stopping.cancelled() => return NextSessionNotice::Closed,
+                    msg = self.rx.recv() => Incoming::Msg(msg),
                 },
             };
             match received {
@@ -692,80 +615,104 @@ impl SessionEventStream {
                         return NextSessionNotice::ClusterActive;
                     }
                 }
-                Incoming::Durable(Ok(d)) => {
-                    let (older, lagged) = take_older_deltas(
-                        &mut self.buffered_delta,
-                        &mut self.delta_rx,
-                        &mut self.delta_open,
-                        self.min_seq,
-                        d.seq,
-                    );
-                    for m in older {
-                        self.push_notice(m);
+                Incoming::Msg(Ok(notice)) => {
+                    if notice.seq < self.min_seq {
+                        continue;
                     }
-                    self.push_notice(d);
-                    if lagged {
-                        self.delta_lagged = true;
-                        self.buffered_delta = None;
-                    }
-                }
-                Incoming::Durable(Err(RecvError::Lagged(_))) => {
-                    self.buffered_delta = None;
-                    self.delta_lagged = true;
                     return NextSessionNotice::Event {
-                        event: Cow::Borrowed("resync"),
-                        data: self.resync_payload(app).await,
+                        event: Cow::Borrowed(notice.name),
+                        item_id: notice.item_id,
+                        data: notice.data,
                     };
                 }
-                Incoming::Durable(Err(RecvError::Closed)) => return NextSessionNotice::Closed,
-                Incoming::Delta(Ok(m)) => {
-                    if m.seq >= self.min_seq {
-                        self.buffered_delta = Some(m);
+                Incoming::Msg(Err(RecvError::Lagged(_))) => {
+                    let (view, recovery, draft_seq) = self.hub.lag_recovery(self.sid);
+                    self.min_seq = self.min_seq.max(draft_seq);
+                    self.queued.clear();
+                    if let Some((event, data)) = recovery {
+                        self.queued.push_back(NextSessionNotice::Event {
+                            event,
+                            item_id: None,
+                            data,
+                        });
                     }
+                    // Advance rx past pre-recovery messages already covered by resync + recovery
+                    // so the ring buffer regains full headroom before returning resync.
+                    for _ in 0..SESSION_CHANNEL_CAPACITY {
+                        match self.rx.try_recv() {
+                            Ok(n) if n.seq < self.min_seq => continue,
+                            Ok(n) => {
+                                self.queued.push_back(NextSessionNotice::Event {
+                                    event: Cow::Borrowed(n.name),
+                                    item_id: n.item_id,
+                                    data: n.data,
+                                });
+                                break;
+                            }
+                            Err(TryRecvError::Empty | TryRecvError::Closed | TryRecvError::Lagged(_)) => {
+                                break;
+                            }
+                        }
+                    }
+                    return NextSessionNotice::Event {
+                        event: Cow::Borrowed("resync"),
+                        item_id: None,
+                        data: Arc::from(json!({ "view": view }).to_string()),
+                    };
                 }
-                Incoming::Delta(Err(RecvError::Lagged(_))) => {
-                    self.delta_lagged = true;
-                    self.buffered_delta = None;
-                }
-                Incoming::Delta(Err(RecvError::Closed)) => self.delta_open = false,
+                Incoming::Msg(Err(RecvError::Closed)) => return NextSessionNotice::Closed,
             }
         }
     }
 }
 
 struct SeenSavedItems {
-    order: VecDeque<String>,
-    set: std::collections::HashSet<String>,
+    order: VecDeque<ItemId>,
+    set: HashSet<ItemId>,
 }
 
 impl SeenSavedItems {
     fn new() -> Self {
         Self {
             order: VecDeque::new(),
-            set: std::collections::HashSet::new(),
+            set: HashSet::new(),
         }
     }
 
-    fn accept(&mut self, event: &str, data: &str) -> bool {
-        if event != "item.saved" {
-            return true;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(data) else {
-            return true;
-        };
-        let Some(id) = v.get("id").and_then(Value::as_str) else {
-            return true;
-        };
-        if !self.set.insert(id.to_owned()) {
+    fn insert(&mut self, id: ItemId) -> bool {
+        if !self.set.insert(id) {
             return false;
         }
-        self.order.push_back(id.to_owned());
+        self.order.push_back(id);
         if self.order.len() > 256
             && let Some(old) = self.order.pop_front()
         {
             self.set.remove(&old);
         }
         true
+    }
+
+    fn accept_local(&mut self, event: &str, item_id: Option<ItemId>) -> bool {
+        if event != "item.saved" {
+            return true;
+        }
+        let Some(id) = item_id else {
+            return true;
+        };
+        self.insert(id)
+    }
+
+    fn accept_relayed(&mut self, event: &str, data: &str) -> bool {
+        if event != "item.saved" {
+            return true;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            return true;
+        };
+        let Some(id) = v.get("id").and_then(Value::as_str).and_then(|s| s.parse().ok()) else {
+            return true;
+        };
+        self.insert(id)
     }
 }
 
@@ -788,7 +735,7 @@ pub async fn subscribe(State(app): State<App>, Path(sid): Path<SessionId>) -> Re
     }
     let mut local = SessionEventStream::open(&app, sid)
         .await?
-        .ok_or_else(|| crate::Error::from(rusqlite::Error::QueryReturnedNoRows))?;
+        .ok_or_else(|| Error::from(rusqlite::Error::QueryReturnedNoRows))?;
     let initial_view = local.initial_view().to_owned();
     let mut cluster_rx = app.exec.presence().subscribe_cluster_active();
     let stream = async_stream::stream! {
@@ -800,8 +747,8 @@ pub async fn subscribe(State(app): State<App>, Path(sid): Path<SessionId>) -> Re
             }
             snapshot_sent = true;
             loop {
-                match local.next_or_cluster(&app, &mut cluster_rx).await {
-                    NextSessionNotice::Event { event, data } => {
+                match local.next_or_cluster(&app.stopping, &mut cluster_rx).await {
+                    NextSessionNotice::Event { event, data, .. } => {
                         yield Ok(Event::default().event(event).data(data.as_ref()));
                     }
                     NextSessionNotice::Closed => return,
@@ -905,7 +852,7 @@ pub async fn subscribe(State(app): State<App>, Path(sid): Path<SessionId>) -> Re
                     retry_attempts = 0;
                     let accept = seen
                         .as_mut()
-                        .is_none_or(|s| s.accept(&event, &data));
+                        .is_none_or(|s| s.accept_relayed(&event, &data));
                     if accept {
                         yield Ok(Event::default().event(event).data(data));
                     }
@@ -914,11 +861,7 @@ pub async fn subscribe(State(app): State<App>, Path(sid): Path<SessionId>) -> Re
                     if let Some(old) = relay.take() {
                         old.cancel.cancel();
                     }
-                    let view = app
-                        .db
-                        .call(move |s| Ok(s.view_token(sid)))
-                        .await
-                        .unwrap_or_default();
+                    let view = app.streams.view_token(sid);
                     let payload = json!({ "view": view }).to_string();
                     yield Ok(Event::default().event("resync").data(payload));
                     if runner_rx.borrow().is_some() {
@@ -931,10 +874,10 @@ pub async fn subscribe(State(app): State<App>, Path(sid): Path<SessionId>) -> Re
                         retry_attempts = 0;
                     }
                 }
-                SseTurn::Local(NextSessionNotice::Event { event, data }) => {
+                SseTurn::Local(NextSessionNotice::Event { event, item_id, data }) => {
                     let accept = seen
                         .as_mut()
-                        .is_none_or(|s| s.accept(event.as_ref(), data.as_ref()));
+                        .is_none_or(|s| s.accept_local(event.as_ref(), item_id));
                     if accept {
                         yield Ok(Event::default().event(event).data(data.as_ref()));
                     }
