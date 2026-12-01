@@ -6,7 +6,7 @@ import type { ModelInfo, PresetCatalog, ProviderInfo, RemoteModel, RemoteModels 
 
 const PAGE_SIZE = 75;
 
-export function ModelImport({ provider, source, models, loadPresets, onRefresh, onClose, onBusyChange }: {
+export function ModelImport({ provider, source, models, loadPresets, onRefresh, onClose, onBusyChange, onChangeSource }: {
   provider: ProviderInfo;
   source: "remote" | "preset";
   models: ModelInfo[];
@@ -14,6 +14,7 @@ export function ModelImport({ provider, source, models, loadPresets, onRefresh, 
   onRefresh: () => Promise<void>;
   onClose: () => void;
   onBusyChange: (busy: boolean) => void;
+  onChangeSource?: (source: "remote" | "preset") => void;
 }) {
   const { t } = useI18n();
   const [catalog, setCatalog] = useState<PresetCatalog | null>(null);
@@ -145,8 +146,30 @@ export function ModelImport({ provider, source, models, loadPresets, onRefresh, 
   return (
     <div class="form-box model-import" aria-busy={loading || importing}>
       <div class="model-import-heading">
-        <strong>{source === "remote" ? t("Fetch Models") : t("Import from models.dev")} · {provider.name}</strong>
-        <button type="button" class="btn-ghost btn-xs" disabled={importing} onClick={onClose}>{t("Close")}</button>
+        <strong>{t("Import models")} · {provider.name}</strong>
+        <div class="row gap-1">
+          {onChangeSource && (
+            <div class="segmented">
+              <button
+                type="button"
+                class={`seg-btn ${source === "remote" ? "active" : ""}`}
+                disabled={importing}
+                onClick={() => source !== "remote" && onChangeSource("remote")}
+              >
+                {t("Remote API")}
+              </button>
+              <button
+                type="button"
+                class={`seg-btn ${source === "preset" ? "active" : ""}`}
+                disabled={importing}
+                onClick={() => source !== "preset" && onChangeSource("preset")}
+              >
+                {t("models.dev")}
+              </button>
+            </div>
+          )}
+          <button type="button" class="btn-ghost btn-xs" disabled={importing} onClick={onClose}>{t("Close")}</button>
+        </div>
       </div>
       {loading && <div class="muted small" role="status">{t("Loading…")}</div>}
       {warning && <div class="model-import-warning" role="status">{t("Catalog warning:")} {warning}</div>}

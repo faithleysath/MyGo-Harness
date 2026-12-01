@@ -12,6 +12,7 @@ import type {
   HistoryPayload,
   LlmCallInfo,
   MediaKind,
+  ModelInfo,
   RetryNotice,
   SessionInfo,
 } from "./types.ts";
@@ -302,8 +303,7 @@ function ToolCard({
         <span class="mono tool-name">{name}</span>
         {label && <span class="muted truncate">{label}</span>}
         <span class="card-spacer" />
-        {summary?.id != null && <span class="pill mono">{String(summary.id)}</span>}
-        {dur && <span class="pill mono">{dur}</span>}
+        {dur && <span class="muted xs mono">{dur}</span>}
         <span class={`pill pill-${status}`}>
           {status === "running" && <span class="pulse-dot" />}
           {statusText(status, locale)}
@@ -313,7 +313,10 @@ function ToolCard({
         {code ? (
           <>
             <div class="section-bar">
-              <span class="section-label">{codeLabel}</span>
+              <div class="row gap-1">
+                <span class="section-label">{codeLabel}</span>
+                {summary?.id != null && <span class="muted xs mono">#{String(summary.id)}</span>}
+              </div>
               <CopyBtn text={code} label={t("Copy")} />
             </div>
             <pre class="code-box">
@@ -460,8 +463,9 @@ export interface TimelineProps {
   draft: ActiveDraft | null;
   retryNotice: RetryNotice | null;
   callsById: Map<string, LlmCallInfo>;
-  modelLabel?: string | null;
+  activeModel?: ModelInfo;
   effortLabel?: string | null;
+  runNodeName?: string | null;
   onLoadMore: () => void;
   onWithdraw: (mid: string) => void;
   onOpenSettings?: () => void;
@@ -477,8 +481,9 @@ export function Timeline({
   draft,
   retryNotice,
   callsById,
-  modelLabel,
+  activeModel,
   effortLabel,
+  runNodeName,
   onLoadMore,
   onWithdraw,
   onOpenSettings,
@@ -496,7 +501,14 @@ export function Timeline({
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
 
   useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (stickRef.current) el.scrollTop = el.scrollHeight;
+    });
+    ro.observe(el);
     return () => {
+      ro.disconnect();
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
     };
   }, []);
@@ -616,33 +628,46 @@ export function Timeline({
 
           {items.length === 0 && !draft && !showWorking && (
             <div class="empty-chat">
-              <BrandMark size={36} />
-              <h3>{session?.title || `${t("Session")} ${session?.id}`}</h3>
+              <BrandMark size={32} />
+              <h3>{session?.title || t("Untitled session")}</h3>
               <div class="empty-badges">
-                {modelLabel ? (
+                {activeModel ? (
                   <>
-                    <span class="pill mono">{modelLabel}</span>
+                    <span class="pill mono">{activeModel.model_key}</span>
                     {effortLabel && <span class="pill">{effortLabel}</span>}
+                    {runNodeName && <span class="pill">@{runNodeName}</span>}
                   </>
                 ) : (
                   <>
                     <span class="pill pill-paused">{t("No model selected")}</span>
                     {onOpenSettings && (
-                      <button type="button" class="link-btn" onClick={onOpenSettings}>
+                      <button type="button" class="btn-ghost btn-xs" onClick={onOpenSettings}>
                         {t("Configure model")}
                       </button>
                     )}
                   </>
                 )}
               </div>
-              <p>{t("Send a message below to queue input and run the model, or queue multiple inputs before starting.")}</p>
-              <div class="empty-hints">
-                <span>{t("Enter send")}</span>
-                <span>·</span>
-                <span>{t("Shift+Enter newline")}</span>
-                <span>·</span>
-                <span>{t("Paste or drop media")}</span>
-              </div>
+              {activeModel && (
+                <div class="empty-caps">
+                  {activeModel.context_window_tokens != null && (
+                    <span class="mono">{formatTokens(activeModel.context_window_tokens)} {t("ctx")}</span>
+                  )}
+                  {activeModel.context_window_tokens != null && activeModel.input_modalities.length > 0 && (
+                    <span>·</span>
+                  )}
+                  {activeModel.input_modalities.length > 0 && (
+                    <span>
+                      {t("Supports")}:{" "}
+                      {activeModel.input_modalities
+                        .map((m) =>
+                          m === "text" || m === "image" || m === "audio" || m === "video" ? t(m) : m
+                        )
+                        .join(" / ")}
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -688,7 +713,7 @@ export function Timeline({
                         {isQueued && (
                           <>
                             <span class="pill pill-queued">{t("queued")}</span>
-                            <button type="button" class="link-btn" onClick={() => onWithdraw(item.id)}>
+                            <button type="button" class="btn-ghost btn-xs" onClick={() => onWithdraw(item.id)}>
                               {t("Withdraw")}
                             </button>
                           </>
@@ -731,6 +756,7 @@ export function Timeline({
                           <span>{t("Usage")} {formatTokens(callTokens)} tok</span>
                         </span>
                       )}
+                      {call && callTime && <span class="meta-sep">·</span>}
                       {callTime && <span class="meta-time">{callTime}</span>}
                     </div>
                   )}
@@ -792,8 +818,7 @@ export function Timeline({
             }
             return (
               <div key={`d-${d.output_index}`} class="msg-row msg-assistant streaming">
-                <Markdown text={d.text || ""} />
-                <span class="cursor" />
+                {d.text ? <Markdown text={d.text} /> : <span class="cursor" />}
               </div>
             );
           })}
@@ -818,14 +843,13 @@ export function Timeline({
         </div>
       </div>
 
-      {turns.length >= 2 && (
+      {turns.length >= 4 && (
         <nav class="turn-rail" aria-label={t("Conversation turns")}>
           {turns.map((turn, idx) => (
             <button
               key={turn.id}
               type="button"
               class={`turn-tick ${turn.role} ${activeTurn === idx ? "active" : ""}`}
-              title={turn.label}
               aria-label={turn.label}
               aria-current={activeTurn === idx ? "location" : undefined}
               onClick={() => {
@@ -833,7 +857,9 @@ export function Timeline({
                   ?.querySelector(`[data-turn-idx="${idx}"]`)
                   ?.scrollIntoView({ behavior: "smooth", block: "start" });
               }}
-            />
+            >
+              <span class="turn-tick-tip" aria-hidden="true">{turn.label}</span>
+            </button>
           ))}
         </nav>
       )}

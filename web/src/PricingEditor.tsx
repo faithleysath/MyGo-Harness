@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { useI18n } from "./i18n.ts";
 import type { Msg } from "./i18n.ts";
+import { Icon } from "./Icons.tsx";
 
 export interface PriceRates {
   input?: string | null;
@@ -298,9 +299,9 @@ function RateFields({ tier, path, context, change }: { tier: DraftTier; path: st
 function TierList({ tiers, path, context, select }: { tiers: DraftTier[]; path: string; context: EditorContext; select: (book: DraftBook) => DraftTier[] }) {
   const { t, errors, update } = context;
   return <div class="tab-stack">
-    {tiers.map((tier, i) => <div key={i} class="panel">
+    {tiers.map((tier, i) => <div key={i} class="pricing-tier-row">
       <div class="row gap-1" style="flex-wrap:wrap;justify-content:space-between">
-        <strong>{t("Tier")} {i + 1}</strong>
+        <strong class="small">{t("Tier")} {i + 1}</strong>
         <div class="row gap-1">
           <button type="button" class="btn-ghost btn-xs" aria-label={`${t("Move tier up")} ${i + 1}`} disabled={i === 0 || i === tiers.length - 1}
             onClick={() => update((book) => { const list = select(book); [list[i - 1], list[i]] = [list[i], list[i - 1]]; })}>↑</button>
@@ -354,9 +355,9 @@ function PeriodFields({ period, versionIndex, periodIndex, context }: { period: 
   const path = `versions.${versionIndex}.periods.${periodIndex}`;
   const select = (book: DraftBook) => book.versions[versionIndex].periods![periodIndex];
   const errorId = useId();
-  return <div class="panel">
+  return <div class="pricing-sub">
     <div class="row gap-1" style="justify-content:space-between;flex-wrap:wrap">
-      <strong>{t("Period")} {periodIndex + 1}</strong>
+      <strong class="small">{t("Period")} {periodIndex + 1}</strong>
       <button type="button" class="btn-ghost btn-xs" onClick={() => update((book) => { book.versions[versionIndex].periods!.splice(periodIndex, 1); })}>{t("Remove period")}</button>
     </div>
     <fieldset style="border:0;padding:0;margin:0;min-width:0">
@@ -459,10 +460,13 @@ export function PricingEditor({ value, onChange }: { value: PriceBook | null; on
     <div class="grid-2">{rateKeys.map((key) => <Field key={key} label={t(rateLabels[key])} path={`versions.0.default_tiers.0.rates.${key}`}
       value={basic.rates[key] ?? ""} errors={errors} t={t} inputMode="decimal"
       onInput={(text) => update((book) => { book.versions[0].default_tiers[0].rates[key] = text || null; }, true)} />)}</div>
-    <details>
-      <summary style="cursor:pointer;font-weight:600">{t("Advanced pricing")}</summary>
+    <details class="pricing-details">
+      <summary>
+        <Icon n="chevron" s={13} cls="chev" />
+        <span>{t("Advanced pricing")}</span>
+      </summary>
       <div style="display:flex;flex-direction:column;gap:14px;padding-top:10px">
-        {draft.versions.map((version, i) => <section key={i} class="panel" style="min-width:0">
+        {draft.versions.map((version, i) => <section key={i} class="pricing-sub" style="min-width:0">
           <div class="row gap-1" style="justify-content:space-between;flex-wrap:wrap">
             <strong>{t("Price version")} {i + 1}</strong>
             <button type="button" class="btn-ghost btn-xs" disabled={draft.versions.length === 1}

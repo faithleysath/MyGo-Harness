@@ -32,6 +32,10 @@ import type {
   SessionInfo,
   ThemePref,
 } from "./types.ts";
+import { ActionMenu, InlineConfirm, MenuSelect } from "./ui.tsx";
+import type { MenuSelectOption, ToastItem } from "./ui.tsx";
+
+type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;
 
 interface ProviderFormState {
   original?: ProviderInfo;
@@ -60,10 +64,12 @@ function ModelsTab({
   providers,
   models,
   onRefresh,
+  onToast,
 }: {
   providers: ProviderInfo[];
   models: ModelInfo[];
   onRefresh: () => Promise<void>;
+  onToast?: ToastFn;
 }) {
   const { t } = useI18n();
   const [showArchived, setShowArchived] = useState(false);
@@ -199,6 +205,7 @@ function ModelsTab({
       if (!f.original) await apiFetch("/providers", { method: "POST", body });
       else if (Object.keys(body).length) await apiFetch(`/providers/${f.original.id}`, { method: "PATCH", body });
       setProvForm(null);
+      onToast?.(t("Provider saved"), "ok");
     });
   };
 
@@ -238,6 +245,7 @@ function ModelsTab({
         if (f.id) await apiFetch(`/models/${f.id}`, { method: "PATCH", body: patch || body });
         else await apiFetch("/models", { method: "POST", body });
         if (formSequence.current === f.instance) closeModelForm();
+        onToast?.(t("Model saved"), "ok");
       } finally {
         modelSaveLock.current = false;
         setModelSaving(false);
@@ -259,7 +267,7 @@ function ModelsTab({
             </label>
             <button
               type="button"
-              class="btn-ghost btn-xs"
+              class={visibleProviders.length === 0 ? "btn-primary btn-xs" : "btn-ghost btn-xs"}
               onClick={() => { setPresetQuery(""); setPresetKeyCleared(false); setProvForm({ name: "", protocol: "openai-responses", base_url: "", api_key: "", clearKey: false }); void loadPresets(); }}
             >
               {t("+ Provider")}
@@ -327,7 +335,7 @@ function ModelsTab({
                 {t("Clear stored key")}
               </label>
             )}
-            <div class="row gap-1">
+            <div class="sticky-form-actions">
               <button type="submit" class="btn-primary btn-xs">{t("Save")}</button>
               <button type="button" class="btn-ghost btn-xs" onClick={() => setProvForm(null)}>{t("Cancel")}</button>
             </div>
@@ -345,25 +353,85 @@ function ModelsTab({
                 <div class="muted small">{protocols[p.protocol].name} · {p.base_url} · {p.has_api_key ? t("key set") : t("no key")}</div>
               </div>
               <div class="model-provider-actions">
-                {!p.archived_at && <button type="button" class="btn-ghost btn-xs" disabled={importing} onClick={() => { if (!importBusy.current) setImportView({ providerId: p.id, source: "remote", instance: ++importSequence.current }); }}>{t("Fetch Models")}</button>}
-                {!p.archived_at && <button type="button" class="btn-ghost btn-xs" disabled={importing} onClick={() => { if (!importBusy.current) setImportView({ providerId: p.id, source: "preset", instance: ++importSequence.current }); }}>{t("Import from models.dev")}</button>}
-                <button type="button" class="btn-ghost btn-xs" onClick={() => setProvForm({ original: p, name: p.name, protocol: p.protocol, base_url: p.base_url, api_key: "", clearKey: false })}>
-                  {t("Edit")}
-                </button>
-                {p.archived_at ? (
-                  <button type="button" class="btn-ghost btn-xs" onClick={() => void run(() => apiFetch(`/providers/${p.id}/restore`, { method: "POST" }).then(() => undefined))}>
-                    {t("Restore")}
-                  </button>
-                ) : (
-                  <button type="button" class="btn-ghost btn-xs" onClick={() => void run(() => apiFetch(`/providers/${p.id}`, { method: "DELETE" }).then(() => undefined))}>
-                    {t("Archive")}
+                {!p.archived_at && (
+                  <button
+                    type="button"
+                    class="btn-ghost btn-xs"
+                    disabled={importing}
+                    onClick={() => {
+                      if (!importBusy.current) {
+                        setImportView({ providerId: p.id, source: "remote", instance: ++importSequence.current });
+                      }
+                    }}
+                  >
+                    {t("Import models")}
                   </button>
                 )}
+                <button
+                  type="button"
+                  class="btn-ghost btn-xs"
+                  onClick={() => setProvForm({ original: p, name: p.name, protocol: p.protocol, base_url: p.base_url, api_key: "", clearKey: false })}
+                >
+                  {t("Edit")}
+                </button>
+                <ActionMenu
+                  ariaLabel={t("More actions")}
+                  items={[
+                    ...(!p.archived_at
+                      ? [
+                          {
+                            label: t("Fetch Models"),
+                            disabled: importing,
+                            onClick: () => {
+                              if (!importBusy.current) {
+                                setImportView({ providerId: p.id, source: "remote", instance: ++importSequence.current });
+                              }
+                            },
+                          },
+                          {
+                            label: t("Import from models.dev"),
+                            disabled: importing,
+                            onClick: () => {
+                              if (!importBusy.current) {
+                                setImportView({ providerId: p.id, source: "preset", instance: ++importSequence.current });
+                              }
+                            },
+                          },
+                        ]
+                      : []),
+                    p.archived_at
+                      ? {
+                          label: t("Restore"),
+                          onClick: () => void run(() => apiFetch(`/providers/${p.id}/restore`, { method: "POST" }).then(() => undefined)),
+                        }
+                      : {
+                          label: t("Archive"),
+                          danger: true,
+                          onClick: () => void run(() => apiFetch(`/providers/${p.id}`, { method: "DELETE" }).then(() => undefined)),
+                        },
+                  ]}
+                />
               </div>
             </div>
           ))}
         </div>
-        {importView && importProvider && <ModelImport key={importView.instance} provider={importProvider} source={importView.source} models={models} loadPresets={loadPresets} onRefresh={onRefresh} onClose={() => setImportView(null)} onBusyChange={(busy) => { importBusy.current = busy; setImporting(busy); }} />}
+        {importView && importProvider && (
+          <ModelImport
+            key={importView.instance}
+            provider={importProvider}
+            source={importView.source}
+            models={models}
+            loadPresets={loadPresets}
+            onRefresh={onRefresh}
+            onClose={() => setImportView(null)}
+            onBusyChange={(busy) => { importBusy.current = busy; setImporting(busy); }}
+            onChangeSource={(source) => {
+              if (!importBusy.current) {
+                setImportView({ providerId: importProvider.id, source, instance: ++importSequence.current });
+              }
+            }}
+          />
+        )}
       </section>
 
       <section class="panel">
@@ -447,7 +515,7 @@ function ModelsTab({
               ))}
             </div>
             <PricingEditor key={`${modelForm.instance}:${modelForm.pricingRevision}`} value={modelForm.pricing} onChange={(pricing) => setModelForm((previous) => previous && previous.instance === modelForm.instance ? { ...previous, pricing } : previous)} />
-            <div class="row gap-1">
+            <div class="sticky-form-actions">
               <button type="submit" class="btn-primary btn-xs" disabled={modelSaving}>{t("Save")}</button>
               <button type="button" class="btn-ghost btn-xs" onClick={closeModelForm}>{t("Cancel")}</button>
             </div>
@@ -461,7 +529,7 @@ function ModelsTab({
             const prov = providersById.get(m.provider_id);
             return (
               <div key={m.id} class="list-row">
-                <div>
+                <div style="min-width:0">
                   <div class="row gap-1" style="flex-wrap:wrap">
                     <strong class="mono">{m.model_key}</strong>
                     {prov && <span class="pill">{prov.name}</span>}
@@ -469,10 +537,10 @@ function ModelsTab({
                     {(m.archived_at || m.provider_archived_at) && <span class="pill">{t("archived")}</span>}
                   </div>
                   <div class="muted small">
-                    {m.input_modalities.join(", ")} · ctx {m.context_window_tokens ? formatTokens(m.context_window_tokens) : "—"} · {t("efforts")} [{m.reasoning_efforts.join(", ") || t("None")}]
+                    {m.input_modalities.join(", ")} · {t("ctx")} {m.context_window_tokens ? formatTokens(m.context_window_tokens) : "—"} · {t("efforts")} [{m.reasoning_efforts.join(", ") || t("None")}]
                   </div>
                 </div>
-                <div class="row gap-1">
+                <div class="row gap-1" style="flex-shrink:0">
                   <button
                     type="button"
                     class="btn-ghost btn-xs"
@@ -492,15 +560,21 @@ function ModelsTab({
                   >
                     {t("Edit")}
                   </button>
-                  {m.archived_at ? (
-                    <button type="button" class="btn-ghost btn-xs" onClick={() => void run(() => apiFetch(`/models/${m.id}/restore`, { method: "POST" }).then(() => undefined))}>
-                      {t("Restore")}
-                    </button>
-                  ) : (
-                    <button type="button" class="btn-ghost btn-xs" onClick={() => void run(() => apiFetch(`/models/${m.id}`, { method: "DELETE" }).then(() => undefined))}>
-                      {t("Archive")}
-                    </button>
-                  )}
+                  <ActionMenu
+                    ariaLabel={t("More actions")}
+                    items={[
+                      m.archived_at
+                        ? {
+                            label: t("Restore"),
+                            onClick: () => void run(() => apiFetch(`/models/${m.id}/restore`, { method: "POST" }).then(() => undefined)),
+                          }
+                        : {
+                            label: t("Archive"),
+                            danger: true,
+                            onClick: () => void run(() => apiFetch(`/models/${m.id}`, { method: "DELETE" }).then(() => undefined)),
+                          },
+                    ]}
+                  />
                 </div>
               </div>
             );
@@ -511,7 +585,7 @@ function ModelsTab({
   );
 }
 
-function McpTab({ refreshNonce }: { refreshNonce: number }) {
+function McpTab({ refreshNonce, onToast }: { refreshNonce: number; onToast?: ToastFn }) {
   const { t } = useI18n();
   const [servers, setServers] = useState<McpServerInfo[]>([]);
   const [oauth, setOauth] = useState<Record<string, string>>({});
@@ -522,12 +596,6 @@ function McpTab({ refreshNonce }: { refreshNonce: number }) {
   const [callbackUrl, setCallbackUrl] = useState<Record<string, string>>({});
   const [form, setForm] = useState<McpFormState | null>(null);
   const [err, setErr] = useState("");
-
-  useEffect(() => {
-    if (confirmDelId == null) return;
-    const tmr = setTimeout(() => setConfirmDelId(null), 3000);
-    return () => clearTimeout(tmr);
-  }, [confirmDelId]);
 
   const load = async () => {
     const list = await apiFetch<McpServerInfo[]>("/mcp/servers");
@@ -576,6 +644,7 @@ function McpTab({ refreshNonce }: { refreshNonce: number }) {
       if (targetId) await apiFetch(`/mcp/servers/${targetId}`, { method: "PATCH", body });
       else await apiFetch("/mcp/servers", { method: "POST", body });
       setForm(null);
+      onToast?.(t("MCP server saved"), "ok");
     });
   };
 
@@ -605,7 +674,11 @@ function McpTab({ refreshNonce }: { refreshNonce: number }) {
       {err && <div class="err-inline">{err}</div>}
       <div class="panel-head">
         <h4>{t("MCP Servers")}</h4>
-        <button type="button" class="btn-primary btn-xs" onClick={() => setForm(createMcpForm())}>
+        <button
+          type="button"
+          class={servers.length === 0 ? "btn-primary btn-xs" : "btn-ghost btn-xs"}
+          onClick={() => setForm(createMcpForm())}
+        >
           {t("+ Server")}
         </button>
       </div>
@@ -828,14 +901,14 @@ function McpTab({ refreshNonce }: { refreshNonce: number }) {
               {t("Disabling cluster sync detaches this server into a new local copy and removes the old shared server from other nodes.")}
             </div>
           )}
-          <div class="row gap-1">
+          <div class="sticky-form-actions">
             <button type="submit" class="btn-primary btn-xs">{t("Save")}</button>
             <button type="button" class="btn-ghost btn-xs" onClick={() => setForm(null)}>{t("Cancel")}</button>
           </div>
         </form>
       )}
 
-      <div class="item-list">
+      <div class="item-list" style="gap:10px">
         {servers.length === 0 && !form && (
           <div class="empty-hint small">{t("No MCP servers configured yet.")}</div>
         )}
@@ -843,84 +916,109 @@ function McpTab({ refreshNonce }: { refreshNonce: number }) {
           const testing = busyTestId === s.id;
           const confirmingDel = confirmDelId === s.id;
           const pr = probe[s.id];
+          const oauthState = oauth[s.id];
+          const isAuthorized = oauthState === "authorized";
+          const oauthLabel =
+            oauthState === "authorized"
+              ? t("authorized")
+              : oauthState === "unauthorized"
+                ? t("unauthorized")
+                : oauthState || "?";
           return (
             <div key={s.id} class="panel">
               <div class="list-row">
-                <div>
-                  <strong>{s.name}</strong> <span class="pill">{s.transport}</span>{" "}
-                  {s.shared && <span class="pill pill-succeeded">{t("shared")}</span>}{" "}
-                  {!s.enabled && <span class="pill">{t("disabled")}</span>}
-                  {s.allowed_tools !== null && (
-                    <span class="pill">
-                      {s.allowed_tools.length === 0 ? t("tools: none") : `tools: ${s.allowed_tools.length}`}
-                    </span>
-                  )}
-                  {s.has_oauth && <span class="pill">oauth: {oauth[s.id] || "?"}</span>}
+                <div style="min-width:0">
+                  <div class="row gap-1" style="flex-wrap:wrap">
+                    <strong>{s.name}</strong>
+                    <span class="pill">{s.transport}</span>
+                    {s.shared && <span class="pill pill-succeeded">{t("shared")}</span>}
+                    {!s.enabled && <span class="pill">{t("disabled")}</span>}
+                    {s.allowed_tools !== null && (
+                      <span class="pill">
+                        {s.allowed_tools.length === 0
+                          ? t("tools: none")
+                          : `${t("Tools")}: ${s.allowed_tools.length}`}
+                      </span>
+                    )}
+                    {s.has_oauth && (
+                      <span class={`pill ${isAuthorized ? "pill-succeeded" : ""}`}>
+                        OAuth: {oauthLabel}
+                      </span>
+                    )}
+                  </div>
                   <div class="muted small">{s.description || s.url || s.command}</div>
                 </div>
-                <div class="row gap-1">
-                  <button
-                    type="button"
-                    class="btn-ghost btn-xs"
-                    disabled={testing}
-                    onClick={() => {
-                      setBusyTestId(s.id);
-                      void run(async () => {
-                        try {
-                          const res = await apiFetch<McpProbeResult>(`/mcp/servers/${s.id}/test`, { method: "POST" });
-                          setProbe((p) => ({ ...p, [s.id]: res }));
-                        } finally {
-                          setBusyTestId(null);
-                        }
-                      });
-                    }}
-                  >
-                    {testing ? t("Testing…") : t("Test")}
-                  </button>
-                  {s.has_oauth && (
+                <div class="row gap-1" style="flex-shrink:0">
+                  {confirmingDel ? (
+                    <InlineConfirm
+                      confirmLabel={t("Delete")}
+                      cancelLabel={t("Cancel")}
+                      onConfirm={() => {
+                        setConfirmDelId(null);
+                        void run(() => apiFetch(`/mcp/servers/${s.id}`, { method: "DELETE" }).then(() => undefined));
+                      }}
+                      onCancel={() => setConfirmDelId(null)}
+                    />
+                  ) : (
                     <>
                       <button
                         type="button"
                         class="btn-ghost btn-xs"
-                        onClick={() =>
+                        disabled={testing}
+                        onClick={() => {
+                          setBusyTestId(s.id);
                           void run(async () => {
-                            const res = await apiFetch<McpOAuthLoginInfo>(`/mcp/servers/${s.id}/oauth/login`, {
-                              method: "POST",
-                            });
-                            setLoginInfo((l) => ({ ...l, [s.id]: res }));
-                          })
-                        }
+                            try {
+                              const res = await apiFetch<McpProbeResult>(`/mcp/servers/${s.id}/test`, { method: "POST" });
+                              setProbe((p) => ({ ...p, [s.id]: res }));
+                            } finally {
+                              setBusyTestId(null);
+                            }
+                          });
+                        }}
                       >
-                        {t("Login")}
+                        {testing ? t("Testing…") : t("Test")}
                       </button>
-                      <button
-                        type="button"
-                        class="btn-ghost btn-xs"
-                        onClick={() =>
-                          void run(() => apiFetch(`/mcp/servers/${s.id}/oauth`, { method: "DELETE" }).then(() => undefined))
-                        }
-                      >
-                        {t("Logout")}
+                      {s.has_oauth && !isAuthorized && (
+                        <button
+                          type="button"
+                          class="btn-ghost btn-xs"
+                          onClick={() =>
+                            void run(async () => {
+                              const res = await apiFetch<McpOAuthLoginInfo>(`/mcp/servers/${s.id}/oauth/login`, {
+                                method: "POST",
+                              });
+                              setLoginInfo((l) => ({ ...l, [s.id]: res }));
+                            })
+                          }
+                        >
+                          {t("Login")}
+                        </button>
+                      )}
+                      <button type="button" class="btn-ghost btn-xs" onClick={() => setForm(createMcpForm(s))}>
+                        {t("Edit")}
                       </button>
+                      <ActionMenu
+                        ariaLabel={t("More actions")}
+                        items={[
+                          ...(s.has_oauth && isAuthorized
+                            ? [
+                                {
+                                  label: t("Logout"),
+                                  onClick: () =>
+                                    void run(() => apiFetch(`/mcp/servers/${s.id}/oauth`, { method: "DELETE" }).then(() => undefined)),
+                                },
+                              ]
+                            : []),
+                          {
+                            label: t("Delete"),
+                            danger: true,
+                            onClick: () => setConfirmDelId(s.id),
+                          },
+                        ]}
+                      />
                     </>
                   )}
-                  <button type="button" class="btn-ghost btn-xs" onClick={() => setForm(createMcpForm(s))}>
-                    {t("Edit")}
-                  </button>
-                  <button
-                    type="button"
-                    class="btn-danger btn-xs"
-                    onClick={() => {
-                      if (confirmingDel) {
-                        setConfirmDelId(null);
-                        void run(() => apiFetch(`/mcp/servers/${s.id}`, { method: "DELETE" }).then(() => undefined));
-                      } else {
-                        setConfirmDelId(s.id);
-                      }
-                    }}
-                  >
-                    {confirmingDel ? t("Confirm?") : t("Delete")}
-                  </button>
                 </div>
               </div>
 
@@ -1034,36 +1132,42 @@ function UsageTab({
   const totalInput = totalInputTokens(summary);
   const cacheRate = totalInput > 0 && summary ? Math.round((summary.cache_read_tokens / totalInput) * 100) : 0;
 
+  const sessionOptions = useMemo<MenuSelectOption[]>(
+    () => [
+      { value: "", label: t("All sessions") },
+      ...sessions.map((s) => ({
+        value: s.id,
+        label: s.title || t("Untitled session"),
+        sublabel: s.id.slice(0, 14),
+      })),
+    ],
+    [sessions, t]
+  );
+
   return (
     <div class="tab-stack">
       {err && <div class="err-inline">{err}</div>}
-      <div class="row gap-1" style="flex-wrap:wrap">
-        <select
-          value={sessionsById.has(sessionId) ? sessionId : ""}
-          onChange={(e) => {
-            const val = e.currentTarget.value;
+      <div class="usage-toolbar">
+        <MenuSelect
+          className="usage-filter-select"
+          placement="bottom"
+          align="left"
+          searchable
+          allowCustomValue
+          searchPlaceholder={t("Filter or paste session ID…")}
+          emptyText={t("No matching sessions")}
+          value={sessionId}
+          fallbackLabel={sessionId || undefined}
+          options={sessionOptions}
+          ariaLabel={t("Sessions")}
+          onChange={(val) => {
             setSessionId(val);
             void load("", false, val);
           }}
-        >
-          <option value="">{t("All sessions")}</option>
-          {sessions.map((s) => (
-            <option key={s.id} value={s.id}>
-              {s.id} · {s.title || t("Untitled")}
-            </option>
-          ))}
-        </select>
-        <input
-          placeholder={t("Session ID…")}
-          style="width:270px"
-          value={sessionId}
-          onInput={(e) => setSessionId(e.currentTarget.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") void load("", false);
-          }}
         />
         <button type="button" class="btn-ghost btn-sm" disabled={loading} onClick={() => void load("", false)}>
-          {loading ? t("Loading…") : t("Refresh")}
+          <Icon n="refresh" s={12} />
+          <span>{loading ? t("Loading…") : t("Refresh")}</span>
         </button>
       </div>
 
@@ -1074,11 +1178,13 @@ function UsageTab({
             <strong>{formatCost(summary.cost_nano_usd)}</strong>
           </div>
           <div class="kpi">
-            <span>{t("Calls")}</span>
-            <strong>
-              {summary.succeeded_count} / {summary.call_count}
-              {summary.failed_count > 0 && <small class="err-text"> ({summary.failed_count} err)</small>}
-            </strong>
+            <span>
+              {t("Calls")}
+              {summary.failed_count > 0 && (
+                <span class="err-text"> · {summary.failed_count} {t("err")}</span>
+              )}
+            </span>
+            <strong>{summary.succeeded_count} / {summary.call_count}</strong>
           </div>
           <div class="kpi">
             <span>{t("Input")} ({cacheRate}% {t("cached")})</span>
@@ -1103,38 +1209,44 @@ function UsageTab({
           return (
             <div key={c.id} class="call-row">
               <div
-                class="list-row small call-head"
+                class="call-head small"
                 onClick={() => setExpandedId(expanded ? null : c.id)}
               >
-                <div>
-                  <span class="mono">{c.id}</span>{" "}
-                  <span class={`pill pill-${c.status}`}>{statusText(c.status, locale)}</span>{" "}
-                  <span class="mono">{model ? model.model_key : c.model_id}</span>
-                  {c.reasoning_effort && <span class="pill">{c.reasoning_effort}</span>}{" "}
-                  <span class="muted">
-                    {c.session_id != null ? (sess?.title || c.session_id) : t("deleted")}
+                <div class="call-head-main">
+                  <div class="row gap-1" style="flex-wrap:wrap">
+                    <span class="mono">{model ? model.model_key : c.model_id}</span>
+                    <span class={`pill pill-${c.status}`}>{statusText(c.status, locale)}</span>
+                    {c.reasoning_effort && <span class="pill">{c.reasoning_effort}</span>}
+                  </div>
+                  <div class="muted truncate">
+                    {c.session_id != null ? (sess?.title || t("Untitled session")) : t("deleted")}
                     {durMs != null ? ` · ${formatDuration(durMs)}` : ""}
                     {` · ${formatRelTimeLoc(c.started_at, locale)}`}
-                  </span>
-                  {c.error_summary && <div class="err-text">{c.error_summary}</div>}
+                  </div>
+                  {c.error_summary && <div class="err-text truncate">{c.error_summary}</div>}
                 </div>
-                <div class="mono">
-                  {formatTokens(totalInputTokens(c))}→{formatTokens(c.output_tokens)} · {formatCost(c.cost_nano_usd)}
+                <div class="call-head-metrics mono">
+                  <div>{formatCost(c.cost_nano_usd)}</div>
+                  <div class="muted xs">
+                    {formatTokens(totalInputTokens(c))} → {formatTokens(c.output_tokens)}
+                  </div>
                 </div>
               </div>
               {expanded && (
                 <div class="call-detail small">
-                  <div>
+                  <div class="row gap-1" style="flex-wrap:wrap">
+                    <span class="muted">ID:</span> <span class="mono">{c.id}</span>
+                    <span>·</span>
                     <span class="muted">{t("Started")}:</span> <span class="mono">{formatAbsTime(c.started_at)}</span>
                     {c.http_status != null && (
                       <> · <span class="muted">HTTP:</span> <span class="mono">{c.http_status}</span></>
                     )}
                     {c.upstream_response_id && (
-                      <> · <span class="muted">Upstream ID:</span> <span class="mono">{c.upstream_response_id}</span></>
+                      <> · <span class="muted">Upstream:</span> <span class="mono">{c.upstream_response_id}</span></>
                     )}
                   </div>
-                  <div class="mono muted">
-                    uncached {c.input_uncached_tokens ?? 0} · cache_read {c.cache_read_tokens ?? 0} · cache_write {c.cache_write_tokens ?? 0} · out {c.output_tokens ?? 0}
+                  <div class="mono muted xs">
+                    {t("Uncached")} {c.input_uncached_tokens ?? 0} · {t("Cache read")} {c.cache_read_tokens ?? 0} · {t("Cache write")} {c.cache_write_tokens ?? 0} · {t("Output")} {c.output_tokens ?? 0}
                   </div>
                 </div>
               )}
@@ -1151,7 +1263,7 @@ function UsageTab({
   );
 }
 
-function ClusterTab({ onClusterChanged }: { onClusterChanged: () => void }) {
+function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: () => void; onToast?: ToastFn }) {
   const { locale, t } = useI18n();
   const [status, setStatus] = useState<ClusterStatus | null>(null);
   const [selfName, setSelfName] = useState("");
@@ -1167,18 +1279,6 @@ function ClusterTab({ onClusterChanged }: { onClusterChanged: () => void }) {
   const [notice, setNotice] = useState("");
   const [err, setErr] = useState("");
 
-  useEffect(() => {
-    if (confirmPeerId == null) return;
-    const tmr = setTimeout(() => setConfirmPeerId(null), 3000);
-    return () => clearTimeout(tmr);
-  }, [confirmPeerId]);
-
-  useEffect(() => {
-    if (!confirmLeave) return;
-    const tmr = setTimeout(() => setConfirmLeave(false), 3000);
-    return () => clearTimeout(tmr);
-  }, [confirmLeave]);
-
   const load = async () => {
     const st = await apiFetch<ClusterStatus>("/cluster");
     setStatus(st);
@@ -1190,8 +1290,13 @@ function ClusterTab({ onClusterChanged }: { onClusterChanged: () => void }) {
     load().catch((e) => setErr(errorMessage(e)));
   }, []);
 
+  const selfDirty = Boolean(
+    status && (selfName !== status.self.name || selfDesc !== status.self.description)
+  );
+
   const saveSelf = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (!selfDirty) return;
     setErr("");
     setNotice("");
     try {
@@ -1201,6 +1306,7 @@ function ClusterTab({ onClusterChanged }: { onClusterChanged: () => void }) {
       });
       await load();
       onClusterChanged();
+      onToast?.(t("Node info saved"), "ok");
     } catch (ex) {
       setErr(errorMessage(ex));
     }
@@ -1317,9 +1423,9 @@ function ClusterTab({ onClusterChanged }: { onClusterChanged: () => void }) {
         </div>
         {status && (
           <>
-            <div class="row gap-2 small">
-              <span class="muted">{t("Node ID")}:</span>
-              <code class="md-inline-code mono truncate" style="max-width:440px">{status.self.node_id}</code>
+            <div class="row gap-1 small" style="min-width:0">
+              <span class="muted" style="flex-shrink:0;white-space:nowrap">{t("Node ID")}:</span>
+              <code class="md-inline-code mono truncate" style="min-width:0;flex:1">{status.self.node_id}</code>
               <CopyBtn text={status.self.node_id} />
               <span class="pill mono">{status.self.os}/{status.self.arch}</span>
             </div>
@@ -1335,7 +1441,7 @@ function ClusterTab({ onClusterChanged }: { onClusterChanged: () => void }) {
                 </label>
               </div>
               <div class="row gap-1">
-                <button type="submit" class="btn-primary btn-xs">{t("Save")}</button>
+                <button type="submit" class="btn-primary btn-xs" disabled={!selfDirty}>{t("Save")}</button>
               </div>
             </form>
           </>
@@ -1349,26 +1455,24 @@ function ClusterTab({ onClusterChanged }: { onClusterChanged: () => void }) {
             <button type="button" class="btn-ghost btn-xs" onClick={generateInvite}>
               {t("Generate Invite")}
             </button>
-            <button
-              type="button"
-              class="btn-danger btn-xs"
-              disabled={busyLeave}
-              onClick={() => {
-                if (confirmLeave) {
-                  void leaveCluster();
-                } else {
-                  setConfirmLeave(true);
-                }
-              }}
-            >
-              {busyLeave
-                ? t("Rotating…")
-                : confirmLeave
-                  ? t("Confirm?")
-                  : (status?.peers.length || 0) > 0
-                    ? t("Leave Cluster")
-                    : t("Rotate Secret")}
-            </button>
+            {confirmLeave ? (
+              <InlineConfirm
+                confirmLabel={busyLeave ? t("Rotating…") : t("Confirm?")}
+                cancelLabel={t("Cancel")}
+                disabled={busyLeave}
+                onConfirm={() => void leaveCluster()}
+                onCancel={() => setConfirmLeave(false)}
+              />
+            ) : (
+              <button
+                type="button"
+                class="btn-danger-muted btn-xs"
+                disabled={busyLeave}
+                onClick={() => setConfirmLeave(true)}
+              >
+                {(status?.peers.length || 0) > 0 ? t("Leave Cluster") : t("Rotate Secret")}
+              </button>
+            )}
           </div>
         </div>
         {inviteCode && (
@@ -1444,20 +1548,25 @@ function ClusterTab({ onClusterChanged }: { onClusterChanged: () => void }) {
                     {p.last_seen_at > 0 && <span>· {formatRelTimeLoc(p.last_seen_at, locale)}</span>}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  class="btn-danger btn-xs"
-                  onClick={() => {
-                    if (confirming) {
+                {confirming ? (
+                  <InlineConfirm
+                    confirmLabel={t("Remove")}
+                    cancelLabel={t("Cancel")}
+                    onConfirm={() => {
                       setConfirmPeerId(null);
                       void removePeer(p.node_id);
-                    } else {
-                      setConfirmPeerId(p.node_id);
-                    }
-                  }}
-                >
-                  {confirming ? t("Confirm?") : t("Remove")}
-                </button>
+                    }}
+                    onCancel={() => setConfirmPeerId(null)}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    class="btn-danger-muted btn-xs"
+                    onClick={() => setConfirmPeerId(p.node_id)}
+                  >
+                    {t("Remove")}
+                  </button>
+                )}
               </div>
             );
           })}
@@ -1472,19 +1581,21 @@ interface ReleaseSettings {
   release_source: string;
 }
 
-function ReleaseSettingsPanel() {
+function ReleaseSettingsPanel({ onToast }: { onToast?: ToastFn }) {
   const { t } = useI18n();
   const [settings, setSettings] = useState<ReleaseSettings | null>(null);
+  const [savedSnapshot, setSavedSnapshot] = useState<ReleaseSettings | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [saved, setSaved] = useState(false);
 
   const load = async () => {
     setLoading(true);
     setError("");
     try {
-      setSettings(await apiFetch<ReleaseSettings>("/settings/release"));
+      const data = await apiFetch<ReleaseSettings>("/settings/release");
+      setSettings(data);
+      setSavedSnapshot(data);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -1494,18 +1605,26 @@ function ReleaseSettingsPanel() {
 
   useEffect(() => { void load(); }, []);
 
+  const isDirty = Boolean(
+    settings &&
+      savedSnapshot &&
+      (settings.release_channel !== savedSnapshot.release_channel ||
+        settings.release_source.trim() !== savedSnapshot.release_source.trim())
+  );
+
   const save = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!settings || saving) return;
+    if (!settings || saving || !isDirty) return;
     setSaving(true);
     setError("");
-    setSaved(false);
     try {
-      setSettings(await apiFetch<ReleaseSettings>("/settings/release", {
+      const updated = await apiFetch<ReleaseSettings>("/settings/release", {
         method: "PUT",
         body: { ...settings, release_source: settings.release_source.trim() },
-      }));
-      setSaved(true);
+      });
+      setSettings(updated);
+      setSavedSnapshot(updated);
+      onToast?.(t("Release settings saved"), "ok");
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -1516,7 +1635,7 @@ function ReleaseSettingsPanel() {
   return (
     <section class="panel">
       <div class="panel-head"><h4>{t("Software updates")}</h4></div>
-      <p class="muted small">{t("These settings apply only to this node. Command-line options and environment variables take precedence.")}</p>
+      <p class="muted small" style="margin:0">{t("These settings apply only to this node. Command-line options and environment variables take precedence.")}</p>
       {error && <div class="err-inline" role="alert">{error}</div>}
       {loading && <div class="muted small" role="status">{t("Loading…")}</div>}
       {!loading && !settings && <button type="button" class="btn-ghost btn-xs" onClick={() => void load()}>{t("Try again")}</button>}
@@ -1526,7 +1645,6 @@ function ReleaseSettingsPanel() {
             <span>{t("Release channel")}</span>
             <select value={settings.release_channel} disabled={saving} onChange={(e) => {
               setSettings({ ...settings, release_channel: e.currentTarget.value as ReleaseSettings["release_channel"] });
-              setSaved(false);
             }}>
               <option value="stable">{t("Stable releases")}</option>
               <option value="prerelease">{t("Include prereleases")}</option>
@@ -1536,13 +1654,11 @@ function ReleaseSettingsPanel() {
             <span>{t("Release source")}</span>
             <input value={settings.release_source} disabled={saving} autoComplete="off" placeholder="owner/repository or https://…" onInput={(e) => {
               setSettings({ ...settings, release_source: e.currentTarget.value });
-              setSaved(false);
             }} />
             <span class="muted small">{t("Leave blank to use the built-in default source.")}</span>
           </label>
           <div class="row gap-1">
-            <button type="submit" class="btn-primary btn-xs" disabled={saving}>{saving ? t("Saving…") : t("Save")}</button>
-            {saved && <span class="muted small" role="status">{t("Saved")}</span>}
+            <button type="submit" class="btn-primary btn-xs" disabled={saving || !isDirty}>{saving ? t("Saving…") : t("Save")}</button>
           </div>
         </form>
       )}
@@ -1565,6 +1681,7 @@ export interface SettingsProps {
   onSetLocalePref: (pref: LocalePref) => void;
   onRefreshCatalog: () => Promise<void>;
   onClusterChanged: () => void;
+  onToast?: ToastFn;
   onSignOut: () => void;
   onClose: () => void;
 }
@@ -1582,6 +1699,7 @@ export function Settings({
   onSetLocalePref,
   onRefreshCatalog,
   onClusterChanged,
+  onToast,
   onSignOut,
   onClose,
 }: SettingsProps) {
@@ -1597,124 +1715,128 @@ export function Settings({
   }, [onClose]);
 
   const tabs = [
-    { id: "models" as const, label: t("Models"), icon: "sliders" as const },
-    { id: "mcp" as const, label: t("MCP"), icon: "plug" as const },
+    { id: "models" as const, label: t("Models & Providers"), icon: "sliders" as const },
+    { id: "mcp" as const, label: t("MCP Servers"), icon: "plug" as const },
     { id: "cluster" as const, label: t("Cluster"), icon: "globe" as const },
-    { id: "usage" as const, label: t("Usage"), icon: "chart" as const },
+    { id: "usage" as const, label: t("Usage & Cost"), icon: "chart" as const },
     { id: "general" as const, label: t("General"), icon: "settings" as const },
   ];
 
   return (
     <div class="modal-backdrop" onClick={onClose}>
-      <div class="modal" onClick={(e) => e.stopPropagation()}>
+      <div class="modal" role="dialog" aria-modal="true" aria-label={t("Settings")} onClick={(e) => e.stopPropagation()}>
         <div class="modal-head">
-          <div class="tabs">
+          <span class="modal-title">{t("Settings")}</span>
+          <button type="button" class="btn-icon" aria-label={t("Close settings")} onClick={onClose}>
+            <Icon n="x" s={16} />
+          </button>
+        </div>
+        <div class="settings-shell">
+          <nav class="settings-nav" aria-label={t("Settings")}>
             {tabs.map((tb) => (
               <button
                 key={tb.id}
                 type="button"
                 class={`tab-btn ${tab === tb.id ? "active" : ""}`}
+                aria-current={tab === tb.id ? "page" : undefined}
                 onClick={() => setTab(tb.id)}
               >
                 <Icon n={tb.icon} s={14} />
-                <span>{tb.label}</span>
+                <span class="truncate">{tb.label}</span>
               </button>
             ))}
+          </nav>
+          <div class="modal-body">
+            {tab === "models" && (
+              <ModelsTab providers={providers} models={models} onRefresh={onRefreshCatalog} onToast={onToast} />
+            )}
+            {tab === "mcp" && <McpTab refreshNonce={mcpRefreshNonce} onToast={onToast} />}
+            {tab === "cluster" && <ClusterTab onClusterChanged={onClusterChanged} onToast={onToast} />}
+            {tab === "usage" && (
+              <UsageTab models={models} sessions={sessions} initialSessionId={initialSessionFilter} />
+            )}
+            {tab === "general" && (
+              <div class="tab-stack">
+                <ReleaseSettingsPanel onToast={onToast} />
+                <div class="setting-row">
+                  <div>
+                    <strong>{t("Language")}</strong>
+                    <div class="muted small">{t("Interface display language")}</div>
+                  </div>
+                  <div class="segmented">
+                    {(
+                      [
+                        ["auto", t("Auto"), true],
+                        ["zh", "中文", false],
+                        ["en", "English", false],
+                      ] as const
+                    ).map(([val, label, hasIcon]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        class={`seg-btn ${localePref === val ? "active" : ""}`}
+                        onClick={() => onSetLocalePref(val)}
+                      >
+                        {hasIcon && <Icon n="globe" s={13} />}
+                        <span>{label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <div>
+                    <strong>{t("Appearance")}</strong>
+                    <div class="muted small">{t("Theme preference across sessions")}</div>
+                  </div>
+                  <div class="segmented">
+                    {(
+                      [
+                        ["system", t("System"), "monitor"],
+                        ["light", t("Light"), "sun"],
+                        ["dark", t("Dark"), "moon"],
+                      ] as const
+                    ).map(([val, label, icon]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        class={`seg-btn ${themePref === val ? "active" : ""}`}
+                        onClick={() => onSetThemePref(val)}
+                      >
+                        <Icon n={icon} s={13} />
+                        <span>{label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <div>
+                    <strong>{t("API Documentation")}</strong>
+                    <div class="muted small">{t("Scalar interactive reference & OpenAPI schema (loopback only)")}</div>
+                  </div>
+                  <div class="row gap-1">
+                    <a class="btn-ghost btn-sm row gap-1" href="/docs" target="_blank" rel="noopener noreferrer">
+                      <span>/docs</span>
+                      <Icon n="external" s={12} />
+                    </a>
+                    <a class="btn-ghost btn-sm row gap-1" href="/openapi.json" target="_blank" rel="noopener noreferrer">
+                      <span>/openapi.json</span>
+                      <Icon n="external" s={12} />
+                    </a>
+                  </div>
+                </div>
+                <div class="setting-row">
+                  <div>
+                    <strong>{t("Authentication")}</strong>
+                    <div class="muted small">{t("Clear stored Bearer token from this browser")}</div>
+                  </div>
+                  <button type="button" class="btn-danger-muted btn-sm" onClick={onSignOut}>
+                    <Icon n="key" s={13} />
+                    <span>{t("Sign out")}</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
-          <button type="button" class="btn-icon" aria-label={t("Close settings")} onClick={onClose}>
-            <Icon n="x" s={16} />
-          </button>
-        </div>
-        <div class="modal-body">
-          {tab === "models" && (
-            <ModelsTab providers={providers} models={models} onRefresh={onRefreshCatalog} />
-          )}
-          {tab === "mcp" && <McpTab refreshNonce={mcpRefreshNonce} />}
-          {tab === "cluster" && <ClusterTab onClusterChanged={onClusterChanged} />}
-          {tab === "usage" && (
-            <UsageTab models={models} sessions={sessions} initialSessionId={initialSessionFilter} />
-          )}
-          {tab === "general" && (
-            <div class="tab-stack">
-              <ReleaseSettingsPanel />
-              <div class="panel list-row">
-                <div>
-                  <strong>{t("Language")}</strong>
-                  <div class="muted small">{t("Interface display language")}</div>
-                </div>
-                <div class="segmented">
-                  {(
-                    [
-                      ["auto", t("Auto"), true],
-                      ["zh", "中文", false],
-                      ["en", "English", false],
-                    ] as const
-                  ).map(([val, label, hasIcon]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      class={`seg-btn ${localePref === val ? "active" : ""}`}
-                      onClick={() => onSetLocalePref(val)}
-                    >
-                      {hasIcon && <Icon n="globe" s={13} />}
-                      <span>{label}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div class="panel list-row">
-                <div>
-                  <strong>{t("Appearance")}</strong>
-                  <div class="muted small">{t("Theme preference across sessions")}</div>
-                </div>
-                <div class="segmented">
-                  {(
-                    [
-                      ["system", t("System"), "monitor"],
-                      ["light", t("Light"), "sun"],
-                      ["dark", t("Dark"), "moon"],
-                    ] as const
-                  ).map(([val, label, icon]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      class={`seg-btn ${themePref === val ? "active" : ""}`}
-                      onClick={() => onSetThemePref(val)}
-                    >
-                      <Icon n={icon} s={13} />
-                      <span>{label}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div class="panel list-row">
-                <div>
-                  <strong>{t("API Documentation")}</strong>
-                  <div class="muted small">{t("Scalar interactive reference & OpenAPI schema (loopback only)")}</div>
-                </div>
-                <div class="row gap-1">
-                  <a class="btn-ghost btn-sm row gap-1" href="/docs" target="_blank" rel="noopener noreferrer">
-                    <span>/docs</span>
-                    <Icon n="external" s={12} />
-                  </a>
-                  <a class="btn-ghost btn-sm row gap-1" href="/openapi.json" target="_blank" rel="noopener noreferrer">
-                    <span>/openapi.json</span>
-                    <Icon n="external" s={12} />
-                  </a>
-                </div>
-              </div>
-              <div class="panel list-row">
-                <div>
-                  <strong>{t("Authentication")}</strong>
-                  <div class="muted small">{t("Clear stored Bearer token from this browser")}</div>
-                </div>
-                <button type="button" class="btn-danger btn-sm" onClick={onSignOut}>
-                  <Icon n="key" s={13} />
-                  <span>{t("Sign out")}</span>
-                </button>
-              </div>
-            </div>
-          )}
         </div>
       </div>
     </div>

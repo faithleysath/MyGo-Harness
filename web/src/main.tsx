@@ -7,6 +7,7 @@ import {
   apiFetchWithHeaders,
   connectSse,
   consumeHashToken,
+  copyText,
   discardHashToken,
   errorMessage,
   getToken,
@@ -61,6 +62,8 @@ import type {
   SubmittedComposerSnapshot,
   ThemePref,
 } from "./types.ts";
+import { InlineConfirm, ToastHost, parseErrorSummary } from "./ui.tsx";
+import type { ToastItem } from "./ui.tsx";
 
 consumeHashToken();
 
@@ -79,12 +82,29 @@ function resolveTheme(pref: ThemePref): "light" | "dark" {
   return matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
-function TokenGate({ onSuccess }: { onSuccess: () => void }) {
-  const { t } = useI18n();
+function TokenGate({
+  themePref,
+  localePref,
+  onCycleTheme,
+  onCycleLocale,
+  onSuccess,
+}: {
+  themePref: ThemePref;
+  localePref: LocalePref;
+  onCycleTheme: () => void;
+  onCycleLocale: () => void;
+  onSuccess: () => void;
+}) {
+  const { locale, t } = useI18n();
   const [value, setValue] = useState("");
   const [show, setShow] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+
+  const themeIcon = themePref === "system" ? "monitor" : themePref === "dark" ? "moon" : "sun";
+  const themeLabel =
+    themePref === "system" ? t("System") : themePref === "dark" ? t("Dark") : t("Light");
+  const langLabel = localePref === "auto" ? t("Auto") : locale === "zh" ? "中文" : "EN";
 
   const submit = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -105,9 +125,19 @@ function TokenGate({ onSuccess }: { onSuccess: () => void }) {
 
   return (
     <div class="gate-wrap">
+      <div class="gate-tools">
+        <button type="button" class="btn-ghost btn-xs" onClick={onCycleLocale} title={t("Language")}>
+          <Icon n="globe" s={13} />
+          <span>{langLabel}</span>
+        </button>
+        <button type="button" class="btn-ghost btn-xs" onClick={onCycleTheme} title={themeLabel}>
+          <Icon n={themeIcon} s={13} />
+          <span>{themeLabel}</span>
+        </button>
+      </div>
       <form class="gate-card" onSubmit={submit}>
         <div class="brand">
-          <BrandMark size={26} />
+          <BrandMark size={24} />
           <span class="brand-name">MyGo</span>
           <span class="brand-tag">HARNESS</span>
         </div>
@@ -162,9 +192,10 @@ function TopBar({
   sidebarCollapsed,
   activeTab,
   itemCount,
+  hasHiddenError,
+  onReopenError,
   onSelectTab,
   onOpenSidebar,
-  onOpenSettings,
   onPatchSession,
   onForkSession,
   onDeleteBranch,
@@ -176,9 +207,10 @@ function TopBar({
   sidebarCollapsed: boolean;
   activeTab: MainTab;
   itemCount: number;
+  hasHiddenError: boolean;
+  onReopenError: () => void;
   onSelectTab: (tab: MainTab) => void;
   onOpenSidebar: () => void;
-  onOpenSettings: () => void;
   onPatchSession: (
     sid: string,
     patch: Partial<Pick<SessionInfo, "title" | "model_id" | "reasoning_effort" | "active_head">>
@@ -188,12 +220,15 @@ function TopBar({
 }) {
   const { locale, t } = useI18n();
   const [title, setTitle] = useState(session?.title || "");
+  const [editingTitle, setEditingTitle] = useState(false);
   const [branchMenuOpen, setBranchMenuOpen] = useState(false);
   const [confirmDeleteHead, setConfirmDeleteHead] = useState<string | null>(null);
   const branchMenuRef = useRef<HTMLDivElement>(null);
+  const titleInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setTitle(session?.title || "");
+    setEditingTitle(false);
   }, [session?.id, session?.title]);
 
   const branches = session?.branches ?? [];
@@ -233,13 +268,28 @@ function TopBar({
 
   const isBusy = session.status === "running" || session.status === "pausing";
 
+  const startEditTitle = () => {
+    setTitle(session.title || "");
+    setEditingTitle(true);
+    requestAnimationFrame(() => {
+      titleInputRef.current?.focus();
+      titleInputRef.current?.select();
+    });
+  };
+
   const commitTitle = () => {
+    setEditingTitle(false);
     const next = title.trim();
     if (next !== session.title) {
       onPatchSession(session.id, { title: next });
     } else {
       setTitle(session.title);
     }
+  };
+
+  const cancelTitle = () => {
+    setEditingTitle(false);
+    setTitle(session.title || "");
   };
 
   return (
@@ -255,131 +305,165 @@ function TopBar({
           >
             <Icon n="sidebar" s={16} />
           </button>
-          <input
-            class="title-input"
-            placeholder={`${t("Session")} ${session.id}`}
-            value={title}
-            onInput={(e) => setTitle(e.currentTarget.value)}
-            onBlur={commitTitle}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.isComposing) e.currentTarget.blur();
-            }}
-          />
-          <span class={`pill pill-${session.status}`}>
-            {isBusy && <span class="pulse-dot" />}
-            {statusText(session.status, locale)}
-          </span>
-          {runnerNodeName && (
-            <span class="pill" title={t("Running on")}>@{runnerNodeName}</span>
+
+          {editingTitle ? (
+            <input
+              ref={titleInputRef}
+              class="title-input-edit"
+              placeholder={t("Untitled session")}
+              value={title}
+              onInput={(e) => setTitle(e.currentTarget.value)}
+              onBlur={commitTitle}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.isComposing) e.currentTarget.blur();
+                else if (e.key === "Escape") {
+                  e.preventDefault();
+                  cancelTitle();
+                }
+              }}
+            />
+          ) : (
+            <button
+              type="button"
+              class="title-display"
+              title={`${session.title || t("Untitled session")} · ${t("Rename session")}`}
+              onClick={startEditTitle}
+            >
+              <span class={`truncate ${!session.title ? "muted" : ""}`}>
+                {session.title || t("Untitled session")}
+              </span>
+              <Icon n="pencil" s={12} cls="title-edit-icon" />
+            </button>
           )}
-          {branches.length > 1 && (
-            <div class="branch-menu-wrap" ref={branchMenuRef}>
-              <button
-                type="button"
-                class="branch-trigger"
-                title={t("Branches")}
-                aria-label={t("Branches")}
-                aria-expanded={branchMenuOpen}
-                onClick={() => {
-                  setBranchMenuOpen((open) => !open);
-                  setConfirmDeleteHead(null);
-                }}
-              >
-                <Icon n="gitBranch" s={13} />
-                <span>{branches.length} {t("branches")}</span>
-                <Icon n="chevron" s={12} />
-              </button>
-              {branchMenuOpen && (
-                <div class="branch-popover" role="dialog" aria-label={t("Branches")}>
-                  <div class="branch-popover-head">
-                    <span>{t("Branch")}</span>
-                    <span class="mono">{branches.length}</span>
-                  </div>
-                  {branches.map((b, idx) => {
-                    const isActive = b.head_id === session.active_head;
-                    const confirming = confirmDeleteHead === b.head_id;
-                    const nodeLabel = nodeNameById?.get(b.origin_node_id) || b.origin_node_id.slice(0, 8);
-                    return (
-                      <div key={b.head_id} class={`branch-row ${isActive ? "is-active" : ""}`}>
-                        <div class="branch-row-meta">
-                          <span class="branch-row-label" title={b.head_id}>
-                            {`#${idx + 1} · ${b.depth} · ${nodeLabel} (${b.head_id.slice(0, 10)})`}
-                          </span>
-                          {isActive && <span class="pill pill-running">{t("Active")}</span>}
-                        </div>
-                        <div class="branch-row-actions">
-                          {!isActive && (
-                            <button
-                              type="button"
-                              class="btn-ghost btn-xs"
-                              disabled={isBusy}
-                              onClick={() => {
-                                setBranchMenuOpen(false);
-                                setConfirmDeleteHead(null);
-                                onPatchSession(session.id, { active_head: b.head_id });
-                              }}
-                            >
-                              {t("Switch")}
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            class="btn-ghost btn-xs"
-                            title={t("Fork from here")}
-                            onClick={() => {
-                              setBranchMenuOpen(false);
-                              setConfirmDeleteHead(null);
-                              onForkSession(session.id, { from_head: b.head_id });
-                            }}
-                          >
-                            {t("Fork")}
-                          </button>
-                          {!isActive && (
-                            confirming ? (
-                              <>
-                                <button
-                                  type="button"
-                                  class="btn-danger btn-xs"
+
+          <div class="topbar-meta">
+            <span class={`pill pill-${session.status}`}>
+              {isBusy && <span class="pulse-dot" />}
+              {statusText(session.status, locale)}
+            </span>
+            {runnerNodeName && (
+              <span class="pill hide-mobile" title={t("Running on")}>@{runnerNodeName}</span>
+            )}
+            {branches.length > 1 && (
+              <div class="branch-menu-wrap" ref={branchMenuRef}>
+                <button
+                  type="button"
+                  class="branch-trigger"
+                  title={t("Branches")}
+                  aria-label={t("Branches")}
+                  aria-expanded={branchMenuOpen}
+                  onClick={() => {
+                    setBranchMenuOpen((open) => !open);
+                    setConfirmDeleteHead(null);
+                  }}
+                >
+                  <Icon n="gitBranch" s={13} />
+                  <span>
+                    {branches.length}
+                    <span class="branch-label-text"> {t("branches")}</span>
+                  </span>
+                  <Icon n="chevronDown" s={12} cls={`chev-flip ${branchMenuOpen ? "open" : ""}`} />
+                </button>
+                {branchMenuOpen && (
+                  <div class="branch-popover" role="dialog" aria-label={t("Branches")}>
+                    <div class="branch-popover-head">
+                      <span>{t("Branch")}</span>
+                      <span class="mono">{branches.length}</span>
+                    </div>
+                    {branches.map((b, idx) => {
+                      const isActive = b.head_id === session.active_head;
+                      const confirming = confirmDeleteHead === b.head_id;
+                      const nodeLabel = nodeNameById?.get(b.origin_node_id) || b.origin_node_id.slice(0, 8);
+                      return (
+                        <div key={b.head_id} class={`branch-row ${isActive ? "is-active" : ""}`}>
+                          <div class="branch-row-meta">
+                            <div class="branch-row-primary">
+                              <strong>#{idx + 1}</strong>
+                              <span class="truncate">
+                                {b.depth} {t("items")} · @{nodeLabel}
+                              </span>
+                              {isActive && <span class="pill pill-running">{t("Active")}</span>}
+                            </div>
+                            <span class="branch-row-sub mono truncate" title={b.head_id}>
+                              {b.head_id.slice(0, 14)}
+                            </span>
+                          </div>
+                          <div class="branch-row-actions">
+                            {!isActive && !confirming && (
+                              <button
+                                type="button"
+                                class="btn-ghost btn-xs"
+                                disabled={isBusy}
+                                onClick={() => {
+                                  setBranchMenuOpen(false);
+                                  setConfirmDeleteHead(null);
+                                  onPatchSession(session.id, { active_head: b.head_id });
+                                }}
+                              >
+                                {t("Switch")}
+                              </button>
+                            )}
+                            {!confirming && (
+                              <button
+                                type="button"
+                                class="btn-ghost btn-xs"
+                                title={t("Fork from here")}
+                                onClick={() => {
+                                  setBranchMenuOpen(false);
+                                  setConfirmDeleteHead(null);
+                                  onForkSession(session.id, { from_head: b.head_id });
+                                }}
+                              >
+                                {t("Fork")}
+                              </button>
+                            )}
+                            {!isActive && (
+                              confirming ? (
+                                <InlineConfirm
+                                  confirmLabel={t("Delete")}
+                                  cancelLabel={t("Cancel")}
                                   disabled={isBusy}
-                                  onClick={() => {
+                                  onConfirm={() => {
                                     setConfirmDeleteHead(null);
                                     onDeleteBranch(session.id, b.head_id);
                                   }}
-                                >
-                                  {t("Confirm?")}
-                                </button>
+                                  onCancel={() => setConfirmDeleteHead(null)}
+                                />
+                              ) : (
                                 <button
                                   type="button"
-                                  class="btn-ghost btn-xs"
-                                  onClick={() => setConfirmDeleteHead(null)}
+                                  class="btn-icon btn-xs"
+                                  title={t("Delete branch")}
+                                  aria-label={t("Delete branch")}
+                                  disabled={isBusy}
+                                  onClick={() => setConfirmDeleteHead(b.head_id)}
                                 >
-                                  {t("Cancel")}
+                                  <Icon n="trash" s={12} />
                                 </button>
-                              </>
-                            ) : (
-                              <button
-                                type="button"
-                                class="btn-icon"
-                                title={t("Delete branch")}
-                                aria-label={t("Delete branch")}
-                                disabled={isBusy}
-                                onClick={() => setConfirmDeleteHead(b.head_id)}
-                              >
-                                <Icon n="trash" s={12} />
-                              </button>
-                            )
-                          )}
+                              )
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
-          {sseStatus === "reconnecting" && (
-            <span class="pill pill-paused">{t("reconnecting")}</span>
-          )}
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+            {hasHiddenError && (
+              <button
+                type="button"
+                class="pill pill-error err-reopen-pill"
+                onClick={onReopenError}
+              >
+                <Icon n="alert" s={11} />
+                <span>{t("Show error")}</span>
+              </button>
+            )}
+            {sseStatus === "reconnecting" && (
+              <span class="pill pill-paused">{t("reconnecting")}</span>
+            )}
+          </div>
         </div>
 
         <div class="topbar-right">
@@ -391,15 +475,6 @@ function TopBar({
             onClick={() => onForkSession(session.id)}
           >
             <Icon n="gitBranch" s={15} />
-          </button>
-          <button
-            type="button"
-            class="btn-icon"
-            title={t("Settings")}
-            aria-label={t("Settings")}
-            onClick={onOpenSettings}
-          >
-            <Icon n="settings" />
           </button>
         </div>
       </div>
@@ -492,7 +567,30 @@ function App() {
   const [callsById, setCallsById] = useState<Map<string, LlmCallInfo>>(() => new Map());
   const [contextRefreshNonce, setContextRefreshNonce] = useState(0);
   const [sseStatus, setSseStatus] = useState<SseStatus>("open");
+  const [globalSseStatus, setGlobalSseStatus] = useState<SseStatus>("open");
   const [bannerErr, setBannerErr] = useState("");
+  const [dismissedErrKey, setDismissedErrKey] = useState("");
+  const [errExpanded, setErrExpanded] = useState(false);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastSeqRef = useRef(0);
+  const toastTimersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
+
+  const showToast = (text: string, tone: ToastItem["tone"] = "default") => {
+    const id = ++toastSeqRef.current;
+    setToasts((prev) => [...prev.slice(-2), { id, text, tone }]);
+    const timer = setTimeout(() => {
+      toastTimersRef.current.delete(id);
+      setToasts((prev) => prev.filter((x) => x.id !== id));
+    }, 2600);
+    toastTimersRef.current.set(id, timer);
+  };
+
+  useEffect(() => {
+    return () => {
+      for (const timer of toastTimersRef.current.values()) clearTimeout(timer);
+      toastTimersRef.current.clear();
+    };
+  }, []);
 
   const [composers, setComposers] = useState<Record<string, ComposerDraft>>({});
   const [uploadingBySid, setUploadingBySid] = useState<Record<string, number>>({});
@@ -563,6 +661,10 @@ function App() {
     setThemePrefState((cur) => (cur === "system" ? "light" : cur === "light" ? "dark" : "system"));
   };
 
+  const cycleLocale = () => {
+    setLocalePrefState((cur) => (cur === "auto" ? "zh" : cur === "zh" ? "en" : "auto"));
+  };
+
   const toggleSidebarCollapse = () => {
     setSidebarCollapsed((prev) => {
       const next = !prev;
@@ -574,10 +676,14 @@ function App() {
     });
   };
 
+  const createSessionRef = useRef<() => void>(() => {});
+
   useEffect(() => {
     if (!authed) return;
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      const mod = e.metaKey || e.ctrlKey;
+      const key = e.key.toLowerCase();
+      if (mod && key === "k") {
         e.preventDefault();
         if (settingsState.open) return;
         setSidebarCollapsed(false);
@@ -590,6 +696,17 @@ function App() {
           searchInputRef.current?.focus();
           searchInputRef.current?.select();
         });
+      } else if (mod && e.key === ",") {
+        e.preventDefault();
+        setSettingsState((prev) =>
+          prev.open ? { ...prev, open: false } : { open: true, tab: prev.tab || "models", sessionFilter: "" }
+        );
+      } else if (mod && e.key === "\\") {
+        e.preventDefault();
+        toggleSidebarCollapse();
+      } else if (e.altKey && !mod && key === "n" && !settingsState.open) {
+        e.preventDefault();
+        createSessionRef.current();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -602,6 +719,23 @@ function App() {
       setClusterStatus(status);
     } catch {}
   };
+
+  useEffect(() => {
+    if (!authed) return;
+    const onFocus = () => {
+      if (document.visibilityState === "visible") void refreshClusterBadge();
+    };
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") void refreshClusterBadge();
+    }, 20_000);
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onFocus);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onFocus);
+    };
+  }, [authed]);
 
   useEffect(() => {
     setUnauthorizedHandler(() => setAuthed(false));
@@ -696,6 +830,7 @@ function App() {
     const ctrl = new AbortController();
     connectSse("/events", {
       signal: ctrl.signal,
+      onStatus: setGlobalSseStatus,
       onEvent: (name, data) => {
         if (name === "ready" || name === "resync") {
           void sync.sync();
@@ -1153,6 +1288,9 @@ function App() {
       setBannerErr(errorMessage(e));
     }
   };
+  createSessionRef.current = () => {
+    void createSession();
+  };
 
   const deleteSession = async (sid: string) => {
     setBannerErr("");
@@ -1208,7 +1346,10 @@ function App() {
       const added = globalSyncRef.current
         ? globalSyncRef.current.onLocalCreated(created)
         : (setSessions((prev) => applySessionEvent(prev, "session.created", created)), true);
-      if (added) setActiveId(created.id);
+      if (added) {
+        setActiveId(created.id);
+        showToast(t("Forked into new session"), "ok");
+      }
     } catch (e) {
       setBannerErr(errorMessage(e));
     }
@@ -1223,6 +1364,7 @@ function App() {
       });
       if (globalSyncRef.current) globalSyncRef.current.onLocalPatch(updated, baseVersion);
       else setSessions((prev) => applyLocalPatch(prev, updated));
+      showToast(t("Branch deleted"));
     } catch (e) {
       setBannerErr(errorMessage(e));
     }
@@ -1401,19 +1543,63 @@ function App() {
     setSettingsState({ open: true, tab, sessionFilter: sid });
 
   const activeModel = activeSession?.model_id ? modelsById.get(activeSession.model_id) : undefined;
+  const availableModelsCount = useMemo(
+    () => models.filter((m) => !m.archived_at && !m.provider_archived_at).length,
+    [models]
+  );
+
   const withdrawMsg = (mid: string) => {
     if (!activeSession) return;
-    void apiFetch(`/sessions/${activeSession.id}/messages/${mid}`, { method: "DELETE" }).catch((e) =>
-      setBannerErr(errorMessage(e))
-    );
+    void apiFetch(`/sessions/${activeSession.id}/messages/${mid}`, { method: "DELETE" })
+      .then(() => showToast(t("Message withdrawn")))
+      .catch((e) => setBannerErr(errorMessage(e)));
   };
+
+  const sessionErrKey =
+    activeSession && activeSession.last_error
+      ? `${activeSession.id}:${activeSession.last_error}`
+      : "";
+  const sessionErrVisible = Boolean(sessionErrKey && dismissedErrKey !== sessionErrKey);
+  const effectiveBannerErr = bannerErr || (sessionErrVisible ? activeSession?.last_error || "" : "");
+  const parsedErr = useMemo(
+    () => (effectiveBannerErr ? parseErrorSummary(effectiveBannerErr) : null),
+    [effectiveBannerErr]
+  );
+
+  useEffect(() => {
+    setErrExpanded(false);
+  }, [activeSession?.id, effectiveBannerErr]);
+
+  const activeIsBusy =
+    activeSession?.status === "running" || activeSession?.status === "pausing";
+  const isChatEmpty =
+    Boolean(activeSession) &&
+    items.length === 0 &&
+    !draft &&
+    !activeIsBusy &&
+    !hasMore &&
+    !loadingMore &&
+    !retryNotice;
+
+  const activeRunNodeName = useMemo(() => {
+    if (!activeSession) return null;
+    const chosenId = activeSession.runner_node_id || runNodeBySid[activeSession.id];
+    if (chosenId) return nodeNameById.get(chosenId) || chosenId.slice(0, 8);
+    return clusterStatus?.self.name || null;
+  }, [activeSession, runNodeBySid, nodeNameById, clusterStatus]);
 
   return (
     <I18nContext.Provider value={locale}>
       {authed === null ? (
         <div class="gate-wrap"><div class="muted">{t("Connecting…")}</div></div>
       ) : !authed ? (
-        <TokenGate onSuccess={() => setAuthed(true)} />
+        <TokenGate
+          themePref={themePref}
+          localePref={localePref}
+          onCycleTheme={cycleTheme}
+          onCycleLocale={cycleLocale}
+          onSuccess={() => setAuthed(true)}
+        />
       ) : (
         <div class="layout">
           <Sidebar
@@ -1422,6 +1608,8 @@ function App() {
             open={sidebarOpen}
             collapsed={sidebarCollapsed}
             searchOpen={searchOpen}
+            clusterStatus={clusterStatus}
+            globalSseStatus={globalSseStatus}
             nodeNameById={nodeNameById}
             themePref={themePref}
             searchInputRef={searchInputRef}
@@ -1450,52 +1638,83 @@ function App() {
                   sidebarCollapsed={sidebarCollapsed}
                   activeTab={activeTab}
                   itemCount={items.length}
+                  hasHiddenError={Boolean(sessionErrKey && !sessionErrVisible && !bannerErr)}
+                  onReopenError={() => setDismissedErrKey("")}
                   onSelectTab={setActiveTab}
                   onOpenSidebar={openSidebar}
-                  onOpenSettings={() => openSettings("models")}
                   onPatchSession={patchSession}
                   onForkSession={(sid, opts) => void forkSession(sid, opts)}
                   onDeleteBranch={(sid, headId) => void deleteBranch(sid, headId)}
                 />
-                {(bannerErr || activeSession.last_error) && (
-                  <div class="status-banner">
-                    <div class="row gap-1">
-                      <Icon n="alert" />
-                      <span>{bannerErr || activeSession.last_error}</span>
-                    </div>
-                    <div class="row gap-1">
-                      {activeSession.status === "paused" && activeSession.last_error && !bannerErr && (
+                {effectiveBannerErr && parsedErr && (
+                  <div class="status-banner" role="alert">
+                    <div class="status-banner-row">
+                      <div class="status-banner-main">
+                        <Icon n="alert" s={14} />
+                        <span class="status-banner-summary" title={effectiveBannerErr}>
+                          {parsedErr.summary}
+                        </span>
+                      </div>
+                      <div class="status-banner-actions">
+                        {parsedErr.hasDetail && (
+                          <button
+                            type="button"
+                            class="btn-ghost btn-xs"
+                            onClick={() => setErrExpanded((v) => !v)}
+                          >
+                            {errExpanded ? t("Hide details") : t("Details")}
+                          </button>
+                        )}
                         <button
                           type="button"
                           class="btn-ghost btn-xs"
                           onClick={() => {
-                            const targetNode = runNodeBySidRef.current[activeSession.id];
-                            void apiFetch(`/sessions/${activeSession.id}/run`, {
-                              method: "PUT",
-                              ...(targetNode ? { body: { node: targetNode } } : {}),
-                            }).catch((e) => setBannerErr(errorMessage(e)));
+                            void copyText(effectiveBannerErr).then((ok) => {
+                              if (ok) showToast(t("Copied error"), "ok");
+                            });
                           }}
                         >
-                          <Icon n="play" s={11} />
-                          <span>{t("Resume")}</span>
+                          <Icon n="copy" s={11} />
+                          <span>{t("Copy")}</span>
                         </button>
-                      )}
-                      {bannerErr && (
+                        {activeSession.status === "paused" && activeSession.last_error && !bannerErr && (
+                          <button
+                            type="button"
+                            class="btn-primary btn-xs"
+                            onClick={() => {
+                              const targetNode = runNodeBySidRef.current[activeSession.id];
+                              void apiFetch(`/sessions/${activeSession.id}/run`, {
+                                method: "PUT",
+                                ...(targetNode ? { body: { node: targetNode } } : {}),
+                              }).catch((e) => setBannerErr(errorMessage(e)));
+                            }}
+                          >
+                            <Icon n="play" s={11} />
+                            <span>{t("Resume")}</span>
+                          </button>
+                        )}
                         <button
                           type="button"
-                          class="btn-icon"
+                          class="btn-icon btn-xs"
                           aria-label={t("Dismiss")}
-                          onClick={() => setBannerErr("")}
+                          title={t("Dismiss")}
+                          onClick={() => {
+                            if (bannerErr) setBannerErr("");
+                            else if (sessionErrKey) setDismissedErrKey(sessionErrKey);
+                          }}
                         >
-                          <Icon n="x" s={14} />
+                          <Icon n="x" s={13} />
                         </button>
-                      )}
+                      </div>
                     </div>
+                    {errExpanded && (
+                      <pre class="status-banner-detail">{effectiveBannerErr}</pre>
+                    )}
                   </div>
                 )}
 
                 {activeTab === "chat" && (
-                  <>
+                  <div class={`chat-stage ${isChatEmpty ? "is-empty" : ""}`}>
                     <Timeline
                       session={activeSession}
                       items={items}
@@ -1505,8 +1724,9 @@ function App() {
                       draft={draft}
                       retryNotice={retryNotice}
                       callsById={callsById}
-                      modelLabel={activeModel?.model_key ?? null}
+                      activeModel={activeModel}
                       effortLabel={activeSession.reasoning_effort}
+                      runNodeName={activeRunNodeName}
                       onLoadMore={loadMore}
                       onWithdraw={withdrawMsg}
                       onOpenSettings={() => openSettings("models")}
@@ -1543,8 +1763,9 @@ function App() {
                       }
                       onPatchSession={patchSession}
                       onOpenUsage={(sid) => openSettings("usage", String(sid))}
+                      onOpenModels={() => openSettings("models")}
                     />
-                  </>
+                  </div>
                 )}
 
                 {activeTab === "trace" && (
@@ -1583,24 +1804,41 @@ function App() {
                 </button>
                 <div class="welcome-card">
                   <div class="brand">
-                    <BrandMark size={28} />
+                    <BrandMark size={26} />
                     <span class="brand-name">MyGo</span>
                     <span class="brand-tag">HARNESS</span>
                   </div>
-                  <p class="muted">{t("Select a session from the sidebar or create a new one.")}</p>
-                  {models.filter((m) => !m.archived_at && !m.provider_archived_at).length === 0 && (
-                    <p class="muted small">{t("No available models configured yet — open Settings to add a provider and model.")}</p>
+                  {availableModelsCount === 0 ? (
+                    <>
+                      <p class="muted">
+                        {t("No available models configured yet — open Settings to add a provider and model.")}
+                      </p>
+                      <div class="row gap-1">
+                        <button
+                          type="button"
+                          class="btn-primary"
+                          onClick={() => openSettings("models")}
+                        >
+                          <Icon n="sliders" s={14} />
+                          <span>{t("Configure first model")}</span>
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <p class="muted">{t("Select a session from the sidebar or create a new one.")}</p>
+                      <div class="row gap-1">
+                        <button type="button" class="btn-primary" onClick={createSession}>
+                          <Icon n="plus" s={14} />
+                          <span>{t("New Session")}</span>
+                        </button>
+                        <button type="button" class="btn-ghost" onClick={() => openSettings("models")}>
+                          <Icon n="settings" s={14} />
+                          <span>{t("Settings")}</span>
+                        </button>
+                      </div>
+                    </>
                   )}
-                  <div class="row gap-2">
-                    <button type="button" class="btn-primary" onClick={createSession}>
-                      <Icon n="plus" />
-                      <span>{t("New Session")}</span>
-                    </button>
-                    <button type="button" class="btn-ghost" onClick={() => openSettings("models")}>
-                      <Icon n="settings" />
-                      <span>{t("Settings")}</span>
-                    </button>
-                  </div>
                 </div>
               </div>
             )}
@@ -1624,6 +1862,7 @@ function App() {
                 void loadCatalog().catch(() => {});
                 void globalSyncRef.current?.sync();
               }}
+              onToast={showToast}
               onSignOut={() => {
                 setToken("");
                 setSettingsState({ open: false, tab: "models", sessionFilter: "" });
@@ -1632,6 +1871,7 @@ function App() {
               onClose={() => setSettingsState((s) => ({ ...s, open: false }))}
             />
           )}
+          <ToastHost toasts={toasts} />
         </div>
       )}
     </I18nContext.Provider>

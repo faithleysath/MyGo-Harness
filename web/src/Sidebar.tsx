@@ -1,10 +1,11 @@
 import type { RefObject } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useState } from "preact/hooks";
 import { formatAbsTime } from "./api.ts";
 import { dateGroupLabelLoc, formatRelTimeLoc, statusText, useI18n } from "./i18n.ts";
 import { BrandMark, Icon } from "./Icons.tsx";
 import type { SettingsTabId } from "./Settings.tsx";
-import type { SessionInfo, ThemePref } from "./types.ts";
+import type { ClusterStatus, SessionInfo, SseStatus, ThemePref } from "./types.ts";
+import { InlineConfirm } from "./ui.tsx";
 
 export interface SidebarProps {
   sessions: SessionInfo[];
@@ -12,6 +13,8 @@ export interface SidebarProps {
   open: boolean;
   collapsed: boolean;
   searchOpen: boolean;
+  clusterStatus: ClusterStatus | null;
+  globalSseStatus: SseStatus;
   nodeNameById?: Map<string, string>;
   themePref: ThemePref;
   searchInputRef: RefObject<HTMLInputElement | null>;
@@ -31,6 +34,8 @@ export function Sidebar({
   open,
   collapsed,
   searchOpen,
+  clusterStatus,
+  globalSseStatus,
   nodeNameById,
   themePref,
   searchInputRef,
@@ -47,12 +52,6 @@ export function Sidebar({
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
 
-  useEffect(() => {
-    if (confirmId == null) return;
-    const tmr = setTimeout(() => setConfirmId(null), 3000);
-    return () => clearTimeout(tmr);
-  }, [confirmId]);
-
   const sorted = [...sessions].sort(
     (a, b) => (b.updated_at || 0) - (a.updated_at || 0) || (b.id > a.id ? 1 : b.id < a.id ? -1 : 0)
   );
@@ -60,7 +59,7 @@ export function Sidebar({
   const q = query.trim().toLowerCase();
   const filtered = q
     ? sorted.filter((s) => {
-        const title = (s.title || `${t("Session")} ${s.id}`).toLowerCase();
+        const title = (s.title || t("Untitled session")).toLowerCase();
         return title.includes(q) || s.id.toLowerCase().includes(q);
       })
     : sorted;
@@ -73,13 +72,20 @@ export function Sidebar({
     themePref === "system" ? t("System") : themePref === "dark" ? t("Dark") : t("Light");
   const themeIcon = themePref === "system" ? "monitor" : themePref === "dark" ? "moon" : "sun";
 
+  const selfId = clusterStatus?.self.node_id;
+  const totalNodes = clusterStatus ? 1 + clusterStatus.peers.length : 0;
+  const onlineNodes = clusterStatus
+    ? 1 + clusterStatus.peers.filter((p) => p.online).length
+    : 0;
+  const isReconnecting = globalSseStatus === "reconnecting";
+
   return (
     <>
       {open && <div class="backdrop" onClick={onClose} />}
       <aside class={`sidebar ${open ? "open" : ""} ${collapsed ? "collapsed" : ""}`}>
         <div class="sidebar-head">
           <div class="brand">
-            <BrandMark size={22} />
+            <BrandMark size={20} />
             <span class="brand-name">MyGo</span>
             <span class="brand-tag">HARNESS</span>
           </div>
@@ -87,7 +93,7 @@ export function Sidebar({
             <button
               type="button"
               class="btn-icon desktop-only"
-              title={t("Collapse sidebar")}
+              title={`${t("Collapse sidebar")} (⌘\\)`}
               aria-label={t("Collapse sidebar")}
               onClick={onToggleCollapse}
             >
@@ -109,67 +115,37 @@ export function Sidebar({
           <button
             type="button"
             class="new-session-btn"
+            title={`${t("New Session")} (Alt+N)`}
             onClick={() => {
               onCreate();
               onClose();
             }}
           >
-            <Icon n="plus" />
-            <span>{t("New Session")}</span>
+            <span class="row gap-1">
+              <Icon n="plus" s={14} />
+              <span>{t("New Session")}</span>
+            </span>
           </button>
-
-          <nav class="sidebar-nav">
-            <button type="button" class="nav-item" onClick={() => { onOpenSettingsTab("models"); onClose(); }}>
-              <Icon n="sliders" />
-              <span>{t("Models & Providers")}</span>
-            </button>
-            <button type="button" class="nav-item" onClick={() => { onOpenSettingsTab("mcp"); onClose(); }}>
-              <Icon n="plug" />
-              <span>{t("MCP Servers")}</span>
-            </button>
-            <button type="button" class="nav-item" onClick={() => { onOpenSettingsTab("cluster"); onClose(); }}>
-              <Icon n="globe" />
-              <span>{t("Cluster")}</span>
-            </button>
-            <button type="button" class="nav-item" onClick={() => { onOpenSettingsTab("usage"); onClose(); }}>
-              <Icon n="chart" />
-              <span>{t("Usage & Cost")}</span>
-            </button>
-          </nav>
         </div>
 
         <div class="sessions-head">
           <span class="sessions-label">{t("Sessions")}</span>
-          <div class="row gap-1">
-            {sessions.length > 0 && (
-              <button
-                type="button"
-                class={`btn-icon btn-xs ${searchOpen || query ? "active-icon" : ""}`}
-                title={t("Search sessions")}
-                aria-label={t("Search sessions")}
-                onClick={() => {
-                  const next = !(searchOpen || Boolean(query));
-                  onSetSearchOpen(next);
-                  if (!next) setQuery("");
-                  else requestAnimationFrame(() => searchInputRef.current?.focus());
-                }}
-              >
-                <Icon n="search" s={13} />
-              </button>
-            )}
+          {sessions.length > 0 && (
             <button
               type="button"
-              class="btn-icon btn-xs"
-              title={t("New Session")}
-              aria-label={t("New Session")}
+              class={`btn-icon btn-xs ${searchOpen || query ? "active-icon" : ""}`}
+              title={`${t("Search sessions")} (⌘K)`}
+              aria-label={t("Search sessions")}
               onClick={() => {
-                onCreate();
-                onClose();
+                const next = !(searchOpen || Boolean(query));
+                onSetSearchOpen(next);
+                if (!next) setQuery("");
+                else requestAnimationFrame(() => searchInputRef.current?.focus());
               }}
             >
-              <Icon n="plus" s={13} />
+              <Icon n="search" s={13} />
             </button>
-          </div>
+          )}
         </div>
 
         {(searchOpen || query) && sessions.length > 0 && (
@@ -214,8 +190,9 @@ export function Sidebar({
             const busy = s.status === "running" || s.status === "pausing";
             const occupied = busy || Boolean(s.runner_node_id);
             const runnerName = s.runner_node_id
-              ? nodeNameById?.get(s.runner_node_id) || s.runner_node_id
+              ? nodeNameById?.get(s.runner_node_id) || s.runner_node_id.slice(0, 8)
               : "";
+            const isRemoteRunner = Boolean(runnerName && s.runner_node_id !== selfId);
             const dotClass =
               s.status === "paused" && s.last_error ? "dot-error" : `dot-${s.status}`;
             const confirming = confirmId === s.id;
@@ -225,41 +202,68 @@ export function Sidebar({
             const baseStatus = runnerName
               ? `${statusText(s.status, locale)} @${runnerName}`
               : statusText(s.status, locale);
-            const tip = s.last_error ? `${baseStatus}: ${s.last_error}` : baseStatus;
+            const tip = s.last_error
+              ? `${baseStatus}: ${s.last_error}`
+              : `${baseStatus} · ${s.id}`;
+            const displayTitle = s.title || t("Untitled session");
 
             return (
               <div key={s.id}>
                 {showGroup && <div class="session-group-label">{group}</div>}
-                <div
-                  class={`session-item ${active ? "active" : ""}`}
-                  onClick={() => {
-                    onSelect(s.id);
-                    onClose();
-                  }}
-                >
-                  <span class={`status-dot ${dotClass}`} title={tip} />
-                  <span class="session-title">{s.title || `${t("Session")} ${s.id}`}</span>
-                  <span class="session-time" title={formatAbsTime(s.updated_at)}>
-                    {formatRelTimeLoc(s.updated_at, locale)}
-                  </span>
+                <div class={`session-item ${active ? "active" : ""}`}>
+                  <button
+                    type="button"
+                    class="session-item-btn"
+                    title={tip}
+                    aria-current={active ? "page" : undefined}
+                    onClick={() => {
+                      setConfirmId(null);
+                      onSelect(s.id);
+                      onClose();
+                    }}
+                  >
+                    <span class={`status-dot ${dotClass}`} aria-hidden="true" />
+                    <span class={`session-title ${!s.title ? "muted" : ""}`}>
+                      {displayTitle}
+                    </span>
+                    {isRemoteRunner ? (
+                      <span class="session-runner truncate mono" title={`@${runnerName}`}>
+                        @{runnerName}
+                      </span>
+                    ) : (
+                      <span class="session-time" title={formatAbsTime(s.updated_at)}>
+                        {formatRelTimeLoc(s.updated_at, locale)}
+                      </span>
+                    )}
+                  </button>
+
                   {!occupied && (
-                    <button
-                      type="button"
-                      class={`session-del ${confirming ? "confirm" : ""}`}
-                      title={confirming ? t("Click again to delete") : t("Delete session")}
-                      aria-label={confirming ? t("Click again to delete") : t("Delete session")}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (confirming) {
-                          setConfirmId(null);
-                          onDelete(s.id);
-                        } else {
-                          setConfirmId(s.id);
-                        }
-                      }}
-                    >
-                      {confirming ? t("Delete?") : <Icon n="trash" s={13} />}
-                    </button>
+                    <div class={`session-del-wrap ${confirming ? "is-confirm" : ""}`}>
+                      {confirming ? (
+                        <InlineConfirm
+                          confirmLabel={t("Delete")}
+                          cancelLabel={t("Cancel")}
+                          onConfirm={() => {
+                            setConfirmId(null);
+                            onDelete(s.id);
+                          }}
+                          onCancel={() => setConfirmId(null)}
+                        />
+                      ) : (
+                        <button
+                          type="button"
+                          class="session-del"
+                          title={t("Delete session")}
+                          aria-label={t("Delete session")}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmId(s.id);
+                          }}
+                        >
+                          <Icon n="trash" s={13} />
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               </div>
@@ -267,12 +271,49 @@ export function Sidebar({
           })}
         </div>
 
+        <button
+          type="button"
+          class={`sidebar-health ${isReconnecting ? "is-warn" : ""}`}
+          title={t("Cluster & Sync")}
+          onClick={() => {
+            onOpenSettingsTab("cluster");
+            onClose();
+          }}
+        >
+          <span class="row gap-1 truncate" style="min-width:0">
+            <span
+              class={`status-dot ${isReconnecting ? "dot-pausing" : "dot-online"}`}
+              aria-hidden="true"
+            />
+            <span class="truncate">
+              {isReconnecting
+                ? t("Daemon reconnecting…")
+                : clusterStatus?.self.name || "MyGo"}
+            </span>
+          </span>
+          {!isReconnecting && clusterStatus && (
+            <span class="mono" style="flex-shrink:0">
+              {totalNodes > 1
+                ? `${onlineNodes}/${totalNodes} ${t("nodes online")}`
+                : t("Local node")}
+            </span>
+          )}
+        </button>
+
         <div class="sidebar-foot">
           <button type="button" class="foot-btn" title={themeLabel} onClick={onCycleTheme}>
             <Icon n={themeIcon} s={14} />
             <span>{themeLabel}</span>
           </button>
-          <button type="button" class="foot-btn" onClick={() => { onOpenSettingsTab("general"); onClose(); }}>
+          <button
+            type="button"
+            class="foot-btn"
+            title={`${t("Settings")} (⌘,)`}
+            onClick={() => {
+              onOpenSettingsTab("models");
+              onClose();
+            }}
+          >
             <Icon n="settings" s={14} />
             <span>{t("Settings")}</span>
           </button>

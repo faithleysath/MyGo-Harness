@@ -90,7 +90,7 @@ function InspectorShell({
   loading,
   hasMore,
   loadingMore,
-  leadingPill,
+  topMeter,
   extraControls,
   topBanner,
   tail,
@@ -104,7 +104,7 @@ function InspectorShell({
   loading?: boolean;
   hasMore: boolean;
   loadingMore: boolean;
-  leadingPill?: ComponentChildren;
+  topMeter?: ComponentChildren;
   extraControls?: ComponentChildren;
   topBanner?: ComponentChildren;
   tail?: ComponentChildren;
@@ -142,9 +142,9 @@ function InspectorShell({
   return (
     <div class="inspector-wrap">
       <div class="view-toolbar">
+        {topMeter}
         <div class="view-toolbar-inner">
           <div class="filter-pills">
-            {leadingPill}
             <button
               type="button"
               class={`filter-pill ${activeKind === "all" ? "active" : ""}`}
@@ -526,6 +526,7 @@ export function ContextView({
   const lastIn = summary?.last_input_tokens;
   const pct =
     lastIn != null && ctxLimit ? Math.min(100, Math.round((lastIn / ctxLimit) * 100)) : null;
+  const meterLevel = pct == null ? "" : pct >= 90 ? "danger" : pct >= 75 ? "warn" : "";
 
   return (
     <InspectorShell
@@ -536,12 +537,20 @@ export function ContextView({
       loading={loading}
       hasMore={hasMore}
       loadingMore={loadingMore}
-      leadingPill={
+      topMeter={
         lastIn != null ? (
-          <span class="ctx-chip mono">
-            {t("Context window")}: {formatTokens(lastIn)}
-            {ctxLimit ? ` / ${formatTokens(ctxLimit)} (${pct}%)` : " tok"}
-          </span>
+          <div class="ctx-meter-strip">
+            <span>{t("Context window")}</span>
+            {pct != null && (
+              <div class="ctx-meter-track" aria-hidden="true">
+                <div class={`ctx-meter-fill ${meterLevel}`} style={`width:${pct}%`} />
+              </div>
+            )}
+            <span class={`mono ctx-meter-val ${meterLevel}`}>
+              {formatTokens(lastIn)}
+              {ctxLimit ? ` / ${formatTokens(ctxLimit)} (${pct}%)` : " tok"}
+            </span>
+          </div>
         ) : undefined
       }
       extraControls={

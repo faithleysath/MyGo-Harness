@@ -1,5 +1,5 @@
 import type { TargetedClipboardEvent, TargetedDragEvent, TargetedKeyboardEvent } from "preact";
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { formatCost, formatTokens, totalCallTokens, totalInputTokens } from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
@@ -11,6 +11,8 @@ import type {
   ProviderInfo,
   SessionInfo,
 } from "./types.ts";
+import { MenuSelect } from "./ui.tsx";
+import type { MenuSelectOption } from "./ui.tsx";
 
 function formatRem(sec: number | null | undefined): string {
   if (sec == null) return "";
@@ -52,6 +54,7 @@ export interface ComposerProps {
     patch: Partial<Pick<SessionInfo, "model_id" | "reasoning_effort">>
   ) => void;
   onOpenUsage: (sid: string) => void;
+  onOpenModels?: () => void;
 }
 
 const RING_CIRCUMFERENCE = 2 * Math.PI * 5.5;
@@ -79,12 +82,14 @@ export function Composer({
   onKillTask,
   onPatchSession,
   onOpenUsage,
+  onOpenModels,
 }: ComposerProps) {
   const { t } = useI18n();
   const [dragging, setDragging] = useState(false);
   const dragDepthRef = useRef(0);
   const fileRef = useRef<HTMLInputElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
+  const tasksAnchorRef = useRef<HTMLDivElement>(null);
 
   const running = session.status === "running" || session.status === "pausing";
   const text = draft.text || "";
@@ -93,8 +98,14 @@ export function Composer({
   const hasPayload = Boolean(text.trim() || attachments.length > 0);
   const busy = uploading || sending;
 
-  const availableModels = models.filter((m) => !m.archived_at && !m.provider_archived_at);
-  const activeProviders = providers.filter((p) => !p.archived_at);
+  const availableModels = useMemo(
+    () => models.filter((m) => !m.archived_at && !m.provider_archived_at),
+    [models]
+  );
+  const activeProviders = useMemo(
+    () => providers.filter((p) => !p.archived_at),
+    [providers]
+  );
   const currentModel = models.find((m) => m.id === session.model_id);
   const efforts = currentModel?.reasoning_efforts || [];
   const ctxLimit = currentModel?.context_window_tokens;
@@ -112,12 +123,97 @@ export function Composer({
     setDragging(false);
   }, [session.id]);
 
+  useEffect(() => {
+    if (!tasksOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (tasksAnchorRef.current && !tasksAnchorRef.current.contains(e.target as Node)) {
+        onToggleTasksOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onToggleTasksOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [tasksOpen, onToggleTasksOpen]);
+
   useLayoutEffect(() => {
     const el = taRef.current;
     if (!el) return;
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
   }, [session.id, text]);
+
+  const nodeOptions = useMemo<MenuSelectOption[]>(
+    () =>
+      clusterNodes.map((n) => ({
+        value: n.isSelf ? "" : n.id,
+        label: n.isSelf ? `${t("This node")} (${n.name})` : n.name,
+        sublabel: !n.online ? t("Offline") : undefined,
+        dot: n.isSelf ? "self" : n.online ? "online" : "offline",
+        disabled: !n.online,
+      })),
+    [clusterNodes, t]
+  );
+
+  const selectedNodeValue = session.runner_node_id
+    ? session.runner_node_id === clusterNodes.find((n) => n.isSelf)?.id
+      ? ""
+      : session.runner_node_id
+    : runNode;
+  const nodeLocked = running || Boolean(session.runner_node_id);
+
+  const modelOptions = useMemo<MenuSelectOption[]>(() => {
+    const provById = new Map(activeProviders.map((p) => [p.id, p.name]));
+    const useGroups = activeProviders.length > 1;
+    const opts: MenuSelectOption[] = [];
+    if (useGroups) {
+      for (const p of activeProviders) {
+        for (const m of availableModels) {
+          if (m.provider_id !== p.id) continue;
+          opts.push({
+            value: m.id,
+            label: m.model_key,
+            group: p.name,
+            sublabel: m.context_window_tokens ? `${formatTokens(m.context_window_tokens)} ${t("ctx")}` : undefined,
+          });
+        }
+      }
+    } else {
+      for (const m of availableModels) {
+        opts.push({
+          value: m.id,
+          label: m.model_key,
+          sublabel: m.context_window_tokens
+            ? `${formatTokens(m.context_window_tokens)} ${t("ctx")}`
+            : provById.get(m.provider_id),
+        });
+      }
+    }
+    if (currentModel && (currentModel.archived_at || currentModel.provider_archived_at)) {
+      opts.push({
+        value: currentModel.id,
+        label: `${currentModel.model_key} (${t("archived")})`,
+      });
+    }
+    return opts;
+  }, [activeProviders, availableModels, currentModel, t]);
+
+  const effortOptions = useMemo<MenuSelectOption[]>(
+    () => [
+      { value: "", label: t("auto") },
+      ...efforts.map((ef) => ({ value: ef, label: ef })),
+    ],
+    [efforts, t]
+  );
+
+  const effortValue = session.reasoning_effort ?? "";
+  const effortIncompatible =
+    Boolean(effortValue) && efforts.length > 0 && !efforts.includes(effortValue);
 
   const onKeyDown = (e: TargetedKeyboardEvent<HTMLTextAreaElement>) => {
     if (e.isComposing || e.keyCode === 229) return;
@@ -153,68 +249,86 @@ export function Composer({
     if (e.dataTransfer?.files?.length) onUploadFiles(session.id, e.dataTransfer.files);
   };
 
+  const primaryTask = tasks[0];
+
   return (
     <div class="composer-wrap">
       {tasks.length > 0 && (
-        <div class="tasks-bar">
+        <div class="tasks-anchor" ref={tasksAnchorRef}>
+          {tasksOpen && (
+            <div class="tasks-popover" role="region" aria-label={t("active codemode")}>
+              <div class="tasks-list">
+                {tasks.map((task) => (
+                  <div key={task.id} class="task-row">
+                    <div class="task-row-head">
+                      <span class="mono small">{task.id}</span>
+                      {task.label && <span class="small">{task.label}</span>}
+                      <span class="pill">{task.delivery}</span>
+                      {task.remaining_seconds != null && (
+                        <span class="pill mono task-ttl">
+                          <Icon n="clock" s={11} />
+                          <span>{formatRem(task.remaining_seconds)}</span>
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        class="btn-danger btn-xs"
+                        disabled={task.state === "stopping"}
+                        onClick={() => onKillTask(task.id)}
+                      >
+                        <Icon n="stop" s={11} />
+                        <span>{task.state === "stopping" ? t("Stopping…") : t("Kill")}</span>
+                      </button>
+                    </div>
+                    {task.running_commands?.map((c) => (
+                      <div key={c.id} class="task-cmd">
+                        <div class="mono muted xs">
+                          {c.node ? `[${c.node}] ` : ""}$ {c.program}
+                        </div>
+                        {c.stdout && <pre class="code-box">{c.stdout}</pre>}
+                        {c.stderr && <pre class="code-box err-text">{c.stderr}</pre>}
+                      </div>
+                    ))}
+                    {task.console?.output && (
+                      <div>
+                        {task.console.truncated && (
+                          <div class="muted xs">
+                            {t("Console tail")} ({task.console.total_bytes || 0} B)
+                          </div>
+                        )}
+                        <pre class="code-box">{task.console.output}</pre>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           <button
             type="button"
-            class="tasks-bar-head"
+            class={`tasks-bar-head ${tasksOpen ? "is-open" : ""}`}
+            aria-expanded={tasksOpen}
             onClick={() => onToggleTasksOpen(!tasksOpen)}
           >
             <span class="pulse-dot" />
-            <span>
+            <span style="flex-shrink:0">
               {tasks.length} {t("active codemode")} {tasks.length === 1 ? t("task") : t("tasks")}
             </span>
+            {primaryTask?.label && (
+              <span class="muted truncate">· {primaryTask.label}</span>
+            )}
+            {primaryTask?.remaining_seconds != null && (
+              <span class="muted xs mono" style="flex-shrink:0">
+                {formatRem(primaryTask.remaining_seconds)}
+              </span>
+            )}
             <span class="card-spacer" />
-            <span class="muted small">{tasksOpen ? t("Hide") : t("Inspect")}</span>
-            <Icon n="chevron" s={14} cls={`chev ${tasksOpen ? "open" : ""}`} />
+            <span class="muted xs" style="flex-shrink:0">
+              {tasksOpen ? t("Hide") : t("Inspect")}
+            </span>
+            <Icon n="chevronDown" s={12} cls={`chev-flip ${tasksOpen ? "open" : ""}`} />
           </button>
-          {tasksOpen && (
-            <div class="tasks-list">
-              {tasks.map((task) => (
-                <div key={task.id} class="task-row">
-                  <div class="task-row-head">
-                    <span class="mono">{task.id}</span>
-                    {task.label && <span>{task.label}</span>}
-                    <span class="pill">{task.delivery}</span>
-                    <span class="pill mono task-ttl">
-                      <Icon n="clock" s={11} />
-                      <span>{formatRem(task.remaining_seconds)}</span>
-                    </span>
-                    <button
-                      type="button"
-                      class="btn-danger btn-xs"
-                      disabled={task.state === "stopping"}
-                      onClick={() => onKillTask(task.id)}
-                    >
-                      <Icon n="stop" s={11} />
-                      <span>{task.state === "stopping" ? t("Stopping…") : t("Kill")}</span>
-                    </button>
-                  </div>
-                  {task.running_commands?.map((c) => (
-                    <div key={c.id} class="task-cmd">
-                      <div class="mono muted small">
-                        {c.node ? `[${c.node}] ` : ""}$ {c.program}
-                      </div>
-                      {c.stdout && <pre class="code-box">{c.stdout}</pre>}
-                      {c.stderr && <pre class="code-box err-text">{c.stderr}</pre>}
-                    </div>
-                  ))}
-                  {task.console?.output && (
-                    <div>
-                      {task.console.truncated && (
-                        <div class="muted small">
-                          {t("Console tail")} ({task.console.total_bytes || 0} B)
-                        </div>
-                      )}
-                      <pre class="code-box">{task.console.output}</pre>
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
         </div>
       )}
 
@@ -286,7 +400,7 @@ export function Composer({
               aria-label={t("Add media")}
               onClick={() => fileRef.current?.click()}
             >
-              <Icon n="plus" s={16} />
+              <Icon n="plus" s={15} />
             </button>
 
             {queuedCount > 0 && (
@@ -336,78 +450,59 @@ export function Composer({
 
           <div class="row gap-1 composer-right">
             {clusterNodes.length > 1 && (
-              <select
-                class="composer-select"
-                title={t("Execution Node")}
-                disabled={running || Boolean(session.runner_node_id)}
-                value={
-                  session.runner_node_id
-                    ? session.runner_node_id === clusterNodes.find((n) => n.isSelf)?.id
-                      ? ""
-                      : session.runner_node_id
-                    : runNode
-                }
-                onChange={(e) => onChangeRunNode?.(session.id, e.currentTarget.value)}
-              >
-                {clusterNodes.map((n) => (
-                  <option
-                    key={n.isSelf ? "__self__" : n.id}
-                    value={n.isSelf ? "" : n.id}
-                    disabled={!n.online}
-                  >
-                    {n.isSelf ? `${t("This node")} (${n.name})` : `${n.name}${n.online ? "" : ` (${t("Offline")})`}`}
-                  </option>
-                ))}
-              </select>
+              <MenuSelect
+                compact
+                placement="top"
+                align="right"
+                value={selectedNodeValue}
+                options={nodeOptions}
+                disabled={nodeLocked}
+                title={nodeLocked ? t("Locked while running") : t("Execution Node")}
+                ariaLabel={t("Execution Node")}
+                emptyText={t("No options")}
+                onChange={(val) => onChangeRunNode?.(session.id, val)}
+              />
             )}
 
-            <select
-              class="composer-select"
-              title={t("Session Model")}
+            <MenuSelect
+              compact
+              placement="top"
+              align="right"
               value={session.model_id}
-              onChange={(e) => {
-                const val = e.currentTarget.value;
+              options={modelOptions}
+              placeholder={t("No available models")}
+              title={t("Session Model")}
+              ariaLabel={t("Session Model")}
+              searchable={availableModels.length > 5}
+              searchPlaceholder={t("Filter models…")}
+              emptyText={t("No available models")}
+              footerAction={
+                onOpenModels
+                  ? { label: t("Manage models…"), icon: "sliders", onClick: onOpenModels }
+                  : undefined
+              }
+              onChange={(val) => {
                 if (!val) return;
                 onPatchSession(session.id, { model_id: val, reasoning_effort: null });
               }}
-            >
-              {availableModels.length === 0 && !currentModel && (
-                <option value="">{t("No available models")}</option>
-              )}
-              {activeProviders.length > 1
-                ? activeProviders.map((p) => {
-                    const groupMods = availableModels.filter((m) => m.provider_id === p.id);
-                    if (groupMods.length === 0) return null;
-                    return (
-                      <optgroup key={p.id} label={p.name}>
-                        {groupMods.map((m) => (
-                          <option key={m.id} value={m.id}>{m.model_key}</option>
-                        ))}
-                      </optgroup>
-                    );
-                  })
-                : availableModels.map((m) => (
-                    <option key={m.id} value={m.id}>{m.model_key}</option>
-                  ))}
-              {currentModel && (currentModel.archived_at || currentModel.provider_archived_at) && (
-                <option value={currentModel.id}>{currentModel.model_key} ({t("archived")})</option>
-              )}
-            </select>
+            />
 
             {efforts.length > 0 && (
-              <select
-                class="composer-select"
-                title={t("Reasoning Effort")}
-                value={session.reasoning_effort ?? ""}
-                onChange={(e) =>
-                  onPatchSession(session.id, { reasoning_effort: e.currentTarget.value || null })
+              <MenuSelect
+                compact
+                placement="top"
+                align="right"
+                value={effortValue}
+                options={effortOptions}
+                fallbackLabel={
+                  effortIncompatible ? `${effortValue} (${t("Incompatible")})` : undefined
                 }
-              >
-                <option value="">{t("auto")}</option>
-                {efforts.map((ef) => (
-                  <option key={ef} value={ef}>{ef}</option>
-                ))}
-              </select>
+                fallbackMuted={effortIncompatible}
+                title={t("Reasoning Effort")}
+                ariaLabel={t("Reasoning Effort")}
+                emptyText={t("No options")}
+                onChange={(val) => onPatchSession(session.id, { reasoning_effort: val || null })}
+              />
             )}
 
             {running && !hasPayload ? (
@@ -418,7 +513,7 @@ export function Composer({
                 aria-label={t("Stop")}
                 onClick={() => onPause("hard")}
               >
-                <Icon n="stop" s={14} />
+                <Icon n="stop" s={13} />
               </button>
             ) : running ? (
               <button
@@ -451,14 +546,14 @@ export function Composer({
                 aria-label={session.status === "paused" ? t("Resume") : t("Run")}
                 onClick={() => onSubmit(session.id, true)}
               >
-                <Icon n="play" s={14} />
+                <Icon n="play" s={13} />
               </button>
             )}
           </div>
         </div>
       </div>
 
-      {summary && (
+      {summary && summary.call_count > 0 && (
         <button type="button" class="telemetry-bar" onClick={() => onOpenUsage(session.id)}>
           <span>{summary.call_count} {t("calls")}</span>
           <span class="sep">·</span>

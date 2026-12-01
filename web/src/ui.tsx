@@ -1,0 +1,460 @@
+import type { ComponentChildren } from "preact";
+import { useEffect, useId, useMemo, useRef, useState } from "preact/hooks";
+import { Icon } from "./Icons.tsx";
+import type { IconName } from "./Icons.tsx";
+
+export interface MenuSelectOption {
+  value: string;
+  label: string;
+  sublabel?: string;
+  group?: string;
+  dot?: "online" | "offline" | "self";
+  disabled?: boolean;
+}
+
+export interface MenuSelectProps {
+  value: string;
+  options: MenuSelectOption[];
+  onChange: (value: string) => void;
+  placeholder?: string;
+  fallbackLabel?: string;
+  fallbackMuted?: boolean;
+  disabled?: boolean;
+  title?: string;
+  ariaLabel?: string;
+  placement?: "top" | "bottom";
+  align?: "left" | "right";
+  searchable?: boolean;
+  searchPlaceholder?: string;
+  allowCustomValue?: boolean;
+  emptyText?: string;
+  compact?: boolean;
+  leadingIcon?: IconName;
+  footerAction?: { label: string; icon?: IconName; onClick: () => void };
+  className?: string;
+}
+
+export function MenuSelect({
+  value,
+  options,
+  onChange,
+  placeholder = "",
+  fallbackLabel,
+  fallbackMuted = false,
+  disabled = false,
+  title,
+  ariaLabel,
+  placement = "bottom",
+  align = "left",
+  searchable = false,
+  searchPlaceholder = "Filter…",
+  allowCustomValue = false,
+  emptyText = "No options",
+  compact = false,
+  leadingIcon,
+  footerAction,
+  className = "",
+}: MenuSelectProps) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [focusIdx, setFocusIdx] = useState(-1);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const listId = useId();
+
+  const selectedOption = useMemo(
+    () => options.find((o) => o.value === value) || null,
+    [options, value]
+  );
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return options;
+    return options.filter((o) =>
+      `${o.label} ${o.sublabel || ""} ${o.value} ${o.group || ""}`.toLowerCase().includes(q)
+    );
+  }, [options, query]);
+
+  const trimmedQuery = query.trim();
+  const canApplyCustom =
+    allowCustomValue &&
+    Boolean(trimmedQuery) &&
+    !options.some((o) => o.value === trimmedQuery);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setOpen(false);
+        setQuery("");
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setOpen(false);
+        setQuery("");
+        triggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (open) {
+      const curIdx = filtered.findIndex((o) => o.value === value && !o.disabled);
+      setFocusIdx(curIdx >= 0 ? curIdx : filtered.findIndex((o) => !o.disabled));
+      if (searchable) {
+        requestAnimationFrame(() => searchRef.current?.focus());
+      }
+    } else {
+      setQuery("");
+      setFocusIdx(-1);
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    setFocusIdx(filtered.findIndex((o) => !o.disabled));
+  }, [query]);
+
+  const moveFocus = (dir: 1 | -1) => {
+    if (!filtered.length) return;
+    let idx = focusIdx;
+    for (let step = 0; step < filtered.length; step++) {
+      idx = (idx + dir + filtered.length) % filtered.length;
+      if (!filtered[idx].disabled) {
+        setFocusIdx(idx);
+        return;
+      }
+    }
+  };
+
+  const commitValue = (next: string) => {
+    setOpen(false);
+    setQuery("");
+    if (next !== value) onChange(next);
+    triggerRef.current?.focus();
+  };
+
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (disabled) return;
+    if (!open) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        setOpen(true);
+      }
+      return;
+    }
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      moveFocus(1);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      moveFocus(-1);
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      if (focusIdx >= 0 && filtered[focusIdx] && !filtered[focusIdx].disabled) {
+        commitValue(filtered[focusIdx].value);
+      } else if (canApplyCustom) {
+        commitValue(trimmedQuery);
+      }
+    }
+  };
+
+  const displayLabel = selectedOption?.label || fallbackLabel || placeholder;
+  const isFallback = !selectedOption && Boolean(fallbackLabel);
+  const hasGroups = filtered.some((o) => o.group);
+  let lastGroup: string | undefined;
+
+  return (
+    <div
+      ref={wrapRef}
+      class={`menu-select ${compact ? "compact" : ""} ${open ? "is-open" : ""} ${className}`}
+      onKeyDown={onKeyDown}
+    >
+      <button
+        ref={triggerRef}
+        type="button"
+        class={`menu-select-trigger ${compact ? "compact" : ""} ${!selectedOption && !fallbackLabel ? "is-placeholder" : ""} ${isFallback && fallbackMuted ? "is-warn" : ""}`}
+        disabled={disabled}
+        title={title || displayLabel}
+        aria-label={ariaLabel || title}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-controls={open ? listId : undefined}
+        onClick={() => !disabled && setOpen((v) => !v)}
+      >
+        {leadingIcon && <Icon n={leadingIcon} s={13} cls="menu-select-lead" />}
+        {selectedOption?.dot && (
+          <span class={`node-dot node-dot-${selectedOption.dot}`} aria-hidden="true" />
+        )}
+        <span class="menu-select-label truncate">{displayLabel}</span>
+        <Icon n="chevronDown" s={12} cls={`chev-flip ${open ? "open" : ""}`} />
+      </button>
+
+      {open && (
+        <div
+          id={listId}
+          role="listbox"
+          class={`menu-popover place-${placement} align-${align}`}
+        >
+          {searchable && (
+            <div class="menu-search">
+              <Icon n="search" s={12} />
+              <input
+                ref={searchRef}
+                type="text"
+                value={query}
+                placeholder={searchPlaceholder}
+                onInput={(e) => setQuery(e.currentTarget.value)}
+              />
+              {query && (
+                <button
+                  type="button"
+                  class="search-clear"
+                  tabIndex={-1}
+                  onClick={() => setQuery("")}
+                >
+                  <Icon n="x" s={11} />
+                </button>
+              )}
+            </div>
+          )}
+
+          <div class="menu-list">
+            {canApplyCustom && (
+              <button
+                type="button"
+                role="option"
+                class="menu-opt"
+                onClick={() => commitValue(trimmedQuery)}
+              >
+                <span class="menu-opt-main truncate mono">{trimmedQuery}</span>
+                <span class="menu-opt-sub">↵</span>
+              </button>
+            )}
+
+            {filtered.length === 0 && !canApplyCustom && (
+              <div class="menu-empty">{emptyText}</div>
+            )}
+
+            {filtered.map((opt, idx) => {
+              const showGroup = hasGroups && opt.group && opt.group !== lastGroup;
+              if (opt.group) lastGroup = opt.group;
+              const isSelected = opt.value === value;
+              const isFocused = idx === focusIdx;
+              return (
+                <div key={`${opt.group || ""}:${opt.value}`}>
+                  {showGroup && <div class="menu-group">{opt.group}</div>}
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    disabled={opt.disabled}
+                    class={`menu-opt ${isSelected ? "is-selected" : ""} ${isFocused ? "is-focused" : ""}`}
+                    onMouseEnter={() => !opt.disabled && setFocusIdx(idx)}
+                    onClick={() => !opt.disabled && commitValue(opt.value)}
+                  >
+                    {opt.dot && <span class={`node-dot node-dot-${opt.dot}`} aria-hidden="true" />}
+                    <span class="menu-opt-body">
+                      <span class="menu-opt-main truncate">{opt.label}</span>
+                      {opt.sublabel && <span class="menu-opt-sub truncate">{opt.sublabel}</span>}
+                    </span>
+                    {isSelected && <Icon n="check" s={12} cls="menu-opt-check" />}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
+          {footerAction && (
+            <div class="menu-footer">
+              <button
+                type="button"
+                class="menu-opt menu-footer-btn"
+                onClick={() => {
+                  setOpen(false);
+                  setQuery("");
+                  footerAction.onClick();
+                }}
+              >
+                {footerAction.icon && <Icon n={footerAction.icon} s={12} />}
+                <span>{footerAction.label}</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export interface ActionMenuItem {
+  label: string;
+  icon?: IconName;
+  danger?: boolean;
+  disabled?: boolean;
+  onClick: () => void;
+}
+
+export function ActionMenu({
+  items,
+  ariaLabel,
+  align = "right",
+}: {
+  items: ActionMenuItem[];
+  ariaLabel: string;
+  align?: "left" | "right";
+}) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  if (!items.length) return null;
+
+  return (
+    <div ref={wrapRef} class="action-menu-wrap">
+      <button
+        type="button"
+        class={`btn-icon btn-xs ${open ? "active-icon" : ""}`}
+        aria-label={ariaLabel}
+        title={ariaLabel}
+        aria-expanded={open}
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((v) => !v);
+        }}
+      >
+        <Icon n="more" s={14} />
+      </button>
+      {open && (
+        <div class={`menu-popover place-bottom align-${align} action-menu-pop`} role="menu">
+          <div class="menu-list">
+            {items.map((it, idx) => (
+              <button
+                key={idx}
+                type="button"
+                role="menuitem"
+                disabled={it.disabled}
+                class={`menu-opt ${it.danger ? "is-danger" : ""}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setOpen(false);
+                  it.onClick();
+                }}
+              >
+                {it.icon && <Icon n={it.icon} s={12} />}
+                <span class="menu-opt-main">{it.label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export interface ToastItem {
+  id: number;
+  text: string;
+  tone?: "default" | "ok" | "danger";
+}
+
+export function ToastHost({ toasts }: { toasts: ToastItem[] }) {
+  if (!toasts.length) return null;
+  return (
+    <div class="toast-host" role="status" aria-live="polite">
+      {toasts.map((toast) => (
+        <div key={toast.id} class={`toast-item tone-${toast.tone || "default"}`}>
+          {toast.tone === "ok" && <Icon n="check" s={13} />}
+          {toast.tone === "danger" && <Icon n="alert" s={13} />}
+          <span>{toast.text}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export function parseErrorSummary(raw: string): { summary: string; hasDetail: boolean } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { summary: "", hasDetail: false };
+  const httpMatch = trimmed.match(/HTTP\s+(\d{3})(?:\s+([^:{]+))?/i);
+  const braceIdx = trimmed.indexOf("{");
+  if (braceIdx !== -1) {
+    try {
+      const parsed = JSON.parse(trimmed.slice(braceIdx)) as Record<string, unknown>;
+      const nested =
+        parsed && typeof parsed.error === "object" && parsed.error !== null
+          ? (parsed.error as Record<string, unknown>)
+          : parsed;
+      const msg =
+        (typeof nested.message === "string" && nested.message) ||
+        (typeof parsed.message === "string" && parsed.message) ||
+        (typeof parsed.error === "string" && parsed.error) ||
+        "";
+      if (msg) {
+        const prefix = httpMatch ? `HTTP ${httpMatch[1]} · ` : "";
+        return { summary: `${prefix}${msg}`.trim(), hasDetail: true };
+      }
+    } catch {}
+  }
+  const firstLine = trimmed.split("\n")[0];
+  const hasDetail = trimmed.includes("\n") || trimmed.length > 140;
+  return {
+    summary: firstLine.length > 140 ? `${firstLine.slice(0, 140)}…` : firstLine,
+    hasDetail,
+  };
+}
+
+export function InlineConfirm({
+  confirmLabel,
+  cancelLabel,
+  onConfirm,
+  onCancel,
+  disabled,
+  children,
+}: {
+  confirmLabel: string;
+  cancelLabel: string;
+  onConfirm: () => void;
+  onCancel: () => void;
+  disabled?: boolean;
+  children?: ComponentChildren;
+}) {
+  return (
+    <span class="row gap-1 inline-confirm">
+      {children}
+      <button type="button" class="btn-danger btn-xs" disabled={disabled} onClick={onConfirm}>
+        {confirmLabel}
+      </button>
+      <button type="button" class="btn-ghost btn-xs" disabled={disabled} onClick={onCancel}>
+        {cancelLabel}
+      </button>
+    </span>
+  );
+}
