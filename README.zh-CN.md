@@ -28,7 +28,7 @@
 在 **macOS**（Apple Silicon / Intel）或 **Linux**（`x86_64` / `arm64`）上一行安装并启动后台服务：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/faithleysath/MyGo-Harness/main/scripts/install.sh | sh
+curl -fsSL https://mygo.isok.dev/install.sh | sh
 ```
 
 装完后直接用 `mygo` 完成日常管理，无需再跑安装脚本：
