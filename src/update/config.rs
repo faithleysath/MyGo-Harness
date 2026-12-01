@@ -38,19 +38,15 @@ fn repository(value: &str) -> bool {
     })
 }
 
-pub fn release_source(value: &str) -> io::Result<Url> {
+fn parse_single_source(value: &str) -> io::Result<Url> {
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "expected owner/repository or an HTTPS releases URL (HTTP is allowed on loopback)",
         )
     };
-    let value = if value.is_empty() {
-        env!("MYGO_DEFAULT_RELEASE_SOURCE")
-    } else {
-        value
-    };
-    if value.len() > 2048
+    if value.is_empty()
+        || value.len() > 2048
         || value
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
@@ -83,4 +79,32 @@ pub fn release_source(value: &str) -> io::Result<Url> {
         return github(path);
     }
     Ok(url)
+}
+
+pub fn release_sources(value: &str) -> io::Result<Vec<Url>> {
+    let raw = if value.is_empty() {
+        env!("MYGO_DEFAULT_RELEASE_SOURCE")
+    } else {
+        value
+    };
+    let mut urls = Vec::new();
+    for part in raw.split(',') {
+        if urls.len() >= 8 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many release sources (maximum 8)",
+            ));
+        }
+        let url = parse_single_source(part)?;
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    if urls.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "at least one release source is required",
+        ));
+    }
+    Ok(urls)
 }

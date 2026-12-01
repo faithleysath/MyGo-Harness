@@ -1,19 +1,19 @@
 #!/bin/sh
 # MyGo Harness installer for macOS and Linux.
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/faithleysath/MyGo-Harness/main/scripts/install.sh | sh
+#   curl -fsSL https://mygo.isok.dev/install.sh | sh
 #
 # Optional environment variables:
-#   MYGO_RELEASE_SOURCE   GitHub "owner/repo", repo URL, or Releases API JSON URL
-#                         (default: faithleysath/MyGo-Harness)
+#   MYGO_RELEASE_SOURCE   Comma-separated GitHub "owner/repo", repo URL, or Releases API JSON URLs
+#                         (default: https://mygo.isok.dev/releases/releases.json,faithleysath/MyGo-Harness)
 #   MYGO_RELEASE_CHANNEL  "stable" (default) or "prerelease"
 #   MYGO_SYSTEM           Set to 1 for system-wide install/service (requires root/sudo)
 #   MYGO_NO_START         Set to 1 to skip service install/start after binary install
 
 set -eu
 
-DEFAULT_REPO="faithleysath/MyGo-Harness"
-RELEASE_SOURCE="${MYGO_RELEASE_SOURCE:-$DEFAULT_REPO}"
+DEFAULT_SOURCE="https://mygo.isok.dev/releases/releases.json,faithleysath/MyGo-Harness"
+RELEASE_SOURCE="${MYGO_RELEASE_SOURCE:-$DEFAULT_SOURCE}"
 RELEASE_CHANNEL="${MYGO_RELEASE_CHANNEL:-stable}"
 
 say() {
@@ -239,7 +239,6 @@ main() {
         *-apple-darwin) asset_name="mygo-$target.dmg" ;;
         *)              asset_name="mygo-$target" ;;
     esac
-    api_url="$(resolve_api_url "$RELEASE_SOURCE")"
 
     tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/mygo-install.XXXXXX")"
     mount_dir=""
@@ -253,18 +252,39 @@ main() {
 
     say "Checking $RELEASE_CHANNEL release for $target..."
     releases_file="$tmpdir/releases.json"
-    download "$api_url" "$releases_file" "application/vnd.github+json"
-
     selection="$tmpdir/selection.txt"
-    select_release "$releases_file" "$asset_name" "$RELEASE_CHANNEL" > "$selection"
-    tag="$(sed -n '1p' "$selection")"
-    bin_url="$(sed -n '2p' "$selection")"
-    b3_url="$(sed -n '3p' "$selection")"
-    sha_url="$(sed -n '4p' "$selection")"
-
-    say "Downloading MyGo Harness $tag ($asset_name)..."
     downloaded_file="$tmpdir/$asset_name"
-    download "$bin_url" "$downloaded_file"
+
+    fetched=0
+    old_ifs="$IFS"
+    IFS=','
+    for src in $RELEASE_SOURCE; do
+        IFS="$old_ifs"
+        [ -n "$src" ] || continue
+        api_url="$(resolve_api_url "$src")"
+        if ! download "$api_url" "$releases_file" "application/vnd.github+json"; then
+            say "Warning: failed to fetch release metadata from $api_url; trying fallback..." >&2
+            continue
+        fi
+        if ! select_release "$releases_file" "$asset_name" "$RELEASE_CHANNEL" > "$selection"; then
+            say "Warning: no matching release in $api_url; trying fallback..." >&2
+            continue
+        fi
+        tag="$(sed -n '1p' "$selection")"
+        bin_url="$(sed -n '2p' "$selection")"
+        b3_url="$(sed -n '3p' "$selection")"
+        sha_url="$(sed -n '4p' "$selection")"
+        say "Downloading MyGo Harness $tag ($asset_name)..."
+        if ! download "$bin_url" "$downloaded_file"; then
+            say "Warning: failed to download $bin_url; trying fallback..." >&2
+            continue
+        fi
+        fetched=1
+        break
+    done
+    IFS="$old_ifs"
+    [ "$fetched" = "1" ] || err "failed to download MyGo Harness from all configured sources"
+
     verify_checksum "$downloaded_file" "$asset_name" "$b3_url" "$sha_url" "$tmpdir"
 
     case "$asset_name" in

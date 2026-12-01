@@ -201,7 +201,9 @@ fn main() {
     let source = env::var("MYGO_RELEASE_SOURCE")
         .ok()
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "faithleysath/MyGo-Harness".into());
+        .unwrap_or_else(|| {
+            "https://mygo.isok.dev/releases/releases.json,faithleysath/MyGo-Harness".into()
+        });
     assert!(
         !source
             .chars()

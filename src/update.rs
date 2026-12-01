@@ -5,7 +5,7 @@ mod release;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::{Cli, install::Scope, service};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-use config::{ReleaseSettings, release_source};
+use config::{ReleaseSettings, release_sources};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use rusqlite::{Connection, OpenFlags};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -318,8 +318,9 @@ pub fn run(scope: Scope, channel: Option<String>, source: Option<String>) -> io:
         }
     };
     check_channel(&channel)?;
+    let sources = release_sources(&source)?;
     let downloaded = runtime.block_on(release::download(
-        release_source(&source)?,
+        &sources,
         &channel,
         &current,
         &asset,

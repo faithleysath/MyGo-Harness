@@ -143,7 +143,7 @@ jobs:
       - name: Build and pack release artifacts
         shell: bash
         env:
-          MYGO_RELEASE_SOURCE: ${{ github.repository }}
+          MYGO_RELEASE_SOURCE: ${{ github.repository == 'faithleysath/MyGo-Harness' && format('https://mygo.isok.dev/releases/releases.json,{0}', github.repository) || github.repository }}
           MYGO_RELEASE_VERSION: ${{ steps.ver.outputs.tag }}
           MYGO_WEBUI_PREBUILT: "1"
           MYGO_CODEMODE_DIR: ${{ github.workspace }}/.prebuilt/codemode
@@ -232,3 +232,63 @@ jobs:
             --title "MyGo Harness $TAG" \
             --generate-notes \
             $EXTRA_FLAGS
+
+      - name: Publish static mirror to mygo.isok.dev
+        if: github.repository == 'faithleysath/MyGo-Harness'
+        env:
+          MYGO_HK_DEPLOY_KEY: ${{ secrets.MYGO_HK_DEPLOY_KEY }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MYGO_HK_DEPLOY_KEY}" ]; then
+            echo "MYGO_HK_DEPLOY_KEY not configured; skipping mirror publish."
+            exit 0
+          fi
+          SSH_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SSH_DIR"' EXIT
+          chmod 700 "$SSH_DIR"
+          printf '%s\n' "$MYGO_HK_DEPLOY_KEY" > "$SSH_DIR/id_ed25519"
+          chmod 600 "$SSH_DIR/id_ed25519"
+          printf 'mygo.isok.dev ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH+qgjMvYtFABnlvD3wC/NbmGXIkHKKx29oxGYsdgjiX\n' > "$SSH_DIR/known_hosts"
+          SSH_OPTS=(-i "$SSH_DIR/id_ed25519" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$SSH_DIR/known_hosts")
+
+          tar -cf - -C release-artifacts . | ssh "${SSH_OPTS[@]}" root@mygo.isok.dev "publish-release $TAG"
+
+          META_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SSH_DIR" "$META_DIR"' EXIT
+          python3 - "$TAG" "$META_DIR/releases.json" <<'PY'
+          import json
+          import sys
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          tag, out_path = sys.argv[1], Path(sys.argv[2])
+          existing = []
+          try:
+              with urllib.request.urlopen("https://mygo.isok.dev/releases/releases.json", timeout=15) as resp:
+                  data = json.loads(resp.read().decode("utf-8"))
+                  if isinstance(data, list):
+                      existing = data
+          except (urllib.error.URLError, ValueError):
+              existing = []
+
+          assets = [
+              {
+                  "name": p.name,
+                  "browser_download_url": f"https://mygo.isok.dev/releases/{tag}/{p.name}",
+              }
+              for p in sorted(Path("release-artifacts").iterdir())
+              if p.is_file()
+          ]
+          entry = {
+              "tag_name": tag,
+              "draft": False,
+              "prerelease": "-" in tag,
+              "assets": assets,
+          }
+          merged = [entry] + [r for r in existing if isinstance(r, dict) and r.get("tag_name") != tag]
+          out_path.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+          PY
+          cp scripts/install.sh "$META_DIR/install.sh"
+          tar -cf - -C "$META_DIR" releases.json install.sh | ssh "${SSH_OPTS[@]}" root@mygo.isok.dev publish-index

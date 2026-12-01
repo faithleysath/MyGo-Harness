@@ -283,18 +283,31 @@ fn checksum(body: &[u8], asset: &str) -> io::Result<blake3::Hash> {
 }
 
 pub(super) async fn download(
-    source: Url,
+    sources: &[Url],
     channel: &str,
     current: &str,
     asset: &str,
     directory: &Path,
 ) -> io::Result<Option<(String, tempfile::NamedTempFile)>> {
-    tokio::time::timeout(
-        Duration::from_secs(900),
-        download_inner(source, channel, current, asset, directory),
-    )
-    .await
-    .map_err(|_| io::Error::new(ErrorKind::TimedOut, "update timed out"))?
+    let mut last_err = None;
+    for (idx, source) in sources.iter().enumerate() {
+        let result = tokio::time::timeout(
+            Duration::from_secs(900),
+            download_inner(source.clone(), channel, current, asset, directory),
+        )
+        .await
+        .map_err(|_| io::Error::new(ErrorKind::TimedOut, "update timed out"))
+        .and_then(|res| res);
+        match result {
+            Ok(outcome) => return Ok(outcome),
+            Err(err) if err.kind() != ErrorKind::InvalidData && idx + 1 < sources.len() => {
+                eprintln!("update source {source} failed ({err}); trying fallback...");
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| invalid("no update sources configured")))
 }
 
 async fn download_inner(

@@ -99,7 +99,7 @@ async fn put_release_settings(
     if !matches!(settings.release_channel.as_str(), "stable" | "prerelease") {
         return Err(Error::bad("invalid release channel"));
     }
-    crate::update::config::release_source(&settings.release_source)
+    crate::update::config::release_sources(&settings.release_source)
         .map_err(|_| Error::bad("invalid release source"))?;
     let settings = app
         .db
