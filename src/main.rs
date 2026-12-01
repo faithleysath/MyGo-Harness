@@ -635,7 +635,6 @@ async fn serve(
         let cluster = cluster::Cluster::start(
             cluster::ClusterStart {
                 db: db.clone(),
-                client: client.clone(),
                 streams: streams.clone(),
                 signal,
                 presence: presence.clone(),
@@ -669,7 +668,7 @@ async fn serve(
             stopping,
             workers,
         };
-        exec.spawn_loops(app.clone());
+        exec.spawn_loops();
         let cap_server = Arc::new(cluster::cap::CapServer::new(app.clone()));
         app.cluster.net.attach_cap_handler(Arc::downgrade(&cap_server));
         let exec_server = Arc::new(cluster::exec::ExecServer::new(app.clone()));

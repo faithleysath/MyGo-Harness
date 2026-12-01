@@ -12,7 +12,7 @@ use crate::{
         SessionId,
     },
     model::Protocol,
-    store::{DbTx, Session, SessionStatus, session},
+    store::{DbTx, SessionStatus, session},
 };
 
 pub const CALLS_SCOPE: &str = "calls";
@@ -26,6 +26,7 @@ pub const MAX_HLC_WALL_MS: u64 = 1u64 << 60;
 pub struct StagedSignals {
     pub catalog: bool,
     pub sessions: Vec<SessionId>,
+    pub peers_changed: bool,
 }
 
 impl StagedSignals {
@@ -39,21 +40,26 @@ impl StagedSignals {
         }
     }
 
+    pub fn stage_peers_changed(&mut self) {
+        self.peers_changed = true;
+    }
+
     pub fn merge(&mut self, other: Self) {
         self.catalog |= other.catalog;
+        self.peers_changed |= other.peers_changed;
         for sid in other.sessions {
             self.stage_session(sid);
         }
     }
 
-    pub fn take(&mut self) -> (bool, Vec<SessionId>) {
-        let st = std::mem::take(self);
-        (st.catalog, st.sessions)
+    pub fn take(&mut self) -> Self {
+        std::mem::take(self)
     }
 
     pub fn clear(&mut self) {
         self.catalog = false;
         self.sessions.clear();
+        self.peers_changed = false;
     }
 }
 
@@ -499,7 +505,6 @@ pub struct PrunedContextNodeWire {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CatalogDelta {
     pub db_epoch: String,
-    pub head_rev: i64,
     pub next_rev: i64,
     pub has_more: bool,
     #[serde(default)]
@@ -874,247 +879,6 @@ pub fn prune_session_branch(
     mark_session_watched(conn, sid)?;
     tx.stage_session(sid);
     Ok(prune_root)
-}
-
-pub fn resolve_fork_target_node(
-    conn: &Connection,
-    sid: SessionId,
-    from_head: Option<ContextNodeId>,
-    from_item: Option<ItemId>,
-) -> Result<Option<ContextNodeId>> {
-    let cur = session(conn, sid)?;
-    if let Some(head) = from_head {
-        return Ok(Some(head));
-    }
-    let Some(item_id) = from_item else {
-        return Ok(cur.active_head);
-    };
-    let active_node: Option<ContextNodeId> = conn
-        .prepare_cached(
-            "SELECT node_id FROM active_context
-             WHERE session_id=?1 AND item_id=?2
-             ORDER BY position DESC LIMIT 1",
-        )?
-        .query_row(params![sid, item_id], |r| r.get(0))
-        .optional()?;
-    if let Some(node) = active_node {
-        return Ok(Some(node));
-    }
-    let item_exists: bool = conn
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM items WHERE id=?1 AND session_id=?2)")?
-        .query_row(params![item_id, sid], |r| r.get(0))?;
-    if item_exists {
-        Err(Error::conflict("item is not in the active branch context"))
-    } else {
-        Err(Error(StatusCode::NOT_FOUND, "item not found".into()))
-    }
-}
-
-fn truncate_utf8_with_suffix(prefix: &str, suffix: &str, max_bytes: usize) -> String {
-    let budget = max_bytes.saturating_sub(suffix.len());
-    let head = crate::calls::truncate_utf8(prefix, budget);
-    format!("{head}{suffix}")
-}
-
-pub fn fork_session_from_node(
-    tx: &mut DbTx<'_>,
-    src_sid: SessionId,
-    target_node: Option<ContextNodeId>,
-    title_override: Option<String>,
-    model_override: Option<(ModelId, Option<String>)>,
-) -> Result<Session> {
-    let conn = tx.conn;
-    let src = session(conn, src_sid)?;
-    let (model_id, reasoning_effort, validate_modalities) = match model_override {
-        Some((mid, eff)) => {
-            let (modalities, efforts) = crate::catalog::available_capabilities(conn, mid)?;
-            if let Some(ref effort) = eff
-                && !efforts
-                    .as_array()
-                    .is_some_and(|opts| opts.iter().any(|v| v.as_str() == Some(effort)))
-            {
-                return Err(Error::bad(format!(
-                    "model {mid} does not support effort {effort}; available: {efforts}"
-                )));
-            }
-            (mid, eff, Some(modalities))
-        }
-        None => (src.model_id, src.reasoning_effort, None),
-    };
-
-    let new_title = match title_override {
-        Some(t) => t,
-        None if !src.title.is_empty() => truncate_utf8_with_suffix(&src.title, " (fork)", 256),
-        None => String::new(),
-    };
-
-    struct ClonedChainItem {
-        old_item_id: ItemId,
-        kind: String,
-        payload: String,
-        target_id: Option<ItemId>,
-        codemode_call_item_id: Option<ItemId>,
-    }
-
-    let mut chain = Vec::new();
-    let mut was_settled = false;
-    if let Some(head_id) = target_node {
-        let exists: bool = conn
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM context_nodes WHERE id=?1 AND session_id=?2)")?
-            .query_row(params![head_id, src_sid], |r| r.get(0))?;
-        if !exists {
-            return Err(Error(StatusCode::NOT_FOUND, "target branch node not found".into()));
-        }
-        if !node_branch_complete(conn, src_sid, head_id)? {
-            return Err(Error::conflict(
-                "target branch history is incomplete or pruned; sync before forking",
-            ));
-        }
-        let expected_depth: i64 = conn
-            .prepare_cached("SELECT depth FROM context_nodes WHERE id=?1 AND session_id=?2")?
-            .query_row(params![head_id, src_sid], |r| r.get(0))?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT c.parent_id, c.depth, i.id, i.kind, i.payload, i.target_id, i.codemode_call_item_id
-             FROM context_nodes c
-             JOIN items i ON i.id = c.item_id AND i.session_id = c.session_id
-             WHERE c.id = ?1 AND c.session_id = ?2",
-        )?;
-        let mut cur = Some(head_id);
-        let mut expect = expected_depth;
-        chain.reserve(usize::try_from(expected_depth).unwrap_or(0).min(1024));
-        while let Some(nid) = cur {
-            let (parent_id, depth, old_item_id, kind, payload, target_id, codemode_call_item_id): (
-                Option<ContextNodeId>,
-                i64,
-                ItemId,
-                String,
-                String,
-                Option<ItemId>,
-                Option<ItemId>,
-            ) = stmt.query_row(params![nid, src_sid], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                ))
-            })?;
-            if depth != expect || expect <= 0 {
-                return Err(Error::conflict("target branch chain is inconsistent"));
-            }
-            chain.push(ClonedChainItem {
-                old_item_id,
-                kind,
-                payload,
-                target_id,
-                codemode_call_item_id,
-            });
-            expect -= 1;
-            cur = parent_id;
-        }
-        chain.reverse();
-
-        let mut open_calls: HashSet<ItemId> = HashSet::new();
-        for item in &chain {
-            if item.kind == "function_call" {
-                open_calls.insert(item.old_item_id);
-            } else if item.kind == "function_call_output"
-                && let Some(target_id) = item.target_id
-            {
-                open_calls.remove(&target_id);
-            }
-        }
-        if !open_calls.is_empty() {
-            return Err(Error::conflict(
-                "cannot fork inside an incomplete tool call; fork from its result or an adjacent message",
-            ));
-        }
-        was_settled = conn
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM turn_settled WHERE context_node_id=?)")?
-            .query_row([head_id], |r| r.get(0))?;
-    }
-
-    let new_sid = SessionId::new()?;
-    let now = chrono::Utc::now().timestamp_millis();
-    let ts = tx.tick_hlc()?;
-    let rev = next_catalog_rev(tx)?;
-    tx.execute(
-        "INSERT INTO sessions(id,title,title_ts,created_at,updated_at,status_ts,model_id,reasoning_effort,selection_ts,sync_rev)
-         VALUES(?,?,?,?,?,?,?,?,?,?)",
-        params![
-            new_sid,
-            new_title,
-            ts,
-            now,
-            now,
-            ts,
-            model_id,
-            reasoning_effort,
-            ts,
-            rev
-        ],
-    )?;
-
-    if chain.is_empty() {
-        mark_session_watched(tx, new_sid)?;
-        tx.stage_catalog();
-    } else {
-        let scope = session_scope(new_sid);
-        let mut item_map: HashMap<ItemId, ItemId> = HashMap::with_capacity(chain.len());
-        let mut cloned_ids = Vec::with_capacity(chain.len());
-        let mut ins_item = tx.prepare_cached(
-            "INSERT INTO items(id,session_id,kind,payload,target_id,llm_call_id,idempotency_key,codemode_call_item_id,origin_node_id,origin_seq)
-             VALUES(?1,?2,?3,?4,?5,NULL,NULL,?6,?7,?8)",
-        )?;
-        for entry in chain {
-            let new_item_id = ItemId::new()?;
-            let new_target = entry.target_id.and_then(|t| item_map.get(&t).copied());
-            let new_cm = if entry.kind == "function_call_output" {
-                entry.codemode_call_item_id.and(new_target)
-            } else {
-                entry
-                    .codemode_call_item_id
-                    .map(|c| item_map.get(&c).copied().unwrap_or(c))
-            };
-            let seq = next_origin_seq(tx, &scope, tx.node_id)?;
-            let payload_val: Value = serde_json::from_str(&entry.payload)
-                .map_err(|_| Error::internal("stored item payload is invalid JSON"))?;
-            ins_item.execute(params![
-                new_item_id,
-                new_sid,
-                &entry.kind,
-                &entry.payload,
-                new_target,
-                new_cm,
-                tx.node_id,
-                seq
-            ])?;
-            on_item_inserted(
-                tx,
-                new_sid,
-                new_item_id,
-                &entry.kind,
-                &payload_val,
-                new_target,
-            )?;
-            item_map.insert(entry.old_item_id, new_item_id);
-            cloned_ids.push(new_item_id);
-        }
-        drop(ins_item);
-        let created_nodes = append_context_items(tx, new_sid, &cloned_ids, Some(now))?;
-        if was_settled && let Some(&tip_node) = created_nodes.last() {
-            mark_turn_settled_node(tx, new_sid, tip_node)?;
-        }
-    }
-
-    if let Some(ref modalities) = validate_modalities {
-        crate::media::check_session(tx, new_sid, modalities)?;
-    }
-
-    session(tx, new_sid)
 }
 
 pub fn node_branch_complete(
@@ -3561,7 +3325,6 @@ pub fn read_catalog_delta(
 
     let mut delta = CatalogDelta {
         db_epoch,
-        head_rev,
         next_rev: since_rev,
         has_more: safe_ceiling < i64::MAX,
         ..Default::default()

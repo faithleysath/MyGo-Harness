@@ -1,4 +1,5 @@
 mod client;
+pub(crate) mod coord;
 mod flow;
 mod revoke;
 mod storage;
@@ -66,6 +67,26 @@ impl PendingRefreshState {
         )?;
         Ok(())
     }
+}
+
+pub(crate) fn clear_all_pending_refreshes(conn: &rusqlite::Connection) -> Result<()> {
+    conn.execute(
+        "UPDATE mcp_oauth SET pending_refresh=NULL WHERE pending_refresh IS NOT NULL",
+        [],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn clear_pending_refreshes_for_coordinator(
+    conn: &rusqlite::Connection,
+    coordinator_node_id: &str,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE mcp_oauth SET pending_refresh=NULL
+         WHERE json_extract(pending_refresh,'$.coordinator')=?1",
+        [coordinator_node_id],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn credentials_fingerprint(raw_credentials: Option<&str>) -> Option<String> {
@@ -379,7 +400,6 @@ pub(crate) struct CoordinatorRefreshOutcome {
 
 pub(crate) async fn refresh_shared_as_coordinator(
     db: &Db,
-    _client: &reqwest::Client,
     id: McpServerId,
     generation: &str,
     rejected_token_hash: Option<[u8; 32]>,

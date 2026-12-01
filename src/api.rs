@@ -406,7 +406,7 @@ async fn fork_session(
         let need_sync = app
             .db
             .call(move |s| {
-                match crate::cluster::ledger::resolve_fork_target_node(
+                match store::resolve_fork_target_node(
                     &s.conn,
                     sid,
                     from_head_req,
@@ -429,7 +429,7 @@ async fn fork_session(
         .db
         .write(
             move |conn| {
-                let target_node = crate::cluster::ledger::resolve_fork_target_node(
+                let target_node = store::resolve_fork_target_node(
                     conn,
                     sid,
                     from_head_req,
@@ -449,7 +449,7 @@ async fn fork_session(
                 } else {
                     None
                 };
-                crate::cluster::ledger::fork_session_from_node(
+                store::fork_session_from_node(
                     conn,
                     sid,
                     target_node,

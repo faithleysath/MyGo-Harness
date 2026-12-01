@@ -126,7 +126,7 @@ async fn patch_self(
         .write(
             move |conn| update_self_meta(conn, body.name, body.description),
             |s, updated| {
-                s.sync_signal(crate::cluster::SyncSignal::SelfMetaChanged);
+                s.sync_tx.notify_self_meta();
                 Ok(updated)
             },
         )
@@ -202,22 +202,9 @@ async fn remove_peer(
     Path(node_id): Path<String>,
 ) -> Result<StatusCode> {
     let target = node_id.clone();
-    let presence = app.exec.presence().clone();
     let removed = app
         .db
-        .write(
-            move |conn| {
-                let removed = delete_peer(conn, &target)?;
-                let count = if removed { list_peers(conn)?.len() } else { 0 };
-                Ok((removed, count))
-            },
-            move |_, (removed, count)| {
-                if removed {
-                    presence.set_known_peer_count(count);
-                }
-                Ok(removed)
-            },
-        )
+        .write(move |tx| delete_peer(tx, &target), |_, removed| Ok(removed))
         .await?;
     if !removed {
         return Err(rusqlite::Error::QueryReturnedNoRows.into());

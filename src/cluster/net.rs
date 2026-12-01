@@ -20,7 +20,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use crate::{
     Error, Result,
     cluster::{
-        ClusterSignal,
+        ClusterSignal, WeakMap,
         cap::CapServer,
         exec::{ExecPlane, ExecServer},
         identity::{
@@ -85,15 +85,15 @@ struct PeerEntry {
 }
 
 #[derive(Clone)]
-struct CapPeerEntry {
+struct AuxPeerEntry {
     conn_id: u64,
     membership_gen: i64,
     conn: Connection,
     peer_cancel: CancellationToken,
 }
 
-type AuxConnMap = Mutex<HashMap<String, Vec<CapPeerEntry>>>;
-type AuxLockMap = Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>;
+type AuxConnMap = Mutex<HashMap<String, Vec<AuxPeerEntry>>>;
+type AuxLockMap = WeakMap<String, tokio::sync::Mutex<()>>;
 
 struct NetAuthState {
     secret: [u8; 32],
@@ -152,10 +152,10 @@ pub struct ClusterNet {
     membership_gen_fast: AtomicI64,
     local_node_id: String,
     peers: Mutex<HashMap<String, PeerEntry>>,
-    cap_peers: Mutex<HashMap<String, Vec<CapPeerEntry>>>,
-    cap_dial_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
-    exec_peers: Mutex<HashMap<String, Vec<CapPeerEntry>>>,
-    exec_dial_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    cap_peers: AuxConnMap,
+    cap_dial_locks: AuxLockMap,
+    exec_peers: AuxConnMap,
+    exec_dial_locks: AuxLockMap,
     dialing: Mutex<HashSet<String>>,
     next_conn_id: AtomicU64,
     handler: Mutex<Option<Weak<SyncEngine>>>,
@@ -169,7 +169,7 @@ pub struct ClusterNet {
     stopping: CancellationToken,
     tasks: TaskTracker,
     global_rpc_sem: Arc<Semaphore>,
-    peer_rpc_sems: Mutex<HashMap<String, Weak<Semaphore>>>,
+    peer_rpc_sems: WeakMap<String, Semaphore>,
     rpc_byte_budget: Arc<Semaphore>,
 }
 
@@ -191,15 +191,14 @@ fn auth_mac(
     *hasher.finalize().as_bytes()
 }
 
-pub async fn write_frame_timed(
+async fn write_framed_chunks(
     send: &mut SendStream,
     header: Bytes,
-    body: Option<Bytes>,
-    deadline: Duration,
-) -> Result<()> {
-    let h_len = u32::try_from(header.len()).map_err(|_| Error::internal("frame header too large"))?;
-    let body = body.unwrap_or_default();
-    let b_len = u32::try_from(body.len()).map_err(|_| Error::internal("frame body too large"))?;
+    body: Bytes,
+    label: &str,
+) -> std::result::Result<(), String> {
+    let h_len = u32::try_from(header.len()).map_err(|_| format!("{label} header too large"))?;
+    let b_len = u32::try_from(body.len()).map_err(|_| format!("{label} body too large"))?;
     let mut chunks = [
         Bytes::copy_from_slice(&h_len.to_be_bytes()),
         header,
@@ -210,10 +209,24 @@ pub async fn write_frame_timed(
         },
         body,
     ];
-    tokio::time::timeout(deadline, send.write_all_chunks(&mut chunks))
+    send.write_all_chunks(&mut chunks)
         .await
-        .map_err(|_| Error::internal("cluster stream write timed out"))?
-        .map_err(|e| Error::internal(format!("cluster stream write failed: {e}")))?;
+        .map_err(|e| format!("{label} stream write failed: {e}"))
+}
+
+pub async fn write_frame_timed(
+    send: &mut SendStream,
+    header: Bytes,
+    body: Option<Bytes>,
+    deadline: Duration,
+) -> Result<()> {
+    tokio::time::timeout(
+        deadline,
+        write_framed_chunks(send, header, body.unwrap_or_default(), "cluster"),
+    )
+    .await
+    .map_err(|_| Error::internal("cluster stream write timed out"))?
+    .map_err(Error::internal)?;
     send.finish()
         .map_err(|e| Error::internal(format!("cluster stream finish failed: {e}")))?;
     Ok(())
@@ -258,23 +271,10 @@ pub async fn write_json_frame(
     body: Option<&[u8]>,
     label: &str,
 ) -> std::result::Result<(), String> {
-    let hdr_bytes = serde_json::to_vec(header).map_err(|e| format!("{label} encode failed: {e}"))?;
-    let h_len = u32::try_from(hdr_bytes.len()).map_err(|_| format!("{label} header too large"))?;
-    let b_slice = body.unwrap_or(&[]);
-    let b_len = u32::try_from(b_slice.len()).map_err(|_| format!("{label} body too large"))?;
-    let mut prefix = Vec::with_capacity(8 + hdr_bytes.len());
-    prefix.extend_from_slice(&h_len.to_be_bytes());
-    prefix.extend_from_slice(&hdr_bytes);
-    prefix.extend_from_slice(&b_len.to_be_bytes());
-    send.write_all(&prefix)
-        .await
-        .map_err(|e| format!("{label} stream write failed: {e}"))?;
-    if !b_slice.is_empty() {
-        send.write_all(b_slice)
-            .await
-            .map_err(|e| format!("{label} stream body write failed: {e}"))?;
-    }
-    Ok(())
+    let hdr_bytes =
+        serde_json::to_vec(header).map_err(|e| format!("{label} encode failed: {e}"))?;
+    let body_bytes = body.map(Bytes::copy_from_slice).unwrap_or_default();
+    write_framed_chunks(send, Bytes::from(hdr_bytes), body_bytes, label).await
 }
 
 async fn read_frame_section(
@@ -445,9 +445,9 @@ impl ClusterNet {
             local_node_id: local.node_id,
             peers: Mutex::default(),
             cap_peers: Mutex::default(),
-            cap_dial_locks: Mutex::default(),
+            cap_dial_locks: WeakMap::default(),
             exec_peers: Mutex::default(),
-            exec_dial_locks: Mutex::default(),
+            exec_dial_locks: WeakMap::default(),
             dialing: Mutex::default(),
             next_conn_id: AtomicU64::new(1),
             handler: Mutex::default(),
@@ -461,7 +461,7 @@ impl ClusterNet {
             stopping,
             tasks: TaskTracker::new(),
             global_rpc_sem: Arc::new(Semaphore::new(MAX_GLOBAL_INFLIGHT_RPC)),
-            peer_rpc_sems: Mutex::default(),
+            peer_rpc_sems: WeakMap::default(),
             rpc_byte_budget: Arc::new(Semaphore::new(MAX_RPC_BYTE_PERMITS)),
         })
     }
@@ -627,14 +627,8 @@ impl ClusterNet {
     }
 
     pub fn peer_rpc_sem(&self, node_id: &str) -> Arc<Semaphore> {
-        let mut map = self.peer_rpc_sems.lock().unwrap();
-        map.retain(|_, w| w.strong_count() > 0);
-        if let Some(sem) = map.get(node_id).and_then(Weak::upgrade) {
-            return sem;
-        }
-        let sem = Arc::new(Semaphore::new(MAX_PEER_INFLIGHT_RPC));
-        map.insert(node_id.to_owned(), Arc::downgrade(&sem));
-        sem
+        self.peer_rpc_sems
+            .get_or_insert_with(node_id, || Semaphore::new(MAX_PEER_INFLIGHT_RPC))
     }
 
     pub fn take_connected_peers(&self) -> Vec<String> {
@@ -647,69 +641,40 @@ impl ClusterNet {
 
     pub fn online_peer_ids(&self) -> Vec<String> {
         let current_gen = self.membership_gen();
-        let mut stale = Vec::new();
-        let ids: Vec<String> = {
-            let mut peers = self.peers.lock().unwrap();
-            peers.retain(|id, entry| {
-                let keep =
-                    entry.membership_gen == current_gen && entry.conn.close_reason().is_none();
-                if !keep {
-                    stale.push(id.clone());
-                }
-                keep
-            });
-            let mut ids: Vec<String> = peers.keys().cloned().collect();
-            ids.sort();
-            ids
-        };
-        for id in stale {
-            self.notify_peer_offline(&id);
-        }
+        let peers = self.peers.lock().unwrap();
+        let mut ids: Vec<String> = peers
+            .iter()
+            .filter(|(_, entry)| {
+                entry.membership_gen == current_gen && entry.conn.close_reason().is_none()
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
         ids
     }
 
     pub fn is_peer_online(&self, node_id: &str) -> bool {
         let current_gen = self.membership_gen();
-        let removed = {
-            let mut peers = self.peers.lock().unwrap();
-            if let Some(entry) = peers.get(node_id) {
-                if entry.membership_gen == current_gen && entry.conn.close_reason().is_none() {
-                    return true;
-                }
-                peers.remove(node_id).is_some()
-            } else {
-                false
-            }
-        };
-        if removed {
-            self.notify_peer_offline(node_id);
-        }
-        false
+        let peers = self.peers.lock().unwrap();
+        peers
+            .get(node_id)
+            .is_some_and(|e| e.membership_gen == current_gen && e.conn.close_reason().is_none())
     }
 
     pub fn get_connection(&self, node_id: &str) -> Option<Connection> {
         let current_gen = self.membership_gen();
-        let (conn, removed) = {
-            let mut peers = self.peers.lock().unwrap();
-            let entry = peers.get(node_id)?;
-            if entry.membership_gen == current_gen && entry.conn.close_reason().is_none() {
-                (Some(entry.conn.clone()), false)
-            } else {
-                peers.remove(node_id);
-                (None, true)
-            }
-        };
-        if removed {
-            self.notify_peer_offline(node_id);
-        }
-        conn
+        let peers = self.peers.lock().unwrap();
+        peers
+            .get(node_id)
+            .filter(|e| e.membership_gen == current_gen && e.conn.close_reason().is_none())
+            .map(|e| e.conn.clone())
     }
 
     fn notify_peer_offline(&self, node_id: &str) {
         self.clear_aux_for_peer(AuxKind::Cap, node_id, 3, b"peer offline");
         self.clear_aux_for_peer(AuxKind::Exec, node_id, 3, b"peer offline");
         self.connected_peers.lock().unwrap().peers.remove(node_id);
-        self.peer_rpc_sems.lock().unwrap().remove(node_id);
+        self.peer_rpc_sems.remove(node_id);
         let plane = self.exec_plane.lock().unwrap().as_ref().and_then(Weak::upgrade);
         if let Some(plane) = plane {
             plane.on_peer_offline(node_id);
@@ -738,7 +703,7 @@ impl ClusterNet {
         self.drain_aux_all(AuxKind::Cap, 2, b"cluster changed");
         self.drain_aux_all(AuxKind::Exec, 2, b"cluster changed");
         self.dialing.lock().unwrap().clear();
-        self.peer_rpc_sems.lock().unwrap().clear();
+        self.peer_rpc_sems.clear();
         self.connected_peers.lock().unwrap().peers.clear();
         let plane = self.exec_plane.lock().unwrap().as_ref().and_then(Weak::upgrade);
         if let Some(plane) = plane {
@@ -1199,20 +1164,19 @@ impl ClusterNet {
         let admission = self
             .db
             .call(move |s| {
-                let tx = s.conn.transaction()?;
-                let local = load_local_node(&tx)?;
-                if local.membership_gen != mgen {
-                    return Err(Error::conflict("membership changed during admission"));
-                }
-                let now = chrono::Utc::now().timestamp_millis();
-                upsert_peer_if_gen(&tx, &local.node_id, &remote_peer, now, true, mgen)?;
-                let peers = list_peers(&tx)?;
-                if !peers.iter().any(|p| p.node_id == remote_peer.node_id) {
-                    return Err(Error::bad("invalid joining peer"));
-                }
-                tx.commit()?;
-                s.presence.set_known_peer_count(peers.len());
-                Ok(())
+                s.transaction(|tx| {
+                    let local = load_local_node(tx.conn)?;
+                    if local.membership_gen != mgen {
+                        return Err(Error::conflict("membership changed during admission"));
+                    }
+                    let now = chrono::Utc::now().timestamp_millis();
+                    upsert_peer_if_gen(tx, &local.node_id, &remote_peer, now, true, mgen)?;
+                    if crate::cluster::identity::get_peer(tx.conn, &remote_peer.node_id)?.is_none()
+                    {
+                        return Err(Error::bad("invalid joining peer"));
+                    }
+                    Ok(())
+                })
             })
             .await;
         let msg = match admission {
@@ -1251,12 +1215,12 @@ impl ClusterNet {
                 entry.conn.close(code.into(), reason);
             }
         }
-        locks_map.lock().unwrap().remove(node_id);
+        locks_map.remove(node_id);
     }
 
     fn drain_aux_all(&self, kind: AuxKind, code: u32, reason: &[u8]) {
         let (peers_map, locks_map) = self.aux_maps(kind);
-        let entries: Vec<CapPeerEntry> = peers_map
+        let entries: Vec<AuxPeerEntry> = peers_map
             .lock()
             .unwrap()
             .drain()
@@ -1266,19 +1230,12 @@ impl ClusterNet {
             entry.peer_cancel.cancel();
             entry.conn.close(code.into(), reason);
         }
-        locks_map.lock().unwrap().clear();
+        locks_map.clear();
     }
 
     fn aux_dial_lock(&self, kind: AuxKind, node_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let (_, locks_map) = self.aux_maps(kind);
-        let mut map = locks_map.lock().unwrap();
-        map.retain(|_, w| w.strong_count() > 0);
-        if let Some(lock) = map.get(node_id).and_then(Weak::upgrade) {
-            return lock;
-        }
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
-        map.insert(node_id.to_owned(), Arc::downgrade(&lock));
-        lock
+        locks_map.get_or_insert_with(node_id, || tokio::sync::Mutex::new(()))
     }
 
     fn pick_aux_conn(
@@ -1441,7 +1398,7 @@ impl ClusterNet {
         }
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::AcqRel);
         let peer_cancel = gen_cancel.child_token();
-        let evicted: Vec<CapPeerEntry> = {
+        let evicted: Vec<AuxPeerEntry> = {
             if self.membership_gen() != mgen || gen_cancel.is_cancelled() {
                 conn.close(2u32.into(), b"cluster changed");
                 return None;
@@ -1454,7 +1411,7 @@ impl ClusterNet {
                     && !e.peer_cancel.is_cancelled()
                     && e.conn.close_reason().is_none()
             });
-            list.push(CapPeerEntry {
+            list.push(AuxPeerEntry {
                 conn_id,
                 membership_gen: mgen,
                 conn: conn.clone(),
@@ -1543,9 +1500,8 @@ impl ClusterNet {
                     return Err(Error::conflict("membership changed during register"));
                 }
                 let now = chrono::Utc::now().timestamp_millis();
-                upsert_peer_if_gen(&s.conn, &self_id, &remote_peer, now, true, mgen)?;
-                // Enable write notifications before the first manifest can be read.
-                crate::cluster::exec::refresh_known_peer_count(&s.conn, &s.presence)
+                upsert_peer_if_gen(&mut s.tx(), &self_id, &remote_peer, now, true, mgen)?;
+                Ok(())
             })
             .await;
         if registered.is_err() {

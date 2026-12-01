@@ -7,9 +7,11 @@ pub mod net;
 pub mod sync;
 
 use std::{
-    collections::HashSet,
+    borrow::Borrow,
+    collections::{HashMap, HashSet},
+    hash::Hash,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 use tokio::sync::{Mutex as AsyncMutex, Notify};
@@ -18,15 +20,47 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use crate::{
     Error, Result,
     events::Hub,
-    id::{AttachmentId, McpServerId, SessionId},
+    id::{AttachmentId, SessionId},
     store::Db,
 };
 
 const MAX_STAGED_SESSIONS: usize = 4096;
 
-#[derive(Clone, Debug)]
-pub enum SyncSignal {
-    SelfMetaChanged,
+pub(crate) struct WeakMap<K, V>(Mutex<HashMap<K, Weak<V>>>);
+
+impl<K, V> Default for WeakMap<K, V> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<K: Eq + Hash, V> WeakMap<K, V> {
+    pub(crate) fn get_or_insert_with<Q>(&self, key: &Q, init: impl FnOnce() -> V) -> Arc<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ToOwned<Owned = K> + ?Sized,
+    {
+        let mut map = self.0.lock().unwrap();
+        map.retain(|_, w| w.strong_count() > 0);
+        if let Some(val) = map.get(key).and_then(Weak::upgrade) {
+            return val;
+        }
+        let val = Arc::new(init());
+        map.insert(key.to_owned(), Arc::downgrade(&val));
+        val
+    }
+
+    pub(crate) fn remove<Q>(&self, key: &Q)
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.0.lock().unwrap().remove(key);
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
 }
 
 #[derive(Default)]
@@ -113,7 +147,6 @@ pub struct ClusterConfig {
 
 pub struct ClusterStart {
     pub db: Db,
-    pub client: reqwest::Client,
     pub streams: Hub,
     pub signal: Arc<ClusterSignal>,
     pub presence: Arc<exec::PresenceState>,
@@ -147,7 +180,6 @@ impl Cluster {
         );
         let sync = sync::SyncEngine::new(
             start.db.clone(),
-            start.client,
             start.streams,
             net.clone(),
             start.signal.clone(),
@@ -208,17 +240,11 @@ impl Cluster {
                 net.request_admission(&secret, &peer).await?;
                 let (secret_changed, new_gen, new_secret, peer) = db
                     .write(
-                        move |conn| {
-                            let (changed, next_gen, secret, peer) =
-                                identity::apply_join(conn, secret, peer, force)?;
-                            let peers = identity::list_peers(conn)?;
-                            Ok((changed, next_gen, secret, peer, peers.len()))
-                        },
-                        move |_, (changed, next_gen, secret, peer, count)| {
+                        move |tx| identity::apply_join(tx, secret, peer, force),
+                        move |_, (changed, next_gen, secret, peer)| {
                             if changed {
                                 presence.clear_all_remote();
                             }
-                            presence.set_known_peer_count(count);
                             Ok((changed, next_gen, secret, peer))
                         },
                     )
@@ -249,7 +275,6 @@ impl Cluster {
                         |tx| identity::apply_leave(tx),
                         move |_, res| {
                             presence.clear_all_remote();
-                            presence.set_known_peer_count(0);
                             Ok(res)
                         },
                     )
@@ -272,16 +297,5 @@ impl Cluster {
 
     pub async fn ensure_session_attachments(&self, sid: SessionId) -> Result<()> {
         self.sync.ensure_session_attachments(sid).await
-    }
-
-    pub async fn coordinate_mcp_oauth_refresh(
-        &self,
-        server_id: McpServerId,
-        generation: &str,
-        rejected_token_hash: Option<[u8; 32]>,
-    ) -> Result<sync::RefreshCoordination> {
-        self.sync
-            .coordinate_mcp_oauth_refresh(server_id, generation, rejected_token_hash)
-            .await
     }
 }

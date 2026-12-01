@@ -1,9 +1,4 @@
-use std::{
-    collections::HashMap,
-    io,
-    sync::{Arc, Mutex, Weak},
-    time::Duration,
-};
+use std::{io, sync::Arc, time::Duration};
 
 use axum::body::Bytes;
 use futures_util::StreamExt;
@@ -19,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     App,
     cluster::{
+        WeakMap,
         identity::PeerInfo,
         net::{
             ClusterNet, FrameReadErr as ReadFrameErr, PermittedBytes, read_json_frame,
@@ -223,6 +219,37 @@ impl Drop for CapStreamGuard {
     }
 }
 
+async fn next_stream_frame(
+    guard: &mut CapStreamGuard,
+    byte_budget: &Arc<Semaphore>,
+) -> std::result::Result<Option<(CapServerMsg, PermittedBytes)>, HostError> {
+    if guard.finished {
+        return Ok(None);
+    }
+    let recv = guard.recv.as_mut().expect("recv present");
+    match read_cap_frame::<CapServerMsg>(recv, CAP_RESP_HEADER_MAX, CAP_CHUNK_MAX, byte_budget)
+        .await
+    {
+        Ok((CapServerMsg::End, _)) => {
+            guard.mark_finished();
+            if let Some(send) = guard.send.as_mut() {
+                let _ = send.finish();
+            }
+            Ok(None)
+        }
+        Ok((CapServerMsg::Err(e), _)) => {
+            guard.mark_finished();
+            if let Some(send) = guard.send.as_mut() {
+                let _ = send.finish();
+            }
+            Err(e.into())
+        }
+        Ok(frame) => Ok(Some(frame)),
+        Err(ReadFrameErr::Protocol(e)) => Err(e.into()),
+        Err(ReadFrameErr::Transport(e)) => Err(HostError::coded("ENODEUNREACH", e)),
+    }
+}
+
 pub(crate) struct RemoteByteReader {
     guard: CapStreamGuard,
     byte_budget: Arc<Semaphore>,
@@ -237,36 +264,10 @@ impl RemoteByteReader {
     }
 
     pub(crate) async fn next_chunk(&mut self) -> std::result::Result<Option<Vec<u8>>, HostError> {
-        if self.guard.finished {
-            return Ok(None);
-        }
-        let recv = self.guard.recv.as_mut().expect("recv present");
-        match read_cap_frame::<CapServerMsg>(
-            recv,
-            CAP_RESP_HEADER_MAX,
-            CAP_CHUNK_MAX,
-            &self.byte_budget,
-        )
-        .await
-        {
-            Ok((CapServerMsg::Chunk, data)) => Ok(Some(data.into_vec())),
-            Ok((CapServerMsg::End, _)) => {
-                self.guard.mark_finished();
-                if let Some(send) = self.guard.send.as_mut() {
-                    let _ = send.finish();
-                }
-                Ok(None)
-            }
-            Ok((CapServerMsg::Err(e), _)) => {
-                self.guard.mark_finished();
-                if let Some(send) = self.guard.send.as_mut() {
-                    let _ = send.finish();
-                }
-                Err(e.into())
-            }
-            Ok(_) => Err("unexpected remote stream chunk frame".into()),
-            Err(ReadFrameErr::Protocol(e)) => Err(e.into()),
-            Err(ReadFrameErr::Transport(e)) => Err(HostError::coded("ENODEUNREACH", e)),
+        match next_stream_frame(&mut self.guard, &self.byte_budget).await? {
+            None => Ok(None),
+            Some((CapServerMsg::Chunk, data)) => Ok(Some(data.into_vec())),
+            Some(_) => Err("unexpected remote stream chunk frame".into()),
         }
     }
 }
@@ -287,36 +288,10 @@ impl RemoteDirReader {
     pub(crate) async fn next_entry(
         &mut self,
     ) -> std::result::Result<Option<(String, String)>, HostError> {
-        if self.guard.finished {
-            return Ok(None);
-        }
-        let recv = self.guard.recv.as_mut().expect("recv present");
-        match read_cap_frame::<CapServerMsg>(
-            recv,
-            CAP_RESP_HEADER_MAX,
-            CAP_CHUNK_MAX,
-            &self.byte_budget,
-        )
-        .await
-        {
-            Ok((CapServerMsg::DirEntry { name, kind }, _)) => Ok(Some((name, kind))),
-            Ok((CapServerMsg::End, _)) => {
-                self.guard.mark_finished();
-                if let Some(send) = self.guard.send.as_mut() {
-                    let _ = send.finish();
-                }
-                Ok(None)
-            }
-            Ok((CapServerMsg::Err(e), _)) => {
-                self.guard.mark_finished();
-                if let Some(send) = self.guard.send.as_mut() {
-                    let _ = send.finish();
-                }
-                Err(e.into())
-            }
-            Ok(_) => Err("unexpected remote directory frame".into()),
-            Err(ReadFrameErr::Protocol(e)) => Err(e.into()),
-            Err(ReadFrameErr::Transport(e)) => Err(HostError::coded("ENODEUNREACH", e)),
+        match next_stream_frame(&mut self.guard, &self.byte_budget).await? {
+            None => Ok(None),
+            Some((CapServerMsg::DirEntry { name, kind }, _)) => Ok(Some((name, kind))),
+            Some(_) => Err("unexpected remote directory frame".into()),
         }
     }
 }
@@ -402,7 +377,7 @@ impl RemoteByteWriter {
 pub struct CapServer {
     app: App,
     global_sem: Arc<Semaphore>,
-    peer_sems: Mutex<HashMap<String, Weak<Semaphore>>>,
+    peer_sems: WeakMap<String, Semaphore>,
     byte_budget: Arc<Semaphore>,
 }
 
@@ -411,20 +386,14 @@ impl CapServer {
         Self {
             app,
             global_sem: Arc::new(Semaphore::new(MAX_GLOBAL_INBOUND_CAP)),
-            peer_sems: Mutex::default(),
+            peer_sems: WeakMap::default(),
             byte_budget: Arc::new(Semaphore::new(MAX_CAP_BYTE_PERMITS)),
         }
     }
 
     fn peer_sem(&self, node_id: &str) -> Arc<Semaphore> {
-        let mut map = self.peer_sems.lock().unwrap();
-        map.retain(|_, w| w.strong_count() > 0);
-        if let Some(sem) = map.get(node_id).and_then(Weak::upgrade) {
-            return sem;
-        }
-        let sem = Arc::new(Semaphore::new(MAX_PEER_INBOUND_CAP));
-        map.insert(node_id.to_owned(), Arc::downgrade(&sem));
-        sem
+        self.peer_sems
+            .get_or_insert_with(node_id, || Semaphore::new(MAX_PEER_INBOUND_CAP))
     }
 
     async fn send_err(send: &mut SendStream, err: impl Into<HostError>) {
@@ -528,7 +497,7 @@ impl CapServer {
         call_cancel: CancellationToken,
     ) {
         let stopped = send.stopped();
-        tokio::spawn(async move {
+        self.app.workers.spawn(async move {
             let mut probe = [0u8; 1];
             tokio::select! {
                 biased;
@@ -664,7 +633,7 @@ impl CapServer {
         let cancel_tok = call_cancel.clone();
         let stopped = send.stopped();
         let budget = self.byte_budget.clone();
-        tokio::spawn(async move {
+        self.app.workers.spawn(async move {
             tokio::select! {
                 biased;
                 _ = cancel_tok.cancelled() => {}
@@ -680,7 +649,7 @@ impl CapServer {
         let progress = Arc::new(RemoteCommandProgress::default());
         let cmd_progress = progress.clone();
         let cmd_cancel = call_cancel.clone();
-        let mut cmd_handle = tokio::spawn(async move {
+        let mut cmd_handle = self.app.workers.spawn(async move {
             let preview = CommandPreview::Remote(&cmd_progress);
             cm_io::execute_command_validated(
                 &program,
@@ -1010,7 +979,7 @@ impl CapServer {
             let upload_cancel = call_cancel.clone();
             let stopped = send.stopped();
             let budget = self.byte_budget.clone();
-            tokio::spawn(async move {
+            self.app.workers.spawn(async move {
                 let mut drop_rx = false;
                 let mut eof_or_aborted = false;
                 loop {
@@ -1257,19 +1226,8 @@ pub(crate) async fn execute_remote(
             }
             let path = files::path_arg(&args, "path")?.to_string_lossy().into_owned();
             let slot = host.streams.reserve()?;
-            let (_conn, peer_cancel, mut send, mut recv) =
-                open_cap_bi(&host.app.cluster.net, &peer, &host.cancel).await?;
-            if let Err(e) =
-                write_cap_frame(&mut send, &CapReq::FsReadStream { path }, None).await
-            {
-                let _ = send.reset(1u32.into());
-                let _ = recv.stop(1u32.into());
-                return Err(HostError::coded("ENODEUNREACH", e));
-            }
-            let mut guard = CapStreamGuard::new(Some(send), recv);
-            let budget = client_byte_budget();
-            read_opened(guard.recv.as_mut().unwrap(), &host.cancel, &peer_cancel, &peer.name, &budget).await?;
-            let (send, recv) = guard.take_halves();
+            let (send, recv, budget) =
+                open_remote_fs_stream(host, &peer, &CapReq::FsReadStream { path }).await?;
             let id = slot.insert(StreamResource::RemoteReader(RemoteByteReader::new(
                 send, recv, budget,
             )));
@@ -1282,19 +1240,8 @@ pub(crate) async fn execute_remote(
             let append = files::flag(&args, "append", false)?;
             let path = files::path_arg(&args, "path")?.to_string_lossy().into_owned();
             let slot = host.streams.reserve()?;
-            let (_conn, peer_cancel, mut send, mut recv) =
-                open_cap_bi(&host.app.cluster.net, &peer, &host.cancel).await?;
-            if let Err(e) =
-                write_cap_frame(&mut send, &CapReq::FsWriteStream { path, append }, None).await
-            {
-                let _ = send.reset(1u32.into());
-                let _ = recv.stop(1u32.into());
-                return Err(HostError::coded("ENODEUNREACH", e));
-            }
-            let mut guard = CapStreamGuard::new(Some(send), recv);
-            let budget = client_byte_budget();
-            read_opened(guard.recv.as_mut().unwrap(), &host.cancel, &peer_cancel, &peer.name, &budget).await?;
-            let (send, recv) = guard.take_halves();
+            let (send, recv, budget) =
+                open_remote_fs_stream(host, &peer, &CapReq::FsWriteStream { path, append }).await?;
             let id = slot.insert(StreamResource::RemoteWriter(RemoteByteWriter::new(
                 send.expect("send present"),
                 recv,
@@ -1305,17 +1252,8 @@ pub(crate) async fn execute_remote(
         "fs.readDir" => {
             let path = files::path_arg(&args, "path")?.to_string_lossy().into_owned();
             let slot = host.streams.reserve()?;
-            let (_conn, peer_cancel, mut send, mut recv) =
-                open_cap_bi(&host.app.cluster.net, &peer, &host.cancel).await?;
-            if let Err(e) = write_cap_frame(&mut send, &CapReq::FsReadDir { path }, None).await {
-                let _ = send.reset(1u32.into());
-                let _ = recv.stop(1u32.into());
-                return Err(HostError::coded("ENODEUNREACH", e));
-            }
-            let mut guard = CapStreamGuard::new(Some(send), recv);
-            let budget = client_byte_budget();
-            read_opened(guard.recv.as_mut().unwrap(), &host.cancel, &peer_cancel, &peer.name, &budget).await?;
-            let (send, recv) = guard.take_halves();
+            let (send, recv, budget) =
+                open_remote_fs_stream(host, &peer, &CapReq::FsReadDir { path }).await?;
             let id = slot.insert(StreamResource::RemoteDir(RemoteDirReader::new(
                 send, recv, budget,
             )));
@@ -1333,6 +1271,32 @@ pub(crate) async fn execute_remote(
         }
         _ => execute_remote_simple_call(host, &peer, op, args, data).await,
     }
+}
+
+async fn open_remote_fs_stream(
+    host: &Host,
+    peer: &PeerInfo,
+    req: &CapReq,
+) -> std::result::Result<(Option<SendStream>, RecvStream, Arc<Semaphore>), HostError> {
+    let (_conn, peer_cancel, mut send, mut recv) =
+        open_cap_bi(&host.app.cluster.net, peer, &host.cancel).await?;
+    if let Err(e) = write_cap_frame(&mut send, req, None).await {
+        let _ = send.reset(1u32.into());
+        let _ = recv.stop(1u32.into());
+        return Err(HostError::coded("ENODEUNREACH", e));
+    }
+    let mut guard = CapStreamGuard::new(Some(send), recv);
+    let budget = client_byte_budget();
+    read_opened(
+        guard.recv.as_mut().unwrap(),
+        &host.cancel,
+        &peer_cancel,
+        &peer.name,
+        &budget,
+    )
+    .await?;
+    let (send, recv) = guard.take_halves();
+    Ok((send, recv, budget))
 }
 
 async fn read_opened(
@@ -1890,62 +1854,16 @@ async fn execute_remote_http_stream(
                         }
                     }
                 };
-                match (frame, reclaimed_send) {
-                    (Ok((CapServerMsg::HttpHead { status, headers }, _)), maybe_s) => {
-                        let slot = slot.expect("stream slot reserved");
-                        let id = slot.insert_with_deadline(
-                            StreamResource::RemoteReader(RemoteByteReader::new(
-                                maybe_s,
-                                recv,
-                                budget.clone(),
-                            )),
-                            stream_deadline,
-                        );
-                        break Ok(Reply::value(json!({
-                            "status": status,
-                            "headers": headers,
-                            "body": id,
-                        })));
-                    }
-                    (Ok((CapServerMsg::Reply { value, has_data }, body)), maybe_s) => {
-                        if let Some(mut s) = maybe_s {
-                            let _ = s.finish();
-                        }
-                        break Ok(Reply {
-                            value,
-                            data: has_data.then(|| body.into_vec()),
-                        });
-                    }
-                    (Ok((CapServerMsg::Err(e), _)), maybe_s) => {
-                        if let Some(mut s) = maybe_s {
-                            let _ = s.finish();
-                        }
-                        break Err(e.into());
-                    }
-                    (Ok(_), maybe_s) => {
-                        if let Some(mut s) = maybe_s {
-                            let _ = s.reset(1u32.into());
-                        }
-                        let _ = recv.stop(1u32.into());
-                        break Err(format!("unexpected remote reply for {op}").into());
-                    }
-                    (Err(ReadFrameErr::Protocol(e)), maybe_s) => {
-                        if let Some(mut s) = maybe_s {
-                            let _ = s.reset(1u32.into());
-                        }
-                        let _ = recv.stop(1u32.into());
-                        break Err(e.into());
-                    }
-                    (Err(ReadFrameErr::Transport(e)), maybe_s) => {
-                        if let Some(mut s) = maybe_s {
-                            let _ = s.reset(1u32.into());
-                        }
-                        break Err(HostError::coded(
-                            "ENODEUNREACH",
-                            format!("node {} disconnected during {op}: {e}", peer.name),
-                        ));
-                    }
-                }
+                break decode_remote_http_reply(
+                    frame,
+                    reclaimed_send,
+                    recv,
+                    slot,
+                    stream_deadline,
+                    &budget,
+                    op,
+                    &peer.name,
+                );
             }
         }
     };
@@ -1956,6 +1874,75 @@ async fn execute_remote_http_stream(
         let _ = s.reset(1u32.into());
     }
     result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_remote_http_reply(
+    frame: std::result::Result<(CapServerMsg, PermittedBytes), ReadFrameErr>,
+    maybe_send: Option<SendStream>,
+    mut recv: RecvStream,
+    slot: Option<crate::codemode::StreamReservation<'_>>,
+    stream_deadline: Option<(tokio::time::Instant, &'static str)>,
+    budget: &Arc<Semaphore>,
+    op: &str,
+    peer_name: &str,
+) -> std::result::Result<Reply, HostError> {
+    match frame {
+        Ok((CapServerMsg::HttpHead { status, headers }, _)) => {
+            let slot = slot.expect("stream slot reserved");
+            let id = slot.insert_with_deadline(
+                StreamResource::RemoteReader(RemoteByteReader::new(
+                    maybe_send,
+                    recv,
+                    budget.clone(),
+                )),
+                stream_deadline,
+            );
+            Ok(Reply::value(json!({
+                "status": status,
+                "headers": headers,
+                "body": id,
+            })))
+        }
+        Ok((CapServerMsg::Reply { value, has_data }, body)) => {
+            if let Some(mut s) = maybe_send {
+                let _ = s.finish();
+            }
+            Ok(Reply {
+                value,
+                data: has_data.then(|| body.into_vec()),
+            })
+        }
+        Ok((CapServerMsg::Err(e), _)) => {
+            if let Some(mut s) = maybe_send {
+                let _ = s.finish();
+            }
+            Err(e.into())
+        }
+        Ok(_) => {
+            if let Some(mut s) = maybe_send {
+                let _ = s.reset(1u32.into());
+            }
+            let _ = recv.stop(1u32.into());
+            Err(format!("unexpected remote reply for {op}").into())
+        }
+        Err(ReadFrameErr::Protocol(e)) => {
+            if let Some(mut s) = maybe_send {
+                let _ = s.reset(1u32.into());
+            }
+            let _ = recv.stop(1u32.into());
+            Err(e.into())
+        }
+        Err(ReadFrameErr::Transport(e)) => {
+            if let Some(mut s) = maybe_send {
+                let _ = s.reset(1u32.into());
+            }
+            Err(HostError::coded(
+                "ENODEUNREACH",
+                format!("node {peer_name} disconnected during {op}: {e}"),
+            ))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1988,43 +1975,18 @@ async fn finish_remote_http_wait(
             CAP_RESP_HEADER_MAX,
             max_body,
             budget,
-        ) => match frame {
-            Ok((CapServerMsg::HttpHead { status, headers }, _)) => {
-                let slot = slot.expect("stream slot reserved");
-                let (send, recv) = guard.take_halves();
-                let id = slot.insert_with_deadline(
-                    StreamResource::RemoteReader(RemoteByteReader::new(send, recv, budget.clone())),
-                    stream_deadline,
-                );
-                Ok(Reply::value(json!({
-                    "status": status,
-                    "headers": headers,
-                    "body": id,
-                })))
-            }
-            Ok((CapServerMsg::Reply { value, has_data }, body)) => {
-                guard.mark_finished();
-                if let Some(s) = guard.send.as_mut() {
-                    let _ = s.finish();
-                }
-                Ok(Reply {
-                    value,
-                    data: has_data.then(|| body.into_vec()),
-                })
-            }
-            Ok((CapServerMsg::Err(e), _)) => {
-                guard.mark_finished();
-                if let Some(s) = guard.send.as_mut() {
-                    let _ = s.finish();
-                }
-                Err(e.into())
-            }
-            Ok(_) => Err(format!("unexpected remote reply for {op}").into()),
-            Err(ReadFrameErr::Protocol(e)) => Err(e.into()),
-            Err(ReadFrameErr::Transport(e)) => Err(HostError::coded(
-                "ENODEUNREACH",
-                format!("node {} disconnected during {op}: {e}", peer.name),
-            )),
+        ) => {
+            let (send, recv) = guard.take_halves();
+            decode_remote_http_reply(
+                frame,
+                send,
+                recv,
+                slot,
+                stream_deadline,
+                budget,
+                op,
+                &peer.name,
+            )
         }
     }
 }

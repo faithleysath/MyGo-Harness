@@ -5,7 +5,7 @@ use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result};
+use crate::{Error, Result, store::DbTx};
 
 const INVITE_PREFIX: &str = "mygo-cluster-v1:";
 pub const MAX_CLUSTER_PEERS: usize = 256;
@@ -320,57 +320,56 @@ pub fn decode_invite(invite: &str) -> Result<([u8; 32], PeerInfo)> {
 }
 
 pub fn apply_join(
-    conn: &Connection,
+    tx: &mut DbTx<'_>,
     new_secret: [u8; 32],
     peer: PeerInfo,
     force: bool,
 ) -> Result<(bool, i64, [u8; 32], PeerInfo)> {
-    let local = load_local_node(conn)?;
+    let local = load_local_node(tx.conn)?;
     let secret_changed = local.cluster_secret != new_secret;
     let next_gen = if secret_changed {
-        let has_peers: bool =
-            conn.query_row("SELECT EXISTS(SELECT 1 FROM cluster_peers)", [], |r| r.get(0))?;
+        let has_peers: bool = tx.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cluster_peers)",
+            [],
+            |r| r.get(0),
+        )?;
         if has_peers && !force {
             return Err(Error::conflict(
                 "node already belongs to another cluster; pass force=true to switch clusters",
             ));
         }
         let next_gen = local.membership_gen + 1;
-        conn.execute(
+        tx.conn.execute(
             "UPDATE local_node SET cluster_secret=?1, membership_gen=?2 WHERE id=1",
             params![new_secret.as_slice(), next_gen],
         )?;
-        conn.execute("DELETE FROM cluster_peers", [])?;
-        conn.execute("DELETE FROM peer_catalog_cursors", [])?;
-        conn.execute(
-            "UPDATE mcp_oauth SET pending_refresh=NULL WHERE pending_refresh IS NOT NULL",
-            [],
-        )?;
+        tx.conn.execute("DELETE FROM cluster_peers", [])?;
+        tx.conn.execute("DELETE FROM peer_catalog_cursors", [])?;
+        crate::mcp::oauth::clear_all_pending_refreshes(tx.conn)?;
+        tx.stage_peers_changed();
         next_gen
     } else {
         local.membership_gen
     };
     let now = chrono::Utc::now().timestamp_millis();
-    upsert_peer(conn, &local.node_id, &peer, now, true)?;
+    upsert_peer(tx, &local.node_id, &peer, now, true)?;
     Ok((secret_changed, next_gen, new_secret, peer))
 }
 
-pub fn apply_leave(conn: &Connection) -> Result<(i64, [u8; 32], LocalNode)> {
-    let local = load_local_node(conn)?;
+pub fn apply_leave(tx: &mut DbTx<'_>) -> Result<(i64, [u8; 32], LocalNode)> {
+    let local = load_local_node(tx.conn)?;
     let mut new_secret = [0u8; 32];
     getrandom::fill(&mut new_secret).map_err(|_| Error::internal("entropy unavailable"))?;
     let next_gen = local.membership_gen + 1;
-    conn.execute(
+    tx.conn.execute(
         "UPDATE local_node SET cluster_secret=?1, membership_gen=?2 WHERE id=1",
         params![new_secret.as_slice(), next_gen],
     )?;
-    conn.execute("DELETE FROM cluster_peers", [])?;
-    conn.execute("DELETE FROM peer_catalog_cursors", [])?;
-    conn.execute(
-        "UPDATE mcp_oauth SET pending_refresh=NULL WHERE pending_refresh IS NOT NULL",
-        [],
-    )?;
-    let updated = load_local_node(conn)?;
+    tx.conn.execute("DELETE FROM cluster_peers", [])?;
+    tx.conn.execute("DELETE FROM peer_catalog_cursors", [])?;
+    crate::mcp::oauth::clear_all_pending_refreshes(tx.conn)?;
+    tx.stage_peers_changed();
+    let updated = load_local_node(tx.conn)?;
     Ok((next_gen, new_secret, updated))
 }
 
@@ -388,7 +387,7 @@ pub fn assert_membership_gen(conn: &Connection, expected_gen: i64) -> Result<()>
 }
 
 pub fn upsert_peer_if_gen(
-    conn: &Connection,
+    tx: &mut DbTx<'_>,
     self_node_id: &str,
     peer: &PeerInfo,
     now: i64,
@@ -396,20 +395,24 @@ pub fn upsert_peer_if_gen(
     expected_gen: i64,
 ) -> Result<bool> {
     let current_gen: i64 =
-        conn.query_row("SELECT membership_gen FROM local_node WHERE id=1", [], |r| r.get(0))?;
+        tx.conn
+            .query_row("SELECT membership_gen FROM local_node WHERE id=1", [], |r| {
+                r.get(0)
+            })?;
     if current_gen != expected_gen {
         return Ok(false);
     }
-    upsert_peer(conn, self_node_id, peer, now, direct)
+    upsert_peer(tx, self_node_id, peer, now, direct)
 }
 
 pub fn upsert_peer(
-    conn: &Connection,
+    tx: &mut DbTx<'_>,
     self_node_id: &str,
     peer: &PeerInfo,
     now: i64,
     direct: bool,
 ) -> Result<bool> {
+    let conn = tx.conn;
     if peer.node_id == self_node_id || peer.node_id.parse::<EndpointId>().is_err() {
         return Ok(false);
     }
@@ -461,6 +464,7 @@ pub fn upsert_peer(
                     direct_seen
                 ],
             )?;
+            tx.stage_peers_changed();
             Ok(true)
         }
         Some((old_seq, old_addrs, old_addrs_ts)) => {
@@ -509,27 +513,46 @@ pub fn upsert_peer(
     }
 }
 
+fn peer_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PeerInfo> {
+    let addrs_raw: String = r.get(6)?;
+    let addrs: Vec<String> = serde_json::from_str(&addrs_raw).unwrap_or_default();
+    Ok(PeerInfo {
+        node_id: r.get(0)?,
+        name: r.get(1)?,
+        description: r.get(2)?,
+        os: r.get(3)?,
+        arch: r.get(4)?,
+        meta_seq: r.get(5)?,
+        addrs,
+        addrs_ts: r.get(7)?,
+        last_seen_at: r.get(8)?,
+    })
+}
+
+pub fn get_peer(conn: &Connection, node_id: &str) -> Result<Option<PeerInfo>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT node_id,name,description,os,arch,meta_seq,addrs_json,addrs_ts,last_seen_at
+             FROM cluster_peers WHERE node_id=?1",
+        )?
+        .query_row([node_id], peer_from_row)
+        .optional()?)
+}
+
+pub fn count_peers(conn: &Connection) -> Result<usize> {
+    let count: i64 = conn
+        .prepare_cached("SELECT count(*) FROM cluster_peers")?
+        .query_row([], |r| r.get(0))?;
+    Ok(usize::try_from(count).unwrap_or(0))
+}
+
 pub fn list_peers(conn: &Connection) -> Result<Vec<PeerInfo>> {
     let mut stmt = conn.prepare_cached(
         "SELECT node_id,name,description,os,arch,meta_seq,addrs_json,addrs_ts,last_seen_at
          FROM cluster_peers ORDER BY name, node_id",
     )?;
     let rows = stmt
-        .query_map([], |r| {
-            let addrs_raw: String = r.get(6)?;
-            let addrs: Vec<String> = serde_json::from_str(&addrs_raw).unwrap_or_default();
-            Ok(PeerInfo {
-                node_id: r.get(0)?,
-                name: r.get(1)?,
-                description: r.get(2)?,
-                os: r.get(3)?,
-                arch: r.get(4)?,
-                meta_seq: r.get(5)?,
-                addrs,
-                addrs_ts: r.get(7)?,
-                last_seen_at: r.get(8)?,
-            })
-        })?
+        .query_map([], peer_from_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
@@ -645,18 +668,17 @@ pub fn sample_peers_for_pex(mut peers: Vec<PeerInfo>, limit: usize) -> Vec<PeerI
     peers
 }
 
-pub fn delete_peer(conn: &Connection, node_id: &str) -> Result<bool> {
-    let changed = conn.execute("DELETE FROM cluster_peers WHERE node_id=?", [node_id])?;
+pub fn delete_peer(tx: &mut DbTx<'_>, node_id: &str) -> Result<bool> {
+    let changed = tx
+        .conn
+        .execute("DELETE FROM cluster_peers WHERE node_id=?", [node_id])?;
     if changed > 0 {
-        conn.execute(
+        tx.conn.execute(
             "DELETE FROM peer_catalog_cursors WHERE peer_node_id=?",
             [node_id],
         )?;
-        conn.execute(
-            "UPDATE mcp_oauth SET pending_refresh=NULL
-             WHERE json_extract(pending_refresh,'$.coordinator')=?1",
-            [node_id],
-        )?;
+        crate::mcp::oauth::clear_pending_refreshes_for_coordinator(tx.conn, node_id)?;
+        tx.stage_peers_changed();
     }
     Ok(changed > 0)
 }

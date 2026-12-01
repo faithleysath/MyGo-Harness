@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io::Seek,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -19,16 +19,16 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use crate::{
     Error, Result,
     cluster::{
-        ClusterSignal,
+        ClusterSignal, WeakMap,
         identity::{
             MAX_PEX_PEERS, PeerInfo, assert_membership_gen, list_peers, load_local_node,
             sample_peers_for_pex, self_peer_info, upsert_peer_if_gen,
         },
         ledger::{
             self, CALLS_SCOPE, CatalogDelta, McpServerWire, SessionDelta, apply_catalog_delta,
-            apply_session_delta, is_session_watched, list_watched_sessions, load_mcp_wire,
-            mark_session_watched, merge_mcp_server_wire, read_catalog_delta,
-            read_session_delta, read_vector, session_branch_complete, session_scope,
+            apply_session_delta, is_session_watched, list_watched_sessions, mark_session_watched,
+            merge_mcp_server_wire, read_catalog_delta, read_session_delta, read_vector,
+            session_branch_complete, session_scope,
         },
         net::{
             ClusterNet, RPC_BODY_MAX, RPC_READ_DEADLINE, RPC_REQ_HEADER_MAX, RPC_RESP_HEADER_MAX,
@@ -151,35 +151,10 @@ pub struct SyncSummary {
     pub sessions_updated: usize,
 }
 
-pub enum RefreshCoordination {
-    Local,
-    Delegated { reauth_required: bool },
-    PendingConfirmation,
-}
-
-struct LockTable<K> {
-    map: Mutex<HashMap<K, Weak<AsyncMutex<()>>>>,
-}
-
-impl<K> Default for LockTable<K> {
-    fn default() -> Self {
-        Self {
-            map: Mutex::default(),
-        }
-    }
-}
-
-impl<K: Eq + std::hash::Hash + Clone> LockTable<K> {
-    fn lock_for(&self, key: K) -> Arc<AsyncMutex<()>> {
-        let mut map = self.map.lock().unwrap();
-        map.retain(|_, w| w.strong_count() > 0);
-        if let Some(lock) = map.get(&key).and_then(Weak::upgrade) {
-            return lock;
-        }
-        let lock = Arc::new(AsyncMutex::new(()));
-        map.insert(key, Arc::downgrade(&lock));
-        lock
-    }
+pub(crate) struct OAuthRefreshOutcome {
+    pub status: OAuthRefreshStatus,
+    pub server: Option<McpServerWire>,
+    pub error: Option<String>,
 }
 
 enum InboundWork {
@@ -255,14 +230,13 @@ fn missing_attachment(
 
 pub struct SyncEngine {
     db: Db,
-    client: reqwest::Client,
     streams: Hub,
     net: Arc<ClusterNet>,
     signal: Arc<ClusterSignal>,
-    catalog_locks: LockTable<String>,
-    session_locks: LockTable<(SessionId, String)>,
-    mcp_locks: LockTable<McpServerId>,
-    att_locks: LockTable<[u8; 32]>,
+    catalog_locks: WeakMap<String, AsyncMutex<()>>,
+    session_locks: WeakMap<(SessionId, String), AsyncMutex<()>>,
+    mcp_locks: WeakMap<McpServerId, AsyncMutex<()>>,
+    att_locks: WeakMap<[u8; 32], AsyncMutex<()>>,
     att_byte_budget: Arc<Semaphore>,
     attachment_probes: Semaphore,
     blocking_sem: Arc<Semaphore>,
@@ -275,21 +249,19 @@ pub struct SyncEngine {
 impl SyncEngine {
     pub fn new(
         db: Db,
-        client: reqwest::Client,
         streams: Hub,
         net: Arc<ClusterNet>,
         signal: Arc<ClusterSignal>,
     ) -> Arc<Self> {
         Arc::new(Self {
             db,
-            client,
             streams,
             net,
             signal,
-            catalog_locks: LockTable::default(),
-            session_locks: LockTable::default(),
-            mcp_locks: LockTable::default(),
-            att_locks: LockTable::default(),
+            catalog_locks: WeakMap::default(),
+            session_locks: WeakMap::default(),
+            mcp_locks: WeakMap::default(),
+            att_locks: WeakMap::default(),
             att_byte_budget: Arc::new(Semaphore::new(MAX_ATT_BYTE_PERMITS)),
             attachment_probes: Semaphore::new(MAX_ATTACHMENT_PROBES),
             blocking_sem: Arc::new(Semaphore::new(MAX_BLOCKING_CODEC)),
@@ -298,6 +270,23 @@ impl SyncEngine {
             outbound_retries: Mutex::default(),
             sync_now_gate: AsyncMutex::new(()),
         })
+    }
+
+    pub(crate) fn db(&self) -> &Db {
+        &self.db
+    }
+
+    pub(crate) fn net(&self) -> &Arc<ClusterNet> {
+        &self.net
+    }
+
+    pub(crate) fn signal(&self) -> &Arc<ClusterSignal> {
+        &self.signal
+    }
+
+    pub(crate) fn mcp_lock(&self, server_id: McpServerId) -> Arc<AsyncMutex<()>> {
+        self.mcp_locks
+            .get_or_insert_with(&server_id, || AsyncMutex::new(()))
     }
 
     pub fn on_membership_switched(&self) {
@@ -717,8 +706,9 @@ impl SyncEngine {
                         if local.membership_gen != conn_gen {
                             return Err(Error::conflict("membership changed during PEX"));
                         }
+                        let mut tx = s.tx();
                         let mut changed = upsert_peer_if_gen(
-                            &s.conn,
+                            &mut tx,
                             &local.node_id,
                             &self_info,
                             now,
@@ -727,7 +717,7 @@ impl SyncEngine {
                         )?;
                         for p in peers {
                             changed |= upsert_peer_if_gen(
-                                &s.conn,
+                                &mut tx,
                                 &local.node_id,
                                 &p,
                                 now,
@@ -737,7 +727,6 @@ impl SyncEngine {
                         }
                         let my_info = self_peer_info(&local, &addr);
                         let peers = list_peers(&s.conn)?;
-                        s.presence.set_known_peer_count(peers.len());
                         let my_peers = sample_peers_for_pex(peers, MAX_PEX_PEERS);
                         Ok((my_info, my_peers, changed))
                     })
@@ -925,143 +914,27 @@ impl SyncEngine {
                 caller_server,
                 rejected_token_hash,
                 hops_left,
-            } => {
-                let lock = self.mcp_locks.lock_for(server_id);
-                let _guard = lock.lock().await;
-                if let Some(caller_wire) = caller_server {
-                    let changed = self
-                        .db
-                        .call(move |s| {
-                            assert_membership_gen(&s.conn, conn_gen)?;
-                            let (changed, ch) =
-                                s.tx_silent(|tx| merge_mcp_server_wire(tx, &caller_wire))?;
-                            if let Some(ch) = ch {
-                                s.mcp.apply_sync_change(ch);
-                            }
-                            if changed {
-                                s.publish_global("mcp.updated", json!({ "id": server_id }));
-                            }
-                            Ok(changed)
-                        })
-                        .await?;
-                    if changed {
-                        self.signal.notify_changes(true, Vec::new());
-                    }
-                }
-                if hops_left > 0 {
-                    let remote_holders = self.query_mcp_participants(server_id).await;
-                    let next_coord = remote_holders
-                        .into_iter()
-                        .filter(|p| p.as_str() < self.net.local_node_id())
-                        .min();
-                    if let Some(next_coord) = next_coord {
-                        let local_wire = self
-                            .db
-                            .call(move |s| {
-                                assert_membership_gen(&s.conn, conn_gen)?;
-                                load_mcp_wire(&s.conn, server_id)
-                            })
-                            .await?;
-                        match self
-                            .rpc(
-                                &next_coord,
-                                &RpcReq::OAuthRefresh {
-                                    server_id,
-                                    generation: generation.clone(),
-                                    caller_server: local_wire,
-                                    rejected_token_hash,
-                                    hops_left: hops_left - 1,
-                                },
-                                RPC_TIMEOUT_OAUTH,
-                            )
-                            .await
-                        {
-                            Ok((
-                                RpcResp::OAuthRefreshResult {
-                                    status,
-                                    server,
-                                    error,
-                                },
-                                _,
-                            )) => {
-                                if let Some(ref w) = server {
-                                    let w_clone = w.clone();
-                                    let changed = self
-                                        .db
-                                        .call(move |s| {
-                                            assert_membership_gen(&s.conn, conn_gen)?;
-                                            let (changed, ch) =
-                                                s.tx_silent(|tx| merge_mcp_server_wire(tx, &w_clone))?;
-                                            if let Some(ch) = ch {
-                                                s.mcp.apply_sync_change(ch);
-                                            }
-                                            if changed {
-                                                s.publish_global(
-                                                    "mcp.updated",
-                                                    json!({ "id": server_id }),
-                                                );
-                                            }
-                                            Ok(changed)
-                                        })
-                                        .await?;
-                                    if changed
-                                        || status == OAuthRefreshStatus::Refreshed
-                                        || status == OAuthRefreshStatus::ReauthRequired
-                                    {
-                                        self.signal.notify_changes(true, Vec::new());
-                                    }
-                                }
-                                return Ok((
-                                    RpcResp::OAuthRefreshResult {
-                                        status,
-                                        server,
-                                        error,
-                                    },
-                                    None,
-                                ));
-                            }
-                            Ok(_) | Err(_) => {
-                                return Ok((
-                                    RpcResp::Error {
-                                        message: "upstream OAuth refresh coordinator unreachable"
-                                            .into(),
-                                    },
-                                    None,
-                                ));
-                            }
-                        }
-                    }
-                }
-                let res = crate::mcp::oauth::refresh_shared_as_coordinator(
-                    &self.db,
-                    &self.client,
-                    server_id,
-                    &generation,
-                    rejected_token_hash,
-                )
-                .await;
-                match res {
-                    Ok(coord) => {
-                        if coord.status == OAuthRefreshStatus::Refreshed
-                            || coord.status == OAuthRefreshStatus::ReauthRequired
-                        {
-                            self.signal.notify_changes(true, Vec::new());
-                        }
-                        Ok((
-                            RpcResp::OAuthRefreshResult {
-                                status: coord.status,
-                                server: coord.server,
-                                error: coord.error,
-                            },
-                            None,
-                        ))
-                    }
-                    Err(err) => Ok((
-                        RpcResp::Error { message: err.1 },
-                        None,
-                    )),
-                }
-            }
+            } => match crate::mcp::oauth::coord::handle_refresh_rpc(
+                self,
+                conn_gen,
+                server_id,
+                generation,
+                caller_server,
+                rejected_token_hash,
+                hops_left,
+            )
+            .await
+            {
+                Ok(res) => Ok((
+                    RpcResp::OAuthRefreshResult {
+                        status: res.status,
+                        server: res.server,
+                        error: res.error,
+                    },
+                    None,
+                )),
+                Err(err) => Ok((RpcResp::Error { message: err.1 }, None)),
+            },
         }
     }
 
@@ -1115,14 +988,13 @@ impl SyncEngine {
                     if local.membership_gen != mgen {
                         return Ok(false);
                     }
+                    let mut tx = s.tx();
                     let mut changed =
-                        upsert_peer_if_gen(&s.conn, &local.node_id, &self_info, now, true, mgen)?;
+                        upsert_peer_if_gen(&mut tx, &local.node_id, &self_info, now, true, mgen)?;
                     for p in peers {
                         changed |=
-                            upsert_peer_if_gen(&s.conn, &local.node_id, &p, now, false, mgen)?;
+                            upsert_peer_if_gen(&mut tx, &local.node_id, &p, now, false, mgen)?;
                     }
-                    let all = list_peers(&s.conn)?;
-                    s.presence.set_known_peer_count(all.len());
                     Ok(changed)
                 })
                 .await?;
@@ -1285,7 +1157,9 @@ impl SyncEngine {
         peer_id: &str,
         expected_mgen: i64,
     ) -> Result<(bool, usize, bool)> {
-        let lock = self.catalog_locks.lock_for(peer_id.to_owned());
+        let lock = self
+            .catalog_locks
+            .get_or_insert_with(peer_id, || AsyncMutex::new(()));
         let _guard = lock.lock().await;
         let mut any_changed = false;
         let mut total_rows = 0usize;
@@ -1389,7 +1263,9 @@ impl SyncEngine {
         peer_id: &str,
         expected_mgen: i64,
     ) -> Result<(bool, bool)> {
-        let lock = self.session_locks.lock_for((sid, peer_id.to_owned()));
+        let lock = self
+            .session_locks
+            .get_or_insert_with(&(sid, peer_id.to_owned()), || AsyncMutex::new(()));
         let _guard = lock.lock().await;
         let mut any_changed = false;
         let mut caught_up = false;
@@ -1675,113 +1551,81 @@ impl SyncEngine {
     }
 
     pub async fn sync_session_strict(&self, sid: SessionId, peers: &[String]) -> Result<()> {
-        if self.is_session_deleted_local(sid).await? {
-            return Err(rusqlite::Error::QueryReturnedNoRows.into());
-        }
-        let mgen = self.net.membership_gen();
-        if !peers.is_empty() {
-            let results: Vec<Result<()>> = stream::iter(peers.iter().cloned())
-                .map(|peer_id| async move {
-                    if self.net.membership_gen() != mgen {
-                        return Err(Error::conflict("membership generation changed"));
-                    }
-                    let (_, _, cat_caught_up) = self
-                        .pull_catalog_from_peer(&peer_id, mgen)
-                        .await
-                        .map_err(|err| {
-                            if self.net.membership_gen() != mgen {
-                                Error::conflict("membership generation changed")
-                            } else {
-                                Error(
-                                    StatusCode::SERVICE_UNAVAILABLE,
-                                    format!("catalog sync with peer {peer_id} failed: {}", err.1),
-                                )
-                            }
-                        })?;
-                    if self.net.membership_gen() != mgen {
-                        return Err(Error::conflict("membership generation changed"));
-                    }
-                    if !cat_caught_up {
-                        return Err(Error(
-                            StatusCode::GATEWAY_TIMEOUT,
-                            format!(
-                                "catalog sync with peer {peer_id} truncated before catching up"
-                            ),
-                        ));
-                    }
-                    let (_, sess_caught_up) = self
-                        .pull_session_from_peer(sid, &peer_id, mgen)
-                        .await
-                        .map_err(|err| {
-                            if self.net.membership_gen() != mgen {
-                                Error::conflict("membership generation changed")
-                            } else {
-                                Error(
-                                    StatusCode::SERVICE_UNAVAILABLE,
-                                    format!("session sync with peer {peer_id} failed: {}", err.1),
-                                )
-                            }
-                        })?;
-                    if !sess_caught_up {
-                        return Err(Error(
-                            StatusCode::GATEWAY_TIMEOUT,
-                            format!(
-                                "session sync with peer {peer_id} truncated before catching up"
-                            ),
-                        ));
-                    }
-                    Ok(())
-                })
-                .buffer_unordered(4)
-                .collect()
-                .await;
-            for res in results {
-                res?;
-            }
-        }
-        self.db
-            .call(move |s| {
-                let row: Option<bool> = s
-                    .conn
-                    .prepare_cached("SELECT deleted FROM sessions WHERE id=?")?
-                    .query_row([sid], |r| r.get(0))
-                    .optional()?;
-                if row != Some(false) {
-                    return Err(rusqlite::Error::QueryReturnedNoRows.into());
-                }
-                mark_session_watched(&s.conn, sid)?;
-                Ok(())
-            })
-            .await
+        self.sync_session_peers(sid, peers, true).await
     }
 
     pub async fn sync_session_best_effort(&self, sid: SessionId) -> Result<()> {
+        let peers = self.net.online_peer_ids();
+        self.sync_session_peers(sid, &peers, false).await
+    }
+
+    async fn sync_session_peers(
+        &self,
+        sid: SessionId,
+        peers: &[String],
+        strict: bool,
+    ) -> Result<()> {
         if self.is_session_deleted_local(sid).await? {
             return Err(rusqlite::Error::QueryReturnedNoRows.into());
         }
         let mgen = self.net.membership_gen();
-        let peers = self.net.online_peer_ids();
         if !peers.is_empty() {
-            let results: Vec<Result<()>> = stream::iter(peers.into_iter())
+            let results: Vec<Result<()>> = stream::iter(peers.iter().cloned())
                 .map(|peer_id| async move {
                     if self.net.membership_gen() != mgen {
                         return Err(Error::conflict("membership generation changed"));
                     }
-                    if let Err(err) = self.pull_catalog_from_peer(&peer_id, mgen).await {
-                        if self.net.membership_gen() != mgen {
-                            return Err(Error::conflict("membership generation changed"));
+                    match self.pull_catalog_from_peer(&peer_id, mgen).await {
+                        Ok((_, _, cat_caught_up)) => {
+                            if self.net.membership_gen() != mgen {
+                                return Err(Error::conflict("membership generation changed"));
+                            }
+                            if strict && !cat_caught_up {
+                                return Err(Error(
+                                    StatusCode::GATEWAY_TIMEOUT,
+                                    format!(
+                                        "catalog sync with peer {peer_id} truncated before catching up"
+                                    ),
+                                ));
+                            }
                         }
-                        tracing::debug!(%sid, %peer_id, error = %err, "best-effort catalog pull skipped unreachable peer");
-                        return Ok(());
-                    }
-                    if self.net.membership_gen() != mgen {
-                        return Err(Error::conflict("membership generation changed"));
-                    }
-                    if let Err(err) = self.pull_session_from_peer(sid, &peer_id, mgen).await {
-                        if self.net.membership_gen() != mgen {
-                            return Err(Error::conflict("membership generation changed"));
+                        Err(err) => {
+                            if self.net.membership_gen() != mgen {
+                                return Err(Error::conflict("membership generation changed"));
+                            }
+                            if strict {
+                                return Err(Error(
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    format!("catalog sync with peer {peer_id} failed: {}", err.1),
+                                ));
+                            }
+                            tracing::debug!(%sid, %peer_id, error = %err, "best-effort catalog pull skipped unreachable peer");
+                            return Ok(());
                         }
-                        tracing::debug!(%sid, %peer_id, error = %err, "best-effort session pull skipped unreachable peer");
+                    }
+                    match self.pull_session_from_peer(sid, &peer_id, mgen).await {
+                        Ok((_, sess_caught_up)) => {
+                            if strict && !sess_caught_up {
+                                return Err(Error(
+                                    StatusCode::GATEWAY_TIMEOUT,
+                                    format!(
+                                        "session sync with peer {peer_id} truncated before catching up"
+                                    ),
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            if self.net.membership_gen() != mgen {
+                                return Err(Error::conflict("membership generation changed"));
+                            }
+                            if strict {
+                                return Err(Error(
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    format!("session sync with peer {peer_id} failed: {}", err.1),
+                                ));
+                            }
+                            tracing::debug!(%sid, %peer_id, error = %err, "best-effort session pull skipped unreachable peer");
+                        }
                     }
                     Ok(())
                 })
@@ -1804,65 +1648,6 @@ impl SyncEngine {
                 }
                 mark_session_watched(&s.conn, sid)?;
                 Ok(())
-            })
-            .await
-    }
-
-    pub async fn sync_session_from_peers_best_effort(
-        &self,
-        sid: SessionId,
-        peers: &[String],
-    ) -> Result<bool> {
-        if self.is_session_deleted_local(sid).await? {
-            return Ok(true);
-        }
-        let mgen = self.net.membership_gen();
-        if !peers.is_empty() {
-            let results: Vec<Result<()>> = stream::iter(peers.iter().cloned())
-                .map(|peer_id| async move {
-                    if self.net.membership_gen() != mgen {
-                        return Err(Error::conflict("membership generation changed"));
-                    }
-                    if let Err(err) = self.pull_catalog_from_peer(&peer_id, mgen).await {
-                        if self.net.membership_gen() != mgen {
-                            return Err(Error::conflict("membership generation changed"));
-                        }
-                        tracing::debug!(%sid, %peer_id, error = %err, "relay catalog pull skipped peer");
-                        return Ok(());
-                    }
-                    if self.net.membership_gen() != mgen {
-                        return Err(Error::conflict("membership generation changed"));
-                    }
-                    if let Err(err) = self.pull_session_from_peer(sid, &peer_id, mgen).await {
-                        if self.net.membership_gen() != mgen {
-                            return Err(Error::conflict("membership generation changed"));
-                        }
-                        tracing::debug!(%sid, %peer_id, error = %err, "relay session pull skipped peer");
-                    }
-                    Ok(())
-                })
-                .buffer_unordered(4)
-                .collect()
-                .await;
-            for res in results {
-                res?;
-            }
-        }
-        self.db
-            .call(move |s| {
-                let row: Option<bool> = s
-                    .conn
-                    .prepare_cached("SELECT deleted FROM sessions WHERE id=?")?
-                    .query_row([sid], |r| r.get(0))
-                    .optional()?;
-                match row {
-                    Some(true) => Ok(true),
-                    Some(false) => {
-                        mark_session_watched(&s.conn, sid)?;
-                        Ok(false)
-                    }
-                    None => Ok(false),
-                }
             })
             .await
     }
@@ -2058,7 +1843,9 @@ impl SyncEngine {
             }
         }
         for att in missing {
-            let lock = self.att_locks.lock_for(att.hash);
+            let lock = self
+                .att_locks
+                .get_or_insert_with(&att.hash, || AsyncMutex::new(()));
             let _guard = lock.lock().await;
             let Some(current) = self
                 .db
@@ -2196,7 +1983,7 @@ impl SyncEngine {
         Ok(())
     }
 
-    async fn query_mcp_participants(&self, server_id: McpServerId) -> Vec<String> {
+    pub(crate) async fn query_mcp_participants(&self, server_id: McpServerId) -> Vec<String> {
         let online = self.net.online_peer_ids();
         let req = RpcReq::HasMcpServer { server_id };
         let replies = futures_util::future::join_all(online.iter().map(|peer_id| {
@@ -2218,356 +2005,77 @@ impl SyncEngine {
         holders
     }
 
-    pub async fn coordinate_mcp_oauth_refresh(
+    pub(crate) async fn send_oauth_refresh_rpc(
         &self,
+        peer_id: &str,
         server_id: McpServerId,
-        generation: &str,
+        generation: String,
+        caller_server: Option<McpServerWire>,
         rejected_token_hash: Option<[u8; 32]>,
-    ) -> Result<RefreshCoordination> {
-        use crate::mcp::oauth::{
-            PendingRefreshState, credentials_fingerprint, credentials_need_refresh,
-        };
-
-        enum ReconciledOAuth {
-            GoneOrReauth,
-            Rotated,
-            Unchanged,
-        }
-
-        impl ReconciledOAuth {
-            fn into_coordination(self) -> RefreshCoordination {
-                match self {
-                    Self::GoneOrReauth => RefreshCoordination::Delegated {
-                        reauth_required: true,
-                    },
-                    Self::Rotated => RefreshCoordination::Delegated {
-                        reauth_required: false,
-                    },
-                    Self::Unchanged => RefreshCoordination::PendingConfirmation,
-                }
-            }
-        }
-
-        async fn sync_and_evaluate_oauth(
-            sync: &SyncEngine,
-            mgen: i64,
-            server_id: McpServerId,
-            generation: String,
-            pending: PendingRefreshState,
-            priority_peer: Option<&str>,
-            clear_if_same_and_valid: bool,
-        ) -> Result<ReconciledOAuth> {
-            if let Some(peer) = priority_peer {
-                let _ = sync.sync_with_peers(Some(peer), None).await;
-            }
-            let _ = sync.sync_with_peers(None, None).await;
-            sync.db
-                .call(move |s| {
-                    evaluate_oauth_after_sync(
-                        &s.conn,
-                        mgen,
-                        server_id,
-                        &generation,
-                        &pending,
-                        clear_if_same_and_valid,
-                    )
-                })
-                .await
-        }
-
-        fn evaluate_oauth_after_sync(
-            conn: &rusqlite::Connection,
-            mgen: i64,
-            server_id: McpServerId,
-            generation: &str,
-            pending: &PendingRefreshState,
-            clear_if_same_and_valid: bool,
-        ) -> Result<ReconciledOAuth> {
-            assert_membership_gen(conn, mgen)?;
-            let row: Option<(Option<String>, bool)> = conn
-                .prepare_cached(
-                    "SELECT o.credentials, o.rejected
-                     FROM mcp_oauth o JOIN mcp_servers m ON m.id=o.server_id
-                     WHERE o.server_id=?1 AND o.generation=?2 AND m.deleted=0",
-                )?
-                .query_row(params![server_id, generation], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()?;
-            let Some((raw_creds, rejected)) = row else {
-                return Ok(ReconciledOAuth::GoneOrReauth);
-            };
-            let Some(new_fp) = credentials_fingerprint(raw_creds.as_deref()) else {
-                pending.clear_if_current(conn, server_id, generation)?;
-                return Ok(ReconciledOAuth::GoneOrReauth);
-            };
-            if new_fp != pending.fp
-                || (clear_if_same_and_valid
-                    && !credentials_need_refresh(raw_creds.as_deref(), rejected))
-            {
-                pending.clear_if_current(conn, server_id, generation)?;
-                return Ok(ReconciledOAuth::Rotated);
-            }
-            Ok(ReconciledOAuth::Unchanged)
-        }
-
-        let mgen = self.net.membership_gen();
-        let gen_owned = generation.to_owned();
-        let (shared_active, raw_creds, pending_raw) = self
-            .db
-            .call({
-                let gen_q = gen_owned.clone();
-                move |s| {
-                    assert_membership_gen(&s.conn, mgen)?;
-                    let shared: Option<(bool, bool)> = s
-                        .conn
-                        .prepare_cached("SELECT shared, deleted FROM mcp_servers WHERE id=?")?
-                        .query_row([server_id], |r| Ok((r.get(0)?, r.get(1)?)))
-                        .optional()?;
-                    let shared_active = matches!(shared, Some((true, false)));
-                    let oauth_row: Option<(Option<String>, Option<String>)> = s
-                        .conn
-                        .prepare_cached(
-                            "SELECT credentials, pending_refresh
-                             FROM mcp_oauth WHERE server_id=?1 AND generation=?2",
-                        )?
-                        .query_row(params![server_id, gen_q], |r| Ok((r.get(0)?, r.get(1)?)))
-                        .optional()?;
-                    let (raw_creds, pending_raw) = oauth_row.unwrap_or((None, None));
-                    Ok((shared_active, raw_creds, pending_raw))
-                }
-            })
-            .await?;
-
-        if !shared_active {
-            return Ok(RefreshCoordination::Local);
-        }
-        let Some(current_fp) = credentials_fingerprint(raw_creds.as_deref()) else {
-            return Ok(RefreshCoordination::Delegated {
-                reauth_required: true,
-            });
-        };
-        let active_pending = pending_raw
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<PendingRefreshState>(raw).ok())
-            .filter(|pr| pr.fp == current_fp);
-
-        let mut pending_raw_for_cas = pending_raw;
-        let mut reused_delegation: Option<PendingRefreshState> = None;
-        if let Some(pr) = active_pending {
-            let coord = self
-                .net
-                .is_peer_online(&pr.coordinator)
-                .then_some(pr.coordinator.as_str());
-            let recheck = sync_and_evaluate_oauth(
-                self,
-                mgen,
-                server_id,
-                gen_owned.clone(),
-                pr.clone(),
-                coord,
-                false,
-            )
-            .await?;
-            match recheck {
-                ReconciledOAuth::Unchanged => {
-                    let remote_holders = self.query_mcp_participants(server_id).await;
-                    if remote_holders.iter().any(|p| p == &pr.coordinator) {
-                        reused_delegation = Some(pr);
-                    } else {
-                        let cleared = self
-                            .db
-                            .write(
-                                {
-                                    let gen_q = gen_owned.clone();
-                                    let pr = pr.clone();
-                                    move |conn| {
-                                        assert_membership_gen(conn, mgen)?;
-                                        let now_secs = chrono::Utc::now().timestamp();
-                                        if pr.is_stale_or_orphaned(conn, now_secs)? {
-                                            pr.clear_if_current(conn, server_id, &gen_q)?;
-                                            Ok(true)
-                                        } else {
-                                            Ok(false)
-                                        }
-                                    }
-                                },
-                                |_, cleared| Ok(cleared),
-                            )
-                            .await?;
-                        if !cleared {
-                            return Ok(RefreshCoordination::PendingConfirmation);
-                        }
-                        tracing::warn!(
-                            %server_id,
-                            coordinator = %pr.coordinator,
-                            "cleared stale or orphaned OAuth pending_refresh"
-                        );
-                        pending_raw_for_cas = None;
-                    }
-                }
-                other => return Ok(other.into_coordination()),
-            }
-        }
-
-        let delegation = if let Some(pr) = reused_delegation {
-            pr
-        } else {
-            let mut participants = self.query_mcp_participants(server_id).await;
-            participants.push(self.net.local_node_id().to_owned());
-            participants.sort();
-            participants.dedup();
-            let chosen = participants.first().cloned().unwrap_or_default();
-            if chosen == self.net.local_node_id() || chosen.is_empty() {
-                return Ok(RefreshCoordination::Local);
-            }
-            let pending = PendingRefreshState {
-                coordinator: chosen,
-                fp: current_fp,
-                created_at: chrono::Utc::now().timestamp(),
-            };
-            let pending_json =
-                serde_json::to_string(&pending).map_err(|e| Error::internal(e.to_string()))?;
-            let gate = self
-                .db
-                .call({
-                    let generation = gen_owned.clone();
-                    move |s| Ok(s.mcp.refresh_gate(&generation))
-                })
-                .await?;
-            let _claim_guard = gate.lock_owned().await;
-            let claim = self
-                .db
-                .write(
-                    {
-                        let gen_q = gen_owned.clone();
-                        let fp = pending.fp.clone();
-                        move |conn| {
-                            assert_membership_gen(conn, mgen)?;
-                            let cur: Option<Option<String>> = conn
-                                .prepare_cached(
-                                    "SELECT credentials FROM mcp_oauth WHERE server_id=?1 AND generation=?2",
-                                )?
-                                .query_row(params![server_id, gen_q], |r| r.get(0))
-                                .optional()?;
-                            let Some(raw) = cur else {
-                                return Ok(Err(RefreshCoordination::Delegated {
-                                    reauth_required: true,
-                                }));
-                            };
-                            let latest_fp = credentials_fingerprint(raw.as_deref());
-                            if latest_fp.as_deref() != Some(fp.as_str()) {
-                                return Ok(Err(RefreshCoordination::Delegated {
-                                    reauth_required: latest_fp.is_none(),
-                                }));
-                            }
-                            let changed = conn.execute(
-                                "UPDATE mcp_oauth SET pending_refresh=?1
-                                 WHERE server_id=?2 AND generation=?3 AND pending_refresh IS ?4",
-                                params![pending_json, server_id, gen_q, pending_raw_for_cas],
-                            )?;
-                            if changed == 0 {
-                                return Ok(Err(RefreshCoordination::PendingConfirmation));
-                            }
-                            Ok(Ok(()))
-                        }
-                    },
-                    |_, res| Ok(res),
-                )
-                .await?;
-            if let Err(outcome) = claim {
-                return Ok(outcome);
-            }
-            pending
-        };
-
-        let coordinator = &delegation.coordinator;
-        let caller_server = self
-            .db
-            .call(move |s| {
-                assert_membership_gen(&s.conn, mgen)?;
-                load_mcp_wire(&s.conn, server_id)
-            })
-            .await?;
-
-        let rpc_res = self
+        hops_left: u8,
+    ) -> Result<OAuthRefreshOutcome> {
+        match self
             .rpc(
-                coordinator,
+                peer_id,
                 &RpcReq::OAuthRefresh {
                     server_id,
-                    generation: gen_owned.clone(),
+                    generation,
                     caller_server,
                     rejected_token_hash,
-                    hops_left: 2,
+                    hops_left,
                 },
                 RPC_TIMEOUT_OAUTH,
             )
-            .await;
-
-        match rpc_res {
-            Ok((RpcResp::OAuthRefreshResult { status, server, .. }, _)) => {
-                if let Some(w) = server {
-                    let lock = self.mcp_locks.lock_for(server_id);
-                    let _guard = lock.lock().await;
-                    self.db
-                        .call(move |s| {
-                            assert_membership_gen(&s.conn, mgen)?;
-                            let (changed, ch) = s.tx_silent(|tx| merge_mcp_server_wire(tx, &w))?;
-                            if let Some(ch) = ch {
-                                s.mcp.apply_sync_change(ch);
-                            }
-                            if changed {
-                                s.publish_global("mcp.updated", json!({ "id": server_id }));
-                            }
-                            Ok(())
-                        })
-                        .await?;
-                }
-                if status == OAuthRefreshStatus::ReauthRequired {
-                    self.db
-                        .write(
-                            {
-                                let gen_q = gen_owned.clone();
-                                move |conn| {
-                                    assert_membership_gen(conn, mgen)?;
-                                    delegation.clear_if_current(conn, server_id, &gen_q)?;
-                                    Ok(())
-                                }
-                            },
-                            |_, ()| Ok(()),
-                        )
-                        .await?;
-                    return Ok(RefreshCoordination::Delegated {
-                        reauth_required: true,
-                    });
-                }
-                let post = self
-                    .db
-                    .call(move |s| {
-                        evaluate_oauth_after_sync(
-                            &s.conn,
-                            mgen,
-                            server_id,
-                            &gen_owned,
-                            &delegation,
-                            true,
-                        )
-                    })
-                    .await?;
-                Ok(post.into_coordination())
-            }
-            _ => {
-                let post = sync_and_evaluate_oauth(
-                    self,
-                    mgen,
-                    server_id,
-                    gen_owned,
-                    delegation.clone(),
-                    Some(coordinator),
-                    false,
-                )
-                .await?;
-                Ok(post.into_coordination())
-            }
+            .await?
+        {
+            (
+                RpcResp::OAuthRefreshResult {
+                    status,
+                    server,
+                    error,
+                },
+                _,
+            ) => Ok(OAuthRefreshOutcome {
+                status,
+                server,
+                error,
+            }),
+            _ => Err(Error::internal("unexpected OAuthRefresh RPC response")),
         }
+    }
+
+    pub(crate) async fn merge_mcp_wire(
+        &self,
+        server_id: McpServerId,
+        mgen: i64,
+        wire: McpServerWire,
+        notify_on_change: bool,
+    ) -> Result<bool> {
+        let changed = self
+            .db
+            .call(move |s| {
+                assert_membership_gen(&s.conn, mgen)?;
+                let (changed, ch) = s.tx_silent(|tx| merge_mcp_server_wire(tx, &wire))?;
+                if let Some(ch) = ch {
+                    s.mcp.apply_sync_change(ch);
+                }
+                if changed {
+                    s.publish_global("mcp.updated", json!({ "id": server_id }));
+                }
+                Ok(changed)
+            })
+            .await?;
+        if changed && notify_on_change {
+            self.signal.notify_changes(true, Vec::new());
+        }
+        Ok(changed)
+    }
+
+    pub(crate) async fn sync_catalog_for_oauth(&self, priority_peer: Option<&str>) {
+        if let Some(peer) = priority_peer {
+            let _ = self.sync_with_peers(Some(peer), None).await;
+        }
+        let _ = self.sync_with_peers(None, None).await;
     }
 }
 

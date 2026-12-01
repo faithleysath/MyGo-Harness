@@ -131,22 +131,21 @@ impl HttpClient {
                 .then(|| creds.token_response.as_ref())
                 .flatten()
                 .map(|tr| *blake3::hash(tr.access_token.as_bytes()).as_bytes());
-            match auth
-                .cluster
-                .coordinate_mcp_oauth_refresh(
-                    auth.account.id,
-                    &auth.account.generation,
-                    rejected_hash,
-                )
-                .await
+            match super::coord::coordinate_refresh(
+                &auth.cluster.sync,
+                auth.account.id,
+                &auth.account.generation,
+                rejected_hash,
+            )
+            .await
             {
-                Ok(crate::cluster::sync::RefreshCoordination::Delegated {
+                Ok(super::coord::RefreshCoordination::Delegated {
                     reauth_required: true,
                 })
                 | Err(_) => return Err(McpError::AuthRequired),
                 Ok(
-                    crate::cluster::sync::RefreshCoordination::PendingConfirmation
-                    | crate::cluster::sync::RefreshCoordination::Delegated {
+                    super::coord::RefreshCoordination::PendingConfirmation
+                    | super::coord::RefreshCoordination::Delegated {
                         reauth_required: false,
                     },
                 ) => {
@@ -160,7 +159,7 @@ impl HttpClient {
                     // explicitly returned control via RefreshCoordination::Local (P1 #5).
                     return Err(McpError::TransportClosed);
                 }
-                Ok(crate::cluster::sync::RefreshCoordination::Local) => {}
+                Ok(super::coord::RefreshCoordination::Local) => {}
             }
         }
         // Queued requests recheck expiry after the previous refresh commits. Once token
