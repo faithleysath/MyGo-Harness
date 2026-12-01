@@ -1,7 +1,4 @@
-use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -10,13 +7,12 @@ use serde_json::{Value, json};
 
 use crate::{
     Error, Result,
-    cluster::identity::local_node_id,
     id::{
         self, AttachmentId, CallId, ContextNodeId, ItemId, McpServerId, ModelId, ProviderId,
         SessionId,
     },
     model::Protocol,
-    store::{Session, SessionStatus, session},
+    store::{DbTx, Session, SessionStatus, session},
 };
 
 pub const CALLS_SCOPE: &str = "calls";
@@ -27,77 +23,49 @@ const DELTA_PAGE_LIMIT: usize = 256;
 pub const MAX_HLC_WALL_MS: u64 = 1u64 << 60;
 
 #[derive(Default)]
-struct StagedSignals {
-    catalog: bool,
-    sessions: Vec<SessionId>,
+pub struct StagedSignals {
+    pub catalog: bool,
+    pub sessions: Vec<SessionId>,
 }
 
-thread_local! {
-    static SYNC_STAGED: RefCell<StagedSignals> = const { RefCell::new(StagedSignals { catalog: false, sessions: Vec::new() }) };
-}
+impl StagedSignals {
+    pub fn stage_catalog(&mut self) {
+        self.catalog = true;
+    }
 
-pub fn stage_catalog() {
-    SYNC_STAGED.with(|cell| {
-        cell.borrow_mut().catalog = true;
-    });
-}
-
-pub fn stage_session(sid: SessionId) {
-    SYNC_STAGED.with(|cell| {
-        let mut st = cell.borrow_mut();
-        if !st.sessions.contains(&sid) {
-            st.sessions.push(sid);
+    pub fn stage_session(&mut self, sid: SessionId) {
+        if !self.sessions.contains(&sid) {
+            self.sessions.push(sid);
         }
-    });
-}
+    }
 
-pub fn take_staged() -> (bool, Vec<SessionId>) {
-    SYNC_STAGED.with(|cell| {
-        let st = std::mem::take(&mut *cell.borrow_mut());
+    pub fn merge(&mut self, other: Self) {
+        self.catalog |= other.catalog;
+        for sid in other.sessions {
+            self.stage_session(sid);
+        }
+    }
+
+    pub fn take(&mut self) -> (bool, Vec<SessionId>) {
+        let st = std::mem::take(self);
         (st.catalog, st.sessions)
-    })
-}
+    }
 
-pub fn clear_staged() {
-    SYNC_STAGED.with(|cell| {
-        let mut st = cell.borrow_mut();
-        st.catalog = false;
-        st.sessions.clear();
-    });
+    pub fn clear(&mut self) {
+        self.catalog = false;
+        self.sessions.clear();
+    }
 }
 
 pub fn session_scope(sid: SessionId) -> String {
     format!("session:{sid}")
 }
 
-pub fn with_savepoint<T>(
-    conn: &Connection,
-    name: &str,
-    f: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    conn.execute_batch(&format!("SAVEPOINT {name}"))?;
-    match f() {
-        Ok(val) => {
-            conn.execute_batch(&format!("RELEASE {name}"))?;
-            Ok(val)
-        }
-        Err(err) => {
-            let _ = conn.execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}"));
-            Err(err)
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct HlcState {
+#[derive(Clone, Copy, Default)]
+pub struct HlcClock {
     wall_ms: u64,
     logical: u32,
 }
-
-static HLC: std::sync::Mutex<HlcState> = std::sync::Mutex::new(HlcState {
-    wall_ms: 0,
-    logical: 0,
-});
 
 fn valid_hlc_node_part(node: &str) -> bool {
     !node.is_empty() && node.len() <= 128 && node.bytes().all(|b| b.is_ascii_graphic())
@@ -138,32 +106,30 @@ pub fn validate_hlc(ts: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn observe_hlc(ts: &str) {
-    if let Some((w, l)) = parse_hlc(ts) {
-        let mut st = HLC.lock().unwrap();
-        if (w, l) > (st.wall_ms, st.logical) {
-            st.wall_ms = w;
-            st.logical = l;
+impl HlcClock {
+    pub fn observe(&mut self, ts: &str) {
+        if let Some((w, l)) = parse_hlc(ts)
+            && (w, l) > (self.wall_ms, self.logical)
+        {
+            self.wall_ms = w;
+            self.logical = l;
         }
     }
-}
 
-pub fn tick_hlc_for(node_id: &str) -> Result<String> {
-    if !valid_hlc_node_part(node_id) {
-        return Err(Error::bad("invalid local node_id for HLC"));
-    }
-    let raw_now = u64::try_from(chrono::Utc::now().timestamp_millis().max(0)).unwrap_or(0);
-    if raw_now >= MAX_HLC_WALL_MS {
-        return Err(Error::internal("system clock exceeds HLC upper bound"));
-    }
-    let (wall_ms, logical) = {
-        let mut st = HLC.lock().unwrap();
-        let (next_wall, next_logical) = if raw_now > st.wall_ms {
+    pub fn tick(&mut self, node_id: &str) -> Result<String> {
+        if !valid_hlc_node_part(node_id) {
+            return Err(Error::bad("invalid local node_id for HLC"));
+        }
+        let raw_now = u64::try_from(chrono::Utc::now().timestamp_millis().max(0)).unwrap_or(0);
+        if raw_now >= MAX_HLC_WALL_MS {
+            return Err(Error::internal("system clock exceeds HLC upper bound"));
+        }
+        let (next_wall, next_logical) = if raw_now > self.wall_ms {
             (raw_now, 0)
-        } else if st.logical < u32::MAX {
-            (st.wall_ms, st.logical + 1)
+        } else if self.logical < u32::MAX {
+            (self.wall_ms, self.logical + 1)
         } else {
-            let next_wall = st
+            let next_wall = self
                 .wall_ms
                 .checked_add(1)
                 .ok_or_else(|| Error::internal("HLC timestamp space exhausted"))?;
@@ -172,99 +138,93 @@ pub fn tick_hlc_for(node_id: &str) -> Result<String> {
         if !hlc_in_bounds(next_wall, next_logical) {
             return Err(Error::internal("HLC timestamp space exhausted"));
         }
-        st.wall_ms = next_wall;
-        st.logical = next_logical;
-        (next_wall, next_logical)
-    };
-    Ok(format!("{wall_ms:016x}:{logical:08x}:{node_id}"))
-}
-
-pub fn tick_hlc(conn: &Connection) -> Result<String> {
-    let node_id = local_node_id(conn)?;
-    tick_hlc_for(&node_id)
-}
-
-pub fn seed_hlc_from_db(conn: &Connection) -> Result<()> {
-    {
-        let timestamps: [Option<String>; 4] = conn.query_row(
-            "SELECT max(name_ts), max(endpoint_ts), max(protocol_ts), max(archived_ts) FROM llm_providers",
-            [],
-            |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
-        )?;
-        for ts in timestamps.into_iter().flatten() {
-            observe_hlc(&ts);
-        }
+        self.wall_ms = next_wall;
+        self.logical = next_logical;
+        Ok(format!("{next_wall:016x}:{next_logical:08x}:{node_id}"))
     }
-    {
-        let timestamps: [Option<String>; 7] = conn.query_row(
-            "SELECT max(identity_ts), max(context_window_ts), max(max_output_ts), max(input_modalities_ts),
-                    max(reasoning_efforts_ts), max(pricing_ts), max(archived_ts)
-             FROM llm_models",
-            [],
-            |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?]),
-        )?;
-        for ts in timestamps.into_iter().flatten() {
-            observe_hlc(&ts);
-        }
-    }
-    {
-        let row: (
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        ) = conn.query_row(
-            "SELECT max(name_ts), max(description_ts), max(enabled_ts), max(allowed_tools_ts),
-                    max(timeout_ts), max(headers_epoch_ts), max(headers_ts),
-                    max(auth_config_ts), max(oauth_epoch_ts), max(oauth_ts)
-             FROM mcp_servers",
-            [],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                    r.get(9)?,
-                ))
-            },
-        )?;
-        for ts in [
-            row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9,
-        ]
-        .into_iter()
-        .flatten()
+
+    pub fn seed_from_db(&mut self, conn: &Connection) -> Result<()> {
         {
-            observe_hlc(&ts);
+            let timestamps: [Option<String>; 4] = conn.query_row(
+                "SELECT max(name_ts), max(endpoint_ts), max(protocol_ts), max(archived_ts) FROM llm_providers",
+                [],
+                |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
+            )?;
+            for ts in timestamps.into_iter().flatten() {
+                self.observe(&ts);
+            }
         }
-    }
-    {
-        let (a, b, c, d): (
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        ) = conn.query_row(
-            "SELECT max(title_ts), max(status_ts), max(selection_ts), max(active_head_ts) FROM sessions",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
-        for ts in [a, b, c, d].into_iter().flatten() {
-            observe_hlc(&ts);
+        {
+            let timestamps: [Option<String>; 7] = conn.query_row(
+                "SELECT max(identity_ts), max(context_window_ts), max(max_output_ts), max(input_modalities_ts),
+                        max(reasoning_efforts_ts), max(pricing_ts), max(archived_ts)
+                 FROM llm_models",
+                [],
+                |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?]),
+            )?;
+            for ts in timestamps.into_iter().flatten() {
+                self.observe(&ts);
+            }
         }
+        {
+            let row: (
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            ) = conn.query_row(
+                "SELECT max(name_ts), max(description_ts), max(enabled_ts), max(allowed_tools_ts),
+                        max(timeout_ts), max(headers_epoch_ts), max(headers_ts),
+                        max(auth_config_ts), max(oauth_epoch_ts), max(oauth_ts)
+                 FROM mcp_servers",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                    ))
+                },
+            )?;
+            for ts in [
+                row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                self.observe(&ts);
+            }
+        }
+        {
+            let (a, b, c, d): (
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            ) = conn.query_row(
+                "SELECT max(title_ts), max(status_ts), max(selection_ts), max(active_head_ts) FROM sessions",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            for ts in [a, b, c, d].into_iter().flatten() {
+                self.observe(&ts);
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 pub fn current_catalog_rev(conn: &Connection) -> Result<i64> {
@@ -349,33 +309,13 @@ pub(crate) fn auth_config_fingerprint(transport: &str, config_json: &str) -> Str
     blake3::hash(&bytes).to_hex().to_string()
 }
 
-pub(crate) fn split_mcp_config(
-    transport: &str,
-    config_json: &str,
-) -> (serde_json::Map<String, Value>, serde_json::Map<String, Value>) {
-    let mut core = serde_json::from_str::<Value>(config_json)
+fn canonical_json_object(raw: &str) -> (serde_json::Map<String, Value>, String) {
+    let map = serde_json::from_str::<Value>(raw)
         .ok()
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    if transport == "stdio" {
-        return (core, serde_json::Map::new());
-    }
-    let headers = core
-        .remove("headers")
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
-    (core, headers)
-}
-
-pub(crate) fn compose_mcp_config(
-    transport: &str,
-    mut core: serde_json::Map<String, Value>,
-    headers: serde_json::Map<String, Value>,
-) -> String {
-    if transport != "stdio" {
-        core.insert("headers".into(), Value::Object(headers));
-    }
-    serde_json::to_string(&Value::Object(core)).unwrap_or_else(|_| "{}".into())
+    let encoded = serde_json::to_string(&Value::Object(map.clone())).unwrap_or_else(|_| "{}".into());
+    (map, encoded)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -445,6 +385,7 @@ pub struct McpServerWire {
     pub allowed_tools: Option<String>,
     pub allowed_tools_ts: String,
     pub config_json: String,
+    pub headers_json: String,
     pub timeout_ms: i64,
     pub timeout_ts: String,
     pub headers_epoch_ts: String,
@@ -841,10 +782,11 @@ pub fn ensure_active_head_not_pruned(conn: &Connection, sid: SessionId) -> Resul
 }
 
 pub fn prune_session_branch(
-    conn: &Connection,
+    tx: &mut DbTx<'_>,
     sid: SessionId,
     target_head: ContextNodeId,
 ) -> Result<ContextNodeId> {
+    let conn = tx.conn;
     let cur_sess = session(conn, sid)?;
     if matches!(
         cur_sess.status,
@@ -910,18 +852,17 @@ pub fn prune_session_branch(
         prune_root = parent;
     }
 
-    let node_id = local_node_id(conn)?;
-    let origin_seq = next_origin_seq(conn, &session_scope(sid), &node_id)?;
+    let origin_seq = next_origin_seq(conn, &session_scope(sid), tx.node_id)?;
     conn.prepare_cached(
         "INSERT INTO pruned_context_nodes(context_node_id, session_id, origin_node_id, origin_seq)
          VALUES(?1, ?2, ?3, ?4)
          ON CONFLICT(context_node_id, origin_node_id) DO NOTHING",
     )?
-    .execute(params![prune_root, sid, &*node_id, origin_seq])?;
+    .execute(params![prune_root, sid, tx.node_id, origin_seq])?;
 
     rebuild_session_leaves(conn, sid)?;
     mark_session_watched(conn, sid)?;
-    stage_session(sid);
+    tx.stage_session(sid);
     Ok(prune_root)
 }
 
@@ -966,12 +907,13 @@ fn truncate_utf8_with_suffix(prefix: &str, suffix: &str, max_bytes: usize) -> St
 }
 
 pub fn fork_session_from_node(
-    conn: &Connection,
+    tx: &mut DbTx<'_>,
     src_sid: SessionId,
     target_node: Option<ContextNodeId>,
     title_override: Option<String>,
     model_override: Option<(ModelId, Option<String>)>,
 ) -> Result<Session> {
+    let conn = tx.conn;
     let src = session(conn, src_sid)?;
     let (model_id, reasoning_effort, validate_modalities) = match model_override {
         Some((mid, eff)) => {
@@ -1087,10 +1029,9 @@ pub fn fork_session_from_node(
 
     let new_sid = SessionId::new()?;
     let now = chrono::Utc::now().timestamp_millis();
-    let origin = local_node_id(conn)?;
-    let ts = tick_hlc_for(&origin)?;
-    let rev = next_catalog_rev(conn)?;
-    conn.execute(
+    let ts = tx.tick_hlc()?;
+    let rev = next_catalog_rev(tx)?;
+    tx.execute(
         "INSERT INTO sessions(id,title,title_ts,created_at,updated_at,status_ts,model_id,reasoning_effort,selection_ts,sync_rev)
          VALUES(?,?,?,?,?,?,?,?,?,?)",
         params![
@@ -1108,13 +1049,13 @@ pub fn fork_session_from_node(
     )?;
 
     if chain.is_empty() {
-        mark_session_watched(conn, new_sid)?;
-        stage_catalog();
+        mark_session_watched(tx, new_sid)?;
+        tx.stage_catalog();
     } else {
         let scope = session_scope(new_sid);
         let mut item_map: HashMap<ItemId, ItemId> = HashMap::with_capacity(chain.len());
         let mut cloned_ids = Vec::with_capacity(chain.len());
-        let mut ins_item = conn.prepare_cached(
+        let mut ins_item = tx.prepare_cached(
             "INSERT INTO items(id,session_id,kind,payload,target_id,llm_call_id,idempotency_key,codemode_call_item_id,origin_node_id,origin_seq)
              VALUES(?1,?2,?3,?4,?5,NULL,NULL,?6,?7,?8)",
         )?;
@@ -1128,7 +1069,7 @@ pub fn fork_session_from_node(
                     .codemode_call_item_id
                     .map(|c| item_map.get(&c).copied().unwrap_or(c))
             };
-            let seq = next_origin_seq(conn, &scope, &origin)?;
+            let seq = next_origin_seq(tx, &scope, tx.node_id)?;
             let payload_val: Value = serde_json::from_str(&entry.payload)
                 .map_err(|_| Error::internal("stored item payload is invalid JSON"))?;
             ins_item.execute(params![
@@ -1138,11 +1079,11 @@ pub fn fork_session_from_node(
                 &entry.payload,
                 new_target,
                 new_cm,
-                &*origin,
+                tx.node_id,
                 seq
             ])?;
             on_item_inserted(
-                conn,
+                tx,
                 new_sid,
                 new_item_id,
                 &entry.kind,
@@ -1152,17 +1093,18 @@ pub fn fork_session_from_node(
             item_map.insert(entry.old_item_id, new_item_id);
             cloned_ids.push(new_item_id);
         }
-        let created_nodes = append_context_items(conn, new_sid, &cloned_ids, Some(now))?;
+        drop(ins_item);
+        let created_nodes = append_context_items(tx, new_sid, &cloned_ids, Some(now))?;
         if was_settled && let Some(&tip_node) = created_nodes.last() {
-            mark_turn_settled_node(conn, new_sid, tip_node)?;
+            mark_turn_settled_node(tx, new_sid, tip_node)?;
         }
     }
 
     if let Some(ref modalities) = validate_modalities {
-        crate::media::check_session(conn, new_sid, modalities)?;
+        crate::media::check_session(tx, new_sid, modalities)?;
     }
 
-    session(conn, new_sid)
+    session(tx, new_sid)
 }
 
 pub fn node_branch_complete(
@@ -1261,6 +1203,22 @@ pub fn session_branch_complete(conn: &Connection, sid: SessionId) -> Result<bool
 }
 
 pub fn reconcile_active_context(
+    tx: &mut DbTx<'_>,
+    sid: SessionId,
+) -> Result<ActiveContextChange> {
+    let change = reconcile_active_context_inner(tx.conn, sid)?;
+    if matches!(
+        change,
+        ActiveContextChange::Switched
+            | ActiveContextChange::Cleared
+            | ActiveContextChange::Incomplete
+    ) {
+        tx.invalidate_validation(sid);
+    }
+    Ok(change)
+}
+
+fn reconcile_active_context_inner(
     conn: &Connection,
     sid: SessionId,
 ) -> Result<ActiveContextChange> {
@@ -1580,24 +1538,23 @@ pub fn on_context_node_inserted(
 }
 
 pub fn append_context_items(
-    conn: &Connection,
+    tx: &mut DbTx<'_>,
     sid: SessionId,
     item_ids: &[ItemId],
     touch_updated_at: Option<i64>,
 ) -> Result<Vec<ContextNodeId>> {
-    append_context_items_at(conn, sid, item_ids, None, touch_updated_at)
+    append_context_items_at(tx, sid, item_ids, None, touch_updated_at)
 }
 
 pub fn append_context_items_at(
-    conn: &Connection,
+    tx: &mut DbTx<'_>,
     sid: SessionId,
     item_ids: &[ItemId],
     expected_head: Option<Option<ContextNodeId>>,
     touch_updated_at: Option<i64>,
 ) -> Result<Vec<ContextNodeId>> {
-    let node_id = local_node_id(conn)?.to_string();
     let scope = session_scope(sid);
-    let mut parent_id: Option<ContextNodeId> = conn
+    let mut parent_id: Option<ContextNodeId> = tx
         .prepare_cached("SELECT active_head FROM sessions WHERE id=? AND deleted=0")?
         .query_row([sid], |r| r.get(0))
         .optional()?
@@ -1611,7 +1568,7 @@ pub fn append_context_items_at(
         return Ok(Vec::new());
     }
     let mut depth: i64 = match parent_id {
-        Some(hid) => conn
+        Some(hid) => tx
             .prepare_cached("SELECT depth FROM context_nodes WHERE id=?1 AND session_id=?2")?
             .query_row(params![hid, sid], |r| r.get(0))?,
         None => 0,
@@ -1621,14 +1578,14 @@ pub fn append_context_items_at(
     for &item_id in item_ids {
         let cid = ContextNodeId::new()?;
         depth += 1;
-        let origin_seq = next_origin_seq(conn, &scope, &node_id)?;
-        conn.prepare_cached(
+        let origin_seq = next_origin_seq(tx, &scope, tx.node_id)?;
+        tx.prepare_cached(
             "INSERT INTO context_nodes(id, session_id, parent_id, depth, item_id, origin_node_id, origin_seq)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?
-        .execute(params![cid, sid, parent_id, depth, item_id, &node_id, origin_seq])?;
-        on_context_node_inserted(conn, sid, cid, parent_id, depth, item_id, &node_id)?;
-        conn.prepare_cached(
+        .execute(params![cid, sid, parent_id, depth, item_id, tx.node_id, origin_seq])?;
+        on_context_node_inserted(tx, sid, cid, parent_id, depth, item_id, tx.node_id)?;
+        tx.prepare_cached(
             "INSERT INTO active_context(session_id, position, node_id, item_id)
              VALUES(?1, ?2, ?3, ?4)",
         )?
@@ -1638,35 +1595,35 @@ pub fn append_context_items_at(
     }
 
     let last_head = *created.last().unwrap();
-    let ts = tick_hlc_for(&node_id)?;
-    let rev = next_catalog_rev(conn)?;
+    let ts = tx.tick_hlc()?;
+    let rev = next_catalog_rev(tx)?;
     if let Some(now) = touch_updated_at {
-        conn.prepare_cached(
+        tx.prepare_cached(
             "UPDATE sessions
              SET active_head=?2, active_head_ts=?3, updated_at=max(updated_at, ?4), sync_rev=?5
              WHERE id=?1",
         )?
         .execute(params![sid, last_head, ts, now, rev])?;
     } else {
-        conn.prepare_cached(
+        tx.prepare_cached(
             "UPDATE sessions
              SET active_head=?2, active_head_ts=?3, sync_rev=?4
              WHERE id=?1",
         )?
         .execute(params![sid, last_head, ts, rev])?;
     }
-    mark_session_watched(conn, sid)?;
-    stage_session(sid);
-    stage_catalog();
+    mark_session_watched(tx, sid)?;
+    tx.stage_session(sid);
+    tx.stage_catalog();
     Ok(created)
 }
 
 pub fn mark_turn_settled_node(
-    conn: &Connection,
+    tx: &mut DbTx<'_>,
     sid: SessionId,
     expected_head: ContextNodeId,
 ) -> Result<bool> {
-    let active_head: Option<ContextNodeId> = conn
+    let active_head: Option<ContextNodeId> = tx
         .prepare_cached("SELECT active_head FROM sessions WHERE id=? AND deleted=0")?
         .query_row([sid], |r| r.get(0))
         .optional()?
@@ -1674,29 +1631,28 @@ pub fn mark_turn_settled_node(
     if active_head != Some(expected_head) {
         return Err(Error::conflict("session branch changed before settling turn"));
     }
-    let already: bool = conn
+    let already: bool = tx
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM turn_settled WHERE context_node_id=?)")?
         .query_row([expected_head], |r| r.get(0))?;
     if already {
         return Ok(false);
     }
-    let node_id = local_node_id(conn)?;
-    let origin_seq = next_origin_seq(conn, &session_scope(sid), &node_id)?;
-    let changed = conn
+    let origin_seq = next_origin_seq(tx, &session_scope(sid), tx.node_id)?;
+    let changed = tx
         .prepare_cached(
             "INSERT INTO turn_settled(context_node_id, session_id, origin_node_id, origin_seq)
              VALUES(?1, ?2, ?3, ?4)
              ON CONFLICT(context_node_id, origin_node_id) DO NOTHING",
         )?
-        .execute(params![expected_head, sid, &*node_id, origin_seq])?;
+        .execute(params![expected_head, sid, tx.node_id, origin_seq])?;
     if changed > 0 {
-        stage_session(sid);
+        tx.stage_session(sid);
     }
     Ok(changed > 0)
 }
 
-pub fn tombstone_session(conn: &Connection, sid: SessionId, _now: i64) -> Result<bool> {
-    let exists: Option<bool> = conn
+pub fn tombstone_session(tx: &mut DbTx<'_>, sid: SessionId) -> Result<bool> {
+    let exists: Option<bool> = tx
         .prepare_cached("SELECT deleted FROM sessions WHERE id=?")?
         .query_row([sid], |r| r.get(0))
         .optional()?;
@@ -1705,8 +1661,8 @@ pub fn tombstone_session(conn: &Connection, sid: SessionId, _now: i64) -> Result
     };
     let mut bump = false;
     if !already_deleted {
-        let rev = next_catalog_rev(conn)?;
-        conn.prepare_cached(
+        let rev = next_catalog_rev(tx)?;
+        tx.prepare_cached(
             "UPDATE sessions
              SET deleted=1, title='', title_ts='', created_at=0, updated_at=0,
                  status='idle', last_error='', status_ts='',
@@ -1718,15 +1674,17 @@ pub fn tombstone_session(conn: &Connection, sid: SessionId, _now: i64) -> Result
         .execute(params![sid, rev])?;
         bump = true;
     }
-    cleanup_deleted_session_data(conn, sid)?;
+    cleanup_deleted_session_data(tx, sid)?;
     if bump {
-        stage_catalog();
-        stage_session(sid);
+        tx.stage_catalog();
+        tx.stage_session(sid);
     }
     Ok(true)
 }
 
-fn cleanup_deleted_session_data(conn: &Connection, sid: SessionId) -> Result<()> {
+fn cleanup_deleted_session_data(tx: &mut DbTx<'_>, sid: SessionId) -> Result<()> {
+    tx.invalidate_validation(sid);
+    let conn = tx.conn;
     conn.prepare_cached("UPDATE llm_calls SET session_id=NULL WHERE session_id=?")?
         .execute([sid])?;
     conn.prepare_cached("DELETE FROM active_context WHERE session_id=?")?
@@ -1754,8 +1712,8 @@ fn cleanup_deleted_session_data(conn: &Connection, sid: SessionId) -> Result<()>
     Ok(())
 }
 
-pub fn tombstone_shared_mcp(conn: &Connection, id: McpServerId) -> Result<bool> {
-    let row: Option<(bool, bool)> = conn
+pub fn tombstone_shared_mcp(tx: &mut DbTx<'_>, id: McpServerId) -> Result<bool> {
+    let row: Option<(bool, bool)> = tx
         .prepare_cached("SELECT shared, deleted FROM mcp_servers WHERE id=?")?
         .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
@@ -1763,23 +1721,23 @@ pub fn tombstone_shared_mcp(conn: &Connection, id: McpServerId) -> Result<bool> 
         return Ok(false);
     };
     if !shared {
-        let changed = conn
+        let changed = tx
             .prepare_cached("DELETE FROM mcp_servers WHERE id=? AND shared=0")?
             .execute([id])?;
-        conn.prepare_cached("DELETE FROM mcp_oauth WHERE server_id=?")?
+        tx.prepare_cached("DELETE FROM mcp_oauth WHERE server_id=?")?
             .execute([id])?;
         return Ok(changed > 0);
     }
     if deleted {
         return Ok(false);
     }
-    let rev = next_catalog_rev(conn)?;
-    conn.prepare_cached(
+    let rev = next_catalog_rev(tx)?;
+    tx.prepare_cached(
         "UPDATE mcp_servers
          SET deleted=1, name='', name_ts='',
              description='', description_ts='',
              enabled=0, enabled_ts='',
-             transport='streamable-http', config_json='{}', revision=revision+1,
+             transport='streamable-http', config_json='{}', headers_json='{}', revision=revision+1,
              headers_epoch_ts='', headers_ts='', auth_config_ts='', oauth_epoch_ts='',
              allowed_tools=NULL, allowed_tools_ts='',
              timeout_ms=1, timeout_ts='',
@@ -1787,32 +1745,32 @@ pub fn tombstone_shared_mcp(conn: &Connection, id: McpServerId) -> Result<bool> 
          WHERE id=?1",
     )?
     .execute(params![id, rev])?;
-    conn.prepare_cached("DELETE FROM mcp_oauth WHERE server_id=?")?
+    tx.prepare_cached("DELETE FROM mcp_oauth WHERE server_id=?")?
         .execute([id])?;
-    stage_catalog();
+    tx.stage_catalog();
     Ok(true)
 }
 
 const MCP_WIRE_COLUMNS: &str = "m.id, m.name, m.name_ts, m.description, m.description_ts,
                 m.enabled, m.enabled_ts, m.transport, m.allowed_tools, m.allowed_tools_ts,
-                m.config_json, m.timeout_ms, m.timeout_ts, m.headers_epoch_ts, m.headers_ts,
+                m.config_json, m.headers_json, m.timeout_ms, m.timeout_ts, m.headers_epoch_ts, m.headers_ts,
                 m.auth_config_ts, m.oauth_epoch_ts, m.oauth_ts, m.deleted, m.sync_rev,
                 o.generation, o.auth_config_ts, o.auth_fingerprint, o.binding, o.credentials, o.rejected";
 
 fn mcp_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<McpServerWire> {
-    let deleted: bool = r.get(18)?;
-    let oauth_gen: Option<String> = r.get(20)?;
-    let credentials: Option<String> = r.get(24)?;
-    let rejected: Option<bool> = r.get(25)?;
+    let deleted: bool = r.get(19)?;
+    let oauth_gen: Option<String> = r.get(21)?;
+    let credentials: Option<String> = r.get(25)?;
+    let rejected: Option<bool> = r.get(26)?;
     let oauth = if !deleted
         && let Some(generation) = oauth_gen
         && (credentials.is_some() || rejected == Some(true))
     {
         Some(McpOAuthGrantWire {
             generation,
-            auth_config_ts: r.get::<_, Option<String>>(21)?.unwrap_or_default(),
-            auth_fingerprint: r.get::<_, Option<String>>(22)?.unwrap_or_default(),
-            binding: r.get(23)?,
+            auth_config_ts: r.get::<_, Option<String>>(22)?.unwrap_or_default(),
+            auth_fingerprint: r.get::<_, Option<String>>(23)?.unwrap_or_default(),
+            binding: r.get(24)?,
             credentials,
             rejected: rejected.unwrap_or(false),
         })
@@ -1831,16 +1789,17 @@ fn mcp_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<McpServerWire> {
         allowed_tools: r.get(8)?,
         allowed_tools_ts: r.get(9)?,
         config_json: r.get(10)?,
-        timeout_ms: r.get(11)?,
-        timeout_ts: r.get(12)?,
-        headers_epoch_ts: r.get(13)?,
-        headers_ts: r.get(14)?,
-        auth_config_ts: r.get(15)?,
-        oauth_epoch_ts: r.get(16)?,
+        headers_json: r.get(11)?,
+        timeout_ms: r.get(12)?,
+        timeout_ts: r.get(13)?,
+        headers_epoch_ts: r.get(14)?,
+        headers_ts: r.get(15)?,
+        auth_config_ts: r.get(16)?,
+        oauth_epoch_ts: r.get(17)?,
         oauth,
-        oauth_ts: r.get(17)?,
+        oauth_ts: r.get(18)?,
         deleted,
-        sync_rev: r.get(19)?,
+        sync_rev: r.get(20)?,
     })
 }
 
@@ -1874,14 +1833,15 @@ fn provider_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderWir
 }
 
 pub fn merge_provider_wire(
-    conn: &Connection,
+    tx: &mut DbTx<'_>,
     w: &ProviderWire,
 ) -> Result<(bool, Option<ProviderId>)> {
     id::observe_id(w.id);
     for ts in [&w.name_ts, &w.endpoint_ts, &w.protocol_ts, &w.archived_ts] {
         validate_hlc(ts)?;
-        observe_hlc(ts);
+        tx.observe_hlc(ts);
     }
+    let conn = tx.conn;
 
     let mut local = conn
         .prepare_cached(PROVIDER_WIRE)?
@@ -1936,7 +1896,7 @@ pub fn merge_provider_wire(
     Ok((true, Some(w.id)))
 }
 
-pub fn merge_model_wire(conn: &Connection, w: &ModelWire) -> Result<(bool, Option<ModelId>)> {
+pub fn merge_model_wire(tx: &mut DbTx<'_>, w: &ModelWire) -> Result<(bool, Option<ModelId>)> {
     id::observe_id(w.id);
     id::observe_id(w.provider_id);
     for ts in [
@@ -1949,8 +1909,9 @@ pub fn merge_model_wire(conn: &Connection, w: &ModelWire) -> Result<(bool, Optio
         &w.archived_ts,
     ] {
         validate_hlc(ts)?;
-        observe_hlc(ts);
+        tx.observe_hlc(ts);
     }
+    let conn = tx.conn;
 
     let local = conn
         .prepare_cached(
@@ -2169,7 +2130,7 @@ fn resolve_epoch_lww(
 }
 
 pub fn merge_mcp_server_wire(
-    conn: &Connection,
+    tx: &mut DbTx<'_>,
     w: &McpServerWire,
 ) -> Result<(bool, Option<McpChange>)> {
     id::observe_id(w.id);
@@ -2186,14 +2147,15 @@ pub fn merge_mcp_server_wire(
         &w.oauth_ts,
     ] {
         validate_hlc(ts)?;
-        observe_hlc(ts);
+        tx.observe_hlc(ts);
     }
     if let Some(ref g) = w.oauth {
         validate_hlc(&g.auth_config_ts)?;
-        observe_hlc(&g.auth_config_ts);
+        tx.observe_hlc(&g.auth_config_ts);
     }
 
-    with_savepoint(conn, "merge_mcp_server", || {
+    tx.savepoint("merge_mcp_server", |tx| {
+        let conn = tx.conn;
         struct LocalMcp {
             name: String,
             name_ts: String,
@@ -2206,6 +2168,7 @@ pub fn merge_mcp_server_wire(
             allowed_tools: Option<String>,
             allowed_tools_ts: String,
             config_json: String,
+            headers_json: String,
             timeout_ms: i64,
             timeout_ts: String,
             headers_epoch_ts: String,
@@ -2221,7 +2184,7 @@ pub fn merge_mcp_server_wire(
             .prepare_cached(
                 "SELECT m.name, m.name_ts, m.description, m.description_ts,
                         m.enabled, m.enabled_ts, m.shared, m.transport,
-                        m.allowed_tools, m.allowed_tools_ts, m.config_json,
+                        m.allowed_tools, m.allowed_tools_ts, m.config_json, m.headers_json,
                         m.timeout_ms, m.timeout_ts, m.headers_epoch_ts, m.headers_ts,
                         m.auth_config_ts, m.oauth_epoch_ts, m.oauth_ts, m.deleted,
                         o.generation, o.auth_config_ts, o.auth_fingerprint, o.binding, o.credentials, o.rejected
@@ -2230,14 +2193,14 @@ pub fn merge_mcp_server_wire(
                  WHERE m.id=?1",
             )?
             .query_row([w.id], |r| {
-                let oauth_gen: Option<String> = r.get(19)?;
+                let oauth_gen: Option<String> = r.get(20)?;
                 let oauth = oauth_gen.map(|generation| McpOAuthGrantWire {
                     generation,
-                    auth_config_ts: r.get::<_, Option<String>>(20).ok().flatten().unwrap_or_default(),
-                    auth_fingerprint: r.get::<_, Option<String>>(21).ok().flatten().unwrap_or_default(),
-                    binding: r.get(22).unwrap_or(None),
-                    credentials: r.get(23).unwrap_or(None),
-                    rejected: r.get::<_, Option<bool>>(24).unwrap_or(None).unwrap_or(false),
+                    auth_config_ts: r.get::<_, Option<String>>(21).ok().flatten().unwrap_or_default(),
+                    auth_fingerprint: r.get::<_, Option<String>>(22).ok().flatten().unwrap_or_default(),
+                    binding: r.get(23).unwrap_or(None),
+                    credentials: r.get(24).unwrap_or(None),
+                    rejected: r.get::<_, Option<bool>>(25).unwrap_or(None).unwrap_or(false),
                 });
                 Ok(LocalMcp {
                     name: r.get(0)?,
@@ -2251,14 +2214,15 @@ pub fn merge_mcp_server_wire(
                     allowed_tools: r.get(8)?,
                     allowed_tools_ts: r.get(9)?,
                     config_json: r.get(10)?,
-                    timeout_ms: r.get(11)?,
-                    timeout_ts: r.get(12)?,
-                    headers_epoch_ts: r.get(13)?,
-                    headers_ts: r.get(14)?,
-                    auth_config_ts: r.get(15)?,
-                    oauth_epoch_ts: r.get(16)?,
-                    oauth_ts: r.get(17)?,
-                    deleted: r.get(18)?,
+                    headers_json: r.get(11)?,
+                    timeout_ms: r.get(12)?,
+                    timeout_ts: r.get(13)?,
+                    headers_epoch_ts: r.get(14)?,
+                    headers_ts: r.get(15)?,
+                    auth_config_ts: r.get(16)?,
+                    oauth_epoch_ts: r.get(17)?,
+                    oauth_ts: r.get(18)?,
+                    deleted: r.get(19)?,
                     oauth,
                 })
             })
@@ -2275,13 +2239,13 @@ pub fn merge_mcp_server_wire(
             conn.prepare_cached(
                 "INSERT INTO mcp_servers(
                     id, name, name_ts, description, description_ts, enabled, enabled_ts,
-                    shared, transport, allowed_tools, allowed_tools_ts, config_json,
+                    shared, transport, allowed_tools, allowed_tools_ts, config_json, headers_json,
                     timeout_ms, timeout_ts, revision, headers_epoch_ts, headers_ts,
                     auth_config_ts, oauth_epoch_ts, oauth_ts, deleted, sync_rev
-                 ) VALUES(?1,'','','','',0,'',1,'streamable-http',NULL,'','{}',1,'',1,'','','','','',1,?2)
+                 ) VALUES(?1,'','','','',0,'',1,'streamable-http',NULL,'','{}','{}',1,'',1,'','','','','',1,?2)
                  ON CONFLICT(id) DO UPDATE SET
                     deleted=1, name='', name_ts='', description='', description_ts='',
-                    enabled=0, enabled_ts='', transport='streamable-http', config_json='{}',
+                    enabled=0, enabled_ts='', transport='streamable-http', config_json='{}', headers_json='{}',
                     revision=mcp_servers.revision+1, headers_epoch_ts='', headers_ts='',
                     auth_config_ts='', oauth_epoch_ts='', allowed_tools=NULL,
                     allowed_tools_ts='', timeout_ms=1, timeout_ts='', oauth_ts='',
@@ -2301,7 +2265,12 @@ pub fn merge_mcp_server_wire(
         }
 
         let is_new = existing.is_none();
-        let (w_core, w_headers) = split_mcp_config(&w.transport, &w.config_json);
+        let (w_core_map, w_core_json) = canonical_json_object(&w.config_json);
+        let (w_hdr_map, w_hdr_json) = if w.transport == "stdio" {
+            (serde_json::Map::new(), "{}".to_owned())
+        } else {
+            canonical_json_object(&w.headers_json)
+        };
         let mut cur = existing.unwrap_or_else(|| LocalMcp {
             name: w.name.clone(),
             name_ts: w.name_ts.clone(),
@@ -2313,7 +2282,8 @@ pub fn merge_mcp_server_wire(
             transport: w.transport.clone(),
             allowed_tools: w.allowed_tools.clone(),
             allowed_tools_ts: w.allowed_tools_ts.clone(),
-            config_json: String::new(),
+            config_json: w_core_json.clone(),
+            headers_json: "{}".to_owned(),
             timeout_ms: w.timeout_ms,
             timeout_ts: w.timeout_ts.clone(),
             headers_epoch_ts: String::new(),
@@ -2325,7 +2295,6 @@ pub fn merge_mcp_server_wire(
             oauth: None,
         });
         let (
-            core_map,
             mut headers_map,
             scalar_changed,
             enabled_changed,
@@ -2333,7 +2302,7 @@ pub fn merge_mcp_server_wire(
             timeout_changed,
             auth_changed,
         ) = if is_new {
-            (w_core, serde_json::Map::new(), true, false, false, false, false)
+            (serde_json::Map::new(), true, false, false, false, false)
         } else {
             let name_changed = lww_take(&mut cur.name, &mut cur.name_ts, w.name.clone(), &w.name_ts);
             let desc_changed = lww_take(
@@ -2352,15 +2321,20 @@ pub fn merge_mcp_server_wire(
             );
             let timeout_changed =
                 lww_take(&mut cur.timeout_ms, &mut cur.timeout_ts, w.timeout_ms, &w.timeout_ts);
-            let (mut core_map, headers_map) = split_mcp_config(&cur.transport, &cur.config_json);
+            let (cur_core_map, _) = canonical_json_object(&cur.config_json);
+            let (headers_map, _) = if cur.transport == "stdio" {
+                (serde_json::Map::new(), "{}".to_owned())
+            } else {
+                canonical_json_object(&cur.headers_json)
+            };
             let mut auth_changed = false;
             let mut auth_meta_changed = false;
             if w.auth_config_ts > cur.auth_config_ts {
-                if cur.transport != w.transport || core_map != w_core {
+                if cur.transport != w.transport || cur_core_map != w_core_map {
                     auth_changed = true;
                 }
                 cur.transport = w.transport.clone();
-                core_map = w_core;
+                cur.config_json = w_core_json;
                 cur.auth_config_ts = w.auth_config_ts.clone();
                 auth_meta_changed = true;
             }
@@ -2371,7 +2345,6 @@ pub fn merge_mcp_server_wire(
                 || timeout_changed
                 || auth_meta_changed;
             (
-                core_map,
                 headers_map,
                 scalar_changed,
                 enabled_changed,
@@ -2401,10 +2374,10 @@ pub fn merge_mcp_server_wire(
         ) {
             EpochLwwAction::KeepLocal => {}
             EpochLwwAction::TakeIncoming => {
-                if headers_map != w_headers {
+                if headers_map != w_hdr_map {
                     headers_changed = true;
                 }
-                headers_map = w_headers;
+                cur.headers_json = w_hdr_json;
                 cur.headers_epoch_ts = cur.auth_config_ts.clone();
                 cur.headers_ts = w.headers_ts.clone();
                 headers_meta_changed = true;
@@ -2414,12 +2387,12 @@ pub fn merge_mcp_server_wire(
                     headers_changed = true;
                 }
                 headers_map.clear();
+                cur.headers_json = "{}".to_owned();
                 cur.headers_epoch_ts = cur.auth_config_ts.clone();
                 cur.headers_ts = cur.auth_config_ts.clone();
                 headers_meta_changed = true;
             }
         }
-        cur.config_json = compose_mcp_config(&cur.transport, core_map, headers_map);
 
         let winning_fp = auth_config_fingerprint(&cur.transport, &cur.config_json);
         let local_oauth_eligible = !is_new
@@ -2508,10 +2481,10 @@ pub fn merge_mcp_server_wire(
         conn.prepare_cached(
             "INSERT INTO mcp_servers(
                 id, name, name_ts, description, description_ts, enabled, enabled_ts,
-                shared, transport, allowed_tools, allowed_tools_ts, config_json,
+                shared, transport, allowed_tools, allowed_tools_ts, config_json, headers_json,
                 timeout_ms, timeout_ts, revision, headers_epoch_ts, headers_ts,
                 auth_config_ts, oauth_epoch_ts, oauth_ts, deleted, sync_rev
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8,?9,?10,?11,?12,?13,1,?14,?15,?16,?17,?18,0,?20)
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8,?9,?10,?11,?12,?13,?14,1,?15,?16,?17,?18,?19,0,?21)
              ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name, name_ts=excluded.name_ts,
                 description=excluded.description, description_ts=excluded.description_ts,
@@ -2519,8 +2492,9 @@ pub fn merge_mcp_server_wire(
                 transport=excluded.transport,
                 allowed_tools=excluded.allowed_tools, allowed_tools_ts=excluded.allowed_tools_ts,
                 config_json=excluded.config_json,
+                headers_json=excluded.headers_json,
                 timeout_ms=excluded.timeout_ms, timeout_ts=excluded.timeout_ts,
-                revision=mcp_servers.revision+?19,
+                revision=mcp_servers.revision+?20,
                 headers_epoch_ts=excluded.headers_epoch_ts, headers_ts=excluded.headers_ts,
                 auth_config_ts=excluded.auth_config_ts,
                 oauth_epoch_ts=excluded.oauth_epoch_ts, oauth_ts=excluded.oauth_ts,
@@ -2538,6 +2512,7 @@ pub fn merge_mcp_server_wire(
             cur.allowed_tools,
             cur.allowed_tools_ts,
             cur.config_json,
+            cur.headers_json,
             cur.timeout_ms,
             cur.timeout_ts,
             cur.headers_epoch_ts,
@@ -2600,15 +2575,15 @@ pub enum SessionMergeResult {
     },
 }
 
-fn reconcile_context_flags(conn: &Connection, sid: SessionId) -> Result<(bool, bool)> {
-    match reconcile_active_context(conn, sid)? {
+fn reconcile_context_flags(tx: &mut DbTx<'_>, sid: SessionId) -> Result<(bool, bool)> {
+    match reconcile_active_context(tx, sid)? {
         ActiveContextChange::Switched | ActiveContextChange::Cleared => Ok((true, false)),
         ActiveContextChange::Appended(_) => Ok((false, true)),
         ActiveContextChange::Unchanged | ActiveContextChange::Incomplete => Ok((false, false)),
     }
 }
 
-pub fn merge_session_wire(conn: &Connection, w: &SessionWire) -> Result<SessionMergeResult> {
+pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionMergeResult> {
     id::observe_id(w.id);
     if !w.model_id.is_empty() {
         let _ = id::observe_id_str(&w.model_id);
@@ -2618,8 +2593,9 @@ pub fn merge_session_wire(conn: &Connection, w: &SessionWire) -> Result<SessionM
     }
     for ts in [&w.title_ts, &w.status_ts, &w.selection_ts, &w.active_head_ts] {
         validate_hlc(ts)?;
-        observe_hlc(ts);
+        tx.observe_hlc(ts);
     }
+    let conn = tx.conn;
 
     let local = conn
         .prepare_cached(
@@ -2667,7 +2643,7 @@ pub fn merge_session_wire(conn: &Connection, w: &SessionWire) -> Result<SessionM
                 active_head=NULL, active_head_ts='', sync_rev=excluded.sync_rev",
         )?
         .execute(params![w.id, rev])?;
-        cleanup_deleted_session_data(conn, w.id)?;
+        cleanup_deleted_session_data(tx, w.id)?;
         return Ok(SessionMergeResult::Updated {
             deleted: true,
             branch_switched: false,
@@ -2827,7 +2803,7 @@ pub fn merge_session_wire(conn: &Connection, w: &SessionWire) -> Result<SessionM
     }
 
     let (branch_switched, context_advanced) = if check_context {
-        reconcile_context_flags(conn, w.id)?
+        reconcile_context_flags(tx, w.id)?
     } else {
         (false, false)
     };
@@ -2964,25 +2940,25 @@ pub fn merge_llm_call_wire(conn: &Connection, w: &LlmCallWire) -> Result<bool> {
     Ok(changed)
 }
 
-pub fn apply_catalog_delta(conn: &Connection, delta: &CatalogDelta) -> Result<CatalogMergeOutcome> {
-    with_savepoint(conn, "merge_catalog_delta", || {
+pub fn apply_catalog_delta(tx: &mut DbTx<'_>, delta: &CatalogDelta) -> Result<CatalogMergeOutcome> {
+    tx.savepoint("merge_catalog_delta", |tx| {
         let mut out = CatalogMergeOutcome::default();
         for p in &delta.providers {
-            let (changed, _) = merge_provider_wire(conn, p)?;
+            let (changed, _) = merge_provider_wire(tx, p)?;
             if changed {
                 out.changed = true;
                 out.catalog_changed = true;
             }
         }
         for m in &delta.models {
-            let (changed, _) = merge_model_wire(conn, m)?;
+            let (changed, _) = merge_model_wire(tx, m)?;
             if changed {
                 out.changed = true;
                 out.catalog_changed = true;
             }
         }
         for s in &delta.mcp_servers {
-            let (changed, ch) = merge_mcp_server_wire(conn, s)?;
+            let (changed, ch) = merge_mcp_server_wire(tx, s)?;
             if changed {
                 out.changed = true;
             }
@@ -2991,7 +2967,7 @@ pub fn apply_catalog_delta(conn: &Connection, delta: &CatalogDelta) -> Result<Ca
             }
         }
         for sess in &delta.sessions {
-            match merge_session_wire(conn, sess)? {
+            match merge_session_wire(tx, sess)? {
                 SessionMergeResult::Unchanged => {}
                 SessionMergeResult::Updated {
                     deleted,
@@ -3013,12 +2989,12 @@ pub fn apply_catalog_delta(conn: &Connection, delta: &CatalogDelta) -> Result<Ca
             }
         }
         for call in &delta.calls {
-            if merge_llm_call_wire(conn, call)? {
+            if merge_llm_call_wire(tx, call)? {
                 out.changed = true;
             }
         }
         for (node_id, &seq) in &delta.calls_vector {
-            advance_vector(conn, CALLS_SCOPE, node_id, seq)?;
+            advance_vector(tx, CALLS_SCOPE, node_id, seq)?;
         }
         Ok(out)
     })
@@ -3061,10 +3037,11 @@ pub fn merge_attachment_refs(conn: &Connection, refs: &[AttachmentRef]) -> Resul
     Ok(has_missing)
 }
 
-pub fn apply_session_delta(conn: &Connection, delta: &SessionDelta) -> Result<SessionMergeOutcome> {
+pub fn apply_session_delta(tx: &mut DbTx<'_>, delta: &SessionDelta) -> Result<SessionMergeOutcome> {
     let sid = delta.session_id;
     id::observe_id(sid);
-    with_savepoint(conn, "merge_session_delta", || {
+    tx.savepoint("merge_session_delta", |tx| {
+        let conn = tx.conn;
         let mut out = SessionMergeOutcome::default();
         let local_deleted: bool = conn
             .prepare_cached("SELECT coalesce((SELECT deleted FROM sessions WHERE id=?), 0)")?
@@ -3077,10 +3054,10 @@ pub fn apply_session_delta(conn: &Connection, delta: &SessionDelta) -> Result<Se
                 .prepare_cached("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?)")?
                 .query_row([sid], |r| r.get(0))?;
             if exists {
-                tombstone_session(conn, sid, 0)?;
+                tombstone_session(tx, sid)?;
             } else {
-                let rev = next_catalog_rev(conn)?;
-                conn.prepare_cached(
+                let rev = next_catalog_rev(tx)?;
+                tx.prepare_cached(
                     "INSERT INTO sessions(
                         id, title, title_ts, created_at, updated_at,
                         status, last_error, status_ts, model_id, reasoning_effort, selection_ts,
@@ -3088,7 +3065,7 @@ pub fn apply_session_delta(conn: &Connection, delta: &SessionDelta) -> Result<Se
                      ) VALUES(?1,'','',0,0,'idle','','','',NULL,'',NULL,'',1,?2)",
                 )?
                 .execute(params![sid, rev])?;
-                cleanup_deleted_session_data(conn, sid)?;
+                cleanup_deleted_session_data(tx, sid)?;
             }
             out.changed = true;
             out.deleted = true;
@@ -3343,7 +3320,7 @@ pub fn apply_session_delta(conn: &Connection, delta: &SessionDelta) -> Result<Se
         }
 
         if content_touched {
-            let change = reconcile_active_context(conn, sid)?;
+            let change = reconcile_active_context(tx, sid)?;
             match change {
                 ActiveContextChange::Switched | ActiveContextChange::Cleared => {
                     out.reset_view = true;
@@ -3490,6 +3467,7 @@ pub fn read_catalog_delta(
             "SELECT m.id, m.sync_rev,
                     length(CAST(m.name AS BLOB)) + length(CAST(m.description AS BLOB))
                     + length(CAST(m.config_json AS BLOB))
+                    + length(CAST(m.headers_json AS BLOB))
                     + coalesce(length(CAST(m.allowed_tools AS BLOB)), 0)
                     + coalesce(length(CAST(o.binding AS BLOB)), 0)
                     + coalesce(length(CAST(o.credentials AS BLOB)), 0) + 512

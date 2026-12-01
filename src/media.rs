@@ -19,7 +19,7 @@ use tokio::sync::Semaphore;
 use crate::{
     App, Error, Result,
     id::{AttachmentId, ModelId, SessionId},
-    store::Db,
+    store::{Db, DbTx},
 };
 
 pub(crate) const MAX_ATTACHMENT_BYTES: usize = 50 * 1024 * 1024;
@@ -204,12 +204,12 @@ const ATTACHMENT_GC_MAX_BATCHES_PER_SWEEP: usize = 16;
 const ATTACHMENT_GC_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
 const ATTACHMENT_GC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
 
-pub fn gc_orphan_attachments(conn: &Connection, cutoff_ms: i64, limit: usize) -> Result<usize> {
+pub fn gc_orphan_attachments(tx: &mut DbTx<'_>, cutoff_ms: i64, limit: usize) -> Result<usize> {
     if limit == 0 {
         return Ok(0);
     }
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-    let deleted = conn
+    let deleted = tx
         .prepare_cached(
             "DELETE FROM attachments
              WHERE id IN (
@@ -221,6 +221,9 @@ pub fn gc_orphan_attachments(conn: &Connection, cutoff_ms: i64, limit: usize) ->
              )",
         )?
         .execute(rusqlite::params![cutoff_ms, limit_i64])?;
+    if deleted > 0 {
+        tx.clear_validation_cache();
+    }
     Ok(deleted)
 }
 
@@ -505,63 +508,55 @@ pub fn check_event(conn: &Connection, content: &Value, modalities: &Value) -> Re
     check_parts(conn, content, modalities)
 }
 
-// Evidence is local to the SQLite connection. Savepoint/transaction rollbacks restore
-// the prefix and its invalidations together with the rows that justified them.
-// Only ordered context is reusable: queued inputs and unattached tool results are
-// checked on every call, including items with IDs older than the latest context item.
-pub fn init_validation_cache(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE TEMP TABLE checked_input (
-            sid TEXT UNIQUE, model TEXT, modalities TEXT, position INTEGER
-         );
-         CREATE TEMP TRIGGER trim_checked_input AFTER INSERT ON checked_input
-         WHEN (SELECT count(*) FROM checked_input)>256 BEGIN
-            DELETE FROM checked_input WHERE rowid=(SELECT min(rowid) FROM checked_input);
-         END;
-         CREATE TEMP TRIGGER invalidate_context_insert AFTER INSERT ON main.active_context BEGIN
-            DELETE FROM checked_input WHERE sid=NEW.session_id AND position>=NEW.position;
-         END;
-         CREATE TEMP TRIGGER invalidate_context_replace AFTER UPDATE ON main.active_context BEGIN
-            DELETE FROM checked_input WHERE sid IN (OLD.session_id,NEW.session_id);
-         END;
-         CREATE TEMP TRIGGER invalidate_context_delete AFTER DELETE ON main.active_context BEGIN
-            DELETE FROM checked_input WHERE sid=OLD.session_id;
-         END;
-         CREATE TEMP TRIGGER invalidate_item_edit AFTER UPDATE OF kind,payload ON main.items BEGIN
-            DELETE FROM checked_input WHERE sid=OLD.session_id;
-         END;
-         CREATE TEMP TRIGGER invalidate_withdrawal AFTER INSERT ON main.items WHEN NEW.kind='withdrawal' BEGIN
-            DELETE FROM checked_input WHERE sid=NEW.session_id;
-         END;
-         CREATE TEMP TRIGGER invalidate_attachment_edit AFTER UPDATE ON main.attachments BEGIN
-            DELETE FROM checked_input;
-         END;
-         CREATE TEMP TRIGGER invalidate_attachment_delete AFTER DELETE ON main.attachments BEGIN
-            DELETE FROM checked_input;
-         END;",
-    )?;
-    Ok(())
+// In-memory prefix cache for ordered active_context validation, owned by the single-writer Store.
+// Only ordered context is reusable: queued inputs and unattached tool results are checked on every
+// call. Entries are invalidated on active_context rewrites, session deletion, attachment GC, and
+// savepoint rollbacks.
+#[derive(Default)]
+pub struct ValidationCache {
+    entries: std::collections::HashMap<SessionId, (ModelId, String, i64)>,
+}
+
+impl ValidationCache {
+    pub fn get_prefix(&self, sid: SessionId, model: ModelId, modalities: &str, end: i64) -> i64 {
+        match self.entries.get(&sid) {
+            Some((m, mods, pos)) if *m == model && mods == modalities && *pos <= end => *pos,
+            _ => 0,
+        }
+    }
+
+    pub fn record(&mut self, sid: SessionId, model: ModelId, modalities: String, end: i64) {
+        if !self.entries.contains_key(&sid) && self.entries.len() >= 256
+            && let Some(evict) = self.entries.keys().next().copied()
+        {
+            self.entries.remove(&evict);
+        }
+        self.entries.insert(sid, (model, modalities, end));
+    }
+
+    pub fn invalidate(&mut self, sid: SessionId) {
+        self.entries.remove(&sid);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 pub fn check_call_input(
-    conn: &Connection,
+    tx: &mut DbTx<'_>,
     sid: SessionId,
     model: ModelId,
     modalities: &Value,
     end: i64,
 ) -> Result<()> {
-    let prefix = conn
-        .prepare_cached(
-            "SELECT position FROM checked_input WHERE sid=? AND model=? AND modalities=? AND position<=?",
-        )?
-        .query_row((sid, model, modalities, end), |row| row.get(0))
-        .optional()?
-        .unwrap_or(0);
-    check_session_after(conn, sid, modalities, prefix)?;
-    conn.prepare_cached(
-        "INSERT OR REPLACE INTO checked_input(sid,model,modalities,position) VALUES(?,?,?,?)",
-    )?
-    .execute((sid, model, modalities, end))?;
+    let modalities_key = modalities.to_string();
+    let prefix = tx
+        .validation_cache
+        .get_prefix(sid, model, &modalities_key, end);
+    check_session_after(tx, sid, modalities, prefix)?;
+    tx.validation_cache
+        .record(sid, model, modalities_key, end);
     Ok(())
 }
 
@@ -580,8 +575,8 @@ fn check_session_after(conn: &Connection, sid: SessionId, modalities: &Value, po
          WHERE c.session_id=? AND c.kind='function_call'
            AND NOT EXISTS (SELECT 1 FROM context_nodes n WHERE n.session_id=?1 AND n.item_id=c.id)
          ORDER BY c.id",
-        "SELECT i.id,i.kind,i.payload FROM pending p JOIN items i ON i.id=p.id
-         WHERE p.session_id=? ORDER BY p.id",
+        "SELECT i.id,i.kind,i.payload FROM pending_inputs p JOIN items i ON i.id=p.item_id
+         WHERE p.session_id=? ORDER BY p.item_id",
     ];
     for (index, query) in queries.into_iter().enumerate() {
         let mut stmt = conn.prepare_cached(query)?;
@@ -628,7 +623,7 @@ pub fn missing_session_context_attachments(
            AND i.kind IN ('user_message','codemode_event','function_call_output')
            AND (
              EXISTS (SELECT 1 FROM active_context c WHERE c.session_id=?1 AND c.item_id=i.id)
-             OR EXISTS (SELECT 1 FROM pending p WHERE p.session_id=?1 AND p.id=i.id)
+             OR EXISTS (SELECT 1 FROM pending_inputs p WHERE p.session_id=?1 AND p.item_id=i.id)
            )
          ORDER BY i.id",
     )?;

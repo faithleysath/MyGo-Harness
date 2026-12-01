@@ -4,12 +4,10 @@ use serde_json::{Value, json};
 use super::Part;
 use crate::{
     Error, Result,
-    cluster::ledger::{
-        next_catalog_rev, next_origin_seq, on_item_inserted, session_scope, stage_catalog,
-        stage_session, tick_hlc, with_savepoint,
-    },
+    cluster::ledger::{next_origin_seq, on_item_inserted, session_scope},
     id::{ItemId, SessionId},
     media,
+    store::DbTx,
 };
 
 pub fn tool_id(conn: &Connection, sid: SessionId, original: ItemId) -> Result<Option<ItemId>> {
@@ -34,22 +32,21 @@ pub fn completed_id(conn: &Connection, sid: SessionId, origin: ItemId) -> Result
 // All writes for one delivery share the caller's transaction. The controller publishes
 // the returned item ID only after that transaction commits.
 pub fn tool(
-    conn: &Connection,
+    tx: &mut DbTx<'_>,
     sid: SessionId,
     original: ItemId,
     call: &str,
     output: &Value,
     background: bool,
 ) -> Result<ItemId> {
-    with_savepoint(conn, "codemode_tool", || {
-        if let Some(id) = tool_id(conn, sid, original)? {
+    tx.savepoint("codemode_tool", |tx| {
+        if let Some(id) = tool_id(tx, sid, original)? {
             return Ok(id);
         }
         let id = ItemId::new()?;
         let payload = json!({"type":"function_call_output","call_id":call,"output":output});
-        let origin_node_id = crate::cluster::identity::local_node_id(conn)?;
-        let origin_seq = next_origin_seq(conn, &session_scope(sid), &origin_node_id)?;
-        let inserted: ItemId = conn
+        let origin_seq = next_origin_seq(tx, &session_scope(sid), tx.node_id)?;
+        let inserted: ItemId = tx
             .prepare_cached(
                 "INSERT INTO items(id,session_id,kind,payload,target_id,codemode_call_item_id,origin_node_id,origin_seq)
                  SELECT ?6,session_id,'function_call_output',?4,id,?5,?7,?8 FROM items
@@ -64,13 +61,13 @@ pub fn tool(
                     payload,
                     background.then_some(original),
                     id,
-                    &*origin_node_id,
+                    tx.node_id,
                     origin_seq
                 ],
                 |r| r.get(0),
             )?;
         on_item_inserted(
-            conn,
+            tx,
             sid,
             inserted,
             "function_call_output",
@@ -78,16 +75,16 @@ pub fn tool(
             Some(original),
         )?;
         if !background {
-            invalidate_only(conn, sid, original)?;
+            invalidate_only(tx, sid, original)?;
         }
-        stage_session(sid);
+        tx.stage_session(sid);
         Ok(inserted)
     })
 }
 
-fn invalidate_only(conn: &Connection, sid: SessionId, origin: ItemId) -> Result<usize> {
+fn invalidate_only(tx: &mut DbTx<'_>, sid: SessionId, origin: ItemId) -> Result<usize> {
     let ids = {
-        let mut stmt = conn.prepare_cached(
+        let mut stmt = tx.prepare_cached(
             "SELECT i.id FROM pending_inputs p
              JOIN items i ON i.id=p.item_id
              WHERE p.session_id=?1 AND p.kind='codemode_event'
@@ -100,45 +97,45 @@ fn invalidate_only(conn: &Connection, sid: SessionId, origin: ItemId) -> Result<
     if ids.is_empty() {
         return Ok(0);
     }
-    let origin_node_id = crate::cluster::identity::local_node_id(conn)?;
     let scope = session_scope(sid);
     let mut inserted = 0usize;
-    let mut exists_stmt = conn.prepare_cached(
+    let mut exists_stmt = tx.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM invalidated_warnings WHERE item_id=?1)",
     )?;
-    let mut ins_stmt = conn.prepare_cached(
+    let mut ins_stmt = tx.prepare_cached(
         "INSERT INTO invalidated_warnings(item_id, session_id, origin_node_id, origin_seq)
          VALUES(?1, ?2, ?3, ?4)
          ON CONFLICT(item_id, origin_node_id) DO NOTHING",
     )?;
     let mut del_stmt =
-        conn.prepare_cached("DELETE FROM pending_inputs WHERE session_id=?1 AND item_id=?2")?;
+        tx.prepare_cached("DELETE FROM pending_inputs WHERE session_id=?1 AND item_id=?2")?;
     for item_id in ids {
         let already: bool = exists_stmt.query_row([item_id], |r| r.get(0))?;
         del_stmt.execute(params![sid, item_id])?;
         if !already {
-            let origin_seq = next_origin_seq(conn, &scope, &origin_node_id)?;
-            let n = ins_stmt.execute(params![item_id, sid, &*origin_node_id, origin_seq])?;
+            let origin_seq = next_origin_seq(tx, &scope, tx.node_id)?;
+            let n = ins_stmt.execute(params![item_id, sid, tx.node_id, origin_seq])?;
             if n > 0 {
                 inserted += 1;
             }
         }
     }
+    drop((exists_stmt, ins_stmt, del_stmt));
     if inserted > 0 {
-        stage_session(sid);
+        tx.stage_session(sid);
     }
     Ok(inserted)
 }
 
-pub fn invalidate(conn: &Connection, sid: SessionId, origin: ItemId) -> Result<()> {
-    with_savepoint(conn, "codemode_invalidate", || {
-        invalidate_only(conn, sid, origin)?;
+pub fn invalidate(tx: &mut DbTx<'_>, sid: SessionId, origin: ItemId) -> Result<()> {
+    tx.savepoint("codemode_invalidate", |tx| {
+        invalidate_only(tx, sid, origin)?;
         Ok(())
     })
 }
 
 pub fn event(
-    conn: &Connection,
+    tx: &mut DbTx<'_>,
     sid: SessionId,
     origin: ItemId,
     kind: &str,
@@ -151,14 +148,14 @@ pub fn event(
     {
         return Err(Error::internal("invalid codemode event"));
     }
-    with_savepoint(conn, "codemode_event", || {
-        if let Some(id) = completed_id(conn, sid, origin)? {
+    tx.savepoint("codemode_event", |tx| {
+        if let Some(id) = completed_id(tx, sid, origin)? {
             if kind != "completed" {
                 return Err(Error::conflict("codemode task already completed"));
             }
             return Ok(id);
         }
-        let background: Option<bool> = conn
+        let background: Option<bool> = tx
             .prepare_cached(
                 "SELECT codemode_call_item_id IS NOT NULL FROM items
              WHERE session_id=? AND kind='function_call_output' AND target_id=?",
@@ -171,9 +168,9 @@ pub fn event(
             ));
         }
         if kind == "message" {
-            media::check_event(conn, content, &modalities(conn, sid)?)?;
+            media::check_event(tx, content, &modalities(tx, sid)?)?;
         }
-        let sequence: i64 = conn
+        let sequence: i64 = tx
             .prepare_cached(
                 "SELECT coalesce(max(json_extract(payload,'$.sequence')),0)+1 FROM items
              WHERE codemode_call_item_id=? AND kind='codemode_event'",
@@ -181,9 +178,8 @@ pub fn event(
             .query_row([origin], |r| r.get(0))?;
         let id = ItemId::new()?;
         let payload = json!({"event":kind,"task_id":origin.task_id(),"sequence":sequence,"notify":notify,"content":content});
-        let origin_node_id = crate::cluster::identity::local_node_id(conn)?;
-        let origin_seq = next_origin_seq(conn, &session_scope(sid), &origin_node_id)?;
-        let inserted: ItemId = conn
+        let origin_seq = next_origin_seq(tx, &session_scope(sid), tx.node_id)?;
+        let inserted: ItemId = tx
             .prepare_cached(
                 "INSERT INTO items(id,session_id,kind,payload,codemode_call_item_id,origin_node_id,origin_seq)
                  SELECT ?4,session_id,'codemode_event',?3,id,?5,?6 FROM items
@@ -191,14 +187,14 @@ pub fn event(
                  RETURNING id",
             )?
             .query_row(
-                params![sid, origin, payload, id, &*origin_node_id, origin_seq],
+                params![sid, origin, payload, id, tx.node_id, origin_seq],
                 |r| r.get(0),
             )?;
-        on_item_inserted(conn, sid, inserted, "codemode_event", &payload, None)?;
+        on_item_inserted(tx, sid, inserted, "codemode_event", &payload, None)?;
         if kind == "completed" {
-            invalidate_only(conn, sid, origin)?;
+            invalidate_only(tx, sid, origin)?;
         }
-        stage_session(sid);
+        tx.stage_session(sid);
         Ok(inserted)
     })
 }
@@ -364,11 +360,11 @@ pub fn materialize(conn: &Connection, sid: SessionId, parts_in: &[Part]) -> Resu
     result
 }
 
-pub fn recover(conn: &Connection) -> Result<()> {
-    let local_node_id = crate::cluster::identity::local_node_id(conn)?;
+pub fn recover(tx: &mut DbTx<'_>) -> Result<()> {
+    let local_node_id = tx.node_id.to_owned();
     // Foreground tasks may have emitted lease warnings too. No lease survives a restart.
     let warning_candidates = {
-        let mut stmt = conn.prepare(
+        let mut stmt = tx.prepare(
             "SELECT p.session_id, p.item_id
              FROM pending_inputs p
              JOIN items i ON i.id=p.item_id
@@ -385,34 +381,39 @@ pub fn recover(conn: &Connection) -> Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
     if !warning_candidates.is_empty() {
-        with_savepoint(conn, "recover_warnings", || {
-            let mut exists_stmt = conn.prepare_cached(
+        tx.savepoint("recover_warnings", |tx| {
+            let mut exists_stmt = tx.prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM invalidated_warnings WHERE item_id=?1)",
             )?;
-            let mut ins_stmt = conn.prepare_cached(
+            let mut ins_stmt = tx.prepare_cached(
                 "INSERT INTO invalidated_warnings(item_id, session_id, origin_node_id, origin_seq)
                  VALUES(?1, ?2, ?3, ?4)
                  ON CONFLICT(item_id, origin_node_id) DO NOTHING",
             )?;
-            let mut del_stmt = conn
-                .prepare_cached("DELETE FROM pending_inputs WHERE session_id=?1 AND item_id=?2")?;
+            let mut del_stmt =
+                tx.prepare_cached("DELETE FROM pending_inputs WHERE session_id=?1 AND item_id=?2")?;
+            let mut touched = Vec::new();
             for (sid, item_id) in warning_candidates {
                 let already: bool = exists_stmt.query_row([item_id], |r| r.get(0))?;
                 del_stmt.execute(params![sid, item_id])?;
                 if !already {
-                    let origin_seq = next_origin_seq(conn, &session_scope(sid), &local_node_id)?;
-                    let n = ins_stmt.execute(params![item_id, sid, &local_node_id, origin_seq])?;
+                    let origin_seq = next_origin_seq(tx, &session_scope(sid), tx.node_id)?;
+                    let n = ins_stmt.execute(params![item_id, sid, tx.node_id, origin_seq])?;
                     if n > 0 {
-                        stage_session(sid);
+                        touched.push(sid);
                     }
                 }
+            }
+            drop((exists_stmt, ins_stmt, del_stmt));
+            for sid in touched {
+                tx.stage_session(sid);
             }
             Ok(())
         })?;
     }
 
     let missing = {
-        let mut receipts = conn.prepare(
+        let mut receipts = tx.prepare(
             "SELECT r.session_id, r.codemode_call_item_id
              FROM items r INDEXED BY codemode_receipts
              JOIN sessions s ON s.id=r.session_id
@@ -430,31 +431,19 @@ pub fn recover(conn: &Connection) -> Result<()> {
             .collect::<rusqlite::Result<Vec<(SessionId, ItemId)>>>()?
     };
     for (sid, origin) in missing {
-        with_savepoint(conn, "recover_receipt", || {
+        tx.savepoint("recover_receipt", |tx| {
             let status = json!({"id":origin.task_id(),"status":"interrupted","error":"Daemon restarted; result unknown."});
             let content = json!([{"type":"text","text":status.to_string()}]);
-            event(conn, sid, origin, "completed", &content, true)?;
+            event(tx, sid, origin, "completed", &content, true)?;
             let now = chrono::Utc::now().timestamp_millis();
-            let ts = tick_hlc(conn)?;
-            let rev = next_catalog_rev(conn)?;
-            let changed = conn.execute(
-                "UPDATE sessions
-                 SET status='paused', last_error='daemon restarted',
-                     local_status=NULL, local_error='',
-                     updated_at=max(updated_at,?2), status_ts=?3, sync_rev=?4
-                 WHERE id=?1 AND deleted=0",
-                params![sid, now, ts, rev],
-            )?;
-            if changed > 0 {
-                stage_catalog();
-            }
+            tx.set_session_durable_status(sid, "paused", "daemon restarted", now)?;
             Ok(())
         })?;
     }
 
     // A crash after committing an event can precede the idle worker's wake-up.
     let pending_sids = {
-        let mut stmt = conn.prepare(
+        let mut stmt = tx.prepare(
             "SELECT id FROM sessions WHERE coalesce(local_status, status)='idle' AND deleted=0 AND EXISTS (
                  SELECT 1 FROM pending_inputs p JOIN items i ON i.id=p.item_id
                  WHERE p.session_id=sessions.id AND p.kind='codemode_event'
@@ -465,21 +454,14 @@ pub fn recover(conn: &Connection) -> Result<()> {
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for sid in pending_sids {
-        with_savepoint(conn, "recover_pending", || {
+        tx.savepoint("recover_pending", |tx| {
             let now = chrono::Utc::now().timestamp_millis();
-            let ts = tick_hlc(conn)?;
-            let rev = next_catalog_rev(conn)?;
-            let changed = conn.execute(
-                "UPDATE sessions
-                 SET status='paused', last_error='daemon restarted with pending codemode events',
-                     local_status=NULL, local_error='',
-                     updated_at=max(updated_at,?2), status_ts=?3, sync_rev=?4
-                 WHERE id=?1 AND deleted=0",
-                params![sid, now, ts, rev],
+            tx.set_session_durable_status(
+                sid,
+                "paused",
+                "daemon restarted with pending codemode events",
+                now,
             )?;
-            if changed > 0 {
-                stage_catalog();
-            }
             Ok(())
         })?;
     }

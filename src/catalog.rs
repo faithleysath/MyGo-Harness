@@ -4,6 +4,7 @@ use crate::{
     media,
     model::Protocol,
     pricing,
+    store::DbTx,
 };
 use axum::{
     Json, Router,
@@ -11,7 +12,7 @@ use axum::{
     http::StatusCode,
     routing::{get, post},
 };
-use rusqlite::{Connection, OptionalExtension, Row, ffi, params, types::Type};
+use rusqlite::{Connection, OptionalExtension, Row, params, types::Type};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -81,16 +82,6 @@ fn list<T>(
     Ok(Json(values))
 }
 
-fn catalog_error(err: rusqlite::Error) -> Error {
-    match err.sqlite_error().map(|e| e.extended_code) {
-        Some(ffi::SQLITE_CONSTRAINT_UNIQUE) => {
-            Error::conflict("name is already in use by an active catalog entry")
-        }
-        Some(ffi::SQLITE_CONSTRAINT_FOREIGNKEY) => Error::bad("unknown provider_id"),
-        _ => err.into(),
-    }
-}
-
 // The database worker commits this write atomically.
 async fn set_archived<K: Prefix>(
     app: App,
@@ -100,13 +91,13 @@ async fn set_archived<K: Prefix>(
 ) -> Result<StatusCode> {
     app.db
         .write(
-            move |conn| {
+            move |tx| {
                 let timestamp = archive.then(|| chrono::Utc::now().timestamp_millis());
-                let ts = crate::cluster::ledger::tick_hlc(conn)?;
-                let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
+                let ts = tx.tick_hlc()?;
+                let rev = crate::cluster::ledger::next_catalog_rev(tx)?;
                 if table == "llm_providers" {
                     if !archive {
-                        let clash: bool = conn
+                        let clash: bool = tx
                             .prepare_cached(
                                 "SELECT EXISTS(
                                     SELECT 1 FROM llm_providers a JOIN llm_providers b ON b.id=?1
@@ -128,12 +119,12 @@ async fn set_archived<K: Prefix>(
                     let sql = format!(
                         "UPDATE llm_providers SET archived_at={val_sql}, archived_ts=?2, sync_rev=?3 WHERE id=?4"
                     );
-                    if conn.execute(&sql, params![timestamp, ts, rev, id]).map_err(catalog_error)? == 0 {
+                    if tx.execute(&sql, params![timestamp, ts, rev, id])? == 0 {
                         return Err(rusqlite::Error::QueryReturnedNoRows.into());
                     }
                 } else if table == "llm_models" {
                     if !archive {
-                        let clash: bool = conn
+                        let clash: bool = tx
                             .prepare_cached(
                                 "SELECT EXISTS(
                                     SELECT 1 FROM llm_models a JOIN llm_models b ON b.id=?1
@@ -156,11 +147,11 @@ async fn set_archived<K: Prefix>(
                     let sql = format!(
                         "UPDATE llm_models SET archived_at={val_sql}, archived_ts=?2, sync_rev=?3 WHERE id=?4"
                     );
-                    if conn.execute(&sql, params![timestamp, ts, rev, id]).map_err(catalog_error)? == 0 {
+                    if tx.execute(&sql, params![timestamp, ts, rev, id])? == 0 {
                         return Err(rusqlite::Error::QueryReturnedNoRows.into());
                     }
                 }
-                crate::cluster::ledger::stage_catalog();
+                tx.stage_catalog();
                 Ok(())
             },
             |_, ()| Ok(StatusCode::NO_CONTENT),
@@ -337,22 +328,22 @@ async fn save<T: Send + 'static, K: Prefix>(
     app: App,
     id: Option<Id<K>>,
     fields: Document,
-    apply: fn(&Connection, Option<Id<K>>, Document) -> Result<T>,
+    apply: fn(&mut DbTx<'_>, Option<Id<K>>, Document) -> Result<T>,
 ) -> Result<Json<T>> {
     app.db
         .write(
-            move |conn| apply(conn, id, fields),
+            move |tx| apply(tx, id, fields),
             |_, value| Ok(Json(value)),
         )
         .await
 }
 
 fn save_provider(
-    conn: &Connection,
+    tx: &mut DbTx<'_>,
     id: Option<ProviderId>,
     fields: Document,
 ) -> Result<ProviderInfo> {
-    let old = id.map(|id| Provider::load(conn, id)).transpose()?;
+    let old = id.map(|id| Provider::load(tx, id)).transpose()?;
     let has_name = fields.contains_key("name");
     let has_base_url = fields.contains_key("base_url");
     let has_api_key = fields.contains_key("api_key");
@@ -395,9 +386,9 @@ fn save_provider(
             .as_ref()
             .is_some_and(|p| p.protocol != provider.protocol)
     {
-        check_provider_models(conn, id, provider.protocol)?;
+        check_provider_models(tx, id, provider.protocol)?;
     }
-    let clash: bool = conn
+    let clash: bool = tx
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM llm_providers WHERE name=?1 AND archived_at IS NULL AND id!=?2)",
         )?
@@ -407,43 +398,41 @@ fn save_provider(
             "name is already in use by an active catalog entry",
         ));
     }
-    let ts = crate::cluster::ledger::tick_hlc(conn)?;
-    let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
+    let ts = tx.tick_hlc()?;
+    let rev = crate::cluster::ledger::next_catalog_rev(tx)?;
     let api_key = provider.api_key.filter(|k| !k.is_empty());
     let name_ts = (old.is_none() || has_name).then_some(ts.as_str());
     let endpoint_ts = (old.is_none() || has_base_url || has_api_key).then_some(ts.as_str());
     let protocol_ts = (old.is_none() || has_protocol).then_some(ts.as_str());
-    let id: ProviderId = conn
-        .query_row(
-            "INSERT INTO llm_providers(id,name,name_ts,base_url,api_key,endpoint_ts,protocol,protocol_ts,sync_rev)
-             VALUES(?1,?2,?3,?4,?5,?3,?6,?3,?7)
-             ON CONFLICT(id) DO UPDATE SET
-               name=excluded.name,
-               name_ts=coalesce(?8, llm_providers.name_ts),
-               base_url=excluded.base_url,
-               api_key=excluded.api_key,
-               endpoint_ts=coalesce(?9, llm_providers.endpoint_ts),
-               protocol=excluded.protocol,
-               protocol_ts=coalesce(?10, llm_providers.protocol_ts),
-               sync_rev=excluded.sync_rev
-             RETURNING id",
-            params![
-                id,
-                provider.name,
-                ts,
-                provider.base_url,
-                api_key,
-                provider.protocol,
-                rev,
-                name_ts,
-                endpoint_ts,
-                protocol_ts
-            ],
-            |r| r.get(0),
-        )
-        .map_err(catalog_error)?;
-    crate::cluster::ledger::stage_catalog();
-    record(conn, PROVIDER, id, public_provider)
+    let id: ProviderId = tx.query_row(
+        "INSERT INTO llm_providers(id,name,name_ts,base_url,api_key,endpoint_ts,protocol,protocol_ts,sync_rev)
+         VALUES(?1,?2,?3,?4,?5,?3,?6,?3,?7)
+         ON CONFLICT(id) DO UPDATE SET
+           name=excluded.name,
+           name_ts=coalesce(?8, llm_providers.name_ts),
+           base_url=excluded.base_url,
+           api_key=excluded.api_key,
+           endpoint_ts=coalesce(?9, llm_providers.endpoint_ts),
+           protocol=excluded.protocol,
+           protocol_ts=coalesce(?10, llm_providers.protocol_ts),
+           sync_rev=excluded.sync_rev
+         RETURNING id",
+        params![
+            id,
+            provider.name,
+            ts,
+            provider.base_url,
+            api_key,
+            provider.protocol,
+            rev,
+            name_ts,
+            endpoint_ts,
+            protocol_ts
+        ],
+        |r| r.get(0),
+    )?;
+    tx.stage_catalog();
+    record(tx, PROVIDER, id, public_provider)
 }
 
 async fn create_provider(
@@ -632,9 +621,9 @@ async fn list_models(
         .await
 }
 
-fn save_model(conn: &Connection, id: Option<ModelId>, fields: Document) -> Result<ModelInfo> {
+fn save_model(tx: &mut DbTx<'_>, id: Option<ModelId>, fields: Document) -> Result<ModelInfo> {
     let old = id
-        .map(|id| record(conn, MODEL, id, Model::read))
+        .map(|id| record(tx, MODEL, id, Model::read))
         .transpose()?;
     let has_identity = fields.contains_key("provider_id") || fields.contains_key("model_key");
     let has_cw = fields.contains_key("context_window_tokens");
@@ -644,7 +633,7 @@ fn save_model(conn: &Connection, id: Option<ModelId>, fields: Document) -> Resul
     let has_pricing = fields.contains_key("pricing");
     let model = document(old.as_ref(), fields)?;
     model.validate()?;
-    let (protocol, archived) = conn
+    let (protocol, archived) = tx
         .prepare_cached("SELECT protocol,archived_at IS NOT NULL FROM llm_providers WHERE id=?")?
         .query_row([model.provider_id], |r| {
             Ok((r.get(0)?, r.get::<_, bool>(1)?))
@@ -666,13 +655,13 @@ fn save_model(conn: &Connection, id: Option<ModelId>, fields: Document) -> Resul
         return Err(Error::bad(reason));
     }
     if let (Some(id), Some(old)) = (id, old.as_ref()) {
-        model.check_update(conn, id, old)?;
+        model.check_update(tx, id, old)?;
     }
     let id = match id {
         Some(id) => id,
         None => ModelId::new()?,
     };
-    let clash: bool = conn
+    let clash: bool = tx
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM llm_models WHERE provider_id=?1 AND model_key=?2 AND archived_at IS NULL AND id!=?3)",
         )?
@@ -682,8 +671,8 @@ fn save_model(conn: &Connection, id: Option<ModelId>, fields: Document) -> Resul
             "name is already in use by an active catalog entry",
         ));
     }
-    let ts = crate::cluster::ledger::tick_hlc(conn)?;
-    let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
+    let ts = tx.tick_hlc()?;
+    let rev = crate::cluster::ledger::next_catalog_rev(tx)?;
     let is_new = old.is_none();
     let id_ts = (is_new || has_identity).then_some(ts.as_str());
     let cw_ts = (is_new || has_cw).then_some(ts.as_str());
@@ -691,60 +680,58 @@ fn save_model(conn: &Connection, id: Option<ModelId>, fields: Document) -> Resul
     let mod_ts = (is_new || has_modalities).then_some(ts.as_str());
     let eff_ts = (is_new || has_efforts).then_some(ts.as_str());
     let price_ts = (is_new || has_pricing).then_some(ts.as_str());
-    let id: ModelId = conn
-        .query_row(
-            "INSERT INTO llm_models(
-                id,provider_id,model_key,identity_ts,
-                context_window_tokens,context_window_ts,
-                max_output_tokens,max_output_ts,
-                input_modalities,input_modalities_ts,
-                reasoning_efforts,reasoning_efforts_ts,
-                pricing,pricing_ts,sync_rev
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
-             ON CONFLICT(id) DO UPDATE SET
-               provider_id=excluded.provider_id,
-               model_key=excluded.model_key,
-               identity_ts=coalesce(?16, llm_models.identity_ts),
-               context_window_tokens=excluded.context_window_tokens,
-               context_window_ts=coalesce(?17, llm_models.context_window_ts),
-               max_output_tokens=excluded.max_output_tokens,
-               max_output_ts=coalesce(?18, llm_models.max_output_ts),
-               input_modalities=excluded.input_modalities,
-               input_modalities_ts=coalesce(?19, llm_models.input_modalities_ts),
-               reasoning_efforts=excluded.reasoning_efforts,
-               reasoning_efforts_ts=coalesce(?20, llm_models.reasoning_efforts_ts),
-               pricing=excluded.pricing,
-               pricing_ts=coalesce(?21, llm_models.pricing_ts),
-               sync_rev=excluded.sync_rev
-             RETURNING id",
-            params![
-                id,
-                model.provider_id,
-                model.model_key,
-                ts,
-                model.context_window_tokens,
-                ts,
-                model.max_output_tokens,
-                ts,
-                json!(model.input_modalities),
-                ts,
-                json!(model.reasoning_efforts),
-                ts,
-                model.pricing,
-                ts,
-                rev,
-                id_ts,
-                cw_ts,
-                max_output_ts,
-                mod_ts,
-                eff_ts,
-                price_ts
-            ],
-            |r| r.get(0),
-        )
-        .map_err(catalog_error)?;
-    crate::cluster::ledger::stage_catalog();
-    record(conn, MODEL, id, public_model)
+    let id: ModelId = tx.query_row(
+        "INSERT INTO llm_models(
+            id,provider_id,model_key,identity_ts,
+            context_window_tokens,context_window_ts,
+            max_output_tokens,max_output_ts,
+            input_modalities,input_modalities_ts,
+            reasoning_efforts,reasoning_efforts_ts,
+            pricing,pricing_ts,sync_rev
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+         ON CONFLICT(id) DO UPDATE SET
+           provider_id=excluded.provider_id,
+           model_key=excluded.model_key,
+           identity_ts=coalesce(?16, llm_models.identity_ts),
+           context_window_tokens=excluded.context_window_tokens,
+           context_window_ts=coalesce(?17, llm_models.context_window_ts),
+           max_output_tokens=excluded.max_output_tokens,
+           max_output_ts=coalesce(?18, llm_models.max_output_ts),
+           input_modalities=excluded.input_modalities,
+           input_modalities_ts=coalesce(?19, llm_models.input_modalities_ts),
+           reasoning_efforts=excluded.reasoning_efforts,
+           reasoning_efforts_ts=coalesce(?20, llm_models.reasoning_efforts_ts),
+           pricing=excluded.pricing,
+           pricing_ts=coalesce(?21, llm_models.pricing_ts),
+           sync_rev=excluded.sync_rev
+         RETURNING id",
+        params![
+            id,
+            model.provider_id,
+            model.model_key,
+            ts,
+            model.context_window_tokens,
+            ts,
+            model.max_output_tokens,
+            ts,
+            json!(model.input_modalities),
+            ts,
+            json!(model.reasoning_efforts),
+            ts,
+            model.pricing,
+            ts,
+            rev,
+            id_ts,
+            cw_ts,
+            max_output_ts,
+            mod_ts,
+            eff_ts,
+            price_ts
+        ],
+        |r| r.get(0),
+    )?;
+    tx.stage_catalog();
+    record(tx, MODEL, id, public_model)
 }
 
 async fn create_model(

@@ -246,7 +246,7 @@ impl Cluster {
                 let _guard = join_gate.lock().await;
                 let (new_gen, new_secret, updated) = db
                     .write(
-                        identity::apply_leave,
+                        |tx| identity::apply_leave(tx),
                         move |_, res| {
                             presence.clear_all_remote();
                             presence.set_known_peer_count(0);

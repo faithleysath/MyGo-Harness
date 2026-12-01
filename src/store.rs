@@ -2,13 +2,13 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     fs::OpenOptions,
+    ops::Deref,
     path::Path,
     sync::Arc,
     thread,
 };
 
-use axum::body::Bytes;
-use reqwest::Body;
+use axum::body::{Body, Bytes};
 use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -20,21 +20,147 @@ use crate::{
         ClusterSignal, SyncSignal,
         exec::{PresenceState, SessionOccupancy},
         ledger::{
-            AttachmentRef, CALLS_SCOPE, append_context_items, append_context_items_at,
-            clear_staged, list_session_leaves, mark_session_watched, merge_attachment_refs,
-            next_catalog_rev, next_origin_seq, on_item_inserted, seed_hlc_from_db, session_scope,
-            stage_catalog, stage_session, take_staged, tick_hlc_for, with_savepoint,
+            AttachmentRef, CALLS_SCOPE, HlcClock, StagedSignals, append_context_items,
+            append_context_items_at, list_session_leaves, mark_session_watched,
+            merge_attachment_refs, next_catalog_rev, next_origin_seq, on_item_inserted,
+            session_scope,
         },
     },
     events::Notice,
     id::{CallId, ContextNodeId, ItemId, ModelId, SessionId},
+    media::ValidationCache,
 };
 pub use crate::cluster::ledger::BranchHead;
+
+// Explicit write context passed to every mutation on the dedicated SQLite thread.
+// Replaces ambient thread-locals so savepoint rollbacks never leak sync signals or cache proofs.
+pub struct DbTx<'a> {
+    pub conn: &'a Connection,
+    pub node_id: &'a str,
+    pub hlc: &'a mut HlcClock,
+    pub staged: &'a mut StagedSignals,
+    pub validation_cache: &'a mut ValidationCache,
+}
+
+impl Deref for DbTx<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn
+    }
+}
+
+impl DbTx<'_> {
+    pub fn tick_hlc(&mut self) -> Result<String> {
+        self.hlc.tick(self.node_id)
+    }
+
+    pub fn observe_hlc(&mut self, ts: &str) {
+        self.hlc.observe(ts);
+    }
+
+    pub fn stage_catalog(&mut self) {
+        self.staged.stage_catalog();
+    }
+
+    pub fn stage_session(&mut self, sid: SessionId) {
+        self.staged.stage_session(sid);
+    }
+
+    pub fn invalidate_validation(&mut self, sid: SessionId) {
+        self.validation_cache.invalidate(sid);
+    }
+
+    pub fn clear_validation_cache(&mut self) {
+        self.validation_cache.clear();
+    }
+
+    pub fn savepoint<T>(
+        &mut self,
+        name: &str,
+        f: impl FnOnce(&mut DbTx<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.conn.execute_batch(&format!("SAVEPOINT {name}"))?;
+        let mut child_staged = StagedSignals::default();
+        let res = {
+            let mut child = DbTx {
+                conn: self.conn,
+                node_id: self.node_id,
+                hlc: self.hlc,
+                staged: &mut child_staged,
+                validation_cache: self.validation_cache,
+            };
+            f(&mut child)
+        };
+        match res {
+            Ok(val) => {
+                self.conn.execute_batch(&format!("RELEASE {name}"))?;
+                self.staged.merge(child_staged);
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = self
+                    .conn
+                    .execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}"));
+                self.validation_cache.clear();
+                Err(err)
+            }
+        }
+    }
+
+    pub fn set_session_durable_status(
+        &mut self,
+        sid: SessionId,
+        state: &str,
+        reason: &str,
+        now: i64,
+    ) -> Result<usize> {
+        let status_ts = self.tick_hlc()?;
+        let rev = next_catalog_rev(self.conn)?;
+        let changed = self.conn.prepare_cached(
+            "UPDATE sessions
+             SET status=?2, last_error=?3, local_status=NULL, local_error='',
+                 updated_at=max(updated_at,?4), status_ts=?5, sync_rev=?6
+             WHERE id=?1 AND deleted=0",
+        )?
+        .execute(params![sid, state, reason, now, status_ts, rev])?;
+        if changed > 0 {
+            self.stage_catalog();
+        }
+        Ok(changed)
+    }
+
+    pub fn set_session_local_status(
+        &self,
+        sid: SessionId,
+        state: &str,
+        reason: &str,
+        now: i64,
+    ) -> Result<usize> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "UPDATE sessions SET local_status=?2, local_error=?3, updated_at=max(updated_at,?4)
+                 WHERE id=?1 AND deleted=0",
+            )?
+            .execute(params![sid, state, reason, now])?)
+    }
+
+    pub fn clear_session_local_status(&self, sid: SessionId) -> Result<usize> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "UPDATE sessions SET local_status=NULL, local_error=''
+                 WHERE id=?1 AND local_status IS NOT NULL",
+            )?
+            .execute([sid])?)
+    }
+}
 
 // One owner serializes transactions and the matching in-memory worker transitions.
 // A slow disk never blocks the HTTP executor. No job holds SQLite across network I/O.
 type Acknowledge = Box<dyn FnOnce(&mut Store, &Result<()>)>;
-type ApplyWrite = Box<dyn FnOnce(Result<&Connection>, bool) -> (bool, Acknowledge) + Send>;
+type ApplyWrite = Box<dyn FnOnce(Result<&mut DbTx<'_>>, bool) -> (bool, Acknowledge) + Send>;
 
 struct Write {
     start_session: Option<SessionId>,
@@ -77,6 +203,9 @@ pub struct Db {
 pub struct Store {
     pub conn: Connection,
     pub local_node_id: String,
+    pub hlc: HlcClock,
+    pub staged: StagedSignals,
+    pub validation_cache: ValidationCache,
     pub instance_id: String,
     pub presence: Arc<PresenceState>,
     pub pending_wakes: HashSet<SessionId>,
@@ -110,7 +239,7 @@ impl Db {
         }
         options.open(path)?;
         let mut conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")?;
+        conn.execute_batch("PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")?;
         let tx = conn.transaction()?;
         let initialized: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*')",
@@ -122,7 +251,7 @@ impl Db {
             crate::cluster::identity::ensure_local_node(&tx)?;
         } else {
             let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            if version != 2 {
+            if version != 1 {
                 return Err(Error::internal(
                     "incompatible database schema; select a new database directory",
                 ));
@@ -130,8 +259,8 @@ impl Db {
             crate::id::seed_from_db(&tx)?;
             crate::cluster::identity::ensure_local_node(&tx)?;
         }
-        seed_hlc_from_db(&tx)?;
-        crate::media::init_validation_cache(&tx)?;
+        let mut hlc = HlcClock::default();
+        hlc.seed_from_db(&tx)?;
         let mut instance_raw = [0u8; 8];
         getrandom::fill(&mut instance_raw)
             .map_err(|_| Error::internal("entropy unavailable"))?;
@@ -147,45 +276,45 @@ impl Db {
             |r| r.get(0),
         )?;
         presence.set_has_null_attachments(has_null_att);
-        let call_ids = {
-            let mut stmt = tx.prepare(
-                "SELECT id FROM llm_calls WHERE status='in_flight' AND origin_node_id=?1",
-            )?;
-            stmt.query_map([&local_node_id], |r| r.get::<_, CallId>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for cid in call_ids {
-            let seq = next_origin_seq(&tx, CALLS_SCOPE, &local_node_id)?;
-            tx.execute(
-                "UPDATE llm_calls SET status='interrupted',error_summary='daemon restarted',origin_seq=?2 WHERE id=?1",
-                params![cid, seq],
-            )?;
-            stage_catalog();
+        let mut startup_staged = StagedSignals::default();
+        let mut validation_cache = ValidationCache::default();
+        {
+            let mut db_tx = DbTx {
+                conn: &tx,
+                node_id: &local_node_id,
+                hlc: &mut hlc,
+                staged: &mut startup_staged,
+                validation_cache: &mut validation_cache,
+            };
+            let call_ids = {
+                let mut stmt = db_tx.prepare(
+                    "SELECT id FROM llm_calls WHERE status='in_flight' AND origin_node_id=?1",
+                )?;
+                stmt.query_map([&local_node_id], |r| r.get::<_, CallId>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for cid in call_ids {
+                let seq = next_origin_seq(&db_tx, CALLS_SCOPE, &local_node_id)?;
+                db_tx.execute(
+                    "UPDATE llm_calls SET status='interrupted',error_summary='daemon restarted',origin_seq=?2 WHERE id=?1",
+                    params![cid, seq],
+                )?;
+                db_tx.stage_catalog();
+            }
+            let running_sids = {
+                let mut stmt = db_tx.prepare(
+                    "SELECT id FROM sessions WHERE deleted=0 AND local_status IN ('running','pausing')",
+                )?;
+                stmt.query_map([], |r| r.get::<_, SessionId>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let now = chrono::Utc::now().timestamp_millis();
+            for sid in running_sids {
+                db_tx.set_session_durable_status(sid, "paused", "daemon restarted", now)?;
+            }
+            crate::codemode::ledger::recover(&mut db_tx)?;
         }
-        let running_sids = {
-            let mut stmt = tx.prepare(
-                "SELECT id FROM sessions WHERE deleted=0 AND local_status IN ('running','pausing')",
-            )?;
-            stmt.query_map([], |r| r.get::<_, SessionId>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let now = chrono::Utc::now().timestamp_millis();
-        for sid in running_sids {
-            let status_ts = tick_hlc_for(&local_node_id)?;
-            let rev = next_catalog_rev(&tx)?;
-            tx.execute(
-                "UPDATE sessions
-                 SET status='paused', last_error='daemon restarted',
-                     local_status=NULL, local_error='',
-                     updated_at=max(updated_at,?2), status_ts=?3, sync_rev=?4
-                 WHERE id=?1",
-                params![sid, now, status_ts, rev],
-            )?;
-            stage_catalog();
-        }
-        crate::codemode::ledger::recover(&tx)?;
         tx.commit()?;
-        clear_staged();
         let (sender, mut receiver) = mpsc::channel::<Command>(64);
         let runtime = tokio::runtime::Handle::current();
         thread::Builder::new()
@@ -195,6 +324,9 @@ impl Db {
                 let mut store = Store {
                     conn,
                     local_node_id,
+                    hlc,
+                    staged: StagedSignals::default(),
+                    validation_cache,
                     instance_id,
                     presence,
                     pending_wakes: HashSet::new(),
@@ -211,18 +343,17 @@ impl Db {
                     sync_tx,
                     closing: false,
                 };
-                crate::cluster::identity::set_writer_node_id(&store.conn, &store.local_node_id);
                 let mut next = None;
                 let mut batch = Vec::new();
                 while let Some(command) = next.take().or_else(|| receiver.blocking_recv()) {
                     match command {
                         Command::Call(call) => {
-                            clear_staged();
+                            store.staged.clear();
                             if call(&mut store) {
-                                let (catalog, sessions) = take_staged();
+                                let (catalog, sessions) = store.staged.take();
                                 store.notify_staged(catalog, sessions);
                             } else {
-                                clear_staged();
+                                store.staged.clear();
                             }
                         }
                         Command::Write(first) => {
@@ -268,17 +399,8 @@ impl Db {
         content: Value,
         key: Option<String>,
     ) -> Result<Enqueued> {
-        self.write(
-            move |conn| Enqueue { sid, content, key }.insert(conn),
-            move |store, saved| {
-                if let Enqueued::Created(id) = saved {
-                    store.wake_waiters(sid);
-                    store.item_saved(sid, id)?;
-                }
-                Ok(saved)
-            },
-        )
-        .await
+        self.enqueue_with_attachments(sid, content, key, Vec::new())
+            .await
     }
 
     pub async fn enqueue_with_attachments(
@@ -289,13 +411,13 @@ impl Db {
         attachments: Vec<AttachmentRef>,
     ) -> Result<Enqueued> {
         self.write(
-            move |conn| {
+            move |tx| {
                 let has_null = if attachments.is_empty() {
                     false
                 } else {
-                    merge_attachment_refs(conn, &attachments)?
+                    merge_attachment_refs(tx, &attachments)?
                 };
-                Ok((Enqueue { sid, content, key }.insert(conn)?, has_null))
+                Ok((Enqueue { sid, content, key }.insert(tx)?, has_null))
             },
             move |store, (saved, has_null)| {
                 if has_null {
@@ -314,10 +436,10 @@ impl Db {
     // The database thread runs apply in FIFO order, then publish in that same order after COMMIT.
     pub async fn write<T: 'static, R: Send + 'static>(
         &self,
-        apply: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+        apply: impl FnOnce(&mut DbTx<'_>) -> Result<T> + Send + 'static,
         publish: impl FnOnce(&mut Store, T) -> Result<R> + Send + 'static,
     ) -> Result<R> {
-        self.grouped_write(None, None, move |conn, _| apply(conn), publish)
+        self.grouped_write(None, None, move |tx, _| apply(tx), publish)
             .await
     }
 
@@ -325,13 +447,13 @@ impl Db {
         &self,
         sid: SessionId,
         expected_run_gen: u64,
-        apply: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+        apply: impl FnOnce(&mut DbTx<'_>) -> Result<T> + Send + 'static,
         publish: impl FnOnce(&mut Store, T) -> Result<R> + Send + 'static,
     ) -> Result<R> {
         self.grouped_write(
             None,
             Some((sid, expected_run_gen)),
-            move |conn, _| apply(conn),
+            move |tx, _| apply(tx),
             publish,
         )
         .await
@@ -340,7 +462,7 @@ impl Db {
     pub async fn start_write<T: 'static, R: Send + 'static>(
         &self,
         sid: SessionId,
-        apply: impl FnOnce(&Connection, bool) -> Result<T> + Send + 'static,
+        apply: impl FnOnce(&mut DbTx<'_>, bool) -> Result<T> + Send + 'static,
         publish: impl FnOnce(&mut Store, T) -> Result<R> + Send + 'static,
     ) -> Result<R> {
         self.grouped_write(Some(sid), None, apply, publish).await
@@ -350,15 +472,15 @@ impl Db {
         &self,
         start_session: Option<SessionId>,
         expected_run_gen: Option<(SessionId, u64)>,
-        apply: impl FnOnce(&Connection, bool) -> Result<T> + Send + 'static,
+        apply: impl FnOnce(&mut DbTx<'_>, bool) -> Result<T> + Send + 'static,
         publish: impl FnOnce(&mut Store, T) -> Result<R> + Send + 'static,
     ) -> Result<R> {
         self.submit(|reply| {
             Command::Write(Write {
                 start_session,
                 expected_run_gen,
-                apply: Box::new(move |conn, active| {
-                    let result = conn.and_then(|conn| apply(conn, active));
+                apply: Box::new(move |tx, active| {
+                    let result = tx.and_then(|tx| apply(tx, active));
                     (
                         result.is_ok(),
                         Box::new(move |store, committed| {
@@ -390,9 +512,9 @@ impl Db {
 }
 
 impl Enqueue {
-    fn insert(&self, conn: &Connection) -> Result<Enqueued> {
+    fn insert(&self, tx: &mut DbTx<'_>) -> Result<Enqueued> {
         if let Some(key) = &self.key {
-            let mut lookup = conn.prepare_cached(
+            let mut lookup = tx.prepare_cached(
                 "SELECT id,json_extract(payload,'$.content') FROM items
                  WHERE session_id=?1 AND idempotency_key=?2 ORDER BY id ASC LIMIT 1",
             )?;
@@ -410,35 +532,91 @@ impl Enqueue {
                 return Ok(Enqueued::Existing(id));
             }
         }
-        let model_id: ModelId = conn
+        let model_id: ModelId = tx
             .prepare_cached("SELECT model_id FROM sessions WHERE id=? AND deleted=0")?
             .query_row([self.sid], |row| row.get(0))?;
-        let (modalities, _) = crate::catalog::available_capabilities(conn, model_id)?;
-        crate::media::validate_message(conn, &self.content, &modalities)?;
-        let origin = crate::cluster::identity::local_node_id(conn)?;
+        let (modalities, _) = crate::catalog::available_capabilities(tx, model_id)?;
+        crate::media::validate_message(tx, &self.content, &modalities)?;
         let id = ItemId::new()?;
-        let seq = next_origin_seq(conn, &session_scope(self.sid), &origin)?;
+        let seq = next_origin_seq(tx, &session_scope(self.sid), tx.node_id)?;
         let payload = json!({"content": self.content, "role": "user"});
-        conn.prepare_cached(
+        tx.prepare_cached(
             "INSERT INTO items(id,session_id,kind,payload,idempotency_key,origin_node_id,origin_seq)
              VALUES(?1,?2,'user_message',?3,?4,?5,?6)",
         )?
-        .execute(params![id, self.sid, payload, self.key, &*origin, seq])?;
-        on_item_inserted(conn, self.sid, id, "user_message", &payload, None)?;
+        .execute(params![id, self.sid, payload, self.key, tx.node_id, seq])?;
+        on_item_inserted(tx, self.sid, id, "user_message", &payload, None)?;
         let now = chrono::Utc::now().timestamp_millis();
-        let rev = next_catalog_rev(conn)?;
-        conn.prepare_cached(
+        let rev = next_catalog_rev(tx)?;
+        tx.prepare_cached(
             "UPDATE sessions SET updated_at=max(updated_at,?2), sync_rev=?3 WHERE id=?1",
         )?
         .execute(params![self.sid, now, rev])?;
-        mark_session_watched(conn, self.sid)?;
-        stage_session(self.sid);
-        stage_catalog();
+        mark_session_watched(tx, self.sid)?;
+        tx.stage_session(self.sid);
+        tx.stage_catalog();
         Ok(Enqueued::Created(id))
     }
 }
 
 impl Store {
+    pub fn tx(&mut self) -> DbTx<'_> {
+        DbTx {
+            conn: &self.conn,
+            node_id: &self.local_node_id,
+            hlc: &mut self.hlc,
+            staged: &mut self.staged,
+            validation_cache: &mut self.validation_cache,
+        }
+    }
+
+    // Run an explicit SQLite transaction on the Store thread, merging staged sync signals only
+    // after COMMIT and clearing validation cache on rollback.
+    pub fn transaction<T>(&mut self, f: impl FnOnce(&mut DbTx<'_>) -> Result<T>) -> Result<T> {
+        let tx = self.conn.transaction()?;
+        let mut child_staged = StagedSignals::default();
+        let res = {
+            let mut db_tx = DbTx {
+                conn: &tx,
+                node_id: &self.local_node_id,
+                hlc: &mut self.hlc,
+                staged: &mut child_staged,
+                validation_cache: &mut self.validation_cache,
+            };
+            f(&mut db_tx)
+        };
+        match res {
+            Ok(val) => {
+                tx.commit()?;
+                self.staged.merge(child_staged);
+                Ok(val)
+            }
+            Err(err) => {
+                self.validation_cache.clear();
+                Err(err)
+            }
+        }
+    }
+
+    // Run a write transaction whose staged sync signals are discarded (used by inbound peer sync
+    // merges where the caller handles selective relay excluding the sender).
+    pub fn tx_silent<T>(&mut self, f: impl FnOnce(&mut DbTx<'_>) -> Result<T>) -> Result<T> {
+        let mut ignored = StagedSignals::default();
+        let mut db_tx = DbTx {
+            conn: &self.conn,
+            node_id: &self.local_node_id,
+            hlc: &mut self.hlc,
+            staged: &mut ignored,
+            validation_cache: &mut self.validation_cache,
+        };
+        f(&mut db_tx)
+    }
+
+    pub fn is_local_busy(&self, sid: SessionId) -> bool {
+        self.active.contains_key(&sid)
+            || self.pending_wakes.contains(&sid)
+            || crate::codemode::has_session_tasks(self, sid)
+    }
     pub fn sync_signal(&self, signal: SyncSignal) {
         match signal {
             SyncSignal::SelfMetaChanged => self.sync_tx.notify_self_meta(),
@@ -486,9 +664,7 @@ impl Store {
         let starting = batch[0].start_session.is_some();
         let mut replies = Vec::with_capacity(batch.len());
         let mut pending = batch.drain(..);
-        let mut staged_catalog = false;
-        let mut staged_sessions: Vec<SessionId> = Vec::new();
-        clear_staged();
+        let mut batch_staged = StagedSignals::default();
         let committed = (|| -> Result<()> {
             if starting && self.closing {
                 return Err(Error(
@@ -497,6 +673,9 @@ impl Store {
                 ));
             }
             let active_map = &self.active;
+            let local_node_id = self.local_node_id.as_str();
+            let hlc = &mut self.hlc;
+            let validation_cache = &mut self.validation_cache;
             let mut tx = self.conn.transaction()?;
             for write in pending.by_ref() {
                 if let Some((sid, expected_gen)) = write.expected_run_gen {
@@ -515,30 +694,31 @@ impl Store {
                     }
                 }
                 // A failed multi-statement operation must not leave part of its reply in the DB.
-                clear_staged();
+                let mut write_staged = StagedSignals::default();
                 let savepoint = tx.savepoint();
                 let active = write
                     .start_session
                     .is_some_and(|id| active_map.contains_key(&id));
-                let (ok, reply) = (write.apply)(
-                    savepoint
-                        .as_deref()
-                        .map_err(|e| Error::internal(e.to_string())),
-                    active,
-                );
+                let (ok, reply) = match &savepoint {
+                    Ok(sp) => {
+                        let mut db_tx = DbTx {
+                            conn: sp,
+                            node_id: local_node_id,
+                            hlc,
+                            staged: &mut write_staged,
+                            validation_cache,
+                        };
+                        (write.apply)(Ok(&mut db_tx), active)
+                    }
+                    Err(e) => (write.apply)(Err(Error::internal(e.to_string())), active),
+                };
                 replies.push(reply);
                 let savepoint = savepoint?;
                 if ok {
                     savepoint.commit()?;
-                    let (cat, sess) = take_staged();
-                    staged_catalog |= cat;
-                    for s_id in sess {
-                        if !staged_sessions.contains(&s_id) {
-                            staged_sessions.push(s_id);
-                        }
-                    }
+                    batch_staged.merge(write_staged);
                 } else {
-                    clear_staged();
+                    validation_cache.clear();
                     savepoint.finish()?;
                 }
             }
@@ -546,10 +726,11 @@ impl Store {
             Ok(())
         })();
         if let Err(error) = &committed {
-            clear_staged();
+            self.validation_cache.clear();
             replies.extend(pending.map(|write| (write.apply)(Err(error.clone()), false).1));
         } else {
-            self.notify_staged(staged_catalog, staged_sessions);
+            let (catalog, sessions) = batch_staged.take();
+            self.notify_staged(catalog, sessions);
         }
         for reply in replies {
             reply(self, &committed);
@@ -610,41 +791,17 @@ impl Store {
     }
 
     pub fn status(&mut self, sid: SessionId, state: &str, reason: &str) -> Result<()> {
-        self.status_checked(sid, state, reason, |_| Ok(()))
-    }
-
-    pub fn status_checked(
-        &mut self,
-        sid: SessionId,
-        state: &str,
-        reason: &str,
-        before_commit: impl FnOnce(&Self) -> Result<()>,
-    ) -> Result<()> {
         let reason_bounded =
             crate::calls::truncate_utf8(reason, crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES);
         let reason = reason_bounded.as_str();
         let now = chrono::Utc::now().timestamp_millis();
-        with_savepoint(&self.conn, "store_status", || {
-            let durable = matches!(state, "idle" | "paused");
-            if durable {
-                let status_ts = tick_hlc_for(&self.local_node_id)?;
-                let rev = next_catalog_rev(&self.conn)?;
-                self.conn.execute(
-                    "UPDATE sessions
-                     SET status=?2,last_error=?3,local_status=NULL,local_error='',
-                         updated_at=max(updated_at,?4),status_ts=?5,sync_rev=?6
-                     WHERE id=?1 AND deleted=0",
-                    params![sid, state, reason, now, status_ts, rev],
-                )?;
-                stage_catalog();
+        self.tx().savepoint("store_status", |tx| {
+            if matches!(state, "idle" | "paused") {
+                tx.set_session_durable_status(sid, state, reason, now)?;
             } else {
-                self.conn.execute(
-                    "UPDATE sessions SET local_status=?2,local_error=?3,updated_at=max(updated_at,?4)
-                     WHERE id=?1 AND deleted=0",
-                    params![sid, state, reason, now],
-                )?;
+                tx.set_session_local_status(sid, state, reason, now)?;
             }
-            before_commit(self)
+            Ok(())
         })?;
         let status_enum = match state {
             "running" => SessionStatus::Running,
@@ -658,10 +815,7 @@ impl Store {
     }
 
     pub fn effective_runner_node_id(&self, sid: SessionId) -> Option<Cow<'_, str>> {
-        if self.active.contains_key(&sid)
-            || self.pending_wakes.contains(&sid)
-            || crate::codemode::has_session_tasks(self, sid)
-        {
+        if self.is_local_busy(sid) {
             return Some(Cow::Borrowed(&self.local_node_id));
         }
         if self.presence.known_peer_count() == 0 {
@@ -671,10 +825,7 @@ impl Store {
     }
 
     pub fn session_view(&self, mut s: Session) -> Session {
-        let local_busy = self.active.contains_key(&s.id)
-            || self.pending_wakes.contains(&s.id)
-            || crate::codemode::has_session_tasks(self, s.id);
-        if local_busy {
+        if self.is_local_busy(s.id) {
             s.runner_node_id = Some(self.local_node_id.clone());
         } else if self.presence.known_peer_count() > 0
             && let Some((peer_id, occ)) = self.presence.remote_owner(s.id)
@@ -833,13 +984,13 @@ fn history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryItem> {
     })
 }
 
-pub fn session(conn: &Connection, sid: SessionId) -> Result<Session> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT id,title,created_at,updated_at,coalesce(local_status,status),reasoning_effort,
+pub const SESSION_SELECT: &str = "SELECT id,title,created_at,updated_at,coalesce(local_status,status),reasoning_effort,
                 CASE WHEN local_status IS NOT NULL THEN local_error ELSE last_error END,
                 model_id,active_head
-         FROM sessions WHERE id=? AND deleted=0",
-    )?;
+         FROM sessions";
+
+pub fn session(conn: &Connection, sid: SessionId) -> Result<Session> {
+    let mut stmt = conn.prepare_cached(&format!("{SESSION_SELECT} WHERE id=? AND deleted=0"))?;
     Ok(stmt.query_row([sid], session_row)?)
 }
 
@@ -949,7 +1100,7 @@ pub fn max_context_position(conn: &Connection, sid: SessionId) -> Result<i64> {
         .query_row([sid], |r| r.get(0))?)
 }
 
-pub fn take_pending(tx: &Connection, sid: SessionId) -> Result<()> {
+pub fn take_pending(tx: &mut DbTx<'_>, sid: SessionId) -> Result<()> {
     let ids = {
         let mut stmt = tx.prepare_cached(
             "SELECT item_id FROM pending_inputs WHERE session_id=?1 ORDER BY item_id",
@@ -964,7 +1115,7 @@ pub fn take_pending(tx: &Connection, sid: SessionId) -> Result<()> {
 }
 
 pub fn add_item(
-    conn: &Connection,
+    tx: &mut DbTx<'_>,
     sid: SessionId,
     kind: &str,
     payload: &Value,
@@ -972,20 +1123,19 @@ pub fn add_item(
     llm_call_id: Option<CallId>,
 ) -> Result<ItemId> {
     let id = ItemId::new()?;
-    let origin = crate::cluster::identity::local_node_id(conn)?;
-    let seq = next_origin_seq(conn, &session_scope(sid), &origin)?;
-    conn.prepare_cached(
+    let seq = next_origin_seq(tx, &session_scope(sid), tx.node_id)?;
+    tx.prepare_cached(
         "INSERT INTO items(id,session_id,kind,payload,target_id,llm_call_id,origin_node_id,origin_seq)
          VALUES(?,?,?,?,?,?,?,?)",
     )?
-    .execute(params![id, sid, kind, payload, target, llm_call_id, &*origin, seq])?;
-    on_item_inserted(conn, sid, id, kind, payload, target)?;
-    stage_session(sid);
+    .execute(params![id, sid, kind, payload, target, llm_call_id, tx.node_id, seq])?;
+    on_item_inserted(tx, sid, id, kind, payload, target)?;
+    tx.stage_session(sid);
     Ok(id)
 }
 
 pub fn add_context_item_at(
-    tx: &Connection,
+    tx: &mut DbTx<'_>,
     sid: SessionId,
     kind: &str,
     item: &Value,
@@ -1008,7 +1158,7 @@ pub fn add_context_item_at(
 // Publish completed tools for one call (active execution) or for the active branch
 // (crash recovery). Never pulls unpublished tool calls from another DAG branch.
 pub fn publish_tools(
-    tx: &Connection,
+    tx: &mut DbTx<'_>,
     sid: SessionId,
     recovering: bool,
     filter_call_id: Option<CallId>,
@@ -1031,10 +1181,10 @@ pub fn publish_tools(
             .prepare_cached("SELECT active_head FROM sessions WHERE id=? AND deleted=0")?
             .query_row([sid], |r| r.get(0))?,
     };
-    let next_row = |after: Option<ItemId>| -> Result<Option<(ItemId, String, Option<ItemId>)>> {
+    let next_row = |conn: &Connection, after: Option<ItemId>| -> Result<Option<(ItemId, String, Option<ItemId>)>> {
         let after_str = after.as_ref().map_or("", ItemId::as_str);
         if let Some(cid) = filter_call_id {
-            let mut stmt = tx.prepare_cached(
+            let mut stmt = conn.prepare_cached(
                 "SELECT c.id, json_extract(c.payload,'$.call_id'),
                         (SELECT r.id FROM items r WHERE r.session_id=c.session_id AND r.kind='function_call_output' AND r.target_id=c.id ORDER BY r.id LIMIT 1)
                  FROM items c
@@ -1052,7 +1202,7 @@ pub fn publish_tools(
                 })
                 .optional()?)
         } else {
-            let mut stmt = tx.prepare_cached(
+            let mut stmt = conn.prepare_cached(
                 "SELECT c.id, json_extract(c.payload,'$.call_id'),
                         (SELECT r.id FROM items r WHERE r.session_id=c.session_id AND r.kind='function_call_output' AND r.target_id=c.id ORDER BY r.id LIMIT 1)
                  FROM items c
@@ -1083,7 +1233,7 @@ pub fn publish_tools(
                 .optional()?)
         }
     };
-    while let Some((id, call, output)) = next_row(after)? {
+    while let Some((id, call, output)) = next_row(tx.conn, after)? {
         after = Some(id);
         let result = match output {
             Some(id) => id,
@@ -1122,252 +1272,202 @@ fn has_inactive_branch(conn: &Connection, sid: SessionId) -> Result<bool> {
         .query_row([sid], |r| r.get(0))?)
 }
 
-#[derive(Clone, Copy)]
-pub enum JsonRows {
-    History,
-    Context,
-}
-
-impl JsonRows {
     // Capture an immutable snapshot list of <= 200 keys in one DB read so branch switches
     // cannot mix two branches or lose rows while streaming response chunks.
-    pub fn history_snapshot(
-        conn: &Connection,
-        sid: SessionId,
-        after: Option<ItemId>,
-        before: Option<ItemId>,
-        tail: bool,
-        limit: i64,
-    ) -> Result<Vec<ItemId>> {
-        let extra = if has_inactive_branch(conn, sid)? {
-            HISTORY_BRANCH_FILTER
-        } else {
-            ""
-        };
-        let mut ids: Vec<ItemId> = if tail {
-            let sql = format!(
-                "SELECT id FROM items WHERE session_id=?1{extra} ORDER BY id DESC LIMIT ?2"
-            );
-            conn.prepare_cached(&sql)?
-                .query_map((sid, limit), |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?
-        } else if let Some(before) = before {
-            let sql = format!(
-                "SELECT id FROM items WHERE session_id=?1 AND id<?2{extra} ORDER BY id DESC LIMIT ?3"
-            );
-            conn.prepare_cached(&sql)?
-                .query_map((sid, before, limit), |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?
-        } else {
-            let sql = format!(
-                "SELECT id FROM items WHERE session_id=?1 AND id>?2{extra} ORDER BY id ASC LIMIT ?3"
-            );
-            conn.prepare_cached(&sql)?
-                .query_map(
-                    params![sid, after.as_ref().map_or("", ItemId::as_str), limit],
-                    |r| r.get(0),
-                )?
-                .collect::<rusqlite::Result<_>>()?
-        };
-        if tail || before.is_some() {
-            ids.reverse();
-        }
-        Ok(ids)
-    }
-
-    pub fn context_snapshot(
-        conn: &Connection,
-        sid: SessionId,
-        after: Option<i64>,
-        before: Option<i64>,
-        tail: bool,
-        limit: i64,
-    ) -> Result<Vec<(i64, ItemId)>> {
-        let mut rows: Vec<(i64, ItemId)> = if tail {
-            conn.prepare_cached(
-                "SELECT position, item_id FROM active_context WHERE session_id=?1 ORDER BY position DESC LIMIT ?2",
-            )?
-            .query_map((sid, limit), |r| Ok((r.get(0)?, r.get(1)?)))?
+pub fn history_snapshot(
+    conn: &Connection,
+    sid: SessionId,
+    after: Option<ItemId>,
+    before: Option<ItemId>,
+    tail: bool,
+    limit: i64,
+) -> Result<Vec<ItemId>> {
+    let extra = if has_inactive_branch(conn, sid)? {
+        HISTORY_BRANCH_FILTER
+    } else {
+        ""
+    };
+    let mut ids: Vec<ItemId> = if tail {
+        let sql = format!(
+            "SELECT id FROM items WHERE session_id=?1{extra} ORDER BY id DESC LIMIT ?2"
+        );
+        conn.prepare_cached(&sql)?
+            .query_map((sid, limit), |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?
-        } else if let Some(before) = before {
-            conn.prepare_cached(
-                "SELECT position, item_id FROM active_context WHERE session_id=?1 AND position<?2 ORDER BY position DESC LIMIT ?3",
-            )?
-            .query_map((sid, before, limit), |r| Ok((r.get(0)?, r.get(1)?)))?
+    } else if let Some(before) = before {
+        let sql = format!(
+            "SELECT id FROM items WHERE session_id=?1 AND id<?2{extra} ORDER BY id DESC LIMIT ?3"
+        );
+        conn.prepare_cached(&sql)?
+            .query_map((sid, before, limit), |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?
-        } else {
-            conn.prepare_cached(
-                "SELECT position, item_id FROM active_context WHERE session_id=?1 AND position>?2 ORDER BY position ASC LIMIT ?3",
+    } else {
+        let sql = format!(
+            "SELECT id FROM items WHERE session_id=?1 AND id>?2{extra} ORDER BY id ASC LIMIT ?3"
+        );
+        conn.prepare_cached(&sql)?
+            .query_map(
+                params![sid, after.as_ref().map_or("", ItemId::as_str), limit],
+                |r| r.get(0),
             )?
-            .query_map((sid, after.unwrap_or(0), limit), |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?
-        };
-        if tail || before.is_some() {
-            rows.reverse();
-        }
-        Ok(rows)
+    };
+    if tail || before.is_some() {
+        ids.reverse();
     }
+    Ok(ids)
+}
 
-    fn history_chunk(
-        conn: &Connection,
-        items: &[ItemId],
-        offset: usize,
-        mut bytes: Vec<u8>,
-        mut comma: bool,
-    ) -> Result<(Vec<u8>, usize)> {
-        let mut stmt = conn.prepare_cached(
-            "SELECT json_object('id',id,'kind',kind,'payload',json(payload),'target_id',target_id,'llm_call_id',llm_call_id)
-             FROM items WHERE id=?1",
-        )?;
-        let mut next = offset;
-        for &id in &items[offset..] {
-            let raw_str: String = stmt
-                .query_row([id], |r| r.get(0))
-                .map_err(|e| match e {
-                    rusqlite::Error::QueryReturnedNoRows => {
-                        Error::internal("missing row in saved history")
-                    }
-                    other => other.into(),
-                })?;
-            let raw = raw_str.as_bytes();
-            if next > offset && bytes.len() + raw.len() + 1 > BATCH_BYTES {
-                break;
-            }
-            if comma {
-                bytes.push(b',');
-            }
-            bytes.extend_from_slice(raw);
-            comma = true;
-            next += 1;
-            if bytes.len() >= BATCH_BYTES {
-                break;
-            }
-        }
-        Ok((bytes, next))
+pub fn context_snapshot(
+    conn: &Connection,
+    sid: SessionId,
+    after: Option<i64>,
+    before: Option<i64>,
+    tail: bool,
+    limit: i64,
+) -> Result<Vec<(i64, ItemId)>> {
+    let mut rows: Vec<(i64, ItemId)> = if tail {
+        conn.prepare_cached(
+            "SELECT position, item_id FROM active_context WHERE session_id=?1 ORDER BY position DESC LIMIT ?2",
+        )?
+        .query_map((sid, limit), |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?
+    } else if let Some(before) = before {
+        conn.prepare_cached(
+            "SELECT position, item_id FROM active_context WHERE session_id=?1 AND position<?2 ORDER BY position DESC LIMIT ?3",
+        )?
+        .query_map((sid, before, limit), |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?
+    } else {
+        conn.prepare_cached(
+            "SELECT position, item_id FROM active_context WHERE session_id=?1 AND position>?2 ORDER BY position ASC LIMIT ?3",
+        )?
+        .query_map((sid, after.unwrap_or(0), limit), |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    if tail || before.is_some() {
+        rows.reverse();
     }
+    Ok(rows)
+}
 
-    fn context_chunk(
-        conn: &Connection,
-        items: &[(i64, ItemId)],
-        offset: usize,
-        mut bytes: Vec<u8>,
-        mut comma: bool,
-    ) -> Result<(Vec<u8>, usize)> {
-        let mut stmt = conn.prepare_cached(
-            "SELECT json_object('position',?1,'item_id',id,'llm_call_id',llm_call_id,'payload',json(payload))
-             FROM items WHERE id=?2",
-        )?;
-        let mut next = offset;
-        for &(pos, id) in &items[offset..] {
-            let raw_str: String = stmt
-                .query_row(params![pos, id], |r| r.get(0))
-                .map_err(|e| match e {
-                    rusqlite::Error::QueryReturnedNoRows => {
-                        Error::internal("missing row in saved history")
-                    }
-                    other => other.into(),
-                })?;
-            let raw = raw_str.as_bytes();
-            if next > offset && bytes.len() + raw.len() + 1 > BATCH_BYTES {
-                break;
-            }
-            if comma {
-                bytes.push(b',');
-            }
-            bytes.extend_from_slice(raw);
-            comma = true;
-            next += 1;
-            if bytes.len() >= BATCH_BYTES {
-                break;
-            }
+fn fill_json_chunk<T>(
+    items: &[T],
+    offset: usize,
+    mut bytes: Vec<u8>,
+    mut comma: bool,
+    mut read_row: impl FnMut(&T) -> Result<String>,
+) -> Result<(Vec<u8>, usize)> {
+    let mut next = offset;
+    for item in &items[offset..] {
+        let raw_str = read_row(item)?;
+        let raw = raw_str.as_bytes();
+        if next > offset && bytes.len() + raw.len() + 1 > BATCH_BYTES {
+            break;
         }
-        Ok((bytes, next))
+        if comma {
+            bytes.push(b',');
+        }
+        bytes.extend_from_slice(raw);
+        comma = true;
+        next += 1;
+        if bytes.len() >= BATCH_BYTES {
+            break;
+        }
     }
+    Ok((bytes, next))
+}
 
-    pub async fn history_body(self, db: Db, items: Vec<ItemId>) -> Result<Body> {
-        let mut prefix = vec![b'['];
-        let total = items.len();
-        if total == 0 {
-            prefix.push(b']');
-            return Ok(Body::from(prefix));
-        }
-        let items = Arc::new(items);
-        let first_items = items.clone();
-        let (mut bytes, mut next) = db
-            .call(move |s| Self::history_chunk(&s.conn, &first_items, 0, prefix, false))
-            .await?;
-        if next >= total {
-            bytes.push(b']');
-            return Ok(Body::from(bytes));
-        }
-        let stream = async_stream::stream! {
-            yield Ok::<Bytes, Error>(Bytes::from(bytes));
-            while next < total {
-                let batch_items = items.clone();
-                let res = db
-                    .call(move |s| Self::history_chunk(&s.conn, &batch_items, next, Vec::new(), true))
-                    .await;
-                match res {
-                    Ok((mut chunk, next_idx)) => {
-                        next = next_idx;
-                        if next >= total {
-                            chunk.push(b']');
-                        }
-                        yield Ok(Bytes::from(chunk));
+fn missing_history_row(e: rusqlite::Error) -> Error {
+    match e {
+        rusqlite::Error::QueryReturnedNoRows => Error::internal("missing row in saved history"),
+        other => other.into(),
+    }
+}
+
+async fn stream_json_rows<T: Send + Sync + 'static>(
+    db: Db,
+    items: Vec<T>,
+    mut prefix: Vec<u8>,
+    suffix: &'static [u8],
+    chunk_fn: fn(&Connection, &[T], usize, Vec<u8>, bool) -> Result<(Vec<u8>, usize)>,
+) -> Result<Body> {
+    let total = items.len();
+    if total == 0 {
+        prefix.extend_from_slice(suffix);
+        return Ok(Body::from(prefix));
+    }
+    let items = Arc::new(items);
+    let first_items = items.clone();
+    let (mut bytes, mut next) = db
+        .call(move |s| chunk_fn(&s.conn, &first_items, 0, prefix, false))
+        .await?;
+    if next >= total {
+        bytes.extend_from_slice(suffix);
+        return Ok(Body::from(bytes));
+    }
+    let stream = async_stream::stream! {
+        yield Ok::<Bytes, Error>(Bytes::from(bytes));
+        while next < total {
+            let batch_items = items.clone();
+            let res = db
+                .call(move |s| chunk_fn(&s.conn, &batch_items, next, Vec::new(), true))
+                .await;
+            match res {
+                Ok((mut chunk, next_idx)) => {
+                    next = next_idx;
+                    if next >= total {
+                        chunk.extend_from_slice(suffix);
                     }
-                    Err(err) => {
-                        yield Err(err);
-                        break;
-                    }
+                    yield Ok(Bytes::from(chunk));
+                }
+                Err(err) => {
+                    yield Err(err);
+                    break;
                 }
             }
-        };
-        Ok(Body::wrap_stream(stream))
-    }
+        }
+    };
+    Ok(Body::from_stream(stream))
+}
 
-    pub async fn context_body(
-        self,
-        db: Db,
-        items: Vec<(i64, ItemId)>,
-        mut prefix: Vec<u8>,
-        suffix: &'static [u8],
-    ) -> Result<Body> {
-        let total = items.len();
-        if total == 0 {
-            prefix.extend_from_slice(suffix);
-            return Ok(Body::from(prefix));
-        }
-        let items = Arc::new(items);
-        let first_items = items.clone();
-        let (mut bytes, mut next) = db
-            .call(move |s| Self::context_chunk(&s.conn, &first_items, 0, prefix, false))
-            .await?;
-        if next >= total {
-            bytes.extend_from_slice(suffix);
-            return Ok(Body::from(bytes));
-        }
-        let stream = async_stream::stream! {
-            yield Ok::<Bytes, Error>(Bytes::from(bytes));
-            while next < total {
-                let batch_items = items.clone();
-                let res = db
-                    .call(move |s| Self::context_chunk(&s.conn, &batch_items, next, Vec::new(), true))
-                    .await;
-                match res {
-                    Ok((mut chunk, next_idx)) => {
-                        next = next_idx;
-                        if next >= total {
-                            chunk.extend_from_slice(suffix);
-                        }
-                        yield Ok(Bytes::from(chunk));
-                    }
-                    Err(err) => {
-                        yield Err(err);
-                        break;
-                    }
-                }
-            }
-        };
-        Ok(Body::wrap_stream(stream))
-    }
+fn history_chunk(
+    conn: &Connection,
+    items: &[ItemId],
+    offset: usize,
+    bytes: Vec<u8>,
+    comma: bool,
+) -> Result<(Vec<u8>, usize)> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT json_object('id',id,'kind',kind,'payload',json(payload),'target_id',target_id,'llm_call_id',llm_call_id)
+         FROM items WHERE id=?1",
+    )?;
+    fill_json_chunk(items, offset, bytes, comma, |&id| {
+        stmt.query_row([id], |r| r.get(0)).map_err(missing_history_row)
+    })
+}
+
+fn context_chunk(
+    conn: &Connection,
+    items: &[(i64, ItemId)],
+    offset: usize,
+    bytes: Vec<u8>,
+    comma: bool,
+) -> Result<(Vec<u8>, usize)> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT json_object('position',?1,'item_id',id,'llm_call_id',llm_call_id,'payload',json(payload))
+         FROM items WHERE id=?2",
+    )?;
+    fill_json_chunk(items, offset, bytes, comma, |&(pos, id)| {
+        stmt.query_row(params![pos, id], |r| r.get(0))
+            .map_err(missing_history_row)
+    })
+}
+
+pub async fn history_body(db: Db, items: Vec<ItemId>) -> Result<Body> {
+    stream_json_rows(db, items, vec![b'['], b"]", history_chunk).await
+}
+
+pub async fn context_body(db: Db, items: Vec<(i64, ItemId)>) -> Result<Body> {
+    stream_json_rows(db, items, vec![b'['], b"]", context_chunk).await
 }

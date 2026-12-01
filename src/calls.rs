@@ -4,6 +4,7 @@ use crate::{
     media,
     model::Input,
     pricing,
+    store::DbTx,
 };
 use axum::{
     Json, Router,
@@ -11,13 +12,13 @@ use axum::{
     routing::get,
 };
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 // Called inside the transaction which pins the session's input prefix.
-pub fn begin(conn: &Connection, sid: SessionId, end: i64) -> Result<Input> {
-    let (model_id, model, url, key, effort, prices, head, protocol, max_output_tokens) = conn
+pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
+    let (model_id, model, url, key, effort, prices, head, protocol, max_output_tokens) = tx
         .prepare_cached(
             "SELECT m.id,m.model_key,p.base_url,p.api_key,s.reasoning_effort,m.pricing,s.active_head,p.protocol,m.max_output_tokens
              FROM sessions s JOIN llm_models m ON m.id=s.model_id JOIN llm_providers p ON p.id=m.provider_id WHERE s.id=? AND s.deleted=0",
@@ -36,7 +37,7 @@ pub fn begin(conn: &Connection, sid: SessionId, end: i64) -> Result<Input> {
             ))
         })?;
     if end > 0 {
-        let tip: Option<crate::id::ContextNodeId> = conn
+        let tip: Option<crate::id::ContextNodeId> = tx
             .prepare_cached(
                 "SELECT node_id FROM active_context WHERE session_id=?1 AND position=?2",
             )?
@@ -50,20 +51,19 @@ pub fn begin(conn: &Connection, sid: SessionId, end: i64) -> Result<Input> {
     } else if head.is_some() {
         return Err(Error::conflict("session active context is incomplete"));
     }
-    let (modalities, _) = crate::catalog::available_capabilities(conn, model_id)?;
-    media::check_call_input(conn, sid, model_id, &modalities, end)?;
+    let (modalities, _) = crate::catalog::available_capabilities(tx, model_id)?;
+    media::check_call_input(tx, sid, model_id, &modalities, end)?;
     let started_at = Utc::now().timestamp_millis();
     let snapshot = prices
         .as_ref()
         .and_then(|p| pricing::snapshot(p, started_at));
     let call_id = CallId::new()?;
-    let origin_node_id = crate::cluster::identity::local_node_id(conn)?;
     let origin_seq = crate::cluster::ledger::next_origin_seq(
-        conn,
+        tx,
         crate::cluster::ledger::CALLS_SCOPE,
-        &origin_node_id,
+        tx.node_id,
     )?;
-    conn.prepare_cached(
+    tx.prepare_cached(
         "INSERT INTO llm_calls(id,session_id,model_id,reasoning_effort,input_end_position,input_head,started_at,status,pricing_snapshot,origin_node_id,origin_seq)
          VALUES(?,?,?,?,?,?,?,'in_flight',?,?,?)",
     )?
@@ -76,10 +76,10 @@ pub fn begin(conn: &Connection, sid: SessionId, end: i64) -> Result<Input> {
         head,
         started_at,
         snapshot,
-        &*origin_node_id,
+        tx.node_id,
         origin_seq
     ])?;
-    crate::cluster::ledger::stage_catalog();
+    tx.stage_catalog();
     Ok(Input {
         call_id,
         protocol,
@@ -135,20 +135,20 @@ pub struct Report {
 impl Report {
     pub fn finish(
         self,
-        conn: &Connection,
+        tx: &mut DbTx<'_>,
         id: CallId,
         status: &str,
         reason: Option<&str>,
         at: i64,
     ) -> Result<()> {
-        crate::cluster::ledger::with_savepoint(conn, "finish_call", || {
-            let (snapshot, origin_node_id): (Option<Value>, String) = conn
+        tx.savepoint("finish_call", |tx| {
+            let (snapshot, origin_node_id): (Option<Value>, String) = tx
                 .prepare_cached(
                     "SELECT pricing_snapshot, origin_node_id FROM llm_calls WHERE id=? AND status='in_flight'",
                 )?
                 .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             let origin_seq = crate::cluster::ledger::next_origin_seq(
-                conn,
+                tx,
                 crate::cluster::ledger::CALLS_SCOPE,
                 &origin_node_id,
             )?;
@@ -157,7 +157,7 @@ impl Report {
             let stored_usage = clamp_raw_usage(full_usage);
             let stored_reason = reason.map(|r| truncate_utf8(r, MAX_STORED_ERROR_SUMMARY_BYTES));
             let stored_response_id = clamp_response_id(self.response_id);
-            conn.prepare_cached(
+            tx.prepare_cached(
                 "UPDATE llm_calls SET finished_at=?, status=?, error_summary=?, upstream_response_id=?,
                  http_status=?, raw_usage=?, input_uncached_tokens=?, cache_read_tokens=?, cache_write_tokens=?,
                  output_tokens=?, cost_nano_usd=?, pricing_snapshot=?, origin_seq=? WHERE id=? AND status='in_flight'",
@@ -178,7 +178,7 @@ impl Report {
                 origin_seq,
                 id
             ])?;
-            crate::cluster::ledger::stage_catalog();
+            tx.stage_catalog();
             Ok(())
         })
     }

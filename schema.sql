@@ -65,6 +65,7 @@ CREATE TABLE mcp_servers (
     allowed_tools TEXT CHECK (allowed_tools IS NULL OR json_type(allowed_tools)='array'),
     allowed_tools_ts TEXT NOT NULL DEFAULT '',
     config_json TEXT NOT NULL CHECK (json_type(config_json)='object'),
+    headers_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(headers_json)='object'),
     timeout_ms INTEGER NOT NULL CHECK (timeout_ms BETWEEN 1 AND 86400000),
     timeout_ts TEXT NOT NULL DEFAULT '',
     revision INTEGER NOT NULL CHECK (revision > 0),
@@ -112,7 +113,7 @@ CREATE TABLE sessions (
     sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0),
     CHECK (deleted = 1 OR model_id != '')
 );
-CREATE INDEX sessions_active_by_updated ON sessions(updated_at DESC, id) WHERE deleted = 0;
+CREATE INDEX sessions_active ON sessions(id) WHERE deleted = 0;
 CREATE INDEX sessions_by_rev ON sessions(sync_rev, id);
 
 CREATE TABLE llm_calls (
@@ -138,8 +139,8 @@ CREATE TABLE llm_calls (
     origin_node_id TEXT NOT NULL DEFAULT '',
     origin_seq INTEGER NOT NULL DEFAULT 1 CHECK (origin_seq > 0)
 );
-CREATE INDEX calls_by_session ON llm_calls(session_id, started_at, id);
-CREATE INDEX calls_by_model ON llm_calls(model_id, started_at, id);
+CREATE INDEX calls_by_session ON llm_calls(session_id, id);
+CREATE INDEX calls_by_model ON llm_calls(model_id, id);
 CREATE INDEX calls_by_origin ON llm_calls(origin_node_id, origin_seq, id);
 CREATE INDEX calls_in_flight ON llm_calls(id) WHERE status = 'in_flight';
 
@@ -199,7 +200,6 @@ CREATE INDEX codemode_completed ON items(codemode_call_item_id)
     WHERE kind='codemode_event' AND json_extract(payload,'$.event')='completed';
 CREATE INDEX codemode_warnings ON items(codemode_call_item_id, id)
     WHERE kind='codemode_event' AND json_extract(payload,'$.event')='lease_warning';
-CREATE INDEX queue_by_session ON items(session_id, id) WHERE kind IN ('user_message','codemode_event');
 
 CREATE TABLE context_nodes (
     id TEXT PRIMARY KEY,
@@ -268,11 +268,6 @@ CREATE TABLE session_leaves (
     PRIMARY KEY (session_id, head_id)
 ) WITHOUT ROWID;
 
-CREATE VIEW pending AS
-SELECT i.id, i.session_id
-FROM pending_inputs p
-JOIN items i ON i.id = p.item_id;
-
 CREATE TABLE local_node (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     secret_key BLOB NOT NULL CHECK (length(secret_key) = 32),
@@ -317,4 +312,4 @@ CREATE TABLE watched_sessions (
     session_id TEXT PRIMARY KEY
 ) WITHOUT ROWID;
 
-PRAGMA user_version = 2;
+PRAGMA user_version = 1;

@@ -933,7 +933,8 @@ impl SyncEngine {
                         .db
                         .call(move |s| {
                             assert_membership_gen(&s.conn, conn_gen)?;
-                            let (changed, ch) = merge_mcp_server_wire(&s.conn, &caller_wire)?;
+                            let (changed, ch) =
+                                s.tx_silent(|tx| merge_mcp_server_wire(tx, &caller_wire))?;
                             if let Some(ch) = ch {
                                 s.mcp.apply_sync_change(ch);
                             }
@@ -990,7 +991,7 @@ impl SyncEngine {
                                         .call(move |s| {
                                             assert_membership_gen(&s.conn, conn_gen)?;
                                             let (changed, ch) =
-                                                merge_mcp_server_wire(&s.conn, &w_clone)?;
+                                                s.tx_silent(|tx| merge_mcp_server_wire(tx, &w_clone))?;
                                             if let Some(ch) = ch {
                                                 s.mcp.apply_sync_change(ch);
                                             }
@@ -1345,7 +1346,7 @@ impl SyncEngine {
                 .db
                 .call(move |s| {
                     assert_membership_gen(&s.conn, expected_mgen)?;
-                    let outcome = apply_catalog_delta(&s.conn, &delta)?;
+                    let outcome = s.tx_silent(|tx| apply_catalog_delta(tx, &delta))?;
                     if !next_epoch.is_empty() {
                         s.conn.prepare_cached(
                             "INSERT INTO peer_catalog_cursors(peer_node_id, remote_db_epoch, last_remote_rev)
@@ -1487,7 +1488,7 @@ impl SyncEngine {
                 .db
                 .call(move |s| {
                     assert_membership_gen(&s.conn, expected_mgen)?;
-                    let outcome = apply_session_delta(&s.conn, &delta)?;
+                    let outcome = s.tx_silent(|tx| apply_session_delta(tx, &delta))?;
                     if outcome.has_null_attachments {
                         s.presence.set_has_null_attachments(true);
                     }
@@ -2497,7 +2498,7 @@ impl SyncEngine {
                     self.db
                         .call(move |s| {
                             assert_membership_gen(&s.conn, mgen)?;
-                            let (changed, ch) = merge_mcp_server_wire(&s.conn, &w)?;
+                            let (changed, ch) = s.tx_silent(|tx| merge_mcp_server_wire(tx, &w))?;
                             if let Some(ch) = ch {
                                 s.mcp.apply_sync_change(ch);
                             }
@@ -2565,10 +2566,7 @@ fn abort_active_session_worker(s: &mut Store, streams: &Hub, sid: SessionId) {
     }
     s.pending_wakes.remove(&sid);
     crate::codemode::stop_session(s, sid);
-    let _ = s.conn.execute(
-        "UPDATE sessions SET local_status=NULL, local_error='' WHERE id=?1 AND local_status IS NOT NULL",
-        [sid],
-    );
+    let _ = s.tx().clear_session_local_status(sid);
     s.refresh_local_presence(sid);
     s.bump_run_gen(sid);
     s.bump_reset_gen(sid);

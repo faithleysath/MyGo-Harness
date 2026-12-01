@@ -100,10 +100,7 @@ impl App {
                                 s.status(sid, "paused", &msg)?;
                             } else if s.presence.remote_owner(sid).is_none() {
                                 let now = chrono::Utc::now().timestamp_millis();
-                                let _ = s.conn.execute(
-                                    "UPDATE sessions SET local_status='paused', local_error=?2, updated_at=max(updated_at,?3) WHERE id=?1",
-                                    (sid, &msg, now),
-                                );
+                                let _ = s.tx().set_session_local_status(sid, "paused", &msg, now);
                                 s.refresh_local_presence_with(
                                     sid,
                                     SessionStatus::Paused,
@@ -201,13 +198,7 @@ impl App {
                     let now = chrono::Utc::now().timestamp_millis();
                     if !unfinished && !store::has_pending(conn, sid)? {
                         if current.status == SessionStatus::Paused {
-                            let status_ts = crate::cluster::ledger::tick_hlc(conn)?;
-                            let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
-                            conn.prepare_cached(
-                                "UPDATE sessions SET status='idle',last_error='',local_status=NULL,local_error='',updated_at=max(updated_at,?2),status_ts=?3,sync_rev=?4 WHERE id=?1",
-                            )?
-                            .execute((sid, now, status_ts, rev))?;
-                            crate::cluster::ledger::stage_catalog();
+                            conn.set_session_durable_status(sid, "idle", "", now)?;
                             return Ok((session(conn, sid)?, StartEffect::Idle(now)));
                         }
                         return Ok((current, StartEffect::None));
@@ -218,10 +209,7 @@ impl App {
                         Vec::new()
                     };
                     store::take_pending(conn, sid)?;
-                    conn.prepare_cached(
-                        "UPDATE sessions SET local_status='running',local_error='',updated_at=max(updated_at,?2) WHERE id=?1",
-                    )?
-                    .execute((sid, now))?;
+                    conn.set_session_local_status(sid, "running", "", now)?;
                     Ok((session(conn, sid)?, StartEffect::Worker(recovered, now)))
                 },
                 move |s, (current, effect)| {
@@ -440,13 +428,7 @@ impl App {
                         // A queued message can be withdrawn before this worker takes it.
                         if !needed {
                             let now = chrono::Utc::now().timestamp_millis();
-                            let status_ts = crate::cluster::ledger::tick_hlc(conn)?;
-                            let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
-                            conn.prepare_cached(
-                                "UPDATE sessions SET status='idle',last_error='',local_status=NULL,local_error='',updated_at=max(updated_at,?2),status_ts=?3,sync_rev=?4 WHERE id=?1",
-                            )?
-                            .execute((sid, now, status_ts, rev))?;
-                            crate::cluster::ledger::stage_catalog();
+                            conn.set_session_durable_status(sid, "idle", "", now)?;
                             return Ok(BeginOutcome::Idle(now));
                         }
                         let end = store::max_context_position(conn, sid)?;
@@ -510,7 +492,7 @@ impl App {
                         if s.run_gen(sid) != run_gen {
                             return Ok(());
                         }
-                        report.finish(&s.conn, call_id, status, reason, finished_at)
+                        report.finish(&mut s.tx(), call_id, status, reason, finished_at)
                     })
                     .await?;
                 None
@@ -535,21 +517,22 @@ impl App {
                         if s.active.get(&sid).is_none_or(|run| run.run_gen != run_gen) {
                             return Ok(());
                         }
-                        let tx = s.conn.transaction()?;
-                        if tx
-                            .prepare_cached("SELECT deleted FROM sessions WHERE id=?")?
-                            .query_row([sid], |r| r.get::<_, bool>(0))?
-                        {
-                            return Ok(());
-                        }
-                        let (missing, _) = store::publish_tools(
-                            &tx,
-                            sid,
-                            interrupted,
-                            Some(call_id),
-                            Some(step_head),
-                        )?;
-                        tx.commit()?;
+                        let missing = s.transaction(|tx| {
+                            if tx
+                                .prepare_cached("SELECT deleted FROM sessions WHERE id=?")?
+                                .query_row([sid], |r| r.get::<_, bool>(0))?
+                            {
+                                return Ok(Vec::new());
+                            }
+                            let (missing, _) = store::publish_tools(
+                                tx,
+                                sid,
+                                interrupted,
+                                Some(call_id),
+                                Some(step_head),
+                            )?;
+                            Ok(missing)
+                        })?;
                         for id in missing {
                             s.item_saved(sid, id)?;
                         }
@@ -641,7 +624,7 @@ impl App {
                         };
                         let now = chrono::Utc::now().timestamp_millis();
                         if matches!(state, "idle" | "paused") {
-                            let status_ts = crate::cluster::ledger::tick_hlc(conn)?;
+                            let status_ts = conn.tick_hlc()?;
                             let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
                             conn.prepare_cached(
                                 "UPDATE sessions
@@ -655,12 +638,9 @@ impl App {
                                  WHERE id=?1",
                             )?
                             .execute((sid, state, now, status_ts, rev))?;
-                            crate::cluster::ledger::stage_catalog();
+                            conn.stage_catalog();
                         } else {
-                            conn.prepare_cached(
-                                "UPDATE sessions SET local_status='running',local_error='',updated_at=max(updated_at,?2) WHERE id=?1",
-                            )?
-                            .execute((sid, now))?;
+                            conn.set_session_local_status(sid, "running", "", now)?;
                         }
                         Ok((saved, state, now))
                     },

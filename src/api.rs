@@ -1,7 +1,7 @@
 use crate::{
     App, Error, ErrorBody, Result, agent,
     cluster::exec::{DeleteGateGuard, WriterTarget},
-    codemode, events,
+    events,
     events::Notice,
     id::{ContextNodeId, ItemId, ModelId, SessionId},
     update::config::ReleaseSettings,
@@ -188,7 +188,7 @@ async fn create_session(
                     .ok_or_else(|| Error::bad("model_id is required"))?;
                 let id = SessionId::new()?;
                 let now = chrono::Utc::now().timestamp_millis();
-                let ts = crate::cluster::ledger::tick_hlc(conn)?;
+                let ts = conn.tick_hlc()?;
                 let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
                 conn.execute(
                     "INSERT INTO sessions(id,title,title_ts,created_at,updated_at,status_ts,model_id,reasoning_effort,selection_ts,sync_rev)
@@ -196,7 +196,7 @@ async fn create_session(
                     params![id, title, ts, now, now, ts, model_id, next.reasoning_effort, ts, rev],
                 )?;
                 crate::cluster::ledger::mark_session_watched(conn, id)?;
-                crate::cluster::ledger::stage_catalog();
+                conn.stage_catalog();
                 session(conn, id)
             },
             |s, created| {
@@ -288,7 +288,7 @@ pub(crate) async fn patch_session_local(
                         ));
                     }
                     if cur_sess.active_head != Some(target_head) {
-                        let ts = crate::cluster::ledger::tick_hlc(conn)?;
+                        let ts = conn.tick_hlc()?;
                         conn.execute(
                             "UPDATE sessions SET active_head=?2, active_head_ts=?3 WHERE id=?1",
                             params![sid, target_head, ts],
@@ -314,7 +314,7 @@ pub(crate) async fn patch_session_local(
                     .model_id
                     .ok_or_else(|| Error::bad("model_id is required"))?;
                 let now = chrono::Utc::now().timestamp_millis();
-                let ts = crate::cluster::ledger::tick_hlc(conn)?;
+                let ts = conn.tick_hlc()?;
                 let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
                 let title_ts = title.as_ref().map(|_| ts.as_str());
                 let sel_ts = has_selection.then(|| ts.as_str());
@@ -339,7 +339,7 @@ pub(crate) async fn patch_session_local(
                         rev
                     ],
                 )?;
-                crate::cluster::ledger::stage_catalog();
+                conn.stage_catalog();
                 Ok((session(conn, sid)?, switched_branch))
             },
             move |s, (updated, switched_branch)| {
@@ -499,9 +499,7 @@ async fn finish_delete_branch(
         .db
         .call(move |s| {
             let current = session(&s.conn, sid)?;
-            if s.active.contains_key(&sid)
-                || s.pending_wakes.contains(&sid)
-                || codemode::has_session_tasks(s, sid)
+            if s.is_local_busy(sid)
                 || matches!(current.status, SessionStatus::Running | SessionStatus::Pausing)
                 || s.presence.local_owner(sid).is_some()
                 || s.presence.remote_owner(sid).is_some()
@@ -510,9 +508,7 @@ async fn finish_delete_branch(
                     "pause the session and stop active tasks before deleting a branch",
                 ));
             }
-            let tx = s.conn.transaction()?;
-            crate::cluster::ledger::prune_session_branch(&tx, sid, head_id)?;
-            tx.commit()?;
+            s.transaction(|tx| crate::cluster::ledger::prune_session_branch(tx, sid, head_id))?;
             let updated = session(&s.conn, sid)?;
             let view = s.session_view(updated);
             let data = json!(view);
@@ -548,9 +544,7 @@ async fn finish_delete(app: App, sid: SessionId, delete_gate: DeleteGateGuard) -
         .db
         .call(move |s| {
             let current = session(&s.conn, sid)?;
-            if s.active.contains_key(&sid)
-                || s.pending_wakes.contains(&sid)
-                || codemode::has_session_tasks(s, sid)
+            if s.is_local_busy(sid)
                 || matches!(current.status, SessionStatus::Running | SessionStatus::Pausing)
                 || s.presence.local_owner(sid).is_some()
                 || s.presence.remote_owner(sid).is_some()
@@ -559,10 +553,7 @@ async fn finish_delete(app: App, sid: SessionId, delete_gate: DeleteGateGuard) -
                     "pause the session and stop active tasks before deleting",
                 ));
             }
-            let tx = s.conn.transaction()?;
-            let now = chrono::Utc::now().timestamp_millis();
-            crate::cluster::ledger::tombstone_session(&tx, sid, now)?;
-            tx.commit()?;
+            s.transaction(|tx| crate::cluster::ledger::tombstone_session(tx, sid))?;
             s.mcp.forget_session(sid);
             s.channels.remove(&sid);
             s.wake_sequences.remove(&sid);
@@ -605,11 +596,11 @@ async fn list_sessions(
     page.check()?;
     app.db
         .call(move |s| {
-            let sql = "SELECT id,title,created_at,updated_at,coalesce(local_status,status),reasoning_effort,
-                              CASE WHEN local_status IS NOT NULL THEN local_error ELSE last_error END,
-                              model_id,active_head
-                       FROM sessions WHERE deleted=0 AND id>? ORDER BY id LIMIT ?";
-            let mut stmt = s.conn.prepare_cached(sql)?;
+            let sql = format!(
+                "{} WHERE deleted=0 AND id>? ORDER BY id LIMIT ?",
+                store::SESSION_SELECT
+            );
+            let mut stmt = s.conn.prepare_cached(&sql)?;
             let after = page.after.as_ref().map_or("", SessionId::as_str);
             let rows = stmt
                 .query_map((after, page.limit), store::session_row)?
@@ -888,12 +879,8 @@ struct ContextPage {
     view: Option<String>,
 }
 
-fn json_response(body: reqwest::Body, view: &str) -> Response {
-    let mut res = (
-        [(header::CONTENT_TYPE, "application/json")],
-        axum::body::Body::new(body),
-    )
-        .into_response();
+fn json_response(body: axum::body::Body, view: &str) -> Response {
+    let mut res = ([(header::CONTENT_TYPE, "application/json")], body).into_response();
     if let Ok(hv) = HeaderValue::from_str(view) {
         res.headers_mut().insert("x-history-view", hv);
     }
@@ -925,7 +912,7 @@ async fn history(
             {
                 return Err(Error::conflict("history view changed; reload from tail"));
             }
-            let items = store::JsonRows::history_snapshot(
+            let items = store::history_snapshot(
                 &s.conn,
                 sid,
                 page.after,
@@ -936,9 +923,7 @@ async fn history(
             Ok((items, view))
         })
         .await?;
-    let body = store::JsonRows::History
-        .history_body(app.db, items)
-        .await?;
+    let body = store::history_body(app.db, items).await?;
     Ok(json_response(body, &view))
 }
 
@@ -972,7 +957,7 @@ async fn context(
             {
                 return Err(Error::conflict("history view changed; reload from tail"));
             }
-            let items = store::JsonRows::context_snapshot(
+            let items = store::context_snapshot(
                 &s.conn,
                 sid,
                 page.after,
@@ -983,9 +968,7 @@ async fn context(
             Ok((items, view))
         })
         .await?;
-    let body = store::JsonRows::Context
-        .context_body(app.db, items, vec![b'['], b"]")
-        .await?;
+    let body = store::context_body(app.db, items).await?;
     Ok(json_response(body, &view))
 }
 

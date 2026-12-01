@@ -296,10 +296,10 @@ impl Host {
                         "backpressure: event rate or session queue limit reached",
                     ));
                 }
-                let tx = s.conn.transaction()?;
-                let content = ledger::materialize(&tx, sid, &blocks.parts)?;
-                let id = ledger::event(&tx, sid, origin, "message", &content, true)?;
-                tx.commit()?;
+                let id = s.transaction(|tx| {
+                    let content = ledger::materialize(tx, sid, &blocks.parts)?;
+                    ledger::event(tx, sid, origin, "message", &content, true)
+                })?;
                 let task = s.tasks.get_mut(&origin).expect("task checked above");
                 task.tokens = tokens - 1.0;
                 task.refilled = now;
@@ -318,11 +318,11 @@ pub struct Call {
     pub call: String,
 }
 impl Call {
-    fn save(&self, conn: &Connection, output: &Value, background: bool) -> Result<ItemId> {
-        ledger::tool(conn, self.sid, self.id, &self.call, output, background)
+    fn save(&self, tx: &mut crate::store::DbTx<'_>, output: &Value, background: bool) -> Result<ItemId> {
+        ledger::tool(tx, self.sid, self.id, &self.call, output, background)
     }
     pub fn reply(&self, store: &mut Store, body: Value) -> Result<()> {
-        let id = self.save(&store.conn, &Value::String(body.to_string()), false)?;
+        let id = self.save(&mut store.tx(), &Value::String(body.to_string()), false)?;
         notice(store, self.sid, id);
         Ok(())
     }
@@ -630,37 +630,35 @@ impl Wait {
 
     fn save_trigger(&self, s: &mut Store, outcome: Outcome) -> Result<()> {
         let sid = self.call.sid;
-        let tx = s.conn.transaction()?;
-        let (parts, error) = if outcome.error.is_none()
-            && outcome.output.text_bytes() > output::MAX_TEXT_BYTES
-        {
-            (
-                Vec::new(),
-                Some(format!(
-                    "text output ({} bytes) exceeds 256 KiB limit; filter, slice, or summarize inside codemode before returning",
-                    outcome.output.text_bytes()
-                )),
-            )
-        } else {
-            match ledger::materialize(&tx, sid, &outcome.output.parts) {
-                Ok(Value::Array(parts)) => (parts, outcome.error),
-                Ok(_) => return Err(Error::internal("expected codemode result blocks")),
-                Err(e) if e.0.is_client_error() => (Vec::new(), Some(e.1)),
-                Err(e) => return Err(e),
-            }
-        };
         let waited_ms = self.start.elapsed().as_millis();
-        let summary = match error {
-            Some(error) => {
-                json!({"status":"error", "reason":"trigger_failed", "waited_ms":waited_ms, "error":error})
-            }
-            None => json!({"status":"woke", "reason":"trigger", "waited_ms":waited_ms}),
-        };
-        let (content, text) = pack_output(summary, parts, true);
-        let id = self
-            .call
-            .save(&tx, text.as_ref().unwrap_or(&content), false)?;
-        tx.commit()?;
+        let id = s.transaction(|tx| {
+            let (parts, error) = if outcome.error.is_none()
+                && outcome.output.text_bytes() > output::MAX_TEXT_BYTES
+            {
+                (
+                    Vec::new(),
+                    Some(format!(
+                        "text output ({} bytes) exceeds 256 KiB limit; filter, slice, or summarize inside codemode before returning",
+                        outcome.output.text_bytes()
+                    )),
+                )
+            } else {
+                match ledger::materialize(tx, sid, &outcome.output.parts) {
+                    Ok(Value::Array(parts)) => (parts, outcome.error),
+                    Ok(_) => return Err(Error::internal("expected codemode result blocks")),
+                    Err(e) if e.0.is_client_error() => (Vec::new(), Some(e.1)),
+                    Err(e) => return Err(e),
+                }
+            };
+            let summary = match error {
+                Some(error) => {
+                    json!({"status":"error", "reason":"trigger_failed", "waited_ms":waited_ms, "error":error})
+                }
+                None => json!({"status":"woke", "reason":"trigger", "waited_ms":waited_ms}),
+            };
+            let (content, text) = pack_output(summary, parts, true);
+            self.call.save(tx, text.as_ref().unwrap_or(&content), false)
+        })?;
         notice(s, sid, id);
         Ok(())
     }
@@ -803,9 +801,7 @@ pub(super) async fn renew_from_host(
                 "id": id.task_id(), "status": "renewed",
                 "expires_at": expires.to_rfc3339(), "remaining_seconds": seconds
             });
-            let tx = s.conn.transaction()?;
-            ledger::invalidate(&tx, sid, id)?;
-            tx.commit()?;
+            s.transaction(|tx| ledger::invalidate(tx, sid, id))?;
             s.tasks.get_mut(&id).unwrap().lease(now, duration);
             Ok(response)
         })
@@ -920,7 +916,8 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
             refilled: now,
         };
         if task.background {
-            let saved = task.origin.save(&s.conn, &task.receipt(), true)?;
+            let receipt = task.receipt();
+            let saved = task.origin.save(&mut s.tx(), &receipt, true)?;
             notice(s, sid, saved);
             task.delivered();
         }
@@ -992,7 +989,8 @@ fn tick(s: &mut Store, app: &App, id: ItemId) -> Result<Option<Instant>> {
             return Ok(task.next_timer(s.closing));
         }
         let receipt = s.tasks[&id].receipt();
-        let saved = s.tasks[&id].origin.save(&s.conn, &receipt, true)?;
+        let origin = s.tasks[&id].origin.clone();
+        let saved = origin.save(&mut s.tx(), &receipt, true)?;
         let task = s.tasks.get_mut(&id).unwrap();
         task.background = true;
         task.delivered();
@@ -1017,7 +1015,7 @@ fn tick(s: &mut Store, app: &App, id: ItemId) -> Result<Option<Instant>> {
         );
         info["threshold_seconds"] = json!(WARNINGS[task.warning + crossed - 1].as_secs());
         let content = json!([{"type":"text","text":info.to_string()}]);
-        let saved = ledger::event(&s.conn, sid, id, "lease_warning", &content, true)?;
+        let saved = ledger::event(&mut s.tx(), sid, id, "lease_warning", &content, true)?;
         s.tasks.get_mut(&id).unwrap().warning += crossed;
         event_saved(s, app, sid, saved, true);
     }
@@ -1136,90 +1134,98 @@ fn complete(
         }
         return Ok(());
     }
-    let task = &s.tasks[&id];
-    let tx = s.conn.transaction()?;
-    let mut err_msg = task
-        .stop_error
-        .map(str::to_owned)
-        .or_else(|| result.error.clone());
-    let mut status = task.reason.unwrap_or_else(|| {
-        if task.expired() {
-            "expired"
-        } else if err_msg.is_some() {
-            "failed"
-        } else {
-            "succeeded"
-        }
-    });
-    let duration_ms = task.created.elapsed().as_millis();
-    // A hard pause can settle the original call while the VM is still being reclaimed.
-    let original_pending = !task.background && ledger::tool_id(&tx, sid, id)?.is_none();
-    let truncated_parts;
-    let parts_slice = if err_msg.is_none() && result.output.text_bytes() > output::MAX_TEXT_BYTES {
-        if task.background {
-            truncated_parts = result.output.with_truncated_text();
-            truncated_parts.as_slice()
-        } else {
-            if task.reason.is_none() {
-                status = "failed";
+    let (kill_reply, saved) = {
+        let task = &s.tasks[&id];
+        let origin = task.origin.clone();
+        let background = task.background;
+        let has_kill = task.kill.is_some();
+        let mut err_msg = task
+            .stop_error
+            .map(str::to_owned)
+            .or_else(|| result.error.clone());
+        let mut status = task.reason.unwrap_or_else(|| {
+            if task.expired() {
+                "expired"
+            } else if err_msg.is_some() {
+                "failed"
+            } else {
+                "succeeded"
             }
-            err_msg = Some(format!(
-                "text output ({} bytes) exceeds 256 KiB limit; filter, slice, or summarize inside codemode before returning",
-                result.output.text_bytes()
-            ));
-            &[]
-        }
-    } else {
-        result.output.parts.as_slice()
-    };
-    let mut summary = json!({
-        "id": id.task_id(),
-        "status": status,
-        "duration_ms": duration_ms,
-    });
-    if let Some(e) = &err_msg {
-        summary["error"] = json!(e);
-    }
-    let materialized = if !parts_slice.is_empty()
-        && (task.background || original_pending || task.kill.is_some())
-    {
-        ledger::materialize(&tx, sid, parts_slice)
-    } else {
-        Ok(Value::Array(Vec::new()))
-    };
-    let parts = match materialized {
-        Ok(Value::Array(parts)) => parts,
-        Ok(_) => return Err(Error::internal("expected codemode result blocks")),
-        Err(e) if e.0.is_client_error() => {
-            if status == "succeeded" {
-                summary["status"] = json!("failed");
+        });
+        let duration_ms = task.created.elapsed().as_millis();
+        let truncated_parts;
+        let parts_slice = if err_msg.is_none() && result.output.text_bytes() > output::MAX_TEXT_BYTES
+        {
+            if background {
+                truncated_parts = result.output.with_truncated_text();
+                truncated_parts.as_slice()
+            } else {
+                if task.reason.is_none() {
+                    status = "failed";
+                }
+                err_msg = Some(format!(
+                    "text output ({} bytes) exceeds 256 KiB limit; filter, slice, or summarize inside codemode before returning",
+                    result.output.text_bytes()
+                ));
+                &[]
             }
-            summary["error"] = json!(e.1);
-            Vec::new()
-        }
-        Err(e) => return Err(e),
+        } else {
+            result.output.parts.as_slice()
+        };
+        s.transaction(|tx| {
+            // A hard pause can settle the original call while the VM is still being reclaimed.
+            let original_pending = !background && ledger::tool_id(tx, sid, id)?.is_none();
+            let mut summary = json!({
+                "id": id.task_id(),
+                "status": status,
+                "duration_ms": duration_ms,
+            });
+            if let Some(e) = &err_msg {
+                summary["error"] = json!(e);
+            }
+            let materialized = if !parts_slice.is_empty()
+                && (background || original_pending || has_kill)
+            {
+                ledger::materialize(tx, sid, parts_slice)
+            } else {
+                Ok(Value::Array(Vec::new()))
+            };
+            let parts = match materialized {
+                Ok(Value::Array(parts)) => parts,
+                Ok(_) => return Err(Error::internal("expected codemode result blocks")),
+                Err(e) if e.0.is_client_error() => {
+                    if status == "succeeded" {
+                        summary["status"] = json!("failed");
+                    }
+                    summary["error"] = json!(e.1);
+                    Vec::new()
+                }
+                Err(e) => return Err(e),
+            };
+            if summary["status"] == "succeeded"
+                && summary.get("error").is_none()
+                && parts.is_empty()
+            {
+                summary["hint"] = json!(
+                    "Script returned undefined with no console output; use return or console.log to emit a result."
+                );
+            }
+            let kill_reply =
+                has_kill.then(|| ledger::completed_status_view(id, &summary, &parts));
+            let mut saved = Vec::with_capacity(2);
+            let (content, text_output) = pack_output(summary, parts, original_pending);
+            let wire = text_output.as_ref().unwrap_or(&content);
+            ledger::invalidate(tx, sid, id)?;
+            if background {
+                let notify = !has_kill;
+                let completed = ledger::event(tx, sid, id, "completed", &content, notify)?;
+                saved.push((completed, notify));
+            } else if original_pending {
+                saved.push((origin.save(tx, wire, false)?, false));
+            }
+            Ok((kill_reply, saved))
+        })?
     };
-    if summary["status"] == "succeeded" && summary.get("error").is_none() && parts.is_empty() {
-        summary["hint"] = json!(
-            "Script returned undefined with no console output; use return or console.log to emit a result."
-        );
-    }
-    let kill_reply = task
-        .kill
-        .as_ref()
-        .map(|_| ledger::completed_status_view(id, &summary, &parts));
-    let mut saved = Vec::with_capacity(2);
-    let (content, text_output) = pack_output(summary, parts, original_pending);
-    let wire = text_output.as_ref().unwrap_or(&content);
-    ledger::invalidate(&tx, sid, id)?;
-    if task.background {
-        let notify = task.kill.is_none();
-        let completed = ledger::event(&tx, sid, id, "completed", &content, notify)?;
-        saved.push((completed, notify));
-    } else if original_pending {
-        saved.push((task.origin.save(&tx, wire, false)?, false));
-    }
-    tx.commit()?;
     let mut task = remove_task(s, id);
     s.wake_waiters(sid);
     task.delivered();

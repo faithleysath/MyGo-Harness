@@ -1,9 +1,8 @@
 use super::{Binding, client::StoredCredentials, decode, validate_endpoint};
-use crate::{App, Error, Result, id::McpServerId};
+use crate::{App, Error, Result, id::McpServerId, store::DbTx};
 use axum::http::StatusCode;
 use form_urlencoded::{Serializer, byte_serialize};
 use reqwest::{Client, Url, header::CONTENT_TYPE};
-use rusqlite::Connection;
 use std::time::Duration;
 
 struct Grant {
@@ -13,8 +12,8 @@ struct Grant {
 }
 
 // Keep decoding and network errors outside the transaction so neither can undo logout.
-fn take(conn: &Connection, id: McpServerId, expected: Option<&str>, timeout: Duration) -> Result<Grant> {
-    let (generation, grant) = conn.query_row(
+fn take(tx: &mut DbTx<'_>, id: McpServerId, expected: Option<&str>, timeout: Duration) -> Result<Grant> {
+    let (generation, grant) = tx.query_row(
         "SELECT generation,credentials,binding FROM mcp_servers
          LEFT JOIN mcp_oauth ON server_id=id WHERE id=? AND deleted=0",
         [id],
@@ -34,8 +33,8 @@ fn take(conn: &Connection, id: McpServerId, expected: Option<&str>, timeout: Dur
             "OAuth login changed while signing out; check the current login",
         ));
     }
-    conn.execute("DELETE FROM mcp_oauth WHERE server_id=?", [id])?;
-    super::storage::touch_shared_mcp_oauth(conn, id)?;
+    tx.execute("DELETE FROM mcp_oauth WHERE server_id=?", [id])?;
+    super::storage::touch_shared_mcp_oauth(tx, id)?;
     Ok(grant)
 }
 

@@ -25,20 +25,20 @@ pub(super) const AUTHORIZED_SQL: &str = "coalesce(credentials IS NOT NULL AND (
     (NOT rejected AND (json_extract(credentials,'$.token_response.expires_in') IS NULL OR
      json_extract(credentials,'$.token_received_at') + json_extract(credentials,'$.token_response.expires_in') > unixepoch()))),0)";
 
-pub(super) fn touch_shared_mcp_oauth(conn: &rusqlite::Connection, id: McpServerId) -> Result<()> {
-    let active_shared: bool = conn
+pub(super) fn touch_shared_mcp_oauth(tx: &mut crate::store::DbTx<'_>, id: McpServerId) -> Result<()> {
+    let active_shared: bool = tx
         .prepare_cached(
             "SELECT coalesce((SELECT shared=1 AND deleted=0 FROM mcp_servers WHERE id=?), 0)",
         )?
         .query_row([id], |r| r.get(0))?;
     if active_shared {
-        let ts = crate::cluster::ledger::tick_hlc(conn)?;
-        let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
-        conn.prepare_cached(
+        let ts = tx.tick_hlc()?;
+        let rev = crate::cluster::ledger::next_catalog_rev(tx)?;
+        tx.prepare_cached(
             "UPDATE mcp_servers SET oauth_epoch_ts=auth_config_ts, oauth_ts=?2, sync_rev=?3 WHERE id=?1",
         )?
         .execute(params![id, ts, rev])?;
-        crate::cluster::ledger::stage_catalog();
+        tx.stage_catalog();
     }
     Ok(())
 }
