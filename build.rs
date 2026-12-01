@@ -197,16 +197,18 @@ fn ensure_webui() {
 fn main() {
     ensure_webui();
     embed_codemode();
-    println!("cargo::rerun-if-env-changed=MYGO_RELEASE_REPO");
-    println!("cargo::rerun-if-env-changed=MYGO_RELEASE_API");
-    let repo = env::var("MYGO_RELEASE_REPO").unwrap_or_else(|_| "faithleysath/MyGo-Harness".into());
-    let api = env::var("MYGO_RELEASE_API")
-        .unwrap_or_else(|_| format!("https://api.github.com/repos/{repo}/releases"));
+    println!("cargo::rerun-if-env-changed=MYGO_RELEASE_SOURCE");
+    let source = env::var("MYGO_RELEASE_SOURCE")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "faithleysath/MyGo-Harness".into());
     assert!(
-        !api.chars().any(char::is_control),
-        "invalid MYGO_RELEASE_API"
+        !source
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\'),
+        "invalid MYGO_RELEASE_SOURCE"
     );
-    println!("cargo::rustc-env=MYGO_DEFAULT_RELEASE_API={api}");
+    println!("cargo::rustc-env=MYGO_DEFAULT_RELEASE_SOURCE={source}");
     println!(
         "cargo::rustc-env=MYGO_TARGET={}",
         env::var("TARGET").unwrap()

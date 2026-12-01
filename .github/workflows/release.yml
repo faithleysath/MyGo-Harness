@@ -143,7 +143,7 @@ jobs:
       - name: Build and pack release artifacts
         shell: bash
         env:
-          MYGO_RELEASE_REPO: ${{ github.repository }}
+          MYGO_RELEASE_SOURCE: ${{ github.repository }}
           MYGO_RELEASE_VERSION: ${{ steps.ver.outputs.tag }}
           MYGO_WEBUI_PREBUILT: "1"
           MYGO_CODEMODE_DIR: ${{ github.workspace }}/.prebuilt/codemode

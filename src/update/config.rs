@@ -46,7 +46,7 @@ pub fn release_source(value: &str) -> io::Result<Url> {
         )
     };
     let value = if value.is_empty() {
-        env!("MYGO_DEFAULT_RELEASE_API")
+        env!("MYGO_DEFAULT_RELEASE_SOURCE")
     } else {
         value
     };
