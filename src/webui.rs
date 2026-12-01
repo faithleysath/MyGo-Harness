@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use axum::{
     Router,
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -5,76 +7,101 @@ use axum::{
     routing::get,
 };
 
-static INDEX_HTML: &[u8] = include_bytes!("webui/index.html");
-static APP_JS_GZ: &[u8] = include_bytes!("webui/app.js.gz");
-static APP_CSS_GZ: &[u8] = include_bytes!("webui/app.css.gz");
-
-fn etag_for(bytes: &[u8]) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("\"{hash:016x}\"")
-}
-
-fn serve_asset(
-    headers: &HeaderMap,
+struct Asset {
     content_type: &'static str,
     gzipped: bool,
     body: &'static [u8],
-) -> Response {
-    let tag = etag_for(body);
-    if headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.split(',').any(|part| part.trim() == tag))
-    {
-        return (
-            StatusCode::NOT_MODIFIED,
-            [
-                (header::ETAG, HeaderValue::from_str(&tag).unwrap()),
-                (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
-            ],
-        )
-            .into_response();
-    }
-    let mut resp = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header(header::ETAG, tag);
-    if gzipped {
-        resp = resp
-            .header(header::CONTENT_ENCODING, "gzip")
-            .header(header::VARY, "Accept-Encoding");
-    }
-    resp.body(axum::body::Body::from(body)).unwrap()
+    hash: u64,
+    etag: OnceLock<(String, HeaderValue)>,
 }
+
+const fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+        i += 1;
+    }
+    hash
+}
+
+impl Asset {
+    const fn new(content_type: &'static str, gzipped: bool, body: &'static [u8]) -> Self {
+        Self {
+            content_type,
+            gzipped,
+            body,
+            hash: fnv1a_64(body),
+            etag: OnceLock::new(),
+        }
+    }
+
+    fn etag(&self) -> (&str, &HeaderValue) {
+        let (tag, value) = self.etag.get_or_init(|| {
+            let tag = format!("\"{:016x}\"", self.hash);
+            let value = HeaderValue::from_str(&tag).expect("hex ETag header");
+            (tag, value)
+        });
+        (tag.as_str(), value)
+    }
+
+    fn serve(&'static self, headers: &HeaderMap) -> Response {
+        let (tag, header_val) = self.etag();
+        if headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.split(',').any(|part| part.trim() == tag))
+        {
+            return (
+                StatusCode::NOT_MODIFIED,
+                [
+                    (header::ETAG, header_val.clone()),
+                    (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+                ],
+            )
+                .into_response();
+        }
+        let mut resp = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, self.content_type)
+            .header(header::CACHE_CONTROL, "no-cache")
+            .header(header::ETAG, header_val.clone());
+        if self.gzipped {
+            resp = resp.header(header::CONTENT_ENCODING, "gzip");
+        }
+        resp.body(axum::body::Body::from(self.body)).unwrap()
+    }
+}
+
+static INDEX_HTML: Asset = Asset::new(
+    "text/html; charset=utf-8",
+    false,
+    include_bytes!("webui/index.html"),
+);
+static APP_JS_GZ: Asset = Asset::new(
+    "application/javascript; charset=utf-8",
+    true,
+    include_bytes!("webui/app.js.gz"),
+);
+static APP_CSS_GZ: Asset = Asset::new(
+    "text/css; charset=utf-8",
+    true,
+    include_bytes!("webui/app.css.gz"),
+);
 
 pub fn routes() -> Router {
     Router::new()
         .route(
             "/",
-            get(|headers: HeaderMap| async move {
-                serve_asset(&headers, "text/html; charset=utf-8", false, INDEX_HTML)
-            }),
+            get(|headers: HeaderMap| async move { INDEX_HTML.serve(&headers) }),
         )
         .route(
             "/ui/app.js",
-            get(|headers: HeaderMap| async move {
-                serve_asset(
-                    &headers,
-                    "application/javascript; charset=utf-8",
-                    true,
-                    APP_JS_GZ,
-                )
-            }),
+            get(|headers: HeaderMap| async move { APP_JS_GZ.serve(&headers) }),
         )
         .route(
             "/ui/app.css",
-            get(|headers: HeaderMap| async move {
-                serve_asset(&headers, "text/css; charset=utf-8", true, APP_CSS_GZ)
-            }),
+            get(|headers: HeaderMap| async move { APP_CSS_GZ.serve(&headers) }),
         )
 }

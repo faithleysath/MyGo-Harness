@@ -25,6 +25,7 @@ use tokio::{
     net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
     sync::{Semaphore, oneshot},
 };
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use windows_sys::Win32::{
     Foundation::{
         ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_BUSY, ERROR_SUCCESS, INVALID_HANDLE_VALUE, LocalFree,
@@ -62,7 +63,7 @@ use crate::install::{self, Key, Scope, wide};
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "MyGo Harness";
 const SERVICE_ENV: &str = "MYGO_SERVICE_CHILD";
-const SCRIPT: &str = "service-start.vbs";
+const LEGACY_SCRIPT: &str = "service-start.vbs";
 const LOG: &str = "mygo.log";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -189,6 +190,8 @@ fn direct_parent_pid() -> io::Result<u32> {
 pub fn publish_runtime(
     listen: SocketAddr,
     token: Arc<str>,
+    stopping: CancellationToken,
+    workers: TaskTracker,
 ) -> io::Result<Option<oneshot::Receiver<()>>> {
     // Descendants inherit the environment; only the direct daemon launched by
     // `service start` may claim the service pipe.
@@ -217,10 +220,16 @@ pub fn publish_runtime(
         version: Some(crate::VERSION.to_owned()),
     });
     let limit = Arc::new(Semaphore::new(8));
-    tokio::spawn(async move {
+    let conn_workers = workers.clone();
+    workers.spawn(async move {
         let mut waiting = first;
         loop {
-            if let Err(error) = waiting.connect().await {
+            let connected = tokio::select! {
+                biased;
+                _ = stopping.cancelled() => break,
+                res = waiting.connect() => res,
+            };
+            if let Err(error) = connected {
                 tracing::error!(%error, "Windows service IPC failed");
                 break;
             }
@@ -237,7 +246,7 @@ pub fn publish_runtime(
             };
             let info = info.clone();
             let signal = signal.clone();
-            tokio::spawn(async move {
+            conn_workers.spawn(async move {
                 let _permit = permit;
                 let _ =
                     tokio::time::timeout(IPC_TIMEOUT, serve_connection(connection, info, signal))
@@ -495,20 +504,14 @@ pub fn data_dir(scope: Scope) -> io::Result<PathBuf> {
     install::local_data()
 }
 
-fn script_path(scope: Scope) -> io::Result<PathBuf> {
-    Ok(data_dir(scope)?.join(SCRIPT))
+fn legacy_script_path(scope: Scope) -> io::Result<PathBuf> {
+    Ok(data_dir(scope)?.join(LEGACY_SCRIPT))
 }
 fn run_command(scope: Scope) -> io::Result<OsString> {
-    let root = env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let executable = root.join(r"System32\wscript.exe");
-    let script = script_path(scope)?;
+    let binary = scope.binary()?;
     let mut command = OsString::from("\"");
-    command.push(executable);
-    command.push("\" //B //Nologo \"");
-    command.push(script);
-    command.push("\"");
+    command.push(binary);
+    command.push("\" service start");
     Ok(command)
 }
 
@@ -543,9 +546,7 @@ fn register(scope: Scope) -> io::Result<()> {
         ));
     }
     fs::create_dir_all(data_dir(scope)?)?;
-    // Resolve the executable relative to the script: user paths never become script source.
-    let contents = "Set f = CreateObject(\"Scripting.FileSystemObject\")\r\nSet s = CreateObject(\"WScript.Shell\")\r\nb = f.BuildPath(f.GetParentFolderName(WScript.ScriptFullName), \"bin\\mygo.exe\")\r\ns.Run Chr(34) & b & Chr(34) & \" service start\", 0, False\r\n";
-    fs::write(script_path(scope)?, contents)?;
+    let _ = fs::remove_file(legacy_script_path(scope)?);
     if !already_installed {
         Key::open(RUN_KEY, true, true)?.unwrap().set_string(
             RUN_VALUE,
@@ -670,13 +671,10 @@ fn unregister(scope: Scope) -> io::Result<()> {
             key.delete(RUN_VALUE)?;
         }
     }
-    match fs::remove_file(script_path(scope)?) {
+    match fs::remove_file(legacy_script_path(scope)?) {
         Ok(()) => (),
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
         Err(e) => return Err(e),
-    }
-    if !install::launcher_installed()? {
-        install::remove_binary(scope)?;
     }
     println!("uninstalled service");
     Ok(())
@@ -742,7 +740,7 @@ pub(crate) fn bootstrap_launcher(scope: Scope) -> io::Result<bool> {
     let registered = is_installed(scope)?;
     let launcher = install::launcher_installed()?;
     let binary = scope.binary()?.try_exists()?;
-    if launcher && binary && registered && script_path(scope)?.try_exists()? {
+    if launcher && binary && registered {
         return Ok(false);
     }
     if !launcher || !binary {
@@ -758,9 +756,12 @@ pub fn run(scope: Scope, action: Action) -> io::Result<ExitCode> {
     match action {
         Action::InstallBinary => {
             let _lock = install::service_lock(scope)?;
-            is_installed(scope)?;
             install::install_launcher_locked(scope)?;
-            register(scope)?;
+            if !is_installed(scope)? {
+                println!("run `mygo service install` to register automatic startup");
+            } else {
+                println!("run `mygo service restart` to use the new executable");
+            }
         }
         Action::Install => {
             let _lock = install::service_lock(scope)?;

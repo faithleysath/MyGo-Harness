@@ -115,10 +115,5 @@ impl Style {
             "--system",
             "Use the system installation (default: current user)",
         );
-        #[cfg(windows)]
-        self.row(
-            "--system",
-            "System scope is currently unavailable on Windows",
-        );
     }
 }

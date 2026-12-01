@@ -34,7 +34,10 @@ const ACTIONS: &[(&str, &str)] = &[
 
 fn service_help() {
     let s = Style::stdout();
+    #[cfg(unix)]
     s.usage("mygo service [--system] <ACTION> [OPTIONS]");
+    #[cfg(windows)]
+    s.usage("mygo service <ACTION> [OPTIONS]");
     println!("Manage the background service for the current user.");
     s.section("Actions:");
     for &(name, description) in ACTIONS {
@@ -46,13 +49,14 @@ fn service_help() {
 }
 
 pub fn parse(name: &str, args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
-    let mut args = args.peekable();
+    let mut args = crate::CliArgs::new(args);
     let mut scope = Scope::User;
     let service_action = if name == "service" {
+        #[cfg(unix)]
         if args.next_if(|arg| arg == "--system").is_some() {
             scope = Scope::System;
         }
-        match args.next() {
+        match args.next_raw() {
             None => {
                 service_help();
                 return Ok(Cli::Exit(ExitCode::SUCCESS));
@@ -77,12 +81,9 @@ pub fn parse(name: &str, args: impl Iterator<Item = OsString>) -> Result<Cli, St
     let mut lines = None;
     let mut follow = false;
     let mut help = false;
-    while let Some(arg) = args.next() {
-        let arg = arg.to_str().ok_or("unexpected non-UTF-8 argument")?;
-        let (flag, inline) = arg
-            .split_once('=')
-            .map_or((arg, None), |(k, v)| (k, Some(OsString::from(v))));
-        match flag {
+    while let Some((flag, inline)) = args.next_flag()? {
+        match flag.as_str() {
+            #[cfg(unix)]
             "--system" if inline.is_none() => {
                 if scope == Scope::System {
                     return Err("duplicate --system".into());
@@ -92,14 +93,14 @@ pub fn parse(name: &str, args: impl Iterator<Item = OsString>) -> Result<Cli, St
             "-h" | "--help" if inline.is_none() => help = true,
             "-f" | "--follow" if logs && inline.is_none() && !follow => follow = true,
             "-n" | "--lines" if logs && lines.is_none() => {
-                let value = crate::take_str_value(inline, &mut args, flag)?;
+                let value = args.take_str(inline, &flag)?;
                 lines = Some(
                     value
                         .parse()
                         .map_err(|_| "--lines requires a positive integer")?,
                 );
             }
-            _ => return Err(format!("unexpected argument {arg:?} for {usage}")),
+            _ => return Err(format!("unexpected argument {flag:?} for {usage}")),
         }
     }
     let action = match service_action.as_deref() {
@@ -130,7 +131,7 @@ pub fn parse(name: &str, args: impl Iterator<Item = OsString>) -> Result<Cli, St
         s.usage(&format!("{usage} [OPTIONS]"));
         let description = match &action {
             Action::InstallBinary => cfg_select! {
-                windows => { "Install the launcher and register the current user's background service." }
+                windows => { "Install the executable and launcher shortcuts for the current user." }
                 _ => { "Install the executable for the current user or system-wide." }
             },
             Action::Uninstall {

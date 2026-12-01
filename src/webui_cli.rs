@@ -35,34 +35,34 @@ fn help() {
     s.help_option();
 }
 
-pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
+pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
+    let mut args = crate::CliArgs::new(args);
     let mut options = Options {
         scope: Scope::User,
         no_open: false,
         #[cfg(unix)]
         socket: None,
     };
-    while let Some(arg) = args.next() {
-        let option = crate::split_long_eq(&arg)
-            .map_or((arg.to_str(), None), |(flag, v)| (Some(flag), Some(v)));
-        match option {
-            (Some("-h" | "--help"), None) => {
+    while let Some((flag, inline)) = args.next_flag()? {
+        match flag.as_str() {
+            "-h" | "--help" if inline.is_none() => {
                 help();
                 return Ok(Cli::Exit(ExitCode::SUCCESS));
             }
-            (Some("--system"), None) if options.scope == Scope::User => {
+            #[cfg(unix)]
+            "--system" if inline.is_none() && options.scope == Scope::User => {
                 options.scope = Scope::System
             }
-            (Some("--no-open"), None) if !options.no_open => options.no_open = true,
+            "--no-open" if inline.is_none() && !options.no_open => options.no_open = true,
             #[cfg(unix)]
-            (Some("--unix-socket"), inline) if options.socket.is_none() => {
-                let path = crate::take_os_value(inline, &mut args, "--unix-socket")?;
+            "--unix-socket" if options.socket.is_none() => {
+                let path = args.take_os(inline, "--unix-socket")?;
                 if path.is_empty() {
                     return Err("--unix-socket requires a path".into());
                 }
                 options.socket = Some(path.into());
             }
-            _ => return Err(format!("unexpected or duplicate option {arg:?} for webui")),
+            _ => return Err(format!("unexpected or duplicate option {flag:?} for webui")),
         }
     }
     #[cfg(unix)]

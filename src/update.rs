@@ -38,26 +38,22 @@ fn help() {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
+pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
+    let mut args = crate::CliArgs::new(args);
     let mut scope = Scope::User;
     let mut channel = None;
     let mut source = None;
-    while let Some(arg) = args.next() {
-        let arg = arg.to_str().ok_or("unexpected non-UTF-8 argument")?;
-        let (flag, inline) = arg
-            .split_once('=')
-            .map_or((arg, None), |(k, v)| (k, Some(v.into())));
-        match flag {
+    while let Some((flag, inline)) = args.next_flag()? {
+        match flag.as_str() {
             "-h" | "--help" if inline.is_none() => {
                 help();
                 return Ok(Cli::Exit(ExitCode::SUCCESS));
             }
+            #[cfg(unix)]
             "--system" if inline.is_none() && scope == Scope::User => scope = Scope::System,
-            "--source" if source.is_none() => {
-                source = Some(crate::take_str_value(inline, &mut args, flag)?)
-            }
+            "--source" if source.is_none() => source = Some(args.take_str(inline, &flag)?),
             "--channel" if channel.is_none() => {
-                let value = crate::take_str_value(inline, &mut args, flag)?;
+                let value = args.take_str(inline, &flag)?;
                 check_channel(&value).map_err(|e| e.to_string())?;
                 channel = Some(value);
             }
@@ -96,87 +92,17 @@ fn override_value(cli: Option<String>, name: &str) -> io::Result<Option<String>>
     }
 }
 
-async fn live_settings(
-    client: reqwest::ClientBuilder,
-    origin: String,
-    token: Option<String>,
-) -> io::Result<ReleaseSettings> {
-    let client = client
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(3))
-        .build()
-        .map_err(io::Error::other)?;
-    let mut request = client.get(format!("{origin}/settings/release"));
-    if let Some(token) = token {
-        request = request.bearer_auth(token);
-    }
-    let mut response = request
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(io::Error::other)?;
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(io::Error::other)? {
-        if chunk.len() > 16384 - body.len() {
-            return Err(io::Error::other("invalid local release settings response"));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&body).map_err(io::Error::other)
-}
-
-fn settings(
-    runtime: &tokio::runtime::Runtime,
-    scope: Scope,
-    managed: bool,
-) -> io::Result<ReleaseSettings> {
+fn settings(scope: Scope, managed: bool) -> io::Result<ReleaseSettings> {
     let service_db = service::data_dir(scope)?.join("mygo.sqlite3");
-    let from_service = managed || scope == Scope::System || service_db.try_exists()?;
-    let path = if from_service {
+    #[cfg(unix)]
+    let is_system = scope == Scope::System;
+    #[cfg(not(unix))]
+    let is_system = false;
+    let path = if managed || is_system || service_db.try_exists()? {
         service_db
     } else {
         PathBuf::from("mygo.sqlite3")
     };
-    #[cfg(unix)]
-    {
-        let socket = if from_service {
-            service::socket_path(scope)?
-        } else {
-            crate::socket::default_path()?
-        };
-        let online = if managed {
-            service::is_running(scope)?
-        } else {
-            socket.try_exists()?
-        };
-        if online {
-            let result = runtime.block_on(live_settings(
-                reqwest::Client::builder().unix_socket(socket),
-                "http://localhost".into(),
-                None,
-            ));
-            // An unmanaged daemon can leave its socket behind after a crash.
-            let stale = !managed
-                && result.as_ref().is_err_and(|err| {
-                    err.get_ref()
-                        .and_then(|e| e.downcast_ref::<reqwest::Error>())
-                        .is_some_and(reqwest::Error::is_connect)
-                });
-            if !stale {
-                return result;
-            }
-        }
-    }
-    #[cfg(windows)]
-    if managed && service::is_running(scope)? {
-        let info = service::runtime(scope)?;
-        return runtime.block_on(live_settings(
-            reqwest::Client::builder(),
-            format!("http://{}", info.listen),
-            Some(info.token),
-        ));
-    }
     if !path.try_exists()? {
         return Ok(ReleaseSettings {
             release_channel: "stable".into(),
@@ -188,6 +114,7 @@ fn settings(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(io::Error::other)?;
+    let _ = db.busy_timeout(Duration::from_secs(3));
     ReleaseSettings::read(&db)
         .map_err(|e| io::Error::other(format!("read local release settings: {e}")))
 }
@@ -300,9 +227,13 @@ pub fn run(scope: Scope, channel: Option<String>, source: Option<String>) -> io:
         format!("mygo-{target}{}", env::consts::EXE_SUFFIX)
     };
     let installed = scope.binary()?;
+    #[cfg(unix)]
+    let is_system = scope == Scope::System;
+    #[cfg(not(unix))]
+    let is_system = false;
     let dest = if installed.try_exists()? {
         installed
-    } else if scope == Scope::System {
+    } else if is_system {
         return Err(io::Error::other("system executable is not installed"));
     } else {
         env::current_exe()?
@@ -316,19 +247,19 @@ pub fn run(scope: Scope, channel: Option<String>, source: Option<String>) -> io:
     let current = installed_version(&dest)?;
     let channel = override_value(channel, "MYGO_RELEASE_CHANNEL")?;
     let source = override_value(source, "MYGO_RELEASE_SOURCE")?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
     let (channel, source) = match (channel, source) {
         (Some(channel), Some(source)) => (channel, source),
         (channel, source) => {
-            let config = settings(&runtime, scope, managed)?;
+            let config = settings(scope, managed)?;
             (
                 channel.unwrap_or(config.release_channel),
                 source.unwrap_or(config.release_source),
             )
         }
     };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
     check_channel(&channel)?;
     let sources = release_sources(&source)?;
     let downloaded = runtime.block_on(release::download(

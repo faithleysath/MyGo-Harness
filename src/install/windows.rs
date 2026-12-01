@@ -8,10 +8,8 @@ use std::{
         ffi::{OsStrExt, OsStringExt},
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     ptr::{null, null_mut},
     sync::OnceLock,
 };
@@ -20,7 +18,6 @@ use windows_sys::{
     Win32::{
         Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WAIT_ABANDONED, WAIT_OBJECT_0},
         Globalization::{CSTR_EQUAL, CompareStringOrdinal},
-        Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
         Storage::FileSystem::{
             DELETE, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
             FILE_DISPOSITION_INFO_EX, FileDispositionInfoEx, SetFileInformationByHandle,
@@ -35,10 +32,7 @@ use windows_sys::{
                 REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
                 RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
             },
-            Threading::{
-                CreateMutexW, GetCurrentProcess, OpenProcessToken, ReleaseMutex,
-                WaitForSingleObject,
-            },
+            Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
         },
         UI::{
             Shell::{FOLDERID_Desktop, FOLDERID_Programs, SHGetKnownFolderPath},
@@ -55,7 +49,6 @@ const LAUNCHER_VALUE: &str = "Launcher";
 const PATH_ADDED_VALUE: &str = "LauncherPathAdded";
 const ENV_KEY: &str = "Environment";
 const LINK_NAME: &str = "MyGo Harness.lnk";
-const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 // Keep a share-delete handle so an already running tray can reinstall itself
 // after its original executable path has been removed by another process.
@@ -64,50 +57,14 @@ static CURRENT_IMAGE: OnceLock<File> = OnceLock::new();
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
     User,
-    System,
 }
 
 impl Scope {
     pub fn check(self) -> io::Result<()> {
-        match self {
-            Self::User => Ok(()),
-            Self::System => {
-                let mut token = null_mut();
-                if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                let token = unsafe { OwnedHandle::from_raw_handle(token) };
-                let mut elevation = TOKEN_ELEVATION::default();
-                let mut length = 0;
-                if unsafe {
-                    GetTokenInformation(
-                        token.as_raw_handle(),
-                        TokenElevation,
-                        (&mut elevation as *mut TOKEN_ELEVATION).cast(),
-                        size_of::<TOKEN_ELEVATION>() as u32,
-                        &mut length,
-                    )
-                } == 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                if elevation.TokenIsElevated == 0 {
-                    Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "--system requires an elevated administrator; user installation is available without --system",
-                    ))
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "Windows system installation and SCM services are not supported in this version; omit --system for the user service",
-                    ))
-                }
-            }
-        }
+        Ok(())
     }
 
     pub fn binary(self) -> io::Result<PathBuf> {
-        self.check()?;
         Ok(local_data()?.join("bin").join("mygo.exe"))
     }
 }
@@ -721,57 +678,12 @@ pub(crate) fn remove_binary(scope: Scope) -> io::Result<()> {
         .tempfile_in(binary.parent().unwrap())?
         .into_temp_path();
     fs::remove_file(&tombstone)?;
-    let helper = tempfile::Builder::new()
-        .prefix("mygo-remove-")
-        .suffix(".vbs")
-        .tempfile()?;
-    let (mut file, path) = helper.keep().map_err(|e| e.error)?;
-    let script = b"On Error Resume Next\r\nSet f = CreateObject(\"Scripting.FileSystemObject\")\r\nDo While f.FileExists(WScript.Arguments(0))\r\n f.DeleteFile WScript.Arguments(0), True\r\n If f.FileExists(WScript.Arguments(0)) Then WScript.Sleep 1000\r\nLoop\r\nf.DeleteFile WScript.ScriptFullName, True\r\n";
-    if let Err(error) = file.write_all(script) {
-        let _ = fs::remove_file(&path);
-        return Err(error);
+    fs::rename(&binary, &tombstone)?;
+    // A regular delete may wait for open image handles on non-NTFS volumes; leaving
+    // the renamed tombstone clears the install path immediately and cleanup_old() reclaims it.
+    if fs::remove_file(&tombstone).is_err() {
+        tombstone.disable_cleanup(true);
     }
-    drop(file);
-    if let Err(error) = fs::rename(&binary, &tombstone) {
-        let _ = fs::remove_file(&path);
-        return Err(error);
-    }
-    // A regular delete may wait for open image handles, but this unique name
-    // leaves the installation path immediately available for reinstalling.
-    if fs::remove_file(&tombstone).is_ok() {
-        let _ = fs::remove_file(&path);
-        return Ok(());
-    }
-    let result = Command::new(
-        env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-            .join("System32\\wscript.exe"),
-    )
-    .creation_flags(CREATE_NO_WINDOW)
-    .args([
-        OsStr::new("//B"),
-        OsStr::new("//Nologo"),
-        path.as_os_str(),
-        tombstone.as_os_str(),
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .spawn();
-    if let Err(error) = result {
-        let _ = fs::remove_file(&path);
-        if let Err(rollback) = fs::rename(&tombstone, &binary) {
-            tombstone.disable_cleanup(true);
-            return Err(io::Error::other(format!(
-                "could not start removal helper: {error}; restore failed: {rollback}; executable remains at {}",
-                tombstone.display()
-            )));
-        }
-        return Err(error);
-    }
-    // The helper owns deletion of the renamed executable after all images close.
-    tombstone.disable_cleanup(true);
     Ok(())
 }
 

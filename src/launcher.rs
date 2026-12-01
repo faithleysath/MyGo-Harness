@@ -1,6 +1,6 @@
 use crate::{install, service, update};
 use std::{
-    io,
+    env, io,
     mem::size_of,
     os::windows::process::CommandExt,
     process::{Command, ExitCode, Stdio},
@@ -40,6 +40,7 @@ use windows_sys::Win32::{
 const CLASS: &str = "MyGOHarness.Launcher.Window";
 const MUTEX: &str = "Local\\MyGOHarness.Launcher";
 const UPDATE_MESSAGE: &str = "MyGOHarness.Launcher.BinaryUpdated";
+const RESTART_ENV: &str = "MYGO_LAUNCHER_RESTART";
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const WORK_MESSAGE: u32 = WM_APP + 2;
 const OPEN: usize = 1;
@@ -394,21 +395,23 @@ fn run_inner() -> io::Result<()> {
         };
         let tip = wide("MyGo Harness");
         icon_data.szTip[..tip.len()].copy_from_slice(&tip);
-        let mut state = Box::new(State {
+        let mut state = State {
             icon: icon_data,
             result: Arc::new(Mutex::new(None)),
             work: None,
             restart: false,
             exit_requested: false,
-        });
+        };
         if Shell_NotifyIconW(NIM_ADD, &state.icon) == 0 {
             DestroyWindow(hwnd);
             return Err(io::Error::other("Could not add the system tray icon."));
         }
-        message(
-            "MyGo Harness is running in the system tray. Right-click its icon to manage it.",
-            false,
-        );
+        if env::var_os(RESTART_ENV).is_none() {
+            message(
+                "MyGo Harness is running in the system tray. Right-click its icon to manage it.",
+                false,
+            );
+        }
         start_work(hwnd, &mut state, 0);
         let mut event = MSG::default();
         let loop_result = loop {
@@ -469,6 +472,7 @@ fn run_inner() -> io::Result<()> {
         loop_result?;
         if restart {
             Command::new(install::Scope::User.binary()?)
+                .env(RESTART_ENV, "1")
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()?;
         }

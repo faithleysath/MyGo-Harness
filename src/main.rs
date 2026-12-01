@@ -144,7 +144,7 @@ fn help() {
         #[cfg(windows)]
         s.row(
             "install",
-            "Install the launcher and register the user service",
+            "Install the executable and launcher shortcuts for the current user",
         );
         s.row(
             "uninstall",
@@ -257,30 +257,64 @@ fn starts_with_hyphen(value: &OsStr) -> bool {
     }
 }
 
-fn take_os_value(
-    inline: Option<OsString>,
-    args: &mut impl Iterator<Item = OsString>,
-    flag: &str,
-) -> std::result::Result<OsString, String> {
-    match inline {
-        Some(value) => Ok(value),
-        None => match args.next() {
-            Some(value) if !starts_with_hyphen(&value) => Ok(value),
-            _ => Err(format!(
-                "a value is required for '{flag}' but none was supplied"
-            )),
-        },
-    }
+pub(crate) struct CliArgs<I: Iterator<Item = OsString>> {
+    iter: std::iter::Peekable<I>,
 }
 
-fn take_str_value(
-    inline: Option<OsString>,
-    args: &mut impl Iterator<Item = OsString>,
-    flag: &str,
-) -> std::result::Result<String, String> {
-    take_os_value(inline, args, flag)?
-        .into_string()
-        .map_err(|_| format!("invalid UTF-8 value for '{flag}'"))
+impl<I: Iterator<Item = OsString>> CliArgs<I> {
+    pub(crate) fn new(iter: I) -> Self {
+        Self {
+            iter: iter.peekable(),
+        }
+    }
+
+    pub(crate) fn next_raw(&mut self) -> Option<OsString> {
+        self.iter.next()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn next_if(&mut self, pred: impl FnOnce(&OsString) -> bool) -> Option<OsString> {
+        self.iter.next_if(pred)
+    }
+
+    pub(crate) fn next_flag(&mut self) -> std::result::Result<Option<(String, Option<OsString>)>, String> {
+        let Some(arg) = self.iter.next() else {
+            return Ok(None);
+        };
+        match split_long_eq(&arg) {
+            Some((key, val)) => Ok(Some((key.to_owned(), Some(val)))),
+            None => match arg.into_string() {
+                Ok(s) => Ok(Some((s, None))),
+                Err(_) => Err("unexpected non-UTF-8 argument".into()),
+            },
+        }
+    }
+
+    pub(crate) fn take_os(
+        &mut self,
+        inline: Option<OsString>,
+        flag: &str,
+    ) -> std::result::Result<OsString, String> {
+        match inline {
+            Some(value) => Ok(value),
+            None => match self.iter.next() {
+                Some(value) if !starts_with_hyphen(&value) => Ok(value),
+                _ => Err(format!(
+                    "a value is required for '{flag}' but none was supplied"
+                )),
+            },
+        }
+    }
+
+    pub(crate) fn take_str(
+        &mut self,
+        inline: Option<OsString>,
+        flag: &str,
+    ) -> std::result::Result<String, String> {
+        self.take_os(inline, flag)?
+            .into_string()
+            .map_err(|_| format!("invalid UTF-8 value for '{flag}'"))
+    }
 }
 
 fn parse() -> std::result::Result<Cli, String> {
@@ -330,7 +364,8 @@ fn parse() -> std::result::Result<Cli, String> {
 }
 
 impl DaemonOptions {
-    fn parse(mut args: impl Iterator<Item = OsString>) -> std::result::Result<Cli, String> {
+    fn parse(args: impl Iterator<Item = OsString>) -> std::result::Result<Cli, String> {
+        let mut args = CliArgs::new(args);
         let mut foreground = false;
         let mut js_threads: Option<NonZeroUsize> = None;
         let mut listen: Option<SocketAddr> = None;
@@ -342,14 +377,7 @@ impl DaemonOptions {
         #[cfg(unix)]
         let mut no_unix_socket = false;
 
-        while let Some(arg) = args.next() {
-            let (flag, inline) = match split_long_eq(&arg) {
-                Some((key, val)) => (key.to_owned(), Some(val)),
-                None => match arg.into_string() {
-                    Ok(s) => (s, None),
-                    Err(_) => return Err("unexpected non-UTF-8 argument".into()),
-                },
-            };
+        while let Some((flag, inline)) = args.next_flag()? {
             match flag.as_str() {
                 "-h" | "--help" if inline.is_none() => {
                     daemon_help();
@@ -370,7 +398,7 @@ impl DaemonOptions {
                                 .into(),
                         );
                     }
-                    let val = take_str_value(inline, &mut args, "--js-threads")?;
+                    let val = args.take_str(inline, "--js-threads")?;
                     js_threads =
                         Some(val.parse::<NonZeroUsize>().map_err(|e| {
                             format!("invalid value '{val}' for '--js-threads': {e}")
@@ -383,7 +411,7 @@ impl DaemonOptions {
                                 .into(),
                         );
                     }
-                    let val = take_str_value(inline, &mut args, "--listen")?;
+                    let val = args.take_str(inline, "--listen")?;
                     listen = Some(
                         val.parse::<SocketAddr>()
                             .map_err(|e| format!("invalid value '{val}' for '--listen': {e}"))?,
@@ -395,7 +423,7 @@ impl DaemonOptions {
                             "the argument '--token <TOKEN>' cannot be used multiple times".into(),
                         );
                     }
-                    token = Some(take_str_value(inline, &mut args, "--token")?);
+                    token = Some(args.take_str(inline, "--token")?);
                 }
                 "--cluster-local" if inline.is_none() => {
                     if cluster_local {
@@ -412,7 +440,7 @@ impl DaemonOptions {
                                 .into(),
                         );
                     }
-                    let val = take_str_value(inline, &mut args, "--cluster-bind")?;
+                    let val = args.take_str(inline, "--cluster-bind")?;
                     cluster_bind = Some(val.parse::<SocketAddr>().map_err(|e| {
                         format!("invalid value '{val}' for '--cluster-bind': {e}")
                     })?);
@@ -431,11 +459,7 @@ impl DaemonOptions {
                                 .into(),
                         );
                     }
-                    unix_socket = Some(PathBuf::from(take_os_value(
-                        inline,
-                        &mut args,
-                        "--unix-socket",
-                    )?));
+                    unix_socket = Some(PathBuf::from(args.take_os(inline, "--unix-socket")?));
                 }
                 #[cfg(unix)]
                 "--no-unix-socket" if inline.is_none() => {
@@ -691,7 +715,12 @@ async fn serve(
     let signal = shutdown_signal()?;
     #[cfg(windows)]
     let signal = {
-        let service_stop = service::publish_runtime(listen, Arc::from(token.as_str()))?;
+        let service_stop = service::publish_runtime(
+            listen,
+            Arc::from(token.as_str()),
+            app.stopping.clone(),
+            app.workers.clone(),
+        )?;
         async move {
             match service_stop {
                 Some(stop) => stop.await.map_err(io::Error::other),

@@ -32,29 +32,31 @@ struct Asset {
     browser_download_url: String,
 }
 
+#[derive(Default)]
 struct Clients {
-    https: Client,
-    loopback: Client,
+    https: Option<Client>,
+    loopback: Option<Client>,
 }
 
 impl Clients {
-    fn new() -> io::Result<Self> {
-        Ok(Self {
-            https: make_client(false)?,
-            loopback: make_client(true)?,
-        })
+    fn client_for(&mut self, url: &Url) -> io::Result<&Client> {
+        let (slot, loopback) = if url.scheme() == "http" {
+            (&mut self.loopback, true)
+        } else {
+            (&mut self.https, false)
+        };
+        if slot.is_none() {
+            *slot = Some(make_client(loopback)?);
+        }
+        Ok(slot.as_ref().unwrap())
     }
 
-    async fn get(&self, mut url: Url, json: bool) -> io::Result<Response> {
+    async fn get(&mut self, mut url: Url, json: bool) -> io::Result<Response> {
         for redirects in 0..=10 {
             if !allowed_url(&url) {
                 return Err(invalid("unsafe update URL"));
             }
-            let client = if url.scheme() == "http" {
-                &self.loopback
-            } else {
-                &self.https
-            };
+            let client = self.client_for(&url)?;
             let mut request = client.get(url.clone());
             if json {
                 request = request.header(header::ACCEPT, "application/vnd.github+json");
@@ -289,11 +291,12 @@ pub(super) async fn download(
     asset: &str,
     directory: &Path,
 ) -> io::Result<Option<(String, tempfile::NamedTempFile)>> {
+    let mut clients = Clients::default();
     let mut last_err = None;
     for (idx, source) in sources.iter().enumerate() {
         let result = tokio::time::timeout(
             Duration::from_secs(900),
-            download_inner(source.clone(), channel, current, asset, directory),
+            download_inner(&mut clients, source.clone(), channel, current, asset, directory),
         )
         .await
         .map_err(|_| io::Error::new(ErrorKind::TimedOut, "update timed out"))
@@ -311,6 +314,7 @@ pub(super) async fn download(
 }
 
 async fn download_inner(
+    clients: &mut Clients,
     source: Url,
     channel: &str,
     current: &str,
@@ -327,7 +331,6 @@ async fn download_inner(
         return Err(invalid("invalid release asset name"));
     }
     let current = parse_version(current).ok_or_else(|| invalid("invalid current version"))?;
-    let clients = Clients::new()?;
     let mut url = page_url(&source, 1);
     let mut visited = HashSet::new();
     let mut pages = HashSet::new();

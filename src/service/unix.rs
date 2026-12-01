@@ -47,10 +47,6 @@ pub fn data_dir(scope: Scope) -> io::Result<PathBuf> {
     Ok(Service::new(scope)?.data)
 }
 
-pub fn socket_path(scope: Scope) -> io::Result<PathBuf> {
-    Ok(Service::new(scope)?.socket_path())
-}
-
 struct Service {
     scope: Scope,
     binary: PathBuf,
