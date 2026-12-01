@@ -23,17 +23,16 @@ use windows_sys::Win32::{
     },
     UI::{
         Shell::{
-            NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
-            Shell_NotifyIconW, ShellExecuteW,
+            NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
         },
         WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
             DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, LoadIconW,
             MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
             MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-            SW_SHOWNORMAL, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-            TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL,
-            WM_RBUTTONUP, WNDCLASSW,
+            SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+            TranslateMessage, WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP,
+            WNDCLASSW,
         },
     },
 };
@@ -106,30 +105,7 @@ fn service_action(action: service::Action) -> io::Result<()> {
 
 fn open_webui() -> io::Result<()> {
     let info = service::runtime(install::Scope::User)?;
-    let (address, token) = (info.listen, info.token);
-    if !address.ip().is_loopback() || token.is_empty() {
-        return Err(io::Error::other(
-            "The service did not provide a valid local address and token.",
-        ));
-    }
-    let token: String = form_urlencoded::byte_serialize(token.as_bytes()).collect();
-    let url = wide(&format!("http://{address}/#token={token}"));
-    let result = unsafe {
-        ShellExecuteW(
-            null_mut(),
-            wide("open").as_ptr(),
-            url.as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        )
-    } as isize;
-    if result <= 32 {
-        return Err(io::Error::other(format!(
-            "Could not open the browser (Windows error {result})."
-        )));
-    }
-    Ok(())
+    crate::webui_cli::WebLink::new(info.listen, &info.token)?.open()
 }
 
 fn perform(action: usize) -> WorkResult {

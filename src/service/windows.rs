@@ -423,7 +423,7 @@ async fn query(stop: bool, binary: PathBuf) -> io::Result<(RuntimeInfo, OwnedHan
         ));
     }
     let info: RuntimeInfo = serde_json::from_slice(&bytes)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid service runtime information"))?;
     if info.pid != pid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -787,15 +787,13 @@ pub fn run(scope: Scope, action: Action) -> io::Result<ExitCode> {
                 data_dir(scope)?.join(LOG).display()
             );
             if !is_installed(scope)? {
-                println!("State: not installed");
+                crate::Style::stdout().state("not installed");
                 return Ok(ExitCode::from(3));
             }
             match request(scope, false) {
                 Ok((info, _)) => {
-                    println!(
-                        "State: running\nPID: {}\nListen: http://{}",
-                        info.pid, info.listen
-                    );
+                    crate::Style::stdout().state("running");
+                    println!("PID: {}\nListen: http://{}", info.pid, info.listen);
                     if io::stdout().is_terminal() {
                         println!("Token: {}", info.token);
                     }
@@ -806,7 +804,7 @@ pub fn run(scope: Scope, action: Action) -> io::Result<ExitCode> {
                         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
                     ) =>
                 {
-                    println!("State: stopped");
+                    crate::Style::stdout().state("stopped");
                     return Ok(ExitCode::from(3));
                 }
                 Err(e) => return Err(e),

@@ -224,10 +224,10 @@ impl Service {
     }
     pub(super) fn status(&self) -> io::Result<ExitCode> {
         let Some(job) = self.job()? else {
-            println!("State: stopped");
+            crate::Style::stdout().state("stopped");
             return Ok(ExitCode::from(3));
         };
-        println!("State: {}", job.state);
+        crate::Style::stdout().state(&job.state);
         if let Some(pid) = job.pid {
             println!("PID: {pid}");
         }

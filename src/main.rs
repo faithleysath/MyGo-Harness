@@ -22,9 +22,12 @@ mod service;
 #[cfg(unix)]
 mod socket;
 mod store;
+mod style;
 mod tools;
 mod update;
 mod webui;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod webui_cli;
 
 use axum::{
     Json,
@@ -45,6 +48,7 @@ use std::{
     time::Duration,
 };
 use store::Db;
+use style::Style;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 pub const BIN_NAME: &str = "mygo";
@@ -111,42 +115,86 @@ struct App {
     workers: TaskTracker,
 }
 
-#[cfg(unix)]
-const HELP_SOCKET_OPTIONS: &str = concat!(
-    "  --unix-socket <PATH>  Local socket (no token). Defaults to ",
-    "mygo-<uid>/mygo.sock under the system temp directory\n",
-    "  --no-unix-socket      Disable the local Unix socket and serve only TCP\n",
-);
-#[cfg(not(unix))]
-const HELP_SOCKET_OPTIONS: &str = "";
-
-const HELP: &str = concat!(
-    "Usage: mygo <COMMAND> [OPTIONS]\n\nCommands:\n  daemon     Run the HTTP and SSE API\n",
-    cfg_select! {
-        any(target_os = "macos", target_os = "linux", windows) => {
-            "  update     Check for and install a verified release\n  install    Install the executable\n  uninstall  Unregister the service and remove the executable\n  service    Manage the system service\n"
-        }
-        _ => { "" }
-    },
-    "\n  -h, --help     Print help\n  -V, --version  Print version"
-);
+fn help() {
+    let s = Style::stdout();
+    println!("{} {VERSION}", s.heading("MyGo Harness"));
+    println!("A single-binary AI agent runtime with a built-in WebUI and P2P clustering.\n");
+    s.usage("mygo <COMMAND> [OPTIONS]");
+    s.section("Commands:");
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    {
+        s.row("webui", "Open the local WebUI and sign in automatically");
+        s.row(
+            "service",
+            "Manage the background service for the current user",
+        );
+    }
+    s.row(
+        "daemon",
+        "Start the agent daemon with WebUI, HTTP/SSE API and P2P clustering",
+    );
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    {
+        s.row("update", "Verify and install the latest release in place");
+        #[cfg(unix)]
+        s.row(
+            "install",
+            "Install the executable for the current user or system-wide",
+        );
+        #[cfg(windows)]
+        s.row(
+            "install",
+            "Install the launcher and register the user service",
+        );
+        s.row(
+            "uninstall",
+            "Stop and unregister the service and remove the executable, keeping data and logs",
+        );
+    }
+    s.section("Options:");
+    s.help_option();
+    s.row("-V, --version", "Print the version");
+    println!(
+        "\n{}",
+        s.dim("Run 'mygo <command> --help' for command options.")
+    );
+}
 
 fn daemon_help() {
-    print!(
-        "Usage: mygo daemon [OPTIONS]
-
-By default, start in the background and log to ./mygo.log.
-
-Options:
-  --foreground            Run attached to this terminal and log to stderr
-  --js-threads <COUNT>    JavaScript workers (default: up to four logical CPUs)
-  --listen <IP:PORT>      Bind this address once (0 selects a free port). Default: 127.0.0.1:{DEFAULT_PORT}, then the next free port ({DEFAULT_PORT_ATTEMPTS} attempts)
-  --token <TOKEN>         TCP Bearer token (default: generate and print once)
-  --cluster-local         Disable public relay and DNS discovery for local-only cluster mode
-  --cluster-bind <IP:PORT> Bind the iroh cluster endpoint to a specific UDP address
-{HELP_SOCKET_OPTIONS}  -h, --help              Print help
-"
+    let s = Style::stdout();
+    s.usage("mygo daemon [OPTIONS]");
+    println!("Start the agent daemon in the background and log to ./mygo.log.");
+    s.section("Options:");
+    s.row(
+        "--foreground",
+        "Stay attached to this terminal and log to stderr",
     );
+    s.row(
+        "--js-threads <COUNT>",
+        "JavaScript workers (default: up to four logical CPUs)",
+    );
+    s.row("--listen <IP:PORT>", &format!("Bind once at this address (0 picks a free port). Default: try {DEFAULT_PORT_ATTEMPTS} ports from 127.0.0.1:{DEFAULT_PORT}"));
+    s.row(
+        "--token <TOKEN>",
+        "TCP Bearer token (default: generate and show once on a terminal)",
+    );
+    s.row("--cluster-local", "Disable public relay and DNS discovery");
+    s.row(
+        "--cluster-bind <IP:PORT>",
+        "Bind the cluster endpoint to this UDP address",
+    );
+    #[cfg(unix)]
+    {
+        s.row(
+            "--unix-socket <PATH>",
+            "Local socket (default: mygo-<uid>/mygo.sock in the system temp directory)",
+        );
+        s.row(
+            "--no-unix-socket",
+            "Disable the local socket and serve only TCP",
+        );
+    }
+    s.help_option();
 }
 
 struct DaemonOptions {
@@ -166,6 +214,8 @@ enum Cli {
     Run(DaemonOptions),
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     Manage(install::Scope, service::Action),
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    Webui(webui_cli::Options),
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     Update(install::Scope, Option<String>, Option<String>),
     #[cfg(windows)]
@@ -239,7 +289,7 @@ fn parse() -> std::result::Result<Cli, String> {
         cfg_select! {
             windows => { return Ok(Cli::Launcher); }
             _ => {
-                println!("{HELP}");
+                help();
                 return Ok(Cli::Exit(ExitCode::SUCCESS));
             }
         }
@@ -252,7 +302,13 @@ fn parse() -> std::result::Result<Cli, String> {
             if command == "-V" || command == "--version" {
                 println!("{BIN_NAME} {VERSION}");
             } else {
-                println!("{HELP}");
+                help();
+            }
+        }
+        Some("webui") => {
+            cfg_select! {
+                any(target_os = "macos", target_os = "linux", windows) => { return webui_cli::parse(args); }
+                _ => { return Err("webui is not supported on this platform".into()); }
             }
         }
         Some("daemon") => return DaemonOptions::parse(args),
@@ -264,7 +320,11 @@ fn parse() -> std::result::Result<Cli, String> {
                 _ => { return Err(format!("{name} is not supported on this platform")); }
             }
         }
-        _ => return Err(format!("unknown command {command:?}")),
+        _ => {
+            return Err(format!(
+                "unknown command {command:?}\nRun 'mygo --help' to see available commands."
+            ));
+        }
     }
     Ok(Cli::Exit(ExitCode::SUCCESS))
 }
@@ -412,6 +472,12 @@ impl DaemonOptions {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn cli_error(err: io::Error) -> ExitCode {
+    eprintln!("{} {err}", Style::stderr().error("error:"));
+    ExitCode::FAILURE
+}
+
 fn main() -> ExitCode {
     let command = parse();
     #[cfg(windows)]
@@ -422,24 +488,15 @@ fn main() -> ExitCode {
         Ok(Cli::Run(options)) => options,
         Ok(Cli::Exit(code)) => return code,
         #[cfg(windows)]
-        Ok(Cli::Launcher) => {
-            return launcher::run().map_or_else(
-                |e| {
-                    eprintln!("error: {e}");
-                    ExitCode::FAILURE
-                },
-                |()| ExitCode::SUCCESS,
-            );
-        }
+        Ok(Cli::Launcher) => return launcher::run().map_or_else(cli_error, |()| ExitCode::SUCCESS),
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         Ok(Cli::Update(scope, channel, source)) => {
-            return update::run(scope, channel, source).map_or_else(
-                |e| {
-                    eprintln!("error: {e}");
-                    ExitCode::FAILURE
-                },
-                |_| ExitCode::SUCCESS,
-            );
+            return update::run(scope, channel, source)
+                .map_or_else(cli_error, |_| ExitCode::SUCCESS);
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        Ok(Cli::Webui(options)) => {
+            return options.run().map_or_else(cli_error, |()| ExitCode::SUCCESS);
         }
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         Ok(Cli::Manage(scope, action)) => {
@@ -450,16 +507,18 @@ fn main() -> ExitCode {
                     service::Action::Status | service::Action::Logs { .. }
                 );
             return service::run(scope, action).unwrap_or_else(|err| {
-                eprintln!("error: {err}");
                 #[cfg(unix)]
-                if system_query && err.kind() == io::ErrorKind::PermissionDenied {
-                    eprintln!("try this query with sudo");
+                let denied = err.kind() == io::ErrorKind::PermissionDenied;
+                let code = cli_error(err);
+                #[cfg(unix)]
+                if system_query && denied {
+                    eprintln!("{} try this query with sudo", Style::stderr().dim("note:"));
                 }
-                ExitCode::FAILURE
+                code
             });
         }
         Err(reason) => {
-            eprintln!("error: {reason}");
+            eprintln!("{} {reason}", Style::stderr().error("error:"));
             return ExitCode::from(2);
         }
     };

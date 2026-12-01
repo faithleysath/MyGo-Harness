@@ -1,5 +1,6 @@
 use rustix::{
-    fs::Mode,
+    fs::{AtFlags, FileType, Mode, statat, unlinkat},
+    net::{self, AddressFamily, SocketAddrUnix, SocketType},
     process::{geteuid, umask},
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -7,7 +8,7 @@ use std::io::{Read, Write};
 use std::{
     env, fs, io,
     net::SocketAddr,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -67,8 +68,12 @@ pub fn query_runtime(path: &Path) -> io::Result<Option<RuntimeInfo>> {
     if !(status.starts_with("HTTP/1.0 200") || status.starts_with("HTTP/1.1 200")) {
         return Ok(None);
     }
-    let info: RuntimeInfo = serde_json::from_slice(&buf[split + 4..])
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let info: RuntimeInfo = serde_json::from_slice(&buf[split + 4..]).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid daemon runtime information",
+        )
+    })?;
     Ok(Some(info))
 }
 
@@ -102,18 +107,127 @@ pub struct SocketFile {
     metadata: fs::Metadata,
 }
 
+fn lock_directory(path: &Path) -> io::Result<fs::File> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let dir = fs::File::open(parent)?;
+    dir.try_lock().map_err(|e| {
+        let err = io::Error::from(e);
+        io::Error::new(
+            err.kind(),
+            format!(
+                "lock socket directory {}: {err}; retry after the other operation completes",
+                parent.display()
+            ),
+        )
+    })?;
+    Ok(dir)
+}
+
+fn remove_socket(dir: &fs::File, path: &Path, expected: &fs::Metadata) -> io::Result<()> {
+    // Anchor inspection and unlink to the locked directory even if its path gets renamed.
+    // A sticky directory (e.g. /tmp) protects our entry from other unprivileged users.
+    let parent = dir.metadata()?;
+    let uid = geteuid().as_raw();
+    if (parent.uid() != uid && parent.uid() != 0)
+        || (parent.mode() & 0o022 != 0 && parent.mode() & 0o1000 == 0)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot safely remove a socket from this directory",
+        ));
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing socket name"))?;
+    let current = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(current.st_mode) != FileType::Socket
+        || current.st_uid != uid
+        || current.st_dev as u64 != expected.dev()
+        || current.st_ino as u64 != expected.ino()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "socket changed before removal",
+        ));
+    }
+    Ok(unlinkat(dir, name, AtFlags::empty())?)
+}
+
+fn clear_stale(path: &Path, dir: &fs::File) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    if !meta.file_type().is_socket() || meta.uid() != geteuid().as_raw() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "refusing to remove a non-socket or a socket owned by another user",
+        ));
+    }
+    let probe = net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+    rustix::io::ioctl_fionbio(&probe, true)?;
+    match net::connect(&probe, &SocketAddrUnix::new(path)?) {
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(rustix::io::Errno::CONNREFUSED) => (),
+        Ok(()) | Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INPROGRESS) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "another listener is using this socket; choose --unix-socket <PATH> or --no-unix-socket",
+            ));
+        }
+        Err(e) => {
+            return Err(io::Error::new(
+                io::Error::from(e).kind(),
+                format!("cannot safely probe socket: {e}"),
+            ));
+        }
+    }
+    match remove_socket(dir, path, &meta) {
+        Ok(()) => tracing::warn!(path = %path.display(), "removed stale Unix socket"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+fn private_bind(path: &Path) -> io::Result<UnixListener> {
+    // Darwin can bind through a dangling symlink without returning AddrInUse.
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to bind through a symlink",
+            ));
+        }
+        Ok(_) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    // Single-threaded startup. Restore the process mask before probing or returning an error.
+    let previous = umask(Mode::from_raw_mode(0o177));
+    let bound = UnixListener::bind(path);
+    umask(previous);
+    bound
+}
+
 impl SocketFile {
     pub fn bind(path: Option<&Path>) -> io::Result<(UnixListener, Self)> {
         let path = match path {
             Some(path) => path.to_path_buf(),
             None => default_path()?,
         };
-        // Bind during single-threaded startup so the socket is private from creation.
-        let previous = umask(Mode::from_raw_mode(0o177));
-        let bound = UnixListener::bind(&path);
-        umask(previous);
-        let listener =
-            bound.map_err(|e| io::Error::new(e.kind(), format!("bind {}: {e}", path.display())))?;
+        // Hold the same lock across bind/listen, stale probing, unlink and the single retry.
+        let dir = lock_directory(&path)?;
+        let listener = match private_bind(&path) {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                clear_stale(&path, &dir).and_then(|()| private_bind(&path))
+            }
+            result => result,
+        }
+        .map_err(|e| io::Error::new(e.kind(), format!("bind {}: {e}", path.display())))?;
         let metadata = fs::symlink_metadata(&path)?;
         Ok((listener, Self { path, metadata }))
     }
@@ -121,10 +235,9 @@ impl SocketFile {
 
 impl Drop for SocketFile {
     fn drop(&mut self) {
-        if let Ok(current) = fs::symlink_metadata(&self.path)
-            && current.dev() == self.metadata.dev()
-            && current.ino() == self.metadata.ino()
-            && let Err(error) = fs::remove_file(&self.path)
+        if let Err(error) = lock_directory(&self.path)
+            .and_then(|dir| remove_socket(&dir, &self.path, &self.metadata))
+            && error.kind() != io::ErrorKind::NotFound
         {
             tracing::warn!(path = %self.path.display(), %error, "could not remove Unix socket");
         }

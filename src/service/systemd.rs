@@ -150,7 +150,8 @@ WantedBy={wanted}
                 .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"no")
             {
                 println!(
-                    "note: user lingering is disabled. For startup before login, run `sudo loginctl enable-linger {uid}`"
+                    "{} user lingering is disabled. For startup before login, run `sudo loginctl enable-linger {uid}`",
+                    crate::Style::stdout().dim("note:")
                 );
             }
         }
@@ -171,10 +172,11 @@ WantedBy={wanted}
         self.systemctl(&["stop", UNIT])
     }
     pub(super) fn status(&self) -> io::Result<ExitCode> {
-        terminal(
-            self.command("systemctl")
-                .args(["status", "--no-pager", UNIT]),
-        )
+        let mut cmd = self.command("systemctl");
+        if !crate::Style::stdout().enabled() {
+            cmd.env("SYSTEMD_COLORS", "0");
+        }
+        terminal(cmd.args(["status", "--no-pager", UNIT]))
     }
     pub(super) fn log_source(&self) -> String {
         let scope = if self.scope == Scope::User {

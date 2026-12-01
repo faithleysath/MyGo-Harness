@@ -19,11 +19,23 @@ use std::{
 };
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-const HELP: &str =
-    "Usage: mygo update [--system] [--channel <stable|prerelease>] [--source <URL_OR_REPO>]
-
-Check for a verified release and restart the service if it is running.
-Options override MYGO_RELEASE_CHANNEL / MYGO_RELEASE_SOURCE and local settings.";
+fn help() {
+    let s = crate::style::Style::stdout();
+    s.usage("mygo update [OPTIONS]");
+    println!("Verify the latest release, replace the executable and restart a running service.");
+    s.section("Options:");
+    s.scope_option();
+    s.row("--channel <CHANNEL>", "Select stable or prerelease builds");
+    s.row(
+        "--source <URL_OR_REPO>",
+        "Set the release source or comma-separated fallback sources",
+    );
+    s.help_option();
+    println!(
+        "\n{}",
+        s.dim("Options override MYGO_RELEASE_CHANNEL, MYGO_RELEASE_SOURCE and local settings.")
+    );
+}
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
@@ -37,7 +49,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
             .map_or((arg, None), |(k, v)| (k, Some(v.into())));
         match flag {
             "-h" | "--help" if inline.is_none() => {
-                println!("{HELP}");
+                help();
                 return Ok(Cli::Exit(ExitCode::SUCCESS));
             }
             "--system" if inline.is_none() && scope == Scope::User => scope = Scope::System,
@@ -327,7 +339,7 @@ pub fn run(scope: Scope, channel: Option<String>, source: Option<String>) -> io:
         dir,
     ))?;
     let Some((version, file)) = downloaded else {
-        println!("mygo {current} is up to date");
+        println!("mygo {current} {}", crate::Style::stdout().good("is up to date"));
         return Ok(false);
     };
     if installed_version(&dest)? != current {
@@ -361,7 +373,7 @@ pub fn run(scope: Scope, channel: Option<String>, source: Option<String>) -> io:
         crate::install::replace_binary(&temp, &dest)?;
         crate::launcher::notify_updated();
     }
-    println!("updated mygo {current} to {version} at {}", dest.display());
+    println!("{} mygo {current} to {version} at {}", crate::Style::stdout().good("updated"), dest.display());
     if restart {
         service::run(scope, service::Action::Restart)
             .and_then(|code| {
@@ -383,7 +395,7 @@ pub fn run(scope: Scope, channel: Option<String>, source: Option<String>) -> io:
                     "mygo {version} installed, service restart failed: {e}"
                 ))
             })?;
-        println!("restarted service");
+        println!("{}", crate::Style::stdout().good("restarted service"));
     }
     Ok(true)
 }

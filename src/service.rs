@@ -8,7 +8,7 @@ pub use unix::*;
 #[cfg(windows)]
 pub use windows::*;
 
-use crate::{Cli, install::Scope};
+use crate::{Cli, install::Scope, style::Style};
 use std::{ffi::OsString, num::NonZeroUsize, process::ExitCode};
 
 pub enum Action {
@@ -22,18 +22,28 @@ pub enum Action {
     Uninstall { remove_binary: bool },
 }
 
-const SERVICE_HELP: &str = "Usage: mygo service [--system] <ACTION> [OPTIONS]
+const ACTIONS: &[(&str, &str)] = &[
+    ("install", "Register the service for automatic startup"),
+    ("start", "Start the registered service"),
+    ("stop", "Stop the background service"),
+    ("status", "Show service state, paths and connection details"),
+    ("restart", "Reload the definition and restart the service"),
+    ("logs", "Show recent service logs"),
+    ("uninstall", "Stop the service and remove its definition"),
+];
 
-  install    Register automatic startup
-  start      Start the service
-  stop       Stop the service
-  status     Show service state, paths, TCP address, and Bearer token
-  restart    Reload the definition and restart
-  logs       Show recent log lines
-  uninstall  Remove the service definition
-
-  --system   Manage the system service (default: current user)
-  -h, --help Print help";
+fn service_help() {
+    let s = Style::stdout();
+    s.usage("mygo service [--system] <ACTION> [OPTIONS]");
+    println!("Manage the background service for the current user.");
+    s.section("Actions:");
+    for &(name, description) in ACTIONS {
+        s.row(name, description);
+    }
+    s.section("Options:");
+    s.scope_option();
+    s.help_option();
+}
 
 pub fn parse(name: &str, args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
     let mut args = args.peekable();
@@ -44,11 +54,11 @@ pub fn parse(name: &str, args: impl Iterator<Item = OsString>) -> Result<Cli, St
         }
         match args.next() {
             None => {
-                println!("{SERVICE_HELP}");
+                service_help();
                 return Ok(Cli::Exit(ExitCode::SUCCESS));
             }
             Some(arg) if arg == "-h" || arg == "--help" => {
-                println!("{SERVICE_HELP}");
+                service_help();
                 return Ok(Cli::Exit(ExitCode::SUCCESS));
             }
             Some(arg) => Some(
@@ -109,22 +119,44 @@ pub fn parse(name: &str, args: impl Iterator<Item = OsString>) -> Result<Cli, St
             lines: lines.unwrap_or(NonZeroUsize::new(50).unwrap()),
             follow,
         },
-        Some(other) => return Err(format!("unknown service action {other:?}")),
+        Some(other) => {
+            return Err(format!(
+                "unknown service action {other:?}\nRun 'mygo service --help' to see available actions."
+            ));
+        }
     };
     if help {
+        let s = Style::stdout();
+        s.usage(&format!("{usage} [OPTIONS]"));
+        let description = match &action {
+            Action::InstallBinary => cfg_select! {
+                windows => { "Install the launcher and register the current user's background service." }
+                _ => { "Install the executable for the current user or system-wide." }
+            },
+            Action::Uninstall {
+                remove_binary: true,
+            } => {
+                "Stop and unregister the service, then remove the executable. Data and logs are kept."
+            }
+            _ => {
+                ACTIONS
+                    .iter()
+                    .find(|(name, _)| Some(*name) == service_action.as_deref())
+                    .unwrap()
+                    .1
+            }
+        };
+        println!("{description}");
+        s.section("Options:");
+        s.scope_option();
         if logs {
-            println!(
-                "Usage: {usage} [--system] [-f|--follow] [-n|--lines <COUNT>]\n\nShow the last COUNT lines (default: 50). Use --follow to stream new entries."
+            s.row(
+                "-n, --lines <COUNT>",
+                "Number of recent lines to show (default: 50)",
             );
-        } else if name == "uninstall" {
-            println!(
-                "Usage: {usage} [--system]\n\nStop and unregister the service, then remove the executable. Data and logs are kept.\nDefaults to the current user. Pass --system for system scope."
-            );
-        } else {
-            println!(
-                "Usage: {usage} [--system]\n\nDefaults to the current user. Pass --system for system scope."
-            );
+            s.row("-f, --follow", "Stream new log entries as they arrive");
         }
+        s.help_option();
         return Ok(Cli::Exit(ExitCode::SUCCESS));
     }
     Ok(Cli::Manage(scope, action))

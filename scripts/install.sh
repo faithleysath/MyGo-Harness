@@ -304,30 +304,21 @@ main() {
     esac
     chmod 755 "$bin_file"
 
-    scope_flag=""
+    set --
     install_dir="${HOME}/.local/bin"
+    scope_suffix=""
     if [ "${MYGO_SYSTEM:-0}" = "1" ]; then
-        scope_flag="--system"
+        set -- --system
+        scope_suffix=" --system"
         install_dir="/usr/local/bin"
     fi
 
-    if [ -n "$scope_flag" ]; then
-        "$bin_file" install "$scope_flag"
-    else
-        "$bin_file" install
-    fi
-
+    "$bin_file" install "$@"
     installed_bin="$install_dir/mygo"
     if [ "${MYGO_NO_START:-0}" != "1" ]; then
-        if [ -n "$scope_flag" ]; then
-            "$installed_bin" service "$scope_flag" install
-            "$installed_bin" service "$scope_flag" start
-            "$installed_bin" service "$scope_flag" status || true
-        else
-            "$installed_bin" service install
-            "$installed_bin" service start
-            "$installed_bin" service status || true
-        fi
+        "$installed_bin" service "$@" install
+        "$installed_bin" service "$@" restart
+        "$installed_bin" service "$@" status || true
     fi
 
     case ":${PATH:-}:" in
@@ -342,9 +333,17 @@ main() {
     say ""
     say "MyGo Harness $tag installed successfully."
     say "Next steps:"
-    say "  mygo service status   # view WebUI address and Bearer token"
-    say "  mygo update           # update directly without re-running this script"
-    say "  mygo uninstall        # remove the service and executable"
+    if [ "${MYGO_NO_START:-0}" = "1" ]; then
+        say "  mygo service install$scope_suffix && mygo service start$scope_suffix"
+    fi
+    if [ -n "$scope_suffix" ]; then
+        say "  sudo mygo webui --system --no-open   # show a sign-in link for your browser"
+    else
+        say "  mygo webui            # open the WebUI and sign in automatically"
+    fi
+    say "  mygo service status$scope_suffix   # view service and connection details"
+    say "  mygo update$scope_suffix           # verify and install the latest release"
+    say "  mygo uninstall$scope_suffix        # remove the service and executable"
 }
 
 main "$@"

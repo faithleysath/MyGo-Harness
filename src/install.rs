@@ -141,7 +141,11 @@ pub fn copy_binary(scope: Scope, flags: RenameFlags) -> io::Result<()> {
     if scope == Scope::User
         && !env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| p == bin_dir)
     {
-        println!("note: add {} to PATH", bin_dir.display());
+        println!(
+            "{} add {} to PATH",
+            crate::Style::stdout().dim("note:"),
+            bin_dir.display()
+        );
     }
     if service::is_installed(scope)? {
         println!(

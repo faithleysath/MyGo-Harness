@@ -102,6 +102,64 @@ fn query_service_runtime(path: &Path, pid: u32) -> io::Result<Option<crate::sock
     Ok(None)
 }
 
+pub(crate) fn webui_runtime(scope: Scope) -> io::Result<crate::socket::RuntimeInfo> {
+    let service = Service::new(scope)?;
+    let installed = service.config.try_exists()?;
+    if installed && let Some(pid) = service.running_pid()? {
+        let path = service.socket_path();
+        let info = query_service_runtime(&path, pid).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "query running service at {}: {e}. Check '{}'",
+                    path.display(),
+                    scope.command("service status")
+                ),
+            )
+        })?;
+        return info.ok_or_else(|| {
+            io::Error::other(format!(
+                "running service did not return matching runtime information. Check '{}'",
+                scope.command("service status")
+            ))
+        });
+    }
+    if scope == Scope::User {
+        match crate::socket::query_runtime(&crate::socket::default_path()?) {
+            Ok(Some(info)) => return Ok(info),
+            Ok(None) => {
+                return Err(io::Error::other(
+                    "daemon did not provide runtime information",
+                ));
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                ()
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let start = scope.command("service start");
+    let message = if installed {
+        format!("service is stopped. Run '{start}'")
+    } else {
+        let standalone = if scope == Scope::User {
+            " or 'mygo daemon'"
+        } else {
+            ""
+        };
+        format!(
+            "service is not installed. Run '{} && {start}'{standalone}",
+            scope.command("service install")
+        )
+    };
+    Err(io::Error::new(io::ErrorKind::NotFound, message))
+}
+
 fn terminal(command: &mut Command) -> io::Result<ExitCode> {
     let status = command
         .status()
@@ -158,7 +216,8 @@ impl Service {
             Err(e) => format!("could not run --version: {e}"),
         };
         eprintln!(
-            "warning: keeping installed executable {path} ({reason}). To replace it, run `{reinstall}`"
+            "{} keeping installed executable {path} ({reason}). To replace it, run `{reinstall}`",
+            crate::Style::stderr().warning("warning:")
         );
         Ok(())
     }
@@ -220,7 +279,13 @@ pub fn run(scope: Scope, action: Action) -> io::Result<ExitCode> {
             if let Ok(Some(pid)) = svc.running_pid() {
                 match query_service_runtime(&svc.socket_path(), pid) {
                     Ok(Some(info)) => {
-                        println!("Listen: http://{}\nToken: {}", info.listen, info.token);
+                        use std::io::IsTerminal;
+                        let token = if io::stdout().is_terminal() {
+                            &info.token
+                        } else {
+                            "[hidden]"
+                        };
+                        println!("Listen: http://{}\nToken: {token}", info.listen);
                     }
                     Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                         println!("Listen: permission denied (try with sudo)");

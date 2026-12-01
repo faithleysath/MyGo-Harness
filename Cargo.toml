@@ -40,7 +40,7 @@ semver = "1.0.28"
 semver = "1.0.28"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1", features = ["fs", "net", "process"] }
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 native-tls = { version = "0.2.18", features = ["alpn"] }
