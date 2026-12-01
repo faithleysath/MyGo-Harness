@@ -128,7 +128,12 @@ impl Page {
             {
                 return Ok(());
             }
-            if kind == "assistant_message" && src.id.is_none() {
+            if kind == "assistant_message"
+                && (matches!(
+                    src.protocol.as_deref(),
+                    Some("openai-chat" | "anthropic-messages")
+                ) || src.id.is_none())
+            {
                 let payload: Value = row.get(2)?;
                 self.json
                     .extend_from_slice(br#",{"role":"assistant","content":""#);
@@ -150,9 +155,9 @@ impl Page {
     }
 }
 
-// The ledger publishes call A, result A, call B, result B. Both Messages APIs
-// require all sibling calls in one assistant message, followed by all results.
-// Replay the result range by position instead of retaining any payloads or images.
+// Both Messages APIs require all sibling calls in one assistant message, followed by all
+// results. publish_tools emits [calls..., results...], and Pass::Calls also keeps legacy
+// interleaved rows sharing a non-null llm_call_id grouped in one turn without retaining payloads.
 enum Pass {
     Items,
     Calls {
@@ -253,11 +258,15 @@ impl History {
                     first_result,
                     outstanding,
                 } => {
-                    // Forks clear llm_call_id. Non-tool rows still separate their tool groups.
+                    // Forks clear llm_call_id. Once results start, only calls sharing a non-null
+                    // llm_call_id belong to the same interleaved turn; any other function_call
+                    // starts a new sequential turn.
                     if kind == "function_call_output" {
                         first_result.get_or_insert(pos);
                         *outstanding -= 1;
-                    } else if kind == "function_call" && *id == call {
+                    } else if kind == "function_call"
+                        && (first_result.is_none() || (id.is_some() && *id == call))
+                    {
                         *outstanding += 1;
                         self.messages.item(page, conn, kind, &row.get(2)?, call)?;
                     } else {
@@ -333,16 +342,6 @@ impl History {
             }
         }
     }
-}
-
-pub(crate) async fn model_input(
-    db: Db,
-    sid: SessionId,
-    end: i64,
-    head: Option<ContextNodeId>,
-    prefix: Vec<u8>,
-) -> Result<reqwest::Body> {
-    messages_input(db, sid, end, head, prefix, Protocol::OpenaiResponses).await
 }
 
 pub(crate) async fn messages_input(

@@ -1233,6 +1233,8 @@ pub fn publish_tools(
                 .optional()?)
         }
     };
+    let mut calls = Vec::new();
+    let mut results = Vec::new();
     while let Some((id, call, output)) = next_row(tx.conn, after)? {
         after = Some(id);
         let result = match output {
@@ -1245,12 +1247,14 @@ pub fn publish_tools(
             }
             None => return Err(Error::internal("missing tool result")),
         };
-        to_append.push(id);
-        to_append.push(result);
+        calls.push(id);
+        results.push(result);
     }
-    if to_append.is_empty() {
+    if calls.is_empty() {
         return Ok((recovered, cur_head));
     }
+    to_append.extend(calls);
+    to_append.extend(results);
     let created = append_context_items_at(tx, sid, &to_append, expected_head, None)?;
     Ok((recovered, created.last().copied().or(cur_head)))
 }

@@ -1,7 +1,7 @@
 mod messages;
 mod parts;
 mod wire;
-pub(crate) use wire::{messages_input, model_input};
+pub(crate) use wire::messages_input;
 
 use axum::{
     Json, Router,
@@ -489,23 +489,6 @@ pub fn check_parts(conn: &Connection, content: &Value, modalities: &Value) -> Re
             Some("input_text" | "output_text" | "refusal" | "reasoning_text" | "summary_text") => {
                 require(modalities, "text")
             }
-            Some("input_image" | "output_image") => require(modalities, "image"),
-            Some("input_audio" | "output_audio") => require(modalities, "audio"),
-            Some("input_file") => {
-                let family = part["file_data"]
-                    .as_str()
-                    .and_then(|url| url.strip_prefix("data:"))
-                    .and_then(|data| data.split_once('/'))
-                    .map(|(family, _)| family);
-                match family {
-                    Some(kind @ ("audio" | "video" | "image" | "text")) => {
-                        require(modalities, kind)
-                    }
-                    _ => Err(Error::bad(
-                        "cannot determine input_file modality from its media type",
-                    )),
-                }
-            }
             _ => ContentBlock::parse(part)
                 .and_then(|block| require(modalities, block.modality(conn)?)),
         };
@@ -576,22 +559,43 @@ pub fn check_session(conn: &Connection, sid: SessionId, modalities: &Value) -> R
 }
 
 fn check_session_after(conn: &Connection, sid: SessionId, modalities: &Value, position: i64) -> Result<()> {
-    // Match context order first, then the tool results publish_tools will append in
-    // call order, and finally the unwithdrawn queue take_pending will append by id.
+    let active_head: Option<crate::id::ContextNodeId> = conn
+        .prepare_cached("SELECT active_head FROM sessions WHERE id=? AND deleted=0")?
+        .query_row([sid], |r| r.get(0))
+        .optional()?
+        .flatten();
+    // Match context order first, then the tool results publish_tools will append for the
+    // active branch, and finally the unwithdrawn queue take_pending will append by id.
     let queries = [
         "SELECT i.id,i.kind,i.payload FROM active_context c JOIN items i ON i.id=c.item_id
-         WHERE c.session_id=?1 AND c.position>?2 AND i.kind IN ('user_message','codemode_event','assistant_message','reasoning','function_call_output','image_generation_call')
+         WHERE c.session_id=?1 AND c.position>?2 AND i.kind IN ('user_message','codemode_event','assistant_message','reasoning','function_call_output')
          ORDER BY c.position",
         "SELECT r.id,r.kind,r.payload FROM items c JOIN items r ON r.session_id=c.session_id AND r.target_id=c.id AND r.kind='function_call_output'
-         WHERE c.session_id=? AND c.kind='function_call'
+         WHERE c.session_id=?1 AND c.kind='function_call'
            AND NOT EXISTS (SELECT 1 FROM context_nodes n WHERE n.session_id=?1 AND n.item_id=c.id)
+           AND EXISTS(
+             SELECT 1 FROM llm_calls lc
+             WHERE lc.id = c.llm_call_id
+               AND (
+                 lc.input_head IS ?2
+                 OR (?2 IS NOT NULL AND EXISTS(
+                     SELECT 1 FROM active_context ac
+                     JOIN items ai ON ai.id = ac.item_id
+                     WHERE ac.session_id = ?1 AND ac.node_id = ?2 AND ai.llm_call_id = lc.id
+                 ))
+               )
+           )
          ORDER BY c.id",
         "SELECT i.id,i.kind,i.payload FROM pending_inputs p JOIN items i ON i.id=p.item_id
-         WHERE p.session_id=? ORDER BY p.item_id",
+         WHERE p.session_id=?1 ORDER BY p.item_id",
     ];
     for (index, query) in queries.into_iter().enumerate() {
         let mut stmt = conn.prepare_cached(query)?;
-        let mut rows = if index == 0 { stmt.query((sid, position))? } else { stmt.query([sid])? };
+        let mut rows = match index {
+            0 => stmt.query((sid, position))?,
+            1 => stmt.query(rusqlite::params![sid, active_head])?,
+            _ => stmt.query([sid])?,
+        };
         while let Some(row) = rows.next()? {
             let id: crate::id::ItemId = row.get(0)?;
             let kind: String = row.get(1)?;
@@ -606,9 +610,6 @@ fn check_session_after(conn: &Connection, sid: SessionId, modalities: &Value, po
                     .filter_map(|key| payload.get(*key))
                     .filter(|v| !v.is_null())
                     .try_for_each(|parts| check_parts(conn, parts, modalities)),
-                "image_generation_call" if payload["result"].is_string() => {
-                    require(modalities, "image")
-                }
                 _ => Ok(()),
             };
             if let Err(err) = checked {

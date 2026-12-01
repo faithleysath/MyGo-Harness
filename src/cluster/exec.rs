@@ -2281,7 +2281,7 @@ impl ExecPlane {
     }
 
     pub async fn get_task(&self, sid: SessionId, tid: String) -> Result<Value> {
-        let id = crate::tools::task_id(&tid).map_err(Error::bad)?;
+        let id = crate::id::ItemId::from_task_id(&tid).map_err(Error::bad)?;
         if self.presence.local_owner(sid).is_none()
             && let Some(peer_id) = self.remote_runner_id(sid)
         {
@@ -2320,7 +2320,7 @@ impl ExecPlane {
     }
 
     pub async fn kill_task(&self, sid: SessionId, tid: String) -> Result<Value> {
-        let id = crate::tools::task_id(&tid).map_err(Error::bad)?;
+        let id = crate::id::ItemId::from_task_id(&tid).map_err(Error::bad)?;
         if self.presence.local_owner(sid).is_none()
             && let Some(peer_id) = self.remote_runner_id(sid)
         {
@@ -2859,7 +2859,7 @@ impl ExecServer {
                 session_id,
                 task_id,
             } => {
-                let resp = match crate::tools::task_id(&task_id).map_err(Error::bad) {
+                let resp = match crate::id::ItemId::from_task_id(&task_id).map_err(Error::bad) {
                     Err(e) => Self::to_wire_err(e),
                     Ok(id) => match self
                         .app
@@ -2885,7 +2885,7 @@ impl ExecServer {
                 session_id,
                 task_id,
             } => {
-                let resp = match crate::tools::task_id(&task_id).map_err(Error::bad) {
+                let resp = match crate::id::ItemId::from_task_id(&task_id).map_err(Error::bad) {
                     Err(e) => Self::to_wire_err(e),
                     Ok(id) => match self
                         .app

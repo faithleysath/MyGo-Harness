@@ -147,7 +147,7 @@ async fn execute_orchestration(
             match op {
                 "task.list" | "task.status" => {
                     let id = match op {
-                        "task.status" => Some(crate::tools::task_id(string(args, "id")?)?),
+                        "task.status" => Some(crate::id::ItemId::from_task_id(string(args, "id")?)?),
                         _ => None,
                     };
                     let mut last = host.last_task_query.lock().await;
@@ -170,11 +170,11 @@ async fn execute_orchestration(
                     }
                 }
                 "task.kill" => {
-                    let id = crate::tools::task_id(string(args, "id")?)?;
+                    let id = crate::id::ItemId::from_task_id(string(args, "id")?)?;
                     super::kill_from_host(host, id).await.map(Reply::value)
                 }
                 "task.renew" => {
-                    let id = crate::tools::task_id(string(args, "id")?)?;
+                    let id = crate::id::ItemId::from_task_id(string(args, "id")?)?;
                     let raw = args
                         .get("durationSeconds")
                         .and_then(Value::as_u64)

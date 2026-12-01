@@ -218,9 +218,17 @@ struct Turn<'a> {
     hard: &'a CancellationToken,
     run_gen: u64,
     batcher: DeltaBatcher<'a>,
+    pending_answer: Option<(u32, Value)>,
 }
 
 impl Turn<'_> {
+    async fn flush_pending_answer(&mut self) -> Result<()> {
+        if let Some((idx, item)) = self.pending_answer.take() {
+            self.save(idx, item, false).await?;
+        }
+        Ok(())
+    }
+
     async fn save(&mut self, index: u32, item: Value, last: bool) -> Result<()> {
         if last && !self.out.tools && has_answer(&item) {
             self.out.answer = true;
@@ -335,6 +343,7 @@ impl App {
             hard,
             run_gen,
             batcher: DeltaBatcher::new(&self.streams, sid, input.call_id),
+            pending_answer: None,
         };
         loop {
             let flush_at = turn.batcher.flush_at;
@@ -385,7 +394,7 @@ impl App {
                     }
                     return Ok(());
                 }
-            } else if turn.responses_frame(&data, lines.read_buffer()).await? {
+            } else if turn.responses_frame(&data).await? {
                 return Ok(());
             }
             data.clear();

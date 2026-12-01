@@ -25,11 +25,6 @@ pub(super) fn text(part: &Value) -> Option<&str> {
     }
 }
 
-enum Data<'a> {
-    Blob(AttachmentBlob),
-    Base64(&'a str),
-}
-
 impl Page {
     pub(super) fn text_block(&mut self, value: &str) -> Result<()> {
         self.json.extend_from_slice(br#"{"type":"text","text":"#);
@@ -38,17 +33,14 @@ impl Page {
         Ok(())
     }
 
-    fn data(&mut self, mime: Option<&str>, data: Data<'_>) -> Result<()> {
+    fn data(&mut self, mime: Option<&str>, blob: AttachmentBlob) -> Result<()> {
         self.json.push(b'"');
         if let Some(mime) = mime {
             self.json.extend_from_slice(b"data:");
             self.fragment(mime)?;
             self.json.extend_from_slice(b";base64,");
         }
-        match data {
-            Data::Blob(blob) => self.blobs.push((self.json.len(), blob)),
-            Data::Base64(value) => self.fragment(value)?,
-        }
+        self.blobs.push((self.json.len(), blob));
         self.json.push(b'"');
         Ok(())
     }
@@ -91,7 +83,7 @@ impl Page {
                     if matches!(protocol, Protocol::OpenaiResponses) {
                         self.responses_media(attachment_id, essence, blob)
                     } else {
-                        self.media(protocol, essence, Data::Blob(blob))
+                        self.media(protocol, essence, blob)
                     }
                 }
             };
@@ -104,52 +96,10 @@ impl Page {
         if let Some(s) = text(part) {
             return self.text_block(s);
         }
-        match part["type"].as_str() {
-            Some("input_image" | "input_file") => {
-                let url = part
-                    .get("image_url")
-                    .or_else(|| part.get("file_data"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| Error::bad("model history needs an image URL or base64 data"))?;
-                if let Some((mime, data)) = url
-                    .strip_prefix("data:")
-                    .and_then(|s| s.split_once(";base64,"))
-                {
-                    self.media(protocol, mime, Data::Base64(data))
-                } else if part["type"] == "input_image"
-                    && (url.starts_with("https://") || url.starts_with("http://"))
-                {
-                    self.json.extend_from_slice(match protocol {
-                        Protocol::OpenaiChat => br#"{"type":"image_url","image_url":{"url":"#,
-                        Protocol::AnthropicMessages => {
-                            br#"{"type":"image","source":{"type":"url","url":"#
-                        }
-                        Protocol::OpenaiResponses => unreachable!(),
-                    });
-                    self.value(url)?;
-                    self.json.extend_from_slice(b"}}");
-                    Ok(())
-                } else {
-                    Err(Error::bad("unsupported media URL in model history"))
-                }
-            }
-            Some("input_audio") => {
-                let audio = &part["input_audio"];
-                let mime = match audio["format"].as_str() {
-                    Some("mp3") => "audio/mpeg",
-                    Some("wav") => "audio/wav",
-                    _ => return Err(Error::bad("input_audio format must be wav or mp3")),
-                };
-                let data = audio["data"]
-                    .as_str()
-                    .ok_or_else(|| Error::bad("missing input_audio data"))?;
-                self.media(protocol, mime, Data::Base64(data))
-            }
-            _ => Err(Error::bad(format!(
-                "unsupported content block in model history: {}",
-                part["type"].as_str().unwrap_or("<missing type>")
-            ))),
-        }
+        Err(Error::bad(format!(
+            "unsupported content block in model history: {}",
+            part["type"].as_str().unwrap_or("<missing type>")
+        )))
     }
 
     fn responses_media(
@@ -174,12 +124,12 @@ impl Page {
             self.value(&format!("attachment-{id}.{ext}"))?;
             self.json.extend_from_slice(br#", "file_data":"#);
         }
-        self.data(Some(mime), Data::Blob(blob))?;
+        self.data(Some(mime), blob)?;
         self.json.push(b'}');
         Ok(())
     }
 
-    fn media(&mut self, protocol: Protocol, mime: &str, data: Data<'_>) -> Result<()> {
+    fn media(&mut self, protocol: Protocol, mime: &str, blob: AttachmentBlob) -> Result<()> {
         let image = matches!(
             mime,
             "image/jpeg" | "image/png" | "image/gif" | "image/webp"
@@ -188,7 +138,7 @@ impl Page {
             Protocol::OpenaiChat if image => {
                 self.json
                     .extend_from_slice(br#"{"type":"image_url","image_url":{"url":"#);
-                self.data(Some(mime), data)?;
+                self.data(Some(mime), blob)?;
             }
             Protocol::OpenaiChat => {
                 let format = match mime {
@@ -204,7 +154,7 @@ impl Page {
                     .extend_from_slice(br#"{"type":"input_audio","input_audio":{"format":"#);
                 self.value(format)?;
                 self.json.extend_from_slice(br#", "data":"#);
-                self.data(None, data)?;
+                self.data(None, blob)?;
             }
             Protocol::AnthropicMessages if image => {
                 self.json.extend_from_slice(
@@ -212,7 +162,7 @@ impl Page {
                 );
                 self.value(mime)?;
                 self.json.extend_from_slice(br#", "data":"#);
-                self.data(None, data)?;
+                self.data(None, blob)?;
             }
             Protocol::AnthropicMessages => {
                 return Err(Error::bad(format!(

@@ -1,7 +1,6 @@
 use crate::{
     App, Result,
     codemode::{self, Call},
-    id::ItemId,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -103,10 +102,6 @@ pub struct Script {
 enum Action {
     Run(Script),
     Wait(Option<String>),
-}
-
-pub(crate) fn task_id(id: &str) -> std::result::Result<ItemId, String> {
-    ItemId::from_task_id(id)
 }
 
 fn action(name: &str, arguments: &str) -> std::result::Result<Action, String> {

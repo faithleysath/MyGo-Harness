@@ -103,6 +103,7 @@ impl Block {
                 let mut item =
                     json!({"type":"message","role":"assistant","content":[{"type":kind}]});
                 item["content"][0][field] = self.content.into();
+                item["protocol"] = protocol.as_str().into();
                 return Ok(item);
             }
             Kind::Tool { id, name } => {

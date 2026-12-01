@@ -98,14 +98,7 @@ pub const MAX_STORED_ERROR_SUMMARY_BYTES: usize = 8 * 1024;
 pub const MAX_STORED_RESPONSE_ID_BYTES: usize = 1024;
 
 pub(crate) fn truncate_utf8(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return s.to_owned();
-    }
-    let mut end = max;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_owned()
+    s[..s.floor_char_boundary(max)].to_owned()
 }
 
 pub(crate) fn clamp_raw_usage(usage: Option<Value>) -> Option<Value> {
@@ -324,7 +317,6 @@ async fn summary(
                     last_input_tokens: None,
                 })
             })?;
-            use rusqlite::OptionalExtension;
             summary.last_input_tokens = s.conn.prepare_cached(
                 "SELECT coalesce(input_uncached_tokens, 0) + coalesce(cache_read_tokens, 0) + coalesce(cache_write_tokens, 0)
                  FROM llm_calls

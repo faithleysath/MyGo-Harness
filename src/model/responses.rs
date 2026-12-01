@@ -1,4 +1,4 @@
-use super::{FRAME_LIMIT, Failure, INSTRUCTIONS, Input, Turn, fatal, has_answer, upstream_error};
+use super::{Failure, INSTRUCTIONS, Input, Protocol, Turn, fatal, has_answer, upstream_error};
 use crate::{Error, Result, calls::Report, id::SessionId, store::Db, tools};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -24,7 +24,15 @@ pub(super) async fn body(db: Db, sid: SessionId, input: &Input) -> Result<reqwes
         prefix.push(b'}');
     }
     prefix.extend_from_slice(tools_and_dev);
-    crate::media::model_input(db, sid, input.end, input.head, prefix).await
+    crate::media::messages_input(
+        db,
+        sid,
+        input.end,
+        input.head,
+        prefix,
+        Protocol::OpenaiResponses,
+    )
+    .await
 }
 #[derive(Deserialize)]
 struct Frame {
@@ -57,30 +65,10 @@ impl Frame {
     }
 }
 
-// Fragmented or multiline events use the regular parser.
-fn completed_in_buffer(buffer: &[u8]) -> Option<Frame> {
-    let mut lines = buffer.split_inclusive(|&byte| byte == b'\n');
-    let mut line = lines.next()?;
-    if line.starts_with(b"event:") {
-        if line.len() - 1 > FRAME_LIMIT || std::str::from_utf8(line).is_err() {
-            return None;
-        }
-        line = lines.next()?;
-    }
-    let data = line.strip_prefix(b"data:")?;
-    if !matches!(lines.next(), Some(b"\n" | b"\r\n")) || line.len() - 1 > FRAME_LIMIT {
-        return None;
-    }
-    serde_json::from_slice::<Frame>(data)
-        .ok()
-        .filter(|f| f.kind == "response.completed")
-}
-
 impl Turn<'_> {
     pub(super) async fn responses_frame(
         &mut self,
         data: &str,
-        buffer: &[u8],
     ) -> std::result::Result<bool, Failure> {
         if data.trim_end() == "[DONE]" {
             return Err(Failure::Transient("missing response.completed".into()));
@@ -96,6 +84,9 @@ impl Turn<'_> {
         match frame.kind.as_str() {
             "response.completed" => {
                 self.batcher.flush();
+                if let Some((idx, item)) = self.pending_answer.take() {
+                    self.save(idx, item, true).await?;
+                }
                 return Ok(true);
             }
             "response.failed" | "response.incomplete" | "error" => {
@@ -117,6 +108,7 @@ impl Turn<'_> {
             }
             "response.output_item.added" => {
                 self.batcher.flush();
+                self.flush_pending_answer().await?;
                 if let Some(item) = frame.item {
                     let idx = frame.output_index.unwrap_or(0);
                     let kind = item["type"].as_str().unwrap_or("message").to_owned();
@@ -152,17 +144,14 @@ impl Turn<'_> {
             }
             "response.output_item.done" => {
                 self.batcher.flush();
+                self.flush_pending_answer().await?;
                 let idx = frame.output_index.unwrap_or(0);
                 let item = frame.item.ok_or_else(|| fatal("missing output item"))?;
-                if !self.out.tools
-                    && has_answer(&item)
-                    && let Some(mut terminal) = completed_in_buffer(buffer)
-                {
-                    terminal.observe(&mut self.out.report);
-                    self.save(idx, item, true).await?;
-                    return Ok(true);
+                if !self.out.tools && has_answer(&item) {
+                    self.pending_answer = Some((idx, item));
+                } else {
+                    self.save(idx, item, false).await?;
                 }
-                self.save(idx, item, false).await?;
             }
             _ => (),
         }
