@@ -1,5 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { copyText, errorMessage, fetchMediaUrl, formatDuration, formatTokens, totalCallTokens } from "./api.ts";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { acquireMediaUrl, copyText, errorMessage, formatDuration, formatTokens, invalidateMediaUrl, totalCallTokens } from "./api.ts";
 import { HighlightedCode } from "./highlight.tsx";
 import { formatShortTimeLoc, statusText, useI18n } from "./i18n.ts";
 import { BrandMark, Icon } from "./Icons.tsx";
@@ -87,25 +87,48 @@ function AuthMedia({
 }: {
   kind: MediaKind;
   attachmentId: string;
-  onPreviewImage?: (url: string) => void;
+  onPreviewImage?: (attachmentId: string) => void;
 }) {
   const { t } = useI18n();
   const [url, setUrl] = useState<string | null>(null);
   const [err, setErr] = useState("");
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    setAttempt(0);
+  }, [attachmentId]);
 
   useEffect(() => {
     let alive = true;
-    fetchMediaUrl(attachmentId)
-      .then((u) => {
-        if (alive) setUrl(u);
+    let release: (() => void) | null = null;
+    setUrl(null);
+    setErr("");
+    acquireMediaUrl(attachmentId)
+      .then((handle) => {
+        if (!alive) {
+          handle.release();
+          return;
+        }
+        release = handle.release;
+        setUrl(handle.url);
       })
       .catch((e) => {
         if (alive) setErr(errorMessage(e));
       });
     return () => {
       alive = false;
+      release?.();
     };
-  }, [attachmentId]);
+  }, [attachmentId, attempt]);
+
+  const handleLoadError = () => {
+    if (url) invalidateMediaUrl(attachmentId, url);
+    if (attempt < 1) {
+      setAttempt((n) => n + 1);
+    } else {
+      setErr(t("Failed"));
+    }
+  };
 
   if (err) return <div class="media-err">{attachmentId}: {err}</div>;
   if (!url) return <div class="media-loading">{t("Loading")} {kind} {attachmentId}…</div>;
@@ -116,12 +139,13 @@ function AuthMedia({
         src={url}
         alt={attachmentId}
         title={t("Click to enlarge")}
-        onClick={() => onPreviewImage?.(url)}
+        onClick={() => onPreviewImage?.(attachmentId)}
+        onError={handleLoadError}
       />
     );
   }
-  if (kind === "audio") return <audio class="media-av" controls src={url} />;
-  if (kind === "video") return <video class="media-av" controls src={url} />;
+  if (kind === "audio") return <audio class="media-av" controls src={url} onError={handleLoadError} />;
+  if (kind === "video") return <video class="media-av" controls src={url} onError={handleLoadError} />;
   return null;
 }
 
@@ -132,7 +156,7 @@ export function ContentBlocks({
 }: {
   blocks: string | ContentBlock[] | undefined;
   markdown?: boolean;
-  onPreviewImage?: (url: string) => void;
+  onPreviewImage?: (attachmentId: string) => void;
 }) {
   if (typeof blocks === "string") {
     return markdown ? <Markdown text={blocks} /> : <pre class="plain-pre">{blocks}</pre>;
@@ -195,7 +219,7 @@ function SummaryBody({
   summary: Record<string, unknown> | null;
   extraBlocks: ContentBlock[] | null;
   rawOut: unknown;
-  onPreviewImage?: (url: string) => void;
+  onPreviewImage?: (attachmentId: string) => void;
 }) {
   const { t } = useI18n();
   let restSummary: Record<string, unknown> | null = null;
@@ -206,24 +230,20 @@ function SummaryBody({
   const restJson = restSummary ? JSON.stringify(restSummary, null, 2) : "";
   const outText = typeof summary?.output === "string" ? summary.output : "";
   const hasExtra = Boolean(extraBlocks && extraBlocks.length > 0);
+  const extraText = hasExtra ? extractMessageText(extraBlocks ?? undefined) : "";
   const rawFallback =
     !summary && !hasExtra
       ? typeof rawOut === "string"
         ? rawOut
         : JSON.stringify(rawOut, null, 2)
       : "";
+  const copyValue = outText || extraText || restJson || rawFallback;
 
   return (
     <div class="tool-out">
       <div class="section-bar">
         <span class="section-label">{t("Result")}</span>
-        {outText ? (
-          <CopyBtn text={outText} label={t("Copy")} />
-        ) : restJson ? (
-          <CopyBtn text={restJson} label={t("Copy")} />
-        ) : rawFallback ? (
-          <CopyBtn text={rawFallback} label={t("Copy")} />
-        ) : null}
+        {copyValue ? <CopyBtn text={copyValue} label={t("Copy")} /> : null}
       </div>
       {typeof summary?.error === "string" && summary.error && (
         <div class="err-inline row gap-1">
@@ -253,11 +273,12 @@ function ToolCard({
 }: {
   callItem: HistoryItem;
   outputItem?: HistoryItem;
-  onPreviewImage?: (url: string) => void;
+  onPreviewImage?: (attachmentId: string) => void;
 }) {
   const { locale, t } = useI18n();
+  const [open, setOpen] = useState(false);
   const payload = callItem.payload || {};
-  const args = tryJson(payload.arguments);
+  const args = useMemo(() => tryJson(payload.arguments), [payload.arguments]);
   const name = payload.name || "tool";
   const label =
     typeof args?.label === "string"
@@ -267,14 +288,17 @@ function ToolCard({
         : "";
 
   const rawOut = outputItem?.payload?.output;
-  let summary: Record<string, unknown> | null = null;
-  let extraBlocks: ContentBlock[] | null = null;
-  if (typeof rawOut === "string") {
-    summary = tryJson(rawOut);
-  } else if (Array.isArray(rawOut) && rawOut.length > 0) {
-    if (rawOut[0]?.type === "text") summary = tryJson(rawOut[0].text);
-    extraBlocks = summary ? rawOut.slice(1) : rawOut;
-  }
+  const { summary, extraBlocks } = useMemo(() => {
+    let parsed: Record<string, unknown> | null = null;
+    let extra: ContentBlock[] | null = null;
+    if (typeof rawOut === "string") {
+      parsed = tryJson(rawOut);
+    } else if (Array.isArray(rawOut) && rawOut.length > 0) {
+      if (rawOut[0]?.type === "text") parsed = tryJson(rawOut[0].text);
+      extra = parsed ? rawOut.slice(1) : rawOut;
+    }
+    return { summary: parsed, extraBlocks: extra };
+  }, [rawOut]);
 
   let status = outputItem ? "done" : "running";
   if (typeof summary?.status === "string") status = summary.status;
@@ -287,16 +311,16 @@ function ToolCard({
         ? args.trigger_code
         : null;
   const codeLabel = typeof args?.trigger_code === "string" ? t("Trigger code") : t("Code");
-  const formattedArgs = args
-    ? JSON.stringify(args, null, 2)
-    : typeof payload.arguments === "string"
-      ? payload.arguments
-      : "";
+  const formattedArgs = useMemo(() => {
+    if (!open || code) return "";
+    if (args) return JSON.stringify(args, null, 2);
+    return typeof payload.arguments === "string" ? payload.arguments : "";
+  }, [open, code, args, payload.arguments]);
   const hasArgs = Boolean(args ? Object.keys(args).length > 0 : formattedArgs.trim());
   const dur = typeof summary?.duration_ms === "number" ? formatDuration(summary.duration_ms) : "";
 
   return (
-    <details class="card tool-card">
+    <details class="card tool-card" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary class="card-head">
         <Icon n="chevron" s={13} cls="chev" />
         <Icon n="terminal" s={13} />
@@ -309,42 +333,44 @@ function ToolCard({
           {statusText(status, locale)}
         </span>
       </summary>
-      <div class="card-body">
-        {code ? (
-          <>
-            <div class="section-bar">
-              <div class="row gap-1">
-                <span class="section-label">{codeLabel}</span>
-                {summary?.id != null && <span class="muted xs mono">#{String(summary.id)}</span>}
+      {open && (
+        <div class="card-body">
+          {code ? (
+            <>
+              <div class="section-bar">
+                <div class="row gap-1">
+                  <span class="section-label">{codeLabel}</span>
+                  {summary?.id != null && <span class="muted xs mono">#{String(summary.id)}</span>}
+                </div>
+                <CopyBtn text={code} label={t("Copy")} />
               </div>
-              <CopyBtn text={code} label={t("Copy")} />
-            </div>
-            <pre class="code-box">
-              <code><HighlightedCode code={code} lang="js" /></code>
-            </pre>
-          </>
-        ) : hasArgs ? (
-          <>
-            <div class="section-bar">
-              <span class="section-label">{t("Arguments")}</span>
-              <CopyBtn text={formattedArgs} label={t("Copy")} />
-            </div>
-            <pre class="code-box">
-              <code><HighlightedCode code={formattedArgs} lang={args ? "json" : undefined} /></code>
-            </pre>
-          </>
-        ) : (
-          <div class="muted small">{t("No arguments")}</div>
-        )}
-        {outputItem && (
-          <SummaryBody
-            summary={summary}
-            extraBlocks={extraBlocks}
-            rawOut={rawOut}
-            onPreviewImage={onPreviewImage}
-          />
-        )}
-      </div>
+              <pre class="code-box">
+                <code><HighlightedCode code={code} lang="js" /></code>
+              </pre>
+            </>
+          ) : hasArgs ? (
+            <>
+              <div class="section-bar">
+                <span class="section-label">{t("Arguments")}</span>
+                <CopyBtn text={formattedArgs} label={t("Copy")} />
+              </div>
+              <pre class="code-box">
+                <code><HighlightedCode code={formattedArgs} lang={args ? "json" : undefined} /></code>
+              </pre>
+            </>
+          ) : (
+            <div class="muted small">{t("No arguments")}</div>
+          )}
+          {outputItem && (
+            <SummaryBody
+              summary={summary}
+              extraBlocks={extraBlocks}
+              rawOut={rawOut}
+              onPreviewImage={onPreviewImage}
+            />
+          )}
+        </div>
+      )}
     </details>
   );
 }
@@ -361,13 +387,21 @@ function ReasoningBlock({
   const { t } = useI18n();
   const bodyRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
+  const [open, setOpen] = useState(streaming);
 
-  const body = !streaming && item ? extractReasoningText(item.payload || {}) : text;
+  useEffect(() => {
+    if (streaming) setOpen(true);
+  }, [streaming]);
+
+  const body = useMemo(
+    () => (!streaming && item ? extractReasoningText(item.payload || {}) : text),
+    [streaming, item, text]
+  );
 
   useLayoutEffect(() => {
     const el = bodyRef.current;
-    if (streaming && el && stickRef.current) el.scrollTop = el.scrollHeight;
-  }, [streaming, body]);
+    if (streaming && open && el && stickRef.current) el.scrollTop = el.scrollHeight;
+  }, [streaming, open, body]);
 
   if (!body && !streaming) return null;
   const lenHint =
@@ -379,16 +413,18 @@ function ReasoningBlock({
   };
 
   return (
-    <details class="thought" open={streaming}>
+    <details class="thought" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary>
         <Icon n="chevron" s={13} cls="chev" />
         {streaming ? <span class="pulse-dot" /> : <Icon n="spark" s={13} />}
         <span>{streaming ? t("Thinking…") : t("Thought process")}</span>
         {!streaming && body && <span class="thought-meta">{lenHint}</span>}
       </summary>
-      <div class="thought-body" ref={bodyRef} onScroll={onBodyScroll}>
-        <Markdown text={body} />
-      </div>
+      {open && (
+        <div class="thought-body" ref={bodyRef} onScroll={onBodyScroll}>
+          <Markdown text={body} />
+        </div>
+      )}
     </details>
   );
 }
@@ -398,35 +434,39 @@ function EventCard({
   onPreviewImage,
 }: {
   item: HistoryItem;
-  onPreviewImage?: (url: string) => void;
+  onPreviewImage?: (attachmentId: string) => void;
 }) {
   const { locale } = useI18n();
+  const [open, setOpen] = useState(false);
   const p = item.payload || {};
   const content = p.content;
-  let evSummary: Record<string, unknown> | null = null;
-  let evExtraBlocks: ContentBlock[] | null = null;
-  if (p.event === "completed" && Array.isArray(content) && content.length > 0 && content[0]?.type === "text") {
-    evSummary = tryJson(content[0].text);
-    evExtraBlocks = evSummary ? content.slice(1) : content;
-  }
-  let evPreview = "";
-  if (!evSummary) {
-    if (typeof content === "string") {
-      evPreview = content.replace(/\s+/g, " ").trim();
-    } else if (Array.isArray(content)) {
-      for (const b of content) {
-        if (b && typeof b === "object" && typeof b.text === "string" && b.text.trim()) {
-          evPreview = b.text.replace(/\s+/g, " ").trim();
-          break;
+  const { evSummary, evExtraBlocks, evPreview } = useMemo(() => {
+    let summary: Record<string, unknown> | null = null;
+    let extra: ContentBlock[] | null = null;
+    if (p.event === "completed" && Array.isArray(content) && content.length > 0 && content[0]?.type === "text") {
+      summary = tryJson(content[0].text);
+      extra = summary ? content.slice(1) : content;
+    }
+    let preview = "";
+    if (!summary) {
+      if (typeof content === "string") {
+        preview = content.replace(/\s+/g, " ").trim();
+      } else if (Array.isArray(content)) {
+        for (const b of content) {
+          if (b && typeof b === "object" && typeof b.text === "string" && b.text.trim()) {
+            preview = b.text.replace(/\s+/g, " ").trim();
+            break;
+          }
         }
       }
     }
-  }
+    return { evSummary: summary, evExtraBlocks: extra, evPreview: preview };
+  }, [p.event, content]);
   const evStatus = typeof evSummary?.status === "string" ? evSummary.status : "";
   const evDur = typeof evSummary?.duration_ms === "number" ? formatDuration(evSummary.duration_ms) : "";
 
   return (
-    <details class="card event-card">
+    <details class="card event-card" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary class="card-head">
         <Icon n="chevron" s={13} cls="chev" />
         <Icon n="bolt" s={13} />
@@ -438,18 +478,20 @@ function EventCard({
         {evDur && <span class="pill mono">{evDur}</span>}
         {evStatus && <span class={`pill pill-${evStatus}`}>{statusText(evStatus, locale)}</span>}
       </summary>
-      <div class="card-body">
-        {evSummary ? (
-          <SummaryBody
-            summary={evSummary}
-            extraBlocks={evExtraBlocks}
-            rawOut={content}
-            onPreviewImage={onPreviewImage}
-          />
-        ) : (
-          <ContentBlocks blocks={content} onPreviewImage={onPreviewImage} />
-        )}
-      </div>
+      {open && (
+        <div class="card-body">
+          {evSummary ? (
+            <SummaryBody
+              summary={evSummary}
+              extraBlocks={evExtraBlocks}
+              rawOut={content}
+              onPreviewImage={onPreviewImage}
+            />
+          ) : (
+            <ContentBlocks blocks={content} onPreviewImage={onPreviewImage} />
+          )}
+        </div>
+      )}
     </details>
   );
 }
@@ -498,7 +540,8 @@ export function Timeline({
   const prevScrollHeightRef = useRef<number>(0);
   const [showJump, setShowJump] = useState(false);
   const [activeTurn, setActiveTurn] = useState(0);
-  const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
+  const [lightboxId, setLightboxId] = useState<string | null>(null);
+  const closeLightbox = useCallback(() => setLightboxId(null), []);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -586,30 +629,164 @@ export function Timeline({
     setShowJump(false);
   };
 
-  const withdrawn = new Set<string>();
-  const callsSet = new Set<string>();
-  const outputsByTarget = new Map<string, HistoryItem>();
-  for (const item of items) {
-    if (item.kind === "withdrawal" && item.target_id) withdrawn.add(item.target_id);
-    if (item.kind === "function_call") callsSet.add(item.id);
-    if (item.kind === "function_call_output" && item.target_id) outputsByTarget.set(item.target_id, item);
-  }
+  const { withdrawn, callsSet, outputsByTarget, turns, turnIdxByItemId } = useMemo(() => {
+    const withdrawnSet = new Set<string>();
+    const calls = new Set<string>();
+    const outputs = new Map<string, HistoryItem>();
+    for (const item of items) {
+      if (item.kind === "withdrawal" && item.target_id) withdrawnSet.add(item.target_id);
+      if (item.kind === "function_call") calls.add(item.id);
+      if (item.kind === "function_call_output" && item.target_id) outputs.set(item.target_id, item);
+    }
 
-  const turns: Array<{ id: string; role: "user" | "assistant"; label: string }> = [];
-  const turnIdxByItemId = new Map<string, number>();
-  for (const item of items) {
-    if (item.kind === "user_message" && !withdrawn.has(item.id)) {
-      const txt = extractMessageText(item.payload?.content).replace(/\s+/g, " ").trim();
-      turnIdxByItemId.set(item.id, turns.length);
-      turns.push({ id: item.id, role: "user", label: txt.slice(0, 64) || item.id });
-    } else if (item.kind === "assistant_message") {
-      const txt = extractMessageText(item.payload?.content).replace(/\s+/g, " ").trim();
-      if (txt) {
-        turnIdxByItemId.set(item.id, turns.length);
-        turns.push({ id: item.id, role: "assistant", label: txt.slice(0, 64) });
+    const turnList: Array<{ id: string; role: "user" | "assistant"; label: string }> = [];
+    const turnIdx = new Map<string, number>();
+    for (const item of items) {
+      if (item.kind === "user_message" && !withdrawnSet.has(item.id)) {
+        const txt = extractMessageText(item.payload?.content).replace(/\s+/g, " ").trim();
+        turnIdx.set(item.id, turnList.length);
+        turnList.push({ id: item.id, role: "user", label: txt.slice(0, 64) || item.id });
+      } else if (item.kind === "assistant_message") {
+        const txt = extractMessageText(item.payload?.content).replace(/\s+/g, " ").trim();
+        if (txt) {
+          turnIdx.set(item.id, turnList.length);
+          turnList.push({ id: item.id, role: "assistant", label: txt.slice(0, 64) });
+        }
       }
     }
-  }
+    return {
+      withdrawn: withdrawnSet,
+      callsSet: calls,
+      outputsByTarget: outputs,
+      turns: turnList,
+      turnIdxByItemId: turnIdx,
+    };
+  }, [items]);
+
+  const historyNodes = useMemo(
+    () =>
+      items.map((item) => {
+        if (item.kind === "withdrawal") return null;
+        if (item.kind === "function_call_output" && item.target_id && callsSet.has(item.target_id)) {
+          return null;
+        }
+        const tIdx = turnIdxByItemId.get(item.id);
+
+        if (item.kind === "user_message") {
+          const isWithdrawn = withdrawn.has(item.id);
+          const isQueued = !isWithdrawn && queuedIds.has(item.id);
+          const msgText = extractMessageText(item.payload?.content);
+          const canFork = Boolean(onForkFromItem && !isWithdrawn && !isQueued);
+          return (
+            <div
+              key={item.id}
+              data-turn-idx={tIdx}
+              class={`msg-row msg-user ${isWithdrawn ? "withdrawn" : ""}`}
+            >
+              <div class="user-bubble">
+                <ContentBlocks blocks={item.payload?.content} onPreviewImage={setLightboxId} />
+                {(isWithdrawn || isQueued || msgText || canFork) && (
+                  <div class="msg-foot">
+                    {(msgText || canFork) && (
+                      <span class="msg-copy-wrap">
+                        {msgText && <CopyBtn text={msgText} />}
+                        {canFork && (
+                          <button
+                            type="button"
+                            class="copy-btn msg-action-btn"
+                            title={t("Fork from here")}
+                            aria-label={t("Fork from here")}
+                            onClick={() => onForkFromItem?.(item.id)}
+                          >
+                            <Icon n="gitBranch" s={12} />
+                          </button>
+                        )}
+                      </span>
+                    )}
+                    {isWithdrawn && <span class="pill">{t("withdrawn")}</span>}
+                    {isQueued && (
+                      <>
+                        <span class="pill pill-queued">{t("queued")}</span>
+                        <button type="button" class="btn-ghost btn-xs" onClick={() => onWithdraw(item.id)}>
+                          {t("Withdraw")}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        }
+
+        if (item.kind === "assistant_message") {
+          const msgText = extractMessageText(item.payload?.content);
+          const call = item.llm_call_id != null ? callsById.get(item.llm_call_id) : undefined;
+          const callTokens = call ? totalCallTokens(call) : 0;
+          const callTime = call ? formatShortTimeLoc(call.finished_at || call.started_at, locale) : "";
+          return (
+            <div key={item.id} data-turn-idx={tIdx} class="msg-row msg-assistant">
+              <ContentBlocks blocks={item.payload?.content} markdown onPreviewImage={setLightboxId} />
+              {(msgText || call || onForkFromItem) && (
+                <div class="msg-footer-meta">
+                  {msgText && <CopyBtn text={msgText} />}
+                  {onForkFromItem && (
+                    <button
+                      type="button"
+                      class="copy-btn msg-action-btn"
+                      title={t("Fork from here")}
+                      aria-label={t("Fork from here")}
+                      onClick={() => onForkFromItem(item.id)}
+                    >
+                      <Icon n="gitBranch" s={12} />
+                    </button>
+                  )}
+                  {call && (
+                    <span
+                      class="meta-chip"
+                      title={`${call.id}: in ${call.input_uncached_tokens ?? 0} + cache_read ${call.cache_read_tokens ?? 0}${call.cache_write_tokens ? ` + cache_write ${call.cache_write_tokens}` : ""} → out ${call.output_tokens ?? 0}`}
+                    >
+                      <Icon n="database" s={12} />
+                      <span>{t("Usage")} {formatTokens(callTokens)} tok</span>
+                    </span>
+                  )}
+                  {call && callTime && <span class="meta-sep">·</span>}
+                  {callTime && <span class="meta-time">{callTime}</span>}
+                </div>
+              )}
+            </div>
+          );
+        }
+
+        if (item.kind === "reasoning") return <ReasoningBlock key={item.id} item={item} />;
+        if (item.kind === "function_call") {
+          return (
+            <ToolCard
+              key={item.id}
+              callItem={item}
+              outputItem={outputsByTarget.get(item.id)}
+              onPreviewImage={setLightboxId}
+            />
+          );
+        }
+        if (item.kind === "codemode_event") {
+          return <EventCard key={item.id} item={item} onPreviewImage={setLightboxId} />;
+        }
+        return (
+          <details key={item.id} class="card">
+            <summary class="card-head">
+              <Icon n="chevron" s={13} cls="chev" />
+              <span class="mono">{item.kind}</span>
+              <span class="muted">{item.id}</span>
+            </summary>
+            <div class="card-body">
+              <pre class="code-box">{JSON.stringify(item.payload, null, 2)}</pre>
+            </div>
+          </details>
+        );
+      }),
+    [items, withdrawn, callsSet, outputsByTarget, turnIdxByItemId, queuedIds, callsById, locale, t, onWithdraw, onForkFromItem]
+  );
 
   const isRunning = session?.status === "running" || session?.status === "pausing";
   const showWorking = isRunning && (!draft || draft.items.length === 0) && !retryNotice;
@@ -671,126 +848,7 @@ export function Timeline({
             </div>
           )}
 
-          {items.map((item) => {
-            if (item.kind === "withdrawal") return null;
-            if (item.kind === "function_call_output" && item.target_id && callsSet.has(item.target_id)) {
-              return null;
-            }
-            const tIdx = turnIdxByItemId.get(item.id);
-
-            if (item.kind === "user_message") {
-              const isWithdrawn = withdrawn.has(item.id);
-              const isQueued = !isWithdrawn && queuedIds.has(item.id);
-              const msgText = extractMessageText(item.payload?.content);
-              const canFork = Boolean(onForkFromItem && !isWithdrawn && !isQueued);
-              return (
-                <div
-                  key={item.id}
-                  data-turn-idx={tIdx}
-                  class={`msg-row msg-user ${isWithdrawn ? "withdrawn" : ""}`}
-                >
-                  <div class="user-bubble">
-                    <ContentBlocks blocks={item.payload?.content} onPreviewImage={setLightboxSrc} />
-                    {(isWithdrawn || isQueued || msgText || canFork) && (
-                      <div class="msg-foot">
-                        {(msgText || canFork) && (
-                          <span class="msg-copy-wrap">
-                            {msgText && <CopyBtn text={msgText} />}
-                            {canFork && (
-                              <button
-                                type="button"
-                                class="copy-btn msg-action-btn"
-                                title={t("Fork from here")}
-                                aria-label={t("Fork from here")}
-                                onClick={() => onForkFromItem?.(item.id)}
-                              >
-                                <Icon n="gitBranch" s={12} />
-                              </button>
-                            )}
-                          </span>
-                        )}
-                        {isWithdrawn && <span class="pill">{t("withdrawn")}</span>}
-                        {isQueued && (
-                          <>
-                            <span class="pill pill-queued">{t("queued")}</span>
-                            <button type="button" class="btn-ghost btn-xs" onClick={() => onWithdraw(item.id)}>
-                              {t("Withdraw")}
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              );
-            }
-
-            if (item.kind === "assistant_message") {
-              const msgText = extractMessageText(item.payload?.content);
-              const call = item.llm_call_id != null ? callsById.get(item.llm_call_id) : undefined;
-              const callTokens = call ? totalCallTokens(call) : 0;
-              const callTime = call ? formatShortTimeLoc(call.finished_at || call.started_at, locale) : "";
-              return (
-                <div key={item.id} data-turn-idx={tIdx} class="msg-row msg-assistant">
-                  <ContentBlocks blocks={item.payload?.content} markdown onPreviewImage={setLightboxSrc} />
-                  {(msgText || call || onForkFromItem) && (
-                    <div class="msg-footer-meta">
-                      {msgText && <CopyBtn text={msgText} />}
-                      {onForkFromItem && (
-                        <button
-                          type="button"
-                          class="copy-btn msg-action-btn"
-                          title={t("Fork from here")}
-                          aria-label={t("Fork from here")}
-                          onClick={() => onForkFromItem(item.id)}
-                        >
-                          <Icon n="gitBranch" s={12} />
-                        </button>
-                      )}
-                      {call && (
-                        <span
-                          class="meta-chip"
-                          title={`${call.id}: in ${call.input_uncached_tokens ?? 0} + cache_read ${call.cache_read_tokens ?? 0}${call.cache_write_tokens ? ` + cache_write ${call.cache_write_tokens}` : ""} → out ${call.output_tokens ?? 0}`}
-                        >
-                          <Icon n="database" s={12} />
-                          <span>{t("Usage")} {formatTokens(callTokens)} tok</span>
-                        </span>
-                      )}
-                      {call && callTime && <span class="meta-sep">·</span>}
-                      {callTime && <span class="meta-time">{callTime}</span>}
-                    </div>
-                  )}
-                </div>
-              );
-            }
-
-            if (item.kind === "reasoning") return <ReasoningBlock key={item.id} item={item} />;
-            if (item.kind === "function_call") {
-              return (
-                <ToolCard
-                  key={item.id}
-                  callItem={item}
-                  outputItem={outputsByTarget.get(item.id)}
-                  onPreviewImage={setLightboxSrc}
-                />
-              );
-            }
-            if (item.kind === "codemode_event") {
-              return <EventCard key={item.id} item={item} onPreviewImage={setLightboxSrc} />;
-            }
-            return (
-              <details key={item.id} class="card">
-                <summary class="card-head">
-                  <Icon n="chevron" s={13} cls="chev" />
-                  <span class="mono">{item.kind}</span>
-                  <span class="muted">{item.id}</span>
-                </summary>
-                <div class="card-body">
-                  <pre class="code-box">{JSON.stringify(item.payload, null, 2)}</pre>
-                </div>
-              </details>
-            );
-          })}
+          {historyNodes}
 
           {draft?.items?.map((d) => {
             if (d.kind === "reasoning") {
@@ -872,7 +930,7 @@ export function Timeline({
         </button>
       )}
 
-      <Lightbox src={lightboxSrc} onClose={() => setLightboxSrc(null)} />
+      <Lightbox attachmentId={lightboxId} onClose={closeLightbox} />
     </div>
   );
 }

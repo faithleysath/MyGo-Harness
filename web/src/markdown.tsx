@@ -1,5 +1,5 @@
 import type { ComponentChildren } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { copyText } from "./api.ts";
 import { HighlightedCode } from "./highlight.tsx";
 import { useI18n } from "./i18n.ts";
@@ -161,8 +161,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
-export function Markdown({ text }: { text: string }) {
-  if (!text) return null;
+function parseMarkdownBlocks(text: string): ComponentChildren[] {
   const lines = String(text).replace(/\r\n?/g, "\n").split("\n");
   const blocks: ComponentChildren[] = [];
   let i = 0;
@@ -310,5 +309,11 @@ export function Markdown({ text }: { text: string }) {
     );
   }
 
+  return blocks;
+}
+
+export function Markdown({ text }: { text: string }) {
+  const blocks = useMemo(() => (text ? parseMarkdownBlocks(text) : null), [text]);
+  if (!blocks) return null;
   return <div class="md">{blocks}</div>;
 }

@@ -1,6 +1,6 @@
 import type { ComponentChildren } from "preact";
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { apiFetch, errorMessage, formatTokens } from "./api.ts";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { acquireMediaUrl, apiFetch, errorMessage, formatTokens } from "./api.ts";
 import { HighlightedCode } from "./highlight.tsx";
 import { formatBytes, useI18n, utf8ByteLength } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
@@ -15,26 +15,67 @@ import type {
   SessionInfo,
 } from "./types.ts";
 
-export function Lightbox({ src, onClose }: { src: string | null; onClose: () => void }) {
+export function Lightbox({
+  attachmentId,
+  onClose,
+}: {
+  attachmentId: string | null;
+  onClose: () => void;
+}) {
   const { t } = useI18n();
+  const [url, setUrl] = useState<string | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   useEffect(() => {
-    if (!src) return;
+    if (!attachmentId) {
+      setUrl(null);
+      return;
+    }
+    let alive = true;
+    let release: (() => void) | null = null;
+    acquireMediaUrl(attachmentId)
+      .then((handle) => {
+        if (!alive) {
+          handle.release();
+          return;
+        }
+        release = handle.release;
+        setUrl(handle.url);
+      })
+      .catch(() => {
+        if (alive) onCloseRef.current();
+      });
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") onCloseRef.current();
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [src, onClose]);
+    return () => {
+      alive = false;
+      release?.();
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [attachmentId]);
 
-  if (!src) return null;
+  if (!attachmentId || !url) return null;
   return (
     <div class="lightbox" onClick={onClose}>
       <button type="button" class="lightbox-close" aria-label={t("Close preview")} onClick={onClose}>
         <Icon n="x" s={18} />
       </button>
-      <img src={src} alt="Preview" onClick={(e) => e.stopPropagation()} />
+      <img src={url} alt={attachmentId} onClick={(e) => e.stopPropagation()} />
     </div>
   );
+}
+
+const payloadBytesCache = new WeakMap<HistoryPayload, number>();
+
+function payloadByteSize(payload: HistoryPayload): number {
+  const cached = payloadBytesCache.get(payload);
+  if (cached !== undefined) return cached;
+  const size = utf8ByteLength(JSON.stringify(payload));
+  payloadBytesCache.set(payload, size);
+  return size;
 }
 
 function mediaBlocksFromPayload(p: HistoryPayload): ContentBlock[] {
@@ -81,6 +122,54 @@ interface InspectorRowData {
   actions?: ComponentChildren;
 }
 
+function InspectorRow({
+  row,
+  defaultOpen,
+  onPreviewImage,
+}: {
+  row: InspectorRowData;
+  defaultOpen: boolean;
+  onPreviewImage: (attachmentId: string) => void;
+}) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(defaultOpen);
+  const preview = useMemo(() => summarizePayload(row.kind, row.payload), [row.kind, row.payload]);
+  const byteLabel = useMemo(() => formatBytes(payloadByteSize(row.payload)), [row.payload]);
+  const json = useMemo(() => (open ? JSON.stringify(row.payload, null, 2) : ""), [open, row.payload]);
+  const media = useMemo(() => (open ? mediaBlocksFromPayload(row.payload) : []), [open, row.payload]);
+
+  return (
+    <details
+      class="card trace-row"
+      open={open}
+      onToggle={(e) => setOpen(e.currentTarget.open)}
+    >
+      <summary class="card-head">
+        <Icon n="chevron" s={13} cls="chev" />
+        {row.badges}
+        {preview && <span class="muted truncate">{preview}</span>}
+        <span class="card-spacer" />
+        <span class="muted small mono">{byteLabel}</span>
+      </summary>
+      {open && (
+        <div class="card-body">
+          <div class="section-bar">
+            <span class="section-label">{t("Payload JSON")}</span>
+            <div class="row gap-1">
+              {row.actions}
+              <CopyBtn text={json} label={t("Copy")} />
+            </div>
+          </div>
+          <pre class="code-box">
+            <code><HighlightedCode code={json} lang="json" /></code>
+          </pre>
+          {media.length > 0 && <ContentBlocks blocks={media} onPreviewImage={onPreviewImage} />}
+        </div>
+      )}
+    </details>
+  );
+}
+
 function InspectorShell({
   rows,
   kindOrder,
@@ -114,30 +203,39 @@ function InspectorShell({
   const [kindFilter, setKindFilter] = useState("all");
   const [query, setQuery] = useState("");
   const [expandState, setExpandState] = useState({ open: false, epoch: 0 });
-  const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
+  const [lightboxId, setLightboxId] = useState<string | null>(null);
+  const closeLightbox = useCallback(() => setLightboxId(null), []);
 
-  const counts = new Map<string, number>();
-  for (const r of rows) counts.set(r.kind, (counts.get(r.kind) || 0) + 1);
-  const presentKinds = kindOrder
-    ? [...kindOrder.filter((k) => counts.has(k)), ...[...counts.keys()].filter((k) => !kindOrder.includes(k))]
-    : [...counts.keys()];
+  const { counts, presentKinds } = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const r of rows) map.set(r.kind, (map.get(r.kind) || 0) + 1);
+    const ordered = kindOrder
+      ? [...kindOrder.filter((k) => map.has(k)), ...[...map.keys()].filter((k) => !kindOrder.includes(k))]
+      : [...map.keys()];
+    return { counts: map, presentKinds: ordered };
+  }, [rows, kindOrder]);
+
   const activeKind = kindFilter !== "all" && counts.has(kindFilter) ? kindFilter : "all";
 
   useEffect(() => {
     if (kindFilter !== "all" && !counts.has(kindFilter)) setKindFilter("all");
-  }, [kindFilter, rows]);
+  }, [kindFilter, counts]);
 
   const q = query.trim().toLowerCase();
-  const filtered = rows.filter((r) => {
-    if (activeKind !== "all" && r.kind !== activeKind) return false;
-    if (!q) return true;
-    return (
-      String(r.key).toLowerCase().includes(q) ||
-      r.kind.toLowerCase().includes(q) ||
-      (r.searchText ? r.searchText.toLowerCase().includes(q) : false) ||
-      JSON.stringify(r.payload).toLowerCase().includes(q)
-    );
-  });
+  const filtered = useMemo(
+    () =>
+      rows.filter((r) => {
+        if (activeKind !== "all" && r.kind !== activeKind) return false;
+        if (!q) return true;
+        return (
+          String(r.key).toLowerCase().includes(q) ||
+          r.kind.toLowerCase().includes(q) ||
+          (r.searchText ? r.searchText.toLowerCase().includes(q) : false) ||
+          JSON.stringify(r.payload).toLowerCase().includes(q)
+        );
+      }),
+    [rows, activeKind, q]
+  );
 
   return (
     <div class="inspector-wrap">
@@ -206,45 +304,20 @@ function InspectorShell({
             <div class="empty-hint">{t("No matching records")}</div>
           )}
 
-          {filtered.map((row) => {
-            const json = JSON.stringify(row.payload, null, 2);
-            const preview = summarizePayload(row.kind, row.payload);
-            const media = mediaBlocksFromPayload(row.payload);
-            return (
-              <details
-                key={`${row.key}-${expandState.epoch}`}
-                class="card trace-row"
-                open={expandState.open}
-              >
-                <summary class="card-head">
-                  <Icon n="chevron" s={13} cls="chev" />
-                  {row.badges}
-                  {preview && <span class="muted truncate">{preview}</span>}
-                  <span class="card-spacer" />
-                  <span class="muted small mono">{formatBytes(utf8ByteLength(json))}</span>
-                </summary>
-                <div class="card-body">
-                  <div class="section-bar">
-                    <span class="section-label">{t("Payload JSON")}</span>
-                    <div class="row gap-1">
-                      {row.actions}
-                      <CopyBtn text={json} label={t("Copy")} />
-                    </div>
-                  </div>
-                  <pre class="code-box">
-                    <code><HighlightedCode code={json} lang="json" /></code>
-                  </pre>
-                  {media.length > 0 && <ContentBlocks blocks={media} onPreviewImage={setLightboxSrc} />}
-                </div>
-              </details>
-            );
-          })}
+          {filtered.map((row) => (
+            <InspectorRow
+              key={`${row.key}-${expandState.epoch}`}
+              row={row}
+              defaultOpen={expandState.open}
+              onPreviewImage={setLightboxId}
+            />
+          ))}
 
           {tail}
         </div>
       </div>
 
-      <Lightbox src={lightboxSrc} onClose={() => setLightboxSrc(null)} />
+      <Lightbox attachmentId={lightboxId} onClose={closeLightbox} />
     </div>
   );
 }
@@ -283,31 +356,35 @@ export function TraceView({
     return s;
   }, [items]);
 
-  const rows: InspectorRowData[] = items.map((item) => {
-    const isWithdrawn = item.kind === "user_message" && withdrawn.has(item.id);
-    const isQueued = item.kind === "user_message" && !isWithdrawn && queuedIds.has(item.id);
-    return {
-      key: item.id,
-      kind: item.kind,
-      payload: item.payload || {},
-      searchText: [item.id, item.target_id, item.llm_call_id].filter(Boolean).join(" "),
-      badges: (
-        <>
-          <span class="pill mono">{item.id}</span>
-          <span class={`kind-badge kind-${item.kind} mono`}>{item.kind}</span>
-          {item.target_id != null && <span class="pill mono">→ {item.target_id}</span>}
-          {item.llm_call_id != null && <span class="muted small mono">call {item.llm_call_id}</span>}
-          {isWithdrawn && <span class="pill">{t("withdrawn")}</span>}
-          {isQueued && <span class="pill pill-queued">{t("queued")}</span>}
-        </>
-      ),
-      actions: isQueued ? (
-        <button type="button" class="btn-ghost btn-xs" onClick={() => onWithdraw(item.id)}>
-          {t("Withdraw")}
-        </button>
-      ) : undefined,
-    };
-  });
+  const rows = useMemo<InspectorRowData[]>(
+    () =>
+      items.map((item) => {
+        const isWithdrawn = item.kind === "user_message" && withdrawn.has(item.id);
+        const isQueued = item.kind === "user_message" && !isWithdrawn && queuedIds.has(item.id);
+        return {
+          key: item.id,
+          kind: item.kind,
+          payload: item.payload || {},
+          searchText: [item.id, item.target_id, item.llm_call_id].filter(Boolean).join(" "),
+          badges: (
+            <>
+              <span class="pill mono">{item.id}</span>
+              <span class={`kind-badge kind-${item.kind} mono`}>{item.kind}</span>
+              {item.target_id != null && <span class="pill mono">→ {item.target_id}</span>}
+              {item.llm_call_id != null && <span class="muted small mono">call {item.llm_call_id}</span>}
+              {isWithdrawn && <span class="pill">{t("withdrawn")}</span>}
+              {isQueued && <span class="pill pill-queued">{t("queued")}</span>}
+            </>
+          ),
+          actions: isQueued ? (
+            <button type="button" class="btn-ghost btn-xs" onClick={() => onWithdraw(item.id)}>
+              {t("Withdraw")}
+            </button>
+          ) : undefined,
+        };
+      }),
+    [items, withdrawn, queuedIds, t, onWithdraw]
+  );
 
   const tail = draft?.items?.length
     ? draft.items.map((d) => (
@@ -384,36 +461,28 @@ export function ContextView({
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [err, setErr] = useState("");
-  const sidRef = useRef(session.id);
-  sidRef.current = session.id;
+  const [reloadNonce, setReloadNonce] = useState(0);
+
+  const lastPosRef = useRef(0);
+  const loadedRef = useRef(false);
   const refreshNonceRef = useRef(refreshNonce);
   refreshNonceRef.current = refreshNonce;
-  const lastPosRef = useRef(0);
-  const loadedOnceRef = useRef(false);
-  const initSeqRef = useRef(0);
-  const loadMoreSeqRef = useRef(0);
-  const catchupSeqRef = useRef(0);
+  const moreCtrlRef = useRef<AbortController | null>(null);
+  const catchupCtrlRef = useRef<AbortController | null>(null);
 
   const itemsById = useMemo(() => new Map(items.map((it) => [it.id, it])), [items]);
 
-  const fetchAfterCurrent = async (sid: string, initSeq: number) => {
-    const myCatchup = ++catchupSeqRef.current;
+  const catchUp = useCallback(async (sid: string) => {
+    catchupCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    catchupCtrlRef.current = ctrl;
     try {
-      while (
-        sidRef.current === sid &&
-        initSeqRef.current === initSeq &&
-        catchupSeqRef.current === myCatchup
-      ) {
+      while (!ctrl.signal.aborted) {
         const page = await apiFetch<ContextItem[]>(
-          `/sessions/${sid}/context?after=${lastPosRef.current}&limit=200`
+          `/sessions/${sid}/context?after=${lastPosRef.current}&limit=200`,
+          { signal: ctrl.signal }
         );
-        if (
-          sidRef.current !== sid ||
-          initSeqRef.current !== initSeq ||
-          catchupSeqRef.current !== myCatchup
-        ) {
-          return;
-        }
+        if (ctrl.signal.aborted) return;
         if (page.length) {
           setCtxItems((prev) => mergeContext(prev, page));
           lastPosRef.current = Math.max(lastPosRef.current, page[page.length - 1].position);
@@ -421,107 +490,100 @@ export function ContextView({
         if (page.length < 200) break;
       }
     } catch {}
-  };
-
-  const loadInitial = async (sid: string) => {
-    const myInit = ++initSeqRef.current;
-    loadMoreSeqRef.current += 1;
-    catchupSeqRef.current += 1;
-    loadedOnceRef.current = false;
-    setLoadingMore(false);
-    setLoading(true);
-    setErr("");
-    const startNonce = refreshNonceRef.current;
-    try {
-      const page = await apiFetch<ContextItem[]>(`/sessions/${sid}/context?tail=true&limit=50`);
-      if (sidRef.current !== sid || initSeqRef.current !== myInit) return;
-      setCtxItems(page);
-      setHasMore(page.length === 50);
-      lastPosRef.current = page.length ? page[page.length - 1].position : 0;
-      loadedOnceRef.current = true;
-      if (refreshNonceRef.current !== startNonce) {
-        void fetchAfterCurrent(sid, myInit);
-      }
-    } catch (e) {
-      if (sidRef.current === sid && initSeqRef.current === myInit) setErr(errorMessage(e));
-    } finally {
-      if (sidRef.current === sid && initSeqRef.current === myInit) setLoading(false);
-    }
-  };
+  }, []);
 
   useEffect(() => {
+    const ctrl = new AbortController();
+    moreCtrlRef.current?.abort();
+    catchupCtrlRef.current?.abort();
+    loadedRef.current = false;
     lastPosRef.current = 0;
     setCtxItems([]);
     setHasMore(false);
     setLoadingMore(false);
-    void loadInitial(session.id);
-  }, [session.id]);
+    setLoading(true);
+    setErr("");
+    const startNonce = refreshNonceRef.current;
+    void (async () => {
+      try {
+        const page = await apiFetch<ContextItem[]>(
+          `/sessions/${session.id}/context?tail=true&limit=50`,
+          { signal: ctrl.signal }
+        );
+        if (ctrl.signal.aborted) return;
+        setCtxItems(page);
+        setHasMore(page.length === 50);
+        lastPosRef.current = page.length ? page[page.length - 1].position : 0;
+        loadedRef.current = true;
+        if (refreshNonceRef.current !== startNonce) {
+          void catchUp(session.id);
+        }
+      } catch (e) {
+        if (!ctrl.signal.aborted) setErr(errorMessage(e));
+      } finally {
+        if (!ctrl.signal.aborted) setLoading(false);
+      }
+    })();
+    return () => {
+      ctrl.abort();
+      moreCtrlRef.current?.abort();
+      catchupCtrlRef.current?.abort();
+    };
+  }, [session.id, reloadNonce]);
 
   useEffect(() => {
-    if (!loadedOnceRef.current) return;
-    void fetchAfterCurrent(session.id, initSeqRef.current);
-    return () => {
-      catchupSeqRef.current += 1;
-    };
-  }, [refreshNonce, session.id]);
+    if (!loadedRef.current) return;
+    void catchUp(session.id);
+    return () => catchupCtrlRef.current?.abort();
+  }, [refreshNonce, session.id, catchUp]);
 
-  const loadEarlier = async () => {
+  const loadEarlier = useCallback(async () => {
     if (!ctxItems.length || loadingMore) return;
-    const sid = session.id;
-    const myInit = initSeqRef.current;
-    const myMore = ++loadMoreSeqRef.current;
+    moreCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    moreCtrlRef.current = ctrl;
     const firstPos = ctxItems[0].position;
     setLoadingMore(true);
     setErr("");
     try {
       const older = await apiFetch<ContextItem[]>(
-        `/sessions/${sid}/context?before=${firstPos}&limit=50`
+        `/sessions/${session.id}/context?before=${firstPos}&limit=50`,
+        { signal: ctrl.signal }
       );
-      if (
-        sidRef.current !== sid ||
-        initSeqRef.current !== myInit ||
-        loadMoreSeqRef.current !== myMore
-      ) {
-        return;
-      }
+      if (ctrl.signal.aborted) return;
       setCtxItems((prev) => mergeContext(prev, older));
       setHasMore(older.length === 50);
     } catch (e) {
-      if (
-        sidRef.current === sid &&
-        initSeqRef.current === myInit &&
-        loadMoreSeqRef.current === myMore
-      ) {
-        setErr(errorMessage(e));
-      }
+      if (!ctrl.signal.aborted) setErr(errorMessage(e));
     } finally {
-      if (
-        sidRef.current === sid &&
-        initSeqRef.current === myInit &&
-        loadMoreSeqRef.current === myMore
-      ) {
+      if (moreCtrlRef.current === ctrl) {
+        moreCtrlRef.current = null;
         setLoadingMore(false);
       }
     }
-  };
+  }, [ctxItems, loadingMore, session.id]);
 
-  const rows: InspectorRowData[] = ctxItems.map((c) => {
-    const kind = inferContextKind(c, itemsById);
-    return {
-      key: c.position,
-      kind,
-      payload: c.payload || {},
-      searchText: [`pos #${c.position}`, c.item_id, c.llm_call_id].filter(Boolean).join(" "),
-      badges: (
-        <>
-          <span class="pill mono">pos #{c.position}</span>
-          <span class="muted small mono">item {c.item_id}</span>
-          <span class={`kind-badge kind-${kind} mono`}>{kind}</span>
-          {c.llm_call_id != null && <span class="muted small mono">call {c.llm_call_id}</span>}
-        </>
-      ),
-    };
-  });
+  const rows = useMemo<InspectorRowData[]>(
+    () =>
+      ctxItems.map((c) => {
+        const kind = inferContextKind(c, itemsById);
+        return {
+          key: c.position,
+          kind,
+          payload: c.payload || {},
+          searchText: [`pos #${c.position}`, c.item_id, c.llm_call_id].filter(Boolean).join(" "),
+          badges: (
+            <>
+              <span class="pill mono">pos #{c.position}</span>
+              <span class="muted small mono">item {c.item_id}</span>
+              <span class={`kind-badge kind-${kind} mono`}>{kind}</span>
+              {c.llm_call_id != null && <span class="muted small mono">call {c.llm_call_id}</span>}
+            </>
+          ),
+        };
+      }),
+    [ctxItems, itemsById]
+  );
 
   const lastIn = summary?.last_input_tokens;
   const pct =
@@ -558,7 +620,7 @@ export function ContextView({
           type="button"
           class="btn-ghost btn-xs"
           disabled={loading}
-          onClick={() => void loadInitial(session.id)}
+          onClick={() => setReloadNonce((n) => n + 1)}
         >
           <Icon n="refresh" s={12} />
           <span>{t("Refresh")}</span>

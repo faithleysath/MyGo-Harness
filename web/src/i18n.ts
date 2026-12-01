@@ -408,15 +408,11 @@ const ZH = {
   "Enter a nonnegative whole number within the safe integer range.": "请输入安全整数范围内的非负整数。",
   "Tier limits must increase and the final tier must be unlimited.": "阶梯上限必须递增，最后一档必须无上限。",
   "Enter a valid timestamp with timezone or Unix milliseconds.": "请输入有效的带时区时间或 Unix 毫秒时间戳。",
-  "Each version must start at a different time.": "各版本的生效时间不能重复。",
   "Select at least one weekday.": "请至少选择一天。",
   "Enter a UTC time from 00:00 to 24:00.": "请输入 00:00 至 24:00 的 UTC 时间。",
   "The end time must be later than the start time.": "结束时间必须晚于开始时间。",
-  "Periods cannot overlap on the same weekday.": "同一天的定价时段不能重叠。",
   "Enter a valid 32-bit year.": "请输入有效的 32 位年份。",
-  "Years must be unique.": "年份不能重复。",
-  "Enter a valid date in a covered year.": "请输入覆盖年份内的有效日期。",
-  "Holiday dates must be unique.": "节假日日期不能重复。",
+  "Enter a valid date (YYYY-MM-DD).": "请输入有效的日期（YYYY-MM-DD）。",
   "Untitled session": "未命名会话",
   "Rename session": "重命名会话",
   "Configure first model": "配置第一个模型",
@@ -446,7 +442,8 @@ const ZH = {
   "Cache write": "缓存写入",
   "Tools": "工具",
   "authorized": "已授权",
-  "unauthorized": "未授权",
+  "required": "需登录",
+  "pending": "授权中",
   "text": "文本",
   "image": "图片",
   "audio": "音频",
@@ -465,13 +462,21 @@ export type Msg = keyof typeof ZH;
 
 export const I18nContext = createContext<Locale>("zh");
 
+const T_ZH = (s: Msg): string => ZH[s];
+const T_EN = (s: Msg): string => s;
+const I18N_ZH = { locale: "zh" as const, t: T_ZH };
+const I18N_EN = { locale: "en" as const, t: T_EN };
+
+export function getTranslator(locale: Locale): (s: Msg) => string {
+  return locale === "zh" ? T_ZH : T_EN;
+}
+
 export function tr(locale: Locale, s: Msg): string {
   return locale === "zh" ? ZH[s] : s;
 }
 
 export function useI18n(): { locale: Locale; t: (s: Msg) => string } {
-  const locale = useContext(I18nContext);
-  return { locale, t: (s: Msg) => tr(locale, s) };
+  return useContext(I18nContext) === "zh" ? I18N_ZH : I18N_EN;
 }
 
 const STATUS_ZH: Record<string, string> = {

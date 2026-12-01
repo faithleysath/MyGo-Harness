@@ -1,4 +1,5 @@
 import type { ComponentChildren } from "preact";
+import { useMemo } from "preact/hooks";
 
 const LANG_ALIASES: Record<string, string> = {
   js: "js",
@@ -145,10 +146,13 @@ function renderCode(code: string, family: string): ComponentChildren[] {
 }
 
 export function HighlightedCode({ code, lang }: { code: string; lang?: string }) {
-  if (!code || code.length > 24000) return <>{code}</>;
-  const family = LANG_ALIASES[(lang || "").toLowerCase()];
-  if (!family) return <>{code}</>;
-  if (family === "diff") return <>{renderDiff(code)}</>;
-  if (family === "json") return <>{renderJson(code)}</>;
-  return <>{renderCode(code, family)}</>;
+  const nodes = useMemo(() => {
+    if (!code || code.length > 24000) return code;
+    const family = LANG_ALIASES[(lang || "").toLowerCase()];
+    if (!family) return code;
+    if (family === "diff") return renderDiff(code);
+    if (family === "json") return renderJson(code);
+    return renderCode(code, family);
+  }, [code, lang]);
+  return <>{nodes}</>;
 }

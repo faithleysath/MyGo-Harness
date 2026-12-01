@@ -125,8 +125,8 @@ function toBook(draft: DraftBook): PriceBook {
     versions: draft.versions.map((version) => ({
       ...version,
       ...calendar(version),
-      effective_from: typeof version.effective_from === "string" && /^-?\d+$/.test(version.effective_from)
-        ? Number(version.effective_from) : version.effective_from,
+      effective_from: typeof version.effective_from === "string" && /^-?\d+$/.test(version.effective_from.trim())
+        ? Number(version.effective_from.trim()) : typeof version.effective_from === "string" ? version.effective_from.trim() : version.effective_from,
       default_tiers: version.default_tiers.map(tier),
       ...(version.periods === undefined ? {} : { periods: version.periods.map((period) => ({
         ...period,
@@ -139,66 +139,30 @@ function toBook(draft: DraftBook): PriceBook {
   } as PriceBook;
 }
 
-function daysInMonth(year: number, month: number): number {
-  if (month === 2) return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? 29 : 28;
-  return [4, 6, 9, 11].includes(month) ? 30 : 31;
+const ISO_DATE_RE = /^[+-]?\d{4,6}-\d{2}-\d{2}$/;
+const RFC3339_LIKE_RE = /^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$/;
+
+function isValidEffectiveFrom(value: number | string): boolean {
+  if (typeof value === "number") return Number.isSafeInteger(value);
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (/^-?\d+$/.test(trimmed)) return Number.isSafeInteger(Number(trimmed));
+  return RFC3339_LIKE_RE.test(trimmed);
 }
 
-function dateYear(value: string): number | null {
-  const match = /^(\d{4}|-\d{4,6}|\+\d{5,6})-(\d{2})-(\d{2})$/.exec(value);
-  if (!match) return null;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const canonicalYear = year < 0 ? `-${String(-year).padStart(4, "0")}` : year > 9999 ? `+${year}` : String(year).padStart(4, "0");
-  return canonicalYear === match[1] && year >= -262143 && year <= 262142 && month >= 1 && month <= 12 && day >= 1 && day <= daysInMonth(year, month) ? year : null;
-}
-
-// Compare instants at nanosecond precision, as the server does; Date.parse loses sub-millisecond digits.
-function instant(value: number | string): bigint | null {
-  if (typeof value === "number" || /^-?\d+$/.test(value)) {
-    const millis = Number(value);
-    if (!Number.isSafeInteger(millis)) return null;
-    const year = new Date(millis).getUTCFullYear();
-    if (!Number.isFinite(year) || year < -262143 || year > 262142) return null;
-    let seconds = BigInt(millis) / 1000n;
-    let remainder = BigInt(millis) % 1000n;
-    if (remainder < 0n) { seconds -= 1n; remainder += 1000n; }
-    return seconds * 2_000_000_000n + remainder * 1_000_000n;
-  }
-  const match = /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}:\d{2})$/.exec(value);
-  if (!match || dateYear(`${match[1]}-${match[2]}-${match[3]}`) === null) return null;
-  const hour = Number(match[4]), minute = Number(match[5]), second = Number(match[6]);
-  const zone = match[8];
-  const zoneHour = zone.length === 1 ? 0 : Number(zone.slice(1, 3));
-  const zoneMinute = zone.length === 1 ? 0 : Number(zone.slice(4, 6));
-  if (hour > 23 || minute > 59 || second > 60 || zoneHour > 23 || zoneMinute > 59) return null;
-  const date = new Date(0);
-  date.setUTCFullYear(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
-  date.setUTCHours(hour, minute, Math.min(second, 59), 0);
-  const offset = (zoneHour * 60 + zoneMinute) * (zone[0] === "-" ? -1 : 1);
-  const millis = date.getTime() - offset * 60_000;
-  const fraction = BigInt((match[7] || "").slice(0, 9).padEnd(9, "0"));
-  // Chrono keeps a leap second distinct from the following second.
-  return BigInt(millis / 1000) * 2_000_000_000n + (second === 60 ? 1_000_000_000n : 0n) + fraction;
-}
-
+// Lightweight structural validation so toBook() conversions stay type-safe;
+// authoritative RFC 3339, leap-year, duplicate, and overlap rules live in src/pricing.rs.
 function validate(draft: DraftBook): Errors {
   const errors: Errors = {};
   const calendar = (value: DraftCalendar, path: string) => {
-    const years = new Set<number>();
     for (const [i, text] of (value.covered_years || []).entries()) {
       const year = Number(text);
-      if (!/^-?\d+$/.test(text) || !Number.isInteger(year) || year < -2147483648 || year > 2147483647) errors[`${path}.years.${i}`] = "Enter a valid 32-bit year.";
-      else if (years.has(year)) errors[`${path}.years.${i}`] = "Years must be unique.";
-      else years.add(year);
+      if (!/^-?\d+$/.test(text) || !Number.isInteger(year) || year < -2147483648 || year > 2147483647) {
+        errors[`${path}.years.${i}`] = "Enter a valid 32-bit year.";
+      }
     }
-    const dates = new Set<string>();
     for (const [i, text] of (value.holiday_dates || []).entries()) {
-      const year = dateYear(text);
-      if (year === null || !years.has(year)) errors[`${path}.dates.${i}`] = "Enter a valid date in a covered year.";
-      else if (dates.has(text)) errors[`${path}.dates.${i}`] = "Holiday dates must be unique.";
-      else dates.add(text);
+      if (!ISO_DATE_RE.test(text)) errors[`${path}.dates.${i}`] = "Enter a valid date (YYYY-MM-DD).";
     }
   };
   const tiers = (values: DraftTier[], path: string) => {
@@ -212,44 +176,37 @@ function validate(draft: DraftBook): Errors {
         errors[key] = "Enter a nonnegative whole number within the safe integer range.";
       } else if (i === values.length - 1 || Number(limit) <= previous) {
         errors[key] = "Tier limits must increase and the final tier must be unlimited.";
-      } else previous = Number(limit);
+      } else {
+        previous = Number(limit);
+      }
       for (const rate of rateKeys) {
         const text = tier.rates[rate];
-        if (text != null && !/^\d+(?:\.\d+)?$/.test(text)) errors[`${path}.${i}.rates.${rate}`] = "Enter a nonnegative decimal, such as 0 or 1.25.";
+        if (text != null && !/^\d+(?:\.\d+)?$/.test(text)) {
+          errors[`${path}.${i}.rates.${rate}`] = "Enter a nonnegative decimal, such as 0 or 1.25.";
+        }
       }
     }
   };
   calendar(draft, "book");
-  const starts = new Set<string>();
   draft.versions.forEach((version, i) => {
     const path = `versions.${i}`;
-    const at = instant(version.effective_from);
-    if (at === null) errors[`${path}.effective_from`] = "Enter a valid timestamp with timezone or Unix milliseconds.";
-    else if (starts.has(String(at))) errors[`${path}.effective_from`] = "Each version must start at a different time.";
-    else starts.add(String(at));
+    if (!isValidEffectiveFrom(version.effective_from)) {
+      errors[`${path}.effective_from`] = "Enter a valid timestamp with timezone or Unix milliseconds.";
+    }
     calendar(version, path);
     tiers(version.default_tiers, `${path}.default_tiers`);
-    const intervals: { day: number; start: number; end: number; index: number }[] = [];
     (version.periods || []).forEach((period, j) => {
       const pp = `${path}.periods.${j}`;
-      if (!period.weekdays.length || period.weekdays.some((day) => !Number.isInteger(day) || day < 1 || day > 7) || new Set(period.weekdays).size !== period.weekdays.length) errors[`${pp}.weekdays`] = "Select at least one weekday.";
-      const start = parseMinute(period.start_minute), end = parseMinute(period.end_minute);
+      if (!period.weekdays.length) errors[`${pp}.weekdays`] = "Select at least one weekday.";
+      const start = parseMinute(period.start_minute);
+      const end = parseMinute(period.end_minute);
       if (start === null) errors[`${pp}.start_minute`] = "Enter a UTC time from 00:00 to 24:00.";
       if (end === null) errors[`${pp}.end_minute`] = "Enter a UTC time from 00:00 to 24:00.";
-      if (start !== null && end !== null) {
-        if (start >= end) errors[`${pp}.end_minute`] = "The end time must be later than the start time.";
-        else for (const day of period.weekdays) intervals.push({ day, start, end, index: j });
+      if (start !== null && end !== null && start >= end) {
+        errors[`${pp}.end_minute`] = "The end time must be later than the start time.";
       }
       tiers(period.tiers, `${pp}.tiers`);
     });
-    intervals.sort((a, b) => a.day - b.day || a.start - b.start || a.end - b.end);
-    for (let j = 1; j < intervals.length; j++) {
-      const a = intervals[j - 1], b = intervals[j];
-      if (a.day === b.day && a.end > b.start) {
-        errors[`${path}.periods.${a.index}.start_minute`] = "Periods cannot overlap on the same weekday.";
-        errors[`${path}.periods.${b.index}.start_minute`] = "Periods cannot overlap on the same weekday.";
-      }
-    }
   });
   return errors;
 }
@@ -493,8 +450,8 @@ export function PricingEditor({ value, onChange }: { value: PriceBook | null; on
         </section>)}
         <div><button type="button" class="btn-ghost btn-xs" onClick={() => update((book) => {
           let at = Date.now();
-          const used = new Set(book.versions.map((version) => String(instant(version.effective_from))));
-          while (used.has(String(instant(at)))) at++;
+          const used = new Set(book.versions.map((version) => String(version.effective_from)));
+          while (used.has(String(at))) at++;
           book.versions.push({ effective_from: at, default_tiers: [emptyTier()], periods: [] });
         })}>{t("Add version")}</button></div>
         <CalendarFields calendar={draft} path="book" context={context} select={(book) => book} />

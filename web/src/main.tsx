@@ -1,73 +1,61 @@
 import type { TargetedSubmitEvent } from "preact";
 import { render } from "preact";
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { apiFetch, consumeHashToken, copyText, errorMessage, setToken } from "./api.ts";
 import {
-  ApiError,
-  apiFetch,
-  apiFetchWithHeaders,
-  connectSse,
-  consumeHashToken,
-  copyText,
-  discardHashToken,
-  errorMessage,
-  getToken,
-  makeIdempotencyKey,
-  setToken,
-  setUnauthorizedHandler,
-} from "./api.ts";
+  EMPTY_ITEMS,
+  createSession as storeCreateSession,
+  deleteBranch,
+  deleteSession,
+  forkActiveFromItem,
+  forkSession,
+  initAuth,
+  killTask,
+  loadCatalog,
+  loadMore,
+  onChangeRunNode,
+  onChangeText,
+  onRemoveAttachment,
+  onSubmitComposer,
+  onToggleTasksOpen,
+  onUploadFiles,
+  patchSession,
+  pauseSession,
+  refreshClusterBadge,
+  resumeSession,
+  selectSession,
+  setAuthed,
+  setBannerErr,
+  setStoreLocale,
+  showToast,
+  signOut,
+  syncGlobal,
+  useAppState,
+  withdrawActiveMsg,
+} from "./appStore.ts";
 import { Composer } from "./Composer.tsx";
 import type { ClusterNodeOption } from "./Composer.tsx";
-import { I18nContext, readLocalePref, resolveLocale, saveLocalePref, statusText, tr, useI18n } from "./i18n.ts";
-import type { LocalePref, Msg } from "./i18n.ts";
+import {
+  I18nContext,
+  getTranslator,
+  readLocalePref,
+  resolveLocale,
+  saveLocalePref,
+  statusText,
+  useI18n,
+} from "./i18n.ts";
+import type { LocalePref } from "./i18n.ts";
 import { BrandMark, Icon } from "./Icons.tsx";
 import { ContextView, TraceView } from "./Inspector.tsx";
 import { Settings } from "./Settings.tsx";
 import type { SettingsTabId } from "./Settings.tsx";
 import { Sidebar } from "./Sidebar.tsx";
-import {
-  applyDraftDelta,
-  applyDraftStarted,
-  applyLocalPatch,
-  applySessionEvent,
-  buildContentBlocks,
-  createGlobalSessionSync,
-  createSessionSync,
-  dropDraftForSaved,
-  emptyComposer,
-  mergeItems,
-  reconcileSubmittedComposer,
-} from "./state.ts";
-import type { GlobalSessionSync, SessionSync } from "./state.ts";
+import { emptyComposer } from "./state.ts";
 import { Timeline } from "./Timeline.tsx";
-import type {
-  ActiveDraft,
-  ActiveTask,
-  CallsSummary,
-  ClusterStatus,
-  ComposerAttachment,
-  ComposerDraft,
-  DraftDeltaEvent,
-  DraftStartedEvent,
-  HistoryItem,
-  LlmCallInfo,
-  MainTab,
-  MediaKind,
-  ModelInfo,
-  ProviderInfo,
-  RetryNotice,
-  SessionDeletedEvent,
-  SessionInfo,
-  SessionStatusEvent,
-  SseStatus,
-  SubmittedComposerSnapshot,
-  ThemePref,
-} from "./types.ts";
+import type { ClusterStatus, MainTab, SessionInfo, SseStatus, ThemePref } from "./types.ts";
 import { InlineConfirm, ToastHost, parseErrorSummary } from "./ui.tsx";
-import type { ToastItem } from "./ui.tsx";
 
 consumeHashToken();
-
-const EMPTY_ITEMS: HistoryItem[] = [];
 
 function readThemePref(): ThemePref {
   try {
@@ -510,19 +498,14 @@ function TopBar({
   );
 }
 
-function revokeAttachments(attachments: ComposerAttachment[]): void {
-  for (const a of attachments || []) {
-    if (a.preview) URL.revokeObjectURL(a.preview);
-  }
-}
-
 function App() {
-  const [authed, setAuthed] = useState<boolean | null>(null);
+  const store = useAppState();
   const [themePref, setThemePrefState] = useState<ThemePref>(readThemePref);
   const [localePref, setLocalePrefState] = useState<LocalePref>(readLocalePref);
   const locale = useMemo(() => resolveLocale(localePref), [localePref]);
-  const t = (s: Msg) => tr(locale, s);
+  const t = getTranslator(locale);
 
+  const [activeTab, setActiveTab] = useState<MainTab>("chat");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
@@ -537,104 +520,13 @@ function App() {
     tab: SettingsTabId;
     sessionFilter: string;
   }>({ open: false, tab: "models", sessionFilter: "" });
-
-  const [providers, setProviders] = useState<ProviderInfo[]>([]);
-  const [models, setModels] = useState<ModelInfo[]>([]);
-  const [sessions, setSessions] = useState<SessionInfo[]>([]);
-  const [activeId, setActiveId] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<MainTab>("chat");
-  const [clusterStatus, setClusterStatus] = useState<ClusterStatus | null>(null);
-  const [runNodeBySid, setRunNodeBySid] = useState<Record<string, string>>({});
-  const runNodeBySidRef = useRef<Record<string, string>>({});
-  runNodeBySidRef.current = runNodeBySid;
-  const [mcpRefreshNonce, setMcpRefreshNonce] = useState(0);
-
-  const [itemsState, setItemsState] = useState<{ sid: string | null; list: HistoryItem[] }>({
-    sid: null,
-    list: EMPTY_ITEMS,
-  });
-  const items = itemsState.sid === activeId ? itemsState.list : EMPTY_ITEMS;
-  const [hasMore, setHasMore] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [queuedIds, setQueuedIds] = useState<Set<string>>(() => new Set());
-  const [draft, setDraft] = useState<ActiveDraft | null>(null);
-  const [retryNotice, setRetryNotice] = useState<RetryNotice | null>(null);
-  const [tasks, setTasks] = useState<ActiveTask[]>([]);
-  const [tasksOpen, setTasksOpen] = useState(false);
-  const tasksOpenRef = useRef(false);
-  tasksOpenRef.current = tasksOpen;
-  const [summary, setSummary] = useState<CallsSummary | null>(null);
-  const [callsById, setCallsById] = useState<Map<string, LlmCallInfo>>(() => new Map());
-  const [contextRefreshNonce, setContextRefreshNonce] = useState(0);
-  const [sseStatus, setSseStatus] = useState<SseStatus>("open");
-  const [globalSseStatus, setGlobalSseStatus] = useState<SseStatus>("open");
-  const [bannerErr, setBannerErr] = useState("");
   const [dismissedErrKey, setDismissedErrKey] = useState("");
   const [errExpanded, setErrExpanded] = useState(false);
-  const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const toastSeqRef = useRef(0);
-  const toastTimersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
-
-  const showToast = (text: string, tone: ToastItem["tone"] = "default") => {
-    const id = ++toastSeqRef.current;
-    setToasts((prev) => [...prev.slice(-2), { id, text, tone }]);
-    const timer = setTimeout(() => {
-      toastTimersRef.current.delete(id);
-      setToasts((prev) => prev.filter((x) => x.id !== id));
-    }, 2600);
-    toastTimersRef.current.set(id, timer);
-  };
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    return () => {
-      for (const timer of toastTimersRef.current.values()) clearTimeout(timer);
-      toastTimersRef.current.clear();
-    };
+    initAuth();
   }, []);
-
-  const [composers, setComposers] = useState<Record<string, ComposerDraft>>({});
-  const [uploadingBySid, setUploadingBySid] = useState<Record<string, number>>({});
-  const [sendingBySid, setSendingBySid] = useState<Record<string, boolean>>({});
-
-  const searchInputRef = useRef<HTMLInputElement>(null);
-  const activeIdRef = useRef<string | null>(null);
-  activeIdRef.current = activeId;
-  const sessionsRef = useRef<SessionInfo[]>([]);
-  sessionsRef.current = sessions;
-  const composersRef = useRef<Record<string, ComposerDraft>>({});
-  composersRef.current = composers;
-  const sendingRef = useRef<Record<string, boolean>>({});
-  sendingRef.current = sendingBySid;
-  const globalSyncRef = useRef<GlobalSessionSync | null>(null);
-  const itemsRef = useRef<HistoryItem[]>([]);
-  itemsRef.current = items;
-  const callsByIdRef = useRef<Map<string, LlmCallInfo>>(callsById);
-  callsByIdRef.current = callsById;
-  const inFlightCallIdsRef = useRef<Set<string>>(new Set());
-  const failedCallIdsRef = useRef<Set<string>>(new Set());
-  const sessionEpochRef = useRef(0);
-  const sessionSyncRef = useRef<SessionSync | null>(null);
-
-  const updateComposer = (sid: string, fn: (cur: ComposerDraft) => ComposerDraft) => {
-    setComposers((prev) => {
-      const cur = prev[sid] || emptyComposer();
-      const next = fn(cur);
-      if (next === cur) return prev;
-      composersRef.current = { ...prev, [sid]: next };
-      return composersRef.current;
-    });
-  };
-
-  const cleanupComposer = (sid: string) => {
-    setComposers((prev) => {
-      if (!prev[sid]) return prev;
-      revokeAttachments(prev[sid].attachments);
-      const next = { ...prev };
-      delete next[sid];
-      composersRef.current = next;
-      return next;
-    });
-  };
 
   useEffect(() => {
     const apply = () => {
@@ -654,18 +546,19 @@ function App() {
 
   useEffect(() => {
     saveLocalePref(localePref);
+    setStoreLocale(locale);
     document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
   }, [localePref, locale]);
 
-  const cycleTheme = () => {
+  const cycleTheme = useCallback(() => {
     setThemePrefState((cur) => (cur === "system" ? "light" : cur === "light" ? "dark" : "system"));
-  };
+  }, []);
 
-  const cycleLocale = () => {
+  const cycleLocale = useCallback(() => {
     setLocalePrefState((cur) => (cur === "auto" ? "zh" : cur === "zh" ? "en" : "auto"));
-  };
+  }, []);
 
-  const toggleSidebarCollapse = () => {
+  const toggleSidebarCollapse = useCallback(() => {
     setSidebarCollapsed((prev) => {
       const next = !prev;
       try {
@@ -674,12 +567,47 @@ function App() {
       } catch {}
       return next;
     });
-  };
+  }, []);
 
-  const createSessionRef = useRef<() => void>(() => {});
+  const openSidebar = useCallback(() => {
+    setSidebarCollapsed(false);
+    try {
+      localStorage.removeItem("mygo_sidebar_collapsed");
+    } catch {}
+    setSidebarOpen(true);
+  }, []);
+
+  const openSettings = useCallback(
+    (tab: SettingsTabId, sid = "") => setSettingsState({ open: true, tab, sessionFilter: sid }),
+    []
+  );
+
+  const closeSettings = useCallback(
+    () => setSettingsState((s) => ({ ...s, open: false })),
+    []
+  );
+
+  const openModelsSettings = useCallback(() => openSettings("models"), [openSettings]);
+  const openUsageSettings = useCallback((sid: string) => openSettings("usage", String(sid)), [openSettings]);
+
+  const handleCreateSession = useCallback(async () => {
+    const res = await storeCreateSession();
+    if (res === "no_models") openSettings("models");
+  }, [openSettings]);
+
+  const handleClusterChanged = useCallback(() => {
+    void refreshClusterBadge();
+    void loadCatalog().catch(() => {});
+    syncGlobal();
+  }, []);
+
+  const handleSignOut = useCallback(() => {
+    setSettingsState({ open: false, tab: "models", sessionFilter: "" });
+    signOut();
+  }, []);
 
   useEffect(() => {
-    if (!authed) return;
+    if (!store.authed) return;
     const onKey = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
       const key = e.key.toLowerCase();
@@ -706,861 +634,50 @@ function App() {
         toggleSidebarCollapse();
       } else if (e.altKey && !mod && key === "n" && !settingsState.open) {
         e.preventDefault();
-        createSessionRef.current();
+        void handleCreateSession();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [authed, settingsState.open]);
+  }, [store.authed, settingsState.open, toggleSidebarCollapse, handleCreateSession]);
 
-  const refreshClusterBadge = async (): Promise<void> => {
-    try {
-      const status = await apiFetch<ClusterStatus>("/cluster");
-      setClusterStatus(status);
-    } catch {}
-  };
-
-  useEffect(() => {
-    if (!authed) return;
-    const onFocus = () => {
-      if (document.visibilityState === "visible") void refreshClusterBadge();
-    };
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") void refreshClusterBadge();
-    }, 20_000);
-    window.addEventListener("focus", onFocus);
-    document.addEventListener("visibilitychange", onFocus);
-    return () => {
-      clearInterval(timer);
-      window.removeEventListener("focus", onFocus);
-      document.removeEventListener("visibilitychange", onFocus);
-    };
-  }, [authed]);
-
-  useEffect(() => {
-    setUnauthorizedHandler(() => setAuthed(false));
-    apiFetch<ClusterStatus>("/cluster", { token: getToken() })
-      .then((status) => {
-        setClusterStatus(status);
-        setAuthed(true);
-      })
-      .catch((e) => {
-        if (e instanceof ApiError && e.status === 401) {
-          discardHashToken();
-          setAuthed(false);
-        } else setBannerErr(errorMessage(e));
-      });
-  }, []);
-
-  const fetchAllSessions = async (): Promise<SessionInfo[]> => {
-    const all: SessionInfo[] = [];
-    let after = "";
-    while (true) {
-      const q = after ? `after=${encodeURIComponent(after)}&limit=200` : "limit=200";
-      const page = await apiFetch<SessionInfo[]>(`/sessions?${q}`);
-      all.push(...page);
-      if (page.length < 200) break;
-      after = page[page.length - 1].id;
-    }
-    return all;
-  };
-
-  const loadCatalog = async (): Promise<void> => {
-    const [prov, mods] = await Promise.all([
-      apiFetch<ProviderInfo[]>("/providers?include_archived=true"),
-      apiFetch<ModelInfo[]>("/models?include_archived=true"),
-    ]);
-    setProviders(prov);
-    setModels(mods);
-  };
-
-  useEffect(() => {
-    if (!authed) return;
-    let alive = true;
-    let selectedInitial = false;
-    loadCatalog().catch((e) => alive && setBannerErr(errorMessage(e)));
-    void refreshClusterBadge();
-
-    const sync = createGlobalSessionSync({
-      fetchSessions: fetchAllSessions,
-      fetchSession: (id) => apiFetch<SessionInfo>(`/sessions/${id}`),
-      getSession: (id) => sessionsRef.current.find((s) => s.id === id),
-      onSnapshot: (merged) => {
-        if (!alive) return;
-        setSessions(merged);
-        if (!selectedInitial) {
-          if (activeIdRef.current != null) {
-            selectedInitial = true;
-          } else {
-            let saved: string | null = null;
-            try {
-              saved = localStorage.getItem("mygo_sid");
-            } catch {}
-            const chosen =
-              merged.find((s) => s.id === saved) ||
-              [...merged].sort((a, b) => b.updated_at - a.updated_at)[0];
-            if (chosen) {
-              selectedInitial = true;
-              setActiveId(chosen.id);
-            }
-          }
-        } else if (activeIdRef.current != null && !merged.some((s) => s.id === activeIdRef.current)) {
-          cleanupComposer(activeIdRef.current);
-          setActiveId(null);
-        }
-      },
-      onLocalPatchApplied: (updated) => {
-        if (alive) setSessions((prev) => applyLocalPatch(prev, updated));
-      },
-      onDelta: (name, data) => {
-        if (alive) setSessions((prev) => applySessionEvent(prev, name, data));
-      },
-      onDeleted: (id) => {
-        if (!alive) return;
-        cleanupComposer(id);
-        setActiveId((cur) => (cur === id ? null : cur));
-      },
-      onError: (msg) => {
-        if (alive) setBannerErr(msg);
-      },
-    });
-    globalSyncRef.current = sync;
-    void sync.sync();
-
-    const ctrl = new AbortController();
-    connectSse("/events", {
-      signal: ctrl.signal,
-      onStatus: setGlobalSseStatus,
-      onEvent: (name, data) => {
-        if (name === "ready" || name === "resync") {
-          void sync.sync();
-          void refreshClusterBadge();
-        } else if (name === "session.created" || name === "session.updated") {
-          sync.onEvent(name, data as SessionInfo);
-        } else if (name === "session.status") {
-          sync.onEvent(name, data as SessionStatusEvent);
-        } else if (name === "session.deleted") {
-          sync.onEvent(name, data as SessionDeletedEvent);
-        } else if (name === "catalog.updated") {
-          void loadCatalog().catch(() => {});
-        } else if (name === "mcp.updated") {
-          setMcpRefreshNonce((n) => n + 1);
-        }
-      },
-    });
-    return () => {
-      alive = false;
-      sync.dispose();
-      if (globalSyncRef.current === sync) globalSyncRef.current = null;
-      ctrl.abort();
-    };
-  }, [authed]);
-
-  useEffect(() => {
-    if (activeId) {
-      try {
-        localStorage.setItem("mygo_sid", String(activeId));
-      } catch {}
-    }
-  }, [activeId]);
-
-  const syncVisibleCalls = async (
-    sid: string,
-    list: HistoryItem[],
-    retryFailed = false,
-    epoch = sessionEpochRef.current
-  ): Promise<void> => {
-    if (sessionEpochRef.current !== epoch || activeIdRef.current !== sid) return;
-    if (retryFailed) failedCallIdsRef.current.clear();
-
-    const missing: string[] = [];
-    const seen = new Set<string>();
-    for (const item of list) {
-      if (item.kind !== "assistant_message" || item.llm_call_id == null) continue;
-      const callId = item.llm_call_id;
-      if (seen.has(callId)) continue;
-      seen.add(callId);
-      if (inFlightCallIdsRef.current.has(callId)) continue;
-      if (!retryFailed && failedCallIdsRef.current.has(callId)) continue;
-      const existing = callsByIdRef.current.get(callId);
-      if (existing && existing.status !== "in_flight") continue;
-      missing.push(callId);
-    }
-    if (missing.length === 0) return;
-
-    for (const id of missing) inFlightCallIdsRef.current.add(id);
-    const fetched: LlmCallInfo[] = [];
-    let cursor = 0;
-    const workerCount = Math.min(6, missing.length);
-    try {
-      await Promise.all(
-        Array.from({ length: workerCount }, async () => {
-          while (cursor < missing.length && sessionEpochRef.current === epoch && activeIdRef.current === sid) {
-            const callId = missing[cursor++];
-            try {
-              const call = await apiFetch<LlmCallInfo>(`/calls/${encodeURIComponent(callId)}`);
-              if (sessionEpochRef.current !== epoch || activeIdRef.current !== sid) return;
-              fetched.push(call);
-            } catch {
-              if (sessionEpochRef.current === epoch && activeIdRef.current === sid) {
-                failedCallIdsRef.current.add(callId);
-              }
-            }
-          }
-        })
-      );
-    } finally {
-      if (sessionEpochRef.current === epoch && activeIdRef.current === sid) {
-        for (const id of missing) inFlightCallIdsRef.current.delete(id);
-      }
-    }
-
-    if (sessionEpochRef.current !== epoch || activeIdRef.current !== sid || fetched.length === 0) return;
-    setCallsById((prev) => {
-      const next = new Map(prev);
-      for (const c of fetched) next.set(c.id, c);
-      callsByIdRef.current = next;
-      return next;
-    });
-  };
-
-  useEffect(() => {
-    if (!authed || !activeId || itemsState.sid !== activeId) return;
-    void syncVisibleCalls(activeId, itemsState.list);
-  }, [authed, activeId, itemsState]);
-
-  useEffect(() => {
-    const epoch = ++sessionEpochRef.current;
-    setLoadingMore(false);
-    setTasksOpen(false);
-    tasksOpenRef.current = false;
-    itemsRef.current = [];
-    callsByIdRef.current = new Map();
-    setCallsById(new Map());
-    inFlightCallIdsRef.current.clear();
-    failedCallIdsRef.current.clear();
-    if (!authed || !activeId) {
-      setItemsState({ sid: null, list: EMPTY_ITEMS });
-      setDraft(null);
-      setQueuedIds(new Set());
-      setTasks([]);
-      setSummary(null);
-      setHasMore(false);
-      return;
-    }
-    const sid = activeId;
-    setItemsState({ sid, list: EMPTY_ITEMS });
-    setDraft(null);
-    setRetryNotice(null);
-    setHasMore(false);
-    setBannerErr("");
-
-    let disposed = false;
-    let sidecarInFlight = false;
-    let sidecarAgain = false;
-
-    const triggerSidecars = (): void => {
-      if (disposed || sessionEpochRef.current !== epoch) return;
-      if (sidecarInFlight) {
-        sidecarAgain = true;
-        return;
-      }
-      sidecarInFlight = true;
-      void (async () => {
-        try {
-          const [queued, sum, tlist] = await Promise.all([
-            apiFetch<HistoryItem[]>(`/sessions/${sid}/messages?status=queued&limit=200`),
-            apiFetch<CallsSummary>(`/calls/summary?session_id=${encodeURIComponent(sid)}`),
-            apiFetch<ActiveTask[]>(`/sessions/${sid}/tasks${tasksOpenRef.current ? "?include_output=true" : ""}`),
-          ]);
-          if (disposed || sessionEpochRef.current !== epoch || activeIdRef.current !== sid) return;
-          setQueuedIds(new Set(queued.map((m) => m.id)));
-          setSummary(sum);
-          setTasks(tlist);
-          setContextRefreshNonce((n) => n + 1);
-          void syncVisibleCalls(sid, itemsRef.current, true, epoch);
-        } catch {
-        } finally {
-          sidecarInFlight = false;
-          if (sidecarAgain && !disposed && sessionEpochRef.current === epoch) {
-            sidecarAgain = false;
-            triggerSidecars();
-          }
-        }
-      })();
-    };
-
-    const closedCalls = new Set<string>();
-    const closedItems = new Set<string>();
-    let clearedThroughCallId = "";
-    const isCallClosed = (callId: string) =>
-      closedCalls.has(callId) || (clearedThroughCallId !== "" && callId <= clearedThroughCallId);
-
-    const fetchHistoryPage = async (url: string, signal?: AbortSignal) => {
-      const { data, headers } = await apiFetchWithHeaders<HistoryItem[]>(url, { signal });
-      return { items: data, view: headers.get("X-History-View") || "" };
-    };
-    const sessionSync = createSessionSync({
-      fetchInitial: () => fetchHistoryPage(`/sessions/${sid}/history?tail=true&limit=50`),
-      fetchAfter: (afterId, expectedView) => {
-        const params = new URLSearchParams({ limit: "200", view: expectedView });
-        if (afterId) params.set("after", afterId);
-        return fetchHistoryPage(`/sessions/${sid}/history?${params.toString()}`);
-      },
-      fetchBefore: (beforeId, expectedView, signal) => {
-        const params = new URLSearchParams({ before: beforeId, limit: "50", view: expectedView });
-        return fetchHistoryPage(`/sessions/${sid}/history?${params.toString()}`, signal);
-      },
-      onLoadingOlder: setLoadingMore,
-      onItems: (page) => {
-        if (activeIdRef.current === sid && sessionEpochRef.current === epoch) {
-          setItemsState((prev) => ({
-            sid,
-            list: mergeItems(prev.sid === sid ? prev.list : EMPTY_ITEMS, page),
-          }));
-        }
-      },
-      onReplaceItems: (hist) => {
-        if (activeIdRef.current === sid && sessionEpochRef.current === epoch) {
-          setItemsState({ sid, list: hist });
-        }
-      },
-      onHasMore: (more) => {
-        if (activeIdRef.current === sid && sessionEpochRef.current === epoch) setHasMore(more);
-      },
-      onSidecars: triggerSidecars,
-      onError: (msg) => {
-        if (activeIdRef.current === sid && sessionEpochRef.current === epoch) setBannerErr(msg);
-      },
-    });
-    sessionSyncRef.current = sessionSync;
-    sessionSync.start();
-
-    let sseView = "";
-    const ctrl = new AbortController();
-    connectSse(`/sessions/${sid}/events`, {
-      signal: ctrl.signal,
-      onOpen: (view) => {
-        sseView = view;
-      },
-      onStatus: setSseStatus,
-      onEvent: (name, data) => {
-        if (activeIdRef.current !== sid || sessionEpochRef.current !== epoch) return;
-        if (name === "ready") {
-          const sess = data as SessionInfo;
-          globalSyncRef.current?.touchSession(sid);
-          setSessions((prev) => prev.map((s) => (s.id === sess.id ? sess : s)));
-          setDraft(null);
-          setRetryNotice(null);
-          sessionSync.onReady(sseView);
-        } else if (name === "stream.snapshot") {
-          const snap = data as ActiveDraft;
-          if (!isCallClosed(snap.llm_call_id)) {
-            const liveItems = Array.isArray(snap.items)
-              ? snap.items.filter((d) => !closedItems.has(`${snap.llm_call_id}:${d.output_index}`))
-              : [];
-            setDraft(liveItems.length ? { llm_call_id: snap.llm_call_id, items: liveItems } : null);
-          }
-        } else if (name === "item.started") {
-          const ev = data as DraftStartedEvent;
-          if (isCallClosed(ev.llm_call_id) || closedItems.has(`${ev.llm_call_id}:${ev.output_index}`)) return;
-          setDraft((prev) => applyDraftStarted(prev, ev));
-        } else if (name === "item.delta") {
-          const ev = data as DraftDeltaEvent;
-          if (isCallClosed(ev.llm_call_id) || closedItems.has(`${ev.llm_call_id}:${ev.output_index}`)) return;
-          setRetryNotice(null);
-          setDraft((prev) => applyDraftDelta(prev, ev));
-        } else if (name === "stream.clear") {
-          const ev = data as { llm_call_id?: string } | null;
-          const clearId = ev?.llm_call_id;
-          if (clearId != null) {
-            closedCalls.add(clearId);
-            if (clearId > clearedThroughCallId) clearedThroughCallId = clearId;
-            setDraft((prev) => {
-              if (prev && prev.llm_call_id <= clearId) {
-                closedCalls.add(prev.llm_call_id);
-                return null;
-              }
-              return prev;
-            });
-          }
-        } else if (name === "attempt.retry") {
-          const ev = data as RetryNotice;
-          setDraft((prev) => {
-            if (prev?.llm_call_id != null) closedCalls.add(prev.llm_call_id);
-            return null;
-          });
-          setRetryNotice(ev);
-        } else if (name === "item.saved") {
-          const item = data as HistoryItem;
-          sessionSync.onLiveItem(item);
-          setDraft((prev) => {
-            const { next, droppedIndex } = dropDraftForSaved(prev, item);
-            if (droppedIndex !== null && item.llm_call_id != null) {
-              closedItems.add(`${item.llm_call_id}:${droppedIndex}`);
-            }
-            return next;
-          });
-          if (item.kind === "user_message") {
-            setQueuedIds((prev) => new Set([...prev, item.id]));
-          } else if (item.kind === "withdrawal" && item.target_id) {
-            const targetId = item.target_id;
-            setQueuedIds((prev) => {
-              const next = new Set(prev);
-              next.delete(targetId);
-              return next;
-            });
-          } else {
-            triggerSidecars();
-          }
-        } else if (name === "session.status") {
-          const ev = data as SessionStatusEvent;
-          setRetryNotice(null);
-          if (ev.status === "idle" || ev.status === "paused") {
-            setDraft((prev) => {
-              if (prev?.llm_call_id != null) closedCalls.add(prev.llm_call_id);
-              return null;
-            });
-          }
-          globalSyncRef.current?.touchSession(sid);
-          setSessions((prev) =>
-            prev.map((s) =>
-              s.id === sid
-                ? {
-                    ...s,
-                    status: ev.status,
-                    last_error: ev.reason || "",
-                    updated_at: ev.updated_at ?? s.updated_at,
-                    runner_node_id: ev.runner_node_id !== undefined ? ev.runner_node_id : s.runner_node_id,
-                  }
-                : s
-            )
-          );
-          triggerSidecars();
-        } else if (name === "session.updated") {
-          const updated = data as SessionInfo;
-          globalSyncRef.current?.touchSession(sid);
-          setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
-        } else if (name === "session.reset") {
-          closedCalls.clear();
-          closedItems.clear();
-          clearedThroughCallId = "";
-          setDraft(null);
-          setRetryNotice(null);
-          globalSyncRef.current?.touchSession(sid);
-          apiFetch<SessionInfo>(`/sessions/${sid}`)
-            .then((sess) => {
-              if (activeIdRef.current === sid && sessionEpochRef.current === epoch) {
-                globalSyncRef.current?.touchSession(sid);
-                setSessions((prev) => prev.map((s) => (s.id === sess.id ? sess : s)));
-              }
-            })
-            .catch(() => {});
-          sessionSync.onReset();
-        } else if (name === "resync") {
-          setRetryNotice(null);
-          const evView =
-            data && typeof data === "object" && typeof (data as { view?: unknown }).view === "string"
-              ? (data as { view: string }).view
-              : undefined;
-          globalSyncRef.current?.touchSession(sid);
-          apiFetch<SessionInfo>(`/sessions/${sid}`)
-            .then((sess) => {
-              if (activeIdRef.current === sid && sessionEpochRef.current === epoch) {
-                globalSyncRef.current?.touchSession(sid);
-                setSessions((prev) => prev.map((s) => (s.id === sess.id ? sess : s)));
-              }
-            })
-            .catch(() => {});
-          sessionSync.onResync(evView);
-        }
-      },
-    });
-
-    return () => {
-      disposed = true;
-      sessionSyncRef.current = null;
-      sessionSync.dispose();
-      ctrl.abort();
-    };
-  }, [authed, activeId]);
-
+  const items = store.itemsState.sid === store.activeId ? store.itemsState.list : EMPTY_ITEMS;
   const activeSession = useMemo(
-    () => sessions.find((s) => s.id === activeId) || null,
-    [sessions, activeId]
+    () => store.sessions.find((s) => s.id === store.activeId) || null,
+    [store.sessions, store.activeId]
   );
 
-  const shouldPollTasks =
-    Boolean(authed && activeId) &&
-    (tasks.length > 0 ||
-      activeSession?.status === "running" ||
-      activeSession?.status === "pausing" ||
-      Boolean(activeSession?.runner_node_id));
-
   const clusterNodes = useMemo<ClusterNodeOption[]>(() => {
-    if (!clusterStatus) return [];
+    if (!store.clusterStatus) return [];
     return [
-      { id: clusterStatus.self.node_id, name: clusterStatus.self.name, online: true, isSelf: true },
-      ...clusterStatus.peers.map((p) => ({
+      { id: store.clusterStatus.self.node_id, name: store.clusterStatus.self.name, online: true, isSelf: true },
+      ...store.clusterStatus.peers.map((p) => ({
         id: p.node_id,
         name: p.name,
         online: p.online,
         isSelf: false,
       })),
     ];
-  }, [clusterStatus]);
+  }, [store.clusterStatus]);
 
   const nodeNameById = useMemo(
     () => new Map(clusterNodes.map((n) => [n.id, n.name])),
     [clusterNodes]
   );
 
-  const onChangeRunNode = (sid: string, node: string) => {
-    setRunNodeBySid((prev) => {
-      const next = { ...prev };
-      if (node) next[sid] = node;
-      else delete next[sid];
-      runNodeBySidRef.current = next;
-      return next;
-    });
-  };
-
-  useEffect(() => {
-    if (!shouldPollTasks || !activeId) return;
-    const sid = activeId;
-    const query = tasksOpen ? "?include_output=true" : "";
-    const timer = setInterval(() => {
-      apiFetch<ActiveTask[]>(`/sessions/${sid}/tasks${query}`)
-        .then((list) => {
-          if (activeIdRef.current === sid) setTasks(list);
-        })
-        .catch(() => {});
-    }, 2000);
-    return () => clearInterval(timer);
-  }, [shouldPollTasks, activeId, tasksOpen]);
-
-  const onToggleTasksOpen = (open: boolean) => {
-    tasksOpenRef.current = open;
-    setTasksOpen(open);
-    if (open && activeId) {
-      const sid = activeId;
-      apiFetch<ActiveTask[]>(`/sessions/${sid}/tasks?include_output=true`)
-        .then((list) => {
-          if (activeIdRef.current === sid) setTasks(list);
-        })
-        .catch(() => {});
-    }
-  };
-
-  const modelsById = useMemo(() => new Map(models.map((m) => [m.id, m])), [models]);
-
-  const createSession = async () => {
-    setBannerErr("");
-    try {
-      const available = models.filter((x) => !x.archived_at && !x.provider_archived_at);
-      if (available.length === 0) {
-        setBannerErr(t("Add an active model before creating a session."));
-        openSettings("models");
-        return;
-      }
-      let savedModelId: string | null = null;
-      let savedEffort: string | null = null;
-      try {
-        savedModelId = localStorage.getItem("mygo_last_model_id");
-        savedEffort = localStorage.getItem("mygo_last_reasoning_effort");
-      } catch {}
-      const selected =
-        (savedModelId ? available.find((x) => x.id === savedModelId) : undefined) || available[0];
-      const body: Record<string, unknown> = { model_id: selected.id };
-      if (savedEffort && selected.reasoning_efforts.includes(savedEffort)) {
-        body.reasoning_effort = savedEffort;
-      }
-      const s = await apiFetch<SessionInfo>("/sessions", { method: "POST", body });
-      try {
-        localStorage.setItem("mygo_last_model_id", s.model_id);
-        if (s.reasoning_effort) localStorage.setItem("mygo_last_reasoning_effort", s.reasoning_effort);
-      } catch {}
-      const added = globalSyncRef.current
-        ? globalSyncRef.current.onLocalCreated(s)
-        : (setSessions((prev) => applySessionEvent(prev, "session.created", s)), true);
-      if (added) setActiveId(s.id);
-    } catch (e) {
-      setBannerErr(errorMessage(e));
-    }
-  };
-  createSessionRef.current = () => {
-    void createSession();
-  };
-
-  const deleteSession = async (sid: string) => {
-    setBannerErr("");
-    try {
-      await apiFetch(`/sessions/${sid}`, { method: "DELETE" });
-      if (globalSyncRef.current) {
-        globalSyncRef.current.onEvent("session.deleted", { id: sid });
-      } else {
-        cleanupComposer(sid);
-        setSessions((prev) => applySessionEvent(prev, "session.deleted", { id: sid }));
-        if (activeId === sid) setActiveId(null);
-      }
-    } catch (e) {
-      setBannerErr(errorMessage(e));
-    }
-  };
-
-  const patchSession = async (
-    sid: string,
-    patch: Partial<Pick<SessionInfo, "title" | "model_id" | "reasoning_effort" | "active_head">>
-  ) => {
-    setBannerErr("");
-    const baseVersion = globalSyncRef.current?.getSessionVersion(sid) ?? 0;
-    try {
-      const updated = await apiFetch<SessionInfo>(`/sessions/${sid}`, { method: "PATCH", body: patch });
-      if (patch.model_id !== undefined || patch.reasoning_effort !== undefined) {
-        try {
-          localStorage.setItem("mygo_last_model_id", updated.model_id);
-          if (updated.reasoning_effort) {
-            localStorage.setItem("mygo_last_reasoning_effort", updated.reasoning_effort);
-          } else {
-            localStorage.removeItem("mygo_last_reasoning_effort");
-          }
-        } catch {}
-      }
-      if (globalSyncRef.current) globalSyncRef.current.onLocalPatch(updated, baseVersion);
-      else setSessions((prev) => applyLocalPatch(prev, updated));
-      if (patch.active_head !== undefined && sid === activeIdRef.current) {
-        sessionSyncRef.current?.onReset();
-      }
-    } catch (e) {
-      setBannerErr(errorMessage(e));
-    }
-  };
-
-  const forkSession = async (sid: string, opts?: { from_head?: string; from_item?: string }) => {
-    setBannerErr("");
-    try {
-      const created = await apiFetch<SessionInfo>(`/sessions/${sid}/fork`, {
-        method: "POST",
-        body: opts ?? {},
-      });
-      const added = globalSyncRef.current
-        ? globalSyncRef.current.onLocalCreated(created)
-        : (setSessions((prev) => applySessionEvent(prev, "session.created", created)), true);
-      if (added) {
-        setActiveId(created.id);
-        showToast(t("Forked into new session"), "ok");
-      }
-    } catch (e) {
-      setBannerErr(errorMessage(e));
-    }
-  };
-
-  const deleteBranch = async (sid: string, headId: string) => {
-    setBannerErr("");
-    const baseVersion = globalSyncRef.current?.getSessionVersion(sid) ?? 0;
-    try {
-      const updated = await apiFetch<SessionInfo>(`/sessions/${sid}/branches/${headId}`, {
-        method: "DELETE",
-      });
-      if (globalSyncRef.current) globalSyncRef.current.onLocalPatch(updated, baseVersion);
-      else setSessions((prev) => applyLocalPatch(prev, updated));
-      showToast(t("Branch deleted"));
-    } catch (e) {
-      setBannerErr(errorMessage(e));
-    }
-  };
-  const loadMore = async () => {
-    if (activeId && itemsState.sid === activeId && items.length) {
-      await sessionSyncRef.current?.loadOlder(items[0].id);
-    }
-  };
-
-  const onChangeText = (sid: string, text: string) => {
-    updateComposer(sid, (c) => ({
-      ...c,
-      text,
-      version: (c.version ?? 0) + 1,
-      textVersion: (c.textVersion ?? 0) + 1,
-      pending: null,
-      error: "",
-    }));
-  };
-
-  const onRemoveAttachment = (sid: string, aid: string) => {
-    updateComposer(sid, (c) => {
-      const target = c.attachments.find((a) => a.id === aid);
-      if (target?.preview) URL.revokeObjectURL(target.preview);
-      return {
-        ...c,
-        attachments: c.attachments.filter((a) => a.id !== aid),
-        version: (c.version ?? 0) + 1,
-        pending: null,
-        error: "",
-      };
-    });
-  };
-
-  const onUploadFiles = async (targetSid: string, files: FileList | null) => {
-    const list = Array.from(files || []).filter((f) => /^(image|audio|video)\//.test(f.type));
-    if (!list.length) {
-      updateComposer(targetSid, (c) => ({
-        ...c,
-        error: t("Only image, audio, or video files are supported."),
-      }));
-      return;
-    }
-    updateComposer(targetSid, (c) => ({ ...c, error: "" }));
-    setUploadingBySid((prev) => ({ ...prev, [targetSid]: (prev[targetSid] || 0) + 1 }));
-    try {
-      for (const file of list) {
-        const res = await apiFetch<{ id: string }>("/attachments", {
-          method: "POST",
-          headers: { "Content-Type": file.type },
-          body: file,
-        });
-        const kind = file.type.split("/")[0] as MediaKind;
-        const preview = kind === "image" ? URL.createObjectURL(file) : null;
-        if (!sessionsRef.current.some((s) => s.id === targetSid)) {
-          if (preview) URL.revokeObjectURL(preview);
-          return;
-        }
-        updateComposer(targetSid, (c) => ({
-          ...c,
-          version: (c.version ?? 0) + 1,
-          pending: null,
-          attachments: [
-            ...c.attachments,
-            { id: res.id, kind, name: file.name || `${kind}-${res.id}`, preview },
-          ],
-        }));
-      }
-    } catch (e) {
-      updateComposer(targetSid, (c) => ({ ...c, error: errorMessage(e) }));
-    } finally {
-      setUploadingBySid((prev) => {
-        const nextCount = (prev[targetSid] || 1) - 1;
-        if (nextCount <= 0) {
-          const copy = { ...prev };
-          delete copy[targetSid];
-          return copy;
-        }
-        return { ...prev, [targetSid]: nextCount };
-      });
-    }
-  };
-
-  const onSubmitComposer = async (targetSid: string, startRun: boolean) => {
-    if (sendingRef.current[targetSid]) return;
-    const cur = composersRef.current[targetSid] || emptyComposer();
-    const content = buildContentBlocks(cur);
-
-    if (content.length === 0) {
-      if (!startRun) return;
-      setSendingBySid((prev) => ({ ...prev, [targetSid]: true }));
-      updateComposer(targetSid, (c) => ({ ...c, error: "" }));
-      const targetNode = runNodeBySidRef.current[targetSid];
-      try {
-        await apiFetch(`/sessions/${targetSid}/run`, {
-          method: "PUT",
-          ...(targetNode ? { body: { node: targetNode } } : {}),
-        });
-      } catch (e) {
-        if (sessionsRef.current.some((s) => s.id === targetSid)) {
-          updateComposer(targetSid, (c) => ({ ...c, error: errorMessage(e) }));
-        }
-      } finally {
-        setSendingBySid((prev) => ({ ...prev, [targetSid]: false }));
-      }
-      return;
-    }
-
-    const contentJson = JSON.stringify(content);
-    const key = cur.pending?.contentJson === contentJson ? cur.pending.key : makeIdempotencyKey();
-    const submitted: SubmittedComposerSnapshot = {
-      key,
-      version: cur.version ?? 0,
-      textVersion: cur.textVersion ?? 0,
-      attachmentIds: new Set(cur.attachments.map((a) => a.id)),
-    };
-    updateComposer(targetSid, (c) => ({ ...c, pending: { key, contentJson }, error: "" }));
-    setSendingBySid((prev) => ({ ...prev, [targetSid]: true }));
-
-    try {
-      try {
-        await apiFetch(`/sessions/${targetSid}/messages`, {
-          method: "POST",
-          headers: { "Idempotency-Key": key },
-          body: { content },
-        });
-      } catch (e) {
-        const status = e instanceof ApiError ? e.status : 0;
-        const clientRejected = status >= 400 && status < 500;
-        if (!sessionsRef.current.some((s) => s.id === targetSid)) return;
-        updateComposer(targetSid, (c) => ({
-          ...c,
-          pending: clientRejected && c.pending?.key === key ? null : c.pending,
-          error: errorMessage(e),
-        }));
-        return;
-      }
-
-      if (!sessionsRef.current.some((s) => s.id === targetSid)) return;
-      updateComposer(targetSid, (c) => {
-        const { next, removed } = reconcileSubmittedComposer(c, submitted);
-        revokeAttachments(removed);
-        return next;
-      });
-
-      if (startRun) {
-        const targetNode = runNodeBySidRef.current[targetSid];
-        try {
-          await apiFetch(`/sessions/${targetSid}/run`, {
-            method: "PUT",
-            ...(targetNode ? { body: { node: targetNode } } : {}),
-          });
-        } catch (e) {
-          if (!sessionsRef.current.some((s) => s.id === targetSid)) return;
-          updateComposer(targetSid, (c) => ({
-            ...c,
-            error: `${t("Message queued, but failed to start run:")} ${errorMessage(e)}`,
-          }));
-        }
-      }
-    } finally {
-      setSendingBySid((prev) => ({ ...prev, [targetSid]: false }));
-    }
-  };
-
-  const openSidebar = () => {
-    setSidebarCollapsed(false);
-    try {
-      localStorage.removeItem("mygo_sidebar_collapsed");
-    } catch {}
-    setSidebarOpen(true);
-  };
-
-  const openSettings = (tab: SettingsTabId, sid = "") =>
-    setSettingsState({ open: true, tab, sessionFilter: sid });
-
+  const modelsById = useMemo(() => new Map(store.models.map((m) => [m.id, m])), [store.models]);
   const activeModel = activeSession?.model_id ? modelsById.get(activeSession.model_id) : undefined;
   const availableModelsCount = useMemo(
-    () => models.filter((m) => !m.archived_at && !m.provider_archived_at).length,
-    [models]
+    () => store.models.filter((m) => !m.archived_at && !m.provider_archived_at).length,
+    [store.models]
   );
-
-  const withdrawMsg = (mid: string) => {
-    if (!activeSession) return;
-    void apiFetch(`/sessions/${activeSession.id}/messages/${mid}`, { method: "DELETE" })
-      .then(() => showToast(t("Message withdrawn")))
-      .catch((e) => setBannerErr(errorMessage(e)));
-  };
 
   const sessionErrKey =
     activeSession && activeSession.last_error
       ? `${activeSession.id}:${activeSession.last_error}`
       : "";
   const sessionErrVisible = Boolean(sessionErrKey && dismissedErrKey !== sessionErrKey);
-  const effectiveBannerErr = bannerErr || (sessionErrVisible ? activeSession?.last_error || "" : "");
+  const effectiveBannerErr = store.bannerErr || (sessionErrVisible ? activeSession?.last_error || "" : "");
   const parsedErr = useMemo(
     () => (effectiveBannerErr ? parseErrorSummary(effectiveBannerErr) : null),
     [effectiveBannerErr]
@@ -1575,24 +692,24 @@ function App() {
   const isChatEmpty =
     Boolean(activeSession) &&
     items.length === 0 &&
-    !draft &&
+    !store.draft &&
     !activeIsBusy &&
-    !hasMore &&
-    !loadingMore &&
-    !retryNotice;
+    !store.hasMore &&
+    !store.loadingMore &&
+    !store.retryNotice;
 
   const activeRunNodeName = useMemo(() => {
     if (!activeSession) return null;
-    const chosenId = activeSession.runner_node_id || runNodeBySid[activeSession.id];
+    const chosenId = activeSession.runner_node_id || store.runNodeBySid[activeSession.id];
     if (chosenId) return nodeNameById.get(chosenId) || chosenId.slice(0, 8);
-    return clusterStatus?.self.name || null;
-  }, [activeSession, runNodeBySid, nodeNameById, clusterStatus]);
+    return store.clusterStatus?.self.name || null;
+  }, [activeSession, store.runNodeBySid, nodeNameById, store.clusterStatus]);
 
   return (
     <I18nContext.Provider value={locale}>
-      {authed === null ? (
+      {store.authed === null ? (
         <div class="gate-wrap"><div class="muted">{t("Connecting…")}</div></div>
-      ) : !authed ? (
+      ) : !store.authed ? (
         <TokenGate
           themePref={themePref}
           localePref={localePref}
@@ -1603,18 +720,18 @@ function App() {
       ) : (
         <div class="layout">
           <Sidebar
-            sessions={sessions}
-            activeId={activeId}
+            sessions={store.sessions}
+            activeId={store.activeId}
             open={sidebarOpen}
             collapsed={sidebarCollapsed}
             searchOpen={searchOpen}
-            clusterStatus={clusterStatus}
-            globalSseStatus={globalSseStatus}
+            clusterStatus={store.clusterStatus}
+            globalSseStatus={store.globalSseStatus}
             nodeNameById={nodeNameById}
             themePref={themePref}
             searchInputRef={searchInputRef}
-            onSelect={setActiveId}
-            onCreate={createSession}
+            onSelect={selectSession}
+            onCreate={handleCreateSession}
             onDelete={deleteSession}
             onCycleTheme={cycleTheme}
             onOpenSettingsTab={(tab) => openSettings(tab)}
@@ -1634,11 +751,11 @@ function App() {
                       : null
                   }
                   nodeNameById={nodeNameById}
-                  sseStatus={sseStatus}
+                  sseStatus={store.sseStatus}
                   sidebarCollapsed={sidebarCollapsed}
                   activeTab={activeTab}
                   itemCount={items.length}
-                  hasHiddenError={Boolean(sessionErrKey && !sessionErrVisible && !bannerErr)}
+                  hasHiddenError={Boolean(sessionErrKey && !sessionErrVisible && !store.bannerErr)}
                   onReopenError={() => setDismissedErrKey("")}
                   onSelectTab={setActiveTab}
                   onOpenSidebar={openSidebar}
@@ -1677,17 +794,11 @@ function App() {
                           <Icon n="copy" s={11} />
                           <span>{t("Copy")}</span>
                         </button>
-                        {activeSession.status === "paused" && activeSession.last_error && !bannerErr && (
+                        {activeSession.status === "paused" && activeSession.last_error && !store.bannerErr && (
                           <button
                             type="button"
                             class="btn-primary btn-xs"
-                            onClick={() => {
-                              const targetNode = runNodeBySidRef.current[activeSession.id];
-                              void apiFetch(`/sessions/${activeSession.id}/run`, {
-                                method: "PUT",
-                                ...(targetNode ? { body: { node: targetNode } } : {}),
-                              }).catch((e) => setBannerErr(errorMessage(e)));
-                            }}
+                            onClick={() => resumeSession(activeSession.id)}
                           >
                             <Icon n="play" s={11} />
                             <span>{t("Resume")}</span>
@@ -1699,7 +810,7 @@ function App() {
                           aria-label={t("Dismiss")}
                           title={t("Dismiss")}
                           onClick={() => {
-                            if (bannerErr) setBannerErr("");
+                            if (store.bannerErr) setBannerErr("");
                             else if (sessionErrKey) setDismissedErrKey(sessionErrKey);
                           }}
                         >
@@ -1718,52 +829,44 @@ function App() {
                     <Timeline
                       session={activeSession}
                       items={items}
-                      hasMore={hasMore}
-                      loadingMore={loadingMore}
-                      queuedIds={queuedIds}
-                      draft={draft}
-                      retryNotice={retryNotice}
-                      callsById={callsById}
+                      hasMore={store.hasMore}
+                      loadingMore={store.loadingMore}
+                      queuedIds={store.queuedIds}
+                      draft={store.draft}
+                      retryNotice={store.retryNotice}
+                      callsById={store.callsById}
                       activeModel={activeModel}
                       effortLabel={activeSession.reasoning_effort}
                       runNodeName={activeRunNodeName}
                       onLoadMore={loadMore}
-                      onWithdraw={withdrawMsg}
-                      onOpenSettings={() => openSettings("models")}
-                      onForkFromItem={(itemId) => void forkSession(activeSession.id, { from_item: itemId })}
+                      onWithdraw={withdrawActiveMsg}
+                      onOpenSettings={openModelsSettings}
+                      onForkFromItem={forkActiveFromItem}
                     />
                     <Composer
                       session={activeSession}
-                      providers={providers}
-                      models={models}
-                      draft={composers[activeSession.id] || emptyComposer()}
-                      uploading={Boolean(uploadingBySid[activeSession.id])}
-                      sending={Boolean(sendingBySid[activeSession.id])}
-                      tasks={tasks}
-                      tasksOpen={tasksOpen}
+                      providers={store.providers}
+                      models={store.models}
+                      draft={store.composers[activeSession.id] || emptyComposer()}
+                      uploading={Boolean(store.uploadingBySid[activeSession.id])}
+                      sending={Boolean(store.sendingBySid[activeSession.id])}
+                      tasks={store.tasks}
+                      tasksOpen={store.tasksOpen}
                       onToggleTasksOpen={onToggleTasksOpen}
-                      queuedCount={queuedIds.size}
-                      summary={summary}
+                      queuedCount={store.queuedIds.size}
+                      summary={store.summary}
                       clusterNodes={clusterNodes}
-                      runNode={runNodeBySid[activeSession.id] || ""}
+                      runNode={store.runNodeBySid[activeSession.id] || ""}
                       onChangeRunNode={onChangeRunNode}
                       onChangeText={onChangeText}
                       onUploadFiles={onUploadFiles}
                       onRemoveAttachment={onRemoveAttachment}
                       onSubmit={onSubmitComposer}
-                      onPause={(mode) =>
-                        void apiFetch(`/sessions/${activeSession.id}/run?mode=${mode}`, { method: "DELETE" }).catch((e) =>
-                          setBannerErr(errorMessage(e))
-                        )
-                      }
-                      onKillTask={(tid) =>
-                        void apiFetch(`/sessions/${activeSession.id}/tasks/${tid}`, { method: "DELETE" }).catch((e) =>
-                          setBannerErr(errorMessage(e))
-                        )
-                      }
+                      onPause={(mode) => pauseSession(activeSession.id, mode)}
+                      onKillTask={(tid) => killTask(activeSession.id, tid)}
                       onPatchSession={patchSession}
-                      onOpenUsage={(sid) => openSettings("usage", String(sid))}
-                      onOpenModels={() => openSettings("models")}
+                      onOpenUsage={openUsageSettings}
+                      onOpenModels={openModelsSettings}
                     />
                   </div>
                 )}
@@ -1772,12 +875,12 @@ function App() {
                   <TraceView
                     key={activeSession.id}
                     items={items}
-                    hasMore={hasMore}
-                    loadingMore={loadingMore}
-                    queuedIds={queuedIds}
-                    draft={draft}
+                    hasMore={store.hasMore}
+                    loadingMore={store.loadingMore}
+                    queuedIds={store.queuedIds}
+                    draft={store.draft}
                     onLoadMore={loadMore}
-                    onWithdraw={withdrawMsg}
+                    onWithdraw={withdrawActiveMsg}
                   />
                 )}
 
@@ -1786,9 +889,9 @@ function App() {
                     key={activeSession.id}
                     session={activeSession}
                     items={items}
-                    summary={summary}
+                    summary={store.summary}
                     ctxLimit={activeModel?.context_window_tokens}
-                    refreshNonce={contextRefreshNonce}
+                    refreshNonce={store.contextRefreshNonce}
                   />
                 )}
               </>
@@ -1817,7 +920,7 @@ function App() {
                         <button
                           type="button"
                           class="btn-primary"
-                          onClick={() => openSettings("models")}
+                          onClick={openModelsSettings}
                         >
                           <Icon n="sliders" s={14} />
                           <span>{t("Configure first model")}</span>
@@ -1828,11 +931,11 @@ function App() {
                     <>
                       <p class="muted">{t("Select a session from the sidebar or create a new one.")}</p>
                       <div class="row gap-1">
-                        <button type="button" class="btn-primary" onClick={createSession}>
+                        <button type="button" class="btn-primary" onClick={() => void handleCreateSession()}>
                           <Icon n="plus" s={14} />
                           <span>{t("New Session")}</span>
                         </button>
-                        <button type="button" class="btn-ghost" onClick={() => openSettings("models")}>
+                        <button type="button" class="btn-ghost" onClick={openModelsSettings}>
                           <Icon n="settings" s={14} />
                           <span>{t("Settings")}</span>
                         </button>
@@ -1846,10 +949,10 @@ function App() {
 
           {settingsState.open && (
             <Settings
-              providers={providers}
-              models={models}
-              sessions={sessions}
-              mcpRefreshNonce={mcpRefreshNonce}
+              providers={store.providers}
+              models={store.models}
+              sessions={store.sessions}
+              mcpRefreshNonce={store.mcpRefreshNonce}
               themePref={themePref}
               localePref={localePref}
               initialTab={settingsState.tab}
@@ -1857,21 +960,13 @@ function App() {
               onSetThemePref={setThemePrefState}
               onSetLocalePref={setLocalePrefState}
               onRefreshCatalog={loadCatalog}
-              onClusterChanged={() => {
-                void refreshClusterBadge();
-                void loadCatalog().catch(() => {});
-                void globalSyncRef.current?.sync();
-              }}
+              onClusterChanged={handleClusterChanged}
               onToast={showToast}
-              onSignOut={() => {
-                setToken("");
-                setSettingsState({ open: false, tab: "models", sessionFilter: "" });
-                setAuthed(false);
-              }}
-              onClose={() => setSettingsState((s) => ({ ...s, open: false }))}
+              onSignOut={handleSignOut}
+              onClose={closeSettings}
             />
           )}
-          <ToastHost toasts={toasts} />
+          <ToastHost toasts={store.toasts} />
         </div>
       )}
     </I18nContext.Provider>

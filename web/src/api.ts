@@ -216,37 +216,108 @@ export function connectSse(path: string, { onOpen, onEvent, onStatus, signal }: 
   return stop;
 }
 
-const mediaCache = new Map<string, string>();
+interface MediaEntry {
+  url: string;
+  refs: number;
+  evicted: boolean;
+}
+
+const mediaCache = new Map<string, MediaEntry>();
+const evictedMedia = new Map<string, MediaEntry>();
+const mediaInFlight = new Map<string, Promise<MediaEntry>>();
 const MAX_MEDIA_CACHE = 48;
 
-export async function fetchMediaUrl(id: string): Promise<string> {
-  const key = id;
-  const cached = mediaCache.get(key);
-  if (cached !== undefined) {
-    mediaCache.delete(key);
-    mediaCache.set(key, cached);
-    return cached;
-  }
-  const headers = new Headers();
-  const token = getToken();
-  if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(`/attachments/${id}`, { headers });
-  if (res.status === 401) {
-    setToken("");
-    onUnauthorized();
-  }
-  if (!res.ok) throw new ApiError(`HTTP ${res.status}`, res.status);
-  const blob = await res.blob();
-  const url = URL.createObjectURL(blob);
-  mediaCache.set(key, url);
+function evictMediaIfNeeded(): void {
   while (mediaCache.size > MAX_MEDIA_CACHE) {
     const firstKey = mediaCache.keys().next().value;
     if (firstKey === undefined) break;
-    const oldUrl = mediaCache.get(firstKey);
+    const entry = mediaCache.get(firstKey);
     mediaCache.delete(firstKey);
-    if (oldUrl) URL.revokeObjectURL(oldUrl);
+    if (!entry) continue;
+    entry.evicted = true;
+    if (entry.refs <= 0) {
+      URL.revokeObjectURL(entry.url);
+    } else {
+      evictedMedia.set(firstKey, entry);
+    }
   }
-  return url;
+}
+
+function retainMediaEntry(id: string, entry: MediaEntry): { url: string; release: () => void } {
+  entry.refs += 1;
+  let released = false;
+  return {
+    url: entry.url,
+    release: () => {
+      if (released) return;
+      released = true;
+      entry.refs -= 1;
+      if (entry.refs <= 0 && entry.evicted) {
+        if (evictedMedia.get(id) === entry) evictedMedia.delete(id);
+        URL.revokeObjectURL(entry.url);
+      }
+    },
+  };
+}
+
+export function invalidateMediaUrl(id: string, url?: string): void {
+  const cached = mediaCache.get(id);
+  if (cached && (!url || cached.url === url)) {
+    mediaCache.delete(id);
+    cached.evicted = true;
+    if (cached.refs <= 0) URL.revokeObjectURL(cached.url);
+    else evictedMedia.set(id, cached);
+  }
+  const evicted = evictedMedia.get(id);
+  if (evicted && (!url || evicted.url === url) && evicted.refs <= 0) {
+    evictedMedia.delete(id);
+    URL.revokeObjectURL(evicted.url);
+  }
+}
+
+export async function acquireMediaUrl(id: string): Promise<{ url: string; release: () => void }> {
+  const cached = mediaCache.get(id);
+  if (cached) {
+    mediaCache.delete(id);
+    mediaCache.set(id, cached);
+    return retainMediaEntry(id, cached);
+  }
+  const liveEvicted = evictedMedia.get(id);
+  if (liveEvicted) {
+    evictedMedia.delete(id);
+    liveEvicted.evicted = false;
+    mediaCache.set(id, liveEvicted);
+    evictMediaIfNeeded();
+    return retainMediaEntry(id, liveEvicted);
+  }
+  let pending = mediaInFlight.get(id);
+  if (!pending) {
+    pending = (async () => {
+      const headers = new Headers();
+      const token = getToken();
+      if (token) headers.set("Authorization", `Bearer ${token}`);
+      const res = await fetch(`/attachments/${id}`, { headers });
+      if (res.status === 401) {
+        setToken("");
+        onUnauthorized();
+      }
+      if (!res.ok) throw new ApiError(`HTTP ${res.status}`, res.status);
+      const blob = await res.blob();
+      const entry: MediaEntry = { url: URL.createObjectURL(blob), refs: 0, evicted: false };
+      mediaCache.set(id, entry);
+      evictMediaIfNeeded();
+      return entry;
+    })();
+    mediaInFlight.set(id, pending);
+    void pending.finally(() => {
+      if (mediaInFlight.get(id) === pending) mediaInFlight.delete(id);
+    });
+  }
+  const entry = await pending;
+  if (entry.evicted && !evictedMedia.has(id)) {
+    return acquireMediaUrl(id);
+  }
+  return retainMediaEntry(id, entry);
 }
 
 export function formatCost(nanoUsd: number | null | undefined): string {

@@ -140,13 +140,20 @@ fn ensure_webui() {
             latest_src = Some(latest_src.map_or(mtime, |cur| std::cmp::max(cur, mtime)));
         }
     }
-    println!("cargo::rerun-if-changed=web/src");
-    if let Ok(entries) = std::fs::read_dir("web/src") {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            println!("cargo::rerun-if-changed={}", path.display());
-            if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
-                latest_src = Some(latest_src.map_or(mtime, |cur| std::cmp::max(cur, mtime)));
+    let mut stack = vec![Path::new("web/src").to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        println!("cargo::rerun-if-changed={}", dir.display());
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    println!("cargo::rerun-if-changed={}", path.display());
+                    if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
+                        latest_src = Some(latest_src.map_or(mtime, |cur| std::cmp::max(cur, mtime)));
+                    }
+                }
             }
         }
     }

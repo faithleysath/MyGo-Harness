@@ -240,9 +240,66 @@ struct Filter {
     model_id: Option<ModelId>,
     after: Option<CallId>,
     limit: Option<i64>,
+    ids: Option<String>,
 }
 
 async fn list(State(app): State<App>, Query(q): Query<Filter>) -> Result<Json<Vec<Call>>> {
+    if let Some(raw_ids) = q.ids {
+        if q.after.is_some() || q.limit.is_some() {
+            return Err(Error::bad("ids cannot be combined with after or limit"));
+        }
+        let mut ids = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for part in raw_ids.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                return Err(Error::bad("ids contains an empty entry"));
+            }
+            let id: CallId = trimmed.parse().map_err(Error::bad)?;
+            if seen.insert(id) {
+                if ids.len() >= 200 {
+                    return Err(Error::bad("expected 1..200 call ids"));
+                }
+                ids.push(id);
+            }
+        }
+        if ids.is_empty() {
+            return Err(Error::bad("expected 1..200 call ids"));
+        }
+        return app
+            .db
+            .call(move |s| {
+                let mut sql = String::from(
+                    "SELECT * FROM llm_calls WHERE (?1 IS NULL OR session_id=?1) AND (?2 IS NULL OR model_id=?2) AND id IN (",
+                );
+                for idx in 0..ids.len() {
+                    if idx > 0 {
+                        sql.push(',');
+                    }
+                    use std::fmt::Write;
+                    let _ = write!(sql, "?{}", idx + 3);
+                }
+                sql.push_str(") ORDER BY id");
+                let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(ids.len() + 2);
+                bind.push(match q.session_id {
+                    Some(sid) => rusqlite::types::Value::Text(sid.as_str().to_owned()),
+                    None => rusqlite::types::Value::Null,
+                });
+                bind.push(match q.model_id {
+                    Some(mid) => rusqlite::types::Value::Text(mid.as_str().to_owned()),
+                    None => rusqlite::types::Value::Null,
+                });
+                for id in ids {
+                    bind.push(rusqlite::types::Value::Text(id.as_str().to_owned()));
+                }
+                let mut stmt = s.conn.prepare(&sql)?;
+                Ok(Json(
+                    stmt.query_map(rusqlite::params_from_iter(bind), row)?
+                        .collect::<rusqlite::Result<_>>()?,
+                ))
+            })
+            .await;
+    }
     let limit = q.limit.unwrap_or(50);
     if !(1..=200).contains(&limit) {
         return Err(Error::bad("expected limit 1..200"));
