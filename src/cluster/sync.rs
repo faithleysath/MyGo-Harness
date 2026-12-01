@@ -1366,6 +1366,9 @@ impl SyncEngine {
                 any_changed = true;
                 total_rows += row_count;
             }
+            if outcome.notify_catalog {
+                self.signal.notify_changes(true, Vec::new());
+            }
             if !has_more {
                 caught_up = true;
                 break;
@@ -1500,6 +1503,9 @@ impl SyncEngine {
 
             if outcome.changed {
                 any_changed = true;
+            }
+            if outcome.catalog_changed {
+                self.signal.notify_changes(true, Vec::new());
             }
             if deleted || !has_more {
                 caught_up = true;
@@ -2168,7 +2174,13 @@ impl SyncEngine {
                 if cancelled.is_cancelled() {
                     return Err(Error::conflict("attachment download cancelled"));
                 }
-                Ok(tx.commit()?)
+                tx.commit()?;
+                let still_missing: bool = s.conn.prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM attachments WHERE data IS NULL)",
+                )?
+                .query_row([], |r| r.get(0))?;
+                s.presence.set_has_null_attachments(still_missing);
+                Ok(())
             })
             .await
     }

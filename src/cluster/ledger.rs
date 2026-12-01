@@ -543,6 +543,7 @@ pub struct SessionDelta {
 pub struct CatalogMergeOutcome {
     pub changed: bool,
     pub catalog_changed: bool,
+    pub notify_catalog: bool,
     pub mcp_changes: Vec<McpChange>,
     pub changed_sessions: BTreeSet<SessionId>,
     pub resync_sessions: BTreeSet<SessionId>,
@@ -556,6 +557,7 @@ pub struct SessionMergeOutcome {
     pub deleted: bool,
     pub reset_view: bool,
     pub out_of_order_view: bool,
+    pub catalog_changed: bool,
     pub new_items: Vec<ItemId>,
     pub has_null_attachments: bool,
 }
@@ -753,11 +755,11 @@ pub fn rebuild_session_leaves(conn: &Connection, sid: SessionId) -> Result<()> {
     Ok(())
 }
 
-pub fn ensure_active_head_not_pruned(conn: &Connection, sid: SessionId) -> Result<bool> {
-    if !has_pruned_context_nodes(conn, sid)? {
+pub fn ensure_active_head_not_pruned(tx: &mut DbTx<'_>, sid: SessionId) -> Result<bool> {
+    if !has_pruned_context_nodes(tx, sid)? {
         return Ok(false);
     }
-    let active_head: Option<ContextNodeId> = conn
+    let active_head: Option<ContextNodeId> = tx
         .prepare_cached("SELECT active_head FROM sessions WHERE id=? AND deleted=0")?
         .query_row([sid], |r| r.get(0))
         .optional()?
@@ -765,10 +767,10 @@ pub fn ensure_active_head_not_pruned(conn: &Connection, sid: SessionId) -> Resul
     let Some(cur_head) = active_head else {
         return Ok(false);
     };
-    if !is_node_pruned(conn, sid, cur_head)? {
+    if !is_node_pruned(tx, sid, cur_head)? {
         return Ok(false);
     }
-    let fallback: Option<ContextNodeId> = conn
+    let fallback: Option<ContextNodeId> = tx
         .prepare_cached(
             "SELECT head_id FROM session_leaves
              WHERE session_id=?1
@@ -776,8 +778,16 @@ pub fn ensure_active_head_not_pruned(conn: &Connection, sid: SessionId) -> Resul
         )?
         .query_row([sid], |r| r.get(0))
         .optional()?;
-    conn.prepare_cached("UPDATE sessions SET active_head=?2 WHERE id=?1 AND deleted=0")?
-        .execute(params![sid, fallback])?;
+    // Advance active_head_ts with a strictly monotonic HLC and bump sync_rev so concurrent
+    // fallback picks on different peers totally order and converge under LWW.
+    let ts = tx.tick_hlc()?;
+    let rev = next_catalog_rev(tx)?;
+    tx.prepare_cached(
+        "UPDATE sessions SET active_head=?2, active_head_ts=?3, sync_rev=?4
+         WHERE id=?1 AND deleted=0",
+    )?
+    .execute(params![sid, fallback, ts, rev])?;
+    tx.stage_catalog();
     Ok(true)
 }
 
@@ -1263,6 +1273,18 @@ fn reconcile_active_context_inner(
             .execute([sid])?;
         return Ok(incomplete);
     };
+
+    // Never materialize a pruned branch into active_context.
+    if has_pruned_context_nodes(conn, sid)? && is_node_pruned(conn, sid, active_head)? {
+        let deleted = conn
+            .prepare_cached("DELETE FROM active_context WHERE session_id=?")?
+            .execute([sid])?;
+        return Ok(if deleted > 0 {
+            ActiveContextChange::Cleared
+        } else {
+            ActiveContextChange::Unchanged
+        });
+    }
 
     if let Some((cur_pos, cur_node)) = cur_tip {
         if cur_pos == target_depth && cur_node == active_head {
@@ -2572,6 +2594,7 @@ pub enum SessionMergeResult {
         deleted: bool,
         branch_switched: bool,
         context_advanced: bool,
+        head_rewritten: bool,
     },
 }
 
@@ -2648,6 +2671,7 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
             deleted: true,
             branch_switched: false,
             context_advanced: false,
+            head_rewritten: false,
         });
     }
 
@@ -2798,9 +2822,11 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
         rev
     ])?;
 
-    if check_context && has_pruned_context_nodes(conn, w.id)? {
-        let _ = ensure_active_head_not_pruned(conn, w.id)?;
-    }
+    let head_rewritten = if check_context && has_pruned_context_nodes(tx, w.id)? {
+        ensure_active_head_not_pruned(tx, w.id)?
+    } else {
+        false
+    };
 
     let (branch_switched, context_advanced) = if check_context {
         reconcile_context_flags(tx, w.id)?
@@ -2810,8 +2836,9 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
 
     Ok(SessionMergeResult::Updated {
         deleted: false,
-        branch_switched,
+        branch_switched: branch_switched || head_rewritten,
         context_advanced,
+        head_rewritten,
     })
 }
 
@@ -2973,8 +3000,12 @@ pub fn apply_catalog_delta(tx: &mut DbTx<'_>, delta: &CatalogDelta) -> Result<Ca
                     deleted,
                     branch_switched,
                     context_advanced,
+                    head_rewritten,
                 } => {
                     out.changed = true;
+                    if head_rewritten {
+                        out.notify_catalog = true;
+                    }
                     if deleted {
                         out.deleted_sessions.insert(sess.id);
                     } else {
@@ -3078,6 +3109,7 @@ pub fn apply_session_delta(tx: &mut DbTx<'_>, delta: &SessionDelta) -> Result<Se
 
         let scope = session_scope(sid);
         let mut content_touched = false;
+        let mut nodes_inserted = false;
         let mut pruned_inserted = false;
         let (prev_max_visible, prev_active_pos): (Option<ItemId>, i64) = if !delta.items.is_empty()
             || !delta.context_nodes.is_empty()
@@ -3222,6 +3254,7 @@ pub fn apply_session_delta(tx: &mut DbTx<'_>, delta: &SessionDelta) -> Result<Se
                 )?;
                 out.changed = true;
                 content_touched = true;
+                nodes_inserted = true;
             }
         }
 
@@ -3313,10 +3346,15 @@ pub fn apply_session_delta(tx: &mut DbTx<'_>, delta: &SessionDelta) -> Result<Se
         }
 
         if pruned_inserted {
-            rebuild_session_leaves(conn, sid)?;
-            if ensure_active_head_not_pruned(conn, sid)? {
-                out.reset_view = true;
-            }
+            rebuild_session_leaves(tx, sid)?;
+        }
+        if (pruned_inserted || nodes_inserted)
+            && has_pruned_context_nodes(tx, sid)?
+            && ensure_active_head_not_pruned(tx, sid)?
+        {
+            out.reset_view = true;
+            out.catalog_changed = true;
+            content_touched = true;
         }
 
         if content_touched {

@@ -244,8 +244,19 @@ pub async fn reap_orphan_attachments(db: Db, stopping: tokio_util::sync::Cancell
             }
             let res = db
                 .write(
-                    move |conn| gc_orphan_attachments(conn, cutoff_ms, ATTACHMENT_GC_BATCH),
-                    |_, deleted| Ok(deleted),
+                    move |tx| gc_orphan_attachments(tx, cutoff_ms, ATTACHMENT_GC_BATCH),
+                    |s, deleted| {
+                        if deleted > 0 && s.presence.has_null_attachments() {
+                            let still_missing: bool = s
+                                .conn
+                                .prepare_cached(
+                                    "SELECT EXISTS(SELECT 1 FROM attachments WHERE data IS NULL)",
+                                )?
+                                .query_row([], |r| r.get(0))?;
+                            s.presence.set_has_null_attachments(still_missing);
+                        }
+                        Ok(deleted)
+                    },
                 )
                 .await;
             match res {

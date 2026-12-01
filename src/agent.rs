@@ -457,12 +457,11 @@ impl App {
             let mut output = model::Output::default();
             output.current_head = input.head;
             let has_null_att = self.exec.presence().has_null_attachments();
-            let multi_node = self.exec.presence().known_peer_count() > 0;
             let streamed = tokio::select! {
                 biased;
                 _ = control.hard.cancelled() => Err(Failure::Cancelled),
                 result = async {
-                    if has_null_att || multi_node {
+                    if has_null_att {
                         self.cluster
                             .ensure_session_attachments(sid)
                             .await
