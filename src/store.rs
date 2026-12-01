@@ -309,6 +309,10 @@ impl Db {
             for sid in running_sids {
                 db_tx.set_session_durable_status(sid, "paused", "daemon restarted", now)?;
             }
+            db_tx.execute(
+                "UPDATE sessions SET local_status=NULL, local_error='' WHERE local_status='paused'",
+                [],
+            )?;
             crate::codemode::ledger::recover(&mut db_tx)?;
         }
         tx.commit()?;
@@ -629,10 +633,6 @@ impl Store {
         let next = self.session_run_gen.get(&sid).copied().unwrap_or(0) + 1;
         self.session_run_gen.insert(sid, next);
         next
-    }
-
-    pub fn run_gen(&self, sid: SessionId) -> u64 {
-        self.session_run_gen.get(&sid).copied().unwrap_or(0)
     }
 
     pub fn bump_reset_gen(&mut self, sid: SessionId) -> u64 {

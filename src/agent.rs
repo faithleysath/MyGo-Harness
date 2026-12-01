@@ -466,7 +466,7 @@ impl App {
             let finished_at = chrono::Utc::now().timestamp_millis();
             let report = std::mem::take(&mut output.report);
             // The buffered terminal reply and its billing record can commit together.
-            let final_report = if output.final_item.is_some() {
+            let final_report = if streamed.is_ok() && output.final_item.is_some() {
                 Some(report)
             } else {
                 let (status, reason) = match &streamed {
@@ -479,20 +479,24 @@ impl App {
                     Err(Failure::Fatal(_)) => ("failed", Some("model request failed")),
                 };
                 self.db
-                    .call(move |s| {
-                        if s.run_gen(sid) != run_gen {
-                            return Ok(());
-                        }
-                        report.finish(&mut s.tx(), call_id, status, reason, finished_at)
-                    })
+                    .call(move |s| report.finish(&mut s.tx(), call_id, status, reason, finished_at))
                     .await?;
                 None
             };
+            let fallback_report = final_report.clone();
             // Tool writes outlive a transient upstream disconnect. Publish only once all finish.
             while let Some(result) = output.tasks.join_next().await {
                 if let Err(err) = result.unwrap_or_else(|e| Err(Error::internal(e.to_string()))) {
                     self.streams.clear_call(sid, call_id, true);
                     output.tasks.shutdown().await;
+                    if let Some(report) = fallback_report {
+                        let _ = self
+                            .db
+                            .call(move |s| {
+                                report.finish(&mut s.tx(), call_id, "succeeded", None, finished_at)
+                            })
+                            .await;
+                    }
                     return Err(err);
                 }
             }
@@ -562,7 +566,7 @@ impl App {
             let tools = output.tools;
             let final_output_index = output.final_output_index;
             let soft = control.soft.clone();
-            let stopped = self
+            let stopped = match self
                 .db
                 .write_for_run(
                     sid,
@@ -654,7 +658,21 @@ impl App {
                         Ok(state != "running")
                     },
                 )
-                .await?;
+                .await
+            {
+                Ok(stopped) => stopped,
+                Err(err) => {
+                    if let Some(report) = fallback_report {
+                        let _ = self
+                            .db
+                            .call(move |s| {
+                                report.finish(&mut s.tx(), call_id, "succeeded", None, finished_at)
+                            })
+                            .await;
+                    }
+                    return Err(err);
+                }
+            };
             if let Some(idx) = final_output_index {
                 self.streams.finish_item(sid, call_id, idx);
             }

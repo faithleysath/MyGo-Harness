@@ -304,8 +304,13 @@ pub(crate) async fn patch_session_local(
                 };
                 let old_id = current.model_id;
                 let next = current.apply(fields)?;
-                let modalities = next.validate(conn)?;
-                if next.model_id != old_id || switched_branch {
+                if has_selection {
+                    let modalities = next.validate(conn)?;
+                    if next.model_id != old_id || switched_branch {
+                        crate::media::check_session(conn, sid, &modalities)?;
+                    }
+                } else if switched_branch {
+                    let modalities = crate::catalog::model_input_modalities(conn, cur_sess.model_id)?;
                     crate::media::check_session(conn, sid, &modalities)?;
                 }
                 let model_id = next

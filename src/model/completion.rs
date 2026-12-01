@@ -272,10 +272,22 @@ impl Chat {
         else {
             return Ok(());
         };
-        if self.finish.is_some() {
-            return Err(fatal("chat delta after finish_reason"));
-        }
         let delta = &choice["delta"];
+        let has_delta_content = delta["content"].as_str().is_some_and(|s| !s.is_empty())
+            || delta["refusal"].as_str().is_some_and(|s| !s.is_empty())
+            || delta["reasoning_content"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+            || delta["reasoning"].as_str().is_some_and(|s| !s.is_empty())
+            || delta["tool_calls"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty());
+        if self.finish.is_some() {
+            if has_delta_content {
+                return Err(fatal("chat delta after finish_reason"));
+            }
+            return Ok(());
+        }
         for (slot, fragment, kind) in [
             (
                 &mut self.thinking,

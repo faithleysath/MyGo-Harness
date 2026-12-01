@@ -117,7 +117,7 @@ pub(crate) fn clamp_response_id(id: Option<String>) -> Option<String> {
     id.filter(|s| s.len() <= MAX_STORED_RESPONSE_ID_BYTES)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Report {
     pub protocol: crate::model::Protocol,
     pub response_id: Option<String>,
@@ -135,11 +135,15 @@ impl Report {
         at: i64,
     ) -> Result<()> {
         tx.savepoint("finish_call", |tx| {
-            let (snapshot, origin_node_id): (Option<Value>, String) = tx
+            let Some((snapshot, origin_node_id)) = tx
                 .prepare_cached(
                     "SELECT pricing_snapshot, origin_node_id FROM llm_calls WHERE id=? AND status='in_flight'",
                 )?
-                .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                .query_row([id], |r| Ok((r.get::<_, Option<Value>>(0)?, r.get::<_, String>(1)?)))
+                .optional()?
+            else {
+                return Ok(());
+            };
             let origin_seq = crate::cluster::ledger::next_origin_seq(
                 tx,
                 crate::cluster::ledger::CALLS_SCOPE,

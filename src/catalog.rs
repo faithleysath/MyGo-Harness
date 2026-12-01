@@ -388,15 +388,21 @@ fn save_provider(
     {
         check_provider_models(tx, id, provider.protocol)?;
     }
-    let clash: bool = tx
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM llm_providers WHERE name=?1 AND archived_at IS NULL AND id!=?2)",
-        )?
-        .query_row(params![&provider.name, id], |r| r.get(0))?;
-    if clash {
-        return Err(Error::conflict(
-            "name is already in use by an active catalog entry",
-        ));
+    let is_archived = old.is_some()
+        && tx
+            .prepare_cached("SELECT archived_at IS NOT NULL FROM llm_providers WHERE id=?")?
+            .query_row([id], |r| r.get::<_, bool>(0))?;
+    if !is_archived {
+        let clash: bool = tx
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM llm_providers WHERE name=?1 AND archived_at IS NULL AND id!=?2)",
+            )?
+            .query_row(params![&provider.name, id], |r| r.get(0))?;
+        if clash {
+            return Err(Error::conflict(
+                "name is already in use by an active catalog entry",
+            ));
+        }
     }
     let ts = tx.tick_hlc()?;
     let rev = crate::cluster::ledger::next_catalog_rev(tx)?;
@@ -661,15 +667,21 @@ fn save_model(tx: &mut DbTx<'_>, id: Option<ModelId>, fields: Document) -> Resul
         Some(id) => id,
         None => ModelId::new()?,
     };
-    let clash: bool = tx
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM llm_models WHERE provider_id=?1 AND model_key=?2 AND archived_at IS NULL AND id!=?3)",
-        )?
-        .query_row(params![model.provider_id, &model.model_key, id], |r| r.get(0))?;
-    if clash {
-        return Err(Error::conflict(
-            "name is already in use by an active catalog entry",
-        ));
+    let is_archived = old.is_some()
+        && tx
+            .prepare_cached("SELECT archived_at IS NOT NULL FROM llm_models WHERE id=?")?
+            .query_row([id], |r| r.get::<_, bool>(0))?;
+    if !is_archived {
+        let clash: bool = tx
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM llm_models WHERE provider_id=?1 AND model_key=?2 AND archived_at IS NULL AND id!=?3)",
+            )?
+            .query_row(params![model.provider_id, &model.model_key, id], |r| r.get(0))?;
+        if clash {
+            return Err(Error::conflict(
+                "name is already in use by an active catalog entry",
+            ));
+        }
     }
     let ts = tx.tick_hlc()?;
     let rev = crate::cluster::ledger::next_catalog_rev(tx)?;
@@ -750,4 +762,11 @@ async fn patch_model(
     fields: Document,
 ) -> Result<Json<ModelInfo>> {
     save(app, Some(id), fields, save_model).await
+}
+
+pub fn model_input_modalities(conn: &Connection, id: ModelId) -> Result<Value> {
+    conn.prepare_cached("SELECT input_modalities FROM llm_models WHERE id=?")?
+        .query_row([id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| Error::bad("unknown model_id"))
 }
