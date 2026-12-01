@@ -134,6 +134,19 @@ fn parse_headers(raw: &BTreeMap<String, String>) -> Result<HashMap<HeaderName, H
     Ok(headers)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConnectionFields {
+    url: Option<String>,
+    oauth: Option<oauth::Config>,
+    command: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    cwd: Option<String>,
+}
+
 struct Stored {
     id: McpServerId,
     revision: i64,
@@ -141,28 +154,44 @@ struct Stored {
 }
 const SELECT: &str = "SELECT id,name,description,enabled,shared,transport,config_json,headers_json,allowed_tools,timeout_ms,revision FROM mcp_servers";
 fn stored(r: &Row) -> rusqlite::Result<Stored> {
-    let mut value: Value = r.get(6)?;
-    let obj = value.as_object_mut().ok_or(rusqlite::Error::InvalidQuery)?;
-    let transport: String = r.get(5)?;
-    if transport == "streamable-http" {
-        let headers: Value = r.get(7)?;
-        obj.insert("headers".into(), headers);
-    }
-    obj.insert("name".into(), json!(r.get::<_, String>(1)?));
-    obj.insert("description".into(), json!(r.get::<_, String>(2)?));
-    obj.insert("enabled".into(), json!(r.get::<_, bool>(3)?));
-    obj.insert("shared".into(), json!(r.get::<_, bool>(4)?));
-    obj.insert("transport".into(), json!(transport));
-    obj.insert(
-        "allowed_tools".into(),
-        r.get::<_, Option<Value>>(8)?.unwrap_or(Value::Null),
-    );
-    obj.insert("timeout_ms".into(), json!(r.get::<_, u32>(9)?));
-    let cfg = serde_json::from_value(value).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let transport_str: String = r.get(5)?;
+    let transport = match transport_str.as_str() {
+        "streamable-http" => McpTransport::StreamableHttp,
+        "stdio" => McpTransport::Stdio,
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    let conn_raw: String = r.get(6)?;
+    let conn: ConnectionFields =
+        serde_json::from_str(&conn_raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let headers: BTreeMap<String, String> = if transport == McpTransport::StreamableHttp {
+        let raw: String = r.get(7)?;
+        serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?
+    } else {
+        BTreeMap::new()
+    };
+    let allowed_tools: Option<BTreeSet<String>> = r
+        .get::<_, Option<String>>(8)?
+        .map(|raw| serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery))
+        .transpose()?;
     Ok(Stored {
         id: r.get(0)?,
         revision: r.get(10)?,
-        cfg,
+        cfg: McpServerConfig {
+            name: r.get(1)?,
+            description: r.get(2)?,
+            enabled: r.get(3)?,
+            shared: r.get(4)?,
+            transport,
+            url: conn.url,
+            headers,
+            oauth: conn.oauth,
+            command: conn.command,
+            args: conn.args,
+            env: conn.env,
+            cwd: conn.cwd,
+            allowed_tools,
+            timeout_ms: r.get(9)?,
+        },
     })
 }
 impl Stored {
@@ -356,7 +385,7 @@ fn save(
     tx: &mut crate::store::DbTx<'_>,
     update: Option<(McpServerId, &mut super::Connections)>,
     fields: Fields,
-) -> Result<(McpServerInfo, bool, Option<McpServerId>)> {
+) -> Result<(McpServerInfo, bool)> {
     if fields.is_empty() {
         return Err(Error::bad("expected MCP configuration fields"));
     }
@@ -395,28 +424,18 @@ fn save(
         .map_err(|_| Error::bad("invalid MCP configuration fields or types"))?;
     validate(&mut c)?;
     let (connection, headers_doc) = connection_document(&c);
-    let auth_config_changed = old.as_ref().is_some_and(|s| {
-        s.cfg.transport != c.transport
-            || match c.transport {
-                McpTransport::StreamableHttp => {
-                    s.cfg.url != c.url
-                        || serde_json::to_value(&s.cfg.oauth).ok()
-                            != serde_json::to_value(&c.oauth).ok()
-                }
-                McpTransport::Stdio => {
-                    s.cfg.command != c.command
-                        || s.cfg.args != c.args
-                        || s.cfg.env != c.env
-                        || s.cfg.cwd != c.cwd
-                }
-            }
-    });
-    let headers_changed = old.as_ref().is_some_and(|s| s.cfg.headers != c.headers);
     let oauth_invalidated = old.as_ref().is_some_and(|s| {
-        s.cfg.transport != c.transport
-            || s.cfg.url != c.url
-            || serde_json::to_value(&s.cfg.oauth).ok() != serde_json::to_value(&c.oauth).ok()
+        s.cfg.transport != c.transport || s.cfg.url != c.url || s.cfg.oauth != c.oauth
     });
+    let auth_config_changed = oauth_invalidated
+        || old.as_ref().is_some_and(|s| {
+            c.transport == McpTransport::Stdio
+                && (s.cfg.command != c.command
+                    || s.cfg.args != c.args
+                    || s.cfg.env != c.env
+                    || s.cfg.cwd != c.cwd)
+        });
+    let headers_changed = old.as_ref().is_some_and(|s| s.cfg.headers != c.headers);
     let transport = match c.transport {
         McpTransport::StreamableHttp => "streamable-http",
         McpTransport::Stdio => "stdio",
@@ -488,7 +507,7 @@ fn save(
                 params![new_id, generation, ts, auth_fp, binding, credentials, rejected],
             )?;
         }
-        return Ok((by_id(tx, new_id)?, oauth_invalidated, Some(old_id)));
+        return Ok((by_id(tx, new_id)?, true));
     }
 
     let id = match id {
@@ -570,7 +589,9 @@ fn save(
     if c.shared {
         tx.stage_catalog();
     }
-    Ok((by_id(tx, id)?, oauth_invalidated, None))
+    let info = by_id(tx, id)?;
+    let cancel_login = oauth_invalidated || !info.enabled;
+    Ok((info, cancel_login))
 }
 
 async fn list_servers(State(app): State<App>) -> Result<Json<Vec<McpServerInfo>>> {
@@ -600,7 +621,7 @@ async fn create_server(
     app.db
         .write(
             move |conn| save(conn, None, fields),
-            |_, (value, _, _)| Ok((StatusCode::CREATED, Json(value))),
+            |_, (value, _)| Ok((StatusCode::CREATED, Json(value))),
         )
         .await
 }
@@ -624,7 +645,7 @@ async fn patch_server(
                 };
                 save(&mut db_tx, Some((id, &mut s.mcp)), fields)
             };
-            let (value, auth_changed, detached_from) = match res {
+            let (value, cancel_login) = match res {
                 Ok(v) => {
                     tx.commit()?;
                     s.staged.merge(staged);
@@ -635,7 +656,7 @@ async fn patch_server(
                     return Err(err);
                 }
             };
-            if detached_from.is_some() || auth_changed || !value.enabled {
+            if cancel_login {
                 s.mcp.oauth().cancel_login(id);
             }
             s.mcp.forget(id);

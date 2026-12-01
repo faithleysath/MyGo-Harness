@@ -65,7 +65,7 @@ impl Probe {
             let page = client.list_tools(None).await.map_err(list_error)?;
             self.record_page(&page, "tools")?;
         }
-        if info.capabilities.resources {
+        if info.capabilities.resources.is_some() {
             self.stage = "resources/list";
             let page = client.list_resources(None).await.map_err(list_error)?;
             self.record_page(&page, "resources")?;

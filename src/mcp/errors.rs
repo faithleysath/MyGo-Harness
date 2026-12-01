@@ -1,158 +1,121 @@
 use super::{Slot, client::McpError};
 
-const KEYWORDS: &[&str] = &["missing", "unknown", "unexpected", "invalid", "required"];
-const NOUNS: &[&str] = &["argument", "field", "property", "parameter"];
+const MAX_MESSAGE_BYTES: usize = 256;
 
-fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+fn is_secret_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    matches!(
+        k.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "token"
+            | "access_token"
+            | "refresh_token"
+            | "api_key"
+            | "apikey"
+            | "x-api-key"
+            | "secret"
+            | "client_secret"
+            | "password"
+            | "passwd"
+            | "credential"
+            | "key"
+    ) || k.ends_with("_token")
+        || k.ends_with("_secret")
+        || k.ends_with("_key")
 }
 
-fn starts_word_boundary(s: &str, idx: usize) -> bool {
-    idx == 0 || !is_word_byte(s.as_bytes()[idx - 1])
-}
-
-fn match_ci_word<'a>(s: &'a str, words: &[&'static str]) -> Option<(&'static str, &'a str)> {
-    for &word in words {
-        if s.len() >= word.len()
-            && s.as_bytes()[..word.len()].eq_ignore_ascii_case(word.as_bytes())
-            && !s.as_bytes().get(word.len()).is_some_and(|&b| is_word_byte(b))
-        {
-            return Some((word, &s[word.len()..]));
+// Strip control characters, redact URL credentials/queries and auth tokens, and bound length.
+fn sanitize_message(raw: &str) -> String {
+    let mut clean = String::with_capacity(raw.len().min(MAX_MESSAGE_BYTES));
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        if ch.is_control() {
+            if matches!(ch, '\n' | '\r' | '\t') && !prev_ws {
+                clean.push(' ');
+                prev_ws = true;
+            }
+        } else if ch.is_whitespace() {
+            if !prev_ws {
+                clean.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            clean.push(ch);
+            prev_ws = false;
         }
     }
-    None
-}
-
-fn skip_ws(s: &str) -> Option<&str> {
-    let trimmed = s.trim_start();
-    (trimmed.len() < s.len()).then_some(trimmed)
-}
-
-fn skip_ci_token<'a>(s: &'a str, tok: &str) -> Option<&'a str> {
-    if s.len() >= tok.len() && s.as_bytes()[..tok.len()].eq_ignore_ascii_case(tok.as_bytes()) {
-        skip_ws(&s[tok.len()..])
-    } else {
-        None
+    let clean = clean.trim();
+    if clean.is_empty() {
+        return String::new();
     }
-}
-
-fn capture_ident(tail: &str) -> Option<&str> {
-    let bytes = tail.as_bytes();
-    let &first = bytes.first()?;
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return None;
-    }
-    let max = bytes.len().min(64);
-    let mut end = 1;
-    while end < max && (is_word_byte(bytes[end]) || bytes[end] == b'.') {
-        end += 1;
-    }
-    while end > 0 {
-        let followed_by_quote = matches!(bytes.get(end), Some(b'`' | b'\'' | b'"'));
-        let at_word_boundary = is_word_byte(bytes[end - 1])
-            && !bytes.get(end).is_some_and(|&b| is_word_byte(b));
-        if followed_by_quote || at_word_boundary {
-            return Some(&tail[..end]);
+    let mut out = String::with_capacity(clean.len().min(MAX_MESSAGE_BYTES));
+    let mut redact_next = false;
+    for (i, tok) in clean.split(' ').enumerate() {
+        if i > 0 {
+            out.push(' ');
         }
-        end -= 1;
-    }
-    None
-}
-
-fn finish_field(after: &str) -> Option<&str> {
-    let mut t = after.trim_start();
-    if let Some(next) = t.strip_prefix([':', '=']) {
-        t = next.trim_start();
-    }
-    if let Some(next) = t.strip_prefix(['`', '\'', '"']) {
-        t = next;
-    }
-    capture_ident(t)
-}
-
-fn try_field_at(s: &str) -> Option<(&'static str, &str)> {
-    let (keyword, mut rest) = match_ci_word(s, KEYWORDS)?;
-    rest = skip_ws(rest)?;
-    if let Some(after_a) = skip_ci_token(rest, "a") {
-        rest = after_a;
-    }
-    if let Some(after_req) = skip_ci_token(rest, "required") {
-        rest = after_req;
-    }
-    let (_, after_noun) = match_ci_word(rest, NOUNS)?;
-
-    if let Some(after_ws) = skip_ws(after_noun)
-        && after_ws.len() >= 5
-        && after_ws.as_bytes()[..5].eq_ignore_ascii_case(b"named")
-        && !after_ws.as_bytes().get(5).is_some_and(|&b| is_word_byte(b))
-        && let Some(ident) = finish_field(&after_ws[5..])
-    {
-        return Some((keyword, ident));
-    }
-    finish_field(after_noun).map(|ident| (keyword, ident))
-}
-
-fn try_required_at(s: &str) -> Option<&str> {
-    let after_quote = s.strip_prefix(['`', '\'', '"'])?;
-    let bytes = after_quote.as_bytes();
-    let &first = bytes.first()?;
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return None;
-    }
-    let max = bytes.len().min(64);
-    let mut len = 1;
-    while len < max && (is_word_byte(bytes[len]) || bytes[len] == b'.') {
-        len += 1;
-    }
-    // Check quote right after the identifier (or backtrack if a trailing quote exists inside).
-    while len > 0 {
-        if matches!(bytes.get(len), Some(b'`' | b'\'' | b'"')) {
-            let mut rest = skip_ws(&after_quote[len + 1..])?;
-            rest = skip_ci_token(rest, "is")?;
-            let after_req = if let Some(after_a) = skip_ci_token(rest, "a")
-                && let Some(after_r) = skip_ci_token(after_a, "required")
-                && after_r.len() >= 8
-                && after_r.as_bytes()[..8].eq_ignore_ascii_case(b"property")
-            {
-                Some(())
+        if redact_next {
+            out.push_str("[redacted]");
+            redact_next = false;
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if matches!(lower.as_str(), "bearer" | "basic" | "dpop") {
+            out.push_str(tok);
+            redact_next = true;
+            continue;
+        }
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            if let Ok(mut url) = reqwest::Url::parse(tok) {
+                let had_secret = !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.query().is_some();
+                let _ = url.set_username("");
+                let _ = url.set_password(None);
+                url.set_query(None);
+                url.set_fragment(None);
+                out.push_str(url.as_str());
+                if had_secret {
+                    out.push_str("?[redacted]");
+                }
             } else {
-                (rest.len() >= 8 && rest.as_bytes()[..8].eq_ignore_ascii_case(b"required"))
-                    .then_some(())
-            };
-            if after_req.is_some() {
-                return Some(&after_quote[..len]);
+                out.push_str("[redacted-url]");
+            }
+            continue;
+        }
+        if let Some((k, _)) = tok.split_once(['=', ':']) {
+            let trimmed_k = k.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+            if is_secret_key(trimmed_k) {
+                let sep = &tok[k.len()..k.len() + 1];
+                out.push_str(k);
+                out.push_str(sep);
+                out.push_str("[redacted]");
+                if tok.len() == k.len() + 1 {
+                    redact_next = true;
+                }
+                continue;
             }
         }
-        len -= 1;
+        out.push_str(tok);
+        if out.len() > MAX_MESSAGE_BYTES {
+            break;
+        }
     }
-    None
+    if out.len() > MAX_MESSAGE_BYTES {
+        let cut = out.floor_char_boundary(MAX_MESSAGE_BYTES);
+        out.truncate(cut);
+        out.push('…');
+    }
+    out
 }
 
-// Error bodies can contain headers, arguments or URLs. Only extract a concise structural hint.
-fn extract_field_hint(message: &str) -> Option<(&'static str, &str)> {
-    message
-        .char_indices()
-        .filter(|&(idx, ch)| ch.is_ascii_alphabetic() && starts_word_boundary(message, idx))
-        .find_map(|(idx, _)| try_field_at(&message[idx..]))
-}
-
-fn extract_required_hint(message: &str) -> Option<&str> {
-    message
-        .char_indices()
-        .filter(|&(_, ch)| matches!(ch, '`' | '\'' | '"'))
-        .find_map(|(idx, _)| try_required_at(&message[idx..]))
-}
-
-fn protocol(slot: &Slot, operation: &str, code: i64, message: &str) -> String {
-    let message = &message[..message.floor_char_boundary(1024)];
-    let hint = if let Some((kind, field)) = extract_field_hint(message)
-        && slot.can_report_field(field)
-    {
-        format!("{kind} field '{field}'")
-    } else if let Some(field) = extract_required_hint(message)
-        && slot.can_report_field(field)
-    {
-        format!("missing field '{field}'")
+fn protocol(operation: &str, code: i64, message: &str) -> String {
+    let detail = sanitize_message(message);
+    let hint = if !detail.is_empty() {
+        detail
     } else {
         match code {
             -32601 => "method or tool unavailable",
@@ -160,8 +123,6 @@ fn protocol(slot: &Slot, operation: &str, code: i64, message: &str) -> String {
             -32603 => "remote internal error",
             -32600 => "invalid request",
             -32700 => "remote parse error",
-            -32020 => "MCP request header mismatch; inspect the server's current tool schema",
-            -32021 => "server requires an unsupported client capability",
             _ => "request rejected by the server",
         }
         .to_owned()
@@ -184,7 +145,14 @@ fn transport_reason(error: &McpError) -> Option<String> {
 
 pub(super) fn handshake(error: McpError) -> String {
     match &error {
-        McpError::Protocol { code, .. } => format!("MCP handshake protocol error ({code})"),
+        McpError::Protocol { code, message } => {
+            let detail = sanitize_message(message);
+            if detail.is_empty() {
+                format!("MCP handshake protocol error ({code})")
+            } else {
+                format!("MCP handshake protocol error ({code}): {detail}")
+            }
+        }
         McpError::NoCompatibleProtocolVersion => {
             "MCP handshake failed: no common protocol version".into()
         }
@@ -203,8 +171,8 @@ pub(super) fn handshake(error: McpError) -> String {
 }
 
 pub(super) fn request(error: McpError, slot: &Slot, operation: &str, sent: bool) -> String {
-    if let McpError::Protocol { code, message, .. } = error {
-        return protocol(slot, operation, code, &message);
+    if let McpError::Protocol { code, message } = error {
+        return protocol(operation, code, &message);
     }
     if error.should_retire() {
         slot.retire();
@@ -221,4 +189,3 @@ pub(super) fn request(error: McpError, slot: &Slot, operation: &str, sent: bool)
     };
     format!("{operation}: {reason}{outcome}")
 }
-

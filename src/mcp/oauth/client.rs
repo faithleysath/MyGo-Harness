@@ -169,7 +169,7 @@ fn literal_ip(url: &Url) -> Option<IpAddr> {
         .ok()
 }
 
-fn is_loopback_host(url: &Url) -> bool {
+pub(super) fn is_loopback_host(url: &Url) -> bool {
     match literal_ip(url) {
         Some(ip) => ip.is_loopback(),
         None => url.host_str().is_some_and(|h| {
@@ -284,6 +284,19 @@ struct ResponseData {
     body: Vec<u8>,
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn shared_oauth_tls() -> std::result::Result<native_tls::TlsConnector, String> {
+    static TLS: std::sync::OnceLock<std::result::Result<native_tls::TlsConnector, String>> =
+        std::sync::OnceLock::new();
+    TLS.get_or_init(|| {
+        let mut tls = native_tls::TlsConnector::builder();
+        tls.request_alpns(&["http/1.1"]);
+        tls.build()
+            .map_err(|e| format!("OAuth TLS initialization failed: {e}"))
+    })
+    .clone()
+}
+
 impl OAuthHttp {
     pub(super) fn new(base_url: &Url) -> std::result::Result<Self, String> {
         let resolver = Arc::new(MetadataResolver::new(base_url));
@@ -292,14 +305,7 @@ impl OAuthHttp {
             .redirect(reqwest::redirect::Policy::none())
             .dns_resolver(resolver.clone());
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        let builder = {
-            let mut tls = native_tls::TlsConnector::builder();
-            tls.request_alpns(&["http/1.1"]);
-            builder.tls_backend_preconfigured(
-                tls.build()
-                    .map_err(|e| format!("OAuth TLS initialization failed: {e}"))?,
-            )
-        };
+        let builder = builder.tls_backend_preconfigured(shared_oauth_tls()?);
         let http = builder
             .build()
             .map_err(|e| format!("OAuth HTTP client initialization failed: {e}"))?;
@@ -336,12 +342,7 @@ impl OAuthHttp {
     async fn discovery_get(&self, url: &Url) -> std::result::Result<ResponseData, ()> {
         let mut current = url.clone();
         for _ in 0..MAX_REDIRECTS {
-            let req = self
-                .http
-                .get(current.clone())
-                .header("MCP-Protocol-Version", "2024-11-05")
-                .build()
-                .map_err(|_| ())?;
+            let req = self.http.get(current.clone()).build().map_err(|_| ())?;
             let resp = self.send_checked(req).await?;
             let status = resp.status;
             if status.is_server_error()
@@ -789,6 +790,91 @@ impl OAuthHttp {
         }
         Ok(token)
     }
+    pub(super) async fn revoke_token(
+        &self,
+        endpoint: &Url,
+        client_id: &str,
+        auth: ClientAuth<'_>,
+        token: &str,
+        hint: &str,
+        timeout: Duration,
+    ) -> std::result::Result<StatusCode, ()> {
+        let req = build_authenticated_form_request(
+            &self.http,
+            endpoint.clone(),
+            client_id,
+            auth,
+            &[("token", token), ("token_type_hint", hint)],
+            Some(timeout),
+        )?;
+        let resp = self.send_checked(req).await?;
+        Ok(resp.status)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ClientAuth<'a> {
+    Public,
+    Basic(&'a str),
+    Post(&'a str),
+}
+
+impl<'a> ClientAuth<'a> {
+    pub(super) fn select(binding: &'a Binding, primary_field: &str) -> Option<Self> {
+        let fields = &binding.metadata.additional_fields;
+        let methods = fields
+            .get(primary_field)
+            .or_else(|| fields.get("token_endpoint_auth_methods_supported"));
+        let supports = |name: &str| {
+            methods.is_none_or(|v| {
+                v.as_array()
+                    .is_some_and(|list| list.iter().any(|m| m.as_str() == Some(name)))
+            })
+        };
+        match binding.client_secret.as_deref() {
+            None if supports("none") => Some(Self::Public),
+            Some(secret) if supports("client_secret_basic") => Some(Self::Basic(secret)),
+            Some(secret) if supports("client_secret_post") => Some(Self::Post(secret)),
+            _ => None,
+        }
+    }
+}
+
+fn build_authenticated_form_request(
+    http: &Client,
+    url: Url,
+    client_id: &str,
+    auth: ClientAuth<'_>,
+    pairs: &[(&str, &str)],
+    timeout: Option<Duration>,
+) -> std::result::Result<reqwest::Request, ()> {
+    let mut req = http.post(url);
+    if let Some(t) = timeout {
+        req = req.timeout(t);
+    }
+    let mut form = Serializer::new(String::new());
+    for (k, v) in pairs {
+        form.append_pair(k, v);
+    }
+    // RFC 6749 requires form-encoding both components of Basic credentials.
+    match auth {
+        ClientAuth::Basic(secret) => {
+            let enc = |s: &str| byte_serialize(s.as_bytes()).collect::<String>();
+            req = req.basic_auth(enc(client_id), Some(enc(secret)));
+        }
+        ClientAuth::Post(secret) => {
+            form.append_pair("client_id", client_id)
+                .append_pair("client_secret", secret);
+        }
+        ClientAuth::Public => {
+            form.append_pair("client_id", client_id);
+        }
+    }
+    let body = form.finish();
+    req.header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(body)
+        .build()
+        .map_err(|_| ())
 }
 
 fn build_token_request(
@@ -797,37 +883,13 @@ fn build_token_request(
     pairs: &[(&str, &str)],
 ) -> std::result::Result<reqwest::Request, ()> {
     let token_url = Url::parse(&binding.metadata.token_endpoint).map_err(|_| ())?;
-    let mut req = http.post(token_url);
-    let mut form = Serializer::new(String::new());
-    for (k, v) in pairs {
-        form.append_pair(k, v);
-    }
-    if let Some(secret) = binding.client_secret.as_deref() {
-        let use_post = binding
-            .metadata
-            .additional_fields
-            .get("token_endpoint_auth_methods_supported")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| {
-                let basic = arr.iter().any(|m| m.as_str() == Some("client_secret_basic"));
-                let post = arr.iter().any(|m| m.as_str() == Some("client_secret_post"));
-                post && !basic
-            });
-        if use_post {
-            form.append_pair("client_id", &binding.client_id)
-                .append_pair("client_secret", secret);
-        } else {
-            let enc = |s: &str| byte_serialize(s.as_bytes()).collect::<String>();
-            req = req.basic_auth(enc(&binding.client_id), Some(enc(secret)));
-        }
-    } else {
-        form.append_pair("client_id", &binding.client_id);
-    }
-    let body = form.finish();
-    req.header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body(body)
-        .build()
-        .map_err(|_| ())
+    let auth = ClientAuth::select(binding, "token_endpoint_auth_methods_supported").unwrap_or(
+        match binding.client_secret.as_deref() {
+            Some(secret) => ClientAuth::Basic(secret),
+            None => ClientAuth::Public,
+        },
+    );
+    build_authenticated_form_request(http, token_url, &binding.client_id, auth, pairs, None)
 }
 
 pub(super) struct DiscoveryResult {
@@ -1130,17 +1192,68 @@ pub(super) fn build_authorization_url(
     Ok((auth_url.into(), pending))
 }
 
+fn has_bearer_scheme(header: &str) -> bool {
+    let bytes = header.as_bytes();
+    let mut i = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut at_scheme = true;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = true;
+            at_scheme = false;
+            i += 1;
+            continue;
+        }
+        if b == b',' {
+            at_scheme = true;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if at_scheme {
+            let tail = &bytes[i..];
+            if tail.len() >= 6
+                && tail[..6].eq_ignore_ascii_case(b"bearer")
+                && tail
+                    .get(6)
+                    .is_none_or(|&next| next.is_ascii_whitespace() || next == b',')
+            {
+                return true;
+            }
+            at_scheme = false;
+        }
+        i += 1;
+    }
+    false
+}
+
 pub(super) fn find_bearer_challenge(headers: &reqwest::header::HeaderMap) -> Option<String> {
     headers
         .get_all(WWW_AUTHENTICATE)
         .iter()
         .filter_map(|value| value.to_str().ok())
-        .find(|value| value.to_ascii_lowercase().contains("bearer"))
+        .find(|value| has_bearer_scheme(value))
         .map(str::to_owned)
 }
 
 pub(in crate::mcp) fn header_has_bearer_challenge(headers: &reqwest::header::HeaderMap) -> bool {
-    headers.contains_key(WWW_AUTHENTICATE)
+    find_bearer_challenge(headers).is_some()
 }
 
 pub(super) fn now_epoch_secs() -> u64 {

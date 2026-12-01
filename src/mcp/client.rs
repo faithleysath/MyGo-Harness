@@ -1,37 +1,28 @@
 use super::{WIRE_LIMIT, oauth, stdio::StdioTransport};
-use base64::prelude::{BASE64_STANDARD, Engine as _};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
-use tokio::{
-    runtime::Handle,
-    sync::Mutex,
-    time::Instant,
-};
+use tokio::{runtime::Handle, sync::Mutex, time::Instant};
 
 pub(super) const KNOWN_VERSIONS: &[&str] = &[
-    "2026-07-28",
     "2025-11-25",
     "2025-06-18",
     "2025-03-26",
     "2024-11-05",
 ];
 
-const MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
-
 #[derive(Clone, Debug)]
 pub(super) enum McpError {
     Protocol {
         code: i64,
         message: String,
-        data: Option<Value>,
     },
     AuthRequired,
     SessionExpired,
@@ -64,7 +55,7 @@ pub(super) struct ListCap {
 
 pub(super) struct ServerCapabilities {
     pub tools: Option<ListCap>,
-    pub resources: bool,
+    pub resources: Option<ListCap>,
     pub prompts: Option<ListCap>,
 }
 
@@ -82,9 +73,7 @@ impl ServerCapabilities {
         };
         Self {
             tools: list_cap("tools"),
-            resources: caps
-                .and_then(|c| c.get("resources"))
-                .is_some_and(Value::is_object),
+            resources: list_cap("resources"),
             prompts: list_cap("prompts"),
         }
     }
@@ -100,36 +89,12 @@ enum Transport {
     Stdio(StdioTransport),
 }
 
-type ParamHeaders = Vec<(Vec<String>, String)>;
-
-#[derive(Default)]
-struct ToolHeaderCache {
-    entries: HashMap<String, ParamHeaders>,
-    overflowed: bool,
-}
-
-impl ToolHeaderCache {
-    fn remember(&mut self, name: &str, headers: ParamHeaders) {
-        if headers.is_empty() && !self.overflowed {
-            self.entries.remove(name);
-            return;
-        }
-        if self.entries.len() >= 512 && !self.entries.contains_key(name) {
-            self.overflowed = true;
-            let victim = self.entries.keys().next().unwrap().clone();
-            self.entries.remove(&victim);
-        }
-        self.entries.insert(name.to_owned(), headers);
-    }
-}
-
 struct HttpInner {
     http: oauth::HttpClient,
     url: String,
     headers: HashMap<HeaderName, HeaderValue>,
     session_id: std::sync::RwLock<Option<String>>,
     protocol_version: std::sync::RwLock<Option<String>>,
-    tool_param_headers: std::sync::RwLock<ToolHeaderCache>,
     closed: AtomicBool,
     delete_sent: AtomicBool,
     cache_epoch: Arc<AtomicU64>,
@@ -191,21 +156,14 @@ impl ResponseCache {
         cur_epoch: u64,
         key: (&'static str, Option<String>),
         val: Value,
-        ttl_ms: Option<u64>,
     ) {
         self.sync_epoch(cur_epoch);
         if req_epoch != cur_epoch || cur_epoch != self.epoch {
             return;
         }
-        let ttl = ttl_ms
-            .map(|ms| Duration::from_millis(ms).min(Duration::from_secs(30)))
-            .unwrap_or(Duration::from_secs(5));
-        if ttl.is_zero() {
-            return;
-        }
         let now = Instant::now();
         self.entries.retain(|entry| entry.expires_at > now);
-        let expires_at = now + ttl;
+        let expires_at = now + Duration::from_secs(5);
         if let Some(existing) = self.entries.iter_mut().find(|entry| entry.key == key) {
             existing.expires_at = expires_at;
             existing.val = val;
@@ -228,7 +186,6 @@ pub(super) struct Client {
     next_id: AtomicU64,
     cache: Option<Mutex<ResponseCache>>,
     cache_epoch: Arc<AtomicU64>,
-    send_meta: bool,
 }
 
 pub(super) fn parse_rpc_message(msg: &Value) -> Result<Value, McpError> {
@@ -242,12 +199,7 @@ pub(super) fn parse_rpc_message(msg: &Value) -> Result<Value, McpError> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        let data = obj.get("data").cloned();
-        return Err(McpError::Protocol {
-            code,
-            message,
-            data,
-        });
+        return Err(McpError::Protocol { code, message });
     }
     msg.get("result")
         .cloned()
@@ -282,104 +234,6 @@ fn content_type_is(headers: &HeaderMap, expected: &str) -> bool {
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.split(';').next())
         .is_some_and(|essence| essence.trim().eq_ignore_ascii_case(expected))
-}
-
-fn is_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
-fn encode_header_value(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let needs_b64 = !value.is_empty()
-        && (matches!(bytes.first(), Some(b' ' | b'\t'))
-            || matches!(bytes.last(), Some(b' ' | b'\t'))
-            || value
-                .chars()
-                .any(|c| (c as u32) < 0x20 || (c as u32) > 0x7E)
-            || (value.starts_with("=?base64?") && value.ends_with("?=")));
-    if needs_b64 {
-        format!("=?base64?{}?=", BASE64_STANDARD.encode(value))
-    } else {
-        value.to_owned()
-    }
-}
-
-fn extract_mcp_name<'a>(method: &str, params: Option<&'a Value>) -> Option<&'a str> {
-    let params = params?;
-    match method {
-        "tools/call" | "prompts/get" => params.get("name")?.as_str(),
-        "resources/read" | "resources/subscribe" | "resources/unsubscribe" => {
-            params.get("uri")?.as_str()
-        }
-        _ => None,
-    }
-}
-
-fn collect_prop_headers(
-    properties: Option<&Value>,
-    path: &mut Vec<String>,
-    seen: &mut HashSet<String>,
-    out: &mut Vec<(Vec<String>, String)>,
-) {
-    let Some(map) = properties.and_then(Value::as_object) else {
-        return;
-    };
-    for (name, schema) in map {
-        path.push(name.clone());
-        if let Some(header) = schema.get("x-mcp-header").and_then(Value::as_str)
-            && !header.is_empty()
-            && header.bytes().all(is_tchar)
-            && matches!(
-                schema.get("type").and_then(Value::as_str),
-                Some("string" | "integer" | "boolean")
-            )
-            && seen.insert(header.to_ascii_lowercase())
-        {
-            out.push((path.clone(), header.to_owned()));
-        }
-        collect_prop_headers(schema.get("properties"), path, seen, out);
-        path.pop();
-    }
-}
-
-fn collect_param_headers(schema: &Map<String, Value>) -> ParamHeaders {
-    if schema.contains_key("x-mcp-header") {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    collect_prop_headers(
-        schema.get("properties"),
-        &mut Vec::new(),
-        &mut HashSet::new(),
-        &mut out,
-    );
-    out
-}
-
-fn primitive_str(value: &Value) -> Option<String> {
-    match value {
-        Value::String(s) => Some(s.clone()),
-        Value::Bool(b) => Some(b.to_string()),
-        Value::Number(n) => Some(n.to_string()),
-        _ => None,
-    }
 }
 
 async fn read_bounded(mut response: reqwest::Response) -> Result<Vec<u8>, McpError> {
@@ -559,13 +413,7 @@ async fn delete_session(inner: Arc<HttpInner>, timeout: Duration) {
 }
 
 impl HttpTransport {
-    fn build_headers(
-        &self,
-        method: Option<&str>,
-        params: Option<&Value>,
-        override_version: Option<&str>,
-        param_headers: &[(Vec<String>, String)],
-    ) -> (HeaderMap, bool) {
+    fn build_headers(&self) -> (HeaderMap, bool) {
         let mut headers = HeaderMap::new();
         for (name, value) in &self.inner.headers {
             headers.insert(name, value.clone());
@@ -584,73 +432,22 @@ impl HttpTransport {
             headers.insert("mcp-session-id", val);
         }
 
-        let version = override_version
-            .map(str::to_owned)
-            .or_else(|| self.inner.protocol_version.read().unwrap().clone());
-        if let Some(ver) = version {
-            if let Ok(val) = HeaderValue::from_str(&ver) {
-                headers.insert("mcp-protocol-version", val);
-            }
-            if ver.as_str() >= MODERN_PROTOCOL_VERSION
-                && let Some(method) = method
-                && method != "initialize"
-            {
-                if let Ok(val) = HeaderValue::from_str(method) {
-                    headers.insert("mcp-method", val);
-                }
-                if let Some(name) = extract_mcp_name(method, params)
-                    && let Ok(val) = HeaderValue::from_str(&encode_header_value(name))
-                {
-                    headers.insert("mcp-name", val);
-                }
-                if method == "tools/call"
-                    && let Some(arguments) = params.and_then(|p| p.get("arguments"))
-                {
-                    for (path, header) in param_headers {
-                        let Some(arg) = path.iter().try_fold(arguments, |v, k| v.get(k)) else {
-                            continue;
-                        };
-                        let Some(raw) = primitive_str(arg) else {
-                            continue;
-                        };
-                        let full = format!("mcp-param-{header}");
-                        if let (Ok(name), Ok(val)) = (
-                            HeaderName::from_bytes(full.as_bytes()),
-                            HeaderValue::from_str(&encode_header_value(&raw)),
-                        ) {
-                            headers.insert(name, val);
-                        }
-                    }
-                }
-            }
+        if let Some(ver) = self.inner.protocol_version.read().unwrap().as_deref()
+            && let Ok(val) = HeaderValue::from_str(ver)
+        {
+            headers.insert("mcp-protocol-version", val);
         }
         (headers, session_was_attached)
     }
 
-    fn remember_tool_headers(&self, page: &Value) {
-        let Some(tools) = page.get("tools").and_then(Value::as_array) else {
-            return;
-        };
-        let mut cache = self.inner.tool_param_headers.write().unwrap();
-        for tool in tools {
-            let Some(name) = tool.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(schema) = tool.get("inputSchema").and_then(Value::as_object) else {
-                continue;
-            };
-            cache.remember(name, collect_param_headers(schema));
-        }
-    }
-
-    async fn post_reply(&self, payload: &[u8], override_version: Option<&str>) {
+    async fn post_reply(&self, payload: &[u8]) {
         if self.inner.closed.load(Ordering::Acquire) {
             return;
         }
         let Ok(token) = self.inner.http.acquire_token(&self.inner.url).await else {
             return;
         };
-        let (mut headers, _) = self.build_headers(None, None, override_version, &[]);
+        let (mut headers, _) = self.build_headers();
         if let Some(t) = token.as_deref()
             && super::oauth::HttpClient::attach_bearer(&mut headers, t).is_err()
         {
@@ -679,7 +476,6 @@ impl HttpTransport {
         &self,
         msg: &Value,
         expected_id: u64,
-        override_version: Option<&str>,
     ) -> Option<Result<Value, McpError>> {
         match match_rpc_message(msg, expected_id, &self.inner.cache_epoch) {
             IncomingRpc::Response(res) => Some(res),
@@ -690,7 +486,7 @@ impl HttpTransport {
                     json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"method not found"}})
                 };
                 if let Ok(bytes) = serde_json::to_vec(&reply) {
-                    self.post_reply(&bytes, override_version).await;
+                    self.post_reply(&bytes).await;
                 }
                 None
             }
@@ -702,17 +498,12 @@ impl HttpTransport {
         &self,
         payload: &[u8],
         expected_id: Option<u64>,
-        method: Option<&str>,
-        params: Option<&Value>,
-        override_version: Option<&str>,
-        param_headers: &[(Vec<String>, String)],
     ) -> Result<Option<Value>, McpError> {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(McpError::TransportClosed);
         }
         let token = self.inner.http.acquire_token(&self.inner.url).await?;
-        let (mut headers, session_was_attached) =
-            self.build_headers(method, params, override_version, param_headers);
+        let (mut headers, session_was_attached) = self.build_headers();
         if let Some(t) = token.as_deref() {
             super::oauth::HttpClient::attach_bearer(&mut headers, t)?;
         }
@@ -746,11 +537,6 @@ impl HttpTransport {
         let is_sse = content_type_is(response.headers(), "text/event-stream");
 
         if !status.is_success() {
-            if method == Some("server/discover")
-                && matches!(status, reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::GATEWAY_TIMEOUT)
-            {
-                return Err(McpError::TimedOut);
-            }
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS
                 || status == reqwest::StatusCode::FORBIDDEN
                 || !is_json
@@ -809,9 +595,7 @@ impl HttpTransport {
                         continue;
                     }
                     if let Ok(msg) = serde_json::from_slice::<Value>(&event)
-                        && let Some(res) = self
-                            .handle_sse_message(&msg, expected_id, override_version)
-                            .await
+                        && let Some(res) = self.handle_sse_message(&msg, expected_id).await
                     {
                         return res.map(Some);
                     }
@@ -820,9 +604,7 @@ impl HttpTransport {
             if let Some(event) = decoder.finish()?
                 && !event.is_empty()
                 && let Ok(msg) = serde_json::from_slice::<Value>(&event)
-                && let Some(res) = self
-                    .handle_sse_message(&msg, expected_id, override_version)
-                    .await
+                && let Some(res) = self.handle_sse_message(&msg, expected_id).await
             {
                 return res.map(Some);
             }
@@ -831,22 +613,6 @@ impl HttpTransport {
 
         Err(McpError::UnexpectedContentType)
     }
-}
-
-fn client_meta(protocol_version: &str) -> Value {
-    json!({
-        "io.modelcontextprotocol/protocolVersion": protocol_version,
-        "io.modelcontextprotocol/clientInfo": {
-            "name": "mygo-harness",
-            "version": crate::VERSION,
-        },
-        "io.modelcontextprotocol/clientCapabilities": {},
-    })
-}
-
-enum DiscoverOutcome {
-    Modern(ServerInfo),
-    Legacy,
 }
 
 impl Client {
@@ -863,7 +629,6 @@ impl Client {
                 headers,
                 session_id: std::sync::RwLock::new(None),
                 protocol_version: std::sync::RwLock::new(None),
-                tool_param_headers: Default::default(),
                 closed: AtomicBool::new(false),
                 delete_sent: AtomicBool::new(false),
                 cache_epoch: cache_epoch.clone(),
@@ -881,80 +646,6 @@ impl Client {
         Self::handshake(transport, cache_epoch).await
     }
 
-    async fn discover_startup(&self) -> Result<DiscoverOutcome, McpError> {
-        let mut attempted: Vec<&str> = Vec::new();
-        let mut candidate = KNOWN_VERSIONS[0];
-        loop {
-            attempted.push(candidate);
-            let params = json!({ "_meta": client_meta(candidate) });
-            match self
-                .send_request("server/discover", params, Some(candidate), &[])
-                .await
-            {
-                Ok(disc) => {
-                    if let Some(kind) = disc.get("resultType").and_then(Value::as_str)
-                        && kind != "complete"
-                    {
-                        return Err(McpError::InvalidResponse);
-                    }
-                    let versions = disc
-                        .get("supportedVersions")
-                        .or_else(|| disc.get("supportedProtocolVersions"))
-                        .and_then(Value::as_array)
-                        .ok_or(McpError::InvalidResponse)?;
-                    let ver = KNOWN_VERSIONS
-                        .iter()
-                        .copied()
-                        .find(|known| versions.iter().any(|v| v.as_str() == Some(*known)))
-                        .ok_or(McpError::NoCompatibleProtocolVersion)?;
-                    let capabilities = ServerCapabilities::from_json(disc.get("capabilities"));
-                    return Ok(DiscoverOutcome::Modern(ServerInfo {
-                        protocol_version: ver.to_owned(),
-                        capabilities,
-                    }));
-                }
-                Err(McpError::Protocol {
-                    code: -32022,
-                    data,
-                    ..
-                }) => {
-                    let supported: Vec<String> = data
-                        .as_ref()
-                        .and_then(|d| d.get("supported"))
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str().map(str::to_owned))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let may_retry_current =
-                        attempted.iter().filter(|&&v| v == candidate).count() == 1;
-                    let next = KNOWN_VERSIONS.iter().copied().find(|known| {
-                        supported.iter().any(|s| s == known)
-                            && (!attempted.contains(known)
-                                || (may_retry_current && *known == candidate))
-                    });
-                    let Some(next) = next else {
-                        return Err(McpError::NoCompatibleProtocolVersion);
-                    };
-                    candidate = next;
-                }
-                Err(err @ McpError::Protocol {
-                    code: -32021 | -32020,
-                    ..
-                }) => return Err(err),
-                Err(McpError::Protocol { .. }) => return Ok(DiscoverOutcome::Legacy),
-                Err(McpError::HttpStatus(s))
-                    if (400..500).contains(&s) && !matches!(s, 401 | 403 | 429) =>
-                {
-                    return Ok(DiscoverOutcome::Legacy);
-                }
-                Err(err) => return Err(err),
-            }
-        }
-    }
-
     async fn handshake(
         transport: Transport,
         cache_epoch: Arc<AtomicU64>,
@@ -965,80 +656,47 @@ impl Client {
                 protocol_version: String::new(),
                 capabilities: ServerCapabilities {
                     tools: None,
-                    resources: false,
+                    resources: None,
                     prompts: None,
                 },
             },
             next_id: AtomicU64::new(1),
             cache: None,
             cache_epoch,
-            send_meta: false,
         };
-        let (info, has_initialize, send_meta) = match client.discover_startup().await? {
-            DiscoverOutcome::Modern(info) => {
-                client.set_protocol_version(&info.protocol_version);
-                (info, false, true)
+        let init_params = json!({
+            "protocolVersion": KNOWN_VERSIONS[0],
+            "capabilities": {},
+            "clientInfo": {
+                "name": "mygo-harness",
+                "version": crate::VERSION,
             }
-            DiscoverOutcome::Legacy => {
-                client.reset_http_session();
-                let init_params = json!({
-                    "protocolVersion": "2025-11-25",
-                    "capabilities": {},
-                    "clientInfo": {
-                        "name": "mygo-harness",
-                        "version": crate::VERSION,
-                    }
-                });
-                let result = client.raw_request("initialize", init_params).await?;
-                let ver = result
-                    .get("protocolVersion")
-                    .and_then(Value::as_str)
-                    .unwrap_or("2025-11-25");
-                if !KNOWN_VERSIONS.contains(&ver) {
-                    return Err(McpError::NoCompatibleProtocolVersion);
-                }
-                let capabilities = ServerCapabilities::from_json(result.get("capabilities"));
-                client.set_protocol_version(ver);
-                client.raw_notify("notifications/initialized", None).await?;
-                let has_initialize = ver < MODERN_PROTOCOL_VERSION;
-                (
-                    ServerInfo {
-                        protocol_version: ver.to_owned(),
-                        capabilities,
-                    },
-                    has_initialize,
-                    !has_initialize,
-                )
-            }
+        });
+        let result = client.request("initialize", init_params).await?;
+        let ver = result
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .unwrap_or(KNOWN_VERSIONS[0]);
+        if !KNOWN_VERSIONS.contains(&ver) {
+            return Err(McpError::NoCompatibleProtocolVersion);
+        }
+        let capabilities = ServerCapabilities::from_json(result.get("capabilities"));
+        client.set_protocol_version(ver);
+        client.notify("notifications/initialized", None).await?;
+        let info = ServerInfo {
+            protocol_version: ver.to_owned(),
+            capabilities,
         };
         // Only stdio receives pushed list_changed notifications; HTTP has no GET SSE stream.
-        let receives_notifications =
-            matches!(client.transport, Transport::Stdio(_)) && has_initialize;
-        let has_list_changed = info
-            .capabilities
-            .tools
-            .as_ref()
-            .is_some_and(|t| t.list_changed)
-            || info
-                .capabilities
-                .prompts
-                .as_ref()
-                .is_some_and(|p| p.list_changed);
-        let volatile =
-            info.capabilities.resources || (!receives_notifications && has_list_changed);
+        let receives_notifications = matches!(client.transport, Transport::Stdio(_));
+        let has_list_changed = [&info.capabilities.tools, &info.capabilities.resources, &info.capabilities.prompts]
+            .into_iter()
+            .any(|cap| cap.as_ref().is_some_and(|c| c.list_changed));
         client.info = info;
-        client.send_meta = send_meta;
-        if !volatile {
+        if receives_notifications || !has_list_changed {
             client.cache = Some(Mutex::new(ResponseCache::default()));
         }
         Ok(client)
-    }
-
-    fn reset_http_session(&self) {
-        if let Transport::Http(http) = &self.transport {
-            *http.inner.session_id.write().unwrap() = None;
-            *http.inner.protocol_version.write().unwrap() = None;
-        }
     }
 
     fn set_protocol_version(&self, ver: &str) {
@@ -1072,7 +730,7 @@ impl Client {
         }
     }
 
-    async fn raw_notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
+    async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
         let mut msg = json!({"jsonrpc": "2.0", "method": method});
         if let Some(ref p) = params {
             msg["params"] = p.clone();
@@ -1080,47 +738,20 @@ impl Client {
         let payload = serde_json::to_vec(&msg).map_err(|_| McpError::InvalidResponse)?;
         match &self.transport {
             Transport::Http(http) => {
-                http.post(&payload, None, Some(method), params.as_ref(), None, &[])
-                    .await?;
+                http.post(&payload, None).await?;
                 Ok(())
             }
             Transport::Stdio(stdio) => stdio.notify(&payload).await,
         }
     }
 
-    async fn raw_request(&self, method: &str, params: Value) -> Result<Value, McpError> {
-        self.send_request(method, params, None, &[]).await
-    }
-
-    async fn send_request(
-        &self,
-        method: &str,
-        mut params: Value,
-        override_version: Option<&str>,
-        param_headers: &[(Vec<String>, String)],
-    ) -> Result<Value, McpError> {
-        if self.send_meta
-            && let Some(obj) = params.as_object_mut()
-            && !obj.contains_key("_meta")
-        {
-            obj.insert(
-                "_meta".to_owned(),
-                client_meta(&self.info.protocol_version),
-            );
-        }
+    async fn request(&self, method: &str, params: Value) -> Result<Value, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": &params});
+        let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let payload = serde_json::to_vec(&msg).map_err(|_| McpError::InvalidResponse)?;
         match &self.transport {
             Transport::Http(http) => http
-                .post(
-                    &payload,
-                    Some(id),
-                    Some(method),
-                    Some(&params),
-                    override_version,
-                    param_headers,
-                )
+                .post(&payload, Some(id))
                 .await?
                 .ok_or(McpError::InvalidResponse),
             Transport::Stdio(stdio) => stdio.request(id, &payload).await,
@@ -1143,32 +774,19 @@ impl Client {
             Some(c) => json!({"cursor": c}),
             None => json!({}),
         };
-        let result = self.raw_request(method, params).await?;
-        let ttl_ms = result.get("ttlMs").and_then(Value::as_u64);
-        let is_private = result
-            .get("cacheScope")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s == "private");
-        if let Some(cache) = &self.cache
-            && !is_private
-        {
+        let result = self.request(method, params).await?;
+        if let Some(cache) = &self.cache {
             let cur_epoch = self.cache_epoch.load(Ordering::Acquire);
             cache
                 .lock()
                 .await
-                .insert(req_epoch, cur_epoch, key, result.clone(), ttl_ms);
+                .insert(req_epoch, cur_epoch, key, result.clone());
         }
         Ok(result)
     }
 
     pub(super) async fn list_tools(&self, cursor: Option<String>) -> Result<Value, McpError> {
-        let page = self.list_cached("tools/list", cursor).await?;
-        if let Transport::Http(http) = &self.transport
-            && self.info.protocol_version.as_str() >= MODERN_PROTOCOL_VERSION
-        {
-            http.remember_tool_headers(&page);
-        }
-        Ok(page)
+        self.list_cached("tools/list", cursor).await
     }
 
     pub(super) async fn list_resources(&self, cursor: Option<String>) -> Result<Value, McpError> {
@@ -1183,7 +801,7 @@ impl Client {
     }
 
     pub(super) async fn read_resource(&self, uri: &str) -> Result<Value, McpError> {
-        self.raw_request("resources/read", json!({"uri": uri})).await
+        self.request("resources/read", json!({"uri": uri})).await
     }
 
     pub(super) async fn list_prompts(&self, cursor: Option<String>) -> Result<Value, McpError> {
@@ -1199,57 +817,15 @@ impl Client {
             Some(args) => json!({"name": name, "arguments": args}),
             None => json!({"name": name}),
         };
-        self.raw_request("prompts/get", params).await
-    }
-
-    pub(super) async fn headers_for_tool(&self, name: &str) -> Result<ParamHeaders, McpError> {
-        let Transport::Http(http) = &self.transport else {
-            return Ok(Vec::new());
-        };
-        {
-            let cache = http.inner.tool_param_headers.read().unwrap();
-            if let Some(headers) = cache.entries.get(name) {
-                return Ok(headers.clone());
-            }
-            if !cache.overflowed {
-                return Ok(Vec::new());
-            }
-        }
-        // A cache miss after eviction is ambiguous. Resolve the schema before sending
-        // the call and keep its mapping local so concurrent discovery cannot evict it.
-        let mut cursor = None;
-        let mut seen = HashSet::new();
-        loop {
-            let page = self.list_cached("tools/list", cursor).await?;
-            let tools = page["tools"].as_array().ok_or(McpError::InvalidResponse)?;
-            if let Some(tool) = tools.iter().find(|tool| tool["name"].as_str() == Some(name)) {
-                let schema = tool["inputSchema"]
-                    .as_object()
-                    .ok_or(McpError::InvalidResponse)?;
-                let headers = collect_param_headers(schema);
-                http.inner.tool_param_headers.write().unwrap()
-                    .remember(name, headers.clone());
-                return Ok(headers);
-            }
-            let Some(next) = super::capabilities::next_cursor(&page)
-                .map_err(|_| McpError::InvalidResponse)?
-            else {
-                return Ok(Vec::new());
-            };
-            if !seen.insert(next.clone()) {
-                return Err(McpError::InvalidResponse);
-            }
-            cursor = Some(next);
-        }
+        self.request("prompts/get", params).await
     }
 
     pub(super) async fn call_tool(
         &self,
         name: &str,
         args: Map<String, Value>,
-        headers: &[(Vec<String>, String)],
     ) -> Result<Value, McpError> {
-        let params = json!({"name": name, "arguments": args});
-        self.send_request("tools/call", params, None, headers).await
+        self.request("tools/call", json!({"name": name, "arguments": args}))
+            .await
     }
 }

@@ -1,7 +1,9 @@
 use super::client::OAuthHttp;
+use super::storage::TokenError;
 use super::*;
 use crate::cluster::Cluster;
 use crate::mcp::client::McpError;
+use tokio_util::task::TaskTracker;
 
 struct Authorization {
     endpoint: String,
@@ -10,6 +12,7 @@ struct Authorization {
     account: Account,
     gate: Arc<tokio::sync::Mutex<()>>,
     cluster: Arc<Cluster>,
+    workers: TaskTracker,
 }
 
 #[derive(Clone)]
@@ -19,10 +22,12 @@ pub(in crate::mcp) struct HttpClient {
 }
 
 impl HttpClient {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::mcp) async fn new(
         http: reqwest::Client,
         db: Db,
         cluster: Arc<Cluster>,
+        workers: TaskTracker,
         id: McpServerId,
         revision: i64,
         oauth_enabled: bool,
@@ -65,15 +70,14 @@ impl HttpClient {
                             }
                             other => other.into(),
                         })?;
-                    let live_fp =
-                        crate::cluster::ledger::auth_config_fingerprint(&transport, &config_json);
-                    if m_auth_ts != o_auth_ts || o_fp != live_fp {
-                        return Err(Error::bad("MCP OAuth login required"));
-                    }
-                    let endpoint = serde_json::from_str::<serde_json::Value>(&config_json)
-                        .ok()
-                        .and_then(|v| v.get("url").and_then(|u| u.as_str()).map(str::to_owned))
-                        .ok_or_else(|| Error::bad("MCP OAuth login required"))?;
+                    let endpoint = storage::verified_endpoint(
+                        &transport,
+                        &config_json,
+                        &m_auth_ts,
+                        &o_auth_ts,
+                        &o_fp,
+                    )
+                    .ok_or_else(|| Error::bad("MCP OAuth login required"))?;
                     let gate = s.mcp.refresh_gate(&generation);
                     Ok((
                         generation,
@@ -104,6 +108,7 @@ impl HttpClient {
                 account,
                 gate,
                 cluster,
+                workers,
             }))
         } else {
             None
@@ -166,25 +171,24 @@ impl HttpClient {
         // acquisition starts, finish a possible refresh even if this MCP operation times out:
         // an issuer can rotate its refresh token before the HTTP response reaches us.
         let guard = auth.gate.clone().lock_owned().await;
+        let workers = auth.workers.clone();
         let auth = auth.clone();
-        let token = tokio::spawn(async move {
-            let _guard = guard;
-            tokio::time::timeout(
-                Duration::from_secs(45),
-                storage::acquire_valid_token(&auth.oauth_http, &auth.binding, &auth.account),
-            )
+        let token = workers
+            .spawn(async move {
+                let _guard = guard;
+                tokio::time::timeout(
+                    Duration::from_secs(45),
+                    storage::acquire_valid_token(&auth.oauth_http, &auth.binding, &auth.account),
+                )
+                .await
+                .map_err(|_| TokenError::Transient)?
+            })
             .await
-            .map_err(|_| false)?
-        })
-        .await
-        .map_err(|_| McpError::TransportClosed)?
-        .map_err(|reauth| {
-            if reauth {
-                McpError::AuthRequired
-            } else {
-                McpError::TransportClosed
-            }
-        })?;
+            .map_err(|_| McpError::TransportClosed)?
+            .map_err(|err| match err {
+                TokenError::ReauthRequired => McpError::AuthRequired,
+                TokenError::Transient => McpError::TransportClosed,
+            })?;
         Ok(Some(token))
     }
 

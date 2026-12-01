@@ -60,7 +60,7 @@ fn page_cursor(args: &Value) -> Result<Option<String>, String> {
     }
 }
 
-/// Run one requested operation. A tool call may first need to look up its parameter headers.
+/// Run one requested operation.
 pub(super) async fn attempt(
     client: &Client,
     op: &str,
@@ -71,9 +71,8 @@ pub(super) async fn attempt(
         "mcp.call" => {
             let name = string(args, "tool")?;
             let arguments = arguments(args)?;
-            let headers = client.headers_for_tool(name).await?;
             before_tool_call()?;
-            let response = client.call_tool(name, arguments, &headers).await?;
+            let response = client.call_tool(name, arguments).await?;
             content::tool(response).map_err(|reason| {
                 format!(
                     "MCP tool replied, but its result could not be read: {reason}; check remote state before repeating a write"

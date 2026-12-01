@@ -4,7 +4,6 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
     io,
-    process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -13,7 +12,6 @@ use std::{
 };
 use tokio::{
     io::AsyncWriteExt,
-    process::{ChildStdin, ChildStdout, Command},
     sync::{Mutex, mpsc, oneshot},
     task::JoinHandle,
 };
@@ -31,45 +29,17 @@ pub(super) struct StdioConfig {
 
 pub(super) struct SpawnedChild {
     child: platform::Child,
-    stdout: ChildStdout,
-    stdin: ChildStdin,
+    stdout: platform::Stdout,
+    stdin: platform::Stdin,
 }
 
 pub(super) fn spawn(
     config: StdioConfig,
     default_cwd: Option<std::path::PathBuf>,
 ) -> io::Result<SpawnedChild> {
-    #[cfg(windows)]
-    if std::path::Path::new(config.command.trim_end_matches([' ', '.']))
-        .extension()
-        .is_some_and(|s| s.eq_ignore_ascii_case("cmd") || s.eq_ignore_ascii_case("bat"))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "stdio requires a native executable",
-        ));
-    }
     let resolved_cwd =
         crate::codemode::files::resolve_cwd(default_cwd.as_deref(), config.cwd.as_deref())?;
-    let mut cmd = Command::new(config.command);
-    // Keep executable lookup and OS runtime paths; never inherit the daemon's secret environment.
-    cmd.env_clear();
-    let inherited = cfg_select! {
-        windows => { ["PATH", "USERPROFILE", "SystemRoot", "WINDIR", "TMP", "TEMP"] }
-        unix => { ["PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL"] }
-    };
-    for name in inherited {
-        if let Some(value) = std::env::var_os(name) {
-            cmd.env(name, value);
-        }
-    }
-    cmd.args(config.args).envs(config.env);
-    cmd.current_dir(resolved_cwd);
-    // A server may log credentials or flood stderr. The null device provides a nonblocking sink.
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let (child, stdout, stdin) = platform::spawn(cmd)?;
+    let (child, stdout, stdin) = platform::spawn(config, resolved_cwd)?;
     Ok(SpawnedChild {
         child,
         stdout,
@@ -274,7 +244,7 @@ async fn run_writer<W: tokio::io::AsyncWrite + Unpin>(
 #[allow(clippy::too_many_arguments)]
 async fn run_reader(
     mut child: platform::Child,
-    stdout: ChildStdout,
+    stdout: platform::Stdout,
     writer_handle: JoinHandle<()>,
     writer_tx: mpsc::Sender<WriteFrame>,
     pending: PendingMap,
@@ -362,14 +332,38 @@ async fn run_reader(
 mod platform {
     use super::*;
     use rustix::process::Pid;
-    use tokio::signal::unix::{SignalKind, signal};
+    use std::process::Stdio;
+    use tokio::{
+        process::{ChildStdin, ChildStdout, Command},
+        signal::unix::{SignalKind, signal},
+    };
+
+    pub(super) type Stdout = ChildStdout;
+    pub(super) type Stdin = ChildStdin;
 
     pub(super) struct Child {
         inner: Option<std::process::Child>,
         pgid: Pid,
         exits: tokio::signal::unix::Signal,
     }
-    pub(super) fn spawn(mut cmd: Command) -> io::Result<(Child, ChildStdout, ChildStdin)> {
+    pub(super) fn spawn(
+        config: StdioConfig,
+        resolved_cwd: std::path::PathBuf,
+    ) -> io::Result<(Child, Stdout, Stdin)> {
+        let mut cmd = Command::new(config.command);
+        // Keep executable lookup and OS runtime paths; never inherit the daemon's secret environment.
+        cmd.env_clear();
+        for name in ["PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL"] {
+            if let Some(value) = std::env::var_os(name) {
+                cmd.env(name, value);
+            }
+        }
+        cmd.args(config.args).envs(config.env);
+        cmd.current_dir(resolved_cwd);
+        // A server may log credentials or flood stderr. The null device provides a nonblocking sink.
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
         let exits = signal(SignalKind::child())?;
         let inner = cmd.process_group(0).as_std_mut().spawn()?;
         let pgid = Pid::from_child(&inner);
@@ -419,172 +413,57 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use std::{
-        mem::{offset_of, size_of, size_of_val, zeroed},
-        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        ptr::{null, null_mut},
-    };
-    use windows_sys::Win32::{
-        Foundation::{ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
-        System::{
-            Diagnostics::ToolHelp::{
-                CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
-                Thread32Next,
-            },
-            JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-                JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
-                QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
-            },
-            Threading::{
-                CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
-            },
-        },
-    };
+    use std::ffi::OsString;
+    use tokio::net::windows::named_pipe::NamedPipeServer;
 
-    fn checked(ok: i32) -> io::Result<()> {
-        if ok == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-
-    fn resume_process_threads(pid: u32) -> io::Result<()> {
-        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let snap = unsafe { OwnedHandle::from_raw_handle(snap) };
-        let mut entry: THREADENTRY32 = unsafe { zeroed() };
-        entry.dwSize = size_of::<THREADENTRY32>() as u32;
-        checked(unsafe { Thread32First(snap.as_raw_handle(), &mut entry) })?;
-        let min_size = (offset_of!(THREADENTRY32, th32OwnerProcessID) + size_of::<u32>()) as u32;
-        let mut resumed = 0usize;
-        loop {
-            if entry.dwSize >= min_size && entry.th32OwnerProcessID == pid {
-                let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-                if thread.is_null() {
-                    return Err(io::Error::last_os_error());
-                }
-                let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
-                if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
-                    return Err(io::Error::last_os_error());
-                }
-                resumed += 1;
-            }
-            entry.dwSize = size_of::<THREADENTRY32>() as u32;
-            if unsafe { Thread32Next(snap.as_raw_handle(), &mut entry) } == 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
-                    break;
-                }
-                return Err(err);
-            }
-        }
-        if resumed == 0 {
-            return Err(io::Error::other("stdio process has no initial thread"));
-        }
-        Ok(())
-    }
+    pub(super) type Stdout = NamedPipeServer;
+    pub(super) type Stdin = NamedPipeServer;
 
     pub(super) struct Child {
-        inner: tokio::process::Child,
-        job: OwnedHandle,
-        exited: bool,
+        inner: crate::codemode::JobProcess,
     }
 
-    pub(super) fn spawn(mut cmd: Command) -> io::Result<(Child, ChildStdout, ChildStdin)> {
-        let handle = unsafe { CreateJobObjectW(null(), null()) };
-        if handle.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let job = unsafe { OwnedHandle::from_raw_handle(handle) };
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        checked(unsafe {
-            SetInformationJobObject(
-                job.as_raw_handle(),
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                size_of_val(&limits) as u32,
-            )
-        })?;
-        // Assign the suspended child to the job before user code can spawn grandchildren.
-        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
-        let mut inner = cmd.spawn()?;
-        let Some(proc_handle) = inner.raw_handle() else {
-            let _ = inner.start_kill();
-            return Err(io::Error::other("stdio process handle unavailable"));
-        };
-        let Some(pid) = inner.id() else {
-            let _ = inner.start_kill();
-            return Err(io::Error::other("stdio process id unavailable"));
-        };
-        if let Err(err) = checked(unsafe { AssignProcessToJobObject(job.as_raw_handle(), proc_handle) })
+    pub(super) fn spawn(
+        config: StdioConfig,
+        resolved_cwd: std::path::PathBuf,
+    ) -> io::Result<(Child, Stdout, Stdin)> {
+        if std::path::Path::new(config.command.trim_end_matches([' ', '.']))
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("cmd") || s.eq_ignore_ascii_case("bat"))
         {
-            let _ = inner.start_kill();
-            return Err(err);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "stdio requires a native executable",
+            ));
         }
-        if let Err(err) = resume_process_threads(pid) {
-            let _ = unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
-            let _ = inner.start_kill();
-            return Err(err);
+        // Keep executable lookup and OS runtime paths; never inherit the daemon's secret environment.
+        // Put explicit overrides ahead of inherited keys so Windows case-insensitive dedup keeps overrides.
+        let mut env_entries: Vec<(OsString, OsString)> = config
+            .env
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+            .collect();
+        for name in ["PATH", "USERPROFILE", "SystemRoot", "WINDIR", "TMP", "TEMP"] {
+            if let Some(value) = std::env::var_os(name) {
+                env_entries.push((OsString::from(name), value));
+            }
         }
-        let stdout = inner
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::other("stdio pipe unavailable"))?;
-        let stdin = inner
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other("stdio pipe unavailable"))?;
-        Ok((
-            Child {
-                inner,
-                job,
-                exited: false,
-            },
-            stdout,
-            stdin,
-        ))
+        let (inner, stdout, stdin) = crate::codemode::spawn_stdio_in_job(
+            &config.command,
+            &config.args,
+            &resolved_cwd,
+            env_entries,
+        )?;
+        Ok((Child { inner }, stdout, stdin))
     }
 
     impl Child {
         pub(super) async fn leader_exit(&mut self) -> io::Result<()> {
-            if !self.exited {
-                let _ = self.inner.wait().await?;
-                self.exited = true;
-            }
-            Ok(())
+            self.inner.wait_exit().await
         }
 
         pub(super) async fn finish(&mut self) -> io::Result<()> {
-            let _ = unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) };
-            if !self.exited {
-                let _ = self.inner.start_kill();
-                let _ = tokio::time::timeout(Duration::from_millis(500), self.inner.wait()).await;
-                self.exited = true;
-            }
-            for _ in 0..50 {
-                let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-                if unsafe {
-                    QueryInformationJobObject(
-                        self.job.as_raw_handle(),
-                        JobObjectBasicAccountingInformation,
-                        (&raw mut info).cast(),
-                        size_of_val(&info) as u32,
-                        null_mut(),
-                    )
-                } == 0
-                    || info.ActiveProcesses == 0
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            Ok(())
+            self.inner.terminate().await
         }
     }
 }

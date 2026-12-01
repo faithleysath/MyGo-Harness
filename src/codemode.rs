@@ -10,6 +10,8 @@ mod streams;
 mod vm;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{JobProcess, spawn_stdio_in_job};
 
 use crate::{
     App, Error, Result,

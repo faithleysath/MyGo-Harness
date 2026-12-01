@@ -25,6 +25,30 @@ pub(super) const AUTHORIZED_SQL: &str = "coalesce(credentials IS NOT NULL AND (
     (NOT rejected AND (json_extract(credentials,'$.token_response.expires_in') IS NULL OR
      json_extract(credentials,'$.token_received_at') + json_extract(credentials,'$.token_response.expires_in') > unixepoch()))),0)";
 
+pub(super) fn verified_endpoint(
+    transport: &str,
+    config_json: &str,
+    m_auth_ts: &str,
+    o_auth_ts: &str,
+    o_fp: &str,
+) -> Option<String> {
+    if m_auth_ts != o_auth_ts
+        || crate::cluster::ledger::auth_config_fingerprint(transport, config_json) != o_fp
+    {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(config_json)
+        .ok()?
+        .get("url")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+pub(super) enum TokenError {
+    ReauthRequired,
+    Transient,
+}
+
 pub(super) fn touch_shared_mcp_oauth(tx: &mut crate::store::DbTx<'_>, id: McpServerId) -> Result<()> {
     let active_shared: bool = tx
         .prepare_cached(
@@ -319,32 +343,40 @@ pub(super) async fn acquire_valid_token(
     oauth_http: &OAuthHttp,
     binding: &Binding,
     account: &Account,
-) -> std::result::Result<String, bool> {
-    let Some((creds, rejected)) = account.load_credentials().await.map_err(|_| false)? else {
-        return Err(true);
+) -> std::result::Result<String, TokenError> {
+    let Some((creds, rejected)) = account
+        .load_credentials()
+        .await
+        .map_err(|_| TokenError::Transient)?
+    else {
+        return Err(TokenError::ReauthRequired);
     };
     let Some(token_resp) = &creds.token_response else {
-        return Err(true);
+        return Err(TokenError::ReauthRequired);
     };
     if creds.client_id != binding.client_id {
-        return Err(true);
+        return Err(TokenError::ReauthRequired);
     }
     if !needs_refresh(&creds, rejected) {
         return Ok(token_resp.access_token.clone());
     }
     let Some(refresh) = token_resp.refresh_token.as_deref() else {
-        return Err(true);
+        return Err(TokenError::ReauthRequired);
     };
-    if !account.can_refresh(refresh).await.map_err(|_| false)? {
-        return Err(false);
+    if !account
+        .can_refresh(refresh)
+        .await
+        .map_err(|_| TokenError::Transient)?
+    {
+        return Err(TokenError::Transient);
     }
     let next_token = match oauth_http.refresh_token(binding, refresh).await {
         Ok(tok) => tok,
         Err(client::RefreshError::Rejected) => {
             let _ = account.on_refresh_token_rejected(refresh).await;
-            return Err(true);
+            return Err(TokenError::ReauthRequired);
         }
-        Err(client::RefreshError::Transient) => return Err(false),
+        Err(client::RefreshError::Transient) => return Err(TokenError::Transient),
     };
     let access_token = next_token.access_token.clone();
     let granted_scopes = next_token
@@ -361,6 +393,6 @@ pub(super) async fn acquire_valid_token(
     };
     match account.save_credentials(next_creds).await {
         Ok(true) => Ok(access_token),
-        Ok(false) | Err(_) => Err(true),
+        Ok(false) | Err(_) => Err(TokenError::ReauthRequired),
     }
 }

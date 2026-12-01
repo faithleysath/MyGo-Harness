@@ -1,11 +1,15 @@
-use super::{Binding, client::StoredCredentials, decode, validate_endpoint};
+use super::{
+    Binding,
+    client::{ClientAuth, OAuthHttp, StoredCredentials},
+    decode, flow, validate_endpoint,
+};
 use crate::{App, Error, Result, id::McpServerId, store::DbTx};
 use axum::http::StatusCode;
-use form_urlencoded::{Serializer, byte_serialize};
-use reqwest::{Client, Url, header::CONTENT_TYPE};
+use reqwest::Url;
 use std::time::Duration;
 
 struct Grant {
+    endpoint: Option<String>,
     credentials: Option<String>,
     binding: Option<String>,
     timeout: Duration,
@@ -14,15 +18,16 @@ struct Grant {
 // Keep decoding and network errors outside the transaction so neither can undo logout.
 fn take(tx: &mut DbTx<'_>, id: McpServerId, expected: Option<&str>, timeout: Duration) -> Result<Grant> {
     let (generation, grant) = tx.query_row(
-        "SELECT generation,credentials,binding FROM mcp_servers
+        "SELECT generation,json_extract(config_json,'$.url'),credentials,binding FROM mcp_servers
          LEFT JOIN mcp_oauth ON server_id=id WHERE id=? AND deleted=0",
         [id],
         |r| {
             Ok((
                 r.get::<_, Option<String>>(0)?,
                 Grant {
-                    credentials: r.get(1)?,
-                    binding: r.get(2)?,
+                    endpoint: r.get(1)?,
+                    credentials: r.get(2)?,
+                    binding: r.get(3)?,
                     timeout,
                 },
             ))
@@ -71,81 +76,26 @@ fn endpoint(binding: &Binding) -> Result<Option<Url>> {
     Ok(Some(url))
 }
 
-enum ClientAuth<'a> {
-    Public,
-    Basic(&'a str),
-    Post(&'a str),
-}
-
-impl<'a> ClientAuth<'a> {
-    fn select(binding: &'a Binding) -> Result<Self> {
-        let fields = &binding.metadata.additional_fields;
-        let methods = fields
-            .get("revocation_endpoint_auth_methods_supported")
-            .or_else(|| fields.get("token_endpoint_auth_methods_supported"));
-        let supports = |name: &str| {
-            methods.is_none_or(|v| {
-                v.as_array()
-                    .is_some_and(|list| list.iter().any(|m| m.as_str() == Some(name)))
-            })
-        };
-        match binding.client_secret.as_deref() {
-            None if supports("none") => Ok(Self::Public),
-            Some(secret) if supports("client_secret_basic") => Ok(Self::Basic(secret)),
-            Some(secret) if supports("client_secret_post") => Ok(Self::Post(secret)),
-            _ => Err(incomplete(
-                "The authorization server's advertised revocation authentication methods cannot be used with this client",
-            )),
-        }
-    }
-}
-
-struct Revocation<'a> {
-    http: &'a Client,
-    endpoint: Url,
-    client_id: &'a str,
-    auth: ClientAuth<'a>,
+async fn send_revocation(
+    oauth_http: &OAuthHttp,
+    endpoint: &Url,
+    client_id: &str,
+    auth: ClientAuth<'_>,
+    token: &str,
+    hint: &str,
     timeout: Duration,
-}
-
-impl Revocation<'_> {
-    async fn send(&self, token: &str, hint: &str) -> Result<()> {
-        let mut request = self.http.post(self.endpoint.clone()).timeout(self.timeout);
-        // RFC 6749 requires form-encoding both components of the Basic credentials.
-        let body = {
-            let mut form = Serializer::new(String::new());
-            form.append_pair("token", token)
-                .append_pair("token_type_hint", hint);
-            match self.auth {
-                ClientAuth::Basic(secret) => {
-                    let encoded = |s: &str| byte_serialize(s.as_bytes()).collect::<String>();
-                    request = request.basic_auth(encoded(self.client_id), Some(encoded(secret)));
-                }
-                ClientAuth::Post(secret) => {
-                    form.append_pair("client_id", self.client_id)
-                        .append_pair("client_secret", secret);
-                }
-                ClientAuth::Public => {
-                    form.append_pair("client_id", self.client_id);
-                }
-            }
-            form.finish()
-        };
-        // The application HTTP client disables redirects and retries. Never consume or echo an IdP error body.
-        let response = request
-            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(body)
-            .send()
-            .await
-            .map_err(|_| incomplete("Remote token revocation could not be confirmed"))?;
-        if !matches!(response.status(), StatusCode::OK | StatusCode::NO_CONTENT) {
-            return Err(incomplete(&format!(
-                "Token revocation returned HTTP {}",
-                response.status().as_u16()
-            )));
-        }
-        Ok(())
+) -> Result<()> {
+    let status = oauth_http
+        .revoke_token(endpoint, client_id, auth, token, hint, timeout)
+        .await
+        .map_err(|()| incomplete("Remote token revocation could not be confirmed"))?;
+    if !matches!(status, StatusCode::OK | StatusCode::NO_CONTENT) {
+        return Err(incomplete(&format!(
+            "Token revocation returned HTTP {}",
+            status.as_u16()
+        )));
     }
+    Ok(())
 }
 
 pub(super) async fn logout(app: &App, id: McpServerId) -> Result<()> {
@@ -180,10 +130,10 @@ pub(super) async fn logout(app: &App, id: McpServerId) -> Result<()> {
         )
         .await?;
     drop(guard);
-    remote(&app.client, grant, refresh_in_flight).await
+    remote(grant, refresh_in_flight).await
 }
 
-async fn remote(http: &Client, grant: Grant, refresh_in_flight: bool) -> Result<()> {
+async fn remote(grant: Grant, refresh_in_flight: bool) -> Result<()> {
     let Some(raw) = grant.credentials else {
         return Ok(());
     };
@@ -203,17 +153,39 @@ async fn remote(http: &Client, grant: Grant, refresh_in_flight: bool) -> Result<
         return Err(invalid());
     }
     if let Some(endpoint) = endpoint(&binding)? {
-        let revocation = Revocation {
-            http,
-            endpoint,
-            client_id: &binding.client_id,
-            auth: ClientAuth::select(&binding)?,
-            timeout: grant.timeout,
-        };
-        let access = revocation.send(&tokens.access_token, "access_token");
+        let base_str = grant.endpoint.as_deref().unwrap_or(&binding.resource);
+        let base = flow::discovery_base(base_str).map_err(|_| invalid())?;
+        let oauth_http = OAuthHttp::new(&base)
+            .map_err(|_| incomplete("Remote token revocation could not be initialized"))?;
+        let auth = ClientAuth::select(&binding, "revocation_endpoint_auth_methods_supported")
+            .ok_or_else(|| {
+                incomplete(
+                    "The authorization server's advertised revocation authentication methods cannot be used with this client",
+                )
+            })?;
+        let access = send_revocation(
+            &oauth_http,
+            &endpoint,
+            &binding.client_id,
+            auth,
+            &tokens.access_token,
+            "access_token",
+            grant.timeout,
+        );
         if let Some(refresh) = tokens.refresh_token.as_deref() {
             // RFC 7009 accepts already-revoked tokens. Attempt both even if one fails.
-            let (refresh, access) = tokio::join!(revocation.send(refresh, "refresh_token"), access);
+            let (refresh, access) = tokio::join!(
+                send_revocation(
+                    &oauth_http,
+                    &endpoint,
+                    &binding.client_id,
+                    auth,
+                    refresh,
+                    "refresh_token",
+                    grant.timeout,
+                ),
+                access
+            );
             refresh?;
             access?;
         } else {

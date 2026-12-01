@@ -118,39 +118,14 @@ impl BinaryData {
     }
 }
 
-fn check_complete_result(result: &Value) -> Result<&serde_json::Map<String, Value>, String> {
-    let obj = result
+fn as_object(result: &Value) -> Result<&serde_json::Map<String, Value>, String> {
+    result
         .as_object()
-        .ok_or_else(|| "invalid MCP response".to_owned())?;
-    if let Some(kind) = obj.get("resultType") {
-        match kind.as_str() {
-            Some("complete") => {}
-            Some("input_required") => {
-                return Err(
-                    "MCP operation requires additional input, which is not supported".into(),
-                );
-            }
-            Some("task") => {
-                return Err("MCP background task results are not supported".into());
-            }
-            _ => return Err("unsupported MCP result type".into()),
-        }
-    }
-    if obj.contains_key("inputRequests") || obj.contains_key("requestState") {
-        return Err("MCP operation requires additional input, which is not supported".into());
-    }
-    Ok(obj)
+        .ok_or_else(|| "invalid MCP response".to_owned())
 }
 
 pub(super) fn tool(result: Value) -> Result<Reply, String> {
-    let obj = check_complete_result(&result)?;
-    if obj.contains_key("task")
-        || (obj.contains_key("taskId")
-            && !obj.contains_key("content")
-            && !obj.contains_key("structuredContent"))
-    {
-        return Err("MCP background task results are not supported".into());
-    }
+    let obj = as_object(&result)?;
     let is_error = match obj.get("isError") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
@@ -160,7 +135,7 @@ pub(super) fn tool(result: Value) -> Result<Reply, String> {
         Some(Value::Array(arr)) => arr.as_slice(),
         None if obj
             .keys()
-            .all(|k| matches!(k.as_str(), "resultType" | "structuredContent" | "isError" | "_meta")) =>
+            .all(|k| matches!(k.as_str(), "structuredContent" | "isError" | "_meta")) =>
         {
             &[][..]
         }
@@ -179,7 +154,7 @@ pub(super) fn tool(result: Value) -> Result<Reply, String> {
 }
 
 pub(super) fn resource(result: Value) -> Result<Reply, String> {
-    let obj = check_complete_result(&result)?;
+    let obj = as_object(&result)?;
     let mut media = BinaryData::default();
     let items = obj
         .get("contents")
@@ -193,7 +168,7 @@ pub(super) fn resource(result: Value) -> Result<Reply, String> {
 }
 
 pub(super) fn prompt(result: Value) -> Result<Reply, String> {
-    let obj = check_complete_result(&result)?;
+    let obj = as_object(&result)?;
     let mut media = BinaryData::default();
     let items = obj
         .get("messages")

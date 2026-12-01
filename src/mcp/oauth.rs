@@ -18,8 +18,7 @@ use reqwest::Url;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::{BTreeMap, HashMap},
-    net::IpAddr,
+    collections::HashMap,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -138,7 +137,7 @@ pub(crate) fn credentials_need_refresh(raw_credentials: Option<&str>, rejected: 
     storage::needs_refresh(&creds, rejected)
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Config {
     pub client_id: Option<String>,
@@ -150,13 +149,7 @@ pub(super) struct Config {
 
 pub(super) fn validate_endpoint(url: &Url) -> Result<()> {
     let host = url.host_str().unwrap_or_default();
-    let loopback = host == "localhost"
-        || host.ends_with(".localhost")
-        || host
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    if (url.scheme() != "https" && !(url.scheme() == "http" && loopback))
+    if (url.scheme() != "https" && !(url.scheme() == "http" && client::is_loopback_host(url)))
         || host.is_empty()
         || !url.username().is_empty()
         || url.password().is_some()
@@ -471,16 +464,13 @@ pub(crate) async fn refresh_shared_as_coordinator(
                 )
                 .optional()?
                 .and_then(|r| {
-                    let live_fp = crate::cluster::ledger::auth_config_fingerprint(
+                    let endpoint = storage::verified_endpoint(
                         &r.transport,
                         &r.config_json,
-                    );
-                    if r.m_auth_ts != r.o_auth_ts || r.o_fp != live_fp {
-                        return None;
-                    }
-                    let endpoint = serde_json::from_str::<serde_json::Value>(&r.config_json)
-                        .ok()
-                        .and_then(|v| v.get("url").and_then(|u| u.as_str()).map(str::to_owned))?;
+                        &r.m_auth_ts,
+                        &r.o_auth_ts,
+                        &r.o_fp,
+                    )?;
                     Some((r, endpoint))
                 });
 
@@ -574,8 +564,8 @@ pub(crate) async fn refresh_shared_as_coordinator(
                 let oauth_http = client::OAuthHttp::new(&base).map_err(Error::internal)?;
                 match storage::acquire_valid_token(&oauth_http, &binding, &account).await {
                     Ok(_) => OAuthRefreshStatus::Refreshed,
-                    Err(true) => OAuthRefreshStatus::ReauthRequired,
-                    Err(false) => {
+                    Err(storage::TokenError::ReauthRequired) => OAuthRefreshStatus::ReauthRequired,
+                    Err(storage::TokenError::Transient) => {
                         return Err(Error::internal("MCP OAuth token refresh failed"));
                     }
                 }

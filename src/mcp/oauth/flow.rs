@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 use axum::{
     Router,
     http::{HeaderMap, Uri, header},
@@ -325,14 +326,8 @@ pub(super) async fn complete(
             {
                 return Err(Error::bad("OAuth login superseded"));
             }
-            let live_fp = crate::cluster::ledger::auth_config_fingerprint(&transport, &cfg);
-            if m_auth_ts != o_auth_ts || o_fp != live_fp {
-                return Err(Error::bad("OAuth login superseded"));
-            }
-            let endpoint = serde_json::from_str::<serde_json::Value>(&cfg)
-                .ok()
-                .and_then(|v| v.get("url").and_then(|u| u.as_str()).map(str::to_owned))
-                .ok_or_else(|| Error::bad("invalid MCP OAuth endpoint"))?;
+            let endpoint = storage::verified_endpoint(&transport, &cfg, &m_auth_ts, &o_auth_ts, &o_fp)
+                .ok_or_else(|| Error::bad("OAuth login superseded"))?;
             Ok((
                 decode::<Binding>(&raw)?,
                 endpoint,

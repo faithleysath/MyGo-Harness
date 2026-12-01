@@ -42,28 +42,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 struct Slot {
     client: OnceCell<Client>,
     retired: AtomicBool,
-    // Only echo error field names already public in this session's tool schemas.
-    public_fields: std::sync::Mutex<HashSet<String>>,
 }
 impl Slot {
-    fn remember_fields(&self, schema: &serde_json::Map<String, Value>) {
-        if let Some(fields) = schema.get("properties").and_then(Value::as_object) {
-            let mut public = self.public_fields.lock().unwrap();
-            for name in fields.keys().filter(|n| n.len() <= 64) {
-                if public.len() >= 512 {
-                    break;
-                }
-                public.insert(name.clone());
-            }
-        }
-    }
-    fn can_report_field(&self, name: &str) -> bool {
-        // These conventional parameter names also give a usable hint on a direct first call.
-        matches!(
-            name,
-            "query" | "name" | "uri" | "id" | "path" | "cursor" | "limit" | "arguments"
-        ) || self.public_fields.lock().unwrap().contains(name)
-    }
     fn available(&self) -> bool {
         !self.retired.load(Ordering::Acquire) && self.client.get().is_none_or(|c| !c.is_closed())
     }
@@ -197,6 +177,7 @@ async fn connect(app: &App, endpoint: config::Endpoint) -> std::result::Result<C
                 app.client.clone(),
                 app.db.clone(),
                 app.cluster.clone(),
+                app.workers.clone(),
                 endpoint.id,
                 endpoint.revision,
                 oauth,
@@ -273,7 +254,6 @@ async fn discover(
             let Some(schema) = tool.get("inputSchema").and_then(Value::as_object) else {
                 return Err(McpError::InvalidResponse.into());
             };
-            slot.remember_fields(schema);
             tools.push(json!({"name":name,"description":description,"inputSchema":schema}));
         }
         if !tools.is_empty() || cursor.is_none() || count >= 4096 {

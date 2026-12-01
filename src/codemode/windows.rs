@@ -87,6 +87,24 @@ fn command_line(program: &str, argv: &[String]) -> io::Result<Vec<u16>> {
     Ok(wide(line.as_ref()))
 }
 
+fn encode_env_block(mut entries: Vec<(Vec<u16>, OsString)>) -> Vec<u16> {
+    let compare = |a: &[u16], b: &[u16]| -> Ordering {
+        // Each key is NUL-terminated. Windows uses this same ordinal case fold.
+        unsafe { CompareStringOrdinal(a.as_ptr(), -1, b.as_ptr(), -1, 1) }.cmp(&CSTR_EQUAL)
+    };
+    entries.sort_by(|a, b| compare(&a.0, &b.0));
+    entries.dedup_by(|a, b| compare(&a.0, &b.0).is_eq());
+    let mut block = Vec::new();
+    for (key, value) in entries {
+        block.extend_from_slice(&key[..key.len() - 1]);
+        block.push(b'=' as u16);
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
 fn environment(opts: &Value) -> io::Result<Option<Vec<u16>>> {
     let Some(overrides) = opts["env"].as_object().filter(|e| !e.is_empty()) else {
         return Ok(None);
@@ -103,34 +121,15 @@ fn environment(opts: &Value) -> io::Result<Option<Vec<u16>>> {
         entries.push((wide(key.as_ref()), OsString::from(value)));
     }
     entries.extend(env::vars_os().map(|(key, value)| (wide(&key), value)));
-    let compare = |a: &[u16], b: &[u16]| -> Ordering {
-        // Each key is NUL-terminated. Windows uses this same ordinal case fold.
-        unsafe { CompareStringOrdinal(a.as_ptr(), -1, b.as_ptr(), -1, 1) }.cmp(&CSTR_EQUAL)
-    };
-    entries.sort_by(|a, b| compare(&a.0, &b.0));
-    entries.dedup_by(|a, b| compare(&a.0, &b.0).is_eq());
-    let mut block = Vec::new();
-    for (key, value) in entries {
-        block.extend_from_slice(&key[..key.len() - 1]);
-        block.push(b'=' as u16);
-        block.extend(value.encode_wide());
-        block.push(0);
-    }
-    block.push(0);
-    Ok(Some(block))
+    Ok(Some(encode_env_block(entries)))
 }
 
-fn executable(program: &str, cwd: &Path, opts: &Value) -> io::Result<Vec<u16>> {
+fn executable(program: &str, cwd: &Path, path_override: Option<&OsStr>) -> io::Result<Vec<u16>> {
     let path = Path::new(program);
     let mut search = None;
     let name = if path.file_name() == Some(path.as_os_str()) {
-        if let Some((_, value)) = opts["env"].as_object().and_then(|env| {
-            env.iter()
-                .rev()
-                .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
-        }) {
-            let paths = env::split_paths(OsStr::new(value.as_str().unwrap_or_default()))
-                .map(|p| cwd.join(p));
+        if let Some(value) = path_override {
+            let paths = env::split_paths(value).map(|p| cwd.join(p));
             search = Some(wide(&env::join_paths(paths).map_err(io::Error::other)?));
         }
         wide(path.as_os_str())
@@ -337,6 +336,150 @@ impl Drop for Process {
     }
 }
 
+async fn async_input_pipe() -> io::Result<(NamedPipeServer, File)> {
+    let name = pipe_name()?;
+    let server = ServerOptions::new()
+        .access_inbound(false)
+        .first_pipe_instance(true)
+        .max_instances(1)
+        .create(&name)?;
+    let client = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .security_qos_flags(SECURITY_ANONYMOUS)
+        .open(name)?;
+    server.connect().await?;
+    Ok((server, client))
+}
+
+pub(crate) struct JobProcess {
+    job: Job,
+    process: Process,
+}
+
+impl JobProcess {
+    pub(crate) async fn wait_exit(&self) -> io::Result<()> {
+        let _ = self.process.exit_code().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn terminate(&self) -> io::Result<()> {
+        self.job.terminate().await
+    }
+}
+
+fn spawn_in_job(
+    path: &[u16],
+    cmd: &mut [u16],
+    cwd: &[u16],
+    environment: Option<&[u16]>,
+    stdio: [File; 3],
+    cancel: Option<&CancellationToken>,
+    deadline: Option<Instant>,
+) -> io::Result<Option<(Job, Process)>> {
+    let job = Job::new()?;
+    let jobs = [job.0.as_raw_handle()];
+    let handles = stdio.each_ref().map(|f| f.as_raw_handle());
+    for handle in handles {
+        checked(unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })?;
+    }
+    let mut attrs = Attributes::new()?;
+    let list = attrs.0.as_mut_ptr().cast();
+    for (attr, values) in [
+        (PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs.as_slice()),
+        (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles.as_slice()),
+    ] {
+        checked(unsafe {
+            UpdateProcThreadAttribute(
+                list,
+                0,
+                attr as usize,
+                values.as_ptr().cast(),
+                size_of_val(values),
+                null_mut(),
+                null(),
+            )
+        })?;
+    }
+    let mut startup = STARTUPINFOEXW::default();
+    startup.StartupInfo.cb = size_of_val(&startup) as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    [
+        startup.StartupInfo.hStdInput,
+        startup.StartupInfo.hStdOutput,
+        startup.StartupInfo.hStdError,
+    ] = handles;
+    startup.lpAttributeList = list;
+    let mut info = PROCESS_INFORMATION::default();
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+    }
+    if deadline.is_some_and(|at| Instant::now() >= at) {
+        return Ok(None);
+    }
+    // Both attribute arrays and all handles live until CreateProcessW returns.
+    // The job is already attached when the child's first instruction runs.
+    checked(unsafe {
+        CreateProcessW(
+            path.as_ptr(),
+            cmd.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+            environment.map_or(null(), |v| v.as_ptr().cast()),
+            cwd.as_ptr(),
+            &startup.StartupInfo,
+            &mut info,
+        )
+    })?;
+    drop(unsafe { OwnedHandle::from_raw_handle(info.hThread) });
+    let process = Process::new(unsafe { OwnedHandle::from_raw_handle(info.hProcess) })?;
+    Ok(Some((job, process)))
+}
+
+pub(crate) fn spawn_stdio_in_job(
+    program: &str,
+    argv: &[String],
+    cwd: &Path,
+    env_entries: Vec<(OsString, OsString)>,
+) -> io::Result<(JobProcess, NamedPipeServer, NamedPipeServer)> {
+    let mut cmd = command_line(program, argv)?;
+    let cwd = std::path::absolute(cwd)?;
+    if !cwd.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("invalid cwd {}", cwd.display()),
+        ));
+    }
+    let path_override = env_entries
+        .iter()
+        .find(|(k, _)| k.to_str().is_some_and(|s| s.eq_ignore_ascii_case("PATH")))
+        .map(|(_, v)| v.as_os_str());
+    let path = executable(program, &cwd, path_override)?;
+    let env_block = encode_env_block(
+        env_entries
+            .into_iter()
+            .map(|(k, v)| (wide(&k), v))
+            .collect(),
+    );
+    let cwd = wide(cwd.as_os_str());
+    let ((stdout, child_out), (stdin, child_in)) = tokio::runtime::Handle::current()
+        .block_on(async { tokio::try_join!(output_pipe(), async_input_pipe()) })?;
+    let child_err = File::open(r"\\.\NUL")?;
+    let (job, process) = spawn_in_job(
+        &path,
+        &mut cmd,
+        &cwd,
+        Some(&env_block),
+        [child_in, child_out, child_err],
+        None,
+        None,
+    )?
+    .expect("no deadline");
+    Ok((JobProcess { job, process }, stdout, stdin))
+}
+
 enum LaunchOutcome {
     Started(Job, Process),
     TimedOut,
@@ -358,7 +501,14 @@ fn launch(
         return Err(format!("spawn_failed: invalid cwd {}", cwd.display()));
     }
     let environment = environment(opts).map_err(failed)?;
-    let path = executable(program, &cwd, opts).map_err(|e| {
+    let path_override = opts["env"].as_object().and_then(|env| {
+        env.iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .and_then(|(_, v)| v.as_str())
+            .map(OsStr::new)
+    });
+    let path = executable(program, &cwd, path_override).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             super::io::program_not_found_error(program, &e)
         } else {
@@ -366,69 +516,22 @@ fn launch(
         }
     })?;
     let cwd = wide(cwd.as_os_str());
-    let job = Job::new().map_err(failed)?;
-    let jobs = [job.0.as_raw_handle()];
-    let handles = stdio.each_ref().map(|f| f.as_raw_handle());
-    for handle in handles {
-        checked(unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })
-            .map_err(failed)?;
+    match spawn_in_job(
+        &path,
+        &mut cmd,
+        &cwd,
+        environment.as_deref(),
+        stdio,
+        Some(cancel),
+        deadline,
+    ) {
+        Ok(Some((job, process))) => Ok(LaunchOutcome::Started(job, process)),
+        Ok(None) => Ok(LaunchOutcome::TimedOut),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted && cancel.is_cancelled() => {
+            Err("cancelled".into())
+        }
+        Err(e) => Err(failed(e)),
     }
-    let mut attrs = Attributes::new().map_err(failed)?;
-    let list = attrs.0.as_mut_ptr().cast();
-    for (attr, values) in [
-        (PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs.as_slice()),
-        (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles.as_slice()),
-    ] {
-        checked(unsafe {
-            UpdateProcThreadAttribute(
-                list,
-                0,
-                attr as usize,
-                values.as_ptr().cast(),
-                size_of_val(values),
-                null_mut(),
-                null(),
-            )
-        })
-        .map_err(failed)?;
-    }
-    let mut startup = STARTUPINFOEXW::default();
-    startup.StartupInfo.cb = size_of_val(&startup) as u32;
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    [
-        startup.StartupInfo.hStdInput,
-        startup.StartupInfo.hStdOutput,
-        startup.StartupInfo.hStdError,
-    ] = handles;
-    startup.lpAttributeList = list;
-    let mut info = PROCESS_INFORMATION::default();
-    if cancel.is_cancelled() {
-        return Err("cancelled".into());
-    }
-    if deadline.is_some_and(|at| Instant::now() >= at) {
-        return Ok(LaunchOutcome::TimedOut);
-    }
-    // Both attribute arrays and all handles live until CreateProcessW returns.
-    // The job is already attached when the child's first instruction runs.
-    checked(unsafe {
-        CreateProcessW(
-            path.as_ptr(),
-            cmd.as_mut_ptr(),
-            null(),
-            null(),
-            1,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
-            environment.as_ref().map_or(null(), |v| v.as_ptr().cast()),
-            cwd.as_ptr(),
-            &startup.StartupInfo,
-            &mut info,
-        )
-    })
-    .map_err(failed)?;
-    drop(unsafe { OwnedHandle::from_raw_handle(info.hThread) });
-    let process =
-        Process::new(unsafe { OwnedHandle::from_raw_handle(info.hProcess) }).map_err(failed)?;
-    Ok(LaunchOutcome::Started(job, process))
 }
 
 async fn feed(mut pipe: File, bytes: Vec<u8>, finished: &CancellationToken) -> io::Result<()> {
