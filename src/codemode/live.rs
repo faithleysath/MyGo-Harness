@@ -9,48 +9,115 @@ use serde_json::{Value, json};
 use tokio::{sync::Notify, time::Instant};
 
 #[derive(Default)]
-struct Tail<const LIMIT: usize> {
+pub(super) struct ByteRing<const LIMIT: usize> {
     bytes: VecDeque<u8>,
-    total: u64,
+    dropped: u64,
 }
 
-impl<const LIMIT: usize> Tail<LIMIT> {
-    fn append(&mut self, chunk: &[u8]) {
-        self.total = self.total.saturating_add(chunk.len() as u64);
-        let suffix = &chunk[chunk.len().saturating_sub(LIMIT)..];
-        let discard = (self.bytes.len() + suffix.len()).saturating_sub(LIMIT);
-        self.bytes.drain(..discard);
-        self.bytes.extend(suffix);
+impl<const LIMIT: usize> ByteRing<LIMIT> {
+    pub fn push(&mut self, chunk: &[u8]) {
+        if chunk.len() >= LIMIT {
+            let excess = chunk.len() - LIMIT;
+            self.dropped = self
+                .dropped
+                .saturating_add(self.bytes.len() as u64 + excess as u64);
+            self.bytes.clear();
+            self.bytes.extend(&chunk[excess..]);
+        } else {
+            let over = (self.bytes.len() + chunk.len()).saturating_sub(LIMIT);
+            if over > 0 {
+                self.bytes.drain(..over);
+                self.dropped = self.dropped.saturating_add(over as u64);
+            }
+            self.bytes.extend(chunk);
+        }
     }
 
-    fn append_with_dropped(&mut self, dropped: u64, chunk: &[u8]) {
+    pub fn push_with_dropped(&mut self, dropped: u64, chunk: &[u8]) {
         if dropped > 0 {
-            self.total = self.total.saturating_add(dropped);
+            self.dropped = self
+                .dropped
+                .saturating_add(self.bytes.len() as u64)
+                .saturating_add(dropped);
             self.bytes.clear();
         }
-        self.append(chunk);
+        self.push(chunk);
     }
 
-    fn truncated(&self) -> bool {
-        self.total > LIMIT as u64
+    pub fn dropped(&self) -> u64 {
+        self.dropped
     }
 
-    fn text(&mut self) -> String {
+    pub fn total(&self) -> u64 {
+        self.dropped.saturating_add(self.bytes.len() as u64)
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.dropped > 0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty() && self.dropped == 0
+    }
+
+    pub fn take(&mut self) -> (u64, Vec<u8>) {
+        let dropped = std::mem::take(&mut self.dropped);
+        let bytes = self.bytes.drain(..).collect();
+        (dropped, bytes)
+    }
+
+    pub fn make_contiguous(&mut self) -> &[u8] {
+        self.bytes.make_contiguous()
+    }
+
+    pub fn into_vec(self) -> Vec<u8> {
+        self.bytes.into()
+    }
+
+    pub fn text(&mut self) -> String {
         let truncated = self.truncated();
         let bytes = self.bytes.make_contiguous();
         // A tail can start in the middle of a UTF-8 character. Keep raw pipe
         // chunks together until this point, including characters split across reads.
         let skip = if truncated {
-            bytes
-                .iter()
-                .take(3)
-                .take_while(|b| **b & 0xc0 == 0x80)
-                .count()
+            leading_utf8_continuations(bytes)
         } else {
             0
         };
         String::from_utf8_lossy(&bytes[skip..]).into_owned()
     }
+}
+
+pub(super) fn leading_utf8_continuations(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .take(3)
+        .take_while(|b| **b & 0xc0 == 0x80)
+        .count()
+}
+
+pub(super) fn trim_trailing_incomplete_utf8(bytes: &[u8]) -> usize {
+    let mut i = bytes.len();
+    while i > 0 && bytes.len() - i <= 3 && (bytes[i - 1] & 0xc0) == 0x80 {
+        i -= 1;
+    }
+    if i > 0 && bytes[i - 1] >= 0xc0 {
+        let lead_idx = i - 1;
+        let b = bytes[lead_idx];
+        let width = if b < 0xe0 {
+            2
+        } else if b < 0xf0 {
+            3
+        } else if b < 0xf8 {
+            4
+        } else {
+            0
+        };
+        if width > bytes.len() - lead_idx {
+            return lead_idx;
+        }
+    }
+    bytes.len()
 }
 
 #[derive(PartialEq, Eq)]
@@ -69,7 +136,7 @@ pub(super) struct ProgressFingerprint {
 #[derive(Default)]
 pub(crate) struct LiveState {
     console_epoch: u64,
-    console: Tail<{ 256 * 1024 }>,
+    console: ByteRing<{ 256 * 1024 }>,
     has_line: bool,
     commands: BTreeMap<u64, Command>,
     next_command: u64,
@@ -82,13 +149,13 @@ impl LiveState {
     pub fn log(&mut self, line: Option<&[u8]>) {
         if let Some(line) = line {
             if self.has_line {
-                self.console.append(b"\n");
+                self.console.push(b"\n");
             }
-            self.console.append(line);
+            self.console.push(line);
             self.has_line = true;
         } else {
             self.console_epoch += u64::from(self.has_line);
-            self.console = Tail::default();
+            self.console = ByteRing::default();
             self.has_line = false;
         }
     }
@@ -116,12 +183,12 @@ impl LiveState {
             background,
             deadline,
             console_epoch: self.console_epoch,
-            console_bytes: self.console.total,
+            console_bytes: self.console.total(),
             completed_commands: self.completed_commands,
             commands: self
                 .commands
                 .iter()
-                .map(|(&id, c)| (id, c.stdout.total, c.stderr.total))
+                .map(|(&id, c)| (id, c.stdout.total(), c.stderr.total()))
                 .collect(),
             last_mcp_id: self.next_mcp_call,
             mcp_calls: self
@@ -133,8 +200,10 @@ impl LiveState {
     }
 
     pub fn snapshot(&mut self, info: &mut Value, include_output: bool) {
-        info["console"] =
-            json!({"total_bytes": self.console.total, "truncated": self.console.truncated()});
+        info["console"] = json!({
+            "total_bytes": self.console.total(),
+            "truncated": self.console.truncated(),
+        });
         if include_output {
             info["console"]["output"] = json!(self.console.text());
         }
@@ -147,8 +216,8 @@ impl LiveState {
             let mut command = json!({
                 "id": id, "node": c.node, "program": c.program, "cwd": c.cwd,
                 "started_at": c.started_at.to_rfc3339(), "elapsed_ms": c.started.elapsed().as_millis(),
-                "stdout_bytes": c.stdout.total, "stdout_truncated": c.stdout.truncated(),
-                "stderr_bytes": c.stderr.total, "stderr_truncated": c.stderr.truncated(),
+                "stdout_bytes": c.stdout.total(), "stdout_truncated": c.stdout.truncated(),
+                "stderr_bytes": c.stderr.total(), "stderr_truncated": c.stderr.truncated(),
             });
             if include_output {
                 command["stdout"] = json!(c.stdout.text());
@@ -226,8 +295,8 @@ struct Command {
     cwd: Option<String>,
     started: Instant,
     started_at: DateTime<Utc>,
-    stdout: Tail<{ 64 * 1024 }>,
-    stderr: Tail<{ 64 * 1024 }>,
+    stdout: ByteRing<{ 64 * 1024 }>,
+    stderr: ByteRing<{ 64 * 1024 }>,
 }
 
 pub(crate) enum Stream {
@@ -253,8 +322,8 @@ impl<'a> CommandGuard<'a> {
             cwd: cwd.map(str::to_owned),
             started: Instant::now(),
             started_at: Utc::now(),
-            stdout: Tail::default(),
-            stderr: Tail::default(),
+            stdout: ByteRing::default(),
+            stderr: ByteRing::default(),
         };
         let mut state = live.lock().unwrap();
         state.next_command += 1;
@@ -278,8 +347,8 @@ impl<'a> CommandGuard<'a> {
         let mut live = self.live.lock().unwrap();
         let command = live.commands.get_mut(&self.id).expect("registered command");
         match stream {
-            Stream::Stdout => command.stdout.append_with_dropped(dropped, chunk),
-            Stream::Stderr => command.stderr.append_with_dropped(dropped, chunk),
+            Stream::Stdout => command.stdout.push_with_dropped(dropped, chunk),
+            Stream::Stderr => command.stderr.push_with_dropped(dropped, chunk),
         }
     }
 }
@@ -293,47 +362,9 @@ impl Drop for CommandGuard<'_> {
 }
 
 #[derive(Default)]
-struct PendingStream {
-    bytes: VecDeque<u8>,
-    dropped: u64,
-}
-
-impl PendingStream {
-    const LIMIT: usize = 64 * 1024;
-
-    fn push(&mut self, chunk: &[u8]) {
-        if chunk.len() >= Self::LIMIT {
-            let excess = chunk.len() - Self::LIMIT;
-            self.dropped = self
-                .dropped
-                .saturating_add(self.bytes.len() as u64 + excess as u64);
-            self.bytes.clear();
-            self.bytes.extend(&chunk[excess..]);
-        } else {
-            let over = (self.bytes.len() + chunk.len()).saturating_sub(Self::LIMIT);
-            if over > 0 {
-                self.bytes.drain(..over);
-                self.dropped = self.dropped.saturating_add(over as u64);
-            }
-            self.bytes.extend(chunk);
-        }
-    }
-
-    fn take(&mut self) -> (u64, Vec<u8>) {
-        let dropped = std::mem::take(&mut self.dropped);
-        let bytes = self.bytes.drain(..).collect();
-        (dropped, bytes)
-    }
-
-    fn is_empty(&self) -> bool {
-        self.bytes.is_empty() && self.dropped == 0
-    }
-}
-
-#[derive(Default)]
 struct PendingProgress {
-    stdout: PendingStream,
-    stderr: PendingStream,
+    stdout: ByteRing<{ 64 * 1024 }>,
+    stderr: ByteRing<{ 64 * 1024 }>,
 }
 
 #[derive(Default)]

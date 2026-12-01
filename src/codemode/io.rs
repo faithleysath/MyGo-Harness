@@ -1,6 +1,4 @@
 use std::{
-    borrow::Cow,
-    collections::VecDeque,
     io,
     path::{Path, PathBuf},
     pin::Pin,
@@ -23,8 +21,11 @@ use tower::ServiceExt;
 
 use super::{
     Host, HostError, Reply, files,
-    live::{CommandGuard, CommandPreview, McpGuard, Stream},
-    streams::{Reservation, Resource},
+    live::{
+        ByteRing, CommandGuard, CommandPreview, McpGuard, Stream, leading_utf8_continuations,
+        trim_trailing_incomplete_utf8,
+    },
+    streams::{self, Reservation, Resource},
 };
 use crate::cluster::identity::ResolvedNode;
 
@@ -212,33 +213,53 @@ async fn execute_local_cap(
         // Managed processes must finish their own cancellation and group cleanup.
         return Ok(Reply::value(command_local(host, node_name, &args, data).await?));
     }
-    if op.starts_with("fs.") {
-        return files::execute_local(
-            &host.app,
-            &host.cancel,
-            Some(&host.streams),
-            op,
-            &args,
-            data,
-        )
-        .await;
-    }
     tokio::select! {
         biased;
         _ = host.cancel.cancelled() => Err("cancelled".into()),
         result = async {
             match op {
+                op if op.starts_with("fs.") => local_fs(host, op, &args, data).await,
                 op if op.starts_with("mcp.") => {
                     let call = McpGuard::start(&host.live, node_name, op, &args);
                     crate::mcp::execute(&host.app, host.sid, host.origin, op, args, |phase| {
                         call.set_phase(phase);
                     }).await.map_err(Into::into)
                 }
-                "http.request" => local_http(host, &args, data).await,
-                "mygo.request" => local_mygo(host, &args, data).await,
+                "http.request" | "mygo.request" => local_request(host, op, &args, data).await,
                 _ => Err(format!("unknown host operation {op}").into()),
             }
         } => result,
+    }
+}
+
+async fn local_fs(
+    host: &Host,
+    op: &str,
+    args: &Value,
+    data: Option<Vec<u8>>,
+) -> Result<Reply, HostError> {
+    match op {
+        "fs.read" if files::flag(args, "stream", false)? => {
+            let path = files::validate_stream_read(args, data.is_some())?;
+            let slot = host.streams.reserve()?;
+            let file = files::open_stream_read(&host.app, &path, &host.cancel).await?;
+            Ok(Reply::value(json!(slot.insert(Resource::Reader(
+                streams::async_reader(file)
+            )))))
+        }
+        "fs.write" if files::flag(args, "stream", false)? => {
+            let (path, append) = files::validate_stream_write(args, data.is_some())?;
+            let slot = host.streams.reserve()?;
+            let file = files::open_stream_write(&host.app, &path, append, &host.cancel).await?;
+            Ok(Reply::value(json!(slot.insert(Resource::Writer(Box::new(file))))))
+        }
+        "fs.readDir" => {
+            let path = files::path_arg(args, "path")?.to_string_lossy().into_owned();
+            let slot = host.streams.reserve()?;
+            let dir = files::open_read_dir(&host.app, &path, &host.cancel).await?;
+            Ok(Reply::value(json!(slot.insert(Resource::Directory(Box::new(dir))))))
+        }
+        _ => files::execute_local(&host.app, &host.cancel, op, args, data).await,
     }
 }
 
@@ -297,34 +318,28 @@ fn collect_headers(map: &HeaderMap) -> Map<String, Value> {
     headers
 }
 
-async fn local_http(host: &Host, args: &Value, data: Option<Vec<u8>>) -> Result<Reply, HostError> {
+async fn local_request(
+    host: &Host,
+    op: &str,
+    args: &Value,
+    data: Option<Vec<u8>>,
+) -> Result<Reply, HostError> {
     let (stream_mode, slot) = parse_stream_slot(host, args)?;
     let upload = if let Some(id) = args.get("upload").filter(|v| !v.is_null()) {
         if data.is_some() {
-            return Err("http.request cannot pass both upload and body".into());
+            return Err(format!("{op} cannot pass both upload and body").into());
         }
         let (stream, closed) = host.streams.upload_stream(id, host.cancel.clone()).await?;
         Some((Box::pin(stream) as BoxUploadStream, Some(closed)))
     } else {
         None
     };
-    let prep = execute_http_prepared(&host.client, args, upload, data, stream_mode).await?;
-    deliver_prepared_http("http.request", prep, slot).await
-}
-
-async fn local_mygo(host: &Host, args: &Value, data: Option<Vec<u8>>) -> Result<Reply, HostError> {
-    let (stream_mode, slot) = parse_stream_slot(host, args)?;
-    let upload = if let Some(id) = args.get("upload").filter(|v| !v.is_null()) {
-        if data.is_some() {
-            return Err("mygo.request cannot pass both upload and body".into());
-        }
-        let (stream, closed) = host.streams.upload_stream(id, host.cancel.clone()).await?;
-        Some((Box::pin(stream) as BoxUploadStream, Some(closed)))
+    let prep = if op == "http.request" {
+        execute_http_prepared(&host.client, args, upload, data, stream_mode).await?
     } else {
-        None
+        execute_mygo_prepared(&host.app, args, upload, data, stream_mode).await?
     };
-    let prep = execute_mygo_prepared(&host.app, args, upload, data, stream_mode).await?;
-    deliver_prepared_http("mygo.request", prep, slot).await
+    deliver_prepared_http(op, prep, slot).await
 }
 
 async fn deliver_prepared_http(
@@ -334,7 +349,10 @@ async fn deliver_prepared_http(
 ) -> Result<Reply, HostError> {
     if let Some(slot) = slot {
         let reader = StreamReader::new(prep.stream.map_err(io::Error::other));
-        let id = slot.insert_with_deadline(Resource::Reader(Box::pin(reader)), prep.stream_deadline);
+        let id = slot.insert_with_deadline(
+            Resource::Reader(streams::async_reader(reader)),
+            prep.stream_deadline,
+        );
         return Ok(Reply::value(json!({
             "status": prep.status,
             "headers": prep.headers,
@@ -633,31 +651,17 @@ pub(crate) fn validate_command(
     if program.is_empty() || program.contains('\0') || argv.iter().any(|arg| arg.contains('\0')) {
         return Err("invalid program or argument".into());
     }
-    let home = app.codemode.home_dir();
-    let cwd = match args.get("cwd") {
-        Some(value) => {
-            let s = value
-                .as_str()
-                .filter(|s| !s.is_empty() && !s.contains('\0'))
-                .ok_or("cwd must be a valid path")?;
-            let path = Path::new(s);
-            if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                let h = home.ok_or(
-                    "spawn_failed: service user home directory is unavailable; specify cwd",
-                )?;
-                match files::resolve_path(Some(h), path) {
-                    Ok(Cow::Owned(p)) => p,
-                    Ok(Cow::Borrowed(p)) => p.to_path_buf(),
-                    Err(e) => return Err(format!("spawn_failed: {}", e.message())),
-                }
-            }
-        }
-        None => home
-            .ok_or("spawn_failed: service user home directory is unavailable; specify cwd")?
-            .to_path_buf(),
+    let cwd_arg = match args.get("cwd") {
+        Some(value) => Some(value.as_str().ok_or("cwd must be a valid path")?),
+        None => None,
     };
+    let cwd = files::resolve_cwd(app.codemode.home_dir(), cwd_arg).map_err(|e| {
+        if e.to_string() == "cwd must be a valid path" {
+            e.to_string()
+        } else {
+            format!("spawn_failed: {e}")
+        }
+    })?;
     if let Some(env) = args.get("env") {
         for (k, v) in env.as_object().ok_or("env must be an object")? {
             if k.is_empty()
@@ -733,8 +737,7 @@ pub(super) async fn drain(
     };
     tokio::pin!(deadline);
     let mut head = Vec::new();
-    let mut tail = VecDeque::new();
-    let mut dropped: u64 = 0;
+    let mut tail = ByteRing::<TAIL_LIMIT>::default();
     let mut timed_out_drain = false;
     let mut chunk = [0; 8192];
     loop {
@@ -756,54 +759,19 @@ pub(super) async fn drain(
             slice = &slice[take..];
         }
         if !slice.is_empty() {
-            if slice.len() >= TAIL_LIMIT {
-                let excess = slice.len() - TAIL_LIMIT;
-                dropped = dropped.saturating_add(tail.len() as u64 + excess as u64);
-                tail.clear();
-                tail.extend(&slice[excess..]);
-            } else {
-                let over = (tail.len() + slice.len()).saturating_sub(TAIL_LIMIT);
-                if over > 0 {
-                    tail.drain(..over);
-                    dropped = dropped.saturating_add(over as u64);
-                }
-                tail.extend(slice);
-            }
+            tail.push(slice);
         }
     }
+    let mut dropped = tail.dropped();
     if dropped == 0 {
-        head.extend(tail);
+        head.extend(tail.into_vec());
         return Ok((String::from_utf8_lossy(&head).into_owned(), timed_out_drain));
     }
     let tail_bytes = tail.make_contiguous();
-    let skip_tail = tail_bytes
-        .iter()
-        .take(3)
-        .take_while(|b| **b & 0xc0 == 0x80)
-        .count();
+    let skip_tail = leading_utf8_continuations(tail_bytes);
     dropped = dropped.saturating_add(skip_tail as u64);
-    let mut i = head.len();
-    while i > 0 && head.len() - i <= 3 && (head[i - 1] & 0xc0) == 0x80 {
-        i -= 1;
-    }
-    let mut head_end = head.len();
-    if i > 0 && head[i - 1] >= 0xc0 {
-        let lead_idx = i - 1;
-        let b = head[lead_idx];
-        let width = if b < 0xe0 {
-            2
-        } else if b < 0xf0 {
-            3
-        } else if b < 0xf8 {
-            4
-        } else {
-            0
-        };
-        if width > head.len() - lead_idx {
-            head_end = lead_idx;
-            dropped = dropped.saturating_add((head.len() - lead_idx) as u64);
-        }
-    }
+    let head_end = trim_trailing_incomplete_utf8(&head);
+    dropped = dropped.saturating_add((head.len() - head_end) as u64);
     let out = format!(
         "{}\n... [truncated {dropped} bytes] ...\n{}",
         String::from_utf8_lossy(&head[..head_end]),

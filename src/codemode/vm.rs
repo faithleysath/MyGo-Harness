@@ -2,10 +2,11 @@ use super::{Blocks, Host, HostError, Job, Outcome, Reply};
 use crate::id::AttachmentId;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use rquickjs::{
-    AsyncContext, AsyncRuntime, Ctx, Error, Exception, Function, Object, Persistent, Promise,
-    Result as JsResult, String as JsString, TypedArray, Value, context::EvalOptions,
+    Array, AsyncContext, AsyncRuntime, Ctx, Error, Exception, Function, Object, Persistent,
+    Promise, Result as JsResult, String as JsString, TypedArray, Value, context::EvalOptions,
 };
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     collections::HashMap,
     future::{Future, poll_fn},
@@ -460,32 +461,31 @@ fn url_state_value<'js>(ctx: &Ctx<'js>, u: &reqwest::Url) -> JsResult<Value<'js>
     let hostname = u.host_str().unwrap_or("");
     let port = u.port().map(|p| p.to_string()).unwrap_or_default();
     let host = if port.is_empty() {
-        hostname.to_owned()
+        Cow::Borrowed(hostname)
     } else {
-        format!("{hostname}:{port}")
+        Cow::Owned(format!("{hostname}:{port}"))
     };
     let search = match u.query() {
-        Some(q) if !q.is_empty() => format!("?{q}"),
-        _ => String::new(),
+        Some(q) if !q.is_empty() => Cow::Owned(format!("?{q}")),
+        _ => Cow::Borrowed(""),
     };
     let hash = match u.fragment() {
-        Some(f) if !f.is_empty() => format!("#{f}"),
-        _ => String::new(),
+        Some(f) if !f.is_empty() => Cow::Owned(format!("#{f}")),
+        _ => Cow::Borrowed(""),
     };
-    let json = serde_json::json!({
-        "href": u.as_str(),
-        "origin": u.origin().ascii_serialization(),
-        "protocol": format!("{}:", u.scheme()),
-        "username": u.username(),
-        "password": u.password().unwrap_or(""),
-        "host": host,
-        "hostname": hostname,
-        "port": port,
-        "pathname": u.path(),
-        "search": search,
-        "hash": hash,
-    });
-    ctx.json_parse(json.to_string())
+    let obj = Object::new(ctx.clone())?;
+    obj.set("href", u.as_str())?;
+    obj.set("origin", u.origin().ascii_serialization())?;
+    obj.set("protocol", format!("{}:", u.scheme()))?;
+    obj.set("username", u.username())?;
+    obj.set("password", u.password().unwrap_or(""))?;
+    obj.set("host", host.as_ref())?;
+    obj.set("hostname", hostname)?;
+    obj.set("port", port)?;
+    obj.set("pathname", u.path())?;
+    obj.set("search", search.as_ref())?;
+    obj.set("hash", hash.as_ref())?;
+    Ok(obj.into_value())
 }
 
 fn split_host_port(value: &str) -> (&str, Option<&str>) {
@@ -587,12 +587,14 @@ fn install_web_apis<'js>(ctx: &Ctx<'js>) -> JsResult<()> {
         },
     )?;
     let parse_params = Function::new(ctx.clone(), |ctx: Ctx<'js>, query: String| {
-        let pairs: Vec<(String, String)> = form_urlencoded::parse(query.as_bytes())
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        let json = serde_json::to_string(&pairs)
-            .map_err(|e| Exception::throw_message(&ctx, &e.to_string()))?;
-        ctx.json_parse(json)
+        let out = Array::new(ctx.clone())?;
+        for (i, (k, v)) in form_urlencoded::parse(query.as_bytes()).enumerate() {
+            let pair = Array::new(ctx.clone())?;
+            pair.set(0, k.as_ref())?;
+            pair.set(1, v.as_ref())?;
+            out.set(i, pair)?;
+        }
+        Ok::<_, Error>(out)
     })?;
     let format_params = Function::new(ctx.clone(), |ctx: Ctx<'js>, pairs: Value<'js>| -> JsResult<String> {
         let arr = pairs
@@ -753,72 +755,12 @@ const BINARY_HINT: &str =
     "raw binary data must be wrapped in an image, audio or video block or decoded with TextDecoder";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum BlockKind {
+enum BlockMatch {
+    Matched,
     NotBlock,
-    StrictBlock,
-    EmptyTextBlock,
-    McpBlob,
-}
-
-fn classify_block(value: &Value<'_>) -> JsResult<BlockKind> {
-    let Some(object) = value.as_object() else {
-        return Ok(BlockKind::NotBlock);
-    };
-    if value.is_array() || value.is_function() || raw_binary(value) {
-        return Ok(BlockKind::NotBlock);
-    }
-    let mut keys = Vec::with_capacity(3);
-    for key in object.keys::<JsString>() {
-        if keys.len() >= 3 {
-            return Ok(BlockKind::NotBlock);
-        }
-        keys.push(key?.to_string()?);
-    }
-    let kind_val: Value = object.get("type")?;
-    let Some(kind_js) = kind_val.as_string() else {
-        return Ok(BlockKind::NotBlock);
-    };
-    let kind = kind_js.to_string()?;
-    match kind.as_str() {
-        "text" if keys.len() == 2 && keys.iter().any(|k| k == "text") => {
-            let text_val: Value = object.get("text")?;
-            let Some(text_js) = text_val.as_string() else {
-                return Ok(BlockKind::NotBlock);
-            };
-            let text = text_js.to_string()?;
-            Ok(if text.trim().is_empty() {
-                BlockKind::EmptyTextBlock
-            } else {
-                BlockKind::StrictBlock
-            })
-        }
-        "image" | "audio" | "video" => {
-            if keys.len() == 2 && keys.iter().any(|k| k == "attachment_id") {
-                let att_val: Value = object.get("attachment_id")?;
-                if att_val.is_string() {
-                    return Ok(BlockKind::StrictBlock);
-                }
-            } else if keys.len() == 3
-                && keys.iter().any(|k| k == "mime_type")
-                && keys.iter().any(|k| k == "data")
-            {
-                let mime_val: Value = object.get("mime_type")?;
-                let data_val: Value = object.get("data")?;
-                if mime_val.is_string() && raw_binary(&data_val) {
-                    return Ok(BlockKind::StrictBlock);
-                }
-            }
-            Ok(BlockKind::NotBlock)
-        }
-        "blob" if object.get::<_, Value>("data").is_ok_and(|v| raw_binary(&v)) => {
-            Ok(BlockKind::McpBlob)
-        }
-        _ => Ok(BlockKind::NotBlock),
-    }
 }
 
 fn blocks<'js>(ctx: &Ctx<'js>, value: Value<'js>, returning: bool) -> JsResult<Blocks> {
-    let mut blocks = Blocks::default();
     let text_block = |text: String| {
         let mut blocks = Blocks::default();
         if !returning || !text.trim().is_empty() {
@@ -834,29 +776,10 @@ fn blocks<'js>(ctx: &Ctx<'js>, value: Value<'js>, returning: bool) -> JsResult<B
     if raw_binary(&value) {
         return Err(Exception::throw_type(ctx, BINARY_HINT));
     }
-    let strict_part = |blocks: &mut Blocks, value: Value<'js>| {
-        if raw_binary(&value) {
-            return Err(Exception::throw_type(ctx, BINARY_HINT));
-        }
-        let part = value
-            .as_object()
-            .ok_or_else(|| Exception::throw_type(ctx, "expected a content block"))?;
-        push_part(ctx, blocks, part).map_err(|e| {
-            if e.is_from_js() {
-                Exception::throw_type(ctx, &e.to_string())
-            } else {
-                e
-            }
-        })
-    };
     if returning {
-        match classify_block(&value)? {
-            BlockKind::EmptyTextBlock => return Ok(blocks),
-            BlockKind::StrictBlock | BlockKind::McpBlob => {
-                strict_part(&mut blocks, value)?;
-                return Ok(blocks);
-            }
-            BlockKind::NotBlock => {}
+        let mut single = Blocks::default();
+        if try_parse_block(ctx, &value, &mut single, false, true)? == BlockMatch::Matched {
+            return Ok(single);
         }
     }
     if let Some(array) = value.as_array() {
@@ -869,32 +792,33 @@ fn blocks<'js>(ctx: &Ctx<'js>, value: Value<'js>, returning: bool) -> JsResult<B
             ));
         }
         let len = len as usize;
-        let mut strict = !returning;
-        if returning && (1..=1024).contains(&len) {
-            strict = true;
-            for index in 0..len {
-                let item: Value = array.get(index)?;
-                if classify_block(&item)? == BlockKind::NotBlock {
-                    strict = false;
-                    break;
-                }
-            }
-        }
-        if strict {
+        if !returning {
             if !(1..=1024).contains(&len) {
                 return Err(Exception::throw_range(
                     ctx,
                     "expected 1 to 1024 content blocks",
                 ));
             }
+            let mut out = Blocks::default();
             for index in 0..len {
                 let item: Value = array.get(index)?;
-                if returning && classify_block(&item)? == BlockKind::EmptyTextBlock {
-                    continue;
-                }
-                strict_part(&mut blocks, item)?;
+                try_parse_block(ctx, &item, &mut out, true, false)?;
             }
-            return Ok(blocks);
+            return Ok(out);
+        } else if (1..=1024).contains(&len) {
+            let mut candidate = Blocks::default();
+            let mut all_blocks = true;
+            for index in 0..len {
+                let item: Value = array.get(index)?;
+                if try_parse_block(ctx, &item, &mut candidate, false, true)? == BlockMatch::NotBlock
+                {
+                    all_blocks = false;
+                    break;
+                }
+            }
+            if all_blocks {
+                return Ok(candidate);
+            }
         }
     } else if !returning {
         return Err(Exception::throw_type(
@@ -917,29 +841,121 @@ fn blocks<'js>(ctx: &Ctx<'js>, value: Value<'js>, returning: bool) -> JsResult<B
     text_block(json.to_string()?)
 }
 
-fn push_part<'js>(ctx: &Ctx<'js>, blocks: &mut Blocks, part: &Object<'js>) -> JsResult<()> {
-    let kind: String = part.get("type")?;
+fn try_parse_block<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    blocks: &mut Blocks,
+    strict: bool,
+    skip_empty_text: bool,
+) -> JsResult<BlockMatch> {
+    if raw_binary(value) {
+        return if strict {
+            Err(Exception::throw_type(ctx, BINARY_HINT))
+        } else {
+            Ok(BlockMatch::NotBlock)
+        };
+    }
+    let Some(part) = value.as_object() else {
+        return if strict {
+            Err(Exception::throw_type(ctx, "expected a content block"))
+        } else {
+            Ok(BlockMatch::NotBlock)
+        };
+    };
+    if value.is_array() || value.is_function() {
+        return if strict {
+            Err(Exception::throw_type(ctx, "expected a content block"))
+        } else {
+            Ok(BlockMatch::NotBlock)
+        };
+    }
+    let kind_val: Value = part.get("type")?;
+    let Some(kind_js) = kind_val.as_string() else {
+        return if strict {
+            Err(Exception::throw_type(
+                ctx,
+                "expected a text, image, audio or video block",
+            ))
+        } else {
+            Ok(BlockMatch::NotBlock)
+        };
+    };
+    let kind = kind_js.to_string()?;
     let result = match kind.as_str() {
         "text" => {
-            fields(part, &["type", "text"])?;
-            blocks.push_text(part.get("text")?)
+            if !has_exact_keys(part, &["type", "text"])? {
+                return if strict {
+                    Err(Exception::throw_type(ctx, "expected block fields type, text"))
+                } else {
+                    Ok(BlockMatch::NotBlock)
+                };
+            }
+            let text_val: Value = part.get("text")?;
+            let Some(text_js) = text_val.as_string() else {
+                return if strict {
+                    Err(Exception::throw_type(ctx, "expected string text field"))
+                } else {
+                    Ok(BlockMatch::NotBlock)
+                };
+            };
+            let text = text_js.to_string()?;
+            if skip_empty_text && text.trim().is_empty() {
+                return Ok(BlockMatch::Matched);
+            }
+            blocks.push_text(text)
         }
         "image" | "audio" | "video" => {
             let raw: Value = part.get("attachment_id")?;
             if !raw.is_undefined() && !raw.is_null() {
-                fields(part, &["type", "attachment_id"])?;
-                let id = raw
-                    .as_string()
-                    .and_then(|s| s.to_string().ok())
-                    .and_then(|s| s.parse::<AttachmentId>().ok())
-                    .ok_or_else(|| {
+                if !has_exact_keys(part, &["type", "attachment_id"])? {
+                    return if strict {
+                        Err(Exception::throw_type(
+                            ctx,
+                            "expected block fields type, attachment_id",
+                        ))
+                    } else {
+                        Ok(BlockMatch::NotBlock)
+                    };
+                }
+                let Some(att_js) = raw.as_string() else {
+                    return if strict {
+                        Err(Exception::throw_type(
+                            ctx,
+                            "expected a valid attachment_id or media data",
+                        ))
+                    } else {
+                        Ok(BlockMatch::NotBlock)
+                    };
+                };
+                let id = att_js
+                    .to_string()?
+                    .parse::<AttachmentId>()
+                    .map_err(|_| {
                         Exception::throw_type(ctx, "expected a valid attachment_id or media data")
                     })?;
                 blocks.push_attachment(kind, id)
             } else {
-                fields(part, &["type", "mime_type", "data"])?;
-                let mime = part.get("mime_type")?;
-                let data: TypedArray<u8> = part.get("data")?;
+                if !has_exact_keys(part, &["type", "mime_type", "data"])? {
+                    return if strict {
+                        Err(Exception::throw_type(
+                            ctx,
+                            "expected block fields type, mime_type, data",
+                        ))
+                    } else {
+                        Ok(BlockMatch::NotBlock)
+                    };
+                }
+                let mime_val: Value = part.get("mime_type")?;
+                let data_val: Value = part.get("data")?;
+                if !strict && (!mime_val.is_string() || !raw_binary(&data_val)) {
+                    return Ok(BlockMatch::NotBlock);
+                }
+                let mime = mime_val
+                    .as_string()
+                    .ok_or_else(|| Exception::throw_type(ctx, "expected string mime_type"))?
+                    .to_string()?;
+                let data = TypedArray::<u8>::from_value(data_val)
+                    .map_err(|e| Exception::throw_type(ctx, &e.to_string()))?;
                 // SAFETY: push_bytes reserves its budget and copies without calling JS.
                 let bytes = unsafe { data.as_bytes() }
                     .ok_or_else(|| Exception::throw_type(ctx, "detached Uint8Array"))?;
@@ -947,39 +963,38 @@ fn push_part<'js>(ctx: &Ctx<'js>, blocks: &mut Blocks, part: &Object<'js>) -> Js
             }
         }
         "blob" => {
+            if !strict && !part.get::<_, Value>("data").is_ok_and(|v| raw_binary(&v)) {
+                return Ok(BlockMatch::NotBlock);
+            }
             return Err(Exception::throw_type(
                 ctx,
                 "MCP resource blob cannot be sent as model content; use block.data in the script or save it with node.fs.write",
             ));
         }
         _ => {
-            return Err(Exception::throw_type(
-                ctx,
-                "expected a text, image, audio or video block",
-            ));
+            return if strict {
+                Err(Exception::throw_type(
+                    ctx,
+                    "expected a text, image, audio or video block",
+                ))
+            } else {
+                Ok(BlockMatch::NotBlock)
+            };
         }
     };
-    result.map_err(|e| Exception::throw_type(ctx, &e))
+    result.map_err(|e| Exception::throw_type(ctx, &e))?;
+    Ok(BlockMatch::Matched)
 }
 
-fn fields(part: &Object<'_>, expected: &[&str]) -> JsResult<()> {
-    let invalid = || {
-        Exception::throw_type(
-            part.ctx(),
-            &format!("expected block fields {}", expected.join(", ")),
-        )
-    };
+fn has_exact_keys(part: &Object<'_>, expected: &[&str]) -> JsResult<bool> {
     let mut count = 0;
     for key in part.keys::<JsString>() {
         if !expected.contains(&key?.to_string()?.as_str()) {
-            return Err(invalid());
+            return Ok(false);
         }
         count += 1;
     }
-    if count != expected.len() {
-        return Err(invalid());
-    }
-    Ok(())
+    Ok(count == expected.len())
 }
 
 fn describe(ctx: &Ctx<'_>, error: Error) -> String {

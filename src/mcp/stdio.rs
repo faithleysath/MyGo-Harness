@@ -49,28 +49,8 @@ pub(super) fn spawn(
             "stdio requires a native executable",
         ));
     }
-    let resolved_cwd = match config.cwd {
-        Some(cwd) => {
-            let path = std::path::PathBuf::from(&cwd);
-            if path.is_absolute() {
-                path
-            } else {
-                let home = default_cwd.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "service user home directory is unavailable; specify cwd",
-                    )
-                })?;
-                home.join(path)
-            }
-        }
-        None => default_cwd.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "service user home directory is unavailable; specify cwd",
-            )
-        })?,
-    };
+    let resolved_cwd =
+        crate::codemode::files::resolve_cwd(default_cwd.as_deref(), config.cwd.as_deref())?;
     let mut cmd = Command::new(config.command);
     // Keep executable lookup and OS runtime paths; never inherit the daemon's secret environment.
     cmd.env_clear();

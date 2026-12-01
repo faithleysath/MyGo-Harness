@@ -1,4 +1,4 @@
-use std::{io, sync::Arc, time::Duration};
+use std::{borrow::Cow, io, sync::Arc, time::Duration};
 
 use axum::body::Bytes;
 use futures_util::StreamExt;
@@ -22,8 +22,8 @@ use crate::{
         },
     },
     codemode::{
-        CommandGuard, CommandPreview, Host, HostError, McpGuard, RemoteCommandProgress, Reply,
-        Stream, StreamResource, files,
+        BoxFuture, ByteReader, ByteWriter, CommandGuard, CommandPreview, DirReader, Host,
+        HostError, McpGuard, RemoteCommandProgress, Reply, Stream, StreamResource, files,
         io::{self as cm_io, BODY_LIMIT},
     },
     id::{ItemId, SessionId},
@@ -250,7 +250,7 @@ async fn next_stream_frame(
     }
 }
 
-pub(crate) struct RemoteByteReader {
+struct RemoteByteReader {
     guard: CapStreamGuard,
     byte_budget: Arc<Semaphore>,
 }
@@ -262,17 +262,21 @@ impl RemoteByteReader {
             byte_budget,
         }
     }
+}
 
-    pub(crate) async fn next_chunk(&mut self) -> std::result::Result<Option<Vec<u8>>, HostError> {
-        match next_stream_frame(&mut self.guard, &self.byte_budget).await? {
-            None => Ok(None),
-            Some((CapServerMsg::Chunk, data)) => Ok(Some(data.into_vec())),
-            Some(_) => Err("unexpected remote stream chunk frame".into()),
-        }
+impl ByteReader for RemoteByteReader {
+    fn next_chunk(&mut self) -> BoxFuture<'_, std::result::Result<Option<Vec<u8>>, HostError>> {
+        Box::pin(async move {
+            match next_stream_frame(&mut self.guard, &self.byte_budget).await? {
+                None => Ok(None),
+                Some((CapServerMsg::Chunk, data)) => Ok(Some(data.into_vec())),
+                Some(_) => Err("unexpected remote stream chunk frame".into()),
+            }
+        })
     }
 }
 
-pub(crate) struct RemoteDirReader {
+struct RemoteDirReader {
     guard: CapStreamGuard,
     byte_budget: Arc<Semaphore>,
 }
@@ -284,19 +288,25 @@ impl RemoteDirReader {
             byte_budget,
         }
     }
+}
 
-    pub(crate) async fn next_entry(
+impl DirReader for RemoteDirReader {
+    fn next_entry(
         &mut self,
-    ) -> std::result::Result<Option<(String, String)>, HostError> {
-        match next_stream_frame(&mut self.guard, &self.byte_budget).await? {
-            None => Ok(None),
-            Some((CapServerMsg::DirEntry { name, kind }, _)) => Ok(Some((name, kind))),
-            Some(_) => Err("unexpected remote directory frame".into()),
-        }
+    ) -> BoxFuture<'_, std::result::Result<Option<(String, Cow<'static, str>)>, HostError>> {
+        Box::pin(async move {
+            match next_stream_frame(&mut self.guard, &self.byte_budget).await? {
+                None => Ok(None),
+                Some((CapServerMsg::DirEntry { name, kind }, _)) => {
+                    Ok(Some((name, Cow::Owned(kind))))
+                }
+                Some(_) => Err("unexpected remote directory frame".into()),
+            }
+        })
     }
 }
 
-pub(crate) struct RemoteByteWriter {
+struct RemoteByteWriter {
     guard: CapStreamGuard,
     byte_budget: Arc<Semaphore>,
 }
@@ -322,55 +332,64 @@ impl RemoteByteWriter {
         }
         HostError::coded("ENODEUNREACH", write_err)
     }
+}
 
-    pub(crate) async fn write_chunk(&mut self, bytes: &[u8]) -> std::result::Result<(), HostError> {
-        if self.guard.finished {
-            return Err("stream closed".into());
-        }
-        let res = {
-            let send = self.guard.send.as_mut().expect("send present");
-            write_cap_frame(send, &CapClientMsg::Chunk, Some(bytes)).await
-        };
-        if let Err(e) = res {
-            return Err(self.read_error_or_unreach(e).await);
-        }
-        Ok(())
+impl ByteWriter for RemoteByteWriter {
+    fn write_chunk<'a>(
+        &'a mut self,
+        bytes: &'a [u8],
+    ) -> BoxFuture<'a, std::result::Result<(), HostError>> {
+        Box::pin(async move {
+            if self.guard.finished {
+                return Err("stream closed".into());
+            }
+            let res = {
+                let send = self.guard.send.as_mut().expect("send present");
+                write_cap_frame(send, &CapClientMsg::Chunk, Some(bytes)).await
+            };
+            if let Err(e) = res {
+                return Err(self.read_error_or_unreach(e).await);
+            }
+            Ok(())
+        })
     }
 
-    pub(crate) async fn finish(&mut self) -> std::result::Result<(), HostError> {
-        if self.guard.finished {
-            return Ok(());
-        }
-        let send_res = {
-            let send = self.guard.send.as_mut().expect("send present");
-            let r = write_cap_frame(send, &CapClientMsg::Eof, None).await;
-            let _ = send.finish();
-            r
-        };
-        if let Err(e) = send_res {
-            return Err(self.read_error_or_unreach(e).await);
-        }
-        let recv = self.guard.recv.as_mut().expect("recv present");
-        match read_cap_frame::<CapServerMsg>(
-            recv,
-            CAP_RESP_HEADER_MAX,
-            CAP_CHUNK_MAX,
-            &self.byte_budget,
-        )
-        .await
-        {
-            Ok((CapServerMsg::End, _)) => {
-                self.guard.mark_finished();
-                Ok(())
+    fn finish(&mut self) -> BoxFuture<'_, std::result::Result<(), HostError>> {
+        Box::pin(async move {
+            if self.guard.finished {
+                return Ok(());
             }
-            Ok((CapServerMsg::Err(e), _)) => {
-                self.guard.mark_finished();
-                Err(e.into())
+            let send_res = {
+                let send = self.guard.send.as_mut().expect("send present");
+                let r = write_cap_frame(send, &CapClientMsg::Eof, None).await;
+                let _ = send.finish();
+                r
+            };
+            if let Err(e) = send_res {
+                return Err(self.read_error_or_unreach(e).await);
             }
-            Ok(_) => Err("unexpected remote stream finish response".into()),
-            Err(ReadFrameErr::Protocol(e)) => Err(e.into()),
-            Err(ReadFrameErr::Transport(e)) => Err(HostError::coded("ENODEUNREACH", e)),
-        }
+            let recv = self.guard.recv.as_mut().expect("recv present");
+            match read_cap_frame::<CapServerMsg>(
+                recv,
+                CAP_RESP_HEADER_MAX,
+                CAP_CHUNK_MAX,
+                &self.byte_budget,
+            )
+            .await
+            {
+                Ok((CapServerMsg::End, _)) => {
+                    self.guard.mark_finished();
+                    Ok(())
+                }
+                Ok((CapServerMsg::Err(e), _)) => {
+                    self.guard.mark_finished();
+                    Err(e.into())
+                }
+                Ok(_) => Err("unexpected remote stream finish response".into()),
+                Err(ReadFrameErr::Protocol(e)) => Err(e.into()),
+                Err(ReadFrameErr::Transport(e)) => Err(HostError::coded("ENODEUNREACH", e)),
+            }
+        })
     }
 }
 
@@ -544,7 +563,7 @@ impl CapServer {
             tokio::select! {
                 biased;
                 _ = call_cancel.cancelled() => Err("cancelled".into()),
-                res = files::execute_local(&self.app, &call_cancel, None, &method, &args, data_vec) => res,
+                res = files::execute_local(&self.app, &call_cancel, &method, &args, data_vec) => res,
             }
         } else if matches!(
             method.as_str(),
@@ -1213,40 +1232,25 @@ pub(crate) async fn execute_remote(
     }
     match op {
         "fs.read" if files::flag(&args, "stream", false)? => {
-            if args.get("encoding").is_some() {
-                return Err("encoding requires a buffered utf8 read".into());
-            }
-            if files::opt_safe_u64(&args, "offset")?.is_some()
-                || files::opt_safe_u64(&args, "length")?.is_some()
-            {
-                return Err("offset and length require a buffered read".into());
-            }
-            if data.is_some() {
-                return Err("fs.read does not take data in this mode".into());
-            }
-            let path = files::path_arg(&args, "path")?.to_string_lossy().into_owned();
+            let path = files::validate_stream_read(&args, data.is_some())?;
             let slot = host.streams.reserve()?;
             let (send, recv, budget) =
                 open_remote_fs_stream(host, &peer, &CapReq::FsReadStream { path }).await?;
-            let id = slot.insert(StreamResource::RemoteReader(RemoteByteReader::new(
+            let id = slot.insert(StreamResource::Reader(Box::new(RemoteByteReader::new(
                 send, recv, budget,
-            )));
+            ))));
             Ok(Reply::value(json!(id)))
         }
         "fs.write" if files::flag(&args, "stream", false)? => {
-            if data.is_some() {
-                return Err("fs.write does not take data in this mode".into());
-            }
-            let append = files::flag(&args, "append", false)?;
-            let path = files::path_arg(&args, "path")?.to_string_lossy().into_owned();
+            let (path, append) = files::validate_stream_write(&args, data.is_some())?;
             let slot = host.streams.reserve()?;
             let (send, recv, budget) =
                 open_remote_fs_stream(host, &peer, &CapReq::FsWriteStream { path, append }).await?;
-            let id = slot.insert(StreamResource::RemoteWriter(RemoteByteWriter::new(
+            let id = slot.insert(StreamResource::Writer(Box::new(RemoteByteWriter::new(
                 send.expect("send present"),
                 recv,
                 budget,
-            )));
+            ))));
             Ok(Reply::value(json!(id)))
         }
         "fs.readDir" => {
@@ -1254,9 +1258,9 @@ pub(crate) async fn execute_remote(
             let slot = host.streams.reserve()?;
             let (send, recv, budget) =
                 open_remote_fs_stream(host, &peer, &CapReq::FsReadDir { path }).await?;
-            let id = slot.insert(StreamResource::RemoteDir(RemoteDirReader::new(
+            let id = slot.insert(StreamResource::Directory(Box::new(RemoteDirReader::new(
                 send, recv, budget,
-            )));
+            ))));
             Ok(Reply::value(json!(id)))
         }
         "http.request" | "mygo.request"
@@ -1891,11 +1895,11 @@ fn decode_remote_http_reply(
         Ok((CapServerMsg::HttpHead { status, headers }, _)) => {
             let slot = slot.expect("stream slot reserved");
             let id = slot.insert_with_deadline(
-                StreamResource::RemoteReader(RemoteByteReader::new(
+                StreamResource::Reader(Box::new(RemoteByteReader::new(
                     maybe_send,
                     recv,
                     budget.clone(),
-                )),
+                ))),
                 stream_deadline,
             );
             Ok(Reply::value(json!({

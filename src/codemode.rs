@@ -31,7 +31,10 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-pub(crate) use streams::{Resource as StreamResource, Reservation as StreamReservation};
+pub(crate) use streams::{
+    BoxFuture, ByteReader, ByteWriter, DirReader, Reservation as StreamReservation,
+    Resource as StreamResource,
+};
 use tokio::{
     runtime::Handle,
     sync::{Notify, oneshot, watch},
@@ -656,8 +659,8 @@ impl Wait {
                 }
                 None => json!({"status":"woke", "reason":"trigger", "waited_ms":waited_ms}),
             };
-            let (content, text) = pack_output(summary, parts, true);
-            self.call.save(tx, text.as_ref().unwrap_or(&content), false)
+            let content = pack_output(summary, parts);
+            self.call.save(tx, &content, false)
         })?;
         notice(s, sid, id);
         Ok(())
@@ -862,14 +865,10 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
         if control.is_cancelled() {
             return Ok(());
         }
-        let (max_global, max_session) = task_limits(script.background);
-        if s.closing
-            || s.tasks.len() >= max_global
-            || count_session_tasks(s, call.sid) >= max_session
-        {
+        if s.closing {
             return call.reply(
                 s,
-                json!({"status":"error","error":"task capacity reached or daemon closing"}),
+                json!({"status":"error","error":"daemon closing"}),
             );
         }
         let deleted: bool = s
@@ -1075,24 +1074,9 @@ async fn supervise(
     }
 }
 
-fn pack_output(
-    mut summary: Value,
-    mut parts: Vec<Value>,
-    for_tool: bool,
-) -> (Value, Option<Value>) {
-    let header = json!({"type":"text", "text":summary.to_string()});
-    let text = (for_tool && parts.iter().all(|p| p["type"] == "text")).then(|| {
-        summary["output"] = Value::String(
-            parts
-                .iter()
-                .filter_map(|p| p["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-        Value::String(summary.to_string())
-    });
-    parts.insert(0, header);
-    (Value::Array(parts), text)
+fn pack_output(summary: Value, mut parts: Vec<Value>) -> Value {
+    parts.insert(0, json!({"type": "text", "text": summary.to_string()}));
+    Value::Array(parts)
 }
 
 fn remove_task(s: &mut Store, id: ItemId) -> Task {
@@ -1213,15 +1197,14 @@ fn complete(
             let kill_reply =
                 has_kill.then(|| ledger::completed_status_view(id, &summary, &parts));
             let mut saved = Vec::with_capacity(2);
-            let (content, text_output) = pack_output(summary, parts, original_pending);
-            let wire = text_output.as_ref().unwrap_or(&content);
+            let content = pack_output(summary, parts);
             ledger::invalidate(tx, sid, id)?;
             if background {
                 let notify = !has_kill;
                 let completed = ledger::event(tx, sid, id, "completed", &content, notify)?;
                 saved.push((completed, notify));
             } else if original_pending {
-                saved.push((origin.save(tx, wire, false)?, false));
+                saved.push((origin.save(tx, &content, false)?, false));
             }
             Ok((kill_reply, saved))
         })?

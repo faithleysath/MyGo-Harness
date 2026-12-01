@@ -2,23 +2,18 @@ use std::{
     borrow::Cow,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
 
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    HostError, Reply,
-    io::BODY_LIMIT,
-    streams::{CHUNK, Resource, Streams},
-};
+use super::{HostError, Reply, io::BODY_LIMIT, streams::CHUNK};
 
 pub(crate) async fn execute_local(
     app: &crate::App,
     cancel: &CancellationToken,
-    streams: Option<&Streams>,
     op: &str,
     args: &Value,
     data: Option<Vec<u8>>,
@@ -40,13 +35,12 @@ pub(crate) async fn execute_local(
     let at_path = |e: io::Error| HostError::from(e).context(format!("{op} {}", path.display()));
     let value = match op {
         "fs.read" | "fs.write" => {
-            let stream = flag(args, "stream", false)?;
-            if stream && streams.is_none() {
+            if flag(args, "stream", false)? {
                 return Err("streaming fs operations require stream RPC".into());
             }
             let access = if op == "fs.read" {
                 if let Some(encoding) = args.get("encoding")
-                    && (stream || encoding.as_str() != Some("utf8"))
+                    && encoding.as_str() != Some("utf8")
                 {
                     return Err("encoding requires a buffered utf8 read".into());
                 }
@@ -56,10 +50,10 @@ pub(crate) async fn execute_local(
             } else {
                 Access::Overwrite
             };
-            if !matches!(access, Access::Read) && !stream && data.is_none() {
+            if !matches!(access, Access::Read) && data.is_none() {
                 return Err("fs.write requires data".into());
             }
-            if data.is_some() && (stream || matches!(access, Access::Read)) {
+            if data.is_some() && matches!(access, Access::Read) {
                 return Err(format!("{op} does not take data in this mode").into());
             }
             if data.as_ref().is_some_and(|bytes| bytes.len() > BODY_LIMIT) {
@@ -70,12 +64,10 @@ pub(crate) async fn execute_local(
             let (offset, length) = if op == "fs.read" {
                 let offset = opt_safe_u64(args, "offset")?;
                 let length = opt_safe_u64(args, "length")?;
-                if stream && (offset.is_some() || length.is_some()) {
-                    return Err("offset and length require a buffered read".into());
-                }
                 if length.is_some_and(|n| n > BODY_LIMIT as u64) {
                     return Err(
-                        io::Error::new(io::ErrorKind::FileTooLarge, "file read exceeds 8 MiB").into(),
+                        io::Error::new(io::ErrorKind::FileTooLarge, "file read exceeds 8 MiB")
+                            .into(),
                     );
                 }
                 (offset, length)
@@ -84,21 +76,8 @@ pub(crate) async fn execute_local(
             };
             let owned_path = resolved.into_owned();
             let cancel = cancel.clone();
-            let streams = streams.cloned();
             return tokio::task::spawn_blocking(move || {
-                let reservation = match (stream, streams.as_ref()) {
-                    (true, Some(streams)) => Some(streams.reserve()?),
-                    _ => None,
-                };
                 let mut file = open_regular(&owned_path, access, &cancel)?;
-                if let Some(reservation) = reservation {
-                    let file = tokio::fs::File::from_std(file);
-                    let resource = match access {
-                        Access::Read => Resource::Reader(Box::pin(file)),
-                        _ => Resource::Writer(file),
-                    };
-                    return Ok(Reply::value(json!(reservation.insert(resource))));
-                }
                 if let Some(bytes) = data {
                     for chunk in bytes.chunks(CHUNK) {
                         check_cancel(&cancel)?;
@@ -120,11 +99,7 @@ pub(crate) async fn execute_local(
             Value::String(canonical.to_string_lossy().into_owned())
         }
         "fs.readDir" => {
-            let streams = streams.ok_or("fs.readDir requires stream RPC")?;
-            let reservation = streams.reserve()?;
-            let dir = tokio::fs::read_dir(resolved).await.map_err(at_path)?;
-            check_cancel(cancel)?;
-            json!(reservation.insert(Resource::Directory(dir)))
+            return Err("fs.readDir requires stream RPC".into());
         }
         "fs.stat" => {
             let metadata = if flag(args, "followSymlinks", true)? {
@@ -159,6 +134,31 @@ pub(crate) async fn execute_local(
         _ => return Err(format!("unknown file operation {op}").into()),
     };
     Ok(Reply::value(value))
+}
+
+pub(crate) fn validate_stream_read(args: &Value, has_data: bool) -> Result<String, HostError> {
+    if args.get("encoding").is_some() {
+        return Err("encoding requires a buffered utf8 read".into());
+    }
+    if opt_safe_u64(args, "offset")?.is_some() || opt_safe_u64(args, "length")?.is_some() {
+        return Err("offset and length require a buffered read".into());
+    }
+    if has_data {
+        return Err("fs.read does not take data in this mode".into());
+    }
+    Ok(path_arg(args, "path")?.to_string_lossy().into_owned())
+}
+
+pub(crate) fn validate_stream_write(
+    args: &Value,
+    has_data: bool,
+) -> Result<(String, bool), HostError> {
+    if has_data {
+        return Err("fs.write does not take data in this mode".into());
+    }
+    let append = flag(args, "append", false)?;
+    let path = path_arg(args, "path")?.to_string_lossy().into_owned();
+    Ok((path, append))
 }
 
 fn validate_path_str<'a>(op: &str, path_str: &'a str) -> Result<&'a Path, HostError> {
@@ -280,6 +280,34 @@ pub(crate) fn resolve_path<'a>(
     Ok(Cow::Owned(home.join(path)))
 }
 
+pub(crate) fn resolve_cwd(home: Option<&Path>, cwd: Option<&str>) -> io::Result<PathBuf> {
+    let missing_home = || {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "service user home directory is unavailable; specify cwd",
+        )
+    };
+    match cwd {
+        Some(s) => {
+            if s.is_empty() || s.contains('\0') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cwd must be a valid path",
+                ));
+            }
+            let path = Path::new(s);
+            if path.is_absolute() {
+                return Ok(path.to_path_buf());
+            }
+            let home = home.ok_or_else(missing_home)?;
+            resolve_path(Some(home), path)
+                .map(Cow::into_owned)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message().to_owned()))
+        }
+        None => Ok(home.ok_or_else(missing_home)?.to_path_buf()),
+    }
+}
+
 pub(crate) fn opt_safe_u64(args: &Value, key: &str) -> Result<Option<u64>, HostError> {
     args.get(key)
         .filter(|v| !v.is_null())
@@ -319,24 +347,54 @@ async fn remove(path: &Path, recursive: bool, cancel: &CancellationToken) -> io:
     let leaf = path.components().as_path();
     let ty = tokio::fs::symlink_metadata(leaf).await?.file_type();
     check_cancel(cancel)?;
+    if remove_non_dir(if ty.is_symlink() { leaf } else { path }, ty).await? {
+        return Ok(());
+    }
+    if recursive {
+        remove_dir_recursive(leaf, cancel).await
+    } else {
+        tokio::fs::remove_dir(leaf).await
+    }
+}
+
+// Removes symlinks (including Windows directory symlinks) and non-directory files;
+// returns Ok(false) when the entry is a real directory.
+async fn remove_non_dir(path: &Path, ty: fs::FileType) -> io::Result<bool> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileTypeExt;
         if ty.is_symlink_dir() {
-            return tokio::fs::remove_dir(leaf).await;
+            tokio::fs::remove_dir(path).await?;
+            return Ok(true);
         }
     }
-    if ty.is_symlink() {
-        tokio::fs::remove_file(leaf).await
-    } else if ty.is_dir() {
-        if recursive {
-            tokio::fs::remove_dir_all(leaf).await
-        } else {
-            tokio::fs::remove_dir(leaf).await
-        }
-    } else {
-        tokio::fs::remove_file(path).await
+    if ty.is_symlink() || !ty.is_dir() {
+        tokio::fs::remove_file(path).await?;
+        return Ok(true);
     }
+    Ok(false)
+}
+
+async fn remove_dir_recursive(root: &Path, cancel: &CancellationToken) -> io::Result<()> {
+    let mut stack = vec![(root.to_path_buf(), false)];
+    while let Some((dir, ready)) = stack.pop() {
+        check_cancel(cancel)?;
+        if ready {
+            tokio::fs::remove_dir(&dir).await?;
+            continue;
+        }
+        stack.push((dir.clone(), true));
+        let mut entries = tokio::fs::read_dir(&dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            check_cancel(cancel)?;
+            let child = entry.path();
+            let ty = entry.file_type().await?;
+            if !remove_non_dir(&child, ty).await? {
+                stack.push((child, false));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_cancel(cancel: &CancellationToken) -> io::Result<()> {

@@ -1,13 +1,12 @@
 use super::{HostError, Reply};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    borrow::Cow,
+    collections::HashMap,
+    future::Future,
     io,
     pin::Pin,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 use tokio::{
     fs::{File, ReadDir},
@@ -19,16 +18,77 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) const CHUNK: usize = 64 * 1024;
 const PER_TASK: usize = 16;
-const MAX_EXPIRED_REASONS: usize = 64;
 static HANDLES: Semaphore = Semaphore::const_new(128);
 
+pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub(crate) trait ByteReader: Send {
+    fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Vec<u8>>, HostError>>;
+}
+
+pub(crate) trait ByteWriter: Send {
+    fn write_chunk<'a>(&'a mut self, bytes: &'a [u8]) -> BoxFuture<'a, Result<(), HostError>>;
+    fn finish(&mut self) -> BoxFuture<'_, Result<(), HostError>>;
+}
+
+pub(crate) trait DirReader: Send {
+    fn next_entry(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Option<(String, Cow<'static, str>)>, HostError>>;
+}
+
+struct AsyncByteReader(Pin<Box<dyn AsyncRead + Send>>);
+
+impl ByteReader for AsyncByteReader {
+    fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Vec<u8>>, HostError>> {
+        Box::pin(async move {
+            let mut chunk = vec![0; CHUNK];
+            let n = self.0.read(&mut chunk).await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            chunk.truncate(n);
+            Ok(Some(chunk))
+        })
+    }
+}
+
+pub(crate) fn async_reader(reader: impl AsyncRead + Send + 'static) -> Box<dyn ByteReader> {
+    Box::new(AsyncByteReader(Box::pin(reader)))
+}
+
+impl ByteWriter for File {
+    fn write_chunk<'a>(&'a mut self, bytes: &'a [u8]) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move {
+            self.write_all(bytes).await?;
+            Ok(())
+        })
+    }
+
+    fn finish(&mut self) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move {
+            self.flush().await?;
+            Ok(())
+        })
+    }
+}
+
+impl DirReader for ReadDir {
+    fn next_entry(
+        &mut self,
+    ) -> BoxFuture<'_, Result<Option<(String, Cow<'static, str>)>, HostError>> {
+        Box::pin(async move {
+            Ok(super::files::next_dir_entry(self)
+                .await?
+                .map(|(name, kind)| (name, Cow::Borrowed(kind))))
+        })
+    }
+}
+
 pub(crate) enum Resource {
-    Reader(Pin<Box<dyn AsyncRead + Send>>),
-    Directory(ReadDir),
-    Writer(File),
-    RemoteReader(crate::cluster::cap::RemoteByteReader),
-    RemoteWriter(crate::cluster::cap::RemoteByteWriter),
-    RemoteDir(crate::cluster::cap::RemoteDirReader),
+    Reader(Box<dyn ByteReader>),
+    Writer(Box<dyn ByteWriter>),
+    Directory(Box<dyn DirReader>),
     Upload {
         sender: mpsc::Sender<Option<Vec<u8>>>,
         receiver: Option<mpsc::Receiver<Option<Vec<u8>>>>,
@@ -38,7 +98,6 @@ pub(crate) enum Resource {
 struct Entry {
     resource: AsyncMutex<Resource>,
     closed: CancellationToken,
-    timed_out: AtomicBool,
     deadline: Option<(Instant, &'static str)>,
     _permits: (OwnedSemaphorePermit, SemaphorePermit<'static>),
 }
@@ -53,7 +112,6 @@ impl Drop for Entry {
 struct Table {
     last_id: u32,
     entries: HashMap<u32, Arc<Entry>>,
-    expired: VecDeque<(u32, &'static str)>,
 }
 
 #[derive(Clone)]
@@ -90,66 +148,64 @@ impl Reservation<'_> {
         let entry = Arc::new(Entry {
             resource: AsyncMutex::new(resource),
             closed: CancellationToken::new(),
-            timed_out: AtomicBool::new(false),
             deadline,
             _permits: self.permits,
         });
-        let entry_weak = Arc::downgrade(&entry);
-        let closed = entry.closed.clone();
         self.streams
             .table
             .lock()
             .unwrap()
             .entries
             .insert(self.id, entry);
-        if let Some((at, message)) = deadline {
-            let table_weak = Arc::downgrade(&self.streams.table);
-            let id = self.id;
-            tokio::spawn(async move {
-                tokio::select! {
-                    biased;
-                    _ = closed.cancelled() => return,
-                    _ = tokio::time::sleep_until(at) => {}
-                }
-                if let Some(entry) = entry_weak.upgrade() {
-                    entry.timed_out.store(true, Ordering::Release);
-                    entry.closed.cancel();
-                }
-                let removed = table_weak.upgrade().and_then(|table| {
-                    let mut table = table.lock().unwrap();
-                    if table
-                        .entries
-                        .get(&id)
-                        .is_some_and(|cur| entry_weak.ptr_eq(&Arc::downgrade(cur)))
-                    {
-                        let removed = table.entries.remove(&id);
-                        if table.expired.len() >= MAX_EXPIRED_REASONS {
-                            table.expired.pop_front();
-                        }
-                        table.expired.push_back((id, message));
-                        removed
-                    } else {
-                        None
-                    }
-                });
-                drop(removed);
-            });
-        }
         self.id.into()
     }
 }
 
 impl Streams {
+    fn sweep_expired(&self) {
+        let now = Instant::now();
+        let expired: Vec<Arc<Entry>> = {
+            let mut table = self.table.lock().unwrap();
+            let ids: Vec<u32> = table
+                .entries
+                .iter()
+                .filter_map(|(&id, entry)| {
+                    entry
+                        .deadline
+                        .filter(|(at, _)| now >= *at)
+                        .map(|_| id)
+                })
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| table.entries.remove(&id))
+                .collect()
+        };
+        for entry in expired {
+            entry.closed.cancel();
+        }
+    }
+
     // Reserve before opening files or issuing HTTP requests with side effects.
     pub fn reserve(&self) -> Result<Reservation<'_>, HostError> {
-        let local = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| "task stream handle limit reached")?;
-        let global = HANDLES
-            .try_acquire()
-            .map_err(|_| "global stream handle limit reached")?;
+        let local = match self.slots.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                self.sweep_expired();
+                self.slots
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| "task stream handle limit reached")?
+            }
+        };
+        let global = match HANDLES.try_acquire() {
+            Ok(permit) => permit,
+            Err(_) => {
+                self.sweep_expired();
+                HANDLES
+                    .try_acquire()
+                    .map_err(|_| "global stream handle limit reached")?
+            }
+        };
         let mut table = self.table.lock().unwrap();
         let id = table
             .last_id
@@ -163,28 +219,18 @@ impl Streams {
         })
     }
 
-    fn get(&self, id: &Value) -> Result<Arc<Entry>, HostError> {
+    fn get(&self, id: &Value) -> Result<(u32, Arc<Entry>), HostError> {
         let id = id
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
             .ok_or("invalid stream ID")?;
-        let mut table = self.table.lock().unwrap();
-        if let Some(entry) = table.entries.get(&id) {
-            return Ok(entry.clone());
-        }
-        if let Some(pos) = table.expired.iter().position(|(eid, _)| *eid == id) {
-            let (_, message) = table.expired.remove(pos).unwrap();
-            return Err(message.into());
-        }
-        Err("stream closed".into())
+        let table = self.table.lock().unwrap();
+        let entry = table.entries.get(&id).cloned().ok_or("stream closed")?;
+        Ok((id, entry))
     }
 
     pub fn close(&self, id: u32) {
-        let removed = {
-            let mut table = self.table.lock().unwrap();
-            table.expired.retain(|(eid, _)| *eid != id);
-            table.entries.remove(&id)
-        };
+        let removed = self.table.lock().unwrap().entries.remove(&id);
         if let Some(entry) = removed {
             entry.closed.cancel();
             drop(entry);
@@ -205,11 +251,7 @@ impl Streams {
             });
             return Ok(Reply::value(json!(id)));
         }
-        let stream_id = id
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or("invalid stream ID")?;
-        let entry = self.get(id)?;
+        let (stream_id, entry) = self.get(id)?;
         if let Some((at, message)) = entry.deadline
             && Instant::now() >= at
         {
@@ -219,25 +261,7 @@ impl Streams {
         let operation = async {
             let mut resource = entry.resource.lock().await;
             let value = match (op, &mut *resource) {
-                ("stream.next", Resource::Reader(reader)) => {
-                    let mut chunk = vec![0; CHUNK];
-                    let n = reader.read(&mut chunk).await?;
-                    if n != 0 {
-                        chunk.truncate(n);
-                        return Ok(Reply {
-                            value: Value::Null,
-                            data: Some(chunk),
-                        });
-                    }
-                    Value::Null
-                }
-                ("stream.next", Resource::Directory(dir)) => {
-                    match super::files::next_dir_entry(dir).await? {
-                        Some((name, kind)) => json!({"name": name, "type": kind}),
-                        None => Value::Null,
-                    }
-                }
-                ("stream.next", Resource::RemoteReader(reader)) => match reader.next_chunk().await? {
+                ("stream.next", Resource::Reader(reader)) => match reader.next_chunk().await? {
                     Some(chunk) => {
                         return Ok(Reply {
                             value: Value::Null,
@@ -246,25 +270,16 @@ impl Streams {
                     }
                     None => Value::Null,
                 },
-                ("stream.next", Resource::RemoteDir(dir)) => match dir.next_entry().await? {
+                ("stream.next", Resource::Directory(dir)) => match dir.next_entry().await? {
                     Some((name, kind)) => json!({"name": name, "type": kind}),
                     None => Value::Null,
                 },
-                ("stream.write", Resource::Writer(file)) => {
-                    let bytes = chunk(data)?;
-                    file.write_all(&bytes).await?;
-                    Value::Null
-                }
-                ("stream.finish", Resource::Writer(file)) => {
-                    file.flush().await?;
-                    Value::Null
-                }
-                ("stream.write", Resource::RemoteWriter(writer)) => {
+                ("stream.write", Resource::Writer(writer)) => {
                     let bytes = chunk(data)?;
                     writer.write_chunk(&bytes).await?;
                     Value::Null
                 }
-                ("stream.finish", Resource::RemoteWriter(writer)) => {
+                ("stream.finish", Resource::Writer(writer)) => {
                     writer.finish().await?;
                     Value::Null
                 }
@@ -295,13 +310,7 @@ impl Streams {
                 self.close(stream_id);
                 Err(entry.deadline.unwrap().1.into())
             }
-            _ = entry.closed.cancelled() => {
-                if entry.timed_out.load(Ordering::Acquire) {
-                    Err(entry.deadline.unwrap().1.into())
-                } else {
-                    Err("stream closed".into())
-                }
-            }
+            _ = entry.closed.cancelled() => Err("stream closed".into()),
             result = operation => result,
         }
     }
@@ -317,7 +326,7 @@ impl Streams {
         ),
         HostError,
     > {
-        let entry = self.get(id)?;
+        let (_, entry) = self.get(id)?;
         let mut receiver = match &mut *entry.resource.lock().await {
             Resource::Upload { receiver, .. } => {
                 receiver.take().ok_or("upload already consumed")?

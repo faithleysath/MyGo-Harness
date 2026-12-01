@@ -82,23 +82,10 @@ pub fn tool(
     })
 }
 
-fn invalidate_only(tx: &mut DbTx<'_>, sid: SessionId, origin: ItemId) -> Result<usize> {
-    let ids = {
-        let mut stmt = tx.prepare_cached(
-            "SELECT i.id FROM pending_inputs p
-             JOIN items i ON i.id=p.item_id
-             WHERE p.session_id=?1 AND p.kind='codemode_event'
-               AND i.codemode_call_item_id=?2 AND json_extract(i.payload,'$.event')='lease_warning'
-             ORDER BY i.id",
-        )?;
-        stmt.query_map(params![sid, origin], |r| r.get::<_, ItemId>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    if ids.is_empty() {
+fn invalidate_warning_ids(tx: &mut DbTx<'_>, items: &[(SessionId, ItemId)]) -> Result<usize> {
+    if items.is_empty() {
         return Ok(0);
     }
-    let scope = session_scope(sid);
-    let mut inserted = 0usize;
     let mut exists_stmt = tx.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM invalidated_warnings WHERE item_id=?1)",
     )?;
@@ -109,22 +96,41 @@ fn invalidate_only(tx: &mut DbTx<'_>, sid: SessionId, origin: ItemId) -> Result<
     )?;
     let mut del_stmt =
         tx.prepare_cached("DELETE FROM pending_inputs WHERE session_id=?1 AND item_id=?2")?;
-    for item_id in ids {
+    let mut inserted = 0usize;
+    let mut touched = Vec::new();
+    for &(sid, item_id) in items {
         let already: bool = exists_stmt.query_row([item_id], |r| r.get(0))?;
         del_stmt.execute(params![sid, item_id])?;
         if !already {
-            let origin_seq = next_origin_seq(tx, &scope, tx.node_id)?;
-            let n = ins_stmt.execute(params![item_id, sid, tx.node_id, origin_seq])?;
-            if n > 0 {
+            let origin_seq = next_origin_seq(tx, &session_scope(sid), tx.node_id)?;
+            if ins_stmt.execute(params![item_id, sid, tx.node_id, origin_seq])? > 0 {
                 inserted += 1;
+                if touched.last() != Some(&sid) {
+                    touched.push(sid);
+                }
             }
         }
     }
     drop((exists_stmt, ins_stmt, del_stmt));
-    if inserted > 0 {
+    for sid in touched {
         tx.stage_session(sid);
     }
     Ok(inserted)
+}
+
+fn invalidate_only(tx: &mut DbTx<'_>, sid: SessionId, origin: ItemId) -> Result<usize> {
+    let items = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT i.id FROM pending_inputs p
+             JOIN items i ON i.id=p.item_id
+             WHERE p.session_id=?1 AND p.kind='codemode_event'
+               AND i.codemode_call_item_id=?2 AND json_extract(i.payload,'$.event')='lease_warning'
+             ORDER BY i.id",
+        )?;
+        stmt.query_map(params![sid, origin], |r| Ok((sid, r.get::<_, ItemId>(0)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    invalidate_warning_ids(tx, &items)
 }
 
 pub fn invalidate(tx: &mut DbTx<'_>, sid: SessionId, origin: ItemId) -> Result<()> {
@@ -382,32 +388,7 @@ pub fn recover(tx: &mut DbTx<'_>) -> Result<()> {
     };
     if !warning_candidates.is_empty() {
         tx.savepoint("recover_warnings", |tx| {
-            let mut exists_stmt = tx.prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM invalidated_warnings WHERE item_id=?1)",
-            )?;
-            let mut ins_stmt = tx.prepare_cached(
-                "INSERT INTO invalidated_warnings(item_id, session_id, origin_node_id, origin_seq)
-                 VALUES(?1, ?2, ?3, ?4)
-                 ON CONFLICT(item_id, origin_node_id) DO NOTHING",
-            )?;
-            let mut del_stmt =
-                tx.prepare_cached("DELETE FROM pending_inputs WHERE session_id=?1 AND item_id=?2")?;
-            let mut touched = Vec::new();
-            for (sid, item_id) in warning_candidates {
-                let already: bool = exists_stmt.query_row([item_id], |r| r.get(0))?;
-                del_stmt.execute(params![sid, item_id])?;
-                if !already {
-                    let origin_seq = next_origin_seq(tx, &session_scope(sid), tx.node_id)?;
-                    let n = ins_stmt.execute(params![item_id, sid, tx.node_id, origin_seq])?;
-                    if n > 0 {
-                        touched.push(sid);
-                    }
-                }
-            }
-            drop((exists_stmt, ins_stmt, del_stmt));
-            for sid in touched {
-                tx.stage_session(sid);
-            }
+            invalidate_warning_ids(tx, &warning_candidates)?;
             Ok(())
         })?;
     }
