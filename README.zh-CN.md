@@ -50,12 +50,12 @@ mygo daemon --foreground  # 前台运行，日志输出到 stderr
 
 ### 核心亮点
 
-- **单二进制与极致轻量**：纯 Rust（`1.100.0`，edition 2024）构建，内嵌约 60 KB gzip 的 Preact 前端与 Scalar OpenAPI 文档，底层采用只增 SQLite 账本、顺手拼车合批落盘与可分叉上下文 DAG。
+- **单二进制与极致轻量**：纯 Rust（`1.100.0`，edition 2024）构建，内嵌约 65 KB gzip 的 Preact 前端与 Scalar OpenAPI 文档，底层采用只增 SQLite 账本、顺手拼车合批落盘与可分叉上下文 DAG。
 - **极简 2-Tool `codemode` 车间**：外层只给模型 `codemode` 与 `codemode_wait` 两把工具；在 QuickJS（`rquickjs`）沙箱内自由编排跨节点 `fs`、`http`、`proc.exec`、`mcp` 与 `mygo.request`（含跨节点流式读写），只返回提炼结果，省下大量多轮 Token。
 - **零配置 P2P 私有集群**：节点凭邀请码经 `iroh` QUIC（`mygo/{cluster,exec,cap,join}/1`）直连组群，基于半格律 CRDT 无冲突合流，无主从、无选民，天然实现控制面与执行面分离。
 - **三大主流协议与可视化定价**：原生支持 **OpenAI Responses**、**OpenAI Chat Completions** 与 **Anthropic Messages**；在线对接 [`models.dev`](https://models.dev/) 供应商预设与定价、一键拉取远端模型列表、可视化价格表编辑与整数纳美元精确计费。
 - **完整 MCP 与 OAuth 2.1**：支持 `stdio` 与 `streamable-http` 双传输及 OAuth 2.1，支持节点私有或全群共享。
-- **三平台统一 CLI**：macOS、Linux、Windows 提供一致的 `daemon`、`install`、`uninstall`、`service`、`update` 体验（支持 `--system`、`--channel stable|prerelease`、`--source`）。
+- **三平台统一 CLI**：macOS、Linux、Windows 提供一致的 `daemon`、`install`、`uninstall`、`service`、`update` 体验（Linux/macOS 支持 `--system`，三平台统一支持 `--channel stable|prerelease`、`--source`）。
 
 ### 架构与文档
 
@@ -63,7 +63,7 @@ mygo daemon --foreground  # 前台运行，日志输出到 stderr
 
 1. [核心抽象与 Agent 循环](how-it-work/01-agent-loop.md) · [底层底座与合批流式读写](how-it-work/02-storage-and-concurrency.md) · [模型目录、附件与计费](how-it-work/03-catalog-media-and-billing.md)
 2. [Codemode 沙箱与宿主能力](how-it-work/04-codemode-sandbox.md) · [前后台分流、等信与租期](how-it-work/05-codemode-lifecycle.md) · [MCP 双传输与 OAuth 2.1](how-it-work/06-mcp-and-oauth.md)
-3. [实时流、API 与 WebUI](how-it-work/07-realtime-api-and-webui.md) · [私有集群同步与 Gossip 协作](how-it-work/08-cluster-sync-and-execution.md) · [部署运维与瘦身发布](how-it-work/09-deployment-testing-and-tooling.md)
+3. [实时流、API 与 WebUI](how-it-work/07-realtime-api-and-webui.md) · [私有集群同步与 1-hop 直连协作](how-it-work/08-cluster-sync-and-execution.md) · [部署运维与瘦身发布](how-it-work/09-deployment-testing-and-tooling.md)
 
 ### 许可证
 
