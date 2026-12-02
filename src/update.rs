@@ -15,7 +15,6 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
-    time::Duration,
 };
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -114,7 +113,8 @@ fn settings(scope: Scope, managed: bool) -> io::Result<ReleaseSettings> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(io::Error::other)?;
-    let _ = db.busy_timeout(Duration::from_secs(3));
+    // The rusqlite busy_timeout helper requires a newer SQLite than macOS ships.
+    let _ = db.execute_batch("PRAGMA busy_timeout = 3000");
     ReleaseSettings::read(&db)
         .map_err(|e| io::Error::other(format!("read local release settings: {e}")))
 }
