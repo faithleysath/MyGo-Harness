@@ -43,7 +43,7 @@ Exa 返回的第一条就是 SQLite 官方发布说明，模型据此答出 2025
   2. **禁覆盖协议头**：HTTP 模式禁止在静态 `headers` 里乱填 `mcp-*`、`accept`、`content-type`、`host`、`content-length`、`transfer-encoding`、`connection`、`last-event-id`；一旦启用 OAuth，也不许同时写死静态 `Authorization` 头；
   3. **防换目标偷走旧密钥**：在 `PATCH` 时只要改动了 HTTP `url` 的 origin（协议+域名+端口）却没显式重设原本存在的 `headers` 或 `oauth`，直接 `400` 拦下，防旧凭据被意外发往新主机。
 
-### 懒连接、配置共用与会话隔离池（`src/mcp/mod.rs`）
+### 懒连接、配置共用与会话隔离池（`src/mcp.rs`）
 
 **配置全节点各自管理（共享项集群同步），连接按 `(目标节点, session_id, server_id)` 懒建隔离。** 登记服务时程序压根不连网；直到某个会话里的脚本对某节点调 `node.mcp.tools` 或 `node.mcp.call` 等操作（本机直调或经 `mygo/cap/1` 传到目标节点带上 `session_id`），目标节点记账员线程管理的 **`Connections` 连接池**才按 **`(session_id, server_id)`** 现开一条懒连接。同一会话后面发往该节点的脚本复用这条连接，别的会话则另开自己的连接。
 
@@ -60,10 +60,10 @@ Exa 返回的第一条就是 SQLite 官方发布说明，模型据此答出 2025
 | 维度 | `streamable-http`（[src/mcp/client.rs](../src/mcp/client.rs)） | `stdio`（[src/mcp/stdio.rs](../src/mcp/stdio.rs)） |
 | :--- | :--- | :--- |
 | **建连与环境隔离** | 独立 `reqwest` POST，不跟重定向、不自动重试 | `spawn_blocking` 启动子进程（未指定 `cwd` 时统一以目标节点服务用户的 **`HOME`** 为工作目录）；Windows **拒 `.cmd`/`.bat`**；先 `env_clear()` 只继承最少必要系统变量（如 `PATH`/`HOME` 等），`stderr` 直接接**空设备**防日志泄密和写满管道死锁 |
-| **协议握手协商** | **两阶段握手**：先试现代 **`server/discover`**（支持 `2026-07-28` 等 5 个版本，遇 `-32022` 按服务端列表降级）；不认则回退经典 **`initialize` + `notifications/initialized`** | 经典 `initialize` + `notifications/initialized`（或按协议版本协商） |
-| **会话与协议头** | 跟踪服务端返回的 `Mcp-Session-Id`（遇 `404` 判会话过期立刻淘汰连接）；退场发 HTTP `DELETE`（`Drop` 最多等 5 秒，`close` 等 1 秒）。`2026-07-28+` 协议自动带 `_meta`、`Mcp-Method`、`Mcp-Name`，还能按工具 `inputSchema` 声明的 **`x-mcp-header`** 抽出参数塞进 `Mcp-Param-*` 请求头（RFC `tchar` 校验 + `=?base64?...?=` 编码，缓存 512 个工具 schema） | 无 HTTP 头；通过 **Unix 进程组（`process_group(0)` + `waitid(NOWAIT)`）** 或 **Windows `JobObject`（`CREATE_SUSPENDED` 挂起绑作业再恢复线程防孙子逃逸）** 关进笼子 |
+| **协议握手协商** | 标准 **`initialize` + `notifications/initialized`** 握手，支持 `2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05` 四个版本，遇不兼容版本直接拒绝 | 同左：标准 **`initialize` + `notifications/initialized`** 握手并校验协议版本 |
+| **会话与协议头** | 跟踪服务端返回的 `Mcp-Session-Id`（遇 `404` 判会话过期立刻淘汰连接）与协商后的 `MCP-Protocol-Version`；退场发 HTTP `DELETE`（`Drop` 最多等 5 秒，`close` 等 1 秒） | 无 HTTP 头；通过 **Unix 进程组（`process_group(0)` + `waitid(NOWAIT)`）** 或复用 [src/codemode/windows.rs](../src/codemode/windows.rs) 的 **Windows `JobObject`（`spawn_stdio_in_job`，`CREATE_SUSPENDED` 挂起绑作业再恢复线程防孙子逃逸）** 关进笼子 |
 | **消息收发与背压** | 每个 `POST` 可回普通 `application/json` 或 **`text/event-stream` SSE**（16 MiB 线限额）；流里自动答复服务端 `ping`，收到 `list_changed` 通知刷新缓存纪元；不建单独 `GET` 监听流 | 换行分隔 JSON-RPC（16 MiB 单行上限）；单写协程配 **128 容量通道**。发请求前原子**预占 2 个槽位**：1 槽写请求、1 槽留给 **`PendingGuard`**——就算 stdin 被堵满，超时或取消时析构函数也能立刻把 `notifications/cancelled` 稳稳排在原请求后面发出去！ |
-| **列表缓存与退场** | 仅当没开 `resources` 且不会漏掉通知的 `listChanged` 时，用最多 **4 条、5~30 秒 TTL** 的短缓存缓存列表（`cacheScope == "private"` 或 `ttlMs == 0` 跳过） | 能实时收到 `notifications/*/list_changed` 推送通知；退场顺序：关停写协程（150ms）-> 等领头进程（150ms）-> 杀光整组/作业 -> 统一用 `TransportClosed` 唤醒挂起请求 |
+| **列表缓存与退场** | 仅当服务端未在 `tools`/`resources`/`prompts` 任一能力声明 `listChanged: true` 时（因为 HTTP 不建单独 `GET` SSE 推送流，无法异步收通知），启用 `ResponseCache` 短缓存；遇 `list_changed` 通知即推进缓存纪元 | 可实时收到 `notifications/*/list_changed` 推送通知，默认启用 `ResponseCache`；退场顺序：关停写协程（150ms）-> 等领头进程（150ms）-> 杀光整组/作业 -> 统一用 `TransportClosed` 唤醒挂起请求 |
 
 ---
 
@@ -76,11 +76,11 @@ Exa 返回的第一条就是 SQLite 官方发布说明，模型据此答出 2025
 - `node.mcp.resources(server, { cursor? })`、`node.mcp.resourceTemplates(server, { cursor? })`、`node.mcp.readResource(server, uri)`
 - `node.mcp.prompts(server, { cursor? })`、`node.mcp.getPrompt(server, name, args?)`（参数值要求全是字符串）
 
-其中 `node.mcp.tools` 在宿主层做了一次强防御：单次最多自动翻 **64 页**、单页超过 **4096 个**原始工具直接报错、用哈希集合记下看过的 `cursor`（最大 16 KiB）防止死循环、先按 `allowed_tools` 白名单再按 `query` 模糊过滤、并顺手把工具 `inputSchema` 的顶层属性名记进 `slot.public_fields` 白名单。
+其中 `node.mcp.tools` 在宿主层做了一次强防御：单次最多自动翻 **64 页**、单页超过 **4096 个**原始工具直接报错、用哈希集合记下看过的 `cursor`（最大 16 KiB）防止死循环、先按 `allowed_tools` 白名单再按 `query` 模糊过滤。
 
-### 2. 二进制打包与不支持扩展（`src/mcp/content.rs`）
+### 2. 二进制打包与预算控制（`src/mcp/content.rs`）
 
-当远端返回图片、音频、视频或二进制资源时，宿主先拦截掉 MyGo 暂不支持的 `input_required` 和服务端后台 `task` 扩展（`resultType` 必须是缺省或 `"complete"`）。然后把响应里所有解码出来的 Base64 字节紧凑拼成一整块连续缓冲区 **`BinaryData`**，再通过 `bootstrap.js` 里的 `mcpResult` 精准地只把受信任内容槽位里的 `[start, end]` 偏移量替换成 `bytes.subarray(start, end)`（`structuredContent` 和 `resource_link` 绝不篡改）。
+当远端返回图片、音频、视频或二进制资源时，宿主把响应里所有解码出来的 Base64 字节紧凑拼成一整块连续缓冲区 **`BinaryData`**，再通过 `bootstrap.js` 里的 `mcpResult` 精准地只把受信任内容槽位里的 `[start, end]` 偏移量替换成 `bytes.subarray(start, end)`（`structuredContent` 和 `resource_link` 绝不篡改）。
 
 - 具体合法的 `image/*`、`audio/*`、`video/*` 块会变成跟第 4 篇完全同款的块，脚本可以直接 `return` 或通过 `session.emit` 喂给多模态模型；
 - 其余 MIME 类型（如 PDF 或 `application/octet-stream`）变成 **`{ type: 'blob', mime_type, data: Uint8Array }`**，供脚本就地分析或用 `node.fs.write` 落盘，禁止直接扔进模型输出；
@@ -90,7 +90,7 @@ Exa 返回的第一条就是 SQLite 官方发布说明，模型据此答出 2025
 
 外部 MCP 报错绝不瞎处理，分成三层看待：
 1. **工具业务失败（`isError: true`）**：通信正常完成，服务明确说这单业务失败，原因全在 `result.content` 里，交给脚本自己 `if (result.isError)` 决定怎么处理；
-2. **协议报错脱敏**：绝对不直接把远端 JSON-RPC 返回的原始报错文字原封不动传给模型——因为有些烂服务会把请求头、Token 或内网 URL 吐进错误详情里！宿主先把错误信息截到 1024 字节，只抽取结构化的“缺少/非法字段名”，而且**只有字段名属于 8 个常规固定名或刚才在 `tools/list` 里声明过的公开属性名（`public_fields`）才允许带出去**，其余一律换成按错误码映射的安全提示；
+2. **协议报错结构化脱敏**：绝不把远端 JSON-RPC 原始错误原封不动透传给模型——有些服务端会把请求头、Token 或带密钥的 URL 吐进错误详情里。宿主通过结构化清洗 `sanitize_message` 剥离控制字符、折叠空白，对 `Bearer`/`Basic`/`DPoP` 认证令牌、URL 中的用户名密码与查询参数以及 `key=value`/`key:value` 形式的敏感凭据统一替换为 `[redacted]`，再安全截断在 **256 字节**内；在守住凭据底线的同时保留足够的故障诊断线索（空串则回退按错误码映射的标准提示）；
 3. **写操作断线绝不自动重发**：整次操作包在服务配置的 `timeout_ms` 超时里（硬暂停也会立刻取消本地等待）。程序用了一个布尔标志 **`sent`**：只有当 `mcp.call` 确认跳过本地校验并把请求发出去那一刻才把 `sent` 置为 `true`。一旦在这之后遇上超时、断线或响应超限（包括跨节点调用时目标节点在 `mcp.call` 中途失联），MyGo 会明确报错 **`"; result unknown; request was not replayed"`**——比如远端可能已经把工单建好了、只是回信丢在半路，MyGo 绝不会擅自重放请求，提醒模型先去远端核对状态再决定。
 
 ### 4. 一键诊断体检 `POST /mcp/servers/{id}/test`（`src/mcp/diagnostics.rs`）
@@ -117,7 +117,7 @@ Exa 返回的第一条就是 SQLite 官方发布说明，模型据此答出 2025
             ▼ 运行期每次发 MCP HTTP 请求
   3. HttpClient::acquire_token
        ├─ 同 generation 共享一把互斥锁 gate
-       ├─ 401 标 rejected 或快过期（< min(30s, ttl/2)）-> 在【脱离的 tokio::spawn(45s)】里刷新
+       ├─ 401/403 标 rejected（按 RFC 6750 严格解析 `Bearer` 方案）或快过期（< min(30s, ttl/2)）-> 在【受 `app.workers` 托管的 45s 刷新任务】里刷新
        └─ 若遇服务端轮换 refresh_token，哪怕外层 MCP 调用刚好超时取消，新令牌仍能稳稳写回库！
 ```
 
@@ -130,9 +130,9 @@ Exa 返回的第一条就是 SQLite 官方发布说明，模型据此答出 2025
      - 改描述、超时或启停不动授权；改静态 `headers` 只推进 `headers_ts`，**不动已有 OAuth 授权**；只有改 `transport`、`url` 或 `oauth` 配置才推进 `auth_config_ts`（连带重置 `headers_epoch_ts` 与 `oauth_epoch_ts`）并淘汰旧授权。
      - 远端同步走 `merge_mcp_server_wire`（`with_savepoint`）按纪元 HLC 原子合并，落盘与发请求前均双重校验 `auth_fingerprint` 一致，彻底防住换端点后错寄旧令牌。
 3. **跨取消中保住轮换令牌（`oauth/transport.rs`、`oauth/storage.rs`）**：很多 OAuth 服务启用了 Refresh Token Rotation（每次刷新都会作废旧 `refresh_token`）。若外层 MCP 调用刚好超时取消，新旧令牌就全毁了！
-   - 因此 `acquire_token` 拿到同世代 `gate` 锁后，把 `acquire_valid_token` 放进**独立的 `tokio::spawn`（设 45 秒超时）**里跑完并落盘，外层调用就算取消也不会弄丢新换回来的令牌；
+   - 因此 `acquire_token` 拿到同世代 `gate` 锁后，把 `acquire_valid_token` 放进**挂在 `app.workers`（`TaskTracker`）上的独立异步任务（设 45 秒超时）**里跑完并落盘——外层调用取消不会弄丢新换回来的令牌，进程优雅停机时也能等它收尾；
    - **纯令牌刷新或轮换只写 `mcp_oauth`**（共享服顺手推 `oauth_ts` 与 `sync_rev`），既不递增 `mcp_servers.revision`，也不驱逐连接池里好好的连接（`McpChange.evict_pool = false`）；只有关键配置或绑定变动才淘汰老槽位。
-4. **登出与远程撤销（`DELETE /oauth`、`oauth/revoke.rs`）**：点登出时，先等一把在途的 `gate` 刷新任务（最多 5 秒）并核对 `generation` 未切换，删光本地 `mcp_oauth` 行并踢掉相关连接，再并行按 RFC 7009 去同源端点撤销远端令牌。就算远端撤销失败，**绝不回滚本地已完成的登出清理**，直接返 `502 Bad Gateway` 提醒手动撤权。
+4. **登出与受 SSRF 保护的远程撤销（`DELETE /oauth`、`oauth/revoke.rs`）**：点登出时，先等一把在途的 `gate` 刷新任务（最多 5 秒）并核对 `generation` 未切换，删光本地 `mcp_oauth` 行并踢掉相关连接，再并行按 RFC 7009 通过 **`OAuthHttp::revoke_token`**（走与元数据/换令牌同一套 `MetadataResolver` SSRF 与 DNS 重绑定防火墙，并复用 `ClientAuth`）去同源端点撤销远端令牌。就算远端撤销失败，**绝不回滚本地已完成的登出清理**，直接返 `502 Bad Gateway` 提醒手动撤权。
 
 ---
 
@@ -146,7 +146,7 @@ Exa 返回的第一条就是 SQLite 官方发布说明，模型据此答出 2025
 2. **共享切回私有或删服的规范墓碑与清密（`true -> false` / `DELETE`）**：
    - 关闭同步拆成私有副本时，先在事务内确认 `pending_refresh IS NULL` 且抢到 `refresh_gate`（若有刷新在途直接返 `409 Conflict`，防单次轮换令牌被双花吊销），再克隆出全新的本地 `McpServerId`（`shared = 0`，只带走终态授权）；
    - 随后连同直接删除操作一样，通过 `tombstone_shared_mcp` 将旧共享 ID 的 `deleted` 推向单调 `1`、把 `config_json` 清空为 `{}` 并删掉原 `mcp_oauth`，让在线与重连同伴一并清密且永不复活（同步细节见 [第 8 篇](08-cluster-sync-and-execution.md)）。
-3. **无触发器合并与按需清池（`merge_mcp_server_wire`）**：远端回放时先用 `with_savepoint` 按 `EpochLwwAction` 收敛纪元时间戳与凭据，再根据 `Connections::apply_sync_change(McpChange)` 的精确标记决定清池粒度——仅关键变化才驱逐连接（`evict_pool = true`），且只在 `cancel_login = true` 时中断本机登录监听。
+3. **事务内按需合并与精准清池（`merge_mcp_server_wire`）**：远端回放时先用 `tx.savepoint` 按 `EpochLwwAction` 收敛纪元时间戳与凭据，再根据 `Connections::apply_sync_change(McpChange)` 的精确标记决定清池粒度——仅关键变化才驱逐连接（`evict_pool = true`），且只在 `cancel_login = true` 时中断本机登录监听。
 4. **跨节点 OAuth 刷新协调（[src/cluster/sync.rs](../src/cluster/sync.rs) `coordinate_mcp_oauth_refresh`）**：多台机子拿着同一份同步来的单次 `refresh_token`，若同时各自刷新必撞废。因此共享服准备刷新时，先选唯一协调者再单点核对，分四步完成：
    - **选协调者**：群发 `RpcReq::HasMcpServer` 问清谁在线持有该服务，按字典序挑出最小在线 `node_id` 作协调者（若就是自己则直接本地刷新）；
    - **挂本地 CAS 委派锁**：调用方拿到 `refresh_gate`，用 CAS（`WHERE pending_refresh IS ?` 且凭据指纹未变）把 `{ coordinator, fp, created_at }` 写进本地 `pending_refresh` 防并发重触发，再携最新 `caller_server`、`rejected_token_hash` 与 `hops_left = 2` 向协调者发 `RpcReq::OAuthRefresh`；

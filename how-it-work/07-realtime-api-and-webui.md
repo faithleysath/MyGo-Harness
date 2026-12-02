@@ -10,14 +10,14 @@
 
 ## 两级实时 SSE 流：围观再多也不堵门
 
-如果只推写进 SQLite 的成品 `item`，人要干等整段话说完才看得见；可要是把模型吐出的每个半截字符都塞进数据库，又会污染只增不删的账本。[src/events.rs](../src/events.rs) 和 [src/model.rs](../src/model.rs) 为此搭了一套**“两级广播 + 全局递增序号”**中心（`events::Hub`），既能实时跳字，又不把半成品记进账本。
+如果只推写进 SQLite 的成品 `item`，人要干等整段话说完才看得见；可要是把模型吐出的每个半截字符都塞进数据库，又会污染只增不删的账本。[src/events.rs](../src/events.rs) 和 [src/model.rs](../src/model.rs) 为此搭了一套由 **`events::Hub` 统一收口的广播中心**，既能实时跳字，又不把半成品记进账本。
 
-### 1. 全局流与单会话双通道
+### 1. 全局流与单会话统一通道
 
 - **全局流 `GET /events`（容量 256）**：连上先发 `ready`（`{}`），之后广播 `session.created` / `updated` / `status` / `deleted` 以及同步落库触发的 `catalog.updated` / `mcp.updated` 供侧边栏和设置页刷新；掉队者收到 `resync`。
-- **单会话流 `GET /sessions/{sid}/events`**：同时接两条广播通道：
-  - **持久通道（记账员拥有，容量 64）**：只在事务 `COMMIT` 后发送成品事件（`item.saved`、`session.status`、`session.updated`、`session.reset`、`attempt.retry`），零订阅者时经 `Notice::publish_serializable` 直接短路连 JSON 都不拼，有订阅者时一份 `Arc<str>` 全员共享引用；慢窗口积压满 64 条立刻发携带最新 `view` 的 `resync` 让前端自己补课，绝不回头等它。
-  - **临时草稿通道（`Hub` 拥有，容量 256）**：上游吐字经过 `DeltaBatcher`（满 **30 毫秒** 或 **256 字节**打包一次）发 `item.started`、`item.delta`、`stream.clear`。内存里另留一份每字段封顶 **256 KiB** 的 `ActiveDraft` 影子草稿——刷新页面或半路点进来时，紧跟着 `ready` 就收到 **`stream.snapshot`** 立刻把半截话续上。
+- **单会话流 `GET /sessions/{sid}/events`（容量 256，统一收进 `Hub`）**：每个活跃会话只维护**一条统一广播通道**和单调递增的会话内序号 `next_seq`（空闲且无草稿时由 `remove_idle_stream` 立刻回收槽位）：
+  - **成品事件**：记账员只在事务 `COMMIT` 真正落盘之后，经 `Hub` 推入同一条通道（`item.saved`、`session.status`、`session.updated`、`session.reset`、`attempt.retry`），零订阅者直接短路连 JSON 都不拼，有订阅者时一份 `Arc<str>` 全员共享引用；
+  - **临时草稿事件**：上游吐字经过 `DeltaBatcher`（满 **30 毫秒** 或 **256 字节**打包一次）同进这条通道发出 `item.started`、`item.delta`、`stream.clear`。内存里另留一份每字段封顶 **256 KiB** 的 `ActiveDraft` 影子草稿——刷新页面或半路点进来时，紧跟着 `ready` 就收到 **`stream.snapshot`** 立刻把半截话续上。
 
 ### 2. 防串页视图令牌 `X-History-View` 与分支同步
 
@@ -30,29 +30,29 @@
 - 浏览器连上**非执行节点**的 `GET /sessions/{sid}/events` 时，协程接上 `PresenceState::watch_remote_runner(sid)` 自动走 `SubscribeSessionEvents` 中继（最多 **64 路**并发许可；连纯单机未组群前提前打开的连接，也会监听 `subscribe_cluster_active()` 在入群后无缝切入中继而不重复吐快照）。
 - 出口处维护容量 **256 条**的 **`SeenSavedItems`** 去重窗口（防同条记录既走中继又走同步落库被吐两遍）；远端断开时自动补发携带当前 `view` 的 `resync`，标签页关闭则由 `ActiveRelay::drop` 级联释放远端流。
 
-### 4. 怎么保证“碎片不跑到成品后面”？——全局 `NEXT_SEQ`
+### 4. 单通道顺序保证与取消安全的掉队补救
 
-两股通道各自并发，为了防成品 `item.saved` 上屏后又冒出迟到的 `item.delta`，全进程共享一枚原子序号 **`NEXT_SEQ`**（[src/events.rs](../src/events.rs)）：
-1. 任一事件进槽前先领一个唯一 `seq`；连入 SSE 记下此刻快照覆盖水位 `min_seq`，更老的碎片直接丢弃；
-2. 推送协程每吐一条持久事件 `d`，先调 `take_older_deltas` 把临时通道里所有 `seq < d.seq` 的碎片排干再吐 `d`；
-3. **两处掉队补救**：持久通道掉队则清手里草稿、发带当前 `view` 的 `resync` 并在需要时补发最新 `stream.snapshot` / `stream.clear`；临时通道掉队先排完持久队列，再重拍快照推进 `min_seq` 并补发快照/清盘事件，一字不缺也不重复。
+因为成品与草稿都走同一把锁、同一条 `broadcast` 通道按 `SessionStream.next_seq` 严序入队，彻底消除了双通道之间的乱序重排复杂度：
+1. 订阅瞬间在锁内同时拿到 `rx`、当前 `ActiveDraft` 快照以及覆盖水位 `min_seq`，任何 `seq < min_seq` 的旧消息直接跳过；
+2. 慢窗口积压超 256 条触发 `RecvError::Lagged` 时，`SessionEventStream::next_inner` 同步调用 `hub.lag_recovery(sid)`（**在 `recv()` 返回后不跨越任何 `.await`**，保证 `tokio::select!` 取消安全，绝不丢 `resync`）：立即推进 `min_seq`、清空残余队列、把最新 `stream.snapshot` 或 `stream.clear` 排在 `resync` 之后，并顺手用 `try_recv` 排干通道里已被补课覆盖的旧帧，替环形缓冲区腾满余量。
 
 ---
 
 ## HTTP API 全景、三条路由面与内置 OpenAPI 文档
 
-整套系统共暴露 **37 条路径、53 个操作**，完整 OpenAPI `3.1.0` 契约包含 **56 个 Schema** 与 **19 组复用错误响应（`#/components/responses`）**（单行压缩 JSON 约 **70.4 KiB / 72,047 字节**），在编译期嵌进 [src/openapi.json](../src/openapi.json)。会话对象携带 `runner_node_id`、`active_head` 与 `branches`（`BranchHead[]`）；`/history`、`/context` 与 `/events` 统一通过 `X-History-View` 与 `?view=` 校验视图连续性（失配即返 `409 Conflict`）。
+整套系统共暴露 **40 条路径、57 个操作**，完整 OpenAPI `3.1.0` 契约包含 **63 个 Schema** 与 **19 组复用错误响应（`#/components/responses`）**（单行压缩 JSON 约 **77.3 KiB / 79,164 字节**），在编译期嵌进 [src/openapi.json](../src/openapi.json)。会话对象携带 `runner_node_id`、`active_head` 与 `branches`（`BranchHead[]`）；`/history`、`/context` 与 `/events` 统一通过 `X-History-View` 与 `?view=` 校验视图连续性（失配即返 `409 Conflict`）。
 
 | 模块 | 路由一览 | 核心职责 |
 | :--- | :--- | :--- |
-| **供应商与模型**（12） | `GET/POST /providers`，`GET/PATCH/DELETE /providers/{id}`，`POST .../restore`<br>`GET/POST /models`，`GET/PATCH/DELETE /models/{id}`，`POST .../restore` | 维护多上游地址/密钥（脱敏）、模态/档位/价目表及软归档恢复 |
+| **供应商、模型与目录**（14） | `GET/POST /providers`，`GET/PATCH/DELETE /providers/{id}`，`POST .../restore`，`GET .../remote-models`<br>`GET/POST /models`，`GET/PATCH/DELETE /models/{id}`，`POST .../restore`，`GET /catalog/presets` | 维护多上游地址/密钥（脱敏）、远端模型发现、`models.dev` 预设目录、模态/档位/价目表及软归档恢复 |
 | **会话与账本**（9） | `GET/POST /sessions`，`GET/PATCH/DELETE /sessions/{sid}`<br>`POST /sessions/{sid}/fork`，`DELETE /sessions/{sid}/branches/{head_id}`<br>`GET /sessions/{sid}/history`，`GET /sessions/{sid}/context` | 管理会话生命周期、免切换直接 Fork 独立新会话（支持指定冲突分支或历史消息）、全群剪除并发冲突分支、DAG 分支切换与基于快照 + `view` 的流式分页 |
 | **排队消息**（3） | `GET/POST /sessions/{sid}/messages`，`DELETE /sessions/{sid}/messages/{mid}` | 投信（`Idempotency-Key` 幂等）、查排队、撤回未进上下文输入 |
-| **运行、流与任务**（7） | `GET /events`，`GET /sessions/{sid}/events`<br>`PUT/DELETE /sessions/{sid}/run`<br>`GET .../tasks`，`GET/DELETE .../tasks/{tid}` | 点火（可传 `{ "node" }` 指定直连同伴，离线返 `503`、群内已占用返 `409`、完全断网本机直接跑）/软硬暂停（`?mode=soft\|hard`）、订阅两级 SSE、查活跃任务列表（默认轻量摘要，`?include_output=true` 附带实时尾部）及查停单个任务 |
+| **运行、流与任务**（7） | `GET /events`，`GET /sessions/{sid}/events`<br>`PUT/DELETE /sessions/{sid}/run`<br>`GET .../tasks`，`GET/DELETE .../tasks/{tid}` | 点火（可传 `{ "node" }` 指定直连同伴，离线返 `503`、群内已占用返 `409`、完全断网本机直接跑）/软硬暂停（`?mode=soft\|hard`）、订阅实时 SSE、查活跃任务列表（默认轻量摘要，`?include_output=true` 附带实时尾部）及查停单个任务 |
 | **媒体附件**（2） | `POST /attachments`，`GET /attachments/{id}` | 上传不超过 50 MiB 多模态原文件（限流返 `429`）与跨节点分块流式下载 |
-| **调用与计费**（3） | `GET /calls`，`GET /calls/summary`，`GET /calls/{id}` | 查询每轮上游调用明细、token、最新上下文长度与 `cost_nano_usd` 费用 |
+| **调用与计费**（3） | `GET /calls`（支持 `?ids=...` 最多 200 条批量查），`GET /calls/summary`，`GET /calls/{id}` | 查询每轮上游调用明细（含批量按 ID 查消除 N+1）、token、最新上下文长度与 `cost_nano_usd` 费用 |
 | **MCP 与 OAuth**（10） | `GET/POST /mcp/servers`，`GET/PATCH/DELETE /mcp/servers/{id}`，`POST .../test`<br>`GET/DELETE .../oauth`，`POST .../oauth/login`，`POST .../oauth/callback` | 注册传输与 `shared` 开关、并发 4 体检探测、启动/手动/撤销 OAuth 2.1 |
 | **集群与同步**（7） | `GET /cluster`，`PATCH /cluster/self`，`POST /cluster/invite`，`POST /cluster/join`<br>`POST /cluster/leave`，`DELETE /cluster/peers/{node_id}`，`POST /cluster/sync` | 查集群、改节点名称/描述、经 `mygo/join/1` 准入加入、原地轮换密钥安全退群（保留本地数据）、删同伴与触发同步 |
+| **本机更新设置**（2） | `GET/PUT /settings/release` | 读写本节点发布通道（`stable` / `prerelease`）与更新源（不上网同步） |
 
 ### 三条不同的路由出口（[src/main.rs](../src/main.rs)、[src/api.rs](../src/api.rs)）
 
@@ -72,29 +72,32 @@
 
 ### 1. 构建、压缩与强 ETag 嵌入（`web/build.mjs` & `src/webui.rs`）
 
-执行 `bun run build` 先跑 `tsc --noEmit` 全量类型检查，随后输出三份静态资源编译期通过 `include_bytes!` 焊进二进制：
-- `bun` 打包 + `gzip -9` → **`src/webui/app.js.gz`（约 46.3 KiB / 47,449 字节）**；
-- 状态机压缩 CSS + gzip → **`src/webui/app.css.gz`（约 6.8 KiB / 6,937 字节）**；
-- 内联无闪屏主题探测脚本 → **`src/webui/index.html`（898 字节）**。
+执行 `bun run build` 先跑 `tsc --noEmit` 全量类型检查，随后输出三份静态资源编译期通过 `include_bytes!` 焊进二进制（`src/webui/` 为构建产物不纳入 Git）：
+- `bun` 打包 + 确定性 `gzip -9` → **`src/webui/app.js.gz`（约 63.5 KiB / 65,035 字节）**；
+- 状态机压缩 CSS + gzip → **`src/webui/app.css.gz`（约 8.9 KiB / 9,120 字节）**；
+- 内联无闪屏主题探测脚本 → **`src/webui/index.html`（1,034 字节）**。
 
-服务端对静态资源按 64 位 FNV-1a 算出强 ETag（命中 `If-None-Match` 直接回 `304`），`.js` / `.css` 直接附带 `Content-Encoding: gzip` + `Vary: Accept-Encoding` 输出。
+服务端在编译期用 `const fn fnv1a_64` 计算资源摘要并通过 `OnceLock` 缓存强 ETag（命中 `If-None-Match` 直接回 `304`），`.js` / `.css` 直接附带 `Content-Encoding: gzip` 输出。
 
-### 2. 鉴权门禁与手写 `fetch` SSE 客户端（`web/src/api.ts`、`web/src/main.tsx`）
+### 2. 鉴权门禁、手写 SSE 与引用计数媒体缓存（`web/src/api.ts`、`web/src/appStore.ts`）
 
 - **一次性 URL Token 与免密自动绕过**：打开网页先检查 `#token=...` 并存入 `localStorage.mygo_token`（立刻 `history.replaceState` 抹掉 URL 痕迹），再探一下 `GET /cluster`——若通过 Unix Socket 打开空 Token 直接返回 `200` 就跳过登录框，返回 `401` 则弹 `TokenGate`。
-- **手写 SSE & 缩略图缓存**：浏览器原生 `EventSource` 不允许加 `Authorization` 请求头，所以前端用 `fetch` 逐行解码 `ReadableStream`（支持 `500ms -> 8s` 指数退避重连）；附件缩略图进 48 项 LRU 缓存并自动调用 `URL.revokeObjectURL` 释放。
+- **手写 SSE & 引用计数媒体缓存**：浏览器原生 `EventSource` 不允许加 `Authorization` 请求头，所以前端用 `fetch` 逐行解码 `ReadableStream`（支持 `500ms -> 8s` 指数退避重连）；附件媒体经 `acquireMediaUrl` / `release` 进入 48 项引用计数 LRU 缓存（并发去重，已挂载中的 `<img>`/`<audio>`/`<video>` 及 `Lightbox` 即使被 LRU 淘汰也绝不提前 `URL.revokeObjectURL`，直到最后一个引用卸载才释放，并在 `onError` 时自动失效重拉一次）。
 
-### 3. 前端状态同步的四大防错机关（`web/src/state.ts`）
+### 3. 前端状态收口与四大防错机关（`web/src/appStore.ts`、`web/src/state.ts`）
+
+应用级状态、SSE 订阅、侧边数据刷新与批量用量查询全部收口在零依赖外部 store [web/src/appStore.ts](../web/src/appStore.ts)（消除 `main.tsx` 的影子 `useRef` 并让传给子组件的回调引用保持稳定），配合 [web/src/state.ts](../web/src/state.ts) 守住四道防线：
 
 | 机关 | 它只管哪件事、省掉会出什么乱子 |
 | :--- | :--- |
 | **1. 全局快照与增量缓冲**<br>（`activeBuffer` + `latestSeq`） | 拉 `GET /sessions` 半路时收到 SSE 或刚做完的本地改动，先记进缓冲并在全量回来后重放叠加；省掉它，列表刷新瞬间会把刚建好的会话或新标题抹回旧值。 |
 | **2. 单会话版本与墓碑集**<br>（`baseVersion` + `deletedIds`） | `PATCH /sessions/{sid}` 返回前若版本已被 SSE 推高或会话已入 `deletedIds`，严禁回包覆盖或复活已删会话；冲突时退避 `1s..8s` 重拉单会话权威状态（`404` 转删除）。 |
-| **3. 首屏游标、视图校验与重拉**<br>（`knownView` + `gapOpen` + `onReset`） | 进会话先拉 `?tail=true&limit=50` 记下 `syncedThroughId` 与 **`knownView`**；翻老历史和补缺口均附带 `?view=${knownView}` 与 `AbortController`。连上期间开 `gapOpen` 锁游标先渲染新 `item.saved`，补齐缺口再推进。只要遇到 `ready`/`resync` 视图失配、`409`、`session.reset` 或本机切分支，`onReset()` 立即取消在途分页、递增 `resetGen`、清游标重拉最新一页并整表替换（用量仅按屏幕 `llm_call_id` 合并拉取）。 |
-| **4. 草稿防幽灵重现**<br>（`closedCalls` / `closedItems`） | 某项一旦 `item.saved` 或收到 `stream.clear` / `attempt.retry`，立刻清理草稿并封禁不晚于该单调 `CallId` 的旧碎片（重连 `stream.snapshot` 同样过滤），防止同一句话闪回屏幕两次。 |
+| **3. 首屏游标、视图校验与批量用量**<br>（`knownView` + `gapOpen` + `GET /calls?ids=...`） | 进会话先拉 `?tail=true&limit=50` 记下 `syncedThroughId` 与 **`knownView`**；翻老历史和补缺口均附带 `?view=${knownView}` 与 `AbortController`。连上期间开 `gapOpen` 锁游标先渲染新 `item.saved`，补齐缺口再推进。只要遇到 `ready`/`resync` 视图失配、`409`、`session.reset` 或本机切分支，`onReset()` 立即取消在途分页、递增 `resetGen`、清游标重拉最新一页并整表替换；屏幕内所有 `assistant_message` 的 `llm_call_id` 合并为单次 `GET /calls?session_id=...&ids=...` 批量拉取，彻底消除 N+1 瀑布请求。 |
+| **4. 精确 ID 草稿防幽灵重现**<br>（有界 `closedCalls` / `closedItems`） | 某项一旦 `item.saved` 或收到 `stream.clear` / `attempt.retry`，立刻清理匹配的草稿并按精确 `CallId` 记入有界集合（不做跨节点时间戳/ULID 大小比较，避免跨节点时钟偏差误吞新调用的实时 delta）。 |
 
-### 4. 四块界面功能速览
+### 4. 四块界面功能与热路径优化速览
 
+- **热路径渲染优化**：`useI18n()` 按 `locale` 复用静态函数引用（流式吐字不再触发全树 `useMemo` 失效）；`Markdown`、`HighlightedCode` 与 `Timeline` 历史条目列表按引用缓存，流式阶段只 diff 尾部草稿；`ToolCard`、`EventCard`、`ReasoningBlock` 与 `InspectorRow` 折叠态延迟挂载内容与语法高亮（字节大小按对象 `WeakMap` 缓存）。
 - **侧边栏（`Sidebar.tsx`）**：按 `updated_at` 倒序排列并带实时状态圆点；运行中、暂停中或带有 `runner_node_id` 占用的会话禁止删除（删除需 3 秒二次确认）；窄屏自动收起，底部常驻 `Models` / `MCP` / `Cluster` / `Usage` 导航。
 - **时间线（`Timeline.tsx`、`markdown.tsx`）**：每条已入上下文的用户消息与助手回复旁均可一键「从此处 Fork 为新会话」；撤回消息自动折叠并给原消息画删除线；成对工具卡片语法高亮 `codemode` 脚本并展示返回媒体；自研零依赖 JSX Markdown 解析器（**无 `dangerouslySetInnerHTML`**，单趟线性扫描配对括号与 `new URL` 校验放行 `http/https/mailto`，屏蔽外链图片防跟踪像素）。
 - **输入栏与顶栏（`Composer.tsx`、`main.tsx`）**：
@@ -102,8 +105,8 @@
   - 多节点时右下角出现**执行节点选择器**（可指定在线节点跑下一轮）；
   - 运行中支持 **`Pause`**（软暂停） / **`Stop`**（硬暂停）、上方折叠任务栏默认每 2 秒仅拉取轻量任务摘要（`?include_output=false`），展开 `Inspect` 查看详情时再按需请求 `?include_output=true` 实时终端尾部并支持 `Kill`；
   - 顶栏集成 `Chat` / `Trace` / `Context` 三视图、多分支 **`Branches` 管理浮层**（每条分支直接提供切换、运行中免切换 Fork、二次确认删除非激活冲突分支）、右上角一键整会话 Fork 按钮、`@runner` 徽标、标题编辑、模型/推理档位切换以及调用/缓存命中率/费用/上下文占比环。
-- **设置弹窗（`Settings.tsx`）**：`Models`（供应商与模型管理，含密钥编辑与价目 JSON）、`MCP`（含 `shared` 全集群同步开关与告警、OAuth 弹窗登录与跨机手动粘贴 `Submit Callback`）、`Cluster`（本机改名与描述、生成邀请码/加入、带确认 `Force Switch Cluster` 换群与 `Leave Cluster` / `Rotate Secret` 安全退群、一键同步与成员管理）、`Usage` 与 `General`（深浅主题、`/docs`、登出）。
+- **设置弹窗（`Settings.tsx` + `web/src/settings/*`）**：轻量弹窗壳稳定监听 `Escape`，按页签拆分为 5 个独立模块——`ModelsTab`（供应商/模型管理、远端与 `models.dev` 导入、轻量结构校验的 `PricingEditor`，权威校验交由 `src/pricing.rs`）、`McpTab`（内聚 MCP 表单逻辑、全集群 `shared` 开关、全部 4 种 OAuth 状态译文与 `Promise.allSettled` 容错、弹窗登录与跨机手动粘贴 `Submit Callback`）、`ClusterTab`（节点改名与描述、邀请码/加入、带确认 `Force Switch Cluster` 换群与 `Leave Cluster` / `Rotate Secret` 安全退群、一键同步与成员管理）、`UsageTab` 与 `GeneralTab`（本机更新通道/源设置、语言与明暗主题、`/docs`、登出）。
 
 ---
 
-**上一篇**：[06 · 外部工具扩展：MCP 协议、双传输与 OAuth 2.1](06-mcp-and-oauth.md) · **返回目录**：[总览](README.md) · **下一篇**：[08 · 私有集群：无冲突同步与连通图 Gossip 协作](08-cluster-sync-and-execution.md)
+**上一篇**：[06 · 外部工具扩展：MCP 协议、双传输与 OAuth 2.1](06-mcp-and-oauth.md) · **返回目录**：[总览](README.md) · **下一篇**：[08 · 私有集群：无冲突同步与 1-hop 直连协作](08-cluster-sync-and-execution.md)

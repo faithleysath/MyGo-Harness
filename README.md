@@ -50,12 +50,12 @@ mygo daemon --foreground  # foreground mode, logs to stderr
 
 ### Highlights
 
-- **Single Binary & Tiny Footprint**: Pure Rust (`1.100.0`, edition 2024) with a ~60 KB gzipped Preact WebUI, interactive Scalar OpenAPI docs, and an append-only SQLite ledger with batched single-writer commits and branching context DAGs.
+- **Single Binary & Tiny Footprint**: Pure Rust (`1.100.0`, edition 2024) with a ~65 KB gzipped Preact WebUI, interactive Scalar OpenAPI docs, and an append-only SQLite ledger with batched single-writer commits and branching context DAGs.
 - **Minimal 2-Tool `codemode` Sandbox**: Exposes only `codemode` and `codemode_wait` to the model. Inside QuickJS (`rquickjs`), scripts compose `fs`, `http`, `proc.exec`, `mcp`, and `mygo.request` across nodes—including direct cross-node streaming—and return only distilled results.
 - **Zero-Config Private P2P Cluster**: Peer nodes join via invite codes over `iroh` QUIC (`mygo/{cluster,exec,cap,join}/1`), converge conflict-free with semilattice CRDTs, and separate control from execution without a master node or quorum.
 - **Multi-Protocol Models & Visual Pricing**: Native **OpenAI Responses**, **OpenAI Chat Completions**, and **Anthropic Messages** support; online provider presets and pricing via [`models.dev`](https://models.dev/), one-click remote `/models` discovery, visual PriceBook editing, and exact integer nano-USD billing.
 - **MCP & OAuth 2.1**: Supports both `stdio` and `streamable-http` MCP servers with OAuth 2.1, scoped per-node or shared across the cluster.
-- **Unified Cross-Platform CLI**: Consistent `daemon`, `install`, `uninstall`, `service`, and `update` commands across macOS, Linux, and Windows (`--system`, `--channel stable|prerelease`, `--source`).
+- **Unified Cross-Platform CLI**: Consistent `daemon`, `install`, `uninstall`, `service`, and `update` commands across macOS, Linux, and Windows (`--system` on Linux/macOS, `--channel stable|prerelease`, `--source`).
 
 ### Architecture & Documentation
 

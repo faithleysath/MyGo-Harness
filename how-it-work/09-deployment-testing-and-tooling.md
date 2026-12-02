@@ -32,41 +32,47 @@
 
 ---
 
-## 原子安装与原生系统服务托管
+## 原子安装、原生服务托管与在线自更新
 
-在 macOS 和 Linux 上（Windows 目前不支持，调相关子命令会直接明确报错退出码 `2`），`mygo` 内置了完整的可执行文件安装与系统服务托管命令（`src/install.rs`、`src/service/*`）：
+在 macOS、Linux 与 Windows 上，`mygo` 内置了一套统一的 CLI（经 `CliArgs` 统一解析）覆盖 `install`、`uninstall`、`service` 与 `update`（`src/install/*`、`src/service/*`、`src/update/*`、`src/launcher.rs`）：
 
 ### 1. 原子装卸（`mygo install` / `mygo uninstall`）
 
-- **用户级 vs 系统级**：默认用户级装进 `$HOME/.local/bin/mygo`，加 `--system` 装进 `/usr/local/bin/mygo`。程序带防呆权限检查：用户级禁止套着 `sudo` 误跑，系统级要求必须 root；如果已经是同一份文件（比对 `(dev, ino)`）就直接跳过，否则给出是否需加 `PATH` 或重启服务的提示。
-- **原子替换正在运行的二进制**：哪怕旧版 `mygo` 正在后台跑，升级时也直接同目录创建 `.mygo.install.<pid>.<n>.tmp` 临时文件写入、`chmod 0o755`、`sync_all` 刷盘，再用 `rename` 原子替换目标路径（Linux/Unix 下旧进程继续用原 inode 跑直到下次重启，新进程立刻吃到新版）。
-- **卸载先停服**：跑 `mygo uninstall` 会先停掉并注销对应的系统服务，再删除可执行文件（**始终保留数据库和日志文件**，不误删用户数据）。
+- **用户级 vs 系统级**：
+  - **macOS / Linux**：默认用户级装进 `$HOME/.local/bin/mygo`，加 **`--system`** 装进 `/usr/local/bin/mygo`。程序带防呆权限检查：用户级禁止套着 `sudo` 误跑，系统级要求必须 root；如果已经是同一份文件（比对 `(dev, ino)`）就直接跳过，否则给出是否需加 `PATH` 或重启服务的提示。
+  - **Windows（仅用户级，不设 `--system`）**：安装到 `%LOCALAPPDATA%\MyGo Harness\bin\mygo.exe`，维护用户 `PATH` 与开始菜单快捷方式；**`mygo install` 与 `mygo service install` 职责解耦**，不会把安装二进制与注册开机自启硬绑在一起。
+- **原子替换正在运行的二进制**：Unix 下同目录创建 `.mygo.install.<pid>.<n>.tmp` 写入、`chmod 0o755`、`sync_all` 刷盘后 `rename` 原子替换；Windows 利用 POSIX delete semantics 与文件句柄共享安全替换在跑的 `mygo.exe`。
+- **卸载先停服，服务注销不误删程序**：`mygo service uninstall` 只停服并注销系统托管/自启，**不会删除 `mygo` 可执行文件**；只有 `mygo uninstall` 才会停服注销后一并删除二进制（两者**始终保留数据库和日志文件**，绝不误删用户数据）。
 
-### 2. macOS `launchd` 与 Linux `systemd` 对照（`mygo service <action>`）
+### 2. macOS `launchd`、Linux `systemd` 与 Windows 托盘/自启对照（`mygo service <action>`）
 
-支持 `install`、`start`、`stop`、`restart`、`status`、`logs [-f] [-n COUNT]`、`uninstall`。其中 `status` 和 `logs` 允许普通用户直接查询 `--system` 服务（碰到权限不足时会主动提示加上 `sudo`）；当服务处于运行态时，`status` 会拿着服务管理器给出的 PID 通过对应私有 Unix Socket 查询 `/_runtime`（刚启动绑定中最多每 50ms 重试一次、共 10 次），核对 PID 一致后实时打印当前 `Listen` 地址端口和 Bearer `Token`（不把 Token 写入磁盘；若普通用户无权连系统级 `0600` socket 则提示加 `sudo`）：
+支持 `install`、`start`、`stop`、`restart`、`status`、`logs [-f] [-n COUNT]`、`uninstall`。Unix 下 `status` 和 `logs` 允许普通用户直接查询 `--system` 服务（碰到权限不足时会主动提示加上 `sudo`）；当服务处于运行态时，`status` 通过私有本地控制通道（Unix 为 `0600` Unix Socket 的 `/_runtime`，Windows 为带当前用户 SID ACL 保护、并挂入 `app.workers` 随 `app.stopping` 优雅停机的命名管道）核对 PID 后实时打印当前 `Listen` 地址端口和 Bearer `Token`（不把 Token 写入磁盘）：
 
-| 对比项 | macOS (`launchd`) | Linux (`systemd`) |
-| :--- | :--- | :--- |
-| **注册方式** | 用户：`~/Library/LaunchAgents/io.mygo.daemon.plist`<br>系统：`/Library/LaunchDaemons/io.mygo.daemon.plist` | 用户：`${XDG_CONFIG_HOME:-~/.config}/systemd/user/mygo.service`<br>系统：`/etc/systemd/system/mygo.service` |
-| **工作/数据目录**（`0700`） | 用户：`~/Library/Application Support/mygo`<br>系统：`/Library/Application Support/mygo` | 用户：`${XDG_DATA_HOME:-~/.local/share}/mygo`<br>系统：`/var/lib/mygo` |
-| **可预测 Unix Socket** | 用户：数据目录 `/mygo.sock`<br>系统：`/var/run/mygo.sock` | 运行时目录 `%t/mygo/mygo.sock`（`RuntimeDirectory=mygo`, `0700`） |
-| **日志去向** | `~/Library/Logs/mygo/mygo.log` 或 `/var/log/mygo/mygo.log`（`0600`），`logs` 调 `/usr/bin/tail` | `journald`，`logs` 调 `journalctl [--user] -u mygo.service` |
-| **拉起与保活** | `mygo daemon --foreground --unix-socket ...`<br>`KeepAlive: SuccessfulExit=false`（非零崩溃才重启）<br>`ExitTimeOut: 20s` | `mygo daemon --foreground --unix-socket ...`<br>`Restart=on-failure`, `RestartSec=3`, `UMask=0077`<br>`TimeoutStopSec=15` |
-| **特有细节** | `bootout` 后每 **100ms** 轮询等待最多 **20 秒**彻底卸干净；PLIST 对 XML 控制字符严格拦截转义 | 安装前先用 `systemctl show` 预检管理器可用；用户级安装若未开启 `Linger` 会提示 `sudo loginctl enable-linger` |
+| 对比项 | macOS (`launchd`) | Linux (`systemd`) | Windows（纯用户态） |
+| :--- | :--- | :--- | :--- |
+| **注册方式** | 用户：`~/Library/LaunchAgents/io.mygo.daemon.plist`<br>系统：`/Library/LaunchDaemons/io.mygo.daemon.plist` | 用户：`${XDG_CONFIG_HOME:-~/.config}/systemd/user/mygo.service`<br>系统：`/etc/systemd/system/mygo.service` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 直接登记 `mygo.exe`（无 `.vbs`/`wscript.exe` 包装脚本） |
+| **工作/数据目录** | 用户：`~/Library/Application Support/mygo`（`0700`）<br>系统：`/Library/Application Support/mygo` | 用户：`${XDG_DATA_HOME:-~/.local/share}/mygo`（`0700`）<br>系统：`/var/lib/mygo` | `%LOCALAPPDATA%\MyGo Harness` |
+| **本地控制通道** | 用户：数据目录 `/mygo.sock`<br>系统：`/var/run/mygo.sock` | 运行时目录 `%t/mygo/mygo.sock`（`RuntimeDirectory=mygo`, `0700`） | 用户 SID 隔离的私有 Named Pipe（挂入 `app.workers` 统一托管） |
+| **日志去向** | `~/Library/Logs/mygo/mygo.log` 或 `/var/log/mygo/mygo.log`（`0600`），`logs` 调 `/usr/bin/tail` | `journald`，`logs` 调 `journalctl [--user] -u mygo.service` | `%LOCALAPPDATA%\MyGo Harness\mygo.log` |
+| **拉起与保活** | `mygo daemon --foreground --unix-socket ...`<br>`KeepAlive: SuccessfulExit=false`<br>`ExitTimeOut: 20s` | `mygo daemon --foreground --unix-socket ...`<br>`Restart=on-failure`, `RestartSec=3`, `UMask=0077`<br>`TimeoutStopSec=15` | `CREATE_NO_WINDOW` 后台拉起；双击可执行文件另带原生系统托盘启动器（[src/launcher.rs](../src/launcher.rs)） |
+| **特有细节** | `bootout` 后每 **100ms** 轮询等待最多 **20 秒**彻底卸干净；PLIST 对 XML 控制字符严格拦截转义 | 安装前先用 `systemctl show` 预检管理器可用；用户级安装若未开启 `Linger` 会提示 `sudo loginctl enable-linger` | 自更新自动重启时携带 `MYGO_LAUNCHER_RESTART=1` 跳过阻断式 `MessageBoxW` 弹窗，静默完成切换 |
 
-安装服务时，如果目标位置还没装可执行文件，会用 `RenameFlags::NOREPLACE` 自动把当前二进制安全补装过去；若目标处已经躺着另一份不同版本的二进制，则会打一行警告保留原地不动，由你决定是否显式覆盖。另外需要留意：虽然临时文件写失败会自动清理，但一旦 plist/unit 文件已经成功写入磁盘而后面 `launchctl`/`systemctl` 启用失败，程序**不会自动删除已写好的配置和数据目录**，方便你排查现场。
+安装服务时，如果目标位置还没装可执行文件，Unix 会用 `RenameFlags::NOREPLACE` 自动把当前二进制安全补装过去；若目标处已经躺着另一份不同版本的二进制，则会打一行警告保留原地不动，由你决定是否显式覆盖。另外需要留意：虽然临时文件写失败会自动清理，但一旦 plist/unit 文件已经成功写入磁盘而后面 `launchctl`/`systemctl` 启用失败，程序**不会自动删除已写好的配置和数据目录**，方便你排查现场。
+
+### 3. 自更新 `mygo update`（`src/update.rs`、`src/update/release.rs`）
+
+执行 `mygo update` 时，程序直接以只读方式打开本机 SQLite 读取 `release_channel`（`stable` / `prerelease`）与 `release_source`（无需经 HTTP 回环向运行中的 daemon 绕一圈，命令行 `--channel`/`--source` 与环境变量优先级更高），通过懒初始化复用的 HTTP 客户端拉取发布清单、校验 `BLAKE3SUMS` 哈希后原子替换并按需重启服务。
 
 ---
 
 ## 版本元数据与极限瘦身发布
 
-- **版本自动烙印（[build.rs](../build.rs)）**：默认直接读当前 Git 提交时间戳（按 Howard Hinnant 算法转为 UTC `YYYYMMDD`）、7 位短 SHA 和工作区脏标记，拼成 `0.1.0+YYYYMMDD.<sha7>[.dirty]` 写进 `MYGO_VERSION`（也支持用 `MYGO_BUILD` 环境变量显式指定或置空覆盖）；在 release 构建下还会调 `bun` 运行 [tools/minify-codemode.mjs](../tools/minify-codemode.mjs) 压缩内嵌的 `bootstrap.js`、`decoder.js` 与 `webapi.js` 三个沙箱脚本后再写进 `OUT_DIR`（找不到 `bun` 时回退原文件并给编译警告）。在 Windows 下则跳过内嵌 C 编译，直接动态链接系统自带的 `winsqlite3.dll`（32 位 x86 因 stdcall 调用约定回退到 `sqlite3`）。
-- **极限体积瘦身**：[Cargo.toml](../Cargo.toml) 的 `[profile.release]` 打开了 `opt-level = "z"`、`lto = "fat"`、`panic = "abort"`、`codegen-units = 1`、`strip = "symbols"`，并关闭不必要的 crate 默认特性（如禁用 `tempfile` 默认特性以支撑有界附件流式临时文件）与 `rquickjs` 断言，同时给 `tracing` 启用 `release_max_level_info` 裁掉发布版调试日志分支。负责 P2P 组网与校验的 `iroh` 与 `blake3` 也做了极简裁剪（`iroh` 仅保留 `tls-ring` 与 `portmapper` 最小特性），当前 release 二进制仍维持在约 `6.4 MiB`。发布脚本 [tools/release.py](../tools/release.py)（通过 `mise run release` 调用）在 macOS/Linux 上进一步注入 `-C force-unwind-tables=no` 剥除异常展开表，随后用 `upx --best` 极限压缩（macOS 加 `--force-macos`）并跑 `upx -t` 校验，按平台输出三套发布包到 `target/<target>/release/dist/`：
+- **版本自动烙印与内嵌构建（[build.rs](../build.rs)、[src/webui.rs](../src/webui.rs)）**：默认直接读当前 Git 提交时间戳（按 Howard Hinnant 算法转为 UTC `YYYYMMDD`）、7 位短 SHA 和工作区脏标记，拼成 `0.1.0+YYYYMMDD.<sha7>[.dirty]` 写进 `MYGO_VERSION`（也支持用 `MYGO_BUILD` 环境变量显式指定或置空覆盖）；`ensure_webui()` 递归监听 `web/src` 全部源码并按需调用 `bun run build`（[src/webui.rs](../src/webui.rs) 在编译期以 `const fn fnv1a_64` 算出资源摘要并用 `OnceLock` 缓存强 ETag）；在 release 构建下还会调 `bun` 运行 [scripts/minify-codemode.mjs](../scripts/minify-codemode.mjs) 压缩内嵌的 `bootstrap.js`、`decoder.js` 与 `webapi.js` 三个沙箱脚本后再写进 `OUT_DIR`（找不到 `bun` 时回退原文件并给编译警告）。在 Windows 下则跳过内嵌 C 编译，直接动态链接系统自带的 `winsqlite3.dll`（32 位 x86 因 stdcall 调用约定回退到 `sqlite3`）。
+- **极限体积瘦身**：[Cargo.toml](../Cargo.toml) 的 `[profile.release]` 打开了 `opt-level = "z"`、`lto = "fat"`、`panic = "abort"`、`codegen-units = 1`、`strip = "symbols"`，并关闭不必要的 crate 默认特性（如禁用 `tempfile` 默认特性以支撑有界附件流式临时文件）与 `rquickjs` 断言，同时给 `tracing` 启用 `release_max_level_info` 裁掉发布版调试日志分支。负责 P2P 组网与校验的 `iroh` 与 `blake3` 也做了极简裁剪（`iroh` 仅保留 `tls-ring` 与 `portmapper` 最小特性），当前 release 二进制仍维持在约 `6.4 MiB`。发布脚本 [scripts/release.py](../scripts/release.py)（通过 `mise run release` 调用）在 macOS/Linux 上进一步注入 `-C force-unwind-tables=no` 剥除异常展开表，随后用 `upx --best` 极限压缩（macOS 加 `--force-macos`）并跑 `upx -t` 校验，按平台输出三套发布包到 `target/<target>/release/dist/`：
   - **Linux**：UPX 压缩版 `mygo-<target>` + 基于压缩前 ELF `objdump -p` 抽取的依赖清单 `mygo-<target>.requirements.json`；
   - **macOS**：UPX 压缩版 `mygo-<target>.upx` + 用 `upx -d` 还原、逐字节与原二进制比对一致后打进 HFS+ LZMA 镜像的 `mygo-<target>.dmg`（确保挂载就能直接合法执行）；
   - **Windows**：UPX 压缩版 `mygo-<target>.exe`。
 
 ---
 
-**上一篇**：[08 · 私有集群：无冲突同步与连通图 Gossip 协作](08-cluster-sync-and-execution.md) · **返回目录**：[总览](README.md)
+**上一篇**：[08 · 私有集群：无冲突同步与 1-hop 直连协作](08-cluster-sync-and-execution.md) · **返回目录**：[总览](README.md)

@@ -16,7 +16,7 @@
 - **独占记账线**：一条名叫 `sqlite` 的专用操作系统线程，手里攥着**全进程唯一一条 SQLite 连接**打开当前工作目录的 `mygo.sqlite3`（Unix 下文件权限 `0600`）。外部所有读写都要排进一条容量 **64** 的 `mpsc` 通道（`Db`），由这一个人串行接单。
 
 连接参数故意开了 `PRAGMA journal_mode=WAL`，却又锁死 `PRAGMA locking_mode=EXCLUSIVE`——压根**不搞多读单写连接池**。好处非常实在：
-1. **消灭并发读写锁撕裂**：查改库和内存状态表（`active`、`tasks`、`mcp`、`wake_sequences`、`channels`）同在一条线程上按序完成，绝不会出现“库里写完了但内存还没记上”的窗口；
+1. **消灭并发读写锁撕裂**：查改库和内存状态表（`active`、`tasks`、`mcp`、`wake_sequences`）同在一条线程上按序完成，绝不会出现“库里写完了但内存还没记上”的窗口；
 2. **天然防同目录双开**：独占锁一加，同一个工作目录下只允许跑一个 MyGo Harness 实例。
 
 > 通道容量 `64` 只限制同时排在记账员窗口前等落笔的指令数，不限制能建多少会话或挂多少条 SSE 长连接。
@@ -43,13 +43,13 @@
   单独执行 Call ────────────────────────────────────────────┘
 ```
 
-### 细节一：同车有人报错怎么办？——`savepoint` 与先提交后发布
+### 细节一：同车有人报错怎么办？——显式 `DbTx`、`savepoint` 与先提交后发布
 
-拼车最怕“一颗老鼠屎坏一锅粥”。因此外层事务里，**每一笔**进车的写单都会单独套一个 **`savepoint`**：
+拼车最怕“一颗老鼠屎坏一锅粥”。因此外层事务里，**每一笔**进车的写单都会拿到一个显式事务句柄 **`DbTx`**，并套在独立的 **`savepoint`**（`tx.savepoint(...)`）里执行：
 - 某笔写单自己的业务校验挂了，只回滚它自己的 `savepoint`，其余正常单照样同车刷盘；
 - 只有外层物理刷盘彻底失败，整车才一并回退。
 
-更关键的是发布时机：**所有对外回复、SSE 广播和集群同步脏标记通知，一律按 FIFO 严格等外层 `COMMIT` 真正落盘之后才发出。** 每笔写入通过 `stage_catalog()` / `stage_session(sid)` 把受影响标记先暂存在记账员局部缓冲区 `SYNC_STAGED` 里，跟它的 `savepoint` 同生共死——哪笔回滚就丢弃它的脏标记，整车落稳后才交给 `ClusterSignal::notify_changes` 去叫醒同步循环。
+更关键的是发布时机：**所有对外回复、SSE 广播和集群同步脏标记通知，一律按 FIFO 严格等外层 `COMMIT` 真正落盘之后才发出。** 每笔写入通过 `tx.stage_catalog()` / `tx.stage_session(sid)` / `tx.stage_peers_changed()` 把受影响标记直接暂存在当前 `DbTx` 句柄里，跟它的 `savepoint` 同生共死——哪笔回滚就丢弃它那份脏标记（不靠线程局部隐式状态），整车落稳后才交给 `ClusterSignal::notify_changes` 去叫醒同步循环。
 
 ### 细节二：谁绝不能拼进同一趟车？——`Write::can_join`
 
@@ -74,7 +74,7 @@
 
 ## 网络断了重发不算重账：无跨表外键与纯应用层防重
 
-为了让多节点之间乱序送达的 CRDT 同步包随时能够直接落盘，而不被数据库外键先后顺序或全局 `UNIQUE` 卡死，**表结构刻意不设跨表 `FOREIGN KEY`，共享同步表上也只建非唯一部分索引**——`items_by_idempotency`、`tools_by_call`、`items_by_target` 都只用于加速检索，防重与收敛全部收拢在独占记账员的写事务里按编号卡死：
+为了让多节点之间乱序送达的 CRDT 同步包随时能够直接落盘，而不被数据库外键先后顺序、表校验触发器或全局 `UNIQUE` 卡死，**[schema.sql](../schema.sql) 刻意不设跨表 `FOREIGN KEY` 和表级校验触发器，共享同步表上也只建非唯一部分索引**——`items_by_idempotency`、`tools_by_call`、`items_by_target` 都只用于加速检索，字段不变量、防重与收敛全部收拢在独占记账员的 `DbTx` 写事务里按编号卡死：
 
 | 场景 | 依据编号与索引 | 处理规则与跨节点收敛 |
 | :--- | :--- | :--- |
@@ -91,7 +91,7 @@
 - **查排队信件 `GET /sessions/{sid}/messages`**：按同一套 `idempotency_key` 规范等价类规则聚合（每键只展示最小 `id`），结合是否曾进入任何分支 `context_nodes` 或挂上 `withdrawal` 实时算出 `queued` / `included` / `withdrawn` 状态，支持过滤和游标分页。
 - **撤回消息 `DELETE /sessions/{sid}/messages/{mid}`**：若正被远端 Runner 占有会先单跳转发；本机事务按等价类核对还没进过任何上下文即可写撤回单（已进上下文返 `409 Conflict`；已撤回过直接幂等返回 `204 No Content`）。
 - **彻底删除会话 `DELETE /sessions/{sid}`**：
-  1. 若存在集群同伴，先 `ensure_session_watched` 拉齐正文，再经 [src/cluster/exec.rs](../src/cluster/exec.rs) 的 `acquire_delete_gate` 沿着当前连通图多跳排查占位（他机已删返 `404`、连通图内有人占用返 `409`、发现更新进度则先拉齐再复核），拿着临时声明护栏 `DeleteGateGuard` 进最终事务再次验活后释放；
+  1. 若存在集群同伴，先 `ensure_session_watched` 拉齐正文，再经 [src/cluster/exec.rs](../src/cluster/exec.rs) 的 `acquire_delete_gate` 向当前直连在线同伴做 1-hop 排查占位（他机已删返 `404`、有节点占用返 `409`、发现对方进度领先则先拉齐再复核），拿着临时声明护栏 `DeleteGateGuard` 进最终事务再次验活后释放；
   2. 将 `sessions` 行推向单调不可逆的 **`deleted = 1` 规范墓碑**（标题、时间、状态、配置与 `active_head` 等全部洗净归零并递增 `sync_rev`），随后清空会话正文与本地派生表，绝不让离线同伴连回来把旧会话复活；
   3. **保留花费账单**：把关联 `llm_calls.session_id` 设为 `NULL` 后继续留存；
   4. **摘掉内存残余**：立即清除该会话的 MCP 连接、SSE 槽位、唤醒弦并广播 `session.deleted`。
@@ -102,7 +102,7 @@
 
 看到这里你会发现，单机这一层几乎所有看似“怪异”的决定——**不设跨表外键与共享唯一索引、拆出永不上网的 `local_status`、把 `deleted=1` 洗成全零对称墓碑、严格在 `COMMIT` 后才推脏标记**——全都是在为分布式合流铺平地基。
 
-至于把多台 MyGo Harness 连成一个私人小群后，数据如何按半格律 CRDT 自动合流、执行面又怎么靠路径向量 Gossip 占有与多跳探测防撞车，我们放到专门的 **[第 8 篇 · 私有集群：无冲突同步与连通图 Gossip 协作](08-cluster-sync-and-execution.md)** 里一次讲透。
+至于把多台 MyGo Harness 连成一个私人小群后，数据如何按半格律 CRDT 自动合流、执行面又怎么靠直连白板占有与 1-hop 门口探测防撞车，我们放到专门的 **[第 8 篇 · 私有集群：无冲突同步与 1-hop 直连协作](08-cluster-sync-and-execution.md)** 里一次讲透。
 
 ---
 
