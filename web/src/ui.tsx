@@ -1,5 +1,5 @@
 import type { ComponentChildren } from "preact";
-import { useEffect, useId, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { Icon } from "./Icons.tsx";
 import type { IconName } from "./Icons.tsx";
 
@@ -92,6 +92,7 @@ export function MenuSelect({
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.preventDefault();
         e.stopPropagation();
         setOpen(false);
         setQuery("");
@@ -228,7 +229,7 @@ export function MenuSelect({
             </div>
           )}
 
-          <div class="menu-list">
+          <div class="menu-list no-scrollbar">
             {canApplyCustom && (
               <button
                 type="button"
@@ -323,6 +324,7 @@ export function ActionMenu({
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.preventDefault();
         e.stopPropagation();
         setOpen(false);
       }
@@ -354,7 +356,7 @@ export function ActionMenu({
       </button>
       {open && (
         <div class={`menu-popover place-bottom align-${align} action-menu-pop`} role="menu">
-          <div class="menu-list">
+          <div class="menu-list no-scrollbar">
             {items.map((it, idx) => (
               <button
                 key={idx}
@@ -418,7 +420,7 @@ export function parseErrorSummary(raw: string): { summary: string; hasDetail: bo
         (typeof parsed.error === "string" && parsed.error) ||
         "";
       if (msg) {
-        const prefix = httpMatch ? `HTTP ${httpMatch[1]} · ` : "";
+        const prefix = httpMatch ? `HTTP ${httpMatch[1]}: ` : "";
         return { summary: `${prefix}${msg}`.trim(), hasDetail: true };
       }
     } catch {}
@@ -456,5 +458,159 @@ export function InlineConfirm({
         {cancelLabel}
       </button>
     </span>
+  );
+}
+
+export function useImeGuard() {
+  const composingRef = useRef(false);
+  const endedAtRef = useRef(0);
+  return {
+    onCompositionStart: () => {
+      composingRef.current = true;
+    },
+    onCompositionEnd: () => {
+      composingRef.current = false;
+      endedAtRef.current = performance.now();
+    },
+    isImeEnter: (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || composingRef.current) return true;
+      if (e.key === "Enter" && endedAtRef.current > 0 && performance.now() - endedAtRef.current < 180) {
+        endedAtRef.current = 0;
+        return true;
+      }
+      return false;
+    },
+  };
+}
+
+function pointerOutsideRect(e: PointerEvent, el: HTMLElement): boolean {
+  const r = el.getBoundingClientRect();
+  return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+}
+
+export function ModalDialog({
+  open,
+  onClose,
+  ariaLabel,
+  className = "modal",
+  closeOnBackdrop = true,
+  children,
+}: {
+  open: boolean;
+  onClose: () => void;
+  ariaLabel: string;
+  className?: string;
+  closeOnBackdrop?: boolean;
+  children: ComponentChildren;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const [rendered, setRendered] = useState(open);
+  const closeSeqRef = useRef(0);
+  const pressedOutsideRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const closeOnBackdropRef = useRef(closeOnBackdrop);
+  closeOnBackdropRef.current = closeOnBackdrop;
+
+  useLayoutEffect(() => {
+    if (open) setRendered(true);
+  }, [open]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+
+    const seq = ++closeSeqRef.current;
+    if (open) {
+      dialog.removeAttribute("data-closing");
+      if (!dialog.open) {
+        try {
+          dialog.showModal();
+        } catch {
+          dialog.setAttribute("open", "");
+        }
+      }
+      return;
+    }
+
+    if (!dialog.open) {
+      setRendered(false);
+      return;
+    }
+
+    dialog.setAttribute("data-closing", "");
+    // Flush style so CSS exit transitions are active before querying getAnimations().
+    void getComputedStyle(dialog).opacity;
+    const animations =
+      typeof dialog.getAnimations === "function" ? dialog.getAnimations({ subtree: false }) : [];
+    const finish = () => {
+      if (closeSeqRef.current !== seq) return;
+      dialog.removeAttribute("data-closing");
+      if (dialog.open) dialog.close();
+      setRendered(false);
+    };
+
+    if (animations.length === 0) {
+      if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        finish();
+        return;
+      }
+      const id = setTimeout(finish, 180);
+      return () => clearTimeout(id);
+    }
+
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        finish();
+      }
+    }, 260);
+    void Promise.allSettled(animations.map((a) => a.finished)).then(() => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        finish();
+      }
+    });
+    return () => {
+      settled = true;
+      clearTimeout(timer);
+    };
+  }, [open, rendered]);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const onCancel = (e: Event) => {
+      e.preventDefault();
+      onCloseRef.current();
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      pressedOutsideRef.current = pointerOutsideRect(e, dialog);
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      const outside = pressedOutsideRef.current && pointerOutsideRect(e, dialog);
+      pressedOutsideRef.current = false;
+      if (outside && closeOnBackdropRef.current) {
+        onCloseRef.current();
+      }
+    };
+    dialog.addEventListener("cancel", onCancel);
+    dialog.addEventListener("pointerdown", onPointerDown);
+    dialog.addEventListener("pointerup", onPointerUp);
+    return () => {
+      dialog.removeEventListener("cancel", onCancel);
+      dialog.removeEventListener("pointerdown", onPointerDown);
+      dialog.removeEventListener("pointerup", onPointerUp);
+    };
+  }, [rendered]);
+
+  if (!rendered) return null;
+
+  return (
+    <dialog ref={dialogRef} class={`ui-dialog ${className}`} aria-label={ariaLabel}>
+      {children}
+    </dialog>
   );
 }

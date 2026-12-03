@@ -19,6 +19,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
   const [joinInvite, setJoinInvite] = useState("");
   const [pendingForceInvite, setPendingForceInvite] = useState("");
   const [busySync, setBusySync] = useState(false);
+  const [busySave, setBusySave] = useState(false);
   const [busyJoin, setBusyJoin] = useState(false);
   const [busyLeave, setBusyLeave] = useState(false);
   const [confirmPeerId, setConfirmPeerId] = useState<string | null>(null);
@@ -43,9 +44,10 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
 
   const saveSelf = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!selfDirty) return;
+    if (!selfDirty || busySave) return;
     setErr("");
     setNotice("");
+    setBusySave(true);
     try {
       await apiFetch("/cluster/self", {
         method: "PATCH",
@@ -56,6 +58,8 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
       onToast?.(t("Node info saved"), "ok");
     } catch (ex) {
       setErr(errorMessage(ex));
+    } finally {
+      setBusySave(false);
     }
   };
 
@@ -188,7 +192,9 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                 </label>
               </div>
               <div class="row gap-1">
-                <button type="submit" class="btn-primary btn-xs" disabled={!selfDirty}>{t("Save")}</button>
+                <button type="submit" class="btn-primary btn-xs" disabled={!selfDirty || busySave}>
+                  {busySave ? t("Saving…") : t("Save")}
+                </button>
               </div>
             </form>
           </>
@@ -288,11 +294,13 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                     </span>
                     <span class="pill mono">{p.os}/{p.arch}</span>
                   </div>
-                  <div class="row gap-1 muted small">
-                    <span class="mono">{p.node_id.slice(0, 16)}…</span>
-                    <CopyBtn text={p.node_id} />
-                    {p.description && <span>· {p.description}</span>}
-                    {p.last_seen_at > 0 && <span>· {formatRelTimeLoc(p.last_seen_at, locale)}</span>}
+                  <div class="meta-inline muted small">
+                    <span class="row gap-1">
+                      <span class="mono">{p.node_id.slice(0, 16)}…</span>
+                      <CopyBtn text={p.node_id} />
+                    </span>
+                    {p.description && <span class="wrap-anywhere">{p.description}</span>}
+                    {p.last_seen_at > 0 && <span>{formatRelTimeLoc(p.last_seen_at, locale)}</span>}
                   </div>
                 </div>
                 {confirming ? (

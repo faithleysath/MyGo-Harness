@@ -47,6 +47,9 @@ import type {
   SessionStatusEvent,
   SseStatus,
   SubmittedComposerSnapshot,
+  SystemInfo,
+  UpdateCheck,
+  UpdateJobStatus,
 } from "./types.ts";
 import type { ToastItem } from "./ui.tsx";
 
@@ -82,6 +85,12 @@ export interface AppState {
   composers: Record<string, ComposerDraft>;
   uploadingBySid: Record<string, number>;
   sendingBySid: Record<string, boolean>;
+  systemInfo: SystemInfo | null;
+  updateCheck: UpdateCheck | null;
+  updateChecking: boolean;
+  updateCheckErr: string;
+  restartState: "idle" | "restarting" | "reauth";
+  restartTargetVersion: string | null;
 }
 
 function initialState(): AppState {
@@ -112,6 +121,12 @@ function initialState(): AppState {
     composers: {},
     uploadingBySid: {},
     sendingBySid: {},
+    systemInfo: null,
+    updateCheck: null,
+    updateChecking: false,
+    updateCheckErr: "",
+    restartState: "idle",
+    restartTargetVersion: null,
   };
 }
 
@@ -257,6 +272,113 @@ export async function refreshClusterBadge(): Promise<void> {
     const status = await apiFetch<ClusterStatus>("/cluster");
     patchState({ clusterStatus: status });
   } catch {}
+}
+
+let restartPollTimer: ReturnType<typeof setTimeout> | null = null;
+let restartPollToken = 0;
+
+function stopRestartPolling(): void {
+  restartPollToken += 1;
+  if (restartPollTimer !== null) {
+    clearTimeout(restartPollTimer);
+    restartPollTimer = null;
+  }
+}
+
+export function dismissRestartOverlay(): void {
+  stopRestartPolling();
+  const needReauth = state.restartState === "reauth";
+  patchState({ restartState: "idle", restartTargetVersion: null });
+  if (needReauth) {
+    setToken("");
+    setAuthed(false);
+  }
+}
+
+function beginRestartRecovery(targetVersion: string | null): void {
+  if (state.restartState === "restarting") return;
+  stopRestartPolling();
+  const myToken = ++restartPollToken;
+  const authToken = getToken();
+  patchState({ restartState: "restarting", restartTargetVersion: targetVersion });
+  let sawDisconnect = false;
+  let attempts = 0;
+
+  const poll = async () => {
+    if (restartPollToken !== myToken) return;
+    attempts += 1;
+    try {
+      const headers = new Headers();
+      if (authToken) headers.set("Authorization", `Bearer ${authToken}`);
+      const res = await fetch("/system/info", { headers, cache: "no-store" });
+      if (restartPollToken !== myToken) return;
+      if (res.status === 401) {
+        stopRestartPolling();
+        patchState({ restartState: "reauth" });
+        return;
+      }
+      if (res.ok) {
+        const info = (await res.json()) as SystemInfo;
+        if (info.update_status.phase !== "restarting" || sawDisconnect) {
+          stopRestartPolling();
+          location.reload();
+          return;
+        }
+      } else {
+        sawDisconnect = true;
+      }
+    } catch {
+      sawDisconnect = true;
+    }
+    if (restartPollToken !== myToken) return;
+    if (attempts >= 45) {
+      stopRestartPolling();
+      patchState({ restartState: "reauth" });
+      return;
+    }
+    restartPollTimer = setTimeout(() => void poll(), 1000);
+  };
+
+  restartPollTimer = setTimeout(() => void poll(), 1200);
+}
+
+export async function refreshSystemInfo(): Promise<SystemInfo | null> {
+  try {
+    const info = await apiFetch<SystemInfo>("/system/info");
+    patchState({ systemInfo: info });
+    return info;
+  } catch {
+    return null;
+  }
+}
+
+export async function checkForUpdates(refresh = false, silent = false): Promise<UpdateCheck | null> {
+  if (!silent) patchState({ updateChecking: true, updateCheckErr: "" });
+  try {
+    const data = await apiFetch<UpdateCheck>(`/system/updates${refresh ? "?refresh=1" : ""}`);
+    patchState({ updateCheck: data, updateCheckErr: "" });
+    return data;
+  } catch (e) {
+    if (!silent) patchState({ updateCheckErr: errorMessage(e) });
+    return null;
+  } finally {
+    if (!silent) patchState({ updateChecking: false });
+  }
+}
+
+export async function triggerSystemUpdate(): Promise<void> {
+  const status = await apiFetch<UpdateJobStatus>("/system/update", { method: "POST" });
+  patchState((cur) => ({
+    systemInfo: cur.systemInfo ? { ...cur.systemInfo, update_status: status } : cur.systemInfo,
+  }));
+}
+
+export async function triggerSystemRestart(): Promise<void> {
+  const status = await apiFetch<UpdateJobStatus>("/system/restart", { method: "POST" });
+  patchState((cur) => ({
+    systemInfo: cur.systemInfo ? { ...cur.systemInfo, update_status: status } : cur.systemInfo,
+  }));
+  beginRestartRecovery(null);
 }
 
 export async function loadCatalog(): Promise<void> {
@@ -725,6 +847,9 @@ function startGlobal(): void {
   });
   globalSync = sync;
   void sync.sync();
+  void refreshSystemInfo().then((info) => {
+    if (info?.can_update) void checkForUpdates(false, true);
+  });
 
   const ctrl = new AbortController();
   connectSse("/events", {
@@ -746,6 +871,16 @@ function startGlobal(): void {
         void loadCatalog().catch(() => {});
       } else if (name === "mcp.updated") {
         patchState((cur) => ({ mcpRefreshNonce: cur.mcpRefreshNonce + 1 }));
+      } else if (name === "system.update") {
+        const status = data as UpdateJobStatus;
+        patchState((cur) => ({
+          systemInfo: cur.systemInfo ? { ...cur.systemInfo, update_status: status } : cur.systemInfo,
+        }));
+        if (status.phase === "restarting") {
+          beginRestartRecovery(status.target_version);
+        } else if (status.phase === "updated") {
+          void checkForUpdates(true, true);
+        }
       }
     },
   });
@@ -787,7 +922,14 @@ export function signOut(): void {
 }
 
 export function initAuth(): void {
-  setUnauthorizedHandler(() => setAuthed(false));
+  setUnauthorizedHandler(() => {
+    if (state.restartState === "restarting") {
+      stopRestartPolling();
+      patchState({ restartState: "reauth" });
+      return;
+    }
+    setAuthed(false);
+  });
   apiFetch<ClusterStatus>("/cluster", { token: getToken() })
     .then((status) => {
       patchState({ clusterStatus: status });

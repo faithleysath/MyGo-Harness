@@ -13,7 +13,7 @@ import type {
   McpToolPolicy,
   McpTransport,
 } from "../types.ts";
-import { ActionMenu, InlineConfirm } from "../ui.tsx";
+import { ActionMenu, InlineConfirm, useImeGuard } from "../ui.tsx";
 import type { ToastItem } from "../ui.tsx";
 
 type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;
@@ -179,7 +179,15 @@ function buildMcpPayload(f: McpFormState): Record<string, unknown> {
   return body;
 }
 
-export function McpTab({ refreshNonce, onToast }: { refreshNonce: number; onToast?: ToastFn }) {
+export function McpTab({
+  refreshNonce,
+  onToast,
+  onEditingChange,
+}: {
+  refreshNonce: number;
+  onToast?: ToastFn;
+  onEditingChange?: (editing: boolean) => void;
+}) {
   const { t } = useI18n();
   const [servers, setServers] = useState<McpServerInfo[]>([]);
   const [oauth, setOauth] = useState<Record<string, string>>({});
@@ -189,7 +197,14 @@ export function McpTab({ refreshNonce, onToast }: { refreshNonce: number; onToas
   const [loginInfo, setLoginInfo] = useState<Record<string, McpOAuthLoginInfo | null>>({});
   const [callbackUrl, setCallbackUrl] = useState<Record<string, string>>({});
   const [form, setForm] = useState<McpFormState | null>(null);
+  const [saving, setSaving] = useState(false);
   const [err, setErr] = useState("");
+  const ime = useImeGuard();
+
+  useEffect(() => {
+    onEditingChange?.(Boolean(form));
+    return () => onEditingChange?.(false);
+  }, [form, onEditingChange]);
 
   const load = async () => {
     const list = await apiFetch<McpServerInfo[]>("/mcp/servers");
@@ -227,7 +242,7 @@ export function McpTab({ refreshNonce, onToast }: { refreshNonce: number; onToas
 
   const save = (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!form) return;
+    if (!form || saving) return;
     let body: Record<string, unknown>;
     try {
       body = buildMcpPayload(form);
@@ -240,11 +255,16 @@ export function McpTab({ refreshNonce, onToast }: { refreshNonce: number; onToas
       return;
     }
     const targetId = form.id;
+    setSaving(true);
     void run(async () => {
-      if (targetId) await apiFetch(`/mcp/servers/${targetId}`, { method: "PATCH", body });
-      else await apiFetch("/mcp/servers", { method: "POST", body });
-      setForm(null);
-      onToast?.(t("MCP server saved"), "ok");
+      try {
+        if (targetId) await apiFetch(`/mcp/servers/${targetId}`, { method: "PATCH", body });
+        else await apiFetch("/mcp/servers", { method: "POST", body });
+        setForm(null);
+        onToast?.(t("MCP server saved"), "ok");
+      } finally {
+        setSaving(false);
+      }
     });
   };
 
@@ -470,9 +490,11 @@ export function McpTab({ refreshNonce, onToast }: { refreshNonce: number; onToas
                 <input
                   placeholder={t("Exact tool name…")}
                   value={form.newAllowedTool}
+                  onCompositionStart={ime.onCompositionStart}
+                  onCompositionEnd={ime.onCompositionEnd}
                   onInput={(e) => setForm({ ...form, newAllowedTool: e.currentTarget.value })}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.isComposing) {
+                    if (e.key === "Enter" && !ime.isImeEnter(e)) {
                       e.preventDefault();
                       addAllowedTool();
                     }
@@ -502,8 +524,8 @@ export function McpTab({ refreshNonce, onToast }: { refreshNonce: number; onToas
             </div>
           )}
           <div class="sticky-form-actions">
-            <button type="submit" class="btn-primary btn-xs">{t("Save")}</button>
-            <button type="button" class="btn-ghost btn-xs" onClick={() => setForm(null)}>{t("Cancel")}</button>
+            <button type="submit" class="btn-primary btn-xs" disabled={saving}>{saving ? t("Saving…") : t("Save")}</button>
+            <button type="button" class="btn-ghost btn-xs" disabled={saving} onClick={() => setForm(null)}>{t("Cancel")}</button>
           </div>
         </form>
       )}
@@ -530,8 +552,8 @@ export function McpTab({ refreshNonce, onToast }: { refreshNonce: number; onToas
                     : oauthState || "?";
           return (
             <div key={s.id} class="panel">
-              <div class="list-row">
-                <div style="min-width:0">
+              <div class="list-row mcp-server-row">
+                <div style="min-width:0;flex:1">
                   <div class="row gap-1" style="flex-wrap:wrap">
                     <strong>{s.name}</strong>
                     <span class="pill">{s.transport}</span>
@@ -550,9 +572,9 @@ export function McpTab({ refreshNonce, onToast }: { refreshNonce: number; onToas
                       </span>
                     )}
                   </div>
-                  <div class="muted small">{s.description || s.url || s.command}</div>
+                  <div class="muted small wrap-anywhere">{s.description || s.url || s.command}</div>
                 </div>
-                <div class="row gap-1" style="flex-shrink:0">
+                <div class="row gap-1 mcp-server-actions">
                   {confirmingDel ? (
                     <InlineConfirm
                       confirmLabel={t("Delete")}

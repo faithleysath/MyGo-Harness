@@ -5,6 +5,7 @@ import { HighlightedCode } from "./highlight.tsx";
 import { formatBytes, useI18n, utf8ByteLength } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
 import { ContentBlocks, CopyBtn, extractMessageText, extractReasoningText } from "./Timeline.tsx";
+import { ModalDialog } from "./ui.tsx";
 import type {
   ActiveDraft,
   CallsSummary,
@@ -24,16 +25,15 @@ export function Lightbox({
 }) {
   const { t } = useI18n();
   const [url, setUrl] = useState<string | null>(null);
+  const [altId, setAltId] = useState<string>("");
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
   useEffect(() => {
-    if (!attachmentId) {
-      setUrl(null);
-      return;
-    }
+    if (!attachmentId) return;
     let alive = true;
     let release: (() => void) | null = null;
+    setAltId(attachmentId);
     acquireMediaUrl(attachmentId)
       .then((handle) => {
         if (!alive) {
@@ -46,25 +46,28 @@ export function Lightbox({
       .catch(() => {
         if (alive) onCloseRef.current();
       });
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCloseRef.current();
-    };
-    window.addEventListener("keydown", onKey);
     return () => {
       alive = false;
       release?.();
-      window.removeEventListener("keydown", onKey);
     };
   }, [attachmentId]);
 
-  if (!attachmentId || !url) return null;
+  const isOpen = Boolean(attachmentId && url);
+
   return (
-    <div class="lightbox" onClick={onClose}>
-      <button type="button" class="lightbox-close" aria-label={t("Close preview")} onClick={onClose}>
-        <Icon n="x" s={18} />
-      </button>
-      <img src={url} alt={attachmentId} onClick={(e) => e.stopPropagation()} />
-    </div>
+    <ModalDialog
+      open={isOpen}
+      onClose={onClose}
+      ariaLabel={t("Close preview")}
+      className="lightbox-dialog"
+    >
+      <div class="lightbox-frame" onClick={onClose}>
+        <button type="button" class="lightbox-close" aria-label={t("Close preview")} onClick={onClose}>
+          <Icon n="x" s={18} />
+        </button>
+        {url && <img src={url} alt={altId} onClick={(e) => e.stopPropagation()} />}
+      </div>
+    </ModalDialog>
   );
 }
 
@@ -99,9 +102,9 @@ function summarizePayload(kind: string, p: HistoryPayload): string {
   if (kind === "codemode_event") {
     const head = `${p.task_id || ""} ${p.event || ""} ${p.sequence != null ? `#${p.sequence}` : ""}`.trim();
     const txt = extractMessageText(p.content).replace(/\s+/g, " ").trim();
-    if (txt) return `${head} · ${txt}`;
+    if (txt) return `${head}: ${txt}`;
     const media = mediaBlocksFromPayload(p);
-    return media.length ? `${head} · ${media.map((b) => `[${b.type} ${b.attachment_id}]`).join(" ")}` : head;
+    return media.length ? `${head}: ${media.map((b) => `[${b.type} ${b.attachment_id}]`).join(" ")}` : head;
   }
   if (kind === "reasoning") {
     return extractReasoningText(p).replace(/\s+/g, " ").trim();

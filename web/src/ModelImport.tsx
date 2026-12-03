@@ -146,7 +146,10 @@ export function ModelImport({ provider, source, models, loadPresets, onRefresh, 
   return (
     <div class="form-box model-import" aria-busy={loading || importing}>
       <div class="model-import-heading">
-        <strong>{t("Import models")} · {provider.name}</strong>
+        <div class="row gap-1" style="min-width:0;flex-wrap:wrap">
+          <strong>{t("Import models")}</strong>
+          <span class="pill">{provider.name}</span>
+        </div>
         <div class="row gap-1">
           {onChangeSource && (
             <div class="segmented">
@@ -215,8 +218,21 @@ export function ModelImport({ provider, source, models, loadPresets, onRefresh, 
                     <span class="model-import-description">
                       <strong class="mono">{model.model_key}</strong>
                       {model.name && model.name !== model.model_key && <span>{model.name}</span>}
-                      <span class="muted small">{t("Context Window")}: {model.context_window_tokens == null ? "—" : formatTokens(model.context_window_tokens)} · {t("Max output tokens")}: {model.max_output_tokens == null ? "—" : formatTokens(model.max_output_tokens)}</span>
-                      <span class="muted small">{t("Price / 1M tokens")}: {rates ? `${t("Input")} ${rates.input == null ? "—" : "$" + rates.input} · ${t("Output")} ${rates.output == null ? "—" : "$" + rates.output}` : "—"}</span>
+                      <span class="meta-inline muted small">
+                        <span>{t("Context Window")}: {model.context_window_tokens == null ? "—" : formatTokens(model.context_window_tokens)}</span>
+                        <span>{t("Max output tokens")}: {model.max_output_tokens == null ? "—" : formatTokens(model.max_output_tokens)}</span>
+                      </span>
+                      <span class="meta-inline muted small">
+                        <span>{t("Price / 1M tokens")}:</span>
+                        {rates ? (
+                          <>
+                            <span class="mono">{t("Input")} {rates.input == null ? "—" : "$" + rates.input}</span>
+                            <span class="mono">{t("Output")} {rates.output == null ? "—" : "$" + rates.output}</span>
+                          </>
+                        ) : (
+                          <span>—</span>
+                        )}
+                      </span>
                     </span>
                     {exists ? <span class="pill">{t("Already added")}</span> : source === "remote" && model.matched ? <span class="pill pill-succeeded">{t("Matched")}</span> : null}
                   </label>
@@ -227,10 +243,19 @@ export function ModelImport({ provider, source, models, loadPresets, onRefresh, 
           </div>
           {pageCount > 1 && <div class="model-import-actions">
             <button type="button" class="btn-ghost btn-xs" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>{t("Previous")}</button>
-            <span class="muted small">{currentPage + 1} / {pageCount} · {visible.length} {t("models")}</span>
+            <span class="meta-inline muted small">
+              <span class="mono">{currentPage + 1} / {pageCount}</span>
+              <span>{visible.length} {t("models")}</span>
+            </span>
             <button type="button" class="btn-ghost btn-xs" disabled={currentPage + 1 >= pageCount} onClick={() => setPage(currentPage + 1)}>{t("Next")}</button>
           </div>}
-          {summary && <div class="small" role="status">{t("Imported")}: {summary.imported} · {t("Skipped")}: {summary.skipped} · {t("Failed")}: {summary.failed}</div>}
+          {summary && (
+            <div class="meta-inline small" role="status">
+              <span>{t("Imported")}: <strong class="mono">{summary.imported}</strong></span>
+              <span>{t("Skipped")}: <strong class="mono">{summary.skipped}</strong></span>
+              <span>{t("Failed")}: <strong class="mono">{summary.failed}</strong></span>
+            </div>
+          )}
           {refreshError && <div class="err-inline" role="alert">{t("Could not refresh the model list:")} {refreshError}</div>}
           <div class="row gap-1">
             <button type="button" class="btn-primary btn-xs" disabled={importing || !selectedModels.length} onClick={() => void importSelected()}>{importing ? t("Importing…") : `${t("Import selected")} (${selectedModels.length})`}</button>

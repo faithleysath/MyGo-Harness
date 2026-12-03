@@ -421,7 +421,7 @@ function ReasoningBlock({
         {!streaming && body && <span class="thought-meta">{lenHint}</span>}
       </summary>
       {open && (
-        <div class="thought-body" ref={bodyRef} onScroll={onBodyScroll}>
+        <div class="thought-body no-scrollbar" ref={bodyRef} onScroll={onBodyScroll}>
           <Markdown text={body} />
         </div>
       )}
@@ -750,7 +750,7 @@ export function Timeline({
                       <span>{t("Usage")} {formatTokens(callTokens)} tok</span>
                     </span>
                   )}
-                  {call && callTime && <span class="meta-sep">·</span>}
+                  {call && callTime && <span class="meta-div" aria-hidden="true" />}
                   {callTime && <span class="meta-time">{callTime}</span>}
                 </div>
               )}
@@ -793,7 +793,7 @@ export function Timeline({
 
   return (
     <div class="timeline-wrap">
-      <div class="timeline" ref={scrollRef} onScroll={onScroll}>
+      <div class="timeline no-scrollbar" ref={scrollRef} onScroll={onScroll}>
         <div class="timeline-inner">
           {hasMore && (
             <div class="load-more">
@@ -831,7 +831,7 @@ export function Timeline({
                     <span class="mono">{formatTokens(activeModel.context_window_tokens)} {t("ctx")}</span>
                   )}
                   {activeModel.context_window_tokens != null && activeModel.input_modalities.length > 0 && (
-                    <span>·</span>
+                    <span class="meta-div" aria-hidden="true" />
                   )}
                   {activeModel.input_modalities.length > 0 && (
                     <span>

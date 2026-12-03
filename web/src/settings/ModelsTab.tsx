@@ -1,5 +1,5 @@
 import type { TargetedSubmitEvent } from "preact";
-import { useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { apiFetch, errorMessage, formatTokens } from "../api.ts";
 import { useI18n } from "../i18n.ts";
 import { ModelImport } from "../ModelImport.tsx";
@@ -7,8 +7,8 @@ import { PricingEditor } from "../PricingEditor.tsx";
 import type { PriceBook } from "../PricingEditor.tsx";
 import { matchingPresets, modelMetadata, presetKey, protocols, providerPresets, uniqueBestPreset } from "../providerPresets.ts";
 import type { ModelInfo, PresetCatalog, PresetProvider, ProviderInfo, ProviderProtocol } from "../types.ts";
-import { ActionMenu } from "../ui.tsx";
-import type { ToastItem } from "../ui.tsx";
+import { ActionMenu, MenuSelect } from "../ui.tsx";
+import type { MenuSelectOption, ToastItem } from "../ui.tsx";
 
 type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;
 
@@ -40,21 +40,24 @@ export function ModelsTab({
   models,
   onRefresh,
   onToast,
+  onEditingChange,
 }: {
   providers: ProviderInfo[];
   models: ModelInfo[];
   onRefresh: () => Promise<void>;
   onToast?: ToastFn;
+  onEditingChange?: (editing: boolean) => void;
 }) {
   const { t } = useI18n();
   const [showArchived, setShowArchived] = useState(false);
   const [err, setErr] = useState("");
   const [provForm, setProvForm] = useState<ProviderFormState | null>(null);
+  const [provSaving, setProvSaving] = useState(false);
   const [modelForm, setModelForm] = useState<ModelFormState | null>(null);
   const [catalog, setCatalog] = useState<PresetCatalog | null>(null);
   const [catalogWarning, setCatalogWarning] = useState("");
   const [catalogLoading, setCatalogLoading] = useState(false);
-  const [presetQuery, setPresetQuery] = useState("");
+  const [selectedPresetKey, setSelectedPresetKey] = useState("");
   const [presetKeyCleared, setPresetKeyCleared] = useState(false);
   const [matchNotice, setMatchNotice] = useState("");
   const [matchChoices, setMatchChoices] = useState<PresetProvider[]>([]);
@@ -69,9 +72,15 @@ export function ModelsTab({
   const importSequence = useRef(0);
   const importBusy = useRef(false);
   const matchingLock = useRef(false);
+  const provSaveLock = useRef(false);
   const modelSaveLock = useRef(false);
   const modelFormRef = useRef(modelForm);
   modelFormRef.current = modelForm;
+
+  useEffect(() => {
+    onEditingChange?.(Boolean(provForm || modelForm || importView));
+    return () => onEditingChange?.(false);
+  }, [provForm, modelForm, importView, onEditingChange]);
 
   const providersById = useMemo(() => new Map(providers.map((p) => [p.id, p])), [providers]);
   const visibleProviders = showArchived ? providers : providers.filter((p) => !p.archived_at);
@@ -79,10 +88,17 @@ export function ModelsTab({
   const modelProvider = modelForm && providersById.get(modelForm.provider_id);
   const importProvider = importView && providersById.get(importView.providerId);
   const presets = useMemo(() => providerPresets(catalog), [catalog]);
-  const filteredPresets = useMemo(() => {
-    const query = presetQuery.trim().toLowerCase();
-    return presets.filter((p) => !query || `${p.name} ${p.id} ${p.base_url} ${p.protocol}`.toLowerCase().includes(query));
-  }, [presets, presetQuery]);
+  const presetSelectOptions = useMemo<MenuSelectOption[]>(
+    () => [
+      { value: "__custom__", label: t("Custom provider"), sublabel: t("Enter endpoint details manually") },
+      ...presets.map((preset) => ({
+        value: presetKey(preset),
+        label: preset.name,
+        sublabel: `${protocols[preset.protocol].name} (${preset.id})`,
+      })),
+    ],
+    [presets, t]
+  );
 
   const loadPresets = (refresh = false): Promise<PresetCatalog | null> => {
     if (catalogRequest.current) return catalogRequest.current;
@@ -169,7 +185,7 @@ export function ModelsTab({
   const saveProvider = (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     const f = provForm;
-    if (!f) return;
+    if (!f || provSaveLock.current) return;
     const body: Record<string, unknown> = {};
     if (f.name !== f.original?.name) body.name = f.name;
     if (f.protocol !== f.original?.protocol) body.protocol = f.protocol;
@@ -177,11 +193,18 @@ export function ModelsTab({
     if (f.base_url !== f.original?.base_url || f.api_key !== "") body.base_url = f.base_url;
     if (f.api_key !== "") body.api_key = f.api_key;
     else if (f.clearKey) body.api_key = null;
+    provSaveLock.current = true;
+    setProvSaving(true);
     void run(async () => {
-      if (!f.original) await apiFetch("/providers", { method: "POST", body });
-      else if (Object.keys(body).length) await apiFetch(`/providers/${f.original.id}`, { method: "PATCH", body });
-      setProvForm(null);
-      onToast?.(t("Provider saved"), "ok");
+      try {
+        if (!f.original) await apiFetch("/providers", { method: "POST", body });
+        else if (Object.keys(body).length) await apiFetch(`/providers/${f.original.id}`, { method: "PATCH", body });
+        setProvForm(null);
+        onToast?.(t("Provider saved"), "ok");
+      } finally {
+        provSaveLock.current = false;
+        setProvSaving(false);
+      }
     });
   };
 
@@ -244,7 +267,7 @@ export function ModelsTab({
             <button
               type="button"
               class={visibleProviders.length === 0 ? "btn-primary btn-xs" : "btn-ghost btn-xs"}
-              onClick={() => { setPresetQuery(""); setPresetKeyCleared(false); setProvForm({ name: "", protocol: "openai-responses", base_url: "", api_key: "", clearKey: false }); void loadPresets(); }}
+              onClick={() => { setSelectedPresetKey(""); setPresetKeyCleared(false); setProvForm({ name: "", protocol: "openai-responses", base_url: "", api_key: "", clearKey: false }); void loadPresets(); }}
             >
               {t("+ Provider")}
             </button>
@@ -253,20 +276,25 @@ export function ModelsTab({
         {provForm && (
           <form class="form-box" onSubmit={saveProvider}>
             {!provForm.original && (
-              <div class="grid-2">
-                <label class="field">
-                  <span>{t("Search providers")}</span>
-                  <input type="search" value={presetQuery} onInput={(event) => setPresetQuery(event.currentTarget.value)} placeholder={t("Provider name or ID…")} />
-                </label>
-                <label class="field">
-                  <span>{t("Provider preset")}</span>
-                  <select value="" onChange={(event) => {
-                    if (event.currentTarget.value === "__custom__") {
+              <div class="field">
+                <span>{t("Provider preset")}</span>
+                <MenuSelect
+                  className="full-width-select"
+                  value={selectedPresetKey}
+                  options={presetSelectOptions}
+                  placeholder={t("Choose a preset or enter details below")}
+                  searchable
+                  searchPlaceholder={t("Search provider presets…")}
+                  emptyText={t("No matching presets")}
+                  ariaLabel={t("Provider preset")}
+                  onChange={(val) => {
+                    setSelectedPresetKey(val);
+                    if (val === "__custom__") {
                       setPresetKeyCleared(!!provForm.api_key);
                       setProvForm({ ...provForm, name: "", protocol: "openai-responses", base_url: "", api_key: "" });
                       return;
                     }
-                    const preset = presets.find((p) => presetKey(p) === event.currentTarget.value);
+                    const preset = presets.find((p) => presetKey(p) === val);
                     if (preset) {
                       let sameOrigin = false;
                       try { sameOrigin = new URL(provForm.base_url).origin === new URL(preset.base_url).origin; } catch {}
@@ -274,12 +302,8 @@ export function ModelsTab({
                       setPresetKeyCleared(cleared);
                       setProvForm({ ...provForm, name: preset.name, protocol: preset.protocol, base_url: preset.base_url, api_key: cleared ? "" : provForm.api_key });
                     }
-                  }}>
-                    <option value="">{t("Choose a preset or enter details below")}</option>
-                    <option value="__custom__">{t("Custom provider")}</option>
-                    {filteredPresets.map((preset) => <option key={presetKey(preset)} value={presetKey(preset)}>{preset.name} · {protocols[preset.protocol].name}</option>)}
-                  </select>
-                </label>
+                  }}
+                />
               </div>
             )}
             {!provForm.original && presetKeyCleared && <div class="model-import-warning" role="status">{t("API key cleared because the provider endpoint changed.")}</div>}
@@ -312,8 +336,8 @@ export function ModelsTab({
               </label>
             )}
             <div class="sticky-form-actions">
-              <button type="submit" class="btn-primary btn-xs">{t("Save")}</button>
-              <button type="button" class="btn-ghost btn-xs" onClick={() => setProvForm(null)}>{t("Cancel")}</button>
+              <button type="submit" class="btn-primary btn-xs" disabled={provSaving}>{provSaving ? t("Saving…") : t("Save")}</button>
+              <button type="button" class="btn-ghost btn-xs" disabled={provSaving} onClick={() => setProvForm(null)}>{t("Cancel")}</button>
             </div>
           </form>
         )}
@@ -323,10 +347,16 @@ export function ModelsTab({
           )}
           {visibleProviders.map((p) => (
             <div key={p.id} class="list-row model-provider-row">
-              <div>
-                <strong>{p.name}</strong>{" "}
-                {p.archived_at && <span class="pill">{t("archived")}</span>}
-                <div class="muted small">{protocols[p.protocol].name} · {p.base_url} · {p.has_api_key ? t("key set") : t("no key")}</div>
+              <div style="min-width:0">
+                <div class="row gap-1" style="flex-wrap:wrap">
+                  <strong>{p.name}</strong>
+                  {p.archived_at && <span class="pill">{t("archived")}</span>}
+                </div>
+                <div class="meta-inline muted small">
+                  <span>{protocols[p.protocol].name}</span>
+                  <span class="mono">{p.base_url}</span>
+                  <span>{p.has_api_key ? t("key set") : t("no key")}</span>
+                </div>
               </div>
               <div class="model-provider-actions">
                 {!p.archived_at && (
@@ -513,8 +543,10 @@ export function ModelsTab({
                     {m.pricing && <span class="pill pill-succeeded">{t("priced")}</span>}
                     {(m.archived_at || m.provider_archived_at) && <span class="pill">{t("archived")}</span>}
                   </div>
-                  <div class="muted small">
-                    {m.input_modalities.join(", ")} · {t("ctx")} {m.context_window_tokens ? formatTokens(m.context_window_tokens) : "—"} · {t("efforts")} [{m.reasoning_efforts.join(", ") || t("None")}]
+                  <div class="meta-inline muted small">
+                    <span>{m.input_modalities.join(", ")}</span>
+                    <span class="mono">{t("ctx")} {m.context_window_tokens ? formatTokens(m.context_window_tokens) : "—"}</span>
+                    <span>{t("efforts")} [{m.reasoning_efforts.join(", ") || t("None")}]</span>
                   </div>
                 </div>
                 <div class="row gap-1" style="flex-shrink:0">

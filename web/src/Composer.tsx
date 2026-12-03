@@ -11,7 +11,7 @@ import type {
   ProviderInfo,
   SessionInfo,
 } from "./types.ts";
-import { MenuSelect } from "./ui.tsx";
+import { MenuSelect, useImeGuard } from "./ui.tsx";
 import type { MenuSelectOption } from "./ui.tsx";
 
 function formatRem(sec: number | null | undefined): string {
@@ -90,6 +90,7 @@ export function Composer({
   const fileRef = useRef<HTMLInputElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
   const tasksAnchorRef = useRef<HTMLDivElement>(null);
+  const ime = useImeGuard();
 
   const running = session.status === "running" || session.status === "pausing";
   const text = draft.text || "";
@@ -216,7 +217,7 @@ export function Composer({
     Boolean(effortValue) && efforts.length > 0 && !efforts.includes(effortValue);
 
   const onKeyDown = (e: TargetedKeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.isComposing || e.keyCode === 229) return;
+    if (ime.isImeEnter(e)) return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       if (hasPayload && !busy) onSubmit(session.id, !running);
@@ -256,7 +257,7 @@ export function Composer({
       {tasks.length > 0 && (
         <div class="tasks-anchor" ref={tasksAnchorRef}>
           {tasksOpen && (
-            <div class="tasks-popover" role="region" aria-label={t("active codemode")}>
+            <div class="tasks-popover no-scrollbar" role="region" aria-label={t("active codemode")}>
               <div class="tasks-list">
                 {tasks.map((task) => (
                   <div key={task.id} class="task-row">
@@ -312,19 +313,19 @@ export function Composer({
             onClick={() => onToggleTasksOpen(!tasksOpen)}
           >
             <span class="pulse-dot" />
-            <span style="flex-shrink:0">
+            <span class="tasks-bar-count">
               {tasks.length} {t("active codemode")} {tasks.length === 1 ? t("task") : t("tasks")}
             </span>
             {primaryTask?.label && (
-              <span class="muted truncate">· {primaryTask.label}</span>
+              <span class="muted truncate">{primaryTask.label}</span>
             )}
             {primaryTask?.remaining_seconds != null && (
-              <span class="muted xs mono" style="flex-shrink:0">
+              <span class="muted small mono" style="flex-shrink:0">
                 {formatRem(primaryTask.remaining_seconds)}
               </span>
             )}
             <span class="card-spacer" />
-            <span class="muted xs" style="flex-shrink:0">
+            <span class="muted small" style="flex-shrink:0">
               {tasksOpen ? t("Hide") : t("Inspect")}
             </span>
             <Icon n="chevronDown" s={12} cls={`chev-flip ${tasksOpen ? "open" : ""}`} />
@@ -367,6 +368,7 @@ export function Composer({
 
         <textarea
           ref={taRef}
+          class="no-scrollbar"
           rows={1}
           value={text}
           placeholder={
@@ -374,6 +376,8 @@ export function Composer({
               ? t("Steer running session (queues for next step)…")
               : t("Message MyGo… (Enter to send, Shift+Enter for newline)")
           }
+          onCompositionStart={ime.onCompositionStart}
+          onCompositionEnd={ime.onCompositionEnd}
           onInput={(e) => onChangeText(session.id, e.currentTarget.value)}
           onKeyDown={onKeyDown}
           onPaste={onPaste}
@@ -556,19 +560,19 @@ export function Composer({
       {summary && summary.call_count > 0 && (
         <button type="button" class="telemetry-bar" onClick={() => onOpenUsage(session.id)}>
           <span>{summary.call_count} {t("calls")}</span>
-          <span class="sep">·</span>
+          <span class="meta-div" aria-hidden="true" />
           <span class="row gap-1">
             <Icon n="database" s={12} />
-            <span>
-              {formatTokens(totalTokens)} tok
-              {cachePct != null ? ` · ${t("cache hit")} ${cachePct}%` : ""}
-            </span>
+            <span>{formatTokens(totalTokens)} tok</span>
+            {cachePct != null && (
+              <span class="muted">{t("cache hit")} {cachePct}%</span>
+            )}
           </span>
-          <span class="sep">·</span>
+          <span class="meta-div" aria-hidden="true" />
           <span class="mono">{formatCost(summary.cost_nano_usd)}</span>
           {ctxPct != null && (
             <>
-              <span class="sep">·</span>
+              <span class="meta-div" aria-hidden="true" />
               <span class={`row gap-1 ${ringLevel}`}>
                 <svg width="14" height="14" viewBox="0 0 14 14" class="ring-meter" aria-hidden="true">
                   <circle cx="7" cy="7" r="5.5" class="ring-track" />

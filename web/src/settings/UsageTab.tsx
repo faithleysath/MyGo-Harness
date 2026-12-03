@@ -101,10 +101,10 @@ export function UsageTab({
             <strong>{formatCost(summary.cost_nano_usd)}</strong>
           </div>
           <div class="kpi">
-            <span>
-              {t("Calls")}
+            <span class="meta-inline">
+              <span>{t("Calls")}</span>
               {summary.failed_count > 0 && (
-                <span class="err-text"> · {summary.failed_count} {t("err")}</span>
+                <span class="err-text">{summary.failed_count} {t("err")}</span>
               )}
             </span>
             <strong>{summary.succeeded_count} / {summary.call_count}</strong>
@@ -141,35 +141,37 @@ export function UsageTab({
                     <span class={`pill pill-${c.status}`}>{statusText(c.status, locale)}</span>
                     {c.reasoning_effort && <span class="pill">{c.reasoning_effort}</span>}
                   </div>
-                  <div class="muted truncate">
-                    {c.session_id != null ? (sess?.title || t("Untitled session")) : t("deleted")}
-                    {durMs != null ? ` · ${formatDuration(durMs)}` : ""}
-                    {` · ${formatRelTimeLoc(c.started_at, locale)}`}
+                  <div class="meta-inline muted">
+                    <span class="truncate">{c.session_id != null ? (sess?.title || t("Untitled session")) : t("deleted")}</span>
+                    {durMs != null && <span class="mono">{formatDuration(durMs)}</span>}
+                    <span>{formatRelTimeLoc(c.started_at, locale)}</span>
                   </div>
                   {c.error_summary && <div class="err-text truncate">{c.error_summary}</div>}
                 </div>
                 <div class="call-head-metrics mono">
                   <div>{formatCost(c.cost_nano_usd)}</div>
-                  <div class="muted xs">
+                  <div class="muted small">
                     {formatTokens(totalInputTokens(c))} → {formatTokens(c.output_tokens)}
                   </div>
                 </div>
               </div>
               {expanded && (
                 <div class="call-detail small">
-                  <div class="row gap-1" style="flex-wrap:wrap">
-                    <span class="muted">ID:</span> <span class="mono">{c.id}</span>
-                    <span>·</span>
-                    <span class="muted">{t("Started")}:</span> <span class="mono">{formatAbsTime(c.started_at)}</span>
+                  <div class="meta-inline">
+                    <span><span class="muted">ID:</span> <span class="mono">{c.id}</span></span>
+                    <span><span class="muted">{t("Started")}:</span> <span class="mono">{formatAbsTime(c.started_at)}</span></span>
                     {c.http_status != null && (
-                      <> · <span class="muted">HTTP:</span> <span class="mono">{c.http_status}</span></>
+                      <span><span class="muted">HTTP:</span> <span class="mono">{c.http_status}</span></span>
                     )}
                     {c.upstream_response_id && (
-                      <> · <span class="muted">Upstream:</span> <span class="mono">{c.upstream_response_id}</span></>
+                      <span><span class="muted">Upstream:</span> <span class="mono">{c.upstream_response_id}</span></span>
                     )}
                   </div>
-                  <div class="mono muted xs">
-                    {t("Uncached")} {c.input_uncached_tokens ?? 0} · {t("Cache read")} {c.cache_read_tokens ?? 0} · {t("Cache write")} {c.cache_write_tokens ?? 0} · {t("Output")} {c.output_tokens ?? 0}
+                  <div class="meta-inline mono muted">
+                    <span>{t("Uncached")} {c.input_uncached_tokens ?? 0}</span>
+                    <span>{t("Cache read")} {c.cache_read_tokens ?? 0}</span>
+                    <span>{t("Cache write")} {c.cache_write_tokens ?? 0}</span>
+                    <span>{t("Output")} {c.output_tokens ?? 0}</span>
                   </div>
                 </div>
               )}

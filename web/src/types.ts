@@ -366,3 +366,67 @@ export interface SubmittedComposerSnapshot {
   textVersion: number;
   attachmentIds: Set<string>;
 }
+
+export type SystemMode = "service_user" | "service_system" | "standalone";
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "downloading"
+  | "installing"
+  | "restarting"
+  | "updated"
+  | "up_to_date"
+  | "error";
+
+export interface UpdateJobStatus {
+  phase: UpdatePhase;
+  target_version: string | null;
+  message: string | null;
+  error: string | null;
+  updated_at: number;
+}
+
+export interface SystemInfo {
+  version: string;
+  release_version: string;
+  target: string;
+  os: string;
+  arch: string;
+  mode: SystemMode;
+  can_update: boolean;
+  can_restart: boolean;
+  active_sessions: number;
+  update_status: UpdateJobStatus;
+}
+
+export interface ReleaseSummary {
+  tag_name: string;
+  version: string;
+  name: string | null;
+  prerelease: boolean;
+  published_at: string | null;
+  html_url: string | null;
+  body: string;
+  has_asset: boolean;
+}
+
+export interface UpdateCheck {
+  current_version: string;
+  channel: string;
+  checked_at: number;
+  update_available: boolean;
+  latest: ReleaseSummary | null;
+  releases: ReleaseSummary[];
+}
+
+export interface ChangelogEntry {
+  version: string;
+  date: string | null;
+  body: string;
+}
+
+export interface ChangelogResponse {
+  current_version: string;
+  release_version: string;
+  entries: ChangelogEntry[];
+}

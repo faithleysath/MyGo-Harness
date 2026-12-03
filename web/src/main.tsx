@@ -7,6 +7,7 @@ import {
   createSession as storeCreateSession,
   deleteBranch,
   deleteSession,
+  dismissRestartOverlay,
   forkActiveFromItem,
   forkSession,
   initAuth,
@@ -33,6 +34,7 @@ import {
   useAppState,
   withdrawActiveMsg,
 } from "./appStore.ts";
+import { ChangelogModal } from "./ChangelogModal.tsx";
 import { Composer } from "./Composer.tsx";
 import type { ClusterNodeOption } from "./Composer.tsx";
 import {
@@ -49,11 +51,11 @@ import { BrandMark, Icon } from "./Icons.tsx";
 import { ContextView, TraceView } from "./Inspector.tsx";
 import { Settings } from "./Settings.tsx";
 import type { SettingsTabId } from "./Settings.tsx";
-import { Sidebar } from "./Sidebar.tsx";
+import { SIDEBAR_DEFAULT_WIDTH, Sidebar, clampSidebarWidth } from "./Sidebar.tsx";
 import { emptyComposer } from "./state.ts";
 import { Timeline } from "./Timeline.tsx";
 import type { ClusterStatus, MainTab, SessionInfo, SseStatus, ThemePref } from "./types.ts";
-import { InlineConfirm, ToastHost, parseErrorSummary } from "./ui.tsx";
+import { InlineConfirm, ModalDialog, ToastHost, parseErrorSummary, useImeGuard } from "./ui.tsx";
 
 consumeHashToken();
 
@@ -63,6 +65,14 @@ function readThemePref(): ThemePref {
     if (v === "light" || v === "dark") return v;
   } catch {}
   return "system";
+}
+
+function readSidebarWidth(): number {
+  try {
+    const raw = Number(localStorage.getItem("mygo_sidebar_width"));
+    if (Number.isFinite(raw) && raw > 0) return clampSidebarWidth(raw);
+  } catch {}
+  return SIDEBAR_DEFAULT_WIDTH;
 }
 
 function resolveTheme(pref: ThemePref): "light" | "dark" {
@@ -127,7 +137,7 @@ function TokenGate({
         <div class="brand">
           <BrandMark size={24} />
           <span class="brand-name">MyGo</span>
-          <span class="brand-tag">HARNESS</span>
+          <span class="brand-tag">Harness</span>
         </div>
         <p class="muted">{t("Enter the daemon TCP Bearer token to connect.")}</p>
         {err && <div class="err-inline">{err}</div>}
@@ -213,6 +223,7 @@ function TopBar({
   const [confirmDeleteHead, setConfirmDeleteHead] = useState<string | null>(null);
   const branchMenuRef = useRef<HTMLDivElement>(null);
   const titleInputRef = useRef<HTMLInputElement>(null);
+  const ime = useImeGuard();
 
   useEffect(() => {
     setTitle(session?.title || "");
@@ -300,10 +311,12 @@ function TopBar({
               class="title-input-edit"
               placeholder={t("Untitled session")}
               value={title}
+              onCompositionStart={ime.onCompositionStart}
+              onCompositionEnd={ime.onCompositionEnd}
               onInput={(e) => setTitle(e.currentTarget.value)}
               onBlur={commitTitle}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.isComposing) e.currentTarget.blur();
+                if (e.key === "Enter" && !ime.isImeEnter(e)) e.currentTarget.blur();
                 else if (e.key === "Escape") {
                   e.preventDefault();
                   cancelTitle();
@@ -314,7 +327,7 @@ function TopBar({
             <button
               type="button"
               class="title-display"
-              title={`${session.title || t("Untitled session")} · ${t("Rename session")}`}
+              title={t("Rename session")}
               onClick={startEditTitle}
             >
               <span class={`truncate ${!session.title ? "muted" : ""}`}>
@@ -368,7 +381,7 @@ function TopBar({
                             <div class="branch-row-primary">
                               <strong>#{idx + 1}</strong>
                               <span class="truncate">
-                                {b.depth} {t("items")} · @{nodeLabel}
+                                {b.depth} {t("items")} @{nodeLabel}
                               </span>
                               {isActive && <span class="pill pill-running">{t("Active")}</span>}
                             </div>
@@ -508,6 +521,7 @@ function App() {
   const [activeTab, setActiveTab] = useState<MainTab>("chat");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(readSidebarWidth);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem("mygo_sidebar_collapsed") === "1";
@@ -520,6 +534,7 @@ function App() {
     tab: SettingsTabId;
     sessionFilter: string;
   }>({ open: false, tab: "models", sessionFilter: "" });
+  const [changelogOpen, setChangelogOpen] = useState(false);
   const [dismissedErrKey, setDismissedErrKey] = useState("");
   const [errExpanded, setErrExpanded] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -567,6 +582,15 @@ function App() {
       } catch {}
       return next;
     });
+  }, []);
+
+  const handleChangeSidebarWidth = useCallback((nextWidth: number) => {
+    const clamped = clampSidebarWidth(nextWidth);
+    setSidebarWidth(clamped);
+    try {
+      if (clamped === SIDEBAR_DEFAULT_WIDTH) localStorage.removeItem("mygo_sidebar_width");
+      else localStorage.setItem("mygo_sidebar_width", String(clamped));
+    } catch {}
   }, []);
 
   const openSidebar = useCallback(() => {
@@ -724,9 +748,11 @@ function App() {
             activeId={store.activeId}
             open={sidebarOpen}
             collapsed={sidebarCollapsed}
+            width={sidebarWidth}
             searchOpen={searchOpen}
             clusterStatus={store.clusterStatus}
             globalSseStatus={store.globalSseStatus}
+            updateCheck={store.updateCheck}
             nodeNameById={nodeNameById}
             themePref={themePref}
             searchInputRef={searchInputRef}
@@ -736,6 +762,7 @@ function App() {
             onCycleTheme={cycleTheme}
             onOpenSettingsTab={(tab) => openSettings(tab)}
             onToggleCollapse={toggleSidebarCollapse}
+            onChangeWidth={handleChangeSidebarWidth}
             onSetSearchOpen={setSearchOpen}
             onClose={() => setSidebarOpen(false)}
           />
@@ -909,7 +936,7 @@ function App() {
                   <div class="brand">
                     <BrandMark size={26} />
                     <span class="brand-name">MyGo</span>
-                    <span class="brand-tag">HARNESS</span>
+                    <span class="brand-tag">Harness</span>
                   </div>
                   {availableModelsCount === 0 ? (
                     <>
@@ -947,25 +974,77 @@ function App() {
             )}
           </main>
 
-          {settingsState.open && (
-            <Settings
-              providers={store.providers}
-              models={store.models}
-              sessions={store.sessions}
-              mcpRefreshNonce={store.mcpRefreshNonce}
-              themePref={themePref}
-              localePref={localePref}
-              initialTab={settingsState.tab}
-              initialSessionFilter={settingsState.sessionFilter}
-              onSetThemePref={setThemePrefState}
-              onSetLocalePref={setLocalePrefState}
-              onRefreshCatalog={loadCatalog}
-              onClusterChanged={handleClusterChanged}
-              onToast={showToast}
-              onSignOut={handleSignOut}
-              onClose={closeSettings}
-            />
-          )}
+          <Settings
+            open={settingsState.open}
+            providers={store.providers}
+            models={store.models}
+            sessions={store.sessions}
+            mcpRefreshNonce={store.mcpRefreshNonce}
+            themePref={themePref}
+            localePref={localePref}
+            systemInfo={store.systemInfo}
+            updateCheck={store.updateCheck}
+            updateChecking={store.updateChecking}
+            updateCheckErr={store.updateCheckErr}
+            initialTab={settingsState.tab}
+            initialSessionFilter={settingsState.sessionFilter}
+            onOpenChangelog={() => setChangelogOpen(true)}
+            onSetThemePref={setThemePrefState}
+            onSetLocalePref={setLocalePrefState}
+            onRefreshCatalog={loadCatalog}
+            onClusterChanged={handleClusterChanged}
+            onToast={showToast}
+            onSignOut={handleSignOut}
+            onClose={closeSettings}
+          />
+          <ChangelogModal
+            open={changelogOpen}
+            updateCheck={store.updateCheck}
+            onClose={() => setChangelogOpen(false)}
+          />
+          <ModalDialog
+            open={store.restartState !== "idle"}
+            onClose={() => {
+              if (store.restartState === "reauth") dismissRestartOverlay();
+            }}
+            ariaLabel={t("Restarting service")}
+            className="modal modal-compact"
+            closeOnBackdrop={false}
+          >
+            <div class="modal-head">
+              <span class="modal-title">
+                {store.restartState === "reauth" ? t("Service restarted") : t("Restarting service")}
+              </span>
+            </div>
+            <div class="modal-body no-scrollbar">
+              {store.restartState === "restarting" ? (
+                <div class="tab-stack">
+                  <div class="thinking-row" style="padding:0">
+                    <span class="dots" aria-hidden="true"><i /><i /><i /></span>
+                    <span>
+                      {store.restartTargetVersion
+                        ? `${t("Updating to")} ${store.restartTargetVersion}…`
+                        : t("Waiting for MyGo Harness to come back…")}
+                    </span>
+                  </div>
+                  <p class="muted small" style="margin:0">
+                    {t("This page will reconnect automatically once the service is ready.")}
+                  </p>
+                </div>
+              ) : (
+                <div class="tab-stack">
+                  <p class="small" style="margin:0">
+                    {t("The service restarted with a new session token. Run mygo webui (or open WebUI from the tray) to sign in automatically, or enter the new token manually.")}
+                  </p>
+                  <div class="row gap-1">
+                    <button type="button" class="btn-primary btn-sm" onClick={dismissRestartOverlay}>
+                      {t("Sign in again")}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </ModalDialog>
           <ToastHost toasts={store.toasts} />
         </div>
       )}
