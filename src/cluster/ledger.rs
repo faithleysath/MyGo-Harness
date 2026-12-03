@@ -445,6 +445,20 @@ pub struct LlmCallWire {
     pub output_tokens: Option<i64>,
     pub pricing_snapshot: Option<String>,
     pub cost_nano_usd: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_bytes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_bytes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttfb_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<String>,
     pub origin_node_id: String,
     pub origin_seq: i64,
 }
@@ -2642,6 +2656,13 @@ pub fn merge_llm_call_wire(conn: &Connection, w: &LlmCallWire) -> Result<bool> {
     });
     let bounded_usage = crate::calls::clamp_raw_usage_str(w.raw_usage.clone());
     let bounded_resp_id = crate::calls::clamp_response_id(w.upstream_response_id.clone());
+    let bounded_metrics = crate::calls::clamp_metrics_str(w.metrics.clone());
+    let req_bytes = w.request_bytes.filter(|v| *v >= 0);
+    let resp_bytes = w.response_bytes.filter(|v| *v >= 0);
+    let ttfb_ms = w.ttfb_ms.filter(|v| *v >= 0);
+    let ttft_ms = w.ttft_ms.filter(|v| *v >= 0);
+    let reasoning_tokens = w.reasoning_tokens.filter(|v| *v >= 0);
+    let retry_count = w.retry_count.unwrap_or(0).max(0);
 
     let mut changed = false;
     match existing {
@@ -2652,8 +2673,9 @@ pub fn merge_llm_call_wire(conn: &Connection, w: &LlmCallWire) -> Result<bool> {
                     started_at, finished_at, status, upstream_response_id, http_status,
                     error_summary, raw_usage, input_uncached_tokens, cache_read_tokens,
                     cache_write_tokens, output_tokens, pricing_snapshot, cost_nano_usd,
-                    origin_node_id, origin_seq
-                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    request_bytes, response_bytes, ttfb_ms, ttft_ms, reasoning_tokens,
+                    retry_count, metrics, origin_node_id, origin_seq
+                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             )?
             .execute(params![
                 w.id,
@@ -2675,6 +2697,13 @@ pub fn merge_llm_call_wire(conn: &Connection, w: &LlmCallWire) -> Result<bool> {
                 w.output_tokens,
                 &w.pricing_snapshot,
                 w.cost_nano_usd,
+                req_bytes,
+                resp_bytes,
+                ttfb_ms,
+                ttft_ms,
+                reasoning_tokens,
+                retry_count,
+                &bounded_metrics,
                 &w.origin_node_id,
                 w.origin_seq
             ])?;
@@ -2699,7 +2728,9 @@ pub fn merge_llm_call_wire(conn: &Connection, w: &LlmCallWire) -> Result<bool> {
                              http_status=?6, error_summary=?7, raw_usage=?8,
                              input_uncached_tokens=?9, cache_read_tokens=?10,
                              cache_write_tokens=?11, output_tokens=?12,
-                             pricing_snapshot=?13, cost_nano_usd=?14, origin_seq=?15
+                             pricing_snapshot=?13, cost_nano_usd=?14,
+                             request_bytes=?15, response_bytes=?16, ttfb_ms=?17, ttft_ms=?18,
+                             reasoning_tokens=?19, retry_count=?20, metrics=?21, origin_seq=?22
                          WHERE id=?1",
                     )?
                     .execute(params![
@@ -2717,6 +2748,13 @@ pub fn merge_llm_call_wire(conn: &Connection, w: &LlmCallWire) -> Result<bool> {
                         w.output_tokens,
                         &w.pricing_snapshot,
                         w.cost_nano_usd,
+                        req_bytes,
+                        resp_bytes,
+                        ttfb_ms,
+                        ttft_ms,
+                        reasoning_tokens,
+                        retry_count,
+                        &bounded_metrics,
                         w.origin_seq.max(cur_seq)
                     ])?;
                 } else {
@@ -3456,19 +3494,21 @@ pub fn read_catalog_delta(
                 min(coalesce(length(CAST(raw_usage AS BLOB)), 0), ?1)
                 + min(coalesce(length(CAST(error_summary AS BLOB)), 0), ?2)
                 + min(coalesce(length(CAST(upstream_response_id AS BLOB)), 0), ?3)
+                + min(coalesce(length(CAST(metrics AS BLOB)), 0), ?4)
                 + coalesce(length(CAST(reasoning_effort AS BLOB)), 0)
                 + length(CAST(origin_node_id AS BLOB))
-                + coalesce(length(CAST(pricing_snapshot AS BLOB)), 0) + 256
+                + coalesce(length(CAST(pricing_snapshot AS BLOB)), 0) + 320
          FROM llm_calls
-         WHERE origin_node_id = ?4 AND origin_seq > ?5
-         ORDER BY origin_seq ASC, id ASC LIMIT ?6",
+         WHERE origin_node_id = ?5 AND origin_seq > ?6
+         ORDER BY origin_seq ASC, id ASC LIMIT ?7",
     )?;
     let mut call_full_stmt = conn.prepare_cached(
         "SELECT id, session_id, model_id, reasoning_effort, input_end_position, input_head,
                 started_at, finished_at, status, upstream_response_id, http_status,
                 error_summary, raw_usage, input_uncached_tokens, cache_read_tokens,
                 cache_write_tokens, output_tokens, pricing_snapshot, cost_nano_usd,
-                origin_node_id, origin_seq
+                request_bytes, response_bytes, ttfb_ms, ttft_ms, reasoning_tokens,
+                retry_count, metrics, origin_node_id, origin_seq
          FROM llm_calls WHERE id = ?1",
     )?;
     for (origin_node_id, local_max) in local_calls_vec {
@@ -3486,6 +3526,7 @@ pub fn read_catalog_delta(
                     crate::calls::MAX_STORED_RAW_USAGE_BYTES as i64,
                     crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES as i64,
                     crate::calls::MAX_STORED_RESPONSE_ID_BYTES as i64,
+                    crate::calls::MAX_STORED_METRICS_BYTES as i64,
                     &origin_node_id,
                     remote_seq,
                     DELTA_PAGE_LIMIT as i64
@@ -3542,8 +3583,15 @@ pub fn read_catalog_delta(
                         output_tokens: r.get(16)?,
                         pricing_snapshot: r.get(17)?,
                         cost_nano_usd: r.get(18)?,
-                        origin_node_id: r.get(19)?,
-                        origin_seq: r.get(20)?,
+                        request_bytes: r.get(19)?,
+                        response_bytes: r.get(20)?,
+                        ttfb_ms: r.get(21)?,
+                        ttft_ms: r.get(22)?,
+                        reasoning_tokens: r.get(23)?,
+                        retry_count: Some(r.get(24)?),
+                        metrics: crate::calls::clamp_metrics_str(r.get(25)?),
+                        origin_node_id: r.get(26)?,
+                        origin_seq: r.get(27)?,
                     })
                 })
                 .optional()?

@@ -257,6 +257,15 @@ impl<K: Prefix> Id<K> {
         unsafe { std::str::from_utf8_unchecked(&self.bytes) }
     }
 
+    pub fn timestamp_ms(&self) -> i64 {
+        let Some(raw) = decode_base32(&self.bytes[4..]) else {
+            return 0;
+        };
+        let mut ts_bytes = [0u8; 8];
+        ts_bytes[2..8].copy_from_slice(&raw[0..6]);
+        i64::try_from(u64::from_be_bytes(ts_bytes)).unwrap_or(i64::MAX)
+    }
+
     pub fn suffix(&self) -> &str {
         &self.as_str()[4..]
     }

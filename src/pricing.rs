@@ -329,7 +329,34 @@ pub struct Settlement {
     pub cache_read_tokens: Option<i64>,
     pub cache_write_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
     pub cost_nano_usd: Option<i64>,
+}
+
+pub fn cache_saved_nano_usd(snapshot: Option<&Value>, cache_read_tokens: Option<i64>) -> Option<i64> {
+    let cached = cache_read_tokens?;
+    let snap = snapshot?;
+    let idx = snap.get("matched_tier_index")?.as_u64()? as usize;
+    let tier_val = snap.get("tiers")?.as_array()?.get(idx)?;
+    let tier = Tier::deserialize(tier_val).ok()?;
+    if cached <= 0 {
+        return Some(0);
+    }
+    let input_rate = tier.rates.input.as_deref()?;
+    let cache_rate = tier.rates.cache_read.as_deref()?;
+    let mut base_int = 0u128;
+    let mut base_frac = Vec::new();
+    add_scaled_cost(input_rate, cached, &mut base_int, &mut base_frac)?;
+    if base_frac.first().is_some_and(|&d| d >= 5) {
+        base_int = base_int.checked_add(1)?;
+    }
+    let mut read_int = 0u128;
+    let mut read_frac = Vec::new();
+    add_scaled_cost(cache_rate, cached, &mut read_int, &mut read_frac)?;
+    if read_frac.first().is_some_and(|&d| d >= 5) {
+        read_int = read_int.checked_add(1)?;
+    }
+    i64::try_from(base_int.saturating_sub(read_int)).ok()
 }
 
 fn count(value: &Value) -> Option<i64> {
@@ -386,6 +413,8 @@ pub fn settle(
         result.cache_read_tokens = optional_count("cache_read_input_tokens");
         result.cache_write_tokens = optional_count("cache_creation_input_tokens");
         result.output_tokens = count(&usage["output_tokens"]);
+        result.reasoning_tokens = count(&usage["thinking_tokens"])
+            .or_else(|| count(&usage["output_tokens_details"]["reasoning_tokens"]));
         let total = result
             .input_uncached_tokens
             .and_then(|n| n.checked_add(result.cache_read_tokens?))
@@ -406,6 +435,12 @@ pub fn settle(
         _ => ("input_tokens", "input_tokens_details", "output_tokens"),
     };
     result.output_tokens = count(&usage[output]);
+    result.reasoning_tokens = match protocol {
+        Protocol::OpenaiChat => count(&usage["completion_tokens_details"]["reasoning_tokens"])
+            .or_else(|| count(&usage["reasoning_tokens"])),
+        _ => count(&usage["output_tokens_details"]["reasoning_tokens"])
+            .or_else(|| count(&usage["reasoning_tokens"])),
+    };
     let input = count(&usage[input]);
     let rates = result
         .snapshot

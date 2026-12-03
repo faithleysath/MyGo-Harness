@@ -82,7 +82,13 @@ pub(super) fn thinking_budget(effort: &str) -> Option<u32> {
     }
 }
 
-pub(super) async fn body(db: Db, sid: SessionId, input: &Input) -> Result<reqwest::Body> {
+pub(super) async fn body(
+    db: Db,
+    sid: SessionId,
+    input: &Input,
+    origin: std::time::Instant,
+    stats: std::sync::Arc<media::RequestBodyStats>,
+) -> Result<reqwest::Body> {
     let protocol = input.protocol;
     let mut fields = json!({"model":input.model});
     let effort = input.effort.as_deref();
@@ -123,5 +129,8 @@ pub(super) async fn body(db: Db, sid: SessionId, input: &Input) -> Result<reqwes
     let mut prefix = serde_json::to_vec(&fields).map_err(|e| Error::internal(e.to_string()))?;
     prefix.pop(); // The static fields continue the same object and open its messages array.
     prefix.extend_from_slice(static_fields(protocol));
-    media::messages_input(db, sid, input.end, input.head, prefix, protocol).await
+    media::messages_input(
+        db, sid, input.end, input.head, prefix, protocol, origin, stats,
+    )
+    .await
 }

@@ -2,9 +2,16 @@ use super::{Failure, INSTRUCTIONS, Input, Protocol, Turn, fatal, has_answer, ups
 use crate::{Error, Result, calls::Report, id::SessionId, store::Db, tools};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
-pub(super) async fn body(db: Db, sid: SessionId, input: &Input) -> Result<reqwest::Body> {
+pub(super) async fn body(
+    db: Db,
+    sid: SessionId,
+    input: &Input,
+    origin: Instant,
+    stats: Arc<crate::media::RequestBodyStats>,
+) -> Result<reqwest::Body> {
     static STATIC_TOOLS_AND_DEV: OnceLock<Vec<u8>> = OnceLock::new();
     let tools_and_dev = STATIC_TOOLS_AND_DEV.get_or_init(|| {
         let tools =
@@ -31,6 +38,8 @@ pub(super) async fn body(db: Db, sid: SessionId, input: &Input) -> Result<reqwes
         input.head,
         prefix,
         Protocol::OpenaiResponses,
+        origin,
+        stats,
     )
     .await
 }

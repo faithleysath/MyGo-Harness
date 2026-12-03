@@ -11,8 +11,15 @@ use crate::{
 use futures_util::{StreamExt, TryStreamExt};
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
-use serde_json::Value;
-use std::{io, time::Duration};
+use serde_json::{Map, Value, json};
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     task::JoinSet,
     time::{Instant, timeout, timeout_at},
@@ -160,6 +167,75 @@ const INSTRUCTIONS: &str = concat!(
     "- Before recommending destructive or maintenance shell commands to the user, verify unfamiliar subcommands read-only on the intended node (e.g. checking tool availability or `--help`) rather than guessing flags."
 );
 
+#[derive(Default)]
+struct StreamTiming {
+    send_start: Option<std::time::Instant>,
+    ttft_ms: Option<i64>,
+    first_reasoning_ms: Option<i64>,
+    last_reasoning_ms: Option<i64>,
+    reasoning_chars: u64,
+    first_answer_ms: Option<i64>,
+    last_answer_ms: Option<i64>,
+    answer_chars: u64,
+    first_tool_ms: Option<i64>,
+    last_tool_ms: Option<i64>,
+    tool_args_chars: u64,
+    last_chunk_ms: Option<i64>,
+    max_chunk_gap_ms: i64,
+    gap_sum_ms: i64,
+    gap_count: u64,
+}
+
+impl StreamTiming {
+    fn new(send_start: std::time::Instant) -> Self {
+        Self {
+            send_start: Some(send_start),
+            ..Self::default()
+        }
+    }
+
+    fn observe(&mut self, field: &'static str, delta: &str) {
+        let Some(start) = self.send_start else { return };
+        let now_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
+        if self.ttft_ms.is_none() {
+            self.ttft_ms = Some(now_ms);
+        }
+        if let Some(prev) = self.last_chunk_ms {
+            let gap = (now_ms - prev).max(0);
+            if gap > self.max_chunk_gap_ms {
+                self.max_chunk_gap_ms = gap;
+            }
+            self.gap_sum_ms = self.gap_sum_ms.saturating_add(gap);
+            self.gap_count = self.gap_count.saturating_add(1);
+        }
+        self.last_chunk_ms = Some(now_ms);
+        let chars = delta.chars().count() as u64;
+        match field {
+            "reasoning" => {
+                if self.first_reasoning_ms.is_none() {
+                    self.first_reasoning_ms = Some(now_ms);
+                }
+                self.last_reasoning_ms = Some(now_ms);
+                self.reasoning_chars = self.reasoning_chars.saturating_add(chars);
+            }
+            "arguments" => {
+                if self.first_tool_ms.is_none() {
+                    self.first_tool_ms = Some(now_ms);
+                }
+                self.last_tool_ms = Some(now_ms);
+                self.tool_args_chars = self.tool_args_chars.saturating_add(chars);
+            }
+            _ => {
+                if self.first_answer_ms.is_none() {
+                    self.first_answer_ms = Some(now_ms);
+                }
+                self.last_answer_ms = Some(now_ms);
+                self.answer_chars = self.answer_chars.saturating_add(chars);
+            }
+        }
+    }
+}
+
 struct DeltaBatcher<'a> {
     streams: &'a crate::events::Hub,
     sid: SessionId,
@@ -167,10 +243,16 @@ struct DeltaBatcher<'a> {
     key: Option<(u32, &'static str)>,
     buf: String,
     flush_at: Option<Instant>,
+    timing: StreamTiming,
 }
 
 impl<'a> DeltaBatcher<'a> {
-    fn new(streams: &'a crate::events::Hub, sid: SessionId, call_id: CallId) -> Self {
+    fn new(
+        streams: &'a crate::events::Hub,
+        sid: SessionId,
+        call_id: CallId,
+        send_start: std::time::Instant,
+    ) -> Self {
         Self {
             streams,
             sid,
@@ -178,6 +260,7 @@ impl<'a> DeltaBatcher<'a> {
             key: None,
             buf: String::new(),
             flush_at: None,
+            timing: StreamTiming::new(send_start),
         }
     }
 
@@ -185,6 +268,7 @@ impl<'a> DeltaBatcher<'a> {
         if delta.is_empty() {
             return;
         }
+        self.timing.observe(field, delta);
         if self.key.is_some_and(|k| k != (output_index, field)) {
             self.flush();
         }
@@ -207,6 +291,189 @@ impl<'a> DeltaBatcher<'a> {
                     .append_delta(self.sid, self.call_id, idx, field, &delta);
             }
         }
+    }
+}
+
+fn http_version_str(v: reqwest::Version) -> &'static str {
+    if v == reqwest::Version::HTTP_10 {
+        "HTTP/1.0"
+    } else if v == reqwest::Version::HTTP_11 {
+        "HTTP/1.1"
+    } else if v == reqwest::Version::HTTP_2 {
+        "HTTP/2"
+    } else if v == reqwest::Version::HTTP_3 {
+        "HTTP/3"
+    } else {
+        "unknown"
+    }
+}
+
+fn header_str(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| crate::calls::truncate_utf8(s, 128))
+}
+
+fn header_i64(headers: &reqwest::header::HeaderMap, name: &str) -> Option<i64> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+}
+
+fn extract_upstream_headers(headers: &reqwest::header::HeaderMap) -> Option<Value> {
+    let mut up = Map::new();
+    if let Some(id) = header_str(headers, "x-request-id").or_else(|| header_str(headers, "request-id"))
+    {
+        up.insert("request_id".into(), Value::String(id));
+    }
+    if let Some(ms) = header_i64(headers, "openai-processing-ms").filter(|v| *v >= 0) {
+        up.insert("processing_ms".into(), json!(ms));
+    }
+    if let Some(ray) = header_str(headers, "cf-ray") {
+        up.insert("cf_ray".into(), Value::String(ray));
+    }
+    let mut rl = Map::new();
+    for (out_key, h1, h2) in [
+        ("limit_requests", "x-ratelimit-limit-requests", "anthropic-ratelimit-requests-limit"),
+        ("remaining_requests", "x-ratelimit-remaining-requests", "anthropic-ratelimit-requests-remaining"),
+        ("limit_tokens", "x-ratelimit-limit-tokens", "anthropic-ratelimit-tokens-limit"),
+        ("remaining_tokens", "x-ratelimit-remaining-tokens", "anthropic-ratelimit-tokens-remaining"),
+        ("remaining_input_tokens", "", "anthropic-ratelimit-input-tokens-remaining"),
+        ("remaining_output_tokens", "", "anthropic-ratelimit-output-tokens-remaining"),
+    ] {
+        let val = (!h1.is_empty())
+            .then(|| header_i64(headers, h1))
+            .flatten()
+            .or_else(|| header_i64(headers, h2));
+        if let Some(n) = val {
+            rl.insert(out_key.into(), json!(n));
+        }
+    }
+    for (out_key, h1, h2) in [
+        ("reset_requests", "x-ratelimit-reset-requests", "anthropic-ratelimit-requests-reset"),
+        ("reset_tokens", "x-ratelimit-reset-tokens", "anthropic-ratelimit-tokens-reset"),
+    ] {
+        let val = header_str(headers, h1).or_else(|| header_str(headers, h2));
+        if let Some(s) = val {
+            rl.insert(out_key.into(), Value::String(s));
+        }
+    }
+    if !rl.is_empty() {
+        up.insert("ratelimit".into(), Value::Object(rl));
+    }
+    (!up.is_empty()).then_some(Value::Object(up))
+}
+
+struct CallTelemetry {
+    protocol: Protocol,
+    build_ms: i64,
+    body_stats: Arc<crate::media::RequestBodyStats>,
+    response_bytes: Arc<AtomicU64>,
+    ttfb_ms: Option<i64>,
+    http_version: Option<&'static str>,
+    remote_addr: Option<String>,
+    upstream: Option<Value>,
+    first_sse_ms: Option<i64>,
+    sse_events: u64,
+}
+
+impl CallTelemetry {
+    fn write_to(&self, report: &mut Report, timing: Option<&StreamTiming>) {
+        let req_bytes = self.body_stats.request_bytes.load(Ordering::Relaxed);
+        if req_bytes > 0 {
+            report.request_bytes = i64::try_from(req_bytes).ok();
+        }
+        let resp_bytes = self.response_bytes.load(Ordering::Relaxed);
+        if resp_bytes > 0 || self.ttfb_ms.is_some() {
+            report.response_bytes = i64::try_from(resp_bytes).ok();
+        }
+        report.ttfb_ms = self.ttfb_ms;
+        if let Some(t) = timing {
+            report.ttft_ms = t.ttft_ms;
+        }
+        report.stream_ended_at = Some(chrono::Utc::now().timestamp_millis());
+
+        let mut m = Map::new();
+        m.insert("protocol".into(), json!(self.protocol.as_str()));
+        m.insert("build_ms".into(), json!(self.build_ms.max(0)));
+        let media_bytes = self.body_stats.request_media_bytes.load(Ordering::Relaxed);
+        if media_bytes > 0 {
+            m.insert("request_media_bytes".into(), json!(media_bytes));
+        }
+        let upload_ms = if self.body_stats.streamed.load(Ordering::Relaxed) {
+            let done = self.body_stats.body_done_ms.load(Ordering::Relaxed);
+            if done != crate::media::RequestBodyStats::UNSET_MS {
+                let raw = i64::try_from(done).unwrap_or(i64::MAX).saturating_sub(self.build_ms).max(0);
+                Some(self.ttfb_ms.map_or(raw, |ttfb| raw.min(ttfb)))
+            } else {
+                None
+            }
+        } else if self.ttfb_ms.is_some() {
+            Some(0)
+        } else {
+            None
+        };
+        if let Some(u) = upload_ms {
+            m.insert("upload_ms".into(), json!(u));
+            if let Some(ttfb) = self.ttfb_ms {
+                m.insert("server_wait_ms".into(), json!((ttfb - u).max(0)));
+            }
+        }
+        if let Some(v) = self.http_version {
+            m.insert("http_version".into(), json!(v));
+        }
+        if let Some(ref addr) = self.remote_addr {
+            m.insert("remote_addr".into(), json!(addr));
+        }
+        if let Some(ref up) = self.upstream {
+            m.insert("upstream".into(), up.clone());
+        }
+        if self.sse_events > 0 {
+            m.insert("sse_events".into(), json!(self.sse_events));
+        }
+        if let Some(first_sse) = self.first_sse_ms {
+            if let Some(ttfb) = self.ttfb_ms {
+                m.insert("first_sse_ms".into(), json!((first_sse - ttfb).max(0)));
+            }
+        }
+        if let Some(t) = timing {
+            if let (Some(ttft), Some(first_sse)) = (t.ttft_ms, self.first_sse_ms) {
+                m.insert("prefill_wait_ms".into(), json!((ttft - first_sse).max(0)));
+            }
+            if let (Some(a), Some(b)) = (t.first_reasoning_ms, t.last_reasoning_ms) {
+                m.insert("reasoning_ms".into(), json!((b - a).max(0)));
+            }
+            if let Some(fa) = t.first_answer_ms {
+                m.insert("first_answer_ms".into(), json!(fa));
+                if let Some(la) = t.last_answer_ms {
+                    m.insert("answer_ms".into(), json!((la - fa).max(0)));
+                }
+            }
+            if let (Some(a), Some(b)) = (t.first_tool_ms, t.last_tool_ms) {
+                m.insert("tool_gen_ms".into(), json!((b - a).max(0)));
+            }
+            if t.reasoning_chars > 0 {
+                m.insert("reasoning_chars".into(), json!(t.reasoning_chars));
+            }
+            if t.answer_chars > 0 {
+                m.insert("answer_chars".into(), json!(t.answer_chars));
+            }
+            if t.tool_args_chars > 0 {
+                m.insert("tool_args_chars".into(), json!(t.tool_args_chars));
+            }
+            if t.gap_count > 0 {
+                m.insert("max_chunk_gap_ms".into(), json!(t.max_chunk_gap_ms));
+                m.insert(
+                    "avg_chunk_gap_ms".into(),
+                    json!(t.gap_sum_ms / (t.gap_count as i64)),
+                );
+            }
+        }
+        report.metrics = Some(Value::Object(m));
     }
 }
 
@@ -275,9 +542,30 @@ impl App {
         out.current_head = input.head;
         let protocol = input.protocol;
         out.report.protocol = protocol;
+        let call_origin = std::time::Instant::now();
+        let body_stats = crate::media::RequestBodyStats::new();
         let body = match protocol {
-            Protocol::OpenaiResponses => responses::body(self.db.clone(), sid, &input).await?,
-            _ => request::body(self.db.clone(), sid, &input).await?,
+            Protocol::OpenaiResponses => {
+                responses::body(self.db.clone(), sid, &input, call_origin, body_stats.clone())
+                    .await?
+            }
+            _ => {
+                request::body(self.db.clone(), sid, &input, call_origin, body_stats.clone())
+                    .await?
+            }
+        };
+        let build_ms = i64::try_from(call_origin.elapsed().as_millis()).unwrap_or(i64::MAX);
+        let mut telemetry = CallTelemetry {
+            protocol,
+            build_ms,
+            body_stats,
+            response_bytes: Arc::new(AtomicU64::new(0)),
+            ttfb_ms: None,
+            http_version: None,
+            remote_addr: None,
+            upstream: None,
+            first_sse_ms: None,
+            sse_events: 0,
         };
         let mut request = self
             .client
@@ -296,13 +584,26 @@ impl App {
         } else if let Some(key) = &input.api_key {
             request = request.bearer_auth(key);
         }
-        let res = timeout(Duration::from_secs(30), request.send())
-            .await
-            .map_err(|_| Failure::Transient("model response timeout".into()))?
-            .map_err(send_error)?;
+        let send_start = std::time::Instant::now();
+        let res = match timeout(Duration::from_secs(30), request.send()).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(err)) => {
+                telemetry.write_to(&mut out.report, None);
+                return Err(send_error(err));
+            }
+            Err(_) => {
+                telemetry.write_to(&mut out.report, None);
+                return Err(Failure::Transient("model response timeout".into()));
+            }
+        };
+        telemetry.ttfb_ms = Some(i64::try_from(send_start.elapsed().as_millis()).unwrap_or(i64::MAX));
+        telemetry.http_version = Some(http_version_str(res.version()));
+        telemetry.remote_addr = res.remote_addr().map(|a| a.to_string());
+        telemetry.upstream = extract_upstream_headers(res.headers());
         let status = res.status();
         out.report.http_status = Some(status.as_u16());
         if !status.is_success() {
+            telemetry.write_to(&mut out.report, None);
             let reason = format!("model HTTP {status}");
             return Err(
                 if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
@@ -322,12 +623,19 @@ impl App {
                     .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/event-stream"))
             })
         {
+            telemetry.write_to(&mut out.report, None);
             return Err(fatal(format!(
                 "expected a {} event stream",
                 protocol.as_str()
             )));
         }
-        let bytes = res.bytes_stream().map_err(io::Error::other);
+        let resp_counter = telemetry.response_bytes.clone();
+        let bytes = res
+            .bytes_stream()
+            .inspect_ok(move |chunk| {
+                resp_counter.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            })
+            .map_err(io::Error::other);
         let mut lines = FramedRead::new(
             StreamReader::new(bytes),
             LinesCodec::new_with_max_length(FRAME_LIMIT),
@@ -342,10 +650,10 @@ impl App {
             out,
             hard,
             run_gen,
-            batcher: DeltaBatcher::new(&self.streams, sid, input.call_id),
+            batcher: DeltaBatcher::new(&self.streams, sid, input.call_id, send_start),
             pending_answer: None,
         };
-        loop {
+        let result: std::result::Result<(), Failure> = loop {
             let flush_at = turn.batcher.flush_at;
             let line = tokio::select! {
                 biased;
@@ -359,9 +667,12 @@ impl App {
                     continue;
                 }
                 line = timeout_at(deadline, lines.next()) => {
-                    line.map_err(|_| Failure::Transient("model stream idle timeout".into()))?
-                        .ok_or_else(|| Failure::Transient("incomplete model stream".into()))?
-                        .map_err(|_| Failure::Transient("model stream read failed".into()))?
+                    match line {
+                        Err(_) => break Err(Failure::Transient("model stream idle timeout".into())),
+                        Ok(None) => break Err(Failure::Transient("incomplete model stream".into())),
+                        Ok(Some(Err(_))) => break Err(Failure::Transient("model stream read failed".into())),
+                        Ok(Some(Ok(l))) => l,
+                    }
                 }
             };
             if line.starts_with(':') {
@@ -370,7 +681,7 @@ impl App {
             }
             if let Some(field) = line.strip_prefix("data:") {
                 if data.len() + field.len() + 1 > FRAME_LIMIT {
-                    return Err(fatal("model event exceeds size limit"));
+                    break Err(fatal("model event exceeds size limit"));
                 }
                 data.push_str(field.strip_prefix(' ').unwrap_or(field));
                 data.push('\n');
@@ -379,27 +690,55 @@ impl App {
             if !line.is_empty() || data.is_empty() {
                 continue;
             }
+            telemetry.sse_events = telemetry.sse_events.saturating_add(1);
+            if telemetry.first_sse_ms.is_none() {
+                telemetry.first_sse_ms =
+                    Some(i64::try_from(send_start.elapsed().as_millis()).unwrap_or(i64::MAX));
+            }
             if let Some(decoder) = completion.as_mut() {
-                if decoder.frame(
+                match decoder.frame(
                     data.trim_end(),
                     &mut turn.batcher,
                     &mut turn.out.report,
                     input.api_key.as_deref(),
-                )? {
-                    turn.batcher.flush();
-                    let mut items = decoder.take_items()?.into_iter().peekable();
-                    while let Some((index, item)) = items.next() {
-                        turn.save(index as u32, item, items.peek().is_none())
-                            .await?;
+                ) {
+                    Ok(true) => {
+                        turn.batcher.flush();
+                        let items = match decoder.take_items() {
+                            Ok(v) => v,
+                            Err(e) => break Err(e),
+                        };
+                        let mut items = items.into_iter().peekable();
+                        let mut save_err = None;
+                        while let Some((index, item)) = items.next() {
+                            if let Err(e) = turn
+                                .save(index as u32, item, items.peek().is_none())
+                                .await
+                            {
+                                save_err = Some(Failure::from(e));
+                                break;
+                            }
+                        }
+                        break match save_err {
+                            Some(e) => Err(e),
+                            None => Ok(()),
+                        };
                     }
-                    return Ok(());
+                    Ok(false) => (),
+                    Err(e) => break Err(e),
                 }
-            } else if turn.responses_frame(&data).await? {
-                return Ok(());
+            } else {
+                match turn.responses_frame(&data).await {
+                    Ok(true) => break Ok(()),
+                    Ok(false) => (),
+                    Err(e) => break Err(e),
+                }
             }
             data.clear();
             deadline = Instant::now() + IDLE;
-        }
+        };
+        telemetry.write_to(&mut turn.out.report, Some(&turn.batcher.timing));
+        result
     }
 
     async fn accept(

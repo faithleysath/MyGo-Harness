@@ -136,12 +136,20 @@ CREATE TABLE llm_calls (
     output_tokens INTEGER CHECK(output_tokens IS NULL OR output_tokens>=0),
     pricing_snapshot TEXT CHECK(pricing_snapshot IS NULL OR json_valid(pricing_snapshot)),
     cost_nano_usd INTEGER CHECK(cost_nano_usd IS NULL OR cost_nano_usd>=0),
+    request_bytes INTEGER CHECK(request_bytes IS NULL OR request_bytes>=0),
+    response_bytes INTEGER CHECK(response_bytes IS NULL OR response_bytes>=0),
+    ttfb_ms INTEGER CHECK(ttfb_ms IS NULL OR ttfb_ms>=0),
+    ttft_ms INTEGER CHECK(ttft_ms IS NULL OR ttft_ms>=0),
+    reasoning_tokens INTEGER CHECK(reasoning_tokens IS NULL OR reasoning_tokens>=0),
+    retry_count INTEGER NOT NULL DEFAULT 0 CHECK(retry_count>=0),
+    metrics TEXT CHECK(metrics IS NULL OR json_type(metrics)='object'),
     origin_node_id TEXT NOT NULL DEFAULT '',
     origin_seq INTEGER NOT NULL DEFAULT 1 CHECK (origin_seq > 0)
 );
 CREATE INDEX calls_by_session ON llm_calls(session_id, id);
 CREATE INDEX calls_by_model ON llm_calls(model_id, id);
 CREATE INDEX calls_by_origin ON llm_calls(origin_node_id, origin_seq, id);
+CREATE INDEX calls_by_started ON llm_calls(started_at, id);
 CREATE INDEX calls_in_flight ON llm_calls(id) WHERE status = 'in_flight';
 
 CREATE TABLE attachments (
@@ -312,4 +320,4 @@ CREATE TABLE watched_sessions (
     session_id TEXT PRIMARY KEY
 ) WITHOUT ROWID;
 
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;

@@ -252,11 +252,7 @@ impl Db {
             crate::cluster::identity::ensure_local_node(&tx)?;
         } else {
             let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            if version != 1 {
-                return Err(Error::internal(
-                    "incompatible database schema; select a new database directory",
-                ));
-            }
+            migrate_schema(&tx, version)?;
             crate::id::seed_from_db(&tx)?;
             crate::cluster::identity::ensure_local_node(&tx)?;
         }
@@ -756,7 +752,7 @@ impl Store {
     pub fn item_saved(&self, sid: SessionId, id: ItemId) -> Result<()> {
         if self.streams.has_session_subscribers(sid) {
             let mut stmt = self.conn.prepare_cached(
-                "SELECT id,kind,payload,target_id,llm_call_id FROM items WHERE id=?",
+                "SELECT id,kind,payload,target_id,llm_call_id,origin_node_id FROM items WHERE id=?",
             )?;
             self.streams.publish_session_serializable(
                 sid,
@@ -950,15 +946,20 @@ pub struct HistoryItem {
     payload: Value,
     target_id: Option<ItemId>,
     llm_call_id: Option<CallId>,
+    created_at: i64,
+    origin_node_id: String,
 }
 
 fn history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryItem> {
+    let id: ItemId = row.get(0)?;
     Ok(HistoryItem {
-        id: row.get(0)?,
+        id,
         kind: row.get(1)?,
         payload: row.get(2)?,
         target_id: row.get(3)?,
         llm_call_id: row.get(4)?,
+        created_at: id.timestamp_ms(),
+        origin_node_id: row.get(5)?,
     })
 }
 
@@ -1238,6 +1239,57 @@ pub fn publish_tools(
 }
 
 const BATCH_BYTES: usize = 64 * 1024;
+const SCHEMA_VERSION: i64 = 2;
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)?.eq_ignore_ascii_case(column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn apply_idempotent_sql(conn: &Connection, sql: &str) -> Result<()> {
+    for raw in sql.split(';') {
+        let stmt = raw.trim();
+        if stmt.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = stmt.split_whitespace().collect();
+        if tokens.len() >= 6
+            && tokens[0].eq_ignore_ascii_case("ALTER")
+            && tokens[1].eq_ignore_ascii_case("TABLE")
+            && tokens[3].eq_ignore_ascii_case("ADD")
+            && tokens[4].eq_ignore_ascii_case("COLUMN")
+            && has_column(conn, tokens[2], tokens[5])?
+        {
+            continue;
+        }
+        conn.execute_batch(&format!("{stmt};"))?;
+    }
+    Ok(())
+}
+
+fn migrate_schema(conn: &Connection, version: i64) -> Result<()> {
+    if !(1..=SCHEMA_VERSION).contains(&version) {
+        return Err(Error::internal(
+            "incompatible database schema; select a new database directory",
+        ));
+    }
+    if version < 2 {
+        apply_idempotent_sql(conn, include_str!("../migrations/0002_call_observability.sql"))?;
+    }
+    let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if current != SCHEMA_VERSION {
+        return Err(Error::internal(format!(
+            "database schema migration verification failed: expected v{SCHEMA_VERSION}, got v{current}"
+        )));
+    }
+    Ok(())
+}
 const HISTORY_BRANCH_FILTER: &str = " AND (EXISTS(SELECT 1 FROM active_context ac WHERE ac.session_id=items.session_id AND ac.item_id=items.id) \
       OR NOT EXISTS(SELECT 1 FROM context_nodes cn WHERE cn.session_id=items.session_id AND cn.item_id=items.id))";
 
@@ -1421,11 +1473,12 @@ fn history_chunk(
     comma: bool,
 ) -> Result<(Vec<u8>, usize)> {
     let mut stmt = conn.prepare_cached(
-        "SELECT json_object('id',id,'kind',kind,'payload',json(payload),'target_id',target_id,'llm_call_id',llm_call_id)
+        "SELECT json_object('id',id,'kind',kind,'payload',json(payload),'target_id',target_id,'llm_call_id',llm_call_id,'created_at',?2,'origin_node_id',origin_node_id)
          FROM items WHERE id=?1",
     )?;
     fill_json_chunk(items, offset, bytes, comma, |&id| {
-        stmt.query_row([id], |r| r.get(0)).map_err(missing_history_row)
+        stmt.query_row(params![id, id.timestamp_ms()], |r| r.get(0))
+            .map_err(missing_history_row)
     })
 }
 
@@ -1437,11 +1490,11 @@ fn context_chunk(
     comma: bool,
 ) -> Result<(Vec<u8>, usize)> {
     let mut stmt = conn.prepare_cached(
-        "SELECT json_object('position',?1,'item_id',id,'llm_call_id',llm_call_id,'payload',json(payload))
+        "SELECT json_object('position',?1,'item_id',id,'llm_call_id',llm_call_id,'created_at',?3,'origin_node_id',origin_node_id,'payload',json(payload))
          FROM items WHERE id=?2",
     )?;
     fill_json_chunk(items, offset, bytes, comma, |&(pos, id)| {
-        stmt.query_row(params![pos, id], |r| r.get(0))
+        stmt.query_row(params![pos, id, id.timestamp_ms()], |r| r.get(0))
             .map_err(missing_history_row)
     })
 }

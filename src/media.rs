@@ -1,7 +1,7 @@
 mod messages;
 mod parts;
 mod wire;
-pub(crate) use wire::messages_input;
+pub(crate) use wire::{RequestBodyStats, messages_input};
 
 use axum::{
     Json, Router,

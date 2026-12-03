@@ -4,7 +4,14 @@ use futures_util::{StreamExt, pin_mut};
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
 
 use super::{
     AttachmentBlob, at_part,
@@ -344,6 +351,27 @@ impl History {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct RequestBodyStats {
+    pub request_bytes: AtomicU64,
+    pub request_media_bytes: AtomicU64,
+    pub body_done_ms: AtomicU64,
+    pub streamed: std::sync::atomic::AtomicBool,
+}
+
+impl RequestBodyStats {
+    pub const UNSET_MS: u64 = u64::MAX;
+
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            request_bytes: AtomicU64::new(0),
+            request_media_bytes: AtomicU64::new(0),
+            body_done_ms: AtomicU64::new(Self::UNSET_MS),
+            streamed: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+}
+
 pub(crate) async fn messages_input(
     db: Db,
     sid: SessionId,
@@ -351,9 +379,17 @@ pub(crate) async fn messages_input(
     head: Option<ContextNodeId>,
     mut prefix: Vec<u8>,
     protocol: Protocol,
+    origin: Instant,
+    stats: Arc<RequestBodyStats>,
 ) -> Result<reqwest::Body> {
     if end == 0 {
         prefix.extend_from_slice(b"]}");
+        stats
+            .request_bytes
+            .store(prefix.len() as u64, Ordering::Relaxed);
+        stats
+            .body_done_ms
+            .store(origin.elapsed().as_millis() as u64, Ordering::Relaxed);
         return Ok(prefix.into());
     }
     let history = History {
@@ -367,25 +403,50 @@ pub(crate) async fn messages_input(
     };
     let (mut page, mut next) = db.call(move |s| history.read(&s.conn, prefix)).await?;
     if next.is_none() && page.blobs.is_empty() {
+        stats
+            .request_bytes
+            .store(page.json.len() as u64, Ordering::Relaxed);
+        stats
+            .body_done_ms
+            .store(origin.elapsed().as_millis() as u64, Ordering::Relaxed);
         return Ok(page.json.into());
     }
+    stats.streamed.store(true, Ordering::Relaxed);
     let stream = async_stream::try_stream! {
         loop {
             let mut json = Bytes::from(page.json);
             let mut start = 0;
             for (at, blob) in page.blobs {
-                yield json.split_to(at - start);
+                let slice = json.split_to(at - start);
+                if !slice.is_empty() {
+                    stats
+                        .request_bytes
+                        .fetch_add(slice.len() as u64, Ordering::Relaxed);
+                    yield slice;
+                }
                 start = at;
                 let chunks = blob.chunks(db.clone());
                 pin_mut!(chunks);
                 while let Some(bytes) = chunks.next().await {
-                    yield Bytes::from(BASE64_STANDARD.encode(bytes?));
+                    let encoded = Bytes::from(BASE64_STANDARD.encode(bytes?));
+                    let len = encoded.len() as u64;
+                    stats.request_bytes.fetch_add(len, Ordering::Relaxed);
+                    stats.request_media_bytes.fetch_add(len, Ordering::Relaxed);
+                    yield encoded;
                 }
             }
-            if !json.is_empty() { yield json; }
+            if !json.is_empty() {
+                stats
+                    .request_bytes
+                    .fetch_add(json.len() as u64, Ordering::Relaxed);
+                yield json;
+            }
             let Some(history) = next else { break };
             (page, next) = db.call(move |s| history.read(&s.conn, Vec::new())).await?;
         }
+        stats
+            .body_done_ms
+            .store(origin.elapsed().as_millis() as u64, Ordering::Relaxed);
     };
     Ok(reqwest::Body::wrap_stream(stream.map(|r: Result<Bytes>| r)))
 }

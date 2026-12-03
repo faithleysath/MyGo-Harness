@@ -393,6 +393,7 @@ impl App {
     async fn run_loop(&self, sid: SessionId, control: &Control) -> Result<()> {
         let mut retries = 0;
         let mut attempt = 0u64;
+        let mut prior_retries: Vec<calls::RetryRecord> = Vec::new();
         let run_gen = control.run_gen;
         loop {
             enum BeginOutcome {
@@ -445,6 +446,7 @@ impl App {
             };
             attempt += 1;
             let call_id = input.call_id;
+            let attempt_started = std::time::Instant::now();
             self.streams.start_call(sid, call_id);
             let mut output = model::Output::default();
             output.current_head = input.head;
@@ -464,7 +466,11 @@ impl App {
                 } => result,
             };
             let finished_at = chrono::Utc::now().timestamp_millis();
-            let report = std::mem::take(&mut output.report);
+            let attempt_elapsed_ms =
+                i64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(i64::MAX);
+            let last_http_status = output.report.http_status;
+            let mut report = std::mem::take(&mut output.report);
+            report.attach_retries(&prior_retries);
             // The buffered terminal reply and its billing record can commit together.
             let final_report = if streamed.is_ok() && output.final_item.is_some() {
                 Some(report)
@@ -541,12 +547,20 @@ impl App {
             match streamed {
                 Err(Failure::Transient(reason)) if retries < 3 => {
                     retries += 1;
+                    let backoff_ms = 250i64 << (retries - 1);
+                    prior_retries.push(calls::RetryRecord {
+                        attempt: retries as u32,
+                        reason: calls::truncate_utf8(&reason, 256),
+                        http_status: last_http_status,
+                        elapsed_ms: attempt_elapsed_ms,
+                        backoff_ms,
+                    });
                     self.streams.publish_session(
                         sid,
                         "attempt.retry",
                         json!({"attempt":attempt,"reason":reason}),
                     );
-                    tokio::select! {_=control.soft.cancelled()=>return Err(Error::conflict("paused")),_=tokio::time::sleep(Duration::from_millis(250<<(retries-1)))=>()}
+                    tokio::select! {_=control.soft.cancelled()=>return Err(Error::conflict("paused")),_=tokio::time::sleep(Duration::from_millis(backoff_ms as u64))=>()}
                     continue;
                 }
                 Err(Failure::Transient(reason)) => {
@@ -563,6 +577,7 @@ impl App {
                 Ok(()) => (),
             }
             retries = 0;
+            prior_retries.clear();
             let tools = output.tools;
             let final_output_index = output.final_output_index;
             let soft = control.soft.clone();
