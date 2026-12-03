@@ -259,6 +259,31 @@ pub(crate) fn resolve_path<'a>(
     }
     let home =
         home.ok_or("service user home directory is unavailable; specify an absolute path")?;
+    if let Some(raw) = path.to_str() {
+        if raw == "~" {
+            return Ok(Cow::Owned(home.to_path_buf()));
+        }
+        if let Some(rest) = raw.strip_prefix("~/") {
+            #[cfg(windows)]
+            let rest = rest.trim_start_matches(['/', '\\']);
+            #[cfg(not(windows))]
+            let rest = rest.trim_start_matches('/');
+            return Ok(Cow::Owned(if rest.is_empty() {
+                home.to_path_buf()
+            } else {
+                home.join(rest)
+            }));
+        }
+        #[cfg(windows)]
+        if let Some(rest) = raw.strip_prefix("~\\") {
+            let rest = rest.trim_start_matches(['/', '\\']);
+            return Ok(Cow::Owned(if rest.is_empty() {
+                home.to_path_buf()
+            } else {
+                home.join(rest)
+            }));
+        }
+    }
     #[cfg(windows)]
     let path = {
         use std::path::{Component, Prefix};

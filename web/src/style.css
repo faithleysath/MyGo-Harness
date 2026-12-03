@@ -1156,7 +1156,7 @@ button:disabled { opacity: 0.42; cursor: not-allowed; }
 .pill-running { color: var(--accent); border-color: rgba(77, 107, 254, 0.35); background: var(--accent-soft); }
 .pill-succeeded, .pill-idle, .pill-woke, .pill-done { color: var(--ok); background: var(--ok-soft); border-color: transparent; }
 .pill-failed, .pill-error, .pill-cancelled, .pill-expired { color: var(--danger); background: var(--danger-soft); border-color: transparent; }
-.pill-paused, .pill-pausing, .pill-queued, .pill-background, .pill-interrupted { color: var(--warn); background: var(--warn-soft); border-color: transparent; }
+.pill-paused, .pill-pausing, .pill-queued, .pill-background, .pill-interrupted, .pill-output_too_large { color: var(--warn); background: var(--warn-soft); border-color: transparent; }
 
 .card {
   background: var(--surface);

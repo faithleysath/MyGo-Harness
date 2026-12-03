@@ -620,6 +620,7 @@ const STATUS_ZH: Record<string, string> = {
   pausing: "暂停中",
   paused: "已暂停",
   succeeded: "成功",
+  output_too_large: "输出超限",
   failed: "失败",
   cancelled: "已取消",
   interrupted: "已中断",

@@ -8,6 +8,8 @@ pub(crate) const MAX_TEXT_BYTES: usize = 256 * 1024;
 const MAX_RAW_TEXT_BYTES: usize = 8 * MIB;
 const BG_HEAD_BYTES: usize = 64 * 1024;
 const BG_TAIL_RESERVE_BYTES: usize = 192 * 1024 - 128;
+const PREVIEW_HEAD_BYTES: usize = 2 * 1024;
+const PREVIEW_TAIL_BYTES: usize = 2 * 1024;
 const GLOBAL_BYTES: usize = 192 * MIB;
 static OUTPUT_BUDGET: Semaphore = Semaphore::const_new(GLOBAL_BYTES);
 
@@ -93,6 +95,13 @@ impl Blocks {
         if self.text_bytes <= MAX_TEXT_BYTES {
             return self.parts.clone();
         }
+        self.clip_text(BG_HEAD_BYTES, BG_TAIL_RESERVE_BYTES, "text output truncated")
+    }
+    /// Clone parts with combined text replaced by a 4 KiB head+tail preview.
+    pub fn with_preview_text(&self) -> Vec<Part> {
+        self.clip_text(PREVIEW_HEAD_BYTES, PREVIEW_TAIL_BYTES, "output preview only")
+    }
+    fn clip_text(&self, head_bytes: usize, tail_bytes: usize, label: &str) -> Vec<Part> {
         let mut combined = String::with_capacity(self.text_bytes);
         let mut out = Vec::with_capacity(self.parts.len());
         let mut text_slot = None;
@@ -112,14 +121,14 @@ impl Blocks {
         }
         if let Some(slot) = text_slot {
             let total = combined.len();
-            let head_end = combined.floor_char_boundary(BG_HEAD_BYTES);
+            let head_end = combined.floor_char_boundary(head_bytes);
             let tail_start = combined
-                .ceil_char_boundary(total.saturating_sub(BG_TAIL_RESERVE_BYTES))
+                .ceil_char_boundary(total.saturating_sub(tail_bytes))
                 .max(head_end);
             let omitted = tail_start - head_end;
             let truncated = if omitted > 0 {
                 format!(
-                    "{}\n... [text output truncated: omitted {omitted} bytes of {total} total] ...\n{}",
+                    "{}\n... [{label}: omitted {omitted} bytes of {total} total] ...\n{}",
                     &combined[..head_end],
                     &combined[tail_start..]
                 )

@@ -54,17 +54,6 @@ const MAX_SESSION_TASKS: usize = 32;
 const FOREGROUND_RESERVE_SESSION: usize = 2;
 const FOREGROUND_RESERVE_GLOBAL: usize = 16;
 
-fn task_limits(background: bool) -> (usize, usize) {
-    if background {
-        (MAX_TASKS, MAX_SESSION_TASKS)
-    } else {
-        (
-            MAX_TASKS + FOREGROUND_RESERVE_GLOBAL,
-            MAX_SESSION_TASKS + FOREGROUND_RESERVE_SESSION,
-        )
-    }
-}
-
 pub struct Engine {
     pool: vm::Pool,
     home_dir: Option<PathBuf>,
@@ -199,8 +188,9 @@ struct VmSlot {
     _worker: TaskTrackerToken,
 }
 impl VmSlot {
-    fn reserve(app: &App, sid: SessionId, background: bool) -> std::result::Result<Self, String> {
-        let (max_global, max_session) = task_limits(background);
+    fn reserve(app: &App, sid: SessionId) -> std::result::Result<Self, String> {
+        let max_global = MAX_TASKS + FOREGROUND_RESERVE_GLOBAL;
+        let max_session = MAX_SESSION_TASKS + FOREGROUND_RESERVE_SESSION;
         let mut counts = app.codemode.vm_counts.lock().unwrap();
         if counts.values().sum::<usize>() >= max_global
             || counts.get(&sid).copied().unwrap_or(0) >= max_session
@@ -329,6 +319,105 @@ impl Host {
             .await
             .map_err(|e| e.to_string())
     }
+    pub async fn detach(&self, blocks: Blocks) -> std::result::Result<Value, String> {
+        if self.trigger {
+            return Err("task.detach is not available in trigger_code".into());
+        }
+        if blocks.text_bytes() > output::MAX_TEXT_BYTES {
+            return Err("detach value text exceeds 256 KiB limit".into());
+        }
+        let sid = self.sid;
+        let origin = self.origin;
+        let worker = self.app.clone();
+        self.app
+            .db
+            .call(move |s| {
+                let task = s
+                    .tasks
+                    .get(&origin)
+                    .ok_or_else(|| Error::conflict("task no longer active"))?;
+                if s.closing
+                    || task.reason.is_some()
+                    || task.expired()
+                    || task.cancel.is_cancelled()
+                    || task.step_hard.is_cancelled()
+                {
+                    return Err(Error::conflict("task stopped or expired"));
+                }
+                if task_superseded(&s.conn, s.reset_gen(sid), task)? {
+                    return Err(Error::conflict("session superseded or conflicted"));
+                }
+                if task.background {
+                    if blocks.parts.is_empty() {
+                        return Ok(json!({
+                            "id": origin.task_id(),
+                            "status": "background",
+                            "already_detached": true,
+                        }));
+                    }
+                    let now = Instant::now();
+                    let tokens =
+                        (task.tokens + now.duration_since(task.refilled).as_secs_f64()).min(8.0);
+                    if tokens < 1.0 || ledger::pending_messages(&s.conn, sid)? >= 128 {
+                        return Err(Error::conflict(
+                            "backpressure: event rate or session queue limit reached",
+                        ));
+                    }
+                    let event_id = s.transaction(|tx| {
+                        let content = ledger::materialize(tx, sid, &blocks.parts)?;
+                        ledger::event(tx, sid, origin, "message", &content, true)
+                    })?;
+                    let task = s.tasks.get_mut(&origin).expect("task checked above");
+                    task.tokens = tokens - 1.0;
+                    task.refilled = now;
+                    event_saved(s, &worker, sid, event_id, true);
+                    return Ok(json!({
+                        "id": origin.task_id(),
+                        "status": "background",
+                        "already_detached": true,
+                        "event_id": event_id,
+                    }));
+                }
+                let bg_total = s.tasks.values().filter(|t| t.background).count();
+                let bg_session = s
+                    .tasks
+                    .values()
+                    .filter(|t| t.background && t.origin.sid == sid)
+                    .count();
+                if bg_total >= MAX_TASKS || bg_session >= MAX_SESSION_TASKS {
+                    return Err(Error::conflict("background task capacity reached"));
+                }
+                let receipt_summary = task.receipt_summary();
+                let origin_call = task.origin.clone();
+                let saved = s.transaction(|tx| {
+                    if ledger::tool_id(tx, sid, origin)?.is_some() {
+                        return Err(Error::conflict("task call already settled"));
+                    }
+                    let output = if blocks.parts.is_empty() {
+                        Value::String(receipt_summary.to_string())
+                    } else {
+                        let materialized = ledger::materialize(tx, sid, &blocks.parts)?;
+                        let Value::Array(parts) = materialized else {
+                            return Err(Error::internal("expected codemode result blocks"));
+                        };
+                        pack_output(receipt_summary, parts)
+                    };
+                    origin_call.save(tx, &output, true)
+                })?;
+                let task = s.tasks.get_mut(&origin).expect("task checked above");
+                task.background = true;
+                task.delivered();
+                task.changed.notify_one();
+                notice(s, sid, saved);
+                Ok(json!({
+                    "id": origin.task_id(),
+                    "status": "background",
+                    "already_detached": false,
+                }))
+            })
+            .await
+            .map_err(|e| e.to_string())
+    }
 }
 
 #[derive(Clone)]
@@ -416,14 +505,17 @@ impl Task {
             self.changed.notify_one();
         }
     }
-    fn receipt(&self) -> Value {
+    fn receipt_summary(&self) -> Value {
         let mut body = self.info();
         body["delivery"] = json!("background");
         body["status"] = json!("background");
         body["message"] = json!(
             "Do independent work while this task runs. Call codemode_wait with {} to wait for its events or result in this turn (do not poll in another codemode call), or end your turn to hand control back—future task events and completion automatically wake an idle session."
         );
-        Value::String(body.to_string())
+        body
+    }
+    fn receipt(&self) -> Value {
+        Value::String(self.receipt_summary().to_string())
     }
     fn delivered(&mut self) {
         if let Some(tx) = self.foreground.take() {
@@ -652,28 +744,34 @@ impl Wait {
         let sid = self.call.sid;
         let waited_ms = self.start.elapsed().as_millis();
         let id = s.transaction(|tx| {
-            let (parts, error) = if outcome.error.is_none()
-                && outcome.output.text_bytes() > output::MAX_TEXT_BYTES
-            {
-                (
-                    Vec::new(),
-                    Some(format!(
-                        "text output ({} bytes) exceeds 256 KiB limit; filter, slice, or summarize inside codemode before returning",
-                        outcome.output.text_bytes()
-                    )),
-                )
+            let too_large =
+                outcome.error.is_none() && outcome.output.text_bytes() > output::MAX_TEXT_BYTES;
+            let preview_parts;
+            let parts_in = if too_large {
+                preview_parts = outcome.output.with_preview_text();
+                preview_parts.as_slice()
             } else {
-                match ledger::materialize(tx, sid, &outcome.output.parts) {
-                    Ok(Value::Array(parts)) => (parts, outcome.error),
-                    Ok(_) => return Err(Error::internal("expected codemode result blocks")),
-                    Err(e) if e.0.is_client_error() => (Vec::new(), Some(e.1)),
-                    Err(e) => return Err(e),
-                }
+                outcome.output.parts.as_slice()
+            };
+            let (parts, error) = match ledger::materialize(tx, sid, parts_in) {
+                Ok(Value::Array(parts)) => (parts, outcome.error),
+                Ok(_) => return Err(Error::internal("expected codemode result blocks")),
+                Err(e) if e.0.is_client_error() => (Vec::new(), Some(e.1)),
+                Err(e) => return Err(e),
             };
             let summary = match error {
                 Some(error) => {
                     json!({"status":"error", "reason":"trigger_failed", "waited_ms":waited_ms, "error":error})
                 }
+                None if too_large => json!({
+                    "status": "output_too_large",
+                    "reason": "trigger",
+                    "waited_ms": waited_ms,
+                    "message": format!(
+                        "Trigger succeeded, but text output ({} bytes) exceeded the 256 KiB limit; showing a 4 KiB head+tail preview only. Filter, slice, or summarize inside codemode if you need more of the output.",
+                        outcome.output.text_bytes()
+                    ),
+                }),
                 None => json!({"status":"woke", "reason":"trigger", "waited_ms":waited_ms}),
             };
             let content = pack_output(summary, parts);
@@ -690,7 +788,7 @@ impl Wait {
         cancel: CancellationToken,
     ) -> std::result::Result<oneshot::Receiver<Outcome>, String> {
         let (_, lease) = watch::channel(self.start + WAIT_LIMIT);
-        let slot = VmSlot::reserve(app, self.call.sid, false)?;
+        let slot = VmSlot::reserve(app, self.call.sid)?;
         let host = Host::new(app, &self.call, lease, cancel.clone(), true);
         let (done, finish) = oneshot::channel();
         app.codemode.pool.submit(Job {
@@ -905,12 +1003,12 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
         let id = call.id;
         let sid = call.sid;
         let changed = Arc::new(Notify::new());
-        let slot = match VmSlot::reserve(&app, sid, script.background) {
+        let slot = match VmSlot::reserve(&app, sid) {
             Ok(slot) => slot,
             Err(error) => return call.reply(s, json!({"status":"error","error":error})),
         };
         let host = Host::new(&app, &call, lease, cancel.clone(), false);
-        let mut task = Task {
+        let task = Task {
             last_status_fingerprint: None,
             live: host.live.clone(),
             origin: call,
@@ -920,7 +1018,7 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
             started_at: Utc::now(),
             deadline,
             warning: 0,
-            background: script.background,
+            background: false,
             reason: None,
             stop_error: None,
             step_hard: control,
@@ -931,12 +1029,6 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
             tokens: 8.0,
             refilled: now,
         };
-        if task.background {
-            let receipt = task.receipt();
-            let saved = task.origin.save(&mut s.tx(), &receipt, true)?;
-            notice(s, sid, saved);
-            task.delivered();
-        }
         let (done, finish) = oneshot::channel();
         if s.tasks.insert(id, task).is_none() {
             *s.task_counts.entry(sid).or_default() += 1;
@@ -1140,7 +1232,7 @@ fn complete(
         let origin = task.origin.clone();
         let background = task.background;
         let has_kill = task.kill.is_some();
-        let mut err_msg = task
+        let err_msg = task
             .stop_error
             .map(str::to_owned)
             .or_else(|| result.error.clone());
@@ -1155,6 +1247,7 @@ fn complete(
         });
         let duration_ms = task.created.elapsed().as_millis();
         let truncated_parts;
+        let mut output_notice = None;
         let parts_slice = if err_msg.is_none() && result.output.text_bytes() > output::MAX_TEXT_BYTES
         {
             if background {
@@ -1162,13 +1255,14 @@ fn complete(
                 truncated_parts.as_slice()
             } else {
                 if task.reason.is_none() {
-                    status = "failed";
+                    status = "output_too_large";
                 }
-                err_msg = Some(format!(
-                    "text output ({} bytes) exceeds 256 KiB limit; filter, slice, or summarize inside codemode before returning",
+                output_notice = Some(format!(
+                    "Script succeeded, but text output ({} bytes) exceeded the 256 KiB limit; showing a 4 KiB head+tail preview only. Do not repeat side effects—filter, slice, or summarize inside codemode if you need more of the output.",
                     result.output.text_bytes()
                 ));
-                &[]
+                truncated_parts = result.output.with_preview_text();
+                truncated_parts.as_slice()
             }
         } else {
             result.output.parts.as_slice()
@@ -1184,6 +1278,9 @@ fn complete(
             if let Some(e) = &err_msg {
                 summary["error"] = json!(e);
             }
+            if let Some(msg) = &output_notice {
+                summary["message"] = json!(msg);
+            }
             let materialized = if !parts_slice.is_empty()
                 && (background || original_pending || has_kill)
             {
@@ -1195,7 +1292,7 @@ fn complete(
                 Ok(Value::Array(parts)) => parts,
                 Ok(_) => return Err(Error::internal("expected codemode result blocks")),
                 Err(e) if e.0.is_client_error() => {
-                    if status == "succeeded" {
+                    if matches!(status, "succeeded" | "output_too_large") {
                         summary["status"] = json!("failed");
                     }
                     summary["error"] = json!(e.1);

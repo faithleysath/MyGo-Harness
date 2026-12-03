@@ -713,7 +713,7 @@ async fn serve(
         app.db.clone(),
         app.stopping.clone(),
     ));
-    let routes = api::routes(app.clone()).merge(system::routes(app.clone()));
+    let routes = api::routes(app.clone());
     let web = webui::routes();
     let docs = listen.ip().is_loopback().then(docs::routes);
     #[cfg(not(windows))]

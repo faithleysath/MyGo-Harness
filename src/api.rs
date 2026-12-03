@@ -52,6 +52,7 @@ pub async fn authorize_tcp(
 }
 
 pub fn routes(app: App) -> Router {
+    let system = crate::system::routes(app.clone());
     Router::new()
         .route("/events", get(events::subscribe_global))
         .route(
@@ -81,6 +82,7 @@ pub fn routes(app: App) -> Router {
         .merge(crate::calls::routes())
         .merge(crate::observability::routes())
         .with_state(app)
+        .merge(system)
 }
 
 pub fn internal_routes(app: App) -> Router {

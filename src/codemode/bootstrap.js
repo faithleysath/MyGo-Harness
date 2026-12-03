@@ -1,10 +1,26 @@
-((io, emit, close, decode, log, sessionId, taskId) => {
+(({ io, emit, detach, close, decode, log, sessionId, taskId }) => {
     const stringify = JSON.stringify;
     const parse = JSON.parse;
     const objectTag = Object.prototype.toString;
     const isView = ArrayBuffer.isView;
     const call = (op, args, data) => io(op, stringify(args), data);
     const chunkSize = 64 * 1024;
+    const headerProto = Object.defineProperty(Object.create(null), 'get', {
+        value(name) {
+            const key = String(name).toLowerCase();
+            if (!Object.hasOwn(this, key)) return null;
+            const value = this[key];
+            return Array.isArray(value) ? value.join(', ') : value;
+        },
+    });
+
+    function expectOpts(opts, op) {
+        if (opts === undefined) return {};
+        if (opts === null || typeof opts !== 'object' || Array.isArray(opts) || isView(opts)) {
+            throw new TypeError(`${op} options must be an object`);
+        }
+        return opts;
+    }
 
     function formatValue(value) {
         if (typeof value === 'string') return value;
@@ -130,6 +146,10 @@
         const response = body?.[Symbol.asyncIterator]
             ? await consume(body, () => call('upload.open', {}), upload => call(op, { ...args, upload }))
             : await call(op, args, body);
+        if (response.headers && typeof response.headers === 'object') {
+            Object.setPrototypeOf(response.headers, headerProto);
+        }
+        response.ok = response.status >= 200 && response.status < 300;
         if (stream) {
             response.body = reader(response.body);
         } else {
@@ -167,7 +187,21 @@
         const node = target;
         return Object.freeze({
             fs: Object.freeze({
-                async read(path, { encoding, stream = false, offset, length } = {}) {
+                async read(path, opts) {
+                    let normalized;
+                    if (typeof opts === 'string') {
+                        const enc = opts.toLowerCase();
+                        if (enc !== 'utf8' && enc !== 'utf-8') {
+                            throw new TypeError('fs.read encoding shorthand only supports "utf8"');
+                        }
+                        normalized = { encoding: 'utf8' };
+                    } else {
+                        normalized = expectOpts(opts, 'fs.read');
+                        if (typeof normalized.encoding === 'string' && normalized.encoding.toLowerCase() === 'utf-8') {
+                            normalized = { ...normalized, encoding: 'utf8' };
+                        }
+                    }
+                    const { encoding, stream = false, offset, length } = normalized;
                     if (stream && encoding !== undefined) throw new TypeError('stream reads produce bytes');
                     if (stream && (offset !== undefined || length !== undefined)) {
                         throw new TypeError('offset and length require a buffered read');
@@ -176,26 +210,46 @@
                     if (stream) return reader(value);
                     return encoding === 'utf8' ? decode(value, false) : value;
                 },
-                async write(path, data, { append } = {}) {
+                async write(path, data, opts) {
+                    const { append } = expectOpts(opts, 'fs.write');
                     if (data?.[Symbol.asyncIterator]) {
                         return consume(data, () => call('fs.write', { node, path, append, stream: true }));
                     }
                     return call('fs.write', { node, path, append }, data);
                 },
-                async *readDir(path) { yield* reader(await call('fs.readDir', { node, path })); },
-                async stat(path, { followSymlinks } = {}) { return call('fs.stat', { node, path, followSymlinks }); },
+                async *readDir(path = '.') { yield* reader(await call('fs.readDir', { node, path })); },
+                async stat(path, opts) {
+                    const { followSymlinks } = expectOpts(opts, 'fs.stat');
+                    return call('fs.stat', { node, path, followSymlinks });
+                },
                 async realpath(path) { return call('fs.realpath', { node, path }); },
-                async mkdir(path, { recursive } = {}) { await call('fs.mkdir', { node, path, recursive }); },
+                async mkdir(path, opts) {
+                    const { recursive } = expectOpts(opts, 'fs.mkdir');
+                    await call('fs.mkdir', { node, path, recursive });
+                },
                 async rename(from, to) { await call('fs.rename', { node, from, to }); },
-                async remove(path, { recursive } = {}) { await call('fs.remove', { node, path, recursive }); },
+                async remove(path, opts) {
+                    const { recursive } = expectOpts(opts, 'fs.remove');
+                    await call('fs.remove', { node, path, recursive });
+                },
             }),
             proc: Object.freeze({
-                async exec(program, args = [], { cwd, env, stdin, timeoutMs } = {}) {
+                async exec(program, args = [], opts) {
+                    const { cwd, env, stdin, timeoutMs } = expectOpts(opts, 'proc.exec');
                     return call('proc.exec', { node, program, args, cwd, env, timeoutMs }, stdin);
                 },
             }),
             http: Object.freeze({
-                async request({ url, method, headers, body, timeoutMs, stream = false, followRedirects = false }) {
+                async request(target, opts) {
+                    let cfg;
+                    if (typeof target === 'string' || target instanceof URL) {
+                        cfg = { ...expectOpts(opts, 'http.request'), url: target instanceof URL ? target.href : target };
+                    } else {
+                        if (opts !== undefined) throw new TypeError('http.request takes (url, options?) or ({ url, ... })');
+                        cfg = expectOpts(target, 'http.request');
+                        if (cfg.url instanceof URL) cfg = { ...cfg, url: cfg.url.href };
+                    }
+                    const { url, method, headers, body, timeoutMs, stream = false, followRedirects = false } = cfg;
                     if (typeof stream !== 'boolean') throw new TypeError('stream must be a boolean');
                     if (typeof followRedirects !== 'boolean') throw new TypeError('followRedirects must be a boolean');
                     const [reqHeaders, reqBody] = prepareRequest(headers, body);
@@ -204,16 +258,36 @@
             }),
             mcp: Object.freeze({
                 async servers() { return call('mcp.servers', { node }); },
-                async tools(server, { query, cursor } = {}) { return call('mcp.tools', { node, server, query, cursor }); },
+                async tools(server, opts) {
+                    const { query, cursor } = typeof opts === 'string' ? { query: opts } : expectOpts(opts, 'mcp.tools');
+                    return call('mcp.tools', { node, server, query, cursor });
+                },
                 async call(server, tool, args = {}) { return mcpResult('mcp.call', { node, server, tool, args }); },
-                async resources(server, { cursor } = {}) { return call('mcp.resources', { node, server, cursor }); },
-                async resourceTemplates(server, { cursor } = {}) { return call('mcp.resourceTemplates', { node, server, cursor }); },
+                async resources(server, opts) {
+                    const { cursor } = expectOpts(opts, 'mcp.resources');
+                    return call('mcp.resources', { node, server, cursor });
+                },
+                async resourceTemplates(server, opts) {
+                    const { cursor } = expectOpts(opts, 'mcp.resourceTemplates');
+                    return call('mcp.resourceTemplates', { node, server, cursor });
+                },
                 async readResource(server, uri) { return mcpResult('mcp.readResource', { node, server, uri }); },
-                async prompts(server, { cursor } = {}) { return call('mcp.prompts', { node, server, cursor }); },
+                async prompts(server, opts) {
+                    const { cursor } = expectOpts(opts, 'mcp.prompts');
+                    return call('mcp.prompts', { node, server, cursor });
+                },
                 async getPrompt(server, name, args) { return mcpResult('mcp.getPrompt', { node, server, name, args }); },
             }),
             mygo: Object.freeze({
-                async request({ path, method, headers, body, timeoutMs, stream = false }) {
+                async request(target, opts) {
+                    let cfg;
+                    if (typeof target === 'string') {
+                        cfg = { ...expectOpts(opts, 'mygo.request'), path: target };
+                    } else {
+                        if (opts !== undefined) throw new TypeError('mygo.request takes (path, options?) or ({ path, ... })');
+                        cfg = expectOpts(target, 'mygo.request');
+                    }
+                    const { path, method, headers, body, timeoutMs, stream = false } = cfg;
                     if (typeof stream !== 'boolean') throw new TypeError('stream must be a boolean');
                     const [reqHeaders, reqBody] = prepareRequest(headers, body);
                     return sendRequest('mygo.request', { node, path, method, headers: reqHeaders, timeoutMs, stream }, reqBody, stream);
@@ -237,6 +311,7 @@
             async status(id) { return call('task.status', { id }); },
             async kill(id) { return call('task.kill', { id }); },
             async renew(id, durationSeconds) { return call('task.renew', { id, durationSeconds }); },
+            async detach(value) { return detach(value); },
         }),
         async sleep(ms) { await call('sleep', { ms }); },
     });

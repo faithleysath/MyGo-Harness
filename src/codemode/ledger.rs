@@ -229,6 +229,9 @@ pub fn completed_status_view(id: ItemId, summary: &Value, content: &[Value]) -> 
     if let Some(error) = summary.get("error") {
         info["error"] = error.clone();
     }
+    if let Some(message) = summary.get("message") {
+        info["message"] = message.clone();
+    }
     if let Some(hint) = summary.get("hint") {
         info["hint"] = hint.clone();
     }

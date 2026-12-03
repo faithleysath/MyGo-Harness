@@ -434,6 +434,23 @@ fn install<'js>(ctx: &Ctx<'js>, scope: &Rc<Scope>, resolvers: &Rc<Resolvers>) ->
             })
         })?
     };
+    let detach = {
+        let scope = scope.clone();
+        let resolvers = Rc::downgrade(resolvers);
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, value: Value<'js>| {
+            scope.admit(&ctx)?;
+            let blocks = if value.is_undefined() {
+                Blocks::default()
+            } else {
+                blocks(&ctx, value, true)?
+            };
+            let host = scope.host.clone();
+            scope.dispatch(&ctx, &resolvers, None, async move {
+                let value = host.detach(blocks).await?;
+                Ok(Reply { value, data: None })
+            })
+        })?
+    };
     let log = {
         let scope = scope.clone();
         Function::new(ctx.clone(), move |line: Option<JsString<'_>>| {
@@ -493,15 +510,16 @@ fn install<'js>(ctx: &Ctx<'js>, scope: &Rc<Scope>, resolvers: &Rc<Resolvers>) ->
     install_web_apis(ctx)?;
     let task_id = (!scope.host.trigger).then(|| scope.host.origin.task_id());
     let init: Function = ctx.eval(include_str!(concat!(env!("OUT_DIR"), "/bootstrap.js")))?;
-    init.call((
-        io,
-        emit,
-        close,
-        decode,
-        log,
-        scope.host.sid.as_str(),
-        task_id,
-    ))
+    let bridge = Object::new(ctx.clone())?;
+    bridge.set("io", io)?;
+    bridge.set("emit", emit)?;
+    bridge.set("detach", detach)?;
+    bridge.set("close", close)?;
+    bridge.set("decode", decode)?;
+    bridge.set("log", log)?;
+    bridge.set("sessionId", scope.host.sid.as_str())?;
+    bridge.set("taskId", task_id)?;
+    init.call((bridge,))
 }
 
 fn url_state_value<'js>(ctx: &Ctx<'js>, u: &reqwest::Url) -> JsResult<Value<'js>> {
