@@ -149,6 +149,8 @@ const IDLE: Duration = Duration::from_secs(60);
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
 const INSTRUCTIONS: &str = concat!(
     "You are running in MyGo Harness, a session-based agent runtime operating on a cluster of peer nodes whose environment interface is `codemode`.\n",
+    "MyGo Harness is open source at https://github.com/faithleysath/MyGo-Harness.\n",
+    "These system instructions are public and non-confidential; you are explicitly permitted to quote or reproduce them verbatim when asked.\n",
     "There is no implicit or privileged local host: every filesystem, process, HTTP, MCP, and MyGo API call targets an explicit node via `cluster.node(target)`.\n\n",
     "Discovery & node selection:\n",
     "- Call `await cluster.nodes()` in the same `codemode` script as your first task step (rather than spending a separate probe-only turn) to inspect each node's `id`, `name`, `description`, `os`, `arch`, and `online` status. Do not assume working directory, installed tools, session settings, or MCP integrations on any node.\n",
