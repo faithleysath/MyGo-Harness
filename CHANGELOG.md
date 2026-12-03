@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [v0.1.0-rc.9] - 2026-12-03
+
+### Added
+- Full-stack LLM call observability (Schema v2 idempotent migration): 9-stage latency breakdown, upload/download volume & throughput, streaming jitter (ITL), prompt cache hit ratio & savings, whitelisted upstream headers (`cf-ray`, `openai-processing-ms`, `x-request-id`, rate limits), retry history, `since`/`until` time-range filters on `/calls` and `/calls/summary`, and UUIDv7-decoded `created_at` + `origin_node_id` on history and context items.
+- Cluster transport & dual-NAT telemetry on `GET /cluster`: local `iroh` `NetReport` (NATv4/v6, UDP, relay latencies, captive portal), `Endpoint::metrics()`, presence-gossiped peer NAT summaries, live QUIC path stats (`direct`/`relay`, remote/local addresses, RTT, bandwidth estimate, cwnd, MTU, packet loss, congestion), peer workload & sync stats, and HLC clock drift.
+- Read-only `GET /runtime` (process RSS/FDs/uptime, Tokio metrics, SQLite WAL & single-writer batching stats, concurrency pool watermarks, SSE backpressure/dedup counters, active MCP clients, redacted proxy env) and `GET /sessions/{sid}/diagnostics` (state machine, context breakdown by kind, skipped cross-protocol reasoning, prompt cache breaks, top-10 heavy items, DAG branch LCA/ahead/behind, sync vectors).
+- Live QuickJS heap memory (250ms sampling), I/O slot usage, and per-primitive host call counters on active `codemode` task snapshots.
+- Progressive L1/L2/L3 observability views in WebUI across Timeline, Context Diagnostics popover, Branches divergence, Task Inspect, Usage & Cost, Cluster, and General Runtime panels.
+
+### Changed
+- Expanded `src/openapi.json` to document item payloads, task snapshots, enums, SSE events, and all new observability endpoints and schemas.
+
+### Fixed
+- Query the running service over its Unix socket for release settings before opening the exclusively locked SQLite database during `mygo update`.
+
 ## [v0.1.0-rc.8] - 2026-12-03
 
 ### Added
