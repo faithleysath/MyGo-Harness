@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [v0.1.0-rc.8] - 2026-12-03
+
 ### Added
 - Resizable desktop sidebar with persisted width, keyboard resizing, double-click reset, and Escape cancel.
 - In-app software update checks, update banner, one-click update & restart controls, and release changelog viewer in WebUI.
