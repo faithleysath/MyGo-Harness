@@ -88,6 +88,21 @@ impl Engine {
     pub(crate) fn client(&self) -> &reqwest::Client {
         &self.client
     }
+
+    pub fn js_threads(&self) -> usize {
+        self.pool.threads()
+    }
+}
+
+pub(crate) fn task_pool_stats(s: &Store) -> (usize, usize, usize, usize) {
+    let active = s.tasks.len();
+    let background = s.tasks.values().filter(|t| t.background).count();
+    let foreground = active.saturating_sub(background);
+    (active, foreground, background, MAX_TASKS)
+}
+
+pub(crate) fn io_slots_stats() -> (usize, usize) {
+    vm::io_slots_stats()
 }
 
 #[derive(Debug)]

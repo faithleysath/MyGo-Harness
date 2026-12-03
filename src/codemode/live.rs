@@ -133,6 +133,26 @@ pub(super) struct ProgressFingerprint {
     mcp_calls: Vec<(u64, Cow<'static, str>)>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct JsMemorySnapshot {
+    pub malloc_size: i64,
+    pub malloc_limit: i64,
+    pub memory_used_size: i64,
+    pub obj_count: i64,
+    pub str_size: i64,
+    pub atom_count: i64,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HostCallCounts {
+    pub fs: u64,
+    pub http: u64,
+    pub proc: u64,
+    pub mcp: u64,
+    pub mygo: u64,
+    pub io_bytes: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct LiveState {
     console_epoch: u64,
@@ -143,6 +163,9 @@ pub(crate) struct LiveState {
     completed_commands: u64,
     mcp_calls: BTreeMap<u64, McpCall>,
     next_mcp_call: u64,
+    pub(crate) js_memory: Option<JsMemorySnapshot>,
+    pub(crate) io_slots_used: usize,
+    pub(crate) host_calls: HostCallCounts,
 }
 
 impl LiveState {
@@ -225,6 +248,41 @@ impl LiveState {
             }
             command
         }).collect());
+        info["io_slots_used"] = json!(self.io_slots_used);
+        info["io_slots_limit"] = json!(16);
+        info["host_calls"] = json!({
+            "fs": self.host_calls.fs,
+            "http": self.host_calls.http,
+            "proc": self.host_calls.proc,
+            "mcp": self.host_calls.mcp,
+            "mygo": self.host_calls.mygo,
+            "io_bytes": self.host_calls.io_bytes,
+        });
+        if let Some(mem) = self.js_memory {
+            info["js_memory"] = json!({
+                "malloc_size": mem.malloc_size,
+                "malloc_limit": mem.malloc_limit,
+                "memory_used_size": mem.memory_used_size,
+                "obj_count": mem.obj_count,
+                "str_size": mem.str_size,
+                "atom_count": mem.atom_count,
+            });
+        }
+    }
+
+    pub(crate) fn record_host_call(&mut self, op: &str, bytes: u64) {
+        if op.starts_with("fs.") {
+            self.host_calls.fs = self.host_calls.fs.saturating_add(1);
+        } else if op.starts_with("http.") {
+            self.host_calls.http = self.host_calls.http.saturating_add(1);
+        } else if op.starts_with("proc.") {
+            self.host_calls.proc = self.host_calls.proc.saturating_add(1);
+        } else if op.starts_with("mcp.") {
+            self.host_calls.mcp = self.host_calls.mcp.saturating_add(1);
+        } else if op.starts_with("mygo.") {
+            self.host_calls.mygo = self.host_calls.mygo.saturating_add(1);
+        }
+        self.host_calls.io_bytes = self.host_calls.io_bytes.saturating_add(bytes);
     }
 }
 

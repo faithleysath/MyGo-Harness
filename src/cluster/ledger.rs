@@ -122,6 +122,14 @@ impl HlcClock {
         }
     }
 
+    pub fn drift_ms(&self) -> i64 {
+        if self.wall_ms == 0 {
+            return 0;
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        (self.wall_ms as i64).saturating_sub(now)
+    }
+
     pub fn tick(&mut self, node_id: &str) -> Result<String> {
         if !valid_hlc_node_part(node_id) {
             return Err(Error::bad("invalid local node_id for HLC"));

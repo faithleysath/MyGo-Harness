@@ -401,6 +401,8 @@ pub struct CapServer {
 }
 
 impl CapServer {
+    pub const MAX_INBOUND: usize = MAX_GLOBAL_INBOUND_CAP;
+
     pub fn new(app: App) -> Self {
         Self {
             app,
@@ -408,6 +410,10 @@ impl CapServer {
             peer_sems: WeakMap::default(),
             byte_budget: Arc::new(Semaphore::new(MAX_CAP_BYTE_PERMITS)),
         }
+    }
+
+    pub fn inbound_used(&self) -> usize {
+        MAX_GLOBAL_INBOUND_CAP.saturating_sub(self.global_sem.available_permits())
     }
 
     fn peer_sem(&self, node_id: &str) -> Arc<Semaphore> {

@@ -228,6 +228,13 @@ fn missing_attachment(
     Ok(Some(att))
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct PeerSyncStats {
+    pub last_sync_at: Option<i64>,
+    pub last_sync_duration_ms: Option<i64>,
+    pub last_sync_error: Option<String>,
+}
+
 pub struct SyncEngine {
     db: Db,
     streams: Hub,
@@ -244,6 +251,7 @@ pub struct SyncEngine {
     inbound_notify: Notify,
     outbound_retries: Mutex<RetryState>,
     sync_now_gate: AsyncMutex<()>,
+    peer_sync: Mutex<HashMap<String, PeerSyncStats>>,
 }
 
 impl SyncEngine {
@@ -269,7 +277,28 @@ impl SyncEngine {
             inbound_notify: Notify::new(),
             outbound_retries: Mutex::default(),
             sync_now_gate: AsyncMutex::new(()),
+            peer_sync: Mutex::default(),
         })
+    }
+
+    pub fn peer_sync_stats(&self, peer_id: &str) -> Option<PeerSyncStats> {
+        self.peer_sync.lock().unwrap().get(peer_id).cloned()
+    }
+
+    fn record_peer_sync(&self, peer_id: &str, dur_ms: i64, err: Option<&str>) {
+        let mut map = self.peer_sync.lock().unwrap();
+        if map.len() >= 256 && !map.contains_key(peer_id) {
+            return;
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        map.insert(
+            peer_id.to_owned(),
+            PeerSyncStats {
+                last_sync_at: Some(now),
+                last_sync_duration_ms: Some(dur_ms.max(0)),
+                last_sync_error: err.map(|e| crate::calls::truncate_utf8(e, 256)),
+            },
+        );
     }
 
     pub(crate) fn db(&self) -> &Db {
@@ -1153,6 +1182,21 @@ impl SyncEngine {
     }
 
     async fn pull_catalog_from_peer(
+        &self,
+        peer_id: &str,
+        expected_mgen: i64,
+    ) -> Result<(bool, usize, bool)> {
+        let started = std::time::Instant::now();
+        let res = self.pull_catalog_from_peer_inner(peer_id, expected_mgen).await;
+        let dur_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+        match &res {
+            Ok(_) => self.record_peer_sync(peer_id, dur_ms, None),
+            Err(e) => self.record_peer_sync(peer_id, dur_ms, Some(&e.1)),
+        }
+        res
+    }
+
+    async fn pull_catalog_from_peer_inner(
         &self,
         peer_id: &str,
         expected_mgen: i64,

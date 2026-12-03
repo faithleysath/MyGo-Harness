@@ -176,6 +176,7 @@ impl Cluster {
             local,
             start.config,
             start.signal.clone(),
+            start.presence.clone(),
             start.stopping.clone(),
         );
         let sync = sync::SyncEngine::new(

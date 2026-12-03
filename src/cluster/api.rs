@@ -10,10 +10,12 @@ use serde_json::{Value, json};
 use crate::{
     App, Error, Result,
     cluster::{
+        exec::{PeerNetSummary, PeerWorkload},
         identity::{
             current_arch, current_os, delete_peer, encode_endpoint_addrs, encode_invite,
             list_peers, load_local_node, update_self_meta,
         },
+        net::{IrohMetricsSnapshot, PeerConnectionInfo, SelfNetReport},
         sync::SyncSummary,
     },
     id::SessionId,
@@ -40,6 +42,17 @@ struct SelfNodeStatus {
     meta_seq: i64,
     addrs: Vec<String>,
     local_only: bool,
+    hlc_drift_ms: i64,
+    net: Option<SelfNetReport>,
+    iroh_metrics: Option<IrohMetricsSnapshot>,
+}
+
+#[derive(Serialize)]
+struct PeerSyncView {
+    last_sync_at: Option<i64>,
+    last_sync_duration_ms: Option<i64>,
+    last_sync_error: Option<String>,
+    catalog_rev_cursor: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -53,6 +66,10 @@ struct ClusterPeerView {
     addrs: Vec<String>,
     last_seen_at: i64,
     online: bool,
+    net: Option<PeerNetSummary>,
+    connection: Option<PeerConnectionInfo>,
+    workload: PeerWorkload,
+    sync: PeerSyncView,
 }
 
 #[derive(Serialize)]
@@ -67,12 +84,21 @@ async fn status(State(app): State<App>) -> Result<Json<ClusterStatus>> {
     let online_set: std::collections::HashSet<String> =
         app.cluster.net.online_peer_ids().into_iter().collect();
     let local_only = app.cluster.net.is_local_only();
-    let (local, peers) = app
+    let self_net = app.cluster.net.self_net_report();
+    let iroh_metrics = app.cluster.net.iroh_metrics();
+    let (local, peers, hlc_drift_ms, cursors) = app
         .db
         .call(|s| {
             let local = load_local_node(&s.conn)?;
             let peers = list_peers(&s.conn)?;
-            Ok((local, peers))
+            let drift = s.hlc_drift_ms();
+            let mut stmt = s
+                .conn
+                .prepare_cached("SELECT peer_node_id, last_remote_rev FROM peer_catalog_cursors")?;
+            let cursors: std::collections::HashMap<String, i64> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok((local, peers, drift, cursors))
         })
         .await?;
     let self_node = SelfNodeStatus {
@@ -84,11 +110,28 @@ async fn status(State(app): State<App>) -> Result<Json<ClusterStatus>> {
         meta_seq: local.meta_seq,
         addrs,
         local_only,
+        hlc_drift_ms,
+        net: self_net,
+        iroh_metrics,
     };
     let peers = peers
         .into_iter()
         .map(|p| {
             let online = online_set.contains(&p.node_id);
+            let connection = if online {
+                app.cluster.net.peer_connection_info(&p.node_id)
+            } else {
+                None
+            };
+            let net = app.exec.presence().peer_net(&p.node_id);
+            let workload = app.exec.presence().peer_workload(&p.node_id);
+            let st = app.cluster.sync.peer_sync_stats(&p.node_id);
+            let sync = PeerSyncView {
+                last_sync_at: st.as_ref().and_then(|v| v.last_sync_at),
+                last_sync_duration_ms: st.as_ref().and_then(|v| v.last_sync_duration_ms),
+                last_sync_error: st.and_then(|v| v.last_sync_error),
+                catalog_rev_cursor: cursors.get(&p.node_id).copied(),
+            };
             ClusterPeerView {
                 node_id: p.node_id,
                 name: p.name,
@@ -99,6 +142,10 @@ async fn status(State(app): State<App>) -> Result<Json<ClusterStatus>> {
                 addrs: p.addrs,
                 last_seen_at: p.last_seen_at,
                 online,
+                net,
+                connection,
+                workload,
+                sync,
             }
         })
         .collect();
@@ -121,13 +168,15 @@ async fn patch_self(
     }
     let addrs = encode_endpoint_addrs(&app.cluster.net.endpoint_addr());
     let local_only = app.cluster.net.is_local_only();
-    let local = app
+    let self_net = app.cluster.net.self_net_report();
+    let iroh_metrics = app.cluster.net.iroh_metrics();
+    let (local, hlc_drift_ms) = app
         .db
         .write(
             move |conn| update_self_meta(conn, body.name, body.description),
             |s, updated| {
                 s.sync_tx.notify_self_meta();
-                Ok(updated)
+                Ok((updated, s.hlc_drift_ms()))
             },
         )
         .await?;
@@ -140,6 +189,9 @@ async fn patch_self(
         meta_seq: local.meta_seq,
         addrs,
         local_only,
+        hlc_drift_ms,
+        net: self_net,
+        iroh_metrics,
     }))
 }
 
@@ -181,6 +233,9 @@ async fn leave(State(app): State<App>) -> Result<Json<ClusterStatus>> {
     let local = app.cluster.leave_cluster().await?;
     let addrs = encode_endpoint_addrs(&app.cluster.net.endpoint_addr());
     let local_only = app.cluster.net.is_local_only();
+    let self_net = app.cluster.net.self_net_report();
+    let iroh_metrics = app.cluster.net.iroh_metrics();
+    let hlc_drift_ms = app.db.call(|s| Ok(s.hlc_drift_ms())).await?;
     let self_node = SelfNodeStatus {
         node_id: local.node_id,
         name: local.name,
@@ -190,6 +245,9 @@ async fn leave(State(app): State<App>) -> Result<Json<ClusterStatus>> {
         meta_seq: local.meta_seq,
         addrs,
         local_only,
+        hlc_drift_ms,
+        net: self_net,
+        iroh_metrics,
     };
     Ok(Json(ClusterStatus {
         self_node,

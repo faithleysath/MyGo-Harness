@@ -33,6 +33,10 @@ const HOST_CALLS: usize = 16;
 const JOBS_PER_TURN: usize = 64;
 static IO_SLOTS: Semaphore = Semaphore::const_new(32);
 
+pub(crate) fn io_slots_stats() -> (usize, usize) {
+    (32usize.saturating_sub(IO_SLOTS.available_permits()), 32)
+}
+
 struct Worker {
     sender: mpsc::UnboundedSender<Job>,
     active: Arc<AtomicUsize>,
@@ -97,6 +101,10 @@ impl Pool {
             worker.active.fetch_sub(1, Ordering::Relaxed);
             "JS worker stopped".into()
         })
+    }
+
+    pub fn threads(&self) -> usize {
+        self.workers.len()
     }
 }
 
@@ -230,7 +238,23 @@ async fn drive(scope: &Rc<Scope>, code: &str) -> Result<(), String> {
         .await?;
 
     let mut ready = None;
+    let mut last_mem_sample = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
     loop {
+        if last_mem_sample.elapsed() >= std::time::Duration::from_millis(250) {
+            let usage = rt.memory_usage().await;
+            let mut live = scope.host.live.lock().unwrap();
+            live.js_memory = Some(super::live::JsMemorySnapshot {
+                malloc_size: usage.malloc_size,
+                malloc_limit: usage.malloc_limit,
+                memory_used_size: usage.memory_used_size,
+                obj_count: usage.obj_count,
+                str_size: usage.str_size,
+                atom_count: usage.atom_count,
+            });
+            last_mem_sample = std::time::Instant::now();
+        }
         let mut idle = false;
         for turn in 0..JOBS_PER_TURN {
             if scope.stopped() {
@@ -364,9 +388,32 @@ fn install<'js>(ctx: &Ctx<'js>, scope: &Rc<Scope>, resolvers: &Rc<Resolvers>) ->
                 let args = serde_json::from_slice(string_bytes(&meta))
                     .map_err(|e| Exception::throw_type(&ctx, &e.to_string()))?;
                 let data = input_bytes(&ctx, data)?;
+                let in_bytes = data.as_ref().map_or(0u64, |b| b.len() as u64);
                 let host = scope.host.clone();
+                let op_name = op.clone();
                 scope.dispatch(&ctx, &resolvers, permit, async move {
-                    host.io(op, args, data).await
+                    struct IoSlotGuard(Arc<std::sync::Mutex<super::live::LiveState>>);
+                    impl Drop for IoSlotGuard {
+                        fn drop(&mut self) {
+                            let mut live = self.0.lock().unwrap();
+                            live.io_slots_used = live.io_slots_used.saturating_sub(1);
+                        }
+                    }
+                    {
+                        let mut live = host.live.lock().unwrap();
+                        live.io_slots_used = live.io_slots_used.saturating_add(1);
+                        live.record_host_call(&op_name, in_bytes);
+                    }
+                    let _guard = IoSlotGuard(host.live.clone());
+                    let res = host.io(op, args, data).await;
+                    if let Ok(ref reply) = res
+                        && let Some(ref out_bytes) = reply.data
+                    {
+                        let mut live = host.live.lock().unwrap();
+                        live.host_calls.io_bytes =
+                            live.host_calls.io_bytes.saturating_add(out_bytes.len() as u64);
+                    }
+                    res
                 })
             },
         )?

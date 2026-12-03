@@ -716,6 +716,13 @@ impl Client {
         }
     }
 
+    pub(super) fn stdio_pid(&self) -> Option<u32> {
+        match &self.transport {
+            Transport::Http(_) => None,
+            Transport::Stdio(stdio) => stdio.pid(),
+        }
+    }
+
     pub(super) fn cancel(&self) {
         match &self.transport {
             Transport::Http(http) => http.inner.closed.store(true, Ordering::Release),

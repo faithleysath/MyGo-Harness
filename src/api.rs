@@ -79,6 +79,7 @@ pub fn routes(app: App) -> Router {
         .merge(crate::mcp::diagnostics::routes())
         .merge(crate::media::routes())
         .merge(crate::calls::routes())
+        .merge(crate::observability::routes())
         .with_state(app)
 }
 

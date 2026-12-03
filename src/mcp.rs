@@ -119,6 +119,86 @@ impl Connections {
             true
         });
     }
+
+    pub fn active_clients(
+        &self,
+        conn: &rusqlite::Connection,
+    ) -> Result<Vec<ActiveMcpClientView>> {
+        let now = Instant::now();
+        let mut out = Vec::with_capacity(self.slots.len());
+        let mut srv_stmt = conn.prepare_cached(
+            "SELECT name, transport, config_json FROM mcp_servers WHERE id=?1 AND deleted=0",
+        )?;
+        let mut oauth_stmt = conn.prepare_cached(
+            "SELECT credentials, pending, rejected FROM mcp_oauth WHERE server_id=?1",
+        )?;
+        for (&(sid, server_id), (slot, touched)) in &self.slots {
+            if !slot.available() {
+                continue;
+            }
+            let (name, transport, config_json): (String, String, String) = srv_stmt
+                .query_row([server_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap_or_else(|_| (server_id.as_str().to_owned(), "unknown".into(), "{}".into()));
+            let has_oauth = serde_json::from_str::<Value>(&config_json)
+                .ok()
+                .and_then(|v| v.get("oauth").cloned())
+                .is_some_and(|v| !v.is_null());
+            let (oauth_status, oauth_expires_at) = if !has_oauth {
+                ("disabled", None)
+            } else {
+                match oauth_stmt
+                    .query_row([server_id], |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, bool>(2)?,
+                        ))
+                    })
+                    .ok()
+                {
+                    Some((Some(creds), _, false)) => {
+                        let exp = serde_json::from_str::<Value>(&creds)
+                            .ok()
+                            .and_then(|v| v.get("expires_at").and_then(Value::as_i64));
+                        ("authorized", exp)
+                    }
+                    Some((_, Some(_), _)) => ("pending", None),
+                    _ => ("required", None),
+                }
+            };
+            let pid = slot.client.get().and_then(Client::stdio_pid);
+            let connected = slot.client.get().is_some();
+            let inflight_calls = Arc::strong_count(slot).saturating_sub(1);
+            out.push(ActiveMcpClientView {
+                session_id: sid,
+                server_id,
+                name,
+                transport,
+                connected,
+                pid,
+                idle_ms: now.saturating_duration_since(*touched).as_millis() as u64,
+                inflight_calls,
+                oauth_status,
+                oauth_expires_at,
+            });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.session_id.cmp(&b.session_id)));
+        Ok(out)
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct ActiveMcpClientView {
+    pub session_id: SessionId,
+    pub server_id: McpServerId,
+    pub name: String,
+    pub transport: String,
+    pub connected: bool,
+    pub pid: Option<u32>,
+    pub idle_ms: u64,
+    pub inflight_calls: usize,
+    pub oauth_status: &'static str,
+    pub oauth_expires_at: Option<i64>,
 }
 
 pub async fn close(db: &Db) -> Result<()> {

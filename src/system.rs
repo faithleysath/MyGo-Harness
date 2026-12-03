@@ -104,6 +104,22 @@ impl SystemState {
     async fn clear_cache(&self) {
         *self.update_cache.lock().await = None;
     }
+
+    pub async fn mode(&self) -> &'static str {
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        {
+            match self.running_scope().await {
+                #[cfg(unix)]
+                Some(Scope::System) => "service_system",
+                Some(Scope::User) => "service_user",
+                None => "standalone",
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        {
+            "standalone"
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]

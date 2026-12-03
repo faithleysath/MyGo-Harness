@@ -60,6 +60,7 @@ pub(super) struct StdioTransport {
     closed: Arc<AtomicBool>,
     shutdown: CancellationToken,
     reader: Mutex<Option<JoinHandle<()>>>,
+    pid: Option<u32>,
 }
 
 struct PendingGuard<'a> {
@@ -94,6 +95,7 @@ fn framed_line(payload: &[u8]) -> Vec<u8> {
 
 impl StdioTransport {
     pub(super) fn start(spawned: SpawnedChild, cache_epoch: Arc<AtomicU64>) -> Self {
+        let pid = spawned.child.pid();
         let (writer_tx, writer_rx) = mpsc::channel::<WriteFrame>(128);
         let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
@@ -132,7 +134,12 @@ impl StdioTransport {
             closed,
             shutdown,
             reader: Mutex::new(Some(reader)),
+            pid,
         }
+    }
+
+    pub(super) fn pid(&self) -> Option<u32> {
+        self.pid
     }
 
     pub(super) fn is_closed(&self) -> bool {
@@ -346,6 +353,11 @@ mod platform {
         pgid: Pid,
         exits: tokio::signal::unix::Signal,
     }
+    impl Child {
+        pub(super) fn pid(&self) -> Option<u32> {
+            self.inner.as_ref().map(std::process::Child::id)
+        }
+    }
     pub(super) fn spawn(
         config: StdioConfig,
         resolved_cwd: std::path::PathBuf,
@@ -421,6 +433,11 @@ mod platform {
 
     pub(super) struct Child {
         inner: crate::codemode::JobProcess,
+    }
+    impl Child {
+        pub(super) fn pid(&self) -> Option<u32> {
+            None
+        }
     }
 
     pub(super) fn spawn(

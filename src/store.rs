@@ -3,9 +3,13 @@ use std::{
     collections::{HashMap, HashSet},
     fs::OpenOptions,
     ops::Deref,
-    path::Path,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
+    time::Instant,
 };
 
 use axum::body::{Body, Bytes};
@@ -199,9 +203,73 @@ pub enum Enqueued {
     Existing(ItemId),
 }
 
+#[derive(Default)]
+struct WriterStats {
+    batches_total: AtomicU64,
+    ops_total: AtomicU64,
+    last_commit_ms: AtomicU64,
+    max_commit_ms: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct WriterStatsSnapshot {
+    pub write_batches_total: u64,
+    pub write_ops_total: u64,
+    pub avg_batch_size: f64,
+    pub last_commit_ms: u64,
+    pub max_commit_ms: u64,
+    pub queue_depth: usize,
+}
+
+impl WriterStats {
+    fn record(&self, ops: usize, ms: u64) {
+        self.batches_total.fetch_add(1, Ordering::Relaxed);
+        self.ops_total.fetch_add(ops as u64, Ordering::Relaxed);
+        self.last_commit_ms.store(ms, Ordering::Relaxed);
+        let mut cur = self.max_commit_ms.load(Ordering::Relaxed);
+        while ms > cur {
+            match self.max_commit_ms.compare_exchange_weak(
+                cur,
+                ms,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(v) => cur = v,
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Db {
     tx: mpsc::Sender<Command>,
+    db_path: Arc<PathBuf>,
+    writer: Arc<WriterStats>,
+}
+
+impl Db {
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub fn writer_stats(&self) -> WriterStatsSnapshot {
+        let batches = self.writer.batches_total.load(Ordering::Relaxed);
+        let ops = self.writer.ops_total.load(Ordering::Relaxed);
+        let avg = if batches > 0 {
+            ((ops as f64 / batches as f64) * 100.0).round() / 100.0
+        } else {
+            0.0
+        };
+        WriterStatsSnapshot {
+            write_batches_total: batches,
+            write_ops_total: ops,
+            avg_batch_size: avg,
+            last_commit_ms: self.writer.last_commit_ms.load(Ordering::Relaxed),
+            max_commit_ms: self.writer.max_commit_ms.load(Ordering::Relaxed),
+            queue_depth: self.tx.max_capacity().saturating_sub(self.tx.capacity()),
+        }
+    }
 }
 
 pub struct Store {
@@ -312,6 +380,9 @@ impl Db {
             crate::codemode::ledger::recover(&mut db_tx)?;
         }
         tx.commit()?;
+        let db_path = Arc::new(path.to_path_buf());
+        let writer = Arc::new(WriterStats::default());
+        let writer_ref = writer.clone();
         let (sender, mut receiver) = mpsc::channel::<Command>(64);
         let runtime = tokio::runtime::Handle::current();
         thread::Builder::new()
@@ -364,12 +435,19 @@ impl Db {
                                     }
                                 }
                             }
+                            let batch_ops = batch.len();
+                            let t0 = Instant::now();
                             store.commit_batch(&mut batch);
+                            writer_ref.record(batch_ops, t0.elapsed().as_millis() as u64);
                         }
                     }
                 }
             })?;
-        Ok(Self { tx: sender })
+        Ok(Self {
+            tx: sender,
+            db_path,
+            writer,
+        })
     }
 
     pub async fn call<T: Send + 'static>(
@@ -766,6 +844,10 @@ impl Store {
 
     pub fn publish_global(&self, name: &'static str, data: Value) {
         self.streams.publish_global(name, data);
+    }
+
+    pub fn hlc_drift_ms(&self) -> i64 {
+        self.hlc.drift_ms()
     }
 
     pub fn status(&mut self, sid: SessionId, state: &str, reason: &str) -> Result<()> {

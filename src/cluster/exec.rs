@@ -62,11 +62,31 @@ pub struct SessionOccupancy {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerNetSummary {
+    pub udp_v4: bool,
+    pub udp_v6: bool,
+    pub nat_v4: String,
+    pub nat_v6: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_relay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captive_portal: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct PeerWorkload {
+    pub active_sessions: usize,
+    pub active_tasks: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodePresence {
     pub instance_id: u64,
     pub seq: u64,
     #[serde(default)]
     pub sessions: Vec<SessionOccupancy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<PeerNetSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +112,7 @@ struct PresenceInner {
     instance_id: u64,
     local_seq: u64,
     local: HashMap<SessionId, SessionOccupancy>,
+    local_net: Option<PeerNetSummary>,
     remote: HashMap<String, NodePresence>,
     local_claims: HashMap<SessionId, LocalClaim>,
     remote_claims: HashMap<SessionId, RemoteClaim>,
@@ -125,6 +146,7 @@ impl PresenceState {
                 instance_id,
                 local_seq: 1,
                 local: HashMap::new(),
+                local_net: None,
                 remote: HashMap::new(),
                 local_claims: HashMap::new(),
                 remote_claims: HashMap::new(),
@@ -270,6 +292,44 @@ impl PresenceState {
         None
     }
 
+    pub fn set_local_net(&self, next: Option<PeerNetSummary>) -> bool {
+        let changed = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.local_net == next {
+                false
+            } else {
+                inner.local_net = next;
+                inner.local_seq = inner.local_seq.saturating_add(1);
+                self.local_seq.store(inner.local_seq, Ordering::Release);
+                true
+            }
+        };
+        if changed && self.known_peer_count.load(Ordering::Acquire) > 0 {
+            self.local_changed.notify_one();
+        }
+        changed
+    }
+
+    pub fn peer_net(&self, node_id: &str) -> Option<PeerNetSummary> {
+        self.inner
+            .lock()
+            .unwrap()
+            .remote
+            .get(node_id)
+            .and_then(|p| p.net.clone())
+    }
+
+    pub fn peer_workload(&self, node_id: &str) -> PeerWorkload {
+        let inner = self.inner.lock().unwrap();
+        let Some(p) = inner.remote.get(node_id) else {
+            return PeerWorkload::default();
+        };
+        PeerWorkload {
+            active_sessions: p.sessions.len(),
+            active_tasks: p.sessions.iter().map(|s| s.active_tasks).sum(),
+        }
+    }
+
     pub fn local_snapshot(&self) -> NodePresence {
         let inner = self.inner.lock().unwrap();
         let mut sessions: Vec<SessionOccupancy> = inner.local.values().cloned().collect();
@@ -279,6 +339,7 @@ impl PresenceState {
             instance_id: inner.instance_id,
             seq: inner.local_seq,
             sessions,
+            net: inner.local_net.clone(),
         }
     }
 
@@ -299,6 +360,25 @@ impl PresenceState {
         incoming.sessions.sort_by_key(|o| o.session_id);
         incoming.sessions.dedup_by_key(|o| o.session_id);
         incoming.sessions.truncate(MAX_PRESENCE_SESSIONS_PER_NODE);
+        if let Some(net) = incoming.net.as_mut() {
+            let normalize_nat = |value: &mut String| {
+                if !matches!(value.as_str(), "cone" | "symmetric" | "unknown") {
+                    *value = "unknown".to_owned();
+                }
+            };
+            normalize_nat(&mut net.nat_v4);
+            normalize_nat(&mut net.nat_v6);
+            if let Some(relay) = net.preferred_relay.as_mut() {
+                let mut end = relay.len().min(256);
+                while !relay.is_char_boundary(end) {
+                    end -= 1;
+                }
+                relay.truncate(end);
+                if relay.is_empty() || relay.bytes().any(|b| b.is_ascii_control()) {
+                    net.preferred_relay = None;
+                }
+            }
+        }
 
         let old_sessions: HashMap<SessionId, SessionOccupancy> = inner
             .remote
@@ -2103,6 +2183,9 @@ pub struct ExecServer {
 }
 
 impl ExecServer {
+    pub const MAX_INBOUND: usize = MAX_GLOBAL_INBOUND_EXEC;
+    pub const MAX_REMOTE_SSE: usize = MAX_REMOTE_SSE_SUBS;
+
     pub fn new(app: App) -> Self {
         Self {
             app,
@@ -2112,6 +2195,14 @@ impl ExecServer {
             peer_sse_sems: WeakMap::default(),
             byte_budget: Arc::new(Semaphore::new(MAX_EXEC_BYTE_PERMITS)),
         }
+    }
+
+    pub fn inbound_used(&self) -> usize {
+        MAX_GLOBAL_INBOUND_EXEC.saturating_sub(self.global_sem.available_permits())
+    }
+
+    pub fn remote_sse_used(&self) -> usize {
+        MAX_REMOTE_SSE_SUBS.saturating_sub(self.sse_sem.available_permits())
     }
 
     fn peer_sem(&self, node_id: &str) -> Arc<Semaphore> {

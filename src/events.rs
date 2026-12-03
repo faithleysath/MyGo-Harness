@@ -19,7 +19,10 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     convert::Infallible,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::broadcast::{
@@ -116,10 +119,22 @@ struct HubState {
     view_revs: HashMap<SessionId, u64>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct HubStats {
+    pub global_subscribers: usize,
+    pub session_subscribers: usize,
+    pub active_drafts: usize,
+    pub active_draft_bytes: usize,
+    pub lagged_resyncs: u64,
+    pub relayed_dedups: u64,
+}
+
 struct HubInner {
     global: broadcast::Sender<Notice>,
     instance_id: String,
     state: Mutex<HubState>,
+    lagged_resyncs: AtomicU64,
+    relayed_dedups: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -135,7 +150,66 @@ impl Hub {
             global,
             instance_id,
             state: Mutex::default(),
+            lagged_resyncs: AtomicU64::new(0),
+            relayed_dedups: AtomicU64::new(0),
         })))
+    }
+
+    pub fn stats(&self) -> HubStats {
+        let state = self.0.state.lock().unwrap();
+        let mut session_subscribers = 0usize;
+        let mut active_drafts = 0usize;
+        let mut active_draft_bytes = 0usize;
+        for s in state.sessions.values() {
+            if let Some(tx) = s.tx.as_ref().and_then(|w| w.upgrade()) {
+                session_subscribers = session_subscribers.saturating_add(tx.receiver_count());
+            }
+            if let Some(d) = &s.draft {
+                active_drafts += 1;
+                for item in d.items.values() {
+                    active_draft_bytes = active_draft_bytes
+                        .saturating_add(item.text.len())
+                        .saturating_add(item.reasoning.len())
+                        .saturating_add(item.arguments.len());
+                }
+            }
+        }
+        HubStats {
+            global_subscribers: self.0.global.receiver_count(),
+            session_subscribers,
+            active_drafts,
+            active_draft_bytes,
+            lagged_resyncs: self.0.lagged_resyncs.load(Ordering::Relaxed),
+            relayed_dedups: self.0.relayed_dedups.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn session_stats(&self, sid: SessionId) -> (usize, usize) {
+        let state = self.0.state.lock().unwrap();
+        let Some(s) = state.sessions.get(&sid) else {
+            return (0, 0);
+        };
+        let subs = s
+            .tx
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .map_or(0, |tx| tx.receiver_count());
+        let draft_bytes = s.draft.as_ref().map_or(0, |d| {
+            d.items.values().fold(0usize, |acc, item| {
+                acc.saturating_add(item.text.len())
+                    .saturating_add(item.reasoning.len())
+                    .saturating_add(item.arguments.len())
+            })
+        });
+        (subs, draft_bytes)
+    }
+
+    fn record_lagged(&self) {
+        self.0.lagged_resyncs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_relayed_dedup(&self) {
+        self.0.relayed_dedups.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn subscribe_global(&self) -> (broadcast::Sender<Notice>, broadcast::Receiver<Notice>) {
@@ -476,7 +550,10 @@ pub async fn subscribe_global(
             };
             match received {
                 Ok(msg) => yield Ok(msg.into_event()),
-                Err(RecvError::Lagged(_)) => yield Ok(Event::default().event("resync").data("{}")),
+                Err(RecvError::Lagged(_)) => {
+                    app.streams.record_lagged();
+                    yield Ok(Event::default().event("resync").data("{}"));
+                }
                 Err(RecvError::Closed) => break,
             }
         }
@@ -626,6 +703,7 @@ impl SessionEventStream {
                     };
                 }
                 Incoming::Msg(Err(RecvError::Lagged(_))) => {
+                    self.hub.record_lagged();
                     let (view, recovery, draft_seq) = self.hub.lag_recovery(self.sid);
                     self.min_seq = self.min_seq.max(draft_seq);
                     self.queued.clear();
@@ -855,6 +933,8 @@ pub async fn subscribe(State(app): State<App>, Path(sid): Path<SessionId>) -> Re
                         .is_none_or(|s| s.accept_relayed(&event, &data));
                     if accept {
                         yield Ok(Event::default().event(event).data(data));
+                    } else {
+                        app.streams.record_relayed_dedup();
                     }
                 }
                 SseTurn::Relayed(Some(RelayedEvent::Disconnected)) | SseTurn::Relayed(None) => {

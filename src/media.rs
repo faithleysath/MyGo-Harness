@@ -82,6 +82,13 @@ static UPLOAD_SLOTS: Semaphore = Semaphore::const_new(8);
 static UPLOAD_BYTES: Semaphore = Semaphore::const_new(2 * MAX_ATTACHMENT_BYTES);
 const UPLOAD_BLOCK: usize = 64 * 1024;
 
+pub(crate) fn upload_pool_stats() -> (usize, usize, usize, usize) {
+    let inflight = 8usize.saturating_sub(UPLOAD_SLOTS.available_permits());
+    let limit_bytes = 2 * MAX_ATTACHMENT_BYTES;
+    let bytes_used = limit_bytes.saturating_sub(UPLOAD_BYTES.available_permits());
+    (inflight, 8, bytes_used, limit_bytes)
+}
+
 async fn upload(State(app): State<App>, headers: HeaderMap, body: Body) -> Result<Response> {
     let mut types = headers.get_all(header::CONTENT_TYPE).iter();
     let mime = attachment_mime(types.next().and_then(|v| v.to_str().ok()).unwrap_or(""))?;

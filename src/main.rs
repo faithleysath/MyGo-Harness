@@ -16,6 +16,7 @@ mod launcher;
 mod mcp;
 mod media;
 mod model;
+mod observability;
 mod pricing;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod service;
@@ -605,6 +606,7 @@ async fn serve(
     options: DaemonOptions,
     parent: &mut Option<io::Stdout>,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    observability::mark_started();
     let generated = options.token.is_none();
     let token = match options.token {
         Some(value) if !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic()) => value,
