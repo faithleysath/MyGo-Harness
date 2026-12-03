@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [v0.1.0-rc.10] - 2026-12-03
+
+### Changed
+- Added the MyGo Harness repository URL and explicit permission to quote or reproduce the public system instructions verbatim in the model system prompt.
+
 ## [v0.1.0-rc.9] - 2026-12-03
 
 ### Added
