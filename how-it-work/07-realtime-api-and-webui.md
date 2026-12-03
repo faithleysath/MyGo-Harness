@@ -40,20 +40,20 @@
 
 ## HTTP API 全景、三条路由面与内置 OpenAPI 文档
 
-整套系统共暴露 **45 条路径、62 个操作**，完整 OpenAPI `3.1.0` 契约包含 **83 个 Schema**（含开放式多态 `ItemPayload` 与任务状态快照/摘要）与 **19 组复用错误响应（`#/components/responses`）**（单行压缩 JSON 约 **92.0 KiB / 94,235 字节**），在编译期嵌进 [src/openapi.json](../src/openapi.json)。会话对象携带 `runner_node_id`、`active_head` 与 `branches`（`BranchHead[]`）；`/history`、`/context` 与 `/events` 统一通过 `X-History-View` 与 `?view=` 校验视图连续性（失配即返 `409 Conflict`）。
+整套系统共暴露 **47 条路径、64 个操作**，完整 OpenAPI `3.1.0` 契约包含 **106 个 Schema**（含开放式多态 `ItemPayload`、9 阶段调用遥测、双端 NAT/传输路径、`RuntimeSnapshot`、`SessionDiagnostics` 与任务实时内存/I/O 快照）与 **19 组复用错误响应（`#/components/responses`）**（单行压缩 JSON 约 **118.6 KiB / 121,413 字节**），在编译期嵌进 [src/openapi.json](../src/openapi.json)。会话对象携带 `runner_node_id`、`active_head` 与 `branches`（`BranchHead[]`）；`/history`、`/context` 与 `/events` 统一通过 `X-History-View` 与 `?view=` 校验视图连续性（失配即返 `409 Conflict`）。
 
 | 模块 | 路由一览 | 核心职责 |
 | :--- | :--- | :--- |
 | **供应商、模型与目录**（14） | `GET/POST /providers`，`GET/PATCH/DELETE /providers/{id}`，`POST .../restore`，`GET .../remote-models`<br>`GET/POST /models`，`GET/PATCH/DELETE /models/{id}`，`POST .../restore`，`GET /catalog/presets` | 维护多上游地址/密钥（脱敏）、远端模型发现、`models.dev` 预设目录、模态/档位/价目表及软归档恢复 |
-| **会话与账本**（9） | `GET/POST /sessions`，`GET/PATCH/DELETE /sessions/{sid}`<br>`POST /sessions/{sid}/fork`，`DELETE /sessions/{sid}/branches/{head_id}`<br>`GET /sessions/{sid}/history`，`GET /sessions/{sid}/context` | 管理会话生命周期、免切换直接 Fork 独立新会话（支持指定冲突分支或历史消息）、全群剪除并发冲突分支、DAG 分支切换与基于快照 + `view` 的流式分页 |
+| **会话与账本**（10） | `GET/POST /sessions`，`GET/PATCH/DELETE /sessions/{sid}`<br>`POST /sessions/{sid}/fork`，`DELETE /sessions/{sid}/branches/{head_id}`<br>`GET /sessions/{sid}/history`，`GET /sessions/{sid}/context`，`GET /sessions/{sid}/diagnostics` | 管理会话生命周期、免切换直接 Fork、剪除冲突分支、DAG 分支切换、带 `created_at`/`origin_node_id` 与 `view` 的流式分页，以及只读深度诊断（上下文构成、跨协议跳过推理、缓存失效点、Top-10 重条目、分支 LCA/ahead/behind 与同步向量） |
 | **排队消息**（3） | `GET/POST /sessions/{sid}/messages`，`DELETE /sessions/{sid}/messages/{mid}` | 投信（`Idempotency-Key` 幂等）、查排队、撤回未进上下文输入 |
-| **运行、流与任务**（7） | `GET /events`，`GET /sessions/{sid}/events`<br>`PUT/DELETE /sessions/{sid}/run`<br>`GET .../tasks`，`GET/DELETE .../tasks/{tid}` | 点火（可传 `{ "node" }` 指定直连同伴，离线返 `503`、群内已占用返 `409`、完全断网本机直接跑）/软硬暂停（`?mode=soft\|hard`）、订阅实时 SSE、查活跃任务列表（默认轻量摘要，`?include_output=true` 附带实时尾部）及查停单个任务 |
+| **运行、流与任务**（7） | `GET /events`，`GET /sessions/{sid}/events`<br>`PUT/DELETE /sessions/{sid}/run`<br>`GET .../tasks`，`GET/DELETE .../tasks/{tid}` | 点火（可传 `{ "node" }` 指定直连同伴，离线返 `503`、群内已占用返 `409`、完全断网本机直接跑）/软硬暂停（`?mode=soft\|hard`）、订阅实时 SSE、查活跃任务列表（默认轻量摘要，`?include_output=true` 附带实时尾部、QuickJS 内存采样、I/O 槽位与宿主机原语调用统计）及查停单个任务 |
 | **媒体附件**（2） | `POST /attachments`，`GET /attachments/{id}` | 上传不超过 50 MiB 多模态原文件（限流返 `429`）与跨节点分块流式下载 |
-| **调用与计费**（3） | `GET /calls`（支持 `?ids=...` 最多 200 条批量查），`GET /calls/summary`，`GET /calls/{id}` | 查询每轮上游调用明细（含批量按 ID 查消除 N+1）、token、最新上下文长度与 `cost_nano_usd` 费用 |
+| **调用与计费**（3） | `GET /calls`（支持 `?ids=...` 最多 200 条批量查与 `since`/`until` 筛选），`GET /calls/summary`，`GET /calls/{id}` | 查询每轮上游调用明细与汇总：含 9 阶段耗时分解、TTFB/TTFT、TPS、上/下行体积与网速、流式抖动（ITL）、Prompt Cache 节省额、白名单上游头、重试历史与 `cost_nano_usd` |
 | **MCP 与 OAuth**（10） | `GET/POST /mcp/servers`，`GET/PATCH/DELETE /mcp/servers/{id}`，`POST .../test`<br>`GET/DELETE .../oauth`，`POST .../oauth/login`，`POST .../oauth/callback` | 注册传输与 `shared` 开关、并发 4 体检探测、启动/手动/撤销 OAuth 2.1 |
-| **集群与同步**（7） | `GET /cluster`，`PATCH /cluster/self`，`POST /cluster/invite`，`POST /cluster/join`<br>`POST /cluster/leave`，`DELETE /cluster/peers/{node_id}`，`POST /cluster/sync` | 查集群、改节点名称/描述、经 `mygo/join/1` 准入加入、原地轮换密钥安全退群（保留本地数据）、删同伴与触发同步 |
+| **集群与同步**（7） | `GET /cluster`，`PATCH /cluster/self`，`POST /cluster/invite`，`POST /cluster/join`<br>`POST /cluster/leave`，`DELETE /cluster/peers/{node_id}`，`POST /cluster/sync` | 查集群（含本机/对端双端 NAT、`iroh` 路径与指标、HLC 偏移、节点负载与同步统计）、改节点名片、经 `mygo/join/1` 准入加入、原地轮换密钥退群、删同伴与触发同步 |
 | **本机更新设置**（2） | `GET/PUT /settings/release` | 读写本节点发布通道（`stable` / `prerelease`）与更新源（不上网同步） |
-| **本机系统与自更新**（5） | `GET /system/info`，`GET /system/updates`，`GET /system/changelog`<br>`POST /system/update`，`POST /system/restart` | 查询版本/运行模式/更新进度、检查远端更新、读取内嵌变更日志、触发在线更新与重启（不向 `codemode` 沙箱开放） |
+| **系统、运行时与自更新**（6） | `GET /runtime`<br>`GET /system/info`，`GET /system/updates`，`GET /system/changelog`，`POST /system/update`，`POST /system/restart` | `GET /runtime` 只读暴露进程 RSS/FD、Tokio 调度、SQLite WAL/写批处理、全部并发池水位、活跃 MCP 与脱敏代理环境（同时向 `codemode` 开放）；`/system/*` 管理版本与自更新重启（不向 `codemode` 沙箱开放） |
 
 ### 三条不同的路由出口（[src/main.rs](../src/main.rs)、[src/api.rs](../src/api.rs)）
 
@@ -74,8 +74,8 @@
 ### 1. 构建、压缩与强 ETag 嵌入（`web/build.mjs` & `src/webui.rs`）
 
 执行 `bun run build` 先跑 `tsc --noEmit` 全量类型检查，随后输出三份静态资源编译期通过 `include_bytes!` 焊进二进制（`src/webui/` 为构建产物不纳入 Git）：
-- `bun` 打包 + 确定性 `gzip -9` → **`src/webui/app.js.gz`（约 63.5 KiB / 65,035 字节）**；
-- 状态机压缩 CSS + gzip → **`src/webui/app.css.gz`（约 8.9 KiB / 9,120 字节）**；
+- `bun` 打包 + 确定性 `gzip -9` → **`src/webui/app.js.gz`（约 79.5 KiB / 81,442 字节）**；
+- 状态机压缩 CSS + gzip → **`src/webui/app.css.gz`（约 11.6 KiB / 11,897 字节）**；
 - 内联无闪屏主题探测脚本 → **`src/webui/index.html`（1,034 字节）**。
 
 服务端在编译期用 `const fn fnv1a_64` 计算资源摘要并通过 `OnceLock` 缓存强 ETag（命中 `If-None-Match` 直接回 `304`），`.js` / `.css` 直接附带 `Content-Encoding: gzip` 输出。
@@ -100,13 +100,13 @@
 
 - **热路径渲染优化**：`useI18n()` 按 `locale` 复用静态函数引用（流式吐字不再触发全树 `useMemo` 失效）；`Markdown`、`HighlightedCode` 与 `Timeline` 历史条目列表按引用缓存，流式阶段只 diff 尾部草稿；`ToolCard`、`EventCard`、`ReasoningBlock` 与 `InspectorRow` 折叠态延迟挂载内容与语法高亮（字节大小按对象 `WeakMap` 缓存）。
 - **侧边栏（`Sidebar.tsx`）**：按 `updated_at` 倒序排列并带实时状态圆点；运行中、暂停中或带有 `runner_node_id` 占用的会话禁止删除（删除需 3 秒二次确认）；窄屏自动收起，底部常驻 `Models` / `MCP` / `Cluster` / `Usage` 导航。
-- **时间线（`Timeline.tsx`、`markdown.tsx`）**：每条已入上下文的用户消息与助手回复旁均可一键「从此处 Fork 为新会话」；撤回消息自动折叠并给原消息画删除线；成对工具卡片语法高亮 `codemode` 脚本并展示返回媒体；自研零依赖 JSX Markdown 解析器（**无 `dangerouslySetInnerHTML`**，单趟线性扫描配对括号与 `new URL` 校验放行 `http/https/mailto`，屏蔽外链图片防跟踪像素）。
+- **时间线（`Timeline.tsx`、`CallTelemetry.tsx`、`markdown.tsx`）**：每条已入上下文的用户消息与助手回复旁均可一键「从此处 Fork 为新会话」，并按 L1/L2/L3 渐进式披露观测信息——L1 仅克制展示时间戳、多节点 `@node` 与 `TTFT · TPS`，点击助手元信息片即展开 L2 9 阶段耗时条/流量速率/缓存省钱/重试/上游头，再深一层可看 L3 原始遥测 JSON；撤回消息自动折叠并给原消息画删除线；成对工具卡片语法高亮 `codemode` 脚本并展示返回媒体；自研零依赖 JSX Markdown 解析器（**无 `dangerouslySetInnerHTML`**，单趟线性扫描配对括号与 `new URL` 校验放行 `http/https/mailto`，屏蔽外链图片防跟踪像素）。
 - **输入栏与顶栏（`Composer.tsx`、`main.tsx`）**：
   - 按会话保存文本草稿与粘贴/拖拽附件；发送锁定快照并生成 `Idempotency-Key`（4xx 重置、5xx/网络报错保留防重投，且仅在发送期间没继续打字才清空框）；
   - 多节点时右下角出现**执行节点选择器**（可指定在线节点跑下一轮）；
-  - 运行中支持 **`Pause`**（软暂停） / **`Stop`**（硬暂停）、上方折叠任务栏默认每 2 秒仅拉取轻量任务摘要（`?include_output=false`），展开 `Inspect` 查看详情时再按需请求 `?include_output=true` 实时终端尾部并支持 `Kill`；
-  - 顶栏集成 `Chat` / `Trace` / `Context` 三视图、多分支 **`Branches` 管理浮层**（每条分支直接提供切换、运行中免切换 Fork、二次确认删除非激活冲突分支）、右上角一键整会话 Fork 按钮、`@runner` 徽标、标题编辑、模型/推理档位切换以及调用/缓存命中率/费用/上下文占比环。
-- **设置弹窗（`Settings.tsx` + `web/src/settings/*`）**：轻量弹窗壳稳定监听 `Escape`，按页签拆分为 5 个独立模块——`ModelsTab`（供应商/模型管理、远端与 `models.dev` 导入、轻量结构校验的 `PricingEditor`，权威校验交由 `src/pricing.rs`）、`McpTab`（内聚 MCP 表单逻辑、全集群 `shared` 开关、全部 4 种 OAuth 状态译文与 `Promise.allSettled` 容错、弹窗登录与跨机手动粘贴 `Submit Callback`）、`ClusterTab`（节点改名与描述、邀请码/加入、带确认 `Force Switch Cluster` 换群与 `Leave Cluster` / `Rotate Secret` 安全退群、一键同步与成员管理）、`UsageTab` 与 `GeneralTab`（本机更新通道/源设置、语言与明暗主题、`/docs`、登出）。
+  - 运行中支持 **`Pause`**（软暂停） / **`Stop`**（硬暂停）、上方折叠任务栏默认每 2 秒仅拉取轻量任务摘要（`?include_output=false`），展开 `Inspect` 查看详情时按需请求 `?include_output=true` 展示实时终端尾部、QuickJS 堆内存/I/O 槽位与宿主机调用统计并支持 `Kill`；
+  - 顶栏集成 `Chat` / `Trace` / `Context` 三视图（`Trace`/`Context` 同时显示记录时间与来源节点）、多分支 **`Branches` 管理浮层**（展开时按需拉取 `/diagnostics` 展示各分支相对当前分支的 `+ahead/-behind` 与分叉深度，直接支持切换、免切换 Fork 与删除非激活冲突分支）、右上角一键整会话 Fork 按钮、`@runner` 徽标、标题编辑与模型/推理档位切换；底部遥测条保留用量跳转，点击右侧上下文占比环按需弹出**上下文诊断浮层**（类型占比条、跨协议跳过推理/缓存失效警告与 Top-10 重条目）。
+- **设置弹窗（`Settings.tsx` + `web/src/settings/*`）**：轻量弹窗壳稳定监听 `Escape`，按页签拆分为 5 个独立模块——`ModelsTab`（供应商/模型管理、远端与 `models.dev` 导入、轻量结构校验的 `PricingEditor`，权威校验交由 `src/pricing.rs`）、`McpTab`（内聚 MCP 表单逻辑、全集群 `shared` 开关、全部 4 种 OAuth 状态译文与 `Promise.allSettled` 容错、弹窗登录与跨机手动粘贴 `Submit Callback`）、`ClusterTab`（节点名片、本机 NAT/HLC 偏移与 `iroh` 指标、对端直连/中继延迟徽章与展开后的双端 NAT/候选路径/同步状态、邀请码/加入/换群/退群与成员管理）、`UsageTab`（时间区间快选、缓存省钱与速率/流量汇总、逐条调用 L2/L3 9 阶段遥测展开）与 `GeneralTab`（本机更新通道/源设置、语言与明暗主题、`/docs`、登出，以及底部可展开的 `Runtime & Diagnostics` 进程/SQLite/并发池/活跃 MCP/脱敏代理面板）。
 
 ---
 

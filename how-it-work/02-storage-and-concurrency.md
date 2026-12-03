@@ -13,7 +13,7 @@
 主进程启动后，干活的核心其实只有两条线：
 
 - **网络与调度线**：Tokio 单线程异步运行时（`Builder::new_current_thread()`），接 HTTP、推 SSE、连大模型、做异步 I/O。
-- **独占记账线**：一条名叫 `sqlite` 的专用操作系统线程，手里攥着**全进程唯一一条 SQLite 连接**打开当前工作目录的 `mygo.sqlite3`（Unix 下文件权限 `0600`）。外部所有读写都要排进一条容量 **64** 的 `mpsc` 通道（`Db`），由这一个人串行接单。
+- **独占记账线**：一条名叫 `sqlite` 的专用操作系统线程，手里攥着**全进程唯一一条 SQLite 连接**打开当前工作目录的 `mygo.sqlite3`（Unix 下文件权限 `0600`）。外部所有读写都要排进一条容量 **64** 的 `mpsc` 通道（`Db`），由这一个人串行接单。开库时按 `PRAGMA user_version`（当前为 **`2`**）自动运行内嵌于 [src/store.rs](../src/store.rs) 的幂等向前迁移（如 [migrations/0002_call_observability.sql](../migrations/0002_call_observability.sql) 为 `llm_calls` 补齐耗时/流量遥测列与 `calls_by_started` 索引），老库升级免删库重建。
 
 连接参数故意开了 `PRAGMA journal_mode=WAL`，却又锁死 `PRAGMA locking_mode=EXCLUSIVE`——压根**不搞多读单写连接池**。好处非常实在：
 1. **消灭并发读写锁撕裂**：查改库和内存状态表（`active`、`tasks`、`mcp`、`wake_sequences`）同在一条线程上按序完成，绝不会出现“库里写完了但内存还没记上”的窗口；
@@ -32,7 +32,7 @@
 所以 `Db::write` 实现了一套**“顺手拼车”（Group Commit）**：
 1. 记账员从通道口取下一笔写单时，顺眼看后面排着的其他写单，只要互相兼容就全拢进**同一个 SQLite 外层事务**（每车最多 **32 笔**），只做一次 `COMMIT` 和一次 `fsync`；
 2. 通道空着就当场提交，**绝不傻等凑人数**；
-3. 遇到普通 `Command::Call` 或不兼容的写单就先截断结清这一车，绝不插队乱序。
+3. 遇到普通 `Command::Call` 或不兼容的写单就先截断结清这一车，绝不插队乱序。每趟 `commit_batch` 顺手用无锁原子计数器记录批次数、总写单数、最近/峰值提交耗时与通道排队深度（`WriterStats`），供 `GET /runtime` 实时观测刷盘压力。
 
 ```
 通道口排队的指令： [写单1] [写单2] [写单3(同会话二次点火)] [读单4]
@@ -66,7 +66,7 @@
 
 1. **三选一分页与两类游标**：`limit` 统一为 `1..=200`（默认 50）。只有 `/sessions/{sid}/history`（`itm_...`）和 `/sessions/{sid}/context`（`active_context` 从 1 递增的整型 `position`）完整支持 `after`、`before`、`tail=true` 三种互斥游标；其余列表接口仅支持 `after`。
 2. **先拍主键快照、再校验 `X-History-View`**：`JsonRows` 在开读瞬间调 `history_snapshot` 或 `context_snapshot`，先把这页命中的最多 200 条主键清单连同 **`X-History-View`**（`<instance_id>:<view_rev>`）抓在手里。单分支会话走 `has_inactive_branch` 零开销快路径；存在并行分支时则只过滤保留当前活跃分支与未入枝的排队/撤回项。调用方传回 `?view=<token>` 时，只要服务重启、切换分支或乱序同步推进了视图号，就直接返 **`409 Conflict`** 催前端整页重拉，防死混页。
-3. **分瓢接力释放库锁**：拿到主键清单后，每次捞取最多 **256 行 / 64 KiB**（单条本身超 64 KiB 也完整放行）就立刻松开 SQLite 窗口，通过 `async_stream` 边吐结果边排下一瓢。喂模型时，`media::wire::model_input` 也同样在翻页前复核 `active_head == pinned_head`，再由 `AttachmentBlob::chunks` 用 `blob_open` 每批最多读 4 帧 × 192 KiB 实时编码 Base64 往外流，不在库里存冗余 Base64，也不在内存憋大缓冲区。
+3. **分瓢接力释放库锁**：拿到主键清单后，每次捞取最多 **256 行 / 64 KiB**（单条本身超 64 KiB 也完整放行）就立刻松开 SQLite 窗口，通过 `async_stream` 边吐结果边排下一瓢（顺手从 UUIDv7 主键高 48 位零开销解码出 `created_at` 并附带 `origin_node_id`，无需多存时间列）。喂模型时，`media::wire::model_input` 也同样在翻页前复核 `active_head == pinned_head`，再由 `AttachmentBlob::chunks` 用 `blob_open` 每批最多读 4 帧 × 192 KiB 实时编码 Base64 往外流，不在库里存冗余 Base64，也不在内存憋大缓冲区。
 
 > **能力边界**：它省下的是本机**峰值内存**和**占锁时长**；最终喂给上游模型的总上下文字符和字节数并不会变少。
 

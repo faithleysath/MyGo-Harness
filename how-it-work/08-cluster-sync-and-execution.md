@@ -36,7 +36,7 @@ flowchart LR
 - **退群/换群隔离、全网拨号与半连通现实**：
   - 已经入过群的节点如果粘贴不同群的邀请码，必须显式传 `force: true`（否则先返 `409 Conflict` 防误操作）；单独退出当前集群可调 `POST /cluster/leave`（[src/cluster/identity.rs](../src/cluster/identity.rs) `apply_leave`）。两者都会保留全部本机会话与目录数据，原地轮换 32 字节 `cluster_secret`、清空旧 `cluster_peers` / 游标 / `mcp_oauth.pending_refresh`、原子递增 `membership_gen` 并调 `net.switch_membership` 切断旧连接，靠 `assert_membership_gen` 把跨世代迟到同步包当场丢弃；
   - 任意两台节点握手连上后，`on_peer_connected` 立刻跑 **PEX（`ExchangePeers`）** 交换自己名片和最多 `64` 个已知成员（`MAX_PEX_PEERS`，群上限 `MAX_CLUSTER_PEERS = 256`；超过 `64` 个时经 `sample_peers_for_pex` 保留最近联系的 32 个并对其余同伴随机采样，避免固定按字典序截断长尾成员）。`addr_watch_loop` 会持续监听 `iroh` 的 `endpoint.watch_addr()`（2 秒防抖），网络地址变化后自动唤醒拨号并向在线同伴广播最新地址；只要通讯录里出现新节点或新地址，`upsert_peer_if_gen` 就会唤醒后台拨号器 `ClusterNet::dial_loop`（平时每 `15` 秒 `RECONNECT_INTERVAL` 也会巡检重拨，单次超时 `10` 秒 `DIAL_TIMEOUT`），并发直连所有未在线的已知同伴；双向同时拨通时，`register_peer_conn` 按 `node_id` 字典序确定性破冰，只留一条主连接；
-  - 依赖 `iroh` NAT 穿透与中继保底，节点之间会通过 PEX 自动连成两两直连的**全互联（Full Mesh）**；数据层 CRDT 同步天然容忍任意半连通与分片合流，而执行控制、占有白板与跨机能力则聚焦简洁可靠的 **1-hop 直连语义**，不叠多跳中继状态机。
+  - 依赖 `iroh` NAT 穿透与中继保底，节点之间会通过 PEX 自动连成两两直连的**全互联（Full Mesh）**；同时 `net_report_watch_loop` 监听 `iroh` 的 `NetReport`（NATv4/v6 映射类型、UDPv4/v6、各中继延迟与 Captive Portal），`GET /cluster` 实时汇总本机 `NetReport`、`Endpoint::metrics()` 累计打洞/直连/中继流量、HLC 物理时钟偏移（`hlc_drift_ms`），以及与每个在线同伴的 `Connection::paths()` 实时传输统计（`direct`/`relay`、远端与本地地址、RTT、带宽估算、CWND、MTU、丢包与拥塞）和同步耗时/错误；数据层 CRDT 同步天然容忍任意半连通与分片合流，而执行控制、占有白板与跨机能力则聚焦简洁可靠的 **1-hop 直连语义**，不叠多跳中继状态机。
 - **随时删除离线或在线同伴**：因为全群完全对等且无中心仲裁约束，调 `DELETE /cluster/peers/{node_id}` 可以直接删库清理对应同步游标与超时 OAuth 刷新委托、撤回该节点的占有视图并断开连接，哪怕对方长期关机也能瞬间清干净。
 
 ---
@@ -103,7 +103,7 @@ MyGo Harness 的执行控制顺着纯 AP 哲学，像一套**“直连合租白�
 
 ### 2. 合租白板：1-hop 直连占有通告（`PresenceSync`）
 
-节点直连互通后，大家各自维护一份直连同伴的占有白板（`PresenceState`，每个直连同伴 `NodePresence { instance_id, seq, sessions }`，单节点上限 `MAX_PRESENCE_SESSIONS_PER_NODE = 256` 会话），靠 `ExecReq::PresenceSync` 在三个时机直连同步：
+节点直连互通后，大家各自维护一份直连同伴的占有白板（`PresenceState`，每个直连同伴 `NodePresence { instance_id, seq, sessions, net }`，单节点上限 `MAX_PRESENCE_SESSIONS_PER_NODE = 256` 会话；可选 `net` 字段顺路广播本机 `PeerNetSummary` 供双方在不增 ALPN 版本也不额外发 RPC 的前提下对比双端 NAT 与偏好中继），靠 `ExecReq::PresenceSync` 在三个时机直连同步：
 1. **刚握上手互换底账（`peer_presence_sync_loop`）**：新同伴一连上，双方立刻交换本地占有快照，刚入网或刚重连的节点瞬间对齐视野；
 2. **本机占有变化时即时推送（`presence_broadcast_loop`）**：只要本机开跑、停稳或任务集合变化推动 `local_seq` 递增，就往所有直连在线同伴广播最新快照（让网页与 `GET /sessions` 实时展示 `@runner`）；
 3. **同伴掉线时立刻撤回（`clear_peer`）**：某同伴一断线，本机立刻抹掉它的占有条目，防止僵尸占有把后续操作一直卡住。
