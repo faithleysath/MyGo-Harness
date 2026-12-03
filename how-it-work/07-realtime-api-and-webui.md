@@ -14,7 +14,7 @@
 
 ### 1. 全局流与单会话统一通道
 
-- **全局流 `GET /events`（容量 256）**：连上先发 `ready`（`{}`），之后广播 `session.created` / `updated` / `status` / `deleted` 以及同步落库触发的 `catalog.updated` / `mcp.updated` 供侧边栏和设置页刷新；掉队者收到 `resync`。
+- **全局流 `GET /events`（容量 256）**：连上先发 `ready`（`{}`），之后广播 `session.created` / `updated` / `status` / `deleted`、同步落库触发的 `catalog.updated` / `mcp.updated` 以及在线更新进度 `system.update` 供侧边栏和设置页刷新；掉队者收到 `resync`。
 - **单会话流 `GET /sessions/{sid}/events`（容量 256，统一收进 `Hub`）**：每个活跃会话只维护**一条统一广播通道**和单调递增的会话内序号 `next_seq`（空闲且无草稿时由 `remove_idle_stream` 立刻回收槽位）：
   - **成品事件**：记账员只在事务 `COMMIT` 真正落盘之后，经 `Hub` 推入同一条通道（`item.saved`、`session.status`、`session.updated`、`session.reset`、`attempt.retry`），零订阅者直接短路连 JSON 都不拼，有订阅者时一份 `Arc<str>` 全员共享引用；
   - **临时草稿事件**：上游吐字经过 `DeltaBatcher`（满 **30 毫秒** 或 **256 字节**打包一次）同进这条通道发出 `item.started`、`item.delta`、`stream.clear`。内存里另留一份每字段封顶 **256 KiB** 的 `ActiveDraft` 影子草稿——刷新页面或半路点进来时，紧跟着 `ready` 就收到 **`stream.snapshot`** 立刻把半截话续上。
@@ -40,7 +40,7 @@
 
 ## HTTP API 全景、三条路由面与内置 OpenAPI 文档
 
-整套系统共暴露 **40 条路径、57 个操作**，完整 OpenAPI `3.1.0` 契约包含 **63 个 Schema** 与 **19 组复用错误响应（`#/components/responses`）**（单行压缩 JSON 约 **77.3 KiB / 79,164 字节**），在编译期嵌进 [src/openapi.json](../src/openapi.json)。会话对象携带 `runner_node_id`、`active_head` 与 `branches`（`BranchHead[]`）；`/history`、`/context` 与 `/events` 统一通过 `X-History-View` 与 `?view=` 校验视图连续性（失配即返 `409 Conflict`）。
+整套系统共暴露 **45 条路径、62 个操作**，完整 OpenAPI `3.1.0` 契约包含 **83 个 Schema**（含开放式多态 `ItemPayload` 与任务状态快照/摘要）与 **19 组复用错误响应（`#/components/responses`）**（单行压缩 JSON 约 **92.0 KiB / 94,235 字节**），在编译期嵌进 [src/openapi.json](../src/openapi.json)。会话对象携带 `runner_node_id`、`active_head` 与 `branches`（`BranchHead[]`）；`/history`、`/context` 与 `/events` 统一通过 `X-History-View` 与 `?view=` 校验视图连续性（失配即返 `409 Conflict`）。
 
 | 模块 | 路由一览 | 核心职责 |
 | :--- | :--- | :--- |
@@ -53,6 +53,7 @@
 | **MCP 与 OAuth**（10） | `GET/POST /mcp/servers`，`GET/PATCH/DELETE /mcp/servers/{id}`，`POST .../test`<br>`GET/DELETE .../oauth`，`POST .../oauth/login`，`POST .../oauth/callback` | 注册传输与 `shared` 开关、并发 4 体检探测、启动/手动/撤销 OAuth 2.1 |
 | **集群与同步**（7） | `GET /cluster`，`PATCH /cluster/self`，`POST /cluster/invite`，`POST /cluster/join`<br>`POST /cluster/leave`，`DELETE /cluster/peers/{node_id}`，`POST /cluster/sync` | 查集群、改节点名称/描述、经 `mygo/join/1` 准入加入、原地轮换密钥安全退群（保留本地数据）、删同伴与触发同步 |
 | **本机更新设置**（2） | `GET/PUT /settings/release` | 读写本节点发布通道（`stable` / `prerelease`）与更新源（不上网同步） |
+| **本机系统与自更新**（5） | `GET /system/info`，`GET /system/updates`，`GET /system/changelog`<br>`POST /system/update`，`POST /system/restart` | 查询版本/运行模式/更新进度、检查远端更新、读取内嵌变更日志、触发在线更新与重启（不向 `codemode` 沙箱开放） |
 
 ### 三条不同的路由出口（[src/main.rs](../src/main.rs)、[src/api.rs](../src/api.rs)）
 
@@ -60,7 +61,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **TCP 监听** | **必须带 Bearer Token**（拒绝多头、恒定时间比对 `ConstantTimeEq`） | 放行（JS 自己弹登录门禁） | **仅回环地址免 Token 可见**；非回环直接 404 | 同左，仅回环可见 | 不挂载（均 404） |
 | **Unix Socket**（限 Unix） | **免 Token 放行**（靠文件权限 `0600` 鉴权） | 放行 | 不挂载 | 不挂载 | **挂载免 Token**（返 `{ pid, listen, token }`，`no-store`） |
-| **进程内 `mygo.request`** | **免 Token 直调**（不经网络栈） | 不挂载 | **挂载免 Token** | 不挂载 | 不挂载 |
+| **进程内 `mygo.request`** | **免 Token 直调**（不经网络栈，不含 `/system/*`） | 不挂载 | **挂载免 Token** | 不挂载 | 不挂载 |
 
 `/docs` 页面（[src/docs.rs](../src/docs.rs)）是一个极简 HTML 加载页，以 SRI 校验（`credentials: 'omit'`）从 jsDelivr（8 秒超时自动回退 npmmirror 20 秒）加载 Scalar UI 渲染 `/openapi.json`，禁用遥测。
 
