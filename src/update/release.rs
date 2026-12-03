@@ -17,19 +17,51 @@ const CHECKSUM_LIMIT: usize = 1024 * 1024;
 const ASSET_LIMIT: u64 = 512 * 1024 * 1024;
 const MAX_PAGES: usize = 100;
 const MAX_URL_LENGTH: usize = 16 * 1024;
+const MAX_RELEASES_SUMMARY: usize = 15;
+const MAX_BODY_BYTES: usize = 64 * 1024;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct Release {
     tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
     draft: bool,
     prerelease: bool,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
     assets: Vec<Asset>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct Asset {
     name: String,
     browser_download_url: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ReleaseSummary {
+    pub tag_name: String,
+    pub version: String,
+    pub name: Option<String>,
+    pub prerelease: bool,
+    pub published_at: Option<String>,
+    pub html_url: Option<String>,
+    pub body: String,
+    pub has_asset: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct UpdateCheck {
+    pub current_version: String,
+    pub channel: String,
+    pub checked_at: i64,
+    pub update_available: bool,
+    pub latest: Option<ReleaseSummary>,
+    pub releases: Vec<ReleaseSummary>,
 }
 
 #[derive(Default)]
@@ -284,7 +316,174 @@ fn checksum(body: &[u8], asset: &str) -> io::Result<blake3::Hash> {
     expected.ok_or_else(|| invalid("asset checksum is missing"))
 }
 
-pub(super) async fn download(
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+fn sanitize_html_url(raw: Option<&str>) -> Option<String> {
+    let url = Url::parse(raw?.trim()).ok()?;
+    matches!(url.scheme(), "https" | "http").then(|| url.into())
+}
+
+async fn collect_releases(
+    clients: &mut Clients,
+    source: Url,
+    channel: &str,
+) -> io::Result<Vec<(Version, Release, Url)>> {
+    if !allowed_url(&source) || source.query().is_some() {
+        return Err(invalid("invalid update source URL"));
+    }
+    if channel != "stable" && channel != "prerelease" {
+        return Err(invalid("invalid release channel"));
+    }
+    let mut url = page_url(&source, 1);
+    let mut visited = HashSet::new();
+    let mut pages = HashSet::new();
+    let mut collected: Vec<(Version, Release, Url)> = Vec::new();
+    let mut followed_link = false;
+
+    for page_index in 1..=MAX_PAGES {
+        if !allowed_url(&url) || !visited.insert(url.clone()) {
+            return Err(invalid("unsafe or repeated release page"));
+        }
+        let response = clients.get(url, true).await?;
+        let page = response.url().clone();
+        let (had_link, next) = next_link(&response)?;
+        let body = read_limited(response, RELEASE_PAGE_LIMIT).await?;
+        let releases: Vec<Release> =
+            serde_json::from_slice(&body).map_err(|_| invalid("invalid release list"))?;
+        if releases.is_empty() && next.is_none() {
+            break;
+        }
+        let full_page = releases.len() >= 100;
+        if !pages.insert(blake3::hash(&body)) {
+            // Simple mirrors sometimes ignore pagination; explicit Link cycles are errors.
+            if followed_link || next.is_some() {
+                return Err(invalid("repeated release page"));
+            }
+            break;
+        }
+        for release in releases {
+            let Some(version) = parse_version(&release.tag_name) else {
+                continue;
+            };
+            if release.draft
+                || (channel == "stable" && (release.prerelease || !version.pre.is_empty()))
+            {
+                continue;
+            }
+            collected.push((version, release, page.clone()));
+        }
+
+        let next_url = if let Some(next) = next {
+            followed_link = true;
+            next
+        } else if had_link || !full_page {
+            break;
+        } else {
+            followed_link = false;
+            let current_page = page
+                .query_pairs()
+                .find(|(key, _)| key == "page")
+                .and_then(|(_, value)| value.parse::<usize>().ok())
+                .unwrap_or(page_index);
+            let next_page = current_page
+                .checked_add(1)
+                .ok_or_else(|| invalid("invalid release page number"))?;
+            page_url(&page, next_page)
+        };
+        if !allowed_next(&page, &next_url) {
+            return Err(invalid("unsafe next release page"));
+        }
+        url = next_url;
+        if page_index == MAX_PAGES {
+            return Err(invalid("too many release pages"));
+        }
+    }
+    Ok(collected)
+}
+
+pub(crate) async fn check(
+    sources: &[Url],
+    channel: &str,
+    current: &str,
+    asset: Option<&str>,
+) -> io::Result<UpdateCheck> {
+    let current_ver = parse_version(current).ok_or_else(|| invalid("invalid current version"))?;
+    let mut clients = Clients::default();
+    let mut last_err = None;
+    for (idx, source) in sources.iter().enumerate() {
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            collect_releases(&mut clients, source.clone(), channel),
+        )
+        .await
+        .map_err(|_| io::Error::new(ErrorKind::TimedOut, "update check timed out"))
+        .and_then(|res| res);
+        match result {
+            Ok(mut items) => {
+                items.sort_by(|a, b| b.0.cmp_precedence(&a.0));
+                let mut seen_versions = HashSet::new();
+                let mut summaries = Vec::new();
+                for (version, release, _) in items {
+                    let key = version.to_string();
+                    if !seen_versions.insert(key.clone()) {
+                        continue;
+                    }
+                    let has_asset = asset.is_some_and(|name| {
+                        release.assets.iter().any(|a| a.name == name)
+                            && release.assets.iter().any(|a| a.name == "BLAKE3SUMS")
+                    });
+                    summaries.push(ReleaseSummary {
+                        tag_name: release.tag_name,
+                        version: key,
+                        name: release.name,
+                        prerelease: release.prerelease || !version.pre.is_empty(),
+                        published_at: release.published_at,
+                        html_url: sanitize_html_url(release.html_url.as_deref()),
+                        body: release
+                            .body
+                            .as_deref()
+                            .map(|b| truncate_utf8(b.trim(), MAX_BODY_BYTES))
+                            .unwrap_or_default(),
+                        has_asset,
+                    });
+                    if summaries.len() >= MAX_RELEASES_SUMMARY {
+                        break;
+                    }
+                }
+                let latest = summaries.first().cloned();
+                let update_available = latest.as_ref().is_some_and(|rel| {
+                    parse_version(&rel.version)
+                        .is_some_and(|v| v.cmp_precedence(&current_ver) == Ordering::Greater)
+                });
+                return Ok(UpdateCheck {
+                    current_version: current.to_owned(),
+                    channel: channel.to_owned(),
+                    checked_at: chrono::Utc::now().timestamp_millis(),
+                    update_available,
+                    latest,
+                    releases: summaries,
+                });
+            }
+            Err(err) if err.kind() != ErrorKind::InvalidData && idx + 1 < sources.len() => {
+                tracing::debug!(%source, %err, "update check source failed; trying fallback");
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| invalid("no update sources configured")))
+}
+
+pub(crate) async fn download(
     sources: &[Url],
     channel: &str,
     current: &str,
@@ -321,83 +520,21 @@ async fn download_inner(
     asset: &str,
     directory: &Path,
 ) -> io::Result<Option<(String, tempfile::NamedTempFile)>> {
-    if !allowed_url(&source) || source.query().is_some() {
-        return Err(invalid("invalid update source URL"));
-    }
-    if channel != "stable" && channel != "prerelease" {
-        return Err(invalid("invalid release channel"));
-    }
     if asset.is_empty() || asset == "BLAKE3SUMS" {
         return Err(invalid("invalid release asset name"));
     }
     let current = parse_version(current).ok_or_else(|| invalid("invalid current version"))?;
-    let mut url = page_url(&source, 1);
-    let mut visited = HashSet::new();
-    let mut pages = HashSet::new();
+    let releases = collect_releases(clients, source, channel).await?;
     let mut selected: Option<(Version, Release, Url)> = None;
-    let mut followed_link = false;
-
-    for page_index in 1..=MAX_PAGES {
-        if !allowed_url(&url) || !visited.insert(url.clone()) {
-            return Err(invalid("unsafe or repeated release page"));
+    for (version, release, page) in releases {
+        if version.cmp_precedence(&current) != Ordering::Greater
+            || selected
+                .as_ref()
+                .is_some_and(|(best, _, _)| version.cmp_precedence(best) != Ordering::Greater)
+        {
+            continue;
         }
-        let response = clients.get(url, true).await?;
-        let page = response.url().clone();
-        let (had_link, next) = next_link(&response)?;
-        let body = read_limited(response, RELEASE_PAGE_LIMIT).await?;
-        let releases: Vec<Release> =
-            serde_json::from_slice(&body).map_err(|_| invalid("invalid release list"))?;
-        if releases.is_empty() && next.is_none() {
-            break;
-        }
-        let full_page = releases.len() >= 100;
-        if !pages.insert(blake3::hash(&body)) {
-            // Simple mirrors sometimes ignore pagination; explicit Link cycles are errors.
-            if followed_link || next.is_some() {
-                return Err(invalid("repeated release page"));
-            }
-            break;
-        }
-        for release in releases {
-            let Some(version) = parse_version(&release.tag_name) else {
-                continue;
-            };
-            if release.draft
-                || (channel == "stable" && (release.prerelease || !version.pre.is_empty()))
-                || version.cmp_precedence(&current) != Ordering::Greater
-                || selected
-                    .as_ref()
-                    .is_some_and(|(best, _, _)| version.cmp_precedence(best) != Ordering::Greater)
-            {
-                continue;
-            }
-            selected = Some((version, release, page.clone()));
-        }
-
-        let next_url = if let Some(next) = next {
-            followed_link = true;
-            next
-        } else if had_link || !full_page {
-            break;
-        } else {
-            followed_link = false;
-            let current_page = page
-                .query_pairs()
-                .find(|(key, _)| key == "page")
-                .and_then(|(_, value)| value.parse::<usize>().ok())
-                .unwrap_or(page_index);
-            let next_page = current_page
-                .checked_add(1)
-                .ok_or_else(|| invalid("invalid release page number"))?;
-            page_url(&page, next_page)
-        };
-        if !allowed_next(&page, &next_url) {
-            return Err(invalid("unsafe next release page"));
-        }
-        url = next_url;
-        if page_index == MAX_PAGES {
-            return Err(invalid("too many release pages"));
-        }
+        selected = Some((version, release, page));
     }
 
     let Some((_, release, page)) = selected else {

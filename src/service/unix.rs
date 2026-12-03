@@ -22,6 +22,30 @@ pub fn is_running(scope: Scope) -> io::Result<bool> {
     Ok(service.config.try_exists()? && service.running()?)
 }
 
+pub(crate) fn detect_running_scope() -> Option<Scope> {
+    let pid = std::process::id();
+    let scopes: &[Scope] = if rustix::process::geteuid().is_root() {
+        &[Scope::System, Scope::User]
+    } else {
+        &[Scope::User]
+    };
+    for &scope in scopes {
+        let Ok(svc) = Service::new(scope) else {
+            continue;
+        };
+        if svc.config.try_exists().unwrap_or(false)
+            && svc.running_pid().ok().flatten() == Some(pid)
+        {
+            return Some(scope);
+        }
+    }
+    None
+}
+
+pub(crate) fn trigger_self_restart(scope: Scope) -> io::Result<()> {
+    Service::new(scope)?.trigger_self_restart()
+}
+
 pub fn wait_ready(scope: Scope) -> io::Result<()> {
     let service = Service::new(scope)?;
     let socket = service.socket_path();

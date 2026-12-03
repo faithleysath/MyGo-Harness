@@ -218,20 +218,61 @@ jobs:
           print("Generated BLAKE3SUMS and SHA256SUMS for", len(files), "files.")
           PY
 
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - "$TAG" /tmp/release-notes.md <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          tag, out_path = sys.argv[1], Path(sys.argv[2])
+          bare = tag[1:] if tag.startswith("v") else tag
+          changelog = Path("CHANGELOG.md")
+          notes = ""
+          if changelog.is_file():
+              text = changelog.read_text(encoding="utf-8").replace("\r\n", "\n")
+              heading_re = re.compile(r"^##\s+\[?([^\]\s]+)\]?.*$", re.MULTILINE)
+              matches = list(heading_re.finditer(text))
+              for idx, match in enumerate(matches):
+                  label = match.group(1).strip()
+                  if label in {tag, bare, f"v{bare}"}:
+                      start = match.end()
+                      end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+                      notes = text[start:end].strip()
+                      break
+          out_path.write_text(notes + ("\n" if notes else ""), encoding="utf-8")
+          has_notes = "true" if notes else "false"
+          print(f"Extracted {len(notes)} bytes of changelog notes for {tag}.")
+          Path("/tmp/has-notes").write_text(has_notes, encoding="utf-8")
+          PY
+          echo "has_notes=$(cat /tmp/has-notes)" >> "$GITHUB_OUTPUT"
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          HAS_NOTES: ${{ steps.notes.outputs.has_notes }}
         run: |
           set -euo pipefail
           EXTRA_FLAGS=""
           case "$TAG" in
             *-*) EXTRA_FLAGS="--prerelease" ;;
           esac
-          gh release create "$TAG" release-artifacts/* \
-            --title "MyGo Harness $TAG" \
-            --generate-notes \
-            $EXTRA_FLAGS
+          if [ "$HAS_NOTES" = "true" ]; then
+            gh release create "$TAG" release-artifacts/* \
+              --title "MyGo Harness $TAG" \
+              --notes-file /tmp/release-notes.md \
+              $EXTRA_FLAGS
+          else
+            gh release create "$TAG" release-artifacts/* \
+              --title "MyGo Harness $TAG" \
+              --generate-notes \
+              $EXTRA_FLAGS
+            gh release view "$TAG" --json body --jq '.body // ""' > /tmp/release-notes.md || true
+          fi
 
       - name: Publish static mirror to mygo.isok.dev
         if: github.repository == 'faithleysath/MyGo-Harness'
@@ -256,14 +297,16 @@ jobs:
 
           META_DIR="$(mktemp -d)"
           trap 'rm -rf "$SSH_DIR" "$META_DIR"' EXIT
-          python3 - "$TAG" "$META_DIR/releases.json" <<'PY'
+          python3 - "$TAG" "$META_DIR/releases.json" /tmp/release-notes.md <<'PY'
+          from datetime import datetime, timezone
           import json
           import sys
           import urllib.error
           import urllib.request
           from pathlib import Path
 
-          tag, out_path = sys.argv[1], Path(sys.argv[2])
+          tag, out_path, notes_path = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+          notes_body = notes_path.read_text(encoding="utf-8").strip() if notes_path.is_file() else ""
           existing = []
           try:
               with urllib.request.urlopen("https://mygo.isok.dev/releases/releases.json", timeout=15) as resp:
@@ -283,8 +326,12 @@ jobs:
           ]
           entry = {
               "tag_name": tag,
+              "name": f"MyGo Harness {tag}",
               "draft": False,
               "prerelease": "-" in tag,
+              "published_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "html_url": f"https://github.com/faithleysath/MyGo-Harness/releases/tag/{tag}",
+              "body": notes_body,
               "assets": assets,
           }
           merged = [entry] + [r for r in existing if isinstance(r, dict) and r.get("tag_name") != tag]

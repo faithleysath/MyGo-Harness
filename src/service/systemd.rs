@@ -164,6 +164,15 @@ WantedBy={wanted}
         self.systemctl(&["daemon-reload"])?;
         self.systemctl(&["restart", UNIT])
     }
+    pub(super) fn trigger_self_restart(&self) -> io::Result<()> {
+        self.command("systemctl")
+            .args(["--no-block", "restart", UNIT])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        Ok(())
+    }
     pub(super) fn stop(&self) -> io::Result<()> {
         if self.property("ActiveState")? == "inactive" {
             println!("service is already stopped");

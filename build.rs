@@ -223,6 +223,7 @@ fn main() {
         env::var("TARGET").unwrap()
     );
     println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed=CHANGELOG.md");
     println!("cargo::rerun-if-env-changed=MYGO_BUILD");
     println!("cargo::rerun-if-env-changed=MYGO_RELEASE_VERSION");
     let mut version = match env::var("MYGO_RELEASE_VERSION") {

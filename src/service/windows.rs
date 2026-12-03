@@ -14,7 +14,10 @@ use std::{
     path::PathBuf,
     process::{Command, ExitCode, Stdio},
     ptr::null_mut,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -66,9 +69,31 @@ const SERVICE_ENV: &str = "MYGO_SERVICE_CHILD";
 const LEGACY_SCRIPT: &str = "service-start.vbs";
 const LOG: &str = "mygo.log";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+const DETACHED_PROCESS: u32 = 0x00000008;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 const IPC_TIMEOUT: Duration = Duration::from_secs(3);
+
+static RUNNING_AS_SERVICE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn detect_running_scope() -> Option<Scope> {
+    RUNNING_AS_SERVICE
+        .load(Ordering::Acquire)
+        .then_some(Scope::User)
+}
+
+pub(crate) fn trigger_self_restart(scope: Scope) -> io::Result<()> {
+    let binary = scope.binary()?;
+    Command::new(binary)
+        .args(["service", "restart"])
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct RuntimeInfo {
@@ -254,6 +279,7 @@ pub fn publish_runtime(
             });
         }
     });
+    RUNNING_AS_SERVICE.store(true, Ordering::Release);
     Ok(Some(rx))
 }
 

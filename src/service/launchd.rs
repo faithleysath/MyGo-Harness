@@ -222,6 +222,16 @@ impl Service {
         checked(launchctl().arg("enable").arg(self.target()))?;
         self.bootstrap()
     }
+    pub(super) fn trigger_self_restart(&self) -> io::Result<()> {
+        self.prepare_log()?;
+        launchctl()
+            .args(["kickstart", "-k", &self.target()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        Ok(())
+    }
     pub(super) fn status(&self) -> io::Result<ExitCode> {
         let Some(job) = self.job()? else {
             crate::Style::stdout().state("stopped");

@@ -23,6 +23,7 @@ mod service;
 mod socket;
 mod store;
 mod style;
+mod system;
 mod tools;
 mod update;
 mod webui;
@@ -110,6 +111,7 @@ struct App {
     client: reqwest::Client,
     mcp_probes: Arc<tokio::sync::Semaphore>,
     discovery: Arc<catalog::Discovery>,
+    system: Arc<system::SystemState>,
     streams: events::Hub,
     stopping: CancellationToken,
     workers: TaskTracker,
@@ -684,6 +686,7 @@ async fn serve(
             codemode: Arc::new(codemode::Engine::new(threads, make_client()?)?),
             mcp_probes: Arc::new(tokio::sync::Semaphore::new(4)),
             discovery: Arc::default(),
+            system: Arc::default(),
             db,
             cluster,
             exec: exec.clone(),
@@ -708,7 +711,7 @@ async fn serve(
         app.db.clone(),
         app.stopping.clone(),
     ));
-    let routes = api::routes(app.clone());
+    let routes = api::routes(app.clone()).merge(system::routes(app.clone()));
     let web = webui::routes();
     let docs = listen.ip().is_loopback().then(docs::routes);
     #[cfg(not(windows))]

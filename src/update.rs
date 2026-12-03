@@ -1,6 +1,6 @@
 pub mod config;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-mod release;
+pub(crate) mod release;
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::{Cli, install::Scope, service};
@@ -204,8 +204,7 @@ fn extract_dmg_binary(dmg: &Path, dir: &Path) -> io::Result<tempfile::NamedTempF
     Ok(dst)
 }
 
-pub fn run(scope: Scope, channel: Option<String>, source: Option<String>) -> io::Result<bool> {
-    scope.check()?;
+pub(crate) fn platform_asset() -> io::Result<String> {
     let target = env!("MYGO_TARGET");
     if !matches!(
         target,
@@ -221,24 +220,109 @@ pub fn run(scope: Scope, channel: Option<String>, source: Option<String>) -> io:
             format!("no release asset for {target}"),
         ));
     }
-    let asset = if cfg!(target_os = "macos") {
-        format!("mygo-{target}.dmg")
+    if cfg!(target_os = "macos") {
+        Ok(format!("mygo-{target}.dmg"))
     } else {
-        format!("mygo-{target}{}", env::consts::EXE_SUFFIX)
-    };
-    let installed = scope.binary()?;
-    #[cfg(unix)]
-    let is_system = scope == Scope::System;
-    #[cfg(not(unix))]
-    let is_system = false;
-    let dest = if installed.try_exists()? {
-        installed
-    } else if is_system {
-        return Err(io::Error::other("system executable is not installed"));
+        Ok(format!("mygo-{target}{}", env::consts::EXE_SUFFIX))
+    }
+}
+
+pub(crate) fn resolve_target_binary(scope: Option<Scope>) -> io::Result<PathBuf> {
+    let dest = if let Some(scope) = scope {
+        let installed = scope.binary()?;
+        #[cfg(unix)]
+        let is_system = scope == Scope::System;
+        #[cfg(not(unix))]
+        let is_system = false;
+        if installed.try_exists()? {
+            installed
+        } else if is_system {
+            return Err(io::Error::other("system executable is not installed"));
+        } else {
+            env::current_exe()?
+        }
     } else {
-        env::current_exe()?
+        let installed = Scope::User.binary().ok();
+        let current = env::current_exe()?;
+        #[cfg(unix)]
+        {
+            if let Some(installed) = installed
+                && installed.try_exists().unwrap_or(false)
+                && crate::install::same_file(&current, &installed).unwrap_or(false)
+            {
+                installed
+            } else {
+                current
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = installed;
+            current
+        }
     };
-    let dest = fs::canonicalize(dest)?;
+    fs::canonicalize(dest)
+}
+
+pub(crate) fn effective_release_config(
+    saved: ReleaseSettings,
+) -> io::Result<(String, String)> {
+    let channel = override_value(None, "MYGO_RELEASE_CHANNEL")?.unwrap_or(saved.release_channel);
+    let source = override_value(None, "MYGO_RELEASE_SOURCE")?.unwrap_or(saved.release_source);
+    check_channel(&channel)?;
+    Ok((channel, source))
+}
+
+pub(crate) fn install_downloaded_binary(
+    dest: &Path,
+    expected_current: &str,
+    file: tempfile::NamedTempFile,
+) -> io::Result<()> {
+    let dir = dest
+        .parent()
+        .ok_or_else(|| io::Error::other("executable has no parent directory"))?;
+    let _lock = update_lock(dir)?;
+    if installed_version(dest)? != expected_current {
+        return Err(io::Error::other(
+            "installed version changed during download; retry update",
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let extracted = extract_dmg_binary(file.path(), dir)?;
+        extracted
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o755))?;
+        extracted.as_file().sync_all()?;
+        extracted.persist(dest).map_err(|e| e.error)?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o755))?;
+        file.as_file().sync_all()?;
+        file.persist(dest).map_err(|e| e.error)?;
+    }
+    #[cfg(windows)]
+    {
+        file.as_file().sync_all()?;
+        let temp = file.into_temp_path();
+        crate::install::replace_binary(&temp, dest)?;
+        crate::launcher::notify_updated();
+    }
+    Ok(())
+}
+
+pub(crate) fn probe_installed_version(dest: &Path) -> io::Result<String> {
+    installed_version(dest)
+}
+
+pub fn run(scope: Scope, channel: Option<String>, source: Option<String>) -> io::Result<bool> {
+    scope.check()?;
+    let asset = platform_asset()?;
+    let dest = resolve_target_binary(Some(scope))?;
     let dir = dest
         .parent()
         .ok_or_else(|| io::Error::other("executable has no parent directory"))?;
