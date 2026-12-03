@@ -1,14 +1,25 @@
 import type { TargetedClipboardEvent, TargetedDragEvent, TargetedKeyboardEvent } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import { formatCost, formatTokens, totalCallTokens, totalInputTokens } from "./api.ts";
+import {
+  errorMessage,
+  formatBytesCompact,
+  formatCost,
+  formatDuration,
+  formatTokens,
+  getSessionDiagnostics,
+  totalCallTokens,
+  totalInputTokens,
+} from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
+import { CopyBtn } from "./Timeline.tsx";
 import type {
   ActiveTask,
   CallsSummary,
   ComposerDraft,
   ModelInfo,
   ProviderInfo,
+  SessionDiagnostics,
   SessionInfo,
 } from "./types.ts";
 import { MenuSelect, useImeGuard } from "./ui.tsx";
@@ -41,6 +52,7 @@ export interface ComposerProps {
   queuedCount: number;
   summary: CallsSummary | null;
   clusterNodes?: ClusterNodeOption[];
+  nodeNameById?: Map<string, string>;
   runNode?: string;
   onChangeRunNode?: (sid: string, node: string) => void;
   onChangeText: (sid: string, text: string) => void;
@@ -72,6 +84,7 @@ export function Composer({
   queuedCount,
   summary,
   clusterNodes = [],
+  nodeNameById,
   runNode = "",
   onChangeRunNode,
   onChangeText,
@@ -86,10 +99,15 @@ export function Composer({
 }: ComposerProps) {
   const { t } = useI18n();
   const [dragging, setDragging] = useState(false);
+  const [diagOpen, setDiagOpen] = useState(false);
+  const [diag, setDiag] = useState<SessionDiagnostics | null>(null);
+  const [diagLoading, setDiagLoading] = useState(false);
+  const [diagErr, setDiagErr] = useState("");
   const dragDepthRef = useRef(0);
   const fileRef = useRef<HTMLInputElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
   const tasksAnchorRef = useRef<HTMLDivElement>(null);
+  const diagAnchorRef = useRef<HTMLDivElement>(null);
   const ime = useImeGuard();
 
   const running = session.status === "running" || session.status === "pausing";
@@ -122,7 +140,42 @@ export function Composer({
   useEffect(() => {
     dragDepthRef.current = 0;
     setDragging(false);
+    setDiagOpen(false);
+    setDiag(null);
+    setDiagErr("");
   }, [session.id]);
+
+  useEffect(() => {
+    if (!diagOpen) return;
+    const ctrl = new AbortController();
+    setDiagLoading(true);
+    setDiagErr("");
+    getSessionDiagnostics(session.id, ctrl.signal)
+      .then((res) => {
+        if (!ctrl.signal.aborted) setDiag(res);
+      })
+      .catch((e) => {
+        if (!ctrl.signal.aborted) setDiagErr(errorMessage(e));
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setDiagLoading(false);
+      });
+    const onDown = (e: MouseEvent) => {
+      if (diagAnchorRef.current && !diagAnchorRef.current.contains(e.target as Node)) {
+        setDiagOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setDiagOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      ctrl.abort();
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [diagOpen, session.id]);
 
   useEffect(() => {
     if (!tasksOpen) return;
@@ -281,6 +334,60 @@ export function Composer({
                         <span>{task.state === "stopping" ? t("Stopping…") : t("Kill")}</span>
                       </button>
                     </div>
+                    {(task.js_memory || task.host_calls || task.io_slots_used != null) && (
+                      <div class="task-metrics-row mono xs muted">
+                        {task.js_memory && (
+                          <span class="pill">
+                            JS {formatBytesCompact(task.js_memory.malloc_size)} / {formatBytesCompact(task.js_memory.malloc_limit)}
+                          </span>
+                        )}
+                        {task.io_slots_limit != null && (
+                          <span class="pill">
+                            I/O {task.io_slots_used ?? 0}/{task.io_slots_limit}
+                          </span>
+                        )}
+                        {task.host_calls && (
+                          <span>
+                            {[
+                              task.host_calls.fs ? `fs:${task.host_calls.fs}` : "",
+                              task.host_calls.http ? `http:${task.host_calls.http}` : "",
+                              task.host_calls.proc ? `proc:${task.host_calls.proc}` : "",
+                              task.host_calls.mcp ? `mcp:${task.host_calls.mcp}` : "",
+                              task.host_calls.mygo ? `mygo:${task.host_calls.mygo}` : "",
+                            ]
+                              .filter(Boolean)
+                              .join(" ") || "0 host calls"}
+                            {task.host_calls.io_bytes > 0 ? ` · ${formatBytesCompact(task.host_calls.io_bytes)}` : ""}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {(task.js_memory || (task.running_mcp_calls && task.running_mcp_calls.length > 0)) && (
+                      <details class="obs-l3-details">
+                        <summary class="obs-l3-summary xs" style="justify-content:flex-start">
+                          <Icon n="chevron" s={11} cls="chev" />
+                          <span>{t("JS Kernel")}</span>
+                        </summary>
+                        <div class="meta-inline mono xs muted" style="padding-top:4px">
+                          {task.js_memory && (
+                            <>
+                              <span>used {formatBytesCompact(task.js_memory.memory_used_size)}</span>
+                              <span>objs {task.js_memory.obj_count}</span>
+                              <span>str {formatBytesCompact(task.js_memory.str_size)}</span>
+                              <span>atoms {task.js_memory.atom_count}</span>
+                            </>
+                          )}
+                          {task.completed_commands != null && task.completed_commands > 0 && (
+                            <span>cmds {task.completed_commands}</span>
+                          )}
+                        </div>
+                        {task.running_mcp_calls?.map((mc) => (
+                          <div key={mc.id} class="mono xs muted" style="padding-top:3px">
+                            MCP [{mc.node}] {mc.server || ""} {mc.tool || mc.operation} ({mc.phase}, {formatDuration(mc.elapsed_ms)})
+                          </div>
+                        ))}
+                      </details>
+                    )}
                     {task.running_commands?.map((c) => (
                       <div key={c.id} class="task-cmd">
                         <div class="mono muted xs">
@@ -558,38 +665,196 @@ export function Composer({
       </div>
 
       {summary && summary.call_count > 0 && (
-        <button type="button" class="telemetry-bar" onClick={() => onOpenUsage(session.id)}>
-          <span>{summary.call_count} {t("calls")}</span>
-          <span class="meta-div" aria-hidden="true" />
-          <span class="row gap-1">
-            <Icon n="database" s={12} />
-            <span>{formatTokens(totalTokens)} tok</span>
-            {cachePct != null && (
-              <span class="muted">{t("cache hit")} {cachePct}%</span>
-            )}
-          </span>
-          <span class="meta-div" aria-hidden="true" />
-          <span class="mono">{formatCost(summary.cost_nano_usd)}</span>
-          {ctxPct != null && (
-            <>
-              <span class="meta-div" aria-hidden="true" />
-              <span class={`row gap-1 ${ringLevel}`}>
-                <svg width="14" height="14" viewBox="0 0 14 14" class="ring-meter" aria-hidden="true">
-                  <circle cx="7" cy="7" r="5.5" class="ring-track" />
-                  <circle
-                    cx="7"
-                    cy="7"
-                    r="5.5"
-                    class={`ring-fill ${ringLevel}`}
-                    stroke-dasharray={RING_CIRCUMFERENCE}
-                    stroke-dashoffset={RING_CIRCUMFERENCE * (1 - ctxPct / 100)}
-                  />
-                </svg>
-                <span class="mono">{ctxPct}%</span>
-              </span>
-            </>
+        <div class="telemetry-anchor" ref={diagAnchorRef}>
+          {diagOpen && (
+            <div class="diag-popover no-scrollbar" role="dialog" aria-label={t("Context Diagnostics")}>
+              <div class="diag-popover-head">
+                <div class="row gap-1">
+                  <strong>{t("Context Diagnostics")}</strong>
+                  {diag && <span class="pill mono">{diag.protocol}</span>}
+                </div>
+                <div class="row gap-1">
+                  {diag && <CopyBtn text={JSON.stringify(diag, null, 2)} label={t("Copy JSON")} />}
+                  <button type="button" class="btn-icon btn-xs" aria-label={t("Close")} onClick={() => setDiagOpen(false)}>
+                    <Icon n="x" s={12} />
+                  </button>
+                </div>
+              </div>
+              {diagErr && <div class="err-inline small">{diagErr}</div>}
+              {diagLoading && !diag && <div class="muted small">{t("Loading…")}</div>}
+              {diag && (() => {
+                const cb = diag.context_breakdown;
+                const kinds = Object.entries(cb.by_kind).sort((a, b) => b[1].payload_bytes - a[1].payload_bytes);
+                const totalBytes = Math.max(1, cb.total_payload_bytes);
+                return (
+                  <div class="diag-body small">
+                    <div class="obs-section">
+                      <div class="obs-sec-head">
+                        <span class="muted">{t("Context composition")}</span>
+                        <span class="mono muted">
+                          {cb.total_items} {t("items")} · {formatBytesCompact(cb.total_payload_bytes)}
+                          {cb.total_attachment_bytes > 0 ? ` + ${formatBytesCompact(cb.total_attachment_bytes)} ${t("media")}` : ""}
+                        </span>
+                      </div>
+                      {kinds.length > 0 && (
+                        <>
+                          <div class="stage-bar">
+                            {kinds.map(([k, v]) => (
+                              <div
+                                key={k}
+                                class={`stage-seg kind-seg-${k}`}
+                                style={`flex:${Math.max(1, v.payload_bytes)}`}
+                                title={`${k}: ${v.count} (${formatBytesCompact(v.payload_bytes)}, ${Math.round((v.payload_bytes / totalBytes) * 100)}%)`}
+                              />
+                            ))}
+                          </div>
+                          <div class="stage-legend">
+                            {kinds.map(([k, v]) => (
+                              <span key={k} class="stage-chip">
+                                <i class={`stage-dot kind-seg-${k}`} />
+                                <span class="mono">{k}</span>
+                                <span class="muted mono">{v.count} · {formatBytesCompact(v.payload_bytes)}</span>
+                              </span>
+                            ))}
+                          </div>
+                        </>
+                      )}
+                    </div>
+
+                    {cb.skipped_reasoning.count > 0 && (
+                      <div class="obs-warn-row xs">
+                        <Icon n="alert" s={12} />
+                        <span>
+                          {t("Skipped cross-protocol reasoning")}:{" "}
+                          <strong class="mono">{cb.skipped_reasoning.count}</strong> (
+                          <span class="mono">{formatBytesCompact(cb.skipped_reasoning.payload_bytes)}</span>)
+                        </span>
+                      </div>
+                    )}
+
+                    {cb.missing_attachment_ids.length > 0 && (
+                      <div class="obs-warn-row xs">
+                        <Icon n="alert" s={12} />
+                        <span>
+                          {t("Missing attachments")}:{" "}
+                          <strong class="mono">{cb.missing_attachment_ids.length}</strong>
+                        </span>
+                      </div>
+                    )}
+
+                    {cb.cache_breaks.length > 0 && (
+                      <div class="obs-warn-row xs">
+                        <Icon n="alert" s={12} />
+                        <span>
+                          {t("Prompt cache breaks")}:{" "}
+                          <strong class="mono">{cb.cache_breaks.length}</strong> (last pos #
+                          {cb.cache_breaks[cb.cache_breaks.length - 1].input_end_position ?? "?"}, prev cached{" "}
+                          {formatTokens(cb.cache_breaks[cb.cache_breaks.length - 1].prev_cache_read_tokens)})
+                        </span>
+                      </div>
+                    )}
+
+                    {diag.state_machine.pending_codemode_events.length > 0 && (
+                      <div class="obs-section">
+                        <div class="muted xs">
+                          {t("Pending background events")} ({diag.state_machine.pending_codemode_events.length})
+                        </div>
+                        {diag.state_machine.pending_codemode_events.slice(0, 5).map((ev) => (
+                          <div key={ev.id} class="meta-inline mono xs muted">
+                            <span>{ev.task_id}</span>
+                            <span>{ev.event} #{ev.sequence}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <div class="meta-inline mono xs muted">
+                      <span>needs_model:{diag.state_machine.needs_model ? "yes" : "no"}</span>
+                      <span>subs:{diag.state_machine.active_subscribers}</span>
+                      {diag.dag.pruned_roots_count > 0 && (
+                        <span>{t("pruned")}:{diag.dag.pruned_roots_count}</span>
+                      )}
+                      <span>sync_vec:{diag.sync_vectors.length}</span>
+                    </div>
+
+                    {cb.top_items.length > 0 && (
+                      <details class="obs-l3-details">
+                        <summary class="obs-l3-summary xs" style="justify-content:flex-start">
+                          <Icon n="chevron" s={11} cls="chev" />
+                          <span>{t("Top heavy items")} ({cb.top_items.length})</span>
+                        </summary>
+                        <div class="diag-top-list">
+                          {cb.top_items.map((it) => {
+                            const nodeLabel = nodeNameById?.get(it.origin_node_id) || it.origin_node_id.slice(0, 8);
+                            return (
+                              <div key={it.item_id} class="diag-top-row xs">
+                                <div class="row gap-1" style="justify-content:space-between">
+                                  <span class="row gap-1" style="min-width:0">
+                                    <span class="pill mono">#{it.position}</span>
+                                    <span class={`kind-badge kind-${it.kind} mono`}>{it.kind}</span>
+                                    {clusterNodes.length > 1 && <span class="muted mono">@{nodeLabel}</span>}
+                                  </span>
+                                  <span class="mono muted" style="flex-shrink:0">
+                                    {formatBytesCompact(it.payload_bytes)}
+                                    {it.attachment_bytes > 0 ? ` + ${formatBytesCompact(it.attachment_bytes)}` : ""}
+                                  </span>
+                                </div>
+                                {it.preview && <div class="muted truncate">{it.preview}</div>}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </details>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
           )}
-        </button>
+
+          <div class="telemetry-bar-wrap">
+            <button type="button" class="telemetry-bar" onClick={() => onOpenUsage(session.id)}>
+              <span>{summary.call_count} {t("calls")}</span>
+              <span class="meta-div" aria-hidden="true" />
+              <span class="row gap-1">
+                <Icon n="database" s={12} />
+                <span>{formatTokens(totalTokens)} tok</span>
+                {cachePct != null && (
+                  <span class="muted">{t("cache hit")} {cachePct}%</span>
+                )}
+              </span>
+              <span class="meta-div" aria-hidden="true" />
+              <span class="mono">{formatCost(summary.cost_nano_usd)}</span>
+            </button>
+            <span class="meta-div" aria-hidden="true" />
+            <button
+              type="button"
+              class={`telemetry-bar telemetry-diag-btn ${diagOpen ? "is-open" : ""} ${ringLevel}`}
+              title={t("Inspect context diagnostics")}
+              aria-expanded={diagOpen}
+              onClick={() => setDiagOpen((v) => !v)}
+            >
+              {ctxPct != null ? (
+                <>
+                  <svg width="14" height="14" viewBox="0 0 14 14" class="ring-meter" aria-hidden="true">
+                    <circle cx="7" cy="7" r="5.5" class="ring-track" />
+                    <circle
+                      cx="7"
+                      cy="7"
+                      r="5.5"
+                      class={`ring-fill ${ringLevel}`}
+                      stroke-dasharray={RING_CIRCUMFERENCE}
+                      stroke-dashoffset={RING_CIRCUMFERENCE * (1 - ctxPct / 100)}
+                    />
+                  </svg>
+                  <span class="mono">{ctxPct}%</span>
+                </>
+              ) : (
+                <Icon n="layers" s={12} />
+              )}
+            </button>
+          </div>
+        </div>
       )}
     </div>
   );

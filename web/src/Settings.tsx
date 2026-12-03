@@ -20,6 +20,7 @@ export interface SettingsProps {
   providers: ProviderInfo[];
   models: ModelInfo[];
   sessions: SessionInfo[];
+  nodeNameById?: Map<string, string>;
   mcpRefreshNonce: number;
   themePref: ThemePref;
   localePref: LocalePref;
@@ -44,6 +45,7 @@ export function Settings({
   providers,
   models,
   sessions,
+  nodeNameById,
   mcpRefreshNonce,
   themePref,
   localePref,
@@ -139,7 +141,12 @@ export function Settings({
           )}
           {tab === "cluster" && <ClusterTab onClusterChanged={onClusterChanged} onToast={onToast} />}
           {tab === "usage" && (
-            <UsageTab models={models} sessions={sessions} initialSessionId={initialSessionFilter} />
+            <UsageTab
+              models={models}
+              sessions={sessions}
+              nodeNameById={nodeNameById}
+              initialSessionId={initialSessionFilter}
+            />
           )}
           {tab === "general" && (
             <GeneralTab

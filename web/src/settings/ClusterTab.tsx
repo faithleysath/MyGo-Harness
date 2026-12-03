@@ -1,7 +1,8 @@
 import type { TargetedSubmitEvent } from "preact";
 import { useEffect, useState } from "preact/hooks";
-import { ApiError, apiFetch, errorMessage } from "../api.ts";
+import { ApiError, apiFetch, errorMessage, formatBytesCompact, formatDuration, formatRate } from "../api.ts";
 import { formatRelTimeLoc, useI18n } from "../i18n.ts";
+import type { Msg } from "../i18n.ts";
 import { Icon } from "../Icons.tsx";
 import { CopyBtn } from "../Timeline.tsx";
 import type { ClusterStatus, ClusterSyncSummary } from "../types.ts";
@@ -9,6 +10,26 @@ import { InlineConfirm } from "../ui.tsx";
 import type { ToastItem } from "../ui.tsx";
 
 type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;
+
+function natLabelKey(nat?: string): Msg {
+  if (nat === "cone") return "Cone NAT";
+  if (nat === "symmetric") return "Symmetric NAT";
+  return "NAT unknown";
+}
+
+function shortRelayHost(url: string | null | undefined): string {
+  if (!url) return "";
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}
+
+function formatMs(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms)) return "—";
+  return ms < 10 ? `${ms.toFixed(1)}ms` : `${Math.round(ms)}ms`;
+}
 
 export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: () => void; onToast?: ToastFn }) {
   const { locale, t } = useI18n();
@@ -180,6 +201,41 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
               <CopyBtn text={status.self.node_id} />
               <span class="pill mono">{status.self.os}/{status.self.arch}</span>
             </div>
+            {(status.self.net || status.self.hlc_drift_ms != null) && (
+              <div class="meta-inline small">
+                {status.self.net && (
+                  <>
+                    <span class={`pill ${status.self.net.nat_v4 === "symmetric" ? "pill-paused" : ""}`}>
+                      IPv4: {t(natLabelKey(status.self.net.nat_v4))}
+                    </span>
+                    {status.self.net.udp_v4 && <span class="pill mono">UDPv4</span>}
+                    {status.self.net.udp_v6 && <span class="pill mono">UDPv6</span>}
+                    {status.self.net.preferred_relay && (
+                      <span class="pill mono" title={status.self.net.preferred_relay}>
+                        {t("Relay")}: {shortRelayHost(status.self.net.preferred_relay)}
+                        {(() => {
+                          const hit = status.self.net?.relay_latencies.find(
+                            (r) => r.url === status.self.net?.preferred_relay
+                          );
+                          return hit ? ` ${formatMs(hit.rtt_ms)}` : "";
+                        })()}
+                      </span>
+                    )}
+                    {status.self.net.captive_portal && (
+                      <span class="pill pill-failed">{t("Captive portal detected")}</span>
+                    )}
+                  </>
+                )}
+                {status.self.hlc_drift_ms != null && (
+                  <span
+                    class={`pill mono ${Math.abs(status.self.hlc_drift_ms) > 100 ? "pill-paused" : ""}`}
+                    title={t("HLC drift")}
+                  >
+                    {t("HLC drift")}: {status.self.hlc_drift_ms >= 0 ? "+" : ""}{status.self.hlc_drift_ms}ms
+                  </span>
+                )}
+              </div>
+            )}
             <form class="form-box" onSubmit={saveSelf}>
               <div class="grid-2">
                 <label class="field">
@@ -197,6 +253,107 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                 </button>
               </div>
             </form>
+            {(status.self.net || status.self.iroh_metrics) && (
+              <details class="release-settings-details">
+                <summary class="release-settings-summary">
+                  <Icon n="chevron" s={12} cls="chev" />
+                  <span>{t("Network & NAT")}</span>
+                  <span style="margin-left:auto" onClick={(e) => e.stopPropagation()}>
+                    <CopyBtn text={JSON.stringify(status, null, 2)} label={t("Copy JSON")} />
+                  </span>
+                </summary>
+                <div class="obs-detail-stack small" style="padding-top:8px">
+                  {status.self.net && (
+                    <>
+                      <div class="obs-kv-grid mono xs">
+                        <div class="obs-kv">
+                          <span class="muted">NATv4 / NATv6</span>
+                          <span>{status.self.net.nat_v4} / {status.self.net.nat_v6}</span>
+                        </div>
+                        {status.self.net.global_v4 && (
+                          <div class="obs-kv">
+                            <span class="muted">Global v4</span>
+                            <span>{status.self.net.global_v4}</span>
+                          </div>
+                        )}
+                        {status.self.net.global_v6 && (
+                          <div class="obs-kv">
+                            <span class="muted">Global v6</span>
+                            <span>{status.self.net.global_v6}</span>
+                          </div>
+                        )}
+                      </div>
+                      {status.self.net.relay_latencies.length > 0 && (
+                        <div class="obs-section">
+                          <div class="muted xs">{t("Relay latencies")}</div>
+                          <div class="meta-inline mono xs">
+                            {status.self.net.relay_latencies.map((r) => (
+                              <span
+                                key={r.url}
+                                class={`pill ${r.url === status.self.net?.preferred_relay ? "pill-succeeded" : ""}`}
+                                title={r.url}
+                              >
+                                {shortRelayHost(r.url)} {formatMs(r.rtt_ms)}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+                  {status.self.iroh_metrics && (
+                    <details class="obs-l3-details">
+                      <summary class="obs-l3-summary xs" style="justify-content:flex-start">
+                        <Icon n="chevron" s={11} cls="chev" />
+                        <span>{t("iroh lifetime metrics")}</span>
+                      </summary>
+                      <div class="obs-kv-grid mono xs" style="padding-top:6px">
+                        <div class="obs-kv">
+                          <span class="muted">Holepunch</span>
+                          <span>{status.self.iroh_metrics.holepunch_attempts}</span>
+                        </div>
+                        <div class="obs-kv">
+                          <span class="muted">Conns (dir/open/close)</span>
+                          <span>
+                            {status.self.iroh_metrics.num_conns_direct} / {status.self.iroh_metrics.num_conns_opened} / {status.self.iroh_metrics.num_conns_closed}
+                          </span>
+                        </div>
+                        <div class="obs-kv">
+                          <span class="muted">IPv4 TX / RX</span>
+                          <span>
+                            {formatBytesCompact(status.self.iroh_metrics.send_ipv4)} / {formatBytesCompact(status.self.iroh_metrics.recv_data_ipv4)}
+                          </span>
+                        </div>
+                        <div class="obs-kv">
+                          <span class="muted">IPv6 TX / RX</span>
+                          <span>
+                            {formatBytesCompact(status.self.iroh_metrics.send_ipv6)} / {formatBytesCompact(status.self.iroh_metrics.recv_data_ipv6)}
+                          </span>
+                        </div>
+                        <div class="obs-kv">
+                          <span class="muted">Relay TX / RX</span>
+                          <span>
+                            {formatBytesCompact(status.self.iroh_metrics.send_relay)} / {formatBytesCompact(status.self.iroh_metrics.recv_data_relay)}
+                          </span>
+                        </div>
+                        <div class="obs-kv">
+                          <span class="muted">Relay ok / fail / limit</span>
+                          <span>
+                            {status.self.iroh_metrics.relay_conns_success} / {status.self.iroh_metrics.relay_conns_failed} / {status.self.iroh_metrics.relay_conns_ratelimited}
+                          </span>
+                        </div>
+                        <div class="obs-kv">
+                          <span class="muted">Link / Portmap / Home</span>
+                          <span>
+                            {status.self.iroh_metrics.actor_link_change} / {status.self.iroh_metrics.actor_tick_portmap_changed} / {status.self.iroh_metrics.relay_home_change}
+                          </span>
+                        </div>
+                      </div>
+                    </details>
+                  )}
+                </div>
+              </details>
+            )}
           </>
         )}
       </section>
@@ -284,43 +441,184 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
           )}
           {(status?.peers || []).map((p) => {
             const confirming = confirmPeerId === p.node_id;
+            const conn = p.connection;
+            const pathPillCls =
+              conn?.path_type === "direct"
+                ? "pill-succeeded"
+                : conn?.path_type === "relay"
+                  ? "pill-paused"
+                  : "";
+            const pathLabel =
+              conn?.path_type === "direct"
+                ? t("Direct")
+                : conn?.path_type === "relay"
+                  ? t("Relay")
+                  : conn?.path_type === "mixed"
+                    ? t("Mixed")
+                    : conn?.path_type || "";
+            const hasDetail = Boolean(conn || p.net || p.sync?.last_sync_at || p.sync?.last_sync_error);
             return (
-              <div key={p.node_id} class="list-row">
-                <div style="min-width:0">
-                  <div class="row gap-1" style="flex-wrap:wrap">
-                    <strong>{p.name || p.node_id.slice(0, 12)}</strong>
-                    <span class={`pill ${p.online ? "pill-succeeded" : ""}`}>
-                      {p.online ? t("online") : t("offline")}
-                    </span>
-                    <span class="pill mono">{p.os}/{p.arch}</span>
+              <div key={p.node_id} class="peer-row-wrap">
+                <div class="list-row">
+                  <div style="min-width:0;flex:1">
+                    <div class="row gap-1" style="flex-wrap:wrap">
+                      <strong>{p.name || p.node_id.slice(0, 12)}</strong>
+                      <span class={`pill ${p.online ? "pill-succeeded" : ""}`}>
+                        {p.online ? t("online") : t("offline")}
+                      </span>
+                      {p.online && conn && pathLabel && (
+                        <span class={`pill mono ${pathPillCls}`}>
+                          {pathLabel}
+                          {conn.rtt_ms != null ? ` ${formatMs(conn.rtt_ms)}` : ""}
+                        </span>
+                      )}
+                      {p.workload && (p.workload.active_sessions > 0 || p.workload.active_tasks > 0) && (
+                        <span class="pill mono">
+                          {p.workload.active_sessions} {t("sessions")} · {p.workload.active_tasks} {t("tasks")}
+                        </span>
+                      )}
+                      <span class="pill mono">{p.os}/{p.arch}</span>
+                    </div>
+                    <div class="meta-inline muted small">
+                      <span class="row gap-1">
+                        <span class="mono">{p.node_id.slice(0, 16)}…</span>
+                        <CopyBtn text={p.node_id} />
+                      </span>
+                      {p.description && <span class="wrap-anywhere">{p.description}</span>}
+                      {p.last_seen_at > 0 && <span>{formatRelTimeLoc(p.last_seen_at, locale)}</span>}
+                    </div>
                   </div>
-                  <div class="meta-inline muted small">
-                    <span class="row gap-1">
-                      <span class="mono">{p.node_id.slice(0, 16)}…</span>
-                      <CopyBtn text={p.node_id} />
-                    </span>
-                    {p.description && <span class="wrap-anywhere">{p.description}</span>}
-                    {p.last_seen_at > 0 && <span>{formatRelTimeLoc(p.last_seen_at, locale)}</span>}
-                  </div>
+                  {confirming ? (
+                    <InlineConfirm
+                      confirmLabel={t("Remove")}
+                      cancelLabel={t("Cancel")}
+                      onConfirm={() => {
+                        setConfirmPeerId(null);
+                        void removePeer(p.node_id);
+                      }}
+                      onCancel={() => setConfirmPeerId(null)}
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      class="btn-danger-muted btn-xs"
+                      onClick={() => setConfirmPeerId(p.node_id)}
+                    >
+                      {t("Remove")}
+                    </button>
+                  )}
                 </div>
-                {confirming ? (
-                  <InlineConfirm
-                    confirmLabel={t("Remove")}
-                    cancelLabel={t("Cancel")}
-                    onConfirm={() => {
-                      setConfirmPeerId(null);
-                      void removePeer(p.node_id);
-                    }}
-                    onCancel={() => setConfirmPeerId(null)}
-                  />
-                ) : (
-                  <button
-                    type="button"
-                    class="btn-danger-muted btn-xs"
-                    onClick={() => setConfirmPeerId(p.node_id)}
-                  >
-                    {t("Remove")}
-                  </button>
+                {hasDetail && (
+                  <details class="peer-details">
+                    <summary class="obs-l3-summary xs">
+                      <Icon n="chevron" s={11} cls="chev" />
+                      <span>{t("Connection & Paths")}</span>
+                      {conn?.selected_addr && (
+                        <span class="mono muted truncate">{conn.selected_addr}</span>
+                      )}
+                      {p.sync?.last_sync_error && (
+                        <span class="err-text truncate">{p.sync.last_sync_error}</span>
+                      )}
+                    </summary>
+                    <div class="call-detail small" style="margin:6px 0 8px">
+                      {(status?.self.net || p.net) && (
+                        <div class="meta-inline xs mono">
+                          <span class="muted">{t("Dual NAT")}:</span>
+                          <span>
+                            {t("This node")} ({status?.self.net?.nat_v4 ?? "?"}/{status?.self.net?.nat_v6 ?? "?"})
+                            {" ↔ "}
+                            {p.name || p.node_id.slice(0, 8)} ({p.net?.nat_v4 ?? "?"}/{p.net?.nat_v6 ?? "?"})
+                          </span>
+                          {p.net?.preferred_relay && (
+                            <span class="muted">
+                              {t("Relay")}: {shortRelayHost(p.net.preferred_relay)}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {conn && (
+                        <>
+                          <div class="obs-kv-grid mono xs">
+                            <div class="obs-kv">
+                              <span class="muted">Path</span>
+                              <span>{conn.selected_addr || "—"}</span>
+                            </div>
+                            {conn.selected_local_addr && (
+                              <div class="obs-kv">
+                                <span class="muted">Local</span>
+                                <span>{conn.selected_local_addr}</span>
+                              </div>
+                            )}
+                            <div class="obs-kv">
+                              <span class="muted">RTT / MTU</span>
+                              <span>{formatMs(conn.rtt_ms)} / {conn.mtu ?? "—"}</span>
+                            </div>
+                            <div class="obs-kv">
+                              <span class="muted">CWND / BW</span>
+                              <span>
+                                {conn.cwnd_bytes != null ? formatBytesCompact(conn.cwnd_bytes) : "—"} / {formatRate(conn.bandwidth_bps)}
+                              </span>
+                            </div>
+                            <div class="obs-kv">
+                              <span class="muted">TX / RX</span>
+                              <span>
+                                {formatBytesCompact(conn.tx_bytes)} / {formatBytesCompact(conn.rx_bytes)}
+                              </span>
+                            </div>
+                            <div class="obs-kv">
+                              <span class="muted">{t("loss")} / {t("congestion")}</span>
+                              <span>
+                                {(conn.loss_rate * 100).toFixed(2)}% ({conn.lost_packets}/{conn.sent_packets}) · {conn.congestion_events}
+                              </span>
+                            </div>
+                          </div>
+                          {conn.paths.length > 0 && (
+                            <div class="obs-table-wrap">
+                              <table class="obs-table mono xs">
+                                <thead>
+                                  <tr>
+                                    <th>Path</th>
+                                    <th>Remote</th>
+                                    <th>Local</th>
+                                    <th>RTT</th>
+                                    <th>TX/RX</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {conn.paths.map((pt, idx) => (
+                                    <tr key={`${pt.kind}-${pt.addr}-${idx}`} class={pt.selected ? "is-selected" : ""}>
+                                      <td>{pt.selected ? "● " : ""}{pt.kind}</td>
+                                      <td class="truncate">{pt.addr}</td>
+                                      <td class="truncate">{pt.local_addr || "—"}</td>
+                                      <td>{formatMs(pt.rtt_ms)}</td>
+                                      <td>{formatBytesCompact(pt.tx_bytes)}/{formatBytesCompact(pt.rx_bytes)}</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </>
+                      )}
+                      {p.sync && (
+                        <div class="meta-inline xs mono muted">
+                          <span>{t("Sync status")}:</span>
+                          {p.sync.last_sync_at != null && (
+                            <span>{formatRelTimeLoc(p.sync.last_sync_at, locale)}</span>
+                          )}
+                          {p.sync.last_sync_duration_ms != null && (
+                            <span>{formatDuration(p.sync.last_sync_duration_ms)}</span>
+                          )}
+                          {p.sync.catalog_rev_cursor != null && (
+                            <span>rev #{p.sync.catalog_rev_cursor}</span>
+                          )}
+                          {p.sync.last_sync_error && (
+                            <span class="err-text">{p.sync.last_sync_error}</span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </details>
                 )}
               </div>
             );

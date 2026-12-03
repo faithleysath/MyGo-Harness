@@ -1,4 +1,4 @@
-import type { SseStatus } from "./types.ts";
+import type { RuntimeSnapshot, SessionDiagnostics, SseStatus } from "./types.ts";
 
 const TOKEN_KEY = "mygo_token";
 let hashToken: string | undefined;
@@ -361,6 +361,45 @@ export function formatDuration(ms: number | null | undefined): string {
   const mins = Math.floor(sec / 60);
   const rem = Math.round(sec % 60);
   return rem ? `${mins}m ${rem}s` : `${mins}m`;
+}
+
+export function formatUptime(ms: number | null | undefined): string {
+  if (ms == null || ms < 0) return "—";
+  const sec = Math.floor(ms / 1000);
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ${sec % 60}s`;
+  const hrs = Math.floor(min / 60);
+  if (hrs < 24) return `${hrs}h ${min % 60}m`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ${hrs % 24}h`;
+}
+
+export function formatBytesCompact(bytes: number | null | undefined): string {
+  if (bytes == null || !Number.isFinite(bytes)) return "—";
+  const abs = Math.abs(bytes);
+  if (abs < 1024) return `${Math.round(bytes)} B`;
+  if (abs < 1024 * 1024) return `${(bytes / 1024).toFixed(abs < 10 * 1024 ? 1 : 0)} KB`;
+  if (abs < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(abs < 100 * 1024 * 1024 ? 1 : 0)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function formatRate(bytesPerSec: number | null | undefined): string {
+  if (bytesPerSec == null || !Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return "—";
+  return `${formatBytesCompact(bytesPerSec)}/s`;
+}
+
+export function formatTps(tps: number | null | undefined): string {
+  if (tps == null || !Number.isFinite(tps) || tps <= 0) return "—";
+  return `${tps >= 100 ? Math.round(tps) : tps.toFixed(1)} tok/s`;
+}
+
+export function getRuntime(signal?: AbortSignal): Promise<RuntimeSnapshot> {
+  return apiFetch<RuntimeSnapshot>("/runtime", { signal });
+}
+
+export function getSessionDiagnostics(sid: string, signal?: AbortSignal): Promise<SessionDiagnostics> {
+  return apiFetch<SessionDiagnostics>(`/sessions/${encodeURIComponent(sid)}/diagnostics`, { signal });
 }
 
 export function formatAbsTime(ms: number | null | undefined): string {

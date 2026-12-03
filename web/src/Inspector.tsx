@@ -1,8 +1,8 @@
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { acquireMediaUrl, apiFetch, errorMessage, formatTokens } from "./api.ts";
+import { acquireMediaUrl, apiFetch, errorMessage, formatAbsTime, formatTokens } from "./api.ts";
 import { HighlightedCode } from "./highlight.tsx";
-import { formatBytes, useI18n, utf8ByteLength } from "./i18n.ts";
+import { formatBytes, formatShortTimeLoc, useI18n, utf8ByteLength } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
 import { ContentBlocks, CopyBtn, extractMessageText, extractReasoningText } from "./Timeline.tsx";
 import { ModalDialog } from "./ui.tsx";
@@ -341,6 +341,8 @@ export function TraceView({
   loadingMore,
   queuedIds,
   draft,
+  nodeNameById,
+  multiNode,
   onLoadMore,
   onWithdraw,
 }: {
@@ -349,10 +351,12 @@ export function TraceView({
   loadingMore: boolean;
   queuedIds: Set<string>;
   draft: ActiveDraft | null;
+  nodeNameById?: Map<string, string>;
+  multiNode?: boolean;
   onLoadMore: () => void;
   onWithdraw: (mid: string) => void;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const withdrawn = useMemo(() => {
     const s = new Set<string>();
     for (const it of items) if (it.kind === "withdrawal" && it.target_id) s.add(it.target_id);
@@ -364,17 +368,28 @@ export function TraceView({
       items.map((item) => {
         const isWithdrawn = item.kind === "user_message" && withdrawn.has(item.id);
         const isQueued = item.kind === "user_message" && !isWithdrawn && queuedIds.has(item.id);
+        const tsLabel = item.created_at ? formatShortTimeLoc(item.created_at, locale) : "";
+        const originLabel =
+          multiNode && item.origin_node_id
+            ? nodeNameById?.get(item.origin_node_id) || item.origin_node_id.slice(0, 8)
+            : null;
         return {
           key: item.id,
           kind: item.kind,
           payload: item.payload || {},
-          searchText: [item.id, item.target_id, item.llm_call_id].filter(Boolean).join(" "),
+          searchText: [item.id, item.target_id, item.llm_call_id, originLabel].filter(Boolean).join(" "),
           badges: (
             <>
               <span class="pill mono">{item.id}</span>
               <span class={`kind-badge kind-${item.kind} mono`}>{item.kind}</span>
               {item.target_id != null && <span class="pill mono">→ {item.target_id}</span>}
               {item.llm_call_id != null && <span class="muted small mono">call {item.llm_call_id}</span>}
+              {originLabel && <span class="muted small mono">@{originLabel}</span>}
+              {tsLabel && (
+                <span class="muted small mono" title={formatAbsTime(item.created_at)}>
+                  {tsLabel}
+                </span>
+              )}
               {isWithdrawn && <span class="pill">{t("withdrawn")}</span>}
               {isQueued && <span class="pill pill-queued">{t("queued")}</span>}
             </>
@@ -386,7 +401,7 @@ export function TraceView({
           ) : undefined,
         };
       }),
-    [items, withdrawn, queuedIds, t, onWithdraw]
+    [items, withdrawn, queuedIds, nodeNameById, multiNode, locale, t, onWithdraw]
   );
 
   const tail = draft?.items?.length
@@ -451,14 +466,18 @@ export function ContextView({
   summary,
   ctxLimit,
   refreshNonce,
+  nodeNameById,
+  multiNode,
 }: {
   session: SessionInfo;
   items: HistoryItem[];
   summary: CallsSummary | null;
   ctxLimit: number | null | undefined;
   refreshNonce: number;
+  nodeNameById?: Map<string, string>;
+  multiNode?: boolean;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [ctxItems, setCtxItems] = useState<ContextItem[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -570,22 +589,33 @@ export function ContextView({
     () =>
       ctxItems.map((c) => {
         const kind = inferContextKind(c, itemsById);
+        const tsLabel = c.created_at ? formatShortTimeLoc(c.created_at, locale) : "";
+        const originLabel =
+          multiNode && c.origin_node_id
+            ? nodeNameById?.get(c.origin_node_id) || c.origin_node_id.slice(0, 8)
+            : null;
         return {
           key: c.position,
           kind,
           payload: c.payload || {},
-          searchText: [`pos #${c.position}`, c.item_id, c.llm_call_id].filter(Boolean).join(" "),
+          searchText: [`pos #${c.position}`, c.item_id, c.llm_call_id, originLabel].filter(Boolean).join(" "),
           badges: (
             <>
               <span class="pill mono">pos #{c.position}</span>
               <span class="muted small mono">item {c.item_id}</span>
               <span class={`kind-badge kind-${kind} mono`}>{kind}</span>
               {c.llm_call_id != null && <span class="muted small mono">call {c.llm_call_id}</span>}
+              {originLabel && <span class="muted small mono">@{originLabel}</span>}
+              {tsLabel && (
+                <span class="muted small mono" title={formatAbsTime(c.created_at)}>
+                  {tsLabel}
+                </span>
+              )}
             </>
           ),
         };
       }),
-    [ctxItems, itemsById]
+    [ctxItems, itemsById, nodeNameById, multiNode, locale]
   );
 
   const lastIn = summary?.last_input_tokens;

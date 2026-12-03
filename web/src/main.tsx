@@ -1,7 +1,7 @@
 import type { TargetedSubmitEvent } from "preact";
 import { render } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { apiFetch, consumeHashToken, copyText, errorMessage, setToken } from "./api.ts";
+import { apiFetch, consumeHashToken, copyText, errorMessage, getSessionDiagnostics, setToken } from "./api.ts";
 import {
   EMPTY_ITEMS,
   createSession as storeCreateSession,
@@ -54,7 +54,7 @@ import type { SettingsTabId } from "./Settings.tsx";
 import { SIDEBAR_DEFAULT_WIDTH, Sidebar, clampSidebarWidth } from "./Sidebar.tsx";
 import { emptyComposer } from "./state.ts";
 import { Timeline } from "./Timeline.tsx";
-import type { ClusterStatus, MainTab, SessionInfo, SseStatus, ThemePref } from "./types.ts";
+import type { BranchDiag, ClusterStatus, MainTab, SessionInfo, SseStatus, ThemePref } from "./types.ts";
 import { InlineConfirm, ModalDialog, ToastHost, parseErrorSummary, useImeGuard } from "./ui.tsx";
 
 consumeHashToken();
@@ -220,6 +220,7 @@ function TopBar({
   const [title, setTitle] = useState(session?.title || "");
   const [editingTitle, setEditingTitle] = useState(false);
   const [branchMenuOpen, setBranchMenuOpen] = useState(false);
+  const [branchDiags, setBranchDiags] = useState<Map<string, BranchDiag> | null>(null);
   const [confirmDeleteHead, setConfirmDeleteHead] = useState<string | null>(null);
   const branchMenuRef = useRef<HTMLDivElement>(null);
   const titleInputRef = useRef<HTMLInputElement>(null);
@@ -233,16 +234,26 @@ function TopBar({
   const branches = session?.branches ?? [];
   useEffect(() => {
     setBranchMenuOpen(false);
+    setBranchDiags(null);
     setConfirmDeleteHead(null);
   }, [session?.id]);
   useEffect(() => {
     if (branches.length <= 1) {
       setBranchMenuOpen(false);
+      setBranchDiags(null);
       setConfirmDeleteHead(null);
     }
   }, [branches.length]);
   useEffect(() => {
-    if (!branchMenuOpen) return;
+    if (!branchMenuOpen || !session?.id) return;
+    const ctrl = new AbortController();
+    getSessionDiagnostics(session.id, ctrl.signal)
+      .then((d) => {
+        if (!ctrl.signal.aborted) {
+          setBranchDiags(new Map(d.dag.branches.map((b) => [b.head_id, b])));
+        }
+      })
+      .catch(() => {});
     const onDown = (e: MouseEvent) => {
       if (branchMenuRef.current && !branchMenuRef.current.contains(e.target as Node)) {
         setBranchMenuOpen(false);
@@ -258,10 +269,11 @@ function TopBar({
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);
     return () => {
+      ctrl.abort();
       document.removeEventListener("mousedown", onDown);
       document.removeEventListener("keydown", onKey);
     };
-  }, [branchMenuOpen]);
+  }, [branchMenuOpen, session?.id]);
 
   if (!session) return null;
 
@@ -375,6 +387,7 @@ function TopBar({
                       const isActive = b.head_id === session.active_head;
                       const confirming = confirmDeleteHead === b.head_id;
                       const nodeLabel = nodeNameById?.get(b.origin_node_id) || b.origin_node_id.slice(0, 8);
+                      const diag = branchDiags?.get(b.head_id);
                       return (
                         <div key={b.head_id} class={`branch-row ${isActive ? "is-active" : ""}`}>
                           <div class="branch-row-meta">
@@ -384,9 +397,18 @@ function TopBar({
                                 {b.depth} {t("items")} @{nodeLabel}
                               </span>
                               {isActive && <span class="pill pill-running">{t("Active")}</span>}
+                              {!isActive && diag && (
+                                <span
+                                  class="pill mono xs"
+                                  title={`${t("Forked at")} #${diag.lca_depth}`}
+                                >
+                                  +{diag.ahead}/-{diag.behind}
+                                </span>
+                              )}
                             </div>
                             <span class="branch-row-sub mono truncate" title={b.head_id}>
                               {b.head_id.slice(0, 14)}
+                              {!isActive && diag ? ` · ${t("Forked at")} #${diag.lca_depth}` : ""}
                             </span>
                           </div>
                           <div class="branch-row-actions">
@@ -865,6 +887,8 @@ function App() {
                       activeModel={activeModel}
                       effortLabel={activeSession.reasoning_effort}
                       runNodeName={activeRunNodeName}
+                      nodeNameById={nodeNameById}
+                      multiNode={clusterNodes.length > 1}
                       onLoadMore={loadMore}
                       onWithdraw={withdrawActiveMsg}
                       onOpenSettings={openModelsSettings}
@@ -883,6 +907,7 @@ function App() {
                       queuedCount={store.queuedIds.size}
                       summary={store.summary}
                       clusterNodes={clusterNodes}
+                      nodeNameById={nodeNameById}
                       runNode={store.runNodeBySid[activeSession.id] || ""}
                       onChangeRunNode={onChangeRunNode}
                       onChangeText={onChangeText}
@@ -906,6 +931,8 @@ function App() {
                     loadingMore={store.loadingMore}
                     queuedIds={store.queuedIds}
                     draft={store.draft}
+                    nodeNameById={nodeNameById}
+                    multiNode={clusterNodes.length > 1}
                     onLoadMore={loadMore}
                     onWithdraw={withdrawActiveMsg}
                   />
@@ -919,6 +946,8 @@ function App() {
                     summary={store.summary}
                     ctxLimit={activeModel?.context_window_tokens}
                     refreshNonce={store.contextRefreshNonce}
+                    nodeNameById={nodeNameById}
+                    multiNode={clusterNodes.length > 1}
                   />
                 )}
               </>
@@ -979,6 +1008,7 @@ function App() {
             providers={store.providers}
             models={store.models}
             sessions={store.sessions}
+            nodeNameById={nodeNameById}
             mcpRefreshNonce={store.mcpRefreshNonce}
             themePref={themePref}
             localePref={localePref}

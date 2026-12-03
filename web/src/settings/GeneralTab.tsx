@@ -1,6 +1,6 @@
 import type { TargetedSubmitEvent } from "preact";
 import { useEffect, useState } from "preact/hooks";
-import { apiFetch, errorMessage } from "../api.ts";
+import { apiFetch, errorMessage, formatBytesCompact, formatDuration, formatUptime, getRuntime } from "../api.ts";
 import {
   checkForUpdates,
   refreshSystemInfo,
@@ -11,7 +11,8 @@ import { formatRelTimeLoc, useI18n } from "../i18n.ts";
 import type { LocalePref } from "../i18n.ts";
 import { Icon } from "../Icons.tsx";
 import { Markdown } from "../markdown.tsx";
-import type { SystemInfo, ThemePref, UpdateCheck } from "../types.ts";
+import { CopyBtn } from "../Timeline.tsx";
+import type { RuntimeSnapshot, SystemInfo, ThemePref, UpdateCheck } from "../types.ts";
 import { InlineConfirm } from "../ui.tsx";
 import type { ToastItem } from "../ui.tsx";
 
@@ -345,6 +346,244 @@ function SoftwareUpdatesPanel({
   );
 }
 
+function PoolBar({ label, used, limit, extra }: { label: string; used: number; limit: number; extra?: string }) {
+  const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+  const lvl = pct >= 90 ? "danger" : pct >= 70 ? "warn" : "";
+  return (
+    <div class="pool-bar-row xs">
+      <div class="row gap-1" style="justify-content:space-between">
+        <span class="muted">{label}</span>
+        <span class="mono">
+          {used} / {limit}
+          {extra ? ` · ${extra}` : ""}
+        </span>
+      </div>
+      <div class="pool-track">
+        <div class={`pool-fill ${lvl}`} style={`width:${pct}%`} />
+      </div>
+    </div>
+  );
+}
+
+function RuntimePanel() {
+  const { t } = useI18n();
+  const [rt, setRt] = useState<RuntimeSnapshot | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [err, setErr] = useState("");
+
+  const load = async () => {
+    setLoading(true);
+    setErr("");
+    try {
+      setRt(await getRuntime());
+    } catch (e) {
+      setErr(errorMessage(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void load();
+  }, []);
+
+  const hasProxy = Boolean(
+    rt && (rt.proxy.http_proxy || rt.proxy.https_proxy || rt.proxy.all_proxy || rt.proxy.no_proxy)
+  );
+
+  return (
+    <section class="panel">
+      <div class="panel-head">
+        <h4>{t("Runtime & Diagnostics")}</h4>
+        <div class="row gap-1">
+          {rt && <CopyBtn text={JSON.stringify(rt, null, 2)} label={t("Copy JSON")} />}
+          <button type="button" class="btn-ghost btn-xs" disabled={loading} onClick={() => void load()}>
+            <Icon n="refresh" s={12} />
+            <span>{loading ? t("Loading…") : t("Refresh")}</span>
+          </button>
+        </div>
+      </div>
+
+      {err && <div class="err-inline small">{err}</div>}
+      {rt && (
+        <>
+          <div class="meta-inline mono small muted">
+            <span>{t("Uptime")} {formatUptime(rt.process.uptime_ms)}</span>
+            {rt.process.rss_bytes != null && <span>RSS {formatBytesCompact(rt.process.rss_bytes)}</span>}
+            {rt.process.open_fds != null && <span>FD {rt.process.open_fds}</span>}
+            <span>
+              DB {formatBytesCompact(rt.storage.db_bytes)} + WAL {formatBytesCompact(rt.storage.wal_bytes)}
+            </span>
+            <span>
+              {rt.pools.active_sessions} {t("sessions")} · {rt.pools.codemode_tasks.active} {t("tasks")}
+            </span>
+          </div>
+
+          <details class="release-settings-details">
+            <summary class="release-settings-summary">
+              <Icon n="chevron" s={12} cls="chev" />
+              <span>{t("Details")}</span>
+            </summary>
+            <div class="obs-detail-stack small" style="padding-top:8px">
+              <div class="obs-section">
+                <div class="muted xs">{t("Process & Tokio")}</div>
+                <div class="obs-kv-grid mono xs">
+                  <div class="obs-kv"><span class="muted">PID</span><span>{rt.process.pid}</span></div>
+                  <div class="obs-kv"><span class="muted">Tokio workers</span><span>{rt.tokio.workers}</span></div>
+                  <div class="obs-kv"><span class="muted">Alive tasks</span><span>{rt.tokio.alive_tasks}</span></div>
+                  <div class="obs-kv"><span class="muted">Global queue</span><span>{rt.tokio.global_queue_depth}</span></div>
+                  <div class="obs-kv"><span class="muted">JS threads</span><span>{rt.pools.js_threads}</span></div>
+                  <div class="obs-kv">
+                    <span class="muted">{t("HLC drift")}</span>
+                    <span>{rt.hlc.drift_ms >= 0 ? "+" : ""}{rt.hlc.drift_ms}ms</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="obs-section">
+                <div class="muted xs">{t("SQLite & Storage")}</div>
+                <div class="obs-kv-grid mono xs">
+                  <div class="obs-kv">
+                    <span class="muted">DB / WAL / SHM</span>
+                    <span>
+                      {formatBytesCompact(rt.storage.db_bytes)} / {formatBytesCompact(rt.storage.wal_bytes)} / {formatBytesCompact(rt.storage.shm_bytes)}
+                    </span>
+                  </div>
+                  <div class="obs-kv">
+                    <span class="muted">Schema / Mode</span>
+                    <span>v{rt.storage.user_version} · {rt.storage.journal_mode}</span>
+                  </div>
+                  <div class="obs-kv">
+                    <span class="muted">Pages / {t("freelist")}</span>
+                    <span>{rt.storage.page_count}×{rt.storage.page_size}B ({rt.storage.freelist_count})</span>
+                  </div>
+                  <div class="obs-kv">
+                    <span class="muted">Rows</span>
+                    <span>
+                      S:{rt.storage.rows.sessions} I:{rt.storage.rows.items} C:{rt.storage.rows.llm_calls} A:{rt.storage.rows.attachments}
+                    </span>
+                  </div>
+                  <div class="obs-kv">
+                    <span class="muted">Attachments</span>
+                    <span>
+                      {formatBytesCompact(rt.storage.attachment_bytes)}
+                      {rt.storage.missing_attachments > 0 ? ` (${rt.storage.missing_attachments} missing)` : ""}
+                    </span>
+                  </div>
+                  <div class="obs-kv">
+                    <span class="muted">{t("Writer batching")}</span>
+                    <span>
+                      {rt.storage.writer.write_batches_total} {t("batches")} · {t("avg")} {rt.storage.writer.avg_batch_size} · {rt.storage.writer.last_commit_ms}/{rt.storage.writer.max_commit_ms}ms · {t("queue")} {rt.storage.writer.queue_depth}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="obs-section">
+                <div class="muted xs">{t("Concurrency pools")}</div>
+                <div class="pool-grid">
+                  <PoolBar
+                    label="Codemode tasks"
+                    used={rt.pools.codemode_tasks.active}
+                    limit={rt.pools.codemode_tasks.limit}
+                    extra={`fg:${rt.pools.codemode_tasks.foreground} bg:${rt.pools.codemode_tasks.background}`}
+                  />
+                  <PoolBar label="I/O slots" used={rt.pools.io_slots.used} limit={rt.pools.io_slots.limit} />
+                  <PoolBar
+                    label="Uploads"
+                    used={rt.pools.uploads.inflight}
+                    limit={rt.pools.uploads.limit}
+                    extra={`${formatBytesCompact(rt.pools.uploads.bytes_used)}/${formatBytesCompact(rt.pools.uploads.bytes_limit)}`}
+                  />
+                  <PoolBar
+                    label="Remote SSE relays"
+                    used={rt.pools.sse.remote_relays}
+                    limit={rt.pools.sse.remote_relays_limit}
+                  />
+                  <PoolBar
+                    label="RPC outbound"
+                    used={rt.pools.cluster_rpc.outbound_used}
+                    limit={rt.pools.cluster_rpc.outbound_limit}
+                  />
+                  <PoolBar
+                    label="RPC inbound (cap / exec)"
+                    used={rt.pools.cluster_rpc.inbound_cap_used + rt.pools.cluster_rpc.inbound_exec_used}
+                    limit={rt.pools.cluster_rpc.inbound_cap_limit + rt.pools.cluster_rpc.inbound_exec_limit}
+                  />
+                </div>
+                <div class="meta-inline mono xs muted" style="padding-top:4px">
+                  <span>{t("SSE streams")}: global {rt.pools.sse.global_subscribers} · sess {rt.pools.sse.session_subscribers} · drafts {rt.pools.sse.active_drafts} ({formatBytesCompact(rt.pools.sse.active_draft_bytes)})</span>
+                  <span>{t("lagged")}: {rt.pools.sse.lagged_resyncs}</span>
+                  <span>{t("dedups")}: {rt.pools.sse.relayed_dedups}</span>
+                  <span>{t("watched")}: {rt.pools.cluster_rpc.watched_sessions}</span>
+                </div>
+              </div>
+
+              <div class="obs-section">
+                <div class="muted xs">
+                  {t("Active MCP clients")} ({rt.mcp.active_clients.length} / {rt.mcp.enabled} enabled)
+                </div>
+                {rt.mcp.active_clients.length === 0 ? (
+                  <div class="muted xs">{t("No active MCP clients.")}</div>
+                ) : (
+                  <div class="obs-table-wrap">
+                    <table class="obs-table mono xs">
+                      <thead>
+                        <tr>
+                          <th>Name</th>
+                          <th>Transport</th>
+                          <th>PID</th>
+                          <th>Idle</th>
+                          <th>Inflight</th>
+                          <th>OAuth</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rt.mcp.active_clients.map((mc) => (
+                          <tr key={`${mc.session_id}-${mc.server_id}`}>
+                            <td>{mc.name}</td>
+                            <td>{mc.transport}</td>
+                            <td>{mc.pid ?? "—"}</td>
+                            <td>{formatDuration(mc.idle_ms)}</td>
+                            <td>{mc.inflight_calls}</td>
+                            <td>{mc.oauth_status}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              <div class="obs-section">
+                <div class="muted xs">{t("Proxy environment")}</div>
+                {hasProxy ? (
+                  <div class="meta-inline mono xs">
+                    {rt.proxy.http_proxy && <span class="pill">HTTP={rt.proxy.http_proxy}</span>}
+                    {rt.proxy.https_proxy && <span class="pill">HTTPS={rt.proxy.https_proxy}</span>}
+                    {rt.proxy.all_proxy && <span class="pill">ALL={rt.proxy.all_proxy}</span>}
+                    {rt.proxy.no_proxy && <span class="pill">NO_PROXY={rt.proxy.no_proxy}</span>}
+                  </div>
+                ) : (
+                  <div class="muted xs">{t("No proxy variables configured.")}</div>
+                )}
+              </div>
+
+              <details class="obs-l3-details">
+                <summary class="obs-l3-summary xs" style="justify-content:flex-start">
+                  <Icon n="chevron" s={11} cls="chev" />
+                  <span>{t("Runtime JSON")}</span>
+                </summary>
+                <pre class="code-box obs-json-box">{JSON.stringify(rt, null, 2)}</pre>
+              </details>
+            </div>
+          </details>
+        </>
+      )}
+    </section>
+  );
+}
+
 export function GeneralTab({
   themePref,
   localePref,
@@ -457,6 +696,7 @@ export function GeneralTab({
           <span>{t("Sign out")}</span>
         </button>
       </div>
+      <RuntimePanel />
     </div>
   );
 }

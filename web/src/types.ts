@@ -39,6 +39,101 @@ export interface SessionDeletedEvent {
   id: string;
 }
 
+export interface RelayLatencyView {
+  url: string;
+  rtt_ms: number;
+}
+
+export interface SelfNetReport {
+  udp_v4: boolean;
+  udp_v6: boolean;
+  nat_v4: "cone" | "symmetric" | "unknown" | string;
+  nat_v6: "cone" | "symmetric" | "unknown" | string;
+  mapping_varies_by_dest_ipv4: boolean | null;
+  mapping_varies_by_dest_ipv6: boolean | null;
+  global_v4: string | null;
+  global_v6: string | null;
+  preferred_relay: string | null;
+  relay_latencies: RelayLatencyView[];
+  captive_portal: boolean | null;
+}
+
+export interface IrohMetricsSnapshot {
+  holepunch_attempts: number;
+  num_conns_opened: number;
+  num_conns_closed: number;
+  num_conns_direct: number;
+  send_ipv4: number;
+  send_ipv6: number;
+  send_relay: number;
+  recv_data_ipv4: number;
+  recv_data_ipv6: number;
+  recv_data_relay: number;
+  recv_datagrams: number;
+  recv_gro_datagrams: number;
+  relay_home_change: number;
+  relay_conns_success: number;
+  relay_conns_failed: number;
+  relay_conns_ratelimited: number;
+  actor_link_change: number;
+  actor_tick_portmap_changed: number;
+}
+
+export interface PeerNetSummary {
+  udp_v4: boolean;
+  udp_v6: boolean;
+  nat_v4: "cone" | "symmetric" | "unknown" | string;
+  nat_v6: "cone" | "symmetric" | "unknown" | string;
+  preferred_relay?: string | null;
+  captive_portal?: boolean | null;
+}
+
+export interface PeerPathView {
+  kind: "direct" | "relay" | "custom" | string;
+  addr: string;
+  local_addr: string | null;
+  selected: boolean;
+  rtt_ms: number;
+  cwnd_bytes: number;
+  mtu: number;
+  bandwidth_bps: number | null;
+  sent_packets: number;
+  lost_packets: number;
+  tx_bytes: number;
+  rx_bytes: number;
+}
+
+export interface PeerConnectionInfo {
+  path_type: "direct" | "relay" | "mixed" | "none" | string;
+  selected_addr: string | null;
+  selected_local_addr: string | null;
+  rtt_ms: number | null;
+  bandwidth_bps: number | null;
+  cwnd_bytes: number | null;
+  mtu: number | null;
+  tx_bytes: number;
+  rx_bytes: number;
+  sent_packets: number;
+  lost_packets: number;
+  loss_rate: number;
+  congestion_events: number;
+  spurious_congestion_events: number;
+  connected_since: number;
+  paths: PeerPathView[];
+}
+
+export interface PeerWorkload {
+  active_sessions: number;
+  active_tasks: number;
+}
+
+export interface PeerSyncView {
+  last_sync_at: number | null;
+  last_sync_duration_ms: number | null;
+  last_sync_error: string | null;
+  catalog_rev_cursor: number | null;
+}
+
 export interface SelfNodeStatus {
   node_id: string;
   name: string;
@@ -48,6 +143,9 @@ export interface SelfNodeStatus {
   meta_seq: number;
   addrs: string[];
   local_only: boolean;
+  hlc_drift_ms?: number;
+  net?: SelfNetReport | null;
+  iroh_metrics?: IrohMetricsSnapshot | null;
 }
 
 export interface ClusterPeerView {
@@ -60,6 +158,10 @@ export interface ClusterPeerView {
   addrs: string[];
   last_seen_at: number;
   online: boolean;
+  net?: PeerNetSummary | null;
+  connection?: PeerConnectionInfo | null;
+  workload?: PeerWorkload;
+  sync?: PeerSyncView;
 }
 
 export interface ClusterStatus {
@@ -214,19 +316,72 @@ export interface CallsSummary {
   cache_read_tokens: number;
   cache_write_tokens: number;
   output_tokens: number;
+  reasoning_tokens?: number;
   cost_nano_usd: number;
+  cache_saved_nano_usd?: number;
   unpriced_succeeded_count: number;
   last_input_tokens: number | null;
+  total_request_bytes?: number;
+  total_response_bytes?: number;
+  avg_ttfb_ms?: number | null;
+  avg_ttft_ms?: number | null;
+  avg_duration_ms?: number | null;
+  avg_net_tps?: number | null;
+  retry_total?: number;
+}
+
+export interface CallRetryRecord {
+  attempt: number;
+  http_status?: number | null;
+  reason: string;
+  wait_ms: number;
+}
+
+export interface CallUpstreamInfo {
+  request_id?: string | null;
+  processing_ms?: number | null;
+  cf_ray?: string | null;
+  ratelimit?: Record<string, string>;
+}
+
+export interface CallMetrics {
+  protocol?: string;
+  http_version?: string;
+  remote_addr?: string;
+  streamed?: boolean;
+  request_media_bytes?: number;
+  sse_events?: number;
+  output_items?: number;
+  reasoning_chars?: number;
+  answer_chars?: number;
+  tool_args_chars?: number;
+  build_ms?: number;
+  upload_ms?: number;
+  server_wait_ms?: number;
+  first_sse_ms?: number;
+  prefill_wait_ms?: number;
+  first_answer_ms?: number;
+  reasoning_ms?: number;
+  answer_ms?: number;
+  tool_gen_ms?: number;
+  commit_ms?: number;
+  max_chunk_gap_ms?: number;
+  avg_chunk_gap_ms?: number;
+  retry_total_ms?: number;
+  retries?: CallRetryRecord[];
+  upstream?: CallUpstreamInfo;
 }
 
 export interface LlmCallInfo {
   id: string;
   session_id: string | null;
   model_id: string;
+  origin_node_id?: string;
   reasoning_effort: string | null;
   input_end_position: number | null;
   started_at: number;
   finished_at: number | null;
+  duration_ms?: number | null;
   status: string;
   upstream_response_id: string | null;
   http_status: number | null;
@@ -235,7 +390,22 @@ export interface LlmCallInfo {
   cache_read_tokens: number | null;
   cache_write_tokens: number | null;
   output_tokens: number | null;
+  reasoning_tokens?: number | null;
   cost_nano_usd: number | null;
+  request_bytes?: number | null;
+  response_bytes?: number | null;
+  ttfb_ms?: number | null;
+  ttft_ms?: number | null;
+  retry_count?: number;
+  net_tps?: number | null;
+  effective_tps?: number | null;
+  tx_bytes_per_sec?: number | null;
+  rx_bytes_per_sec?: number | null;
+  cache_hit_ratio?: number | null;
+  cache_saved_nano_usd?: number | null;
+  metrics?: CallMetrics | null;
+  raw_usage?: unknown;
+  pricing_snapshot?: unknown;
 }
 
 export interface ContentBlock {
@@ -268,6 +438,8 @@ export interface HistoryItem {
   payload: HistoryPayload;
   target_id: string | null;
   llm_call_id: string | null;
+  created_at?: number;
+  origin_node_id?: string;
 }
 
 export interface ContextItem {
@@ -275,6 +447,8 @@ export interface ContextItem {
   item_id: string;
   llm_call_id: string | null;
   payload: HistoryPayload;
+  created_at?: number;
+  origin_node_id?: string;
 }
 
 export interface DraftItem {
@@ -321,6 +495,34 @@ export interface RunningCommand {
   stderr?: string;
 }
 
+export interface TaskJsMemory {
+  malloc_size: number;
+  malloc_limit: number;
+  memory_used_size: number;
+  obj_count: number;
+  str_size: number;
+  atom_count: number;
+}
+
+export interface TaskHostCalls {
+  fs: number;
+  http: number;
+  proc: number;
+  mcp: number;
+  mygo: number;
+  io_bytes: number;
+}
+
+export interface TaskRunningMcpCall {
+  id: number;
+  node: string;
+  server?: string | null;
+  operation: string;
+  tool?: string | null;
+  phase: string;
+  elapsed_ms: number;
+}
+
 export interface ActiveTask {
   id: string;
   label?: string;
@@ -329,12 +531,201 @@ export interface ActiveTask {
   started_at?: string;
   expires_at?: string;
   state?: string;
+  completed_commands?: number;
   running_commands?: RunningCommand[];
+  running_mcp_calls?: TaskRunningMcpCall[];
+  io_slots_used?: number;
+  io_slots_limit?: number;
+  host_calls?: TaskHostCalls;
+  js_memory?: TaskJsMemory;
   console?: {
     total_bytes?: number;
     truncated?: boolean;
     output?: string;
   };
+}
+
+export interface WriterStatsSnapshot {
+  write_batches_total: number;
+  write_ops_total: number;
+  avg_batch_size: number;
+  last_commit_ms: number;
+  max_commit_ms: number;
+  queue_depth: number;
+}
+
+export interface ActiveMcpClientView {
+  session_id: string;
+  server_id: string;
+  name: string;
+  transport: string;
+  connected: boolean;
+  pid: number | null;
+  idle_ms: number;
+  inflight_calls: number;
+  oauth_status: "disabled" | "authorized" | "pending" | "required" | string;
+  oauth_expires_at: number | null;
+}
+
+export interface RuntimeSnapshot {
+  node_id: string;
+  version: string;
+  os: string;
+  arch: string;
+  mode: string;
+  process: {
+    pid: number;
+    started_at: number;
+    uptime_ms: number;
+    rss_bytes: number | null;
+    open_fds: number | null;
+  };
+  tokio: {
+    workers: number;
+    alive_tasks: number;
+    global_queue_depth: number;
+  };
+  hlc: {
+    drift_ms: number;
+  };
+  storage: {
+    db_bytes: number;
+    wal_bytes: number;
+    shm_bytes: number;
+    wal_ratio: number;
+    page_size: number;
+    page_count: number;
+    freelist_count: number;
+    user_version: number;
+    journal_mode: string;
+    rows: {
+      sessions: number;
+      items: number;
+      llm_calls: number;
+      attachments: number;
+    };
+    attachment_bytes: number;
+    missing_attachments: number;
+    writer: WriterStatsSnapshot;
+  };
+  pools: {
+    active_sessions: number;
+    js_threads: number;
+    codemode_tasks: { active: number; foreground: number; background: number; limit: number };
+    io_slots: { used: number; limit: number };
+    uploads: { inflight: number; limit: number; bytes_used: number; bytes_limit: number };
+    sse: {
+      global_subscribers: number;
+      session_subscribers: number;
+      active_drafts: number;
+      active_draft_bytes: number;
+      remote_relays: number;
+      remote_relays_limit: number;
+      lagged_resyncs: number;
+      relayed_dedups: number;
+    };
+    cluster_rpc: {
+      outbound_used: number;
+      outbound_limit: number;
+      inbound_cap_used: number;
+      inbound_cap_limit: number;
+      inbound_exec_used: number;
+      inbound_exec_limit: number;
+      watched_sessions: number;
+    };
+  };
+  mcp: {
+    configured: number;
+    enabled: number;
+    active_clients: ActiveMcpClientView[];
+  };
+  proxy: {
+    http_proxy: string | null;
+    https_proxy: string | null;
+    all_proxy: string | null;
+    no_proxy: string | null;
+  };
+}
+
+export interface PendingCodemodeEventView {
+  id: string;
+  created_at: number;
+  task_id: string;
+  event: string;
+  sequence: number;
+  notify: boolean;
+}
+
+export interface KindBreakdown {
+  count: number;
+  payload_bytes: number;
+}
+
+export interface TopContextItemDiag {
+  position: number;
+  item_id: string;
+  kind: string;
+  payload_bytes: number;
+  attachment_bytes: number;
+  created_at: number;
+  origin_node_id: string;
+  preview: string;
+}
+
+export interface CacheBreakDiag {
+  call_id: string;
+  started_at: number;
+  input_end_position: number | null;
+  prev_input_end_position: number | null;
+  prev_cache_read_tokens: number;
+  input_uncached_tokens: number;
+}
+
+export interface BranchDiag {
+  head_id: string;
+  depth: number;
+  last_item_id: string;
+  origin_node_id: string;
+  is_active: boolean;
+  lca_node_id: string | null;
+  lca_depth: number;
+  ahead: number;
+  behind: number;
+}
+
+export interface SyncVectorEntry {
+  node_id: string;
+  seq: number;
+}
+
+export interface SessionDiagnostics {
+  session_id: string;
+  model_id: string;
+  protocol: string;
+  active_head: string | null;
+  state_machine: {
+    needs_model: boolean;
+    view_token: string;
+    active_subscribers: number;
+    active_draft_bytes: number;
+    pending_user_messages: number;
+    pending_codemode_events: PendingCodemodeEventView[];
+  };
+  context_breakdown: {
+    total_items: number;
+    total_payload_bytes: number;
+    total_attachment_bytes: number;
+    missing_attachment_ids: string[];
+    by_kind: Record<string, KindBreakdown>;
+    skipped_reasoning: { count: number; payload_bytes: number };
+    top_items: TopContextItemDiag[];
+    cache_breaks: CacheBreakDiag[];
+  };
+  dag: {
+    pruned_roots_count: number;
+    branches: BranchDiag[];
+  };
+  sync_vectors: SyncVectorEntry[];
 }
 
 export type MediaKind = "image" | "audio" | "video";

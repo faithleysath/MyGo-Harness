@@ -1,5 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import { acquireMediaUrl, copyText, errorMessage, formatDuration, formatTokens, invalidateMediaUrl, totalCallTokens } from "./api.ts";
+import {
+  acquireMediaUrl,
+  copyText,
+  errorMessage,
+  formatAbsTime,
+  formatDuration,
+  formatTokens,
+  formatTps,
+  invalidateMediaUrl,
+  totalCallTokens,
+} from "./api.ts";
+import { CallTelemetryDetail } from "./CallTelemetry.tsx";
 import { HighlightedCode } from "./highlight.tsx";
 import { formatShortTimeLoc, statusText, useI18n } from "./i18n.ts";
 import { BrandMark, Icon } from "./Icons.tsx";
@@ -496,6 +507,90 @@ function EventCard({
   );
 }
 
+function AssistantMetaFooter({
+  item,
+  msgText,
+  call,
+  nodeNameById,
+  multiNode,
+  onForkFromItem,
+}: {
+  item: HistoryItem;
+  msgText: string;
+  call?: LlmCallInfo;
+  nodeNameById?: Map<string, string>;
+  multiNode?: boolean;
+  onForkFromItem?: (itemId: string) => void;
+}) {
+  const { locale, t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const callTokens = call ? totalCallTokens(call) : 0;
+  const ts = call ? call.finished_at || call.started_at : item.created_at;
+  const callTime = ts ? formatShortTimeLoc(ts, locale) : "";
+  const originLabel =
+    multiNode && item.origin_node_id
+      ? nodeNameById?.get(item.origin_node_id) || item.origin_node_id.slice(0, 8)
+      : null;
+
+  return (
+    <>
+      <div class="msg-footer-meta">
+        {msgText && <CopyBtn text={msgText} />}
+        {onForkFromItem && (
+          <button
+            type="button"
+            class="copy-btn msg-action-btn"
+            title={t("Fork from here")}
+            aria-label={t("Fork from here")}
+            onClick={() => onForkFromItem(item.id)}
+          >
+            <Icon n="gitBranch" s={12} />
+          </button>
+        )}
+        {call && (
+          <button
+            type="button"
+            class={`meta-chip meta-chip-btn ${open ? "is-open" : ""}`}
+            aria-expanded={open}
+            title={t("Inspect call telemetry")}
+            onClick={() => setOpen((v) => !v)}
+          >
+            <Icon n="database" s={12} />
+            <span class="mono">{formatTokens(callTokens)} tok</span>
+            {call.ttft_ms != null && (
+              <>
+                <span class="meta-dot" aria-hidden="true">·</span>
+                <span class="mono">{formatDuration(call.ttft_ms)}</span>
+              </>
+            )}
+            {call.net_tps != null && call.net_tps > 0 && (
+              <>
+                <span class="meta-dot" aria-hidden="true">·</span>
+                <span class="mono">{formatTps(call.net_tps)}</span>
+              </>
+            )}
+            {(call.retry_count ?? 0) > 0 && (
+              <span class="pill pill-paused xs">+{call.retry_count}</span>
+            )}
+          </button>
+        )}
+        {originLabel && <span class="meta-time mono">@{originLabel}</span>}
+        {(call || originLabel) && callTime && <span class="meta-div" aria-hidden="true" />}
+        {callTime && (
+          <span class="meta-time" title={formatAbsTime(ts)}>
+            {callTime}
+          </span>
+        )}
+      </div>
+      {open && call && (
+        <div class="msg-call-panel">
+          <CallTelemetryDetail call={call} nodeNameById={nodeNameById} showRawJson />
+        </div>
+      )}
+    </>
+  );
+}
+
 export interface TimelineProps {
   session: SessionInfo | null;
   items: HistoryItem[];
@@ -508,6 +603,8 @@ export interface TimelineProps {
   activeModel?: ModelInfo;
   effortLabel?: string | null;
   runNodeName?: string | null;
+  nodeNameById?: Map<string, string>;
+  multiNode?: boolean;
   onLoadMore: () => void;
   onWithdraw: (mid: string) => void;
   onOpenSettings?: () => void;
@@ -526,6 +623,8 @@ export function Timeline({
   activeModel,
   effortLabel,
   runNodeName,
+  nodeNameById,
+  multiNode,
   onLoadMore,
   onWithdraw,
   onOpenSettings,
@@ -677,6 +776,11 @@ export function Timeline({
           const isQueued = !isWithdrawn && queuedIds.has(item.id);
           const msgText = extractMessageText(item.payload?.content);
           const canFork = Boolean(onForkFromItem && !isWithdrawn && !isQueued);
+          const userTime = item.created_at ? formatShortTimeLoc(item.created_at, locale) : "";
+          const originLabel =
+            multiNode && item.origin_node_id
+              ? nodeNameById?.get(item.origin_node_id) || item.origin_node_id.slice(0, 8)
+              : null;
           return (
             <div
               key={item.id}
@@ -685,7 +789,7 @@ export function Timeline({
             >
               <div class="user-bubble">
                 <ContentBlocks blocks={item.payload?.content} onPreviewImage={setLightboxId} />
-                {(isWithdrawn || isQueued || msgText || canFork) && (
+                {(isWithdrawn || isQueued || msgText || canFork || userTime || originLabel) && (
                   <div class="msg-foot">
                     {(msgText || canFork) && (
                       <span class="msg-copy-wrap">
@@ -701,6 +805,12 @@ export function Timeline({
                             <Icon n="gitBranch" s={12} />
                           </button>
                         )}
+                      </span>
+                    )}
+                    {originLabel && <span class="meta-time mono">@{originLabel}</span>}
+                    {userTime && (
+                      <span class="meta-time" title={formatAbsTime(item.created_at)}>
+                        {userTime}
                       </span>
                     )}
                     {isWithdrawn && <span class="pill">{t("withdrawn")}</span>}
@@ -722,37 +832,18 @@ export function Timeline({
         if (item.kind === "assistant_message") {
           const msgText = extractMessageText(item.payload?.content);
           const call = item.llm_call_id != null ? callsById.get(item.llm_call_id) : undefined;
-          const callTokens = call ? totalCallTokens(call) : 0;
-          const callTime = call ? formatShortTimeLoc(call.finished_at || call.started_at, locale) : "";
           return (
             <div key={item.id} data-turn-idx={tIdx} class="msg-row msg-assistant">
               <ContentBlocks blocks={item.payload?.content} markdown onPreviewImage={setLightboxId} />
-              {(msgText || call || onForkFromItem) && (
-                <div class="msg-footer-meta">
-                  {msgText && <CopyBtn text={msgText} />}
-                  {onForkFromItem && (
-                    <button
-                      type="button"
-                      class="copy-btn msg-action-btn"
-                      title={t("Fork from here")}
-                      aria-label={t("Fork from here")}
-                      onClick={() => onForkFromItem(item.id)}
-                    >
-                      <Icon n="gitBranch" s={12} />
-                    </button>
-                  )}
-                  {call && (
-                    <span
-                      class="meta-chip"
-                      title={`${call.id}: in ${call.input_uncached_tokens ?? 0} + cache_read ${call.cache_read_tokens ?? 0}${call.cache_write_tokens ? ` + cache_write ${call.cache_write_tokens}` : ""} → out ${call.output_tokens ?? 0}`}
-                    >
-                      <Icon n="database" s={12} />
-                      <span>{t("Usage")} {formatTokens(callTokens)} tok</span>
-                    </span>
-                  )}
-                  {call && callTime && <span class="meta-div" aria-hidden="true" />}
-                  {callTime && <span class="meta-time">{callTime}</span>}
-                </div>
+              {(msgText || call || onForkFromItem || item.created_at) && (
+                <AssistantMetaFooter
+                  item={item}
+                  msgText={msgText}
+                  call={call}
+                  nodeNameById={nodeNameById}
+                  multiNode={multiNode}
+                  onForkFromItem={onForkFromItem}
+                />
               )}
             </div>
           );
@@ -785,7 +876,7 @@ export function Timeline({
           </details>
         );
       }),
-    [items, withdrawn, callsSet, outputsByTarget, turnIdxByItemId, queuedIds, callsById, locale, t, onWithdraw, onForkFromItem]
+    [items, withdrawn, callsSet, outputsByTarget, turnIdxByItemId, queuedIds, callsById, nodeNameById, multiNode, locale, t, onWithdraw, onForkFromItem]
   );
 
   const isRunning = session?.status === "running" || session?.status === "pausing";
