@@ -5,3 +5,4 @@
 /src/webui/
 /web/node_modules/
 /.task/
+.DS_Store
