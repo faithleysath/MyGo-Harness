@@ -46,6 +46,21 @@ pub(crate) fn trigger_self_restart(scope: Scope) -> io::Result<()> {
     Service::new(scope)?.trigger_self_restart()
 }
 
+pub(crate) fn query_release_settings(
+    scope: Scope,
+) -> io::Result<Option<crate::update::config::ReleaseSettings>> {
+    let service = Service::new(scope)?;
+    if service.config.try_exists()?
+        && let Some(pid) = service.running_pid()?
+    {
+        let path = service.socket_path();
+        if query_service_runtime(&path, pid)?.is_some() {
+            return crate::socket::query_json(&path, "/settings/release");
+        }
+    }
+    Ok(None)
+}
+
 pub fn wait_ready(scope: Scope) -> io::Result<()> {
     let service = Service::new(scope)?;
     let socket = service.socket_path();

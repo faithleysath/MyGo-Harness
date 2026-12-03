@@ -91,13 +91,34 @@ fn override_value(cli: Option<String>, name: &str) -> io::Result<Option<String>>
     }
 }
 
+fn is_sqlite_locked(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+fn read_settings_sqlite(path: &Path) -> Result<ReleaseSettings, rusqlite::Error> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    // The rusqlite busy_timeout helper requires a newer SQLite than macOS ships.
+    let _ = db.execute_batch("PRAGMA busy_timeout = 1000");
+    ReleaseSettings::read(&db)
+}
+
 fn settings(scope: Scope, managed: bool) -> io::Result<ReleaseSettings> {
     let service_db = service::data_dir(scope)?.join("mygo.sqlite3");
     #[cfg(unix)]
     let is_system = scope == Scope::System;
     #[cfg(not(unix))]
     let is_system = false;
-    let path = if managed || is_system || service_db.try_exists()? {
+    let use_service_db = managed || is_system || service_db.try_exists()?;
+    if use_service_db && let Ok(Some(live)) = service::query_release_settings(scope) {
+        return Ok(live);
+    }
+    let path = if use_service_db {
         service_db
     } else {
         PathBuf::from("mygo.sqlite3")
@@ -108,15 +129,28 @@ fn settings(scope: Scope, managed: bool) -> io::Result<ReleaseSettings> {
             release_source: String::new(),
         });
     }
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(io::Error::other)?;
-    // The rusqlite busy_timeout helper requires a newer SQLite than macOS ships.
-    let _ = db.execute_batch("PRAGMA busy_timeout = 3000");
-    ReleaseSettings::read(&db)
-        .map_err(|e| io::Error::other(format!("read local release settings: {e}")))
+    match read_settings_sqlite(&path) {
+        Ok(cfg) => Ok(cfg),
+        Err(err) if is_sqlite_locked(&err) => {
+            #[cfg(unix)]
+            if !use_service_db
+                && scope == Scope::User
+                && let Ok(sock) = crate::socket::default_path()
+                && let Ok(Some(live)) = crate::socket::query_json(&sock, "/settings/release")
+            {
+                return Ok(live);
+            }
+            if use_service_db && let Ok(Some(live)) = service::query_release_settings(scope) {
+                return Ok(live);
+            }
+            Err(io::Error::other(
+                "read local release settings: database is locked by a running daemon (pass --channel and --source, or update from WebUI)",
+            ))
+        }
+        Err(err) => Err(io::Error::other(format!(
+            "read local release settings: {err}"
+        ))),
+    }
 }
 
 fn update_lock(dir: &Path) -> io::Result<fs::File> {

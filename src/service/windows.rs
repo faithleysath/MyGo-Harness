@@ -4,7 +4,7 @@ use std::{
     fs::{self, File},
     io::{self, IsTerminal, Read, Seek, SeekFrom, Write},
     mem::size_of,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
     num::NonZeroUsize,
     os::windows::{
         ffi::OsStringExt,
@@ -508,6 +508,59 @@ fn request(scope: Scope, stop: bool) -> io::Result<(RuntimeInfo, OwnedHandle)> {
 
 pub(crate) fn runtime(scope: Scope) -> io::Result<RuntimeInfo> {
     request(scope, false).map(|(info, _)| info)
+}
+
+pub(crate) fn query_release_settings(
+    scope: Scope,
+) -> io::Result<Option<crate::update::config::ReleaseSettings>> {
+    let info = match runtime(scope) {
+        Ok(info) => info,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    if info.token.bytes().any(|b| matches!(b, b'\r' | b'\n')) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid service bearer token",
+        ));
+    }
+    let mut stream = TcpStream::connect_timeout(&info.listen, Duration::from_secs(2))?;
+    let timeout = Some(Duration::from_secs(2));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    write!(
+        stream,
+        "GET /settings/release HTTP/1.0\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        info.token
+    )?;
+    let mut buf = Vec::new();
+    (&stream).take(65_536).read_to_end(&mut buf)?;
+    let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed HTTP response",
+        ));
+    };
+    let head = std::str::from_utf8(&buf[..split])
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let status = head.lines().next().unwrap_or_default();
+    if !(status.starts_with("HTTP/1.0 200") || status.starts_with("HTTP/1.1 200")) {
+        return Ok(None);
+    }
+    let settings = serde_json::from_slice(&buf[split + 4..]).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid daemon release settings response",
+        )
+    })?;
+    Ok(Some(settings))
 }
 
 pub fn is_running(scope: Scope) -> io::Result<bool> {

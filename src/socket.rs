@@ -45,17 +45,20 @@ pub fn runtime_route(listen: SocketAddr, token: Arc<str>) -> axum::Router {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub fn query_runtime(path: &Path) -> io::Result<Option<RuntimeInfo>> {
+pub(crate) fn query_json<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    route: &str,
+) -> io::Result<Option<T>> {
     let mut stream = UnixStream::connect(path)?;
-    let timeout = Some(Duration::from_secs(1));
+    let timeout = Some(Duration::from_secs(2));
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)?;
     write!(
         stream,
-        "GET {RUNTIME_PATH} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        "GET {route} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n"
     )?;
     let mut buf = Vec::new();
-    (&stream).take(8192).read_to_end(&mut buf)?;
+    (&stream).take(65_536).read_to_end(&mut buf)?;
     let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -68,13 +71,18 @@ pub fn query_runtime(path: &Path) -> io::Result<Option<RuntimeInfo>> {
     if !(status.starts_with("HTTP/1.0 200") || status.starts_with("HTTP/1.1 200")) {
         return Ok(None);
     }
-    let info: RuntimeInfo = serde_json::from_slice(&buf[split + 4..]).map_err(|_| {
+    let value: T = serde_json::from_slice(&buf[split + 4..]).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            "invalid daemon runtime information",
+            format!("invalid daemon response for {route}"),
         )
     })?;
-    Ok(Some(info))
+    Ok(Some(value))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn query_runtime(path: &Path) -> io::Result<Option<RuntimeInfo>> {
+    query_json(path, RUNTIME_PATH)
 }
 
 fn runtime_dir(uid: u32) -> io::Result<PathBuf> {
