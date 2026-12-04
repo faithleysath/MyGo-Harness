@@ -100,7 +100,7 @@ pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
     )?;
     tx.prepare_cached(
         "INSERT INTO llm_calls(id,session_id,model_id,reasoning_effort,cache_ttl,input_end_position,input_head,started_at,status,pricing_snapshot,origin_node_id,origin_seq)
-         VALUES(?,?,?,?,?,?,?,?,?,'in_flight',?,?,?)",
+         VALUES(?,?,?,?,?,?,?,?,'in_flight',?,?,?)",
     )?
     .execute(params![
         call_id,
