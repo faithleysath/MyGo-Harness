@@ -43,7 +43,7 @@
 
 既然每个 `function_call` 唯一的 `function_call_output` 坑位已经被欠条占住了，退居后台的任务再想跟模型说话，就不能回头篡改旧收据，而是往 `items` 流水账里新记一种条目，叫 **`codemode_event`**（[schema.sql](../schema.sql)）。每笔事件用 `codemode_call_item_id` 指回原调用，带着递增序号 `sequence`（`1, 2, 3…`）入账，一共只记三类事：
 
-1. **`message`**：脚本中途调 `session.emit(...)` 主动报信（单次文本上限 **256 KiB**）。为防死循环刷爆信箱，带了双重背压限流：单任务一个**令牌桶**（初始和上限 **8 个**令牌，每秒回充 **1 个**，且事务 `COMMIT` 成功才扣令牌），同时整场会话门外排队未读的 `message` **最多 128 条**。
+1. **`message`**：脚本中途调 `session.emit(...)` 主动报信（单次文本上限 **256 KiB**）。为防死循环刷爆信箱，带了双重背压限流：单任务一个**令牌桶**（初始和上限 **8 个**令牌，每秒回充 **1 个**，且事务 `COMMIT` 成功才扣令牌），同时整场会话门外排队未读的 `message` **最多 128 条**（核验队列计数时顺着 `pending_inputs_by_kind` 与局部索引 `codemode_messages` 精准定位，无需扫描整表载荷 JSON）。
 2. **`lease_warning`**：租期快到时的催单提醒。
 3. **`completed`**：后台任务彻底收工（`succeeded` / `failed` / `expired` / `killed` / `interrupted`）交回的最终答卷，带上任务总耗时 **`duration_ms`**；合并纯文本超过 **256 KiB** 时按头 **64 KiB** + 尾 **`192 KiB - 128 B`** 自动保留首尾摘要并标注省略字节数；事务写入配合部分索引 `codemode_completed` 保证每个任务最多只写一笔 `completed`。
 

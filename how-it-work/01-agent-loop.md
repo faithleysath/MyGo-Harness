@@ -30,7 +30,7 @@ MyGo Harness 把会话引擎拆得非常干净：**先把账目和排队分开�
 那排齐后的上下文怎么存，才能在多台机器同时离线跑时不撞碎？答案像极了 **Git 提交树**：
 
 1. **只增上下文 DAG（`context_nodes`）**：真正进上下文的每条记录落成一个节点（主键 `ctx_<26位后缀>`），记下 `item_id`、深度 `depth` 和指向前一条的父指针 **`parent_id`**（`NULL` 表示从根起步）。平时它是一条直线；就算两台机器断网在同一点强行分头开跑，也只是在共同祖先下面长出两条平行分支，**谁也不用擦掉谁的历史**。
-2. **当前视角与投影（`active_head` -> `active_context`）**：会话行的 `active_head` 指着某颗分支叶节点，[src/cluster/ledger.rs](../src/cluster/ledger.rs) 里的 `reconcile_active_context` 顺着 `parent_id` 回溯展开写进派生表 `active_context`（日常追尾只做增量追加，换分支才全线重排）——这才是直接喂给模型的材料。
+2. **当前视角与投影（`active_head` -> `active_context`）**：会话行的 `active_head` 指着某颗分支叶节点，[src/cluster/ledger.rs](../src/cluster/ledger.rs) 里的 `reconcile_active_context` 顺着 `parent_id` 回溯展开写进派生表 `active_context`（日常追尾只做增量追加，换分支时直接复用已核验的最近公共祖先 LCA 公共前缀、只替换分叉后的后缀，同时按 LCA 深度保留 `ValidationCache` 前缀免得从头重扫）——这才是直接喂给模型的材料。
 3. **安全切分支（`session_leaves`）**：所有分支叶节点记在 `session_leaves` 并随 `Session.branches` 返回。会话非运行时可调 `PATCH /sessions/{sid} { "active_head": "ctx_..." }` 切换分支，服务端严格校验目标必须是 `session_leaves` 里的叶节点（禁止插进半截中间节点造成同枝二次分叉），切完后推进视图版本号 `view_rev` 并广播 `session.reset`。
 
 ```
@@ -150,11 +150,11 @@ stateDiagram-v2
 1. 先把记账员 `closing` 置为 `true`（拒接新点火返 `503`），停掉所有后台 `codemode` 任务，给全部活动会话发软暂停并等最多 **5 秒**收尾；
 2. 超时还没退完就把剩余任务和会话全部切硬暂停掐断再等 **5 秒**，最后关光 MCP 与 `iroh` QUIC 连接（外层 HTTP 还有 6 秒排空宽限，退出前另等 1 秒兜底）。
 
-### 3. 崩溃恢复与 Schema `v4` 守门（[src/store.rs](../src/store.rs)）
+### 3. 崩溃恢复与 Schema `v5` 守门（[src/store.rs](../src/store.rs)）
 
 硬暂停还来得及自己结账，`SIGKILL` 或断电则根本没给机会。进程重启打开 `Db::open` 时，只信 WAL 最后一笔已提交事务，在一个启动事务里做三件事：
-1. **验库与向前迁移、对齐单调水位**：核对 `PRAGMA user_version`（当前为 **`4`**；老版本 `v1`–`v3` 自动按序运行内嵌于 `src/store.rs` 的幂等向前迁移 `migrations/0002_call_observability.sql`、`migrations/0003_peer_revocations.sql`、`migrations/0004_anthropic_cache_ttl.sql`，未知版本直接拒启）；接着对齐 `id::seed_from_db`、带 `MAX_HLC_WALL_MS` 守卫的 [`seed_hlc_from_db`](../src/cluster/ledger.rs) 和持久化在 `local_node.catalog_rev` 里的目录水位（[`next_catalog_rev`](../src/cluster/ledger.rs)），加载本机身份与已登记同伴数量。
-2. **原地按来源恢复本机残局**：只按 `origin_node_id == local_node_id` 过滤，把本机仍挂着 `'in_flight'` 的 `llm_calls` 标成 `'interrupted'`（`"daemon restarted"`）；把停在 `local_status IN ('running', 'pausing')` 的会话收成持久 `'paused'` 并清掉叠加态；并就地跑一遍 `codemode::ledger::recover` 处理本机中断任务与作废提醒。绝不误伤群里别的机器还在跑的会话。
+1. **验库与向前迁移、对齐单调水位**：核对 `PRAGMA user_version`（当前为 **`5`**；老版本 `v1`–`v4` 自动按序运行内嵌于 `src/store.rs` 的幂等向前迁移 `migrations/0002_call_observability.sql`、`migrations/0003_peer_revocations.sql`、`migrations/0004_anthropic_cache_ttl.sql`、`migrations/0005_perf_indexes.sql`，未知版本直接拒启）；接着对齐 `id::seed_from_db`、带 `MAX_HLC_WALL_MS` 守卫的 [`seed_hlc_from_db`](../src/cluster/ledger.rs) 和持久化在 `local_node.catalog_rev` 里的目录水位（[`next_catalog_rev`](../src/cluster/ledger.rs)），加载本机身份与已登记同伴数量。
+2. **原地按来源恢复本机残局**：优先走局部索引 `calls_in_flight` 与 `sessions_local_active` 做快路径探测，只按 `origin_node_id == local_node_id` 过滤，把本机仍挂着 `'in_flight'` 的 `llm_calls` 标成 `'interrupted'`（`"daemon restarted"`）；把停在 `local_status IN ('running', 'pausing')` 的会话收成持久 `'paused'` 并清掉叠加态；并就地跑一遍 `codemode::ledger::recover` 处理本机中断任务与作废提醒。绝不误伤群里别的机器还在跑的会话。
 3. **等人工重开才按 `input_head` 补工具残局**：重启时**绝不自动重跑未回结果的普通工具**（因为没落盘结果不等于没执行过副作用）。空缺先留着，等你下次手动点 `/run` 时，由 [`publish_tools`](../src/store.rs) 严格核对 `llm_calls.input_head` 分支归属后只补齐属于当前分支的未果调用（`"Execution interrupted; result unknown."`——绝不把另一条分叉上死掉的工具错拉过来），然后再查 `needs_model` 与 `pending_inputs` 决定接着跑还是回 `idle`。
 
 ---

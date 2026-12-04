@@ -33,8 +33,8 @@ MyGo Harness 死守一条**最小完备原语原则**：外层只递给模型 `c
    - 挂给 JS 对象的原生回调只抓 `Weak<Resolvers>` 弱引用，彻底打断 Rust `Rc` 和 QuickJS 垃圾回收器之间的循环引用内存泄漏；
    - 一旦最外层根 `Promise` 结算，程序立刻把 `scope.accepting` 设成 `false` **然后再**去读返回值——专门防返回值对象里藏着恶作剧 `getter` 在交卷瞬间偷偷再调宿主 API 或写 `console.log`。
 4. **重活外包给主运行时**：JS 工人线程自己没有网络和定时器轮子，脚本每调一次异步宿主能力（比如读写文件、发 HTTP、跑命令），VM 就通过 `JoinSet::spawn_on(..., &host.executor)` 把这个异步任务扔回主进程的 Tokio 运行时执行，等结果回来后再在 JS 线程唤醒对应的 `Promise`。
-5. **沙箱引导与 Web 标准全局（`bootstrap.js`、`decoder.js`、`webapi.js`）**：QuickJS 本身不带浏览器/Node 的全局接口，因此每间新车间在跑用户代码前会依次装入三段随二进制嵌入的引导脚本（release 构建会先通过 [build.rs](../build.rs) 调 `bun` 运行 [tools/minify-codemode.mjs](../tools/minify-codemode.mjs) 压缩后写入 `OUT_DIR`）：
-   - [src/codemode/decoder.js](../src/codemode/decoder.js)：带品牌校验和原型缓存的 UTF-8 `TextEncoder`/`TextDecoder`（提前锁住 `TypedArray`、`DataView`、`ArrayBuffer` 原型 getter，防脚本造假对象欺骗长度或偏移），按 **64 KiB** 分块推进（单次总上限 **8 MiB**），支持 `{ stream: true }` 暂存跨块劈开的合法多字节 UTF-8 前缀、自动剥离首部 BOM，并将孤立 UTF-16 代理对安全转为 `U+FFFD`；
+5. **沙箱引导字节码懒缓存与 Web 标准全局（`bootstrap.js`、`decoder.js`、`webapi.js`）**：QuickJS 本身不带浏览器/Node 的全局接口，因此每间新车间在跑用户代码前会依次装入三段随二进制嵌入的引导脚本（release 构建会先通过 [build.rs](../build.rs) 调 `bun` 运行 [scripts/minify-codemode.mjs](../scripts/minify-codemode.mjs) 压缩后写入 `OUT_DIR`）。为了避免每次开新车间都把三段 JS 重新词法解析编译一遍，同时不拖慢冷启动与空闲内存，[src/codemode/vm.rs](../src/codemode/vm.rs) 在**首次执行 `codemode`** 时借 `OnceLock` 一次性用 `JS_WriteObject` 把三段工厂编译成不可变 QuickJS 字节码；后续每间独立 `AsyncRuntime` 直接通过 `JS_ReadObject` + `JS_EvalFunction` 反序列化装载，兼顾完全隔离与极低启动耗时：
+   - [src/codemode/decoder.js](../src/codemode/decoder.js)：带品牌校验和原型缓存的 UTF-8 `TextEncoder`/`TextDecoder`（提前锁住 `TypedArray`、`DataView`、`ArrayBuffer` 原型 getter，防脚本造假对象欺骗长度或偏移），其中 `TextEncoder.encodeInto` 走 Rust 原生直写快路径、解码按 **64 KiB** 分块推进（单次总上限 **8 MiB**），支持 `{ stream: true }` 暂存跨块劈开的合法多字节 UTF-8 前缀、自动剥离首部 BOM，并将孤立 UTF-16 代理对安全转为 `U+FFFD`；
    - [src/codemode/webapi.js](../src/codemode/webapi.js)：WHATWG 风格的 `URL`（含 `URL.canParse` 与双向联动 `url.search` 的 `url.searchParams`）、`URLSearchParams` 以及 `atob`/`btoa`（支持忽略 ASCII 空白与宽松 `=` 填充、上限 8 MiB），底层直接复用项目已有的 `reqwest::Url`、`form_urlencoded` 与 `base64` 原生解析，不增加任何第三方 Rust 依赖；
    - [src/codemode/bootstrap.js](../src/codemode/bootstrap.js)：挂载全部冻结命名空间 `cluster`、`session`、`task`、可取消 `sleep`、`console`（通过 `JSON.stringify` replacer 把各类二进制视图优雅渲染成 `Uint8Array(1024)`，不展开成上万个数字下标），并构造节点能力代理、统一请求预处理 `prepareRequest`、响应头不可枚举原型 `headers.get(name)` 与严格选项校验 `expectOpts`（对常用简写直接归一化，对其余非 plain-object 参数即时抛 `TypeError`，绝不静默解构吞参）。
 
@@ -56,7 +56,7 @@ MyGo Harness 死守一条**最小完备原语原则**：外层只递给模型 `c
 ### 1. 统一流句柄与跨节点流适配器（`src/codemode/streams.rs`）
 
 当文件或网络响应超过 8 MiB 时，就不能整块憋在内存里读写，而要换成流（`stream: true`）。`Streams` 表控制全局最多同时打开 **128 个**流句柄，单任务最多 **16 个**（并严格**先占好本地和全局两个许可**才去开文件、连远端流或发外部 HTTP 请求）。
-- 读流和写流每次切片上限 **64 KiB**；
+- 读流和写流每次切片上限 **64 KiB**（文件读流复用有界读取缓冲，HTTP 读流直接交付底层网络块切片，避免每帧反复分配拷贝）；
 - JS 侧的 `reader` 包装成**单次消费**的异步可迭代对象（并发同时 `next()` 会直接抛 `TypeError`），`for await` 中途 `break`、抛错或显式调用 `await body.return()` 都会立刻关掉底层句柄（以及远端 QUIC 流）释放名额；
 - 对远端流还提供了 `RemoteByteReader`、`RemoteByteWriter` 和 `RemoteDirReader` 适配器，使 **`await dst.fs.write(dstPath, await src.fs.read(srcPath, { stream: true }))`** 这类跨机器直接流式传输自动享受同等的 64 KiB 背压控制与近零额外内存占用。
 - 流式上传使用容量为 **1** 的 `mpsc` 通道（而且 `stream.write` 会先克隆 sender、**松开互斥锁再去等通道消费**，既不锁死句柄关闭，又把上传背压控制在 1 个 64 KiB 块以内）。
@@ -102,7 +102,7 @@ MyGo Harness 死守一条**最小完备原语原则**：外层只递给模型 `c
 
 ### 5. 节点内网接口 `node.mygo.request` 与外部工具 `node.mcp.*`
 
-- **节点管理内网接口 `node.mygo.request`（`api.rs` + `io.rs`）**：同时接受 `(path, opts?)` 简写与 `{ path, method, headers, body, timeoutMs, stream }` 对象形式，直接在目标节点通过 `tower::ServiceExt::oneshot` 走包含 `/system/*` 在内的全量路由 `api::internal_routes(app)`（与外部 API 及 `/openapi.json` 严格同源；若目标是远端节点则先经 `mygo/cap/1` 送达该节点后再 `oneshot`）。它**不走目标节点外部 Bearer Token 鉴权**，只要求 `path` 是合法的站内相对路径（`/` 开头、非 `//`、无控制字符/空格）。与 `node.http.request` 共用 `prepareRequest` 与 `{ status, ok, headers, body, text(), json() }` 响应形态；调 SSE 接口时强制传 `stream: true` 且流读取同样受 `timeoutMs` 约束。内部路由专门挂载了 **`GET /openapi.json`**——模型忘了某个管理接口的字段或路由时，在任意节点调一次 `node.mygo.request('/openapi.json')` 就能当场查完整契约。
+- **节点管理内网接口 `node.mygo.request`（`api.rs` + `io.rs`）**：同时接受 `(path, opts?)` 简写与 `{ path, method, headers, body, timeoutMs, stream }` 对象形式，直接在目标节点通过 `tower::ServiceExt::oneshot` 复用启动时由 `api::bind_routes` 预建并缓存的无环内部路由 `Arc<Router>`（包含 `/system/*` 在内的全量路由，与外部 API 及 `/openapi.json` 严格同源，且 `App` 仅持弱引用不断引用计数环、每次内网请求零路由重建开销；若目标是远端节点则先经 `mygo/cap/1` 送达该节点后再 `oneshot`）。它**不走目标节点外部 Bearer Token 鉴权**，只要求 `path` 是合法的站内相对路径（`/` 开头、非 `//`、无控制字符/空格）。与 `node.http.request` 共用 `prepareRequest` 与 `{ status, ok, headers, body, text(), json() }` 响应形态；调 SSE 接口时强制传 `stream: true` 且流读取同样受 `timeoutMs` 约束。内部路由专门挂载了 **`GET /openapi.json`**——模型忘了某个管理接口的字段或路由时，在任意节点调一次 `node.mygo.request('/openapi.json')` 就能当场查完整契约。
 - **外部工具扩展 `node.mcp.*`（8 个接口）**：`node.mcp.servers()` 列出目标节点已启用的服务清单（`[{ id, name, description, shared }]`，含全集群共享与本机私有服务），`node.mcp.tools(server, queryOrOpts?)` 支持直接传查询字符串或 `{ query, cursor }`，配合 `call`、`resources`、`resourceTemplates`、`readResource`、`prompts`、`getPrompt` 覆盖 MCP 全量能力，详见 [第 6 篇](06-mcp-and-oauth.md)。
 
 ### 6. 会话、任务与基础工具全局（`session` / `task` / `sleep` / `console`）
@@ -125,8 +125,8 @@ MyGo Harness 死守一条**最小完备原语原则**：外层只递给模型 `c
 2. **`console` 尾部合并**：无论脚本成功还是抛错、走前台还是转后台，实时板里攒下的最新 **256 KiB** `console` 日志都会跟着结果一起带回——没返回值就拿日志当正文，有返回值就拼在后面标上 `Console output:`。
 
 为了同时守住**模型上下文窗口**和**进程内存安全**，交账前必须过**两道独立预算闸门**：
-- **纯文本上下文闸门（`MAX_TEXT_BYTES = 256 KiB`，组装上限 `MAX_RAW_TEXT_BYTES = 8 MiB`）**：单次交给模型的合并纯文本上限为 **256 KiB**，按场景差异化收尾——**`session.emit` 与 `task.detach(value)` 超限直接拒绝报错**；**前台 `codemode` 与 `codemode_wait` 探针超限不再伪装成 `failed`**，而是返回 **`status: "output_too_large"`**，在 `message` 中明确声明脚本已成功执行、切勿重跑副作用，并仅附带 UTF-8 安全的 **头 2 KiB + 尾 2 KiB 预览**（既不往上下文硬灌垃圾，又能让模型看清数据结构按需过滤）；**后台任务 `completed` 事件不舍得丢掉长跑成果**，会把合并文本保留前 **64 KiB** 与后 **`192 KiB - 128 B`**（UTF-8 安全切分并插入省略字节数标记）再入账；
-- **媒体与全局内存闸门**：每块数据额外加计 **128 字节**元开销，单次输出/事件总预算（含图片/音频/视频原始字节）封顶 **52 MiB**（`TASK_BYTES`），全进程所有在途未落盘的输出共享 **192 MiB** 全局预算（`OUTPUT_BUDGET` 信号量，结果一消费或 `Drop` 立刻归还）。
+- **纯文本上下文闸门（`MAX_TEXT_BYTES = 256 KiB`，组装上限 `MAX_RAW_TEXT_BYTES = 8 MiB`）**：单次交给模型的合并纯文本上限为 **256 KiB**，按场景差异化收尾——**`session.emit` 与 `task.detach(value)` 超限直接拒绝报错**；**前台 `codemode` 与 `codemode_wait` 探针超限不再伪装成 `failed`**，而是返回 **`status: "output_too_large"`**，在 `message` 中明确声明脚本已成功执行、切勿重跑副作用，并直接从原串借用切片仅复制 UTF-8 安全的 **头 2 KiB + 尾 2 KiB 预览**（既不整段克隆大文本、不往上下文硬灌垃圾，又能让模型看清数据结构按需过滤）；**后台任务 `completed` 事件不舍得丢掉长跑成果**，会把合并文本保留前 **64 KiB** 与后 **`192 KiB - 128 B`**（UTF-8 安全切分并插入省略字节数标记）再入账；
+- **媒体与全局内存闸门**：每块数据额外加计 **128 字节**元开销，单次输出/事件总预算（含图片/音频/视频原始字节）封顶 **52 MiB**（`TASK_BYTES`），全进程所有在途未落盘的输出共享 **192 MiB** 全局预算（`OUTPUT_BUDGET` 信号量，结果一消费或 `Drop` 立刻归还）；内联媒体块的 BLAKE3 哈希提前在 JS 工人线程上算好随块带出，不占用 SQLite 独占锁。
 
 最后记账员把这包 `Blocks` 真正写进 SQLite 时，在事务里先立一个 **`SAVEPOINT codemode_blocks`**（[src/codemode/ledger.rs](../src/codemode/ledger.rs)）：
 1. 把每个内联 `Part::Bytes` 存进 `attachments` 表拿到新 `attachment_id`；

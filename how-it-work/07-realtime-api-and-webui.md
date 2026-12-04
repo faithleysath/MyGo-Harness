@@ -16,8 +16,8 @@
 
 - **全局流 `GET /events`（容量 256）**：连上先发 `ready`（`{}`），之后广播 `session.created` / `updated` / `status` / `deleted`、同步落库触发的 `catalog.updated` / `mcp.updated` 以及在线更新进度 `system.update` 供侧边栏和设置页刷新；掉队者收到 `resync`。
 - **单会话流 `GET /sessions/{sid}/events`（容量 256，统一收进 `Hub`）**：每个活跃会话只维护**一条统一广播通道**和单调递增的会话内序号 `next_seq`（空闲且无草稿时由 `remove_idle_stream` 立刻回收槽位）：
-  - **成品事件**：记账员只在事务 `COMMIT` 真正落盘之后，经 `Hub` 推入同一条通道（`item.saved`、`session.status`、`session.updated`、`session.reset`、`attempt.retry`），零订阅者直接短路连 JSON 都不拼，有订阅者时一份 `Arc<str>` 全员共享引用；
-  - **临时草稿事件**：上游吐字经过 `DeltaBatcher`（满 **30 毫秒** 或 **256 字节**打包一次）同进这条通道发出 `item.started`、`item.delta`、`stream.clear`。内存里另留一份每字段封顶 **256 KiB** 的 `ActiveDraft` 影子草稿——刷新页面或半路点进来时，紧跟着 `ready` 就收到 **`stream.snapshot`** 立刻把半截话续上。
+  - **成品事件**：记账员只在事务 `COMMIT` 真正落盘之后，经 `Hub` 推入同一条通道（`item.saved`、`session.status`、`session.updated`、`session.reset`、`attempt.retry`），零订阅者直接短路连 JSON 都不拼；有订阅者时一次性把完整 `event: ...\ndata: ...\n\n` SSE 帧预编进共享 `Bytes`，几十个本地订阅者零拷贝直接吐给网络，不再逐连接重复组帧；
+  - **临时草稿事件**：上游吐字经过 `DeltaBatcher`（满 **30 毫秒** 或 **256 字节**打包一次，内部复用缓冲免重复分配）同进这条通道发出 `item.started`、`item.delta`、`stream.clear`。内存里另留一份每字段封顶 **256 KiB** 的 `ActiveDraft` 影子草稿（按草稿版本号懒缓存已编码的 `stream.snapshot` 共享帧，避免并发连入时反复序列化）——刷新页面或半路点进来时，紧跟着 `ready` 就收到 **`stream.snapshot`** 立刻把半截话续上。
 
 ### 2. 防串页视图令牌 `X-History-View` 与分支同步
 

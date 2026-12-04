@@ -49,7 +49,7 @@ Exa 返回的第一条就是 SQLite 官方发布说明，模型据此答出 2025
 
 连接池全进程上限 **64 条**（`MAX_CONNECTIONS`）：满了优先驱逐最近最少使用且无人持有的空闲槽位；如果 64 条全在忙着干活，直接返回 `409 Conflict`（`"MCP connection limit reached"`）。后台还有一条每 **60 秒**巡检一次的 `reap_idle` 协程，把空闲满 **10 分钟**或已坏掉的连接清掉。
 
-修改配置、禁用、删服务或 OAuth 状态变动时，记账员当场调用 `forget(id)` 把老槽位标成 retired 并从池子里摘掉——**已经在途的调用按原配置收完尾，新进来的调用立刻按新配置另建连接**；删除会话或服务优雅退出时也会顺手清理相关槽位。
+修改配置、禁用、删服务或 OAuth 状态变动时，记账员当场调用 `forget(id)` 把老槽位标成 retired 并从池子里摘掉（热路径读配置时则按 `revision` 缓存解析结果，免去每次调用反复反序列化 `config_json`）——**已经在途的调用按原配置收完尾，新进来的调用立刻按新配置另建连接**；删除会话或服务优雅退出时也会顺手清理相关槽位。
 
 ---
 
@@ -151,7 +151,7 @@ Exa 返回的第一条就是 SQLite 官方发布说明，模型据此答出 2025
    - **选协调者**：群发 `RpcReq::HasMcpServer` 问清谁在线持有该服务，按字典序挑出最小在线 `node_id` 作协调者（若就是自己则直接本地刷新）；
    - **挂本地 CAS 委派锁**：调用方拿到 `refresh_gate`，用 CAS（`WHERE pending_refresh IS ?` 且凭据指纹未变）把 `{ coordinator, fp, created_at }` 写进本地 `pending_refresh` 防并发重触发，再携最新 `caller_server`、`rejected_token_hash` 与 `hops_left = 2` 向协调者发 `RpcReq::OAuthRefresh`；
    - **单点核对再刷新（含多跳单向委托）**：在 `A — B — C` 等非全互联拓扑中，若收包节点看到在线同伴里存在 `node_id` 更小的可达持有者且 `hops_left > 0`，会先沿 `node_id` 严格递减方向接力转发并合并回传结果；最终唯一协调者锁住 `mcp_locks` 合并入站状态，发现 `rejected_token_hash` 已过时说明别人刚刷过，直接返 `UpToDate` 和新凭据，确认没刷过才单点请求授权方并回传最新 `McpServerWire`；
-   - **异常超时绝不盲目双刷（含过期/孤儿解锁）**：若协调者失联或超时，调用方先同步一轮——只有确认凭据指纹已变或授权进终止态才摘掉 `pending_refresh`；否则保留标记并报瞬态 `TransportClosed`，严禁无关改动触发二次刷新撞废单次令牌。同时靠 `PendingRefreshState::is_stale_or_orphaned` 守底：当委派超过 **300 秒（`PENDING_REFRESH_STALE_SECS`）**、协调者已不在 `cluster_peers` 中，或在退群/换群/删除该同伴时，会自动清掉卡死的 `pending_refresh` 防止永久死锁。
+   - **异常超时绝不盲目双刷（含过期/孤儿解锁）**：若协调者失联或超时，调用方先走轻量目录专用同步（`sync_catalog_for_oauth`，不拖带无关监听会话正文）复核一轮——只有确认凭据指纹已变或授权进终止态才摘掉 `pending_refresh`；否则保留标记并报瞬态 `TransportClosed`，严禁无关改动触发二次刷新撞废单次令牌。同时靠 `PendingRefreshState::is_stale_or_orphaned` 守底：当委派超过 **300 秒（`PENDING_REFRESH_STALE_SECS`）**、协调者已不在 `cluster_peers` 中，或在退群/换群/删除该同伴时，会自动清掉卡死的 `pending_refresh` 防止永久死锁。
 
 ---
 

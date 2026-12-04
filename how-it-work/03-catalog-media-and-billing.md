@@ -52,19 +52,19 @@ MyGo Harness 用“目录四道铁门 + 附件分表实时展开 + 开跑冻快�
    - 接收时流式算出 32 字节 BLAKE3 **`content_hash`** 与 **`byte_len`**，落库先插 `ZeroBlob` 再经 SQLite `blob_open` 分块写入，拿到 `att_<26位后缀>` 主键（[src/media.rs](../src/media.rs)）。
 2. **同步元数据，用时按需分块拉字节**：
    - 集群同步会话正文时，`attachments` 只传轻量元数据行（`id`、`mime_type`、`content_hash`、`byte_len`），**`data` 列保持 `NULL`**——没点开、没重跑的大文件一字节都不浪费带宽；
-   - 等浏览器调 **`GET /attachments/{id}`**（触发 `ensure_attachment_data`）或某节点点火准备喂模型（触发 `ensure_session_attachments`）发现 `data IS NULL` 时：先顺着 `attachments_by_hash` 索引在本机找同哈希副本直接复用；本机没有，再像 BT 下载一样预占全局 **128 MiB** 临时文件预算（`MAX_ATT_BYTE_PERMITS = 512 × 256 KiB`），向所有在线持有节点发起最多 **4 路**并发的 **256 KiB 分块（`GetAttachmentChunk`）** 接力拉取；
-   - 发送方通过 SQLite **`blob_open` 增量读取**只抠出请求的字节区间，收方按序写入 `tempfile` 并在阻塞线程池核对整包 BLAKE3，校验通过后再流式写进 SQLite BLOB。
+   - 等浏览器调 **`GET /attachments/{id}`**（触发 `ensure_attachment_data`）或某节点点火准备喂模型（触发 `ensure_session_attachments`）发现 `data IS NULL` 时：先顺着 `attachments_by_hash` 索引在本机找同哈希副本直接复用；本机没有，再像 BT 下载一样预占全局 **128 MiB** 临时文件预算（`MAX_ATT_BYTE_PERMITS = 512 × 256 KiB`），向所有在线持有节点发起最多 **4 路**并发的分块拉取（`GetAttachmentChunk`，单块最高 **2 MiB**，遇只回短块的旧版同伴自动降回 256 KiB 兼容）；
+   - 发送方通过 SQLite **`blob_open` 增量读取**只抠出请求的字节区间，收方按序写入 `tempfile` 时顺手流式累算整包 BLAKE3（免二次重读磁盘），校验通过后再流式写进 SQLite BLOB。
 3. **下载与喂模型时现包 Base64**：
-   - 对外下载 `GET /attachments/{id}` 通过 `AttachmentBlob::chunks` 增量读取 BLOB：每次开 `blob_open` 连续读取最多 **4 帧 × 192 KiB**（768 KiB）便立刻松开数据库锁吐给网络，原样附带 `mime_type`，并强制加 `Content-Disposition: attachment` 与 `X-Content-Type-Options: nosniff`，防浏览器把文件当同源脚本执行；
-   - 账本里的 `user_message`、`function_call_output` 或 `codemode_event` 只记小指针 `{"type":"image","attachment_id":"att_<26位后缀>"}`。只有准备发上游模型时，`media::wire::model_input`（[src/media/wire.rs](../src/media/wire.rs)）才按本轮钉死的 **`pinned_head`** 逐页拼接 JSON 骨架，在每次回库翻页前重新核对 `active_head == pinned_head`（防分块读期间被并发切分支导致前后半截拼岔），随后放锁按 **192 KiB** 帧（3 的倍数，适合无填充增量 Base64 编码）现读现编：
+   - 对外下载 `GET /attachments/{id}` 通过 `AttachmentBlob::chunks` 增量读取 BLOB：每次开 `blob_open` 连续读取最多 **8 帧 × 192 KiB（1.5 MiB）**便立刻松开数据库锁、再按 192 KiB 网络帧吐给客户端，原样附带 `mime_type`，并强制加 `Content-Disposition: attachment` 与 `X-Content-Type-Options: nosniff`，防浏览器把文件当同源脚本执行；
+   - 账本里的 `user_message`、`function_call_output` 或 `codemode_event` 只记小指针 `{"type":"image","attachment_id":"att_<26位后缀>"}`。只有准备发上游模型时，`media::wire::model_input`（[src/media/wire.rs](../src/media/wire.rs)）才按本轮钉死的 **`pinned_head`** 逐页拼接 JSON 骨架，在每次回库翻页前重新核对 `active_head == pinned_head`（防分块读期间被并发切分支导致前后半截拼岔），随后放锁按 **192 KiB** 帧（3 的倍数，适合无填充增量 Base64 编码；单附件前 **1.5 MiB** 的已编码块还会进入受 **4 MiB** 预算保护的 `EncodedBlocks` LRU 缓存避免连轮重复编码）现读现编：
      - **`image`**：转为 OpenAI Responses API 的 `{"type":"input_image","image_url":"data:...","detail":"auto"}`；
      - **`audio` / `video`**：转为 `{"type":"input_file","filename":"attachment-{id}.{ext}","file_data":"data:..."}`，内部将 `audio/mpeg`、`audio/x-wav`、`audio/mp4`、`video/quicktime` 等准确映射为 `.mp3`、`.wav`、`.m4a`、`.mov`；
      - **`codemode_event`**：在内容数组开头自动插一块身份牌（`"Codemode <event> event from cm_<26位后缀> (sequence 1)."`），再包成 `role: "user"` 消息喂给模型。
-4. **精准验光与 `temp.checked_input` 增量前缀缓存**：
-   - 点火开跑（`calls::begin`）与换模型时的 `media::check_session` / `media::check_call_input` 只检查真正进模型槽位的三处数据：① 已入 `active_context` 的消息/推理/图像生成结果；② 尚未归档的 `function_call_output`；③ 门外有效 `pending_inputs` 队列——绝不误查工具参数或普通日志字符串；
-   - 为避免几千条消息的长对话每轮从头扫库，独占连接上建了连接级临时表 **`temp.checked_input`**（最多缓存 256 个会话，挂了 7 个 `active_context` / `items` / `attachments` 变更触发器，随事务/`savepoint` 同步回滚失效），记住已验过的 `active_context.position` 前缀，后续回合只增量检查新增行与门外队列。
+4. **精准验光、`ValidationCache` 前缀缓存与零 DOM 流式校验**：
+   - 点火开跑（`calls::begin`）与换模型时的 `media::check_session` / `media::check_call_input` 只检查真正进模型槽位的三处数据：① 已入 `active_context` 的消息/推理/图像生成结果；② 尚未归档的 `function_call_output`（借助局部索引 `calls_by_input_head` 先物化候选 `llm_calls`，避免扫描整张历史调用表）；③ 门外有效 `pending_inputs` 队列——绝不误查工具参数或普通日志字符串；
+   - 为避免几千条消息的长对话每轮从头扫库，独占记账员 `Store` 内部维护了有界的内存 **`ValidationCache`**（最多缓存 256 个会话；分支切换时按最近公共祖先 LCA 深度截断保留公共前缀，上下文重写、删会话、附件回收或 `savepoint` 回滚时精准失效），记住已验过的 `active_context.position` 水位，后续回合只增量检查新增行与门外队列；扫描载荷时优先走 [src/media/validation.rs](../src/media/validation.rs) 的**零 DOM 流式 `serde::de::Visitor` 校验器**，不把大段纯文本 JSON 拆成整棵 `serde_json::Value` 树，仅遇异常条目才回退慢路径生成精确报错。
 5. **本地引用追踪、手动删除与孤儿附件定时回收（`item_attachments`、`DELETE /attachments/{id}`、`reap_orphan_attachments`）**：
-   - `attachments` 记录上传或登记时间戳 `created_at`；所有消息写入路径统一经 `on_item_inserted` 维护本机专用引用索引表 **`item_attachments(session_id, item_id, attachment_id)`**，删会话时一并清掉该会话的引用行（Fork 出新会话时会共享原 `AttachmentId` 并为新会话登记引用行，零字节拷贝）；同时在启动前检测缺失附件时，`missing_session_context_attachments` 直接用 `item_attachments` 与 `attachments_missing` 局部索引做 SQL `JOIN`，彻底免去全量上下文 JSON 反序列化；
+   - `attachments` 记录上传或登记时间戳 `created_at`；所有消息写入路径统一经 `on_item_inserted` 维护本机专用引用索引表 **`item_attachments(session_id, item_id, attachment_id)`**（配覆盖索引 `item_attachments_by_session_item`），删会话时一并清掉该会话的引用行（Fork 出新会话时会共享原 `AttachmentId` 并为新会话登记引用行，零字节拷贝）；同时在启动前检测缺失附件时，`missing_session_context_attachments` 直接用 `item_attachments` 与 `attachments_missing` 局部索引做 SQL `JOIN`，彻底免去全量上下文 JSON 反序列化；
    - 提供显式手动删除接口 **`DELETE /attachments/{id}`**：若附件已不再被任何未删会话的存活分支或 `pending_inputs` 引用（包括未发送的孤立附件、已撤回消息或仅存在于已剪枝分支上的大附件），可当场解绑并删除返回 `204`；仍被存活上下文或待处理输入引用则返回 `409 Conflict`；
    - 后台任务 [`media::reap_orphan_attachments`](../src/media.rs)（挂在 `app.workers`）每小时以低优先级分批（每批最多 `ATTACHMENT_GC_BATCH = 64` 条，每轮最多 16 批）扫描并清理超过 **24 小时宽限期（`ATTACHMENT_GC_GRACE_MS`）**且在 `item_attachments` 中已无任何引用的孤儿附件，兼顾上传至发送窗口期安全与长期磁盘空间有界。
 

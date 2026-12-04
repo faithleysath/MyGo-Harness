@@ -13,7 +13,7 @@ flowchart LR
     NodeB["节点 B（对等节点）"]
     NodeC["节点 C（Runner / 对等节点）"]
 
-    NodeA <-->|"mygo/cluster/1（CRDT 增量同步 + 256 KiB 分块）"| NodeB
+    NodeA <-->|"mygo/cluster/1（CRDT 增量同步 + 256 KiB / 2 MiB 分块）"| NodeB
     NodeA <-->|"mygo/exec/1（1-hop PresenceSync 白板 + CheckOccupancy 探测）"| NodeC
     NodeA -->|"mygo/cap/1 / exec/1（直连控制转发、SSE 中继与跨机能力）"| NodeC
     NodeB <-->|"mygo/cluster/1 & exec/1（全互联直连）"| NodeC
@@ -59,8 +59,8 @@ MyGo Harness 的同步模型建立在**半格律（Semilattice）CRDT** 上。�
 
 - **五张因果表**：聊天正文与分支生命周期由 `items`、`context_nodes`、`turn_settled`、`invalidated_warnings` 和 **`pruned_context_nodes`**（冲突分支剪除墓碑）组成，每行带来源标签 `(origin_node_id, origin_seq)`，本机靠 `sync_vectors(scope = "session:<sid>")` 记住见过对方第几号。
 - **按会话 Watch 懒同步与显式管理**：新建或同步来的会话只在封面 `sessions` 里露面；只有当本机确认为未删会话并准备打开看、发消息、订阅 SSE 或开跑时，才经 `ensure_session_watched` 记入 `watched_sessions` 并持续追更（找不到或已删返 `404`）。如需手动收拢本机常规反熵轮询范围，可随时通过 `GET /sessions?watched=true`、`GET/PUT/DELETE /sessions/{sid}/watch` 查看或取消监听（仅闲置且无待处理输入时允许取消；后续再次访问或开跑会自动重新挂回）。
-- **两阶段有界读取与 32 MiB 大消息接力（`read_session_delta`）**：正文不超过 **`MAX_INLINE_ITEM_PAYLOAD_BYTES`（1,000,000 字节）** 时直接内联发送；超长文本则只发摘要（长度 + BLAKE3 哈希），收方落库前专门用 `GetItemPayloadChunk` 按 **256 KiB** 分块补齐（上限 `MAX_ITEM_PAYLOAD_BYTES = 32 MiB`，发送方走 SQLite `blob_open` 按偏移直读，避免整列拷贝进内存）并验哈希。
-- **定点去重与乱序对齐（`apply_session_delta`）**：全量落库使用明确主键/唯一约束的 `ON CONFLICT(...) DO NOTHING`，绝不用笼统的 `INSERT OR IGNORE` 吞掉异常；收完包顺手刷新 `pending_inputs`、`session_leaves`（剪枝会话采用批尾单次 `rebuild_session_leaves` 避免批内逐条重算，并由 `ensure_active_head_not_pruned` 过滤已剪枝节点及后代）与 `active_context`。一旦发现分支切走或乱序补进了老消息（`out_of_order_view`），立刻推进视图版本号 `view_rev`（并由 `abort_active_session_worker` 拦停旧本地 Worker，**保留在线 SSE 通道继续投递 `session.reset` 而不致聋**），保证前端绝不混页。
+- **两阶段有界读取与 32 MiB 大消息流水线接力（`read_session_delta`）**：导出第一阶段优先借 `octet_length` 核算体积并批量补全内联行；正文不超过 **`MAX_INLINE_ITEM_PAYLOAD_BYTES`（1,000,000 字节）** 时直接内联发送；超长文本则只发摘要（长度 + BLAKE3 哈希），收方落库前专门用 `GetItemPayloadChunk` 按 **256 KiB** 分块配 **8 块流水线窗口（`ITEM_CHUNK_WINDOW = 8`）** 并发补齐（上限 `MAX_ITEM_PAYLOAD_BYTES = 32 MiB`，发送方走 SQLite `blob_open` 按偏移直读，避免整列拷贝进内存）并验哈希。
+- **定点去重与乱序对齐（`apply_session_delta`）**：全量落库使用明确主键/唯一约束的 `ON CONFLICT(...) DO NOTHING`，绝不用笼统的 `INSERT OR IGNORE` 吞掉异常；幂等键对账与剪枝会话叶节点维护统一下沉到批尾成批处理（常规无新剪枝时对剪枝会话走增量叶节点快路径，回退查最深叶时走 `session_leaves_by_depth` 索引，并由 `ensure_active_head_not_pruned` 过滤已剪枝节点及后代）；顺序追加页在满足 `max(id)` 快速证明时跳过全量 `prev_max_visible` 扫描，直接刷新 `pending_inputs` 与 `active_context`。一旦发现分支切走或乱序补进了老消息（`out_of_order_view`），立刻推进视图版本号 `view_rev`（并由 `abort_active_session_worker` 拦停旧本地 Worker，**保留在线 SSE 通道继续投递 `session.reset` 而不致聋**），保证前端绝不混页。
 
 ### 3. 全节点同步 vs 按需同步速查（[schema.sql](../schema.sql) 全部 22 张表）
 
@@ -69,11 +69,11 @@ MyGo Harness 的同步模型建立在**半格律（Semilattice）CRDT** 上。�
 | 同步范围 | 涉及表名 | 具体同步规则 | 省掉会出什么问题 |
 | :--- | :--- | :--- | :--- |
 | **全节点同步** | `llm_providers`、`llm_models`、`sessions`（共享列）、`llm_calls`、`cluster_peers`、`cluster_peer_states` | 目录字段与节点撤权/准入时间戳（`cluster_peer_states`）按 HLC LWW、`llm_calls` 按因果向量随 `CatalogSync` 自动追更；群成员随 PEX 交换；删会话保留 `llm_calls`（`session_id` 置空） | 其他节点看不到模型列表、会话目录、撤权名单与全群真实花费统计 |
-| **按需 / 部分同步** | `items`、`context_nodes`、`turn_settled`、`invalidated_warnings`、`pruned_context_nodes`、`attachments`、`mcp_servers`、`mcp_oauth` | • 会话正文与分支剪枝墓碑仅对记入 `watched_sessions` 的会话追更；<br>• 附件仅同步元数据，原始字节（上限 50 MiB）在下载或跑模型前才按 **256 KiB 并发分块**从在线持有者拉取并算 BLAKE3 校验；<br>• MCP 服务仅当 `shared = 1` 时连同已授权/已拒 `mcp_oauth` 同步，`shared = 0` 留在本地（仍可跨机远程调用） | 小容量设备被无关历史正文/视频撑爆，或本机 `stdio` 工具误传他机 |
+| **按需 / 部分同步** | `items`、`context_nodes`、`turn_settled`、`invalidated_warnings`、`pruned_context_nodes`、`attachments`、`mcp_servers`、`mcp_oauth` | • 会话正文与分支剪枝墓碑仅对记入 `watched_sessions` 的会话追更；<br>• 附件仅同步元数据，原始字节（上限 50 MiB）在下载或跑模型前才按最高 **2 MiB 并发分块**（兼容旧版 256 KiB 短块）从在线持有者拉取并边写临时文件边流式算 BLAKE3 校验；<br>• MCP 服务仅当 `shared = 1` 时连同已授权/已拒 `mcp_oauth` 同步，`shared = 0` 留在本地（仍可跨机远程调用） | 小容量设备被无关历史正文/视频撑爆，或本机 `stdio` 工具误传他机 |
 | **死守本机** | `local_node`、`sessions.local_status` / `local_error`、`mcp_oauth.pending` / `pending_refresh`、`watched_sessions`、`peer_catalog_cursors`、`sync_vectors`、`item_attachments`、以及 3 张派生缓存表（`active_context`、`pending_inputs`、`session_leaves`） | 节点 Ed25519 私钥、运行中叠加态、登录中临时态、各节点同步游标与本地附件引用计数（支撑孤儿附件 GC）**永远不上网**；3 张派生表由本地事务实时重算 | 私钥泄漏、本机未收尾状态污染共享字段、同步进度错乱、误删本机附件 |
 
 **工程防护边界**：
-- **入站队列与反熵**：4 个固定入站工人配 `InboundState` 有界队列（`MAX_INBOUND_QUEUE = 4096`），由 `pop_inbound_work` 防止单个慢 peer 堵死他人，每 **30 秒**跑一次后台反熵；
+- **入站队列、定向重试与反熵**：4 个固定入站工人配 `InboundState` 有界队列（`MAX_INBOUND_QUEUE = 4096`），由 `pop_inbound_work` 防止单个慢 peer 堵死他人；`NotifyDirty` 推送失败按 `(membership_gen, peer)` 定向补发，不牵连其他正常同伴；每 **30 秒**跑一次后台反熵（监听会话按 `SESSION_SYNC_WINDOW = 6` 有界并发巡检）；
 - **并发与帧预算**：按 `peer` 和 `(sid, peer)` 加细粒度锁，`buffer_unordered(4)` 并发拉取；单条 RPC 封顶 2 MiB 请求头 / 12 MiB 响应头 / 2 MiB 体、全局 **32 MiB** 帧字节预算，超过 **64 KiB** 的 JSON 编解码自动卸去阻塞线程池；
 - **尽力同步 vs 严格同步**：常规写入口与探测先走不阻塞失联节点的 **`sync_session_best_effort`**；一旦发现某在线邻居记录领先于本机，再调 **`sync_session_strict`** 把对方进度精确追齐。
 
@@ -105,7 +105,7 @@ MyGo Harness 的执行控制顺着纯 AP 哲学，像一套**“直连合租白�
 
 节点直连互通后，大家各自维护一份直连同伴的占有白板（`PresenceState`，每个直连同伴 `NodePresence { instance_id, seq, sessions, net }`，单节点上限 `MAX_PRESENCE_SESSIONS_PER_NODE = 256` 会话；可选 `net` 字段顺路广播本机 `PeerNetSummary` 供双方在不增 ALPN 版本也不额外发 RPC 的前提下对比双端 NAT 与偏好中继），由统一的 **`presence_loop`** 靠 `ExecReq::PresenceSync` 在三个时机直连同步：
 1. **刚握上手互换底账**：新同伴一连上，双方立刻交换本地占有快照，刚入网或刚重连的节点瞬间对齐视野；
-2. **本机占有变化时即时推送**：只要本机开跑、停稳或任务集合变化推动 `local_seq` 递增，就往所有直连在线同伴广播最新快照（让网页与 `GET /sessions` 实时展示 `@runner`）；
+2. **本机占有变化时即时推送**：只要本机开跑、停稳或任务集合变化推动 `local_seq` 递增，就将最新快照**预编码为一份共享载荷**并广播给全部直连在线同伴（让网页与 `GET /sessions` 实时展示 `@runner`）；
 3. **同伴掉线时立刻撤回（`clear_peer`）**：某同伴一断线，本机立刻抹掉它的占有条目，防止僵尸占有把后续操作一直卡住。
 
 ### 3. 门口敲门：点火开跑与删会话/删分支的实时门禁（`acquire_connected_gate`）
