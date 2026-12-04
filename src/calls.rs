@@ -30,9 +30,11 @@ pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
         head,
         protocol,
         max_output_tokens,
+        capabilities,
     ) = tx
         .prepare_cached(
-            "SELECT m.id,m.provider_id,m.model_key,p.base_url,p.api_key,s.reasoning_effort,s.cache_ttl,m.pricing,s.active_head,p.protocol,m.max_output_tokens
+            "SELECT m.id,m.provider_id,m.model_key,p.base_url,p.api_key,s.reasoning_effort,s.cache_ttl,m.pricing,s.active_head,p.protocol,m.max_output_tokens,
+                    m.archived_at IS NULL AND p.archived_at IS NULL,m.input_modalities,m.reasoning_efforts,m.cache_ttls
              FROM sessions s JOIN llm_models m ON m.id=s.model_id JOIN llm_providers p ON p.id=m.provider_id WHERE s.id=? AND s.deleted=0",
         )?
         .query_row([sid], |r| {
@@ -44,10 +46,11 @@ pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
                 r.get(4)?,
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<Value>>(7)?,
+                pricing::compiled_book(r, 7)?,
                 r.get::<_, Option<crate::id::ContextNodeId>>(8)?,
                 r.get(9)?,
                 r.get(10)?,
+                crate::catalog::capability_columns(r, 11),
             ))
         })?;
     if end > 0 {
@@ -65,8 +68,16 @@ pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
     } else if head.is_some() {
         return Err(Error::conflict("session active context is incomplete"));
     }
-    let (modalities, _, _, _) = crate::catalog::available_capabilities(tx, model_id)?;
-    media::check_call_input(tx, sid, model_id, protocol, &modalities, end)?;
+    let (available, modalities, efforts, ttls) = capabilities?;
+    crate::catalog::check_capabilities(
+        model_id,
+        available,
+        &modalities,
+        &efforts,
+        &ttls,
+        protocol,
+    )?;
+    media::check_call_input(tx, sid, model_id, protocol, &modalities, end, head)?;
     let prev_cache_end = if protocol == crate::model::Protocol::AnthropicMessages && end > 1 {
         tx.prepare_cached(
             "SELECT lc.input_end_position
@@ -141,12 +152,29 @@ pub(crate) fn truncate_utf8(s: &str, max: usize) -> String {
     s[..s.floor_char_boundary(max)].to_owned()
 }
 
-pub(crate) fn clamp_raw_usage(usage: Option<Value>) -> Option<Value> {
-    usage.filter(|v| {
-        serde_json::to_vec(v)
-            .map(|b| b.len() <= MAX_STORED_RAW_USAGE_BYTES)
-            .unwrap_or(false)
-    })
+fn bounded_json(value: &Value, limit: usize) -> Option<String> {
+    struct Buffer {
+        bytes: Vec<u8>,
+        limit: usize,
+    }
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.limit - self.bytes.len() {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut buffer = Buffer {
+        bytes: Vec::new(),
+        limit,
+    };
+    serde_json::to_writer(&mut buffer, value).ok()?;
+    String::from_utf8(buffer.bytes).ok()
 }
 
 pub(crate) fn clamp_raw_usage_str(raw: Option<String>) -> Option<String> {
@@ -155,15 +183,6 @@ pub(crate) fn clamp_raw_usage_str(raw: Option<String>) -> Option<String> {
 
 pub(crate) fn clamp_response_id(id: Option<String>) -> Option<String> {
     id.filter(|s| s.len() <= MAX_STORED_RESPONSE_ID_BYTES)
-}
-
-pub(crate) fn clamp_metrics(metrics: Option<Value>) -> Option<Value> {
-    metrics.filter(|v| {
-        v.is_object()
-            && serde_json::to_vec(v)
-                .map(|b| b.len() <= MAX_STORED_METRICS_BYTES)
-                .unwrap_or(false)
-    })
 }
 
 pub(crate) fn clamp_metrics_str(raw: Option<String>) -> Option<String> {
@@ -249,7 +268,7 @@ impl Report {
                 snapshot,
                 full_usage.as_ref(),
             );
-            let stored_usage = clamp_raw_usage(full_usage);
+            let stored_usage = full_usage.as_ref().and_then(|v| bounded_json(v, MAX_STORED_RAW_USAGE_BYTES));
             let stored_reason = reason.map(|r| truncate_utf8(r, MAX_STORED_ERROR_SUMMARY_BYTES));
             let stored_response_id = clamp_response_id(self.response_id);
             if let Some(ended_at) = self.stream_ended_at {
@@ -261,7 +280,8 @@ impl Report {
                     map.insert("commit_ms".into(), serde_json::json!(commit_ms));
                 }
             }
-            let stored_metrics = clamp_metrics(self.metrics);
+            let stored_metrics = self.metrics.as_ref().filter(|v| v.is_object())
+                .and_then(|v| bounded_json(v, MAX_STORED_METRICS_BYTES));
             tx.prepare_cached(
                 "UPDATE llm_calls SET finished_at=?, status=?, error_summary=?, upstream_response_id=?,
                  http_status=?, raw_usage=?, input_uncached_tokens=?, cache_read_tokens=?, cache_write_tokens=?,
@@ -456,6 +476,96 @@ struct Filter {
     until: Option<i64>,
 }
 
+// The time index cannot also deliver global ID order. Probe its covering keys only,
+// bounded by one page of candidates, before choosing it for a time-only ordered scan.
+fn small_time_window(
+    conn: &rusqlite::Connection,
+    since: Option<i64>,
+    until: Option<i64>,
+) -> Result<bool> {
+    let (sql, bounds): (_, &[&dyn rusqlite::ToSql]) = match (&since, &until) {
+        (Some(lo), Some(hi)) => (
+            "SELECT 1 FROM llm_calls WHERE started_at>=? AND started_at<=? LIMIT 1 OFFSET 200",
+            &[lo, hi],
+        ),
+        (Some(lo), None) => (
+            "SELECT 1 FROM llm_calls WHERE started_at>=? LIMIT 1 OFFSET 200",
+            &[lo],
+        ),
+        (None, Some(hi)) => (
+            "SELECT 1 FROM llm_calls WHERE started_at<=? LIMIT 1 OFFSET 200",
+            &[hi],
+        ),
+        _ => return Ok(false),
+    };
+    Ok(conn.prepare_cached(sql)?.query(bounds)?.next()?.is_none())
+}
+
+// Every filter combination is static. A leading + keeps a broad time filter from
+// displacing the ID cursor. Bounds are always bound as integers, matching column affinity.
+macro_rules! call_query {
+    ($q:expr, $small:expr, $prefix:expr, $tail:literal) => {{
+        macro_rules! times {
+            ($domain:literal, $index:literal, $col:literal) => {{
+                macro_rules! sql {
+                    ($time:expr) => {
+                        concat!(
+                            $prefix,
+                            " FROM llm_calls ",
+                            $index,
+                            " WHERE 1",
+                            $domain,
+                            $time,
+                            $tail
+                        )
+                    };
+                }
+                match ($q.since.is_some(), $q.until.is_some()) {
+                    (false, false) => sql!(""),
+                    (true, false) => sql!(concat!(" AND ", $col, ">=?3")),
+                    (false, true) => sql!(concat!(" AND ", $col, "<=?4")),
+                    (true, true) => sql!(concat!(" AND ", $col, ">=?3 AND ", $col, "<=?4")),
+                }
+            }};
+        }
+        macro_rules! scoped {
+            ($where:literal, $index:literal) => {
+                if $small {
+                    times!($where, "INDEXED BY calls_by_started", "started_at")
+                } else {
+                    times!($where, $index, "started_at")
+                }
+            };
+        }
+        match ($q.session_id.is_some(), $q.model_id.is_some()) {
+            (true, true) => scoped!(
+                " AND session_id=?1 AND model_id=?2",
+                "INDEXED BY calls_by_session"
+            ),
+            (true, false) => scoped!(" AND session_id=?1", "INDEXED BY calls_by_session"),
+            (false, true) => scoped!(" AND model_id=?2", "INDEXED BY calls_by_model"),
+            (false, false) if $small => times!("", "INDEXED BY calls_by_started", "started_at"),
+            (false, false) => times!("", "", "+started_at"),
+        }
+    }};
+}
+
+fn bind_filters(stmt: &mut rusqlite::Statement<'_>, q: &SummaryFilter) -> rusqlite::Result<()> {
+    if let Some(v) = &q.session_id {
+        stmt.raw_bind_parameter(1, v)?;
+    }
+    if let Some(v) = &q.model_id {
+        stmt.raw_bind_parameter(2, v)?;
+    }
+    if let Some(v) = q.since {
+        stmt.raw_bind_parameter(3, v)?;
+    }
+    if let Some(v) = q.until {
+        stmt.raw_bind_parameter(4, v)?;
+    }
+    Ok(())
+}
+
 async fn list(State(app): State<App>, Query(q): Query<Filter>) -> Result<Json<Vec<Call>>> {
     check_time_range(q.since, q.until)?;
     if let Some(raw_ids) = q.ids {
@@ -485,29 +595,24 @@ async fn list(State(app): State<App>, Query(q): Query<Filter>) -> Result<Json<Ve
         return app
             .db
             .call(move |s| {
-                let mut sql = String::from(
-                    "SELECT * FROM llm_calls WHERE (?1 IS NULL OR session_id=?1) AND (?2 IS NULL OR model_id=?2) AND id IN (",
+                let mut sql = String::from("SELECT * FROM llm_calls WHERE id IN (");
+                sql.push_str(
+                    &std::iter::repeat_n("?", ids.len())
+                        .collect::<Vec<_>>()
+                        .join(","),
                 );
-                for idx in 0..ids.len() {
-                    if idx > 0 {
-                        sql.push(',');
-                    }
-                    use std::fmt::Write;
-                    let _ = write!(sql, "?{}", idx + 3);
+                sql.push(')');
+                let mut bind: Vec<&dyn rusqlite::ToSql> =
+                    ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+                if let Some(sid) = &q.session_id {
+                    sql.push_str(" AND session_id=?");
+                    bind.push(sid);
                 }
-                sql.push_str(") ORDER BY id");
-                let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(ids.len() + 2);
-                bind.push(match q.session_id {
-                    Some(sid) => rusqlite::types::Value::Text(sid.as_str().to_owned()),
-                    None => rusqlite::types::Value::Null,
-                });
-                bind.push(match q.model_id {
-                    Some(mid) => rusqlite::types::Value::Text(mid.as_str().to_owned()),
-                    None => rusqlite::types::Value::Null,
-                });
-                for id in ids {
-                    bind.push(rusqlite::types::Value::Text(id.as_str().to_owned()));
+                if let Some(mid) = &q.model_id {
+                    sql.push_str(" AND model_id=?");
+                    bind.push(mid);
                 }
+                sql.push_str(" ORDER BY id");
                 let mut stmt = s.conn.prepare(&sql)?;
                 Ok(Json(
                     stmt.query_map(rusqlite::params_from_iter(bind), row)?
@@ -522,22 +627,27 @@ async fn list(State(app): State<App>, Query(q): Query<Filter>) -> Result<Json<Ve
     }
     app.db
         .call(move |s| {
-            let mut stmt = s.conn.prepare_cached(
-                "SELECT * FROM llm_calls
-                 WHERE id>?1
-                   AND (?2 IS NULL OR session_id=?2)
-                   AND (?3 IS NULL OR model_id=?3)
-                   AND (?4 IS NULL OR started_at>=?4)
-                   AND (?5 IS NULL OR started_at<=?5)
-                 ORDER BY id LIMIT ?6",
-            )?;
-            let after = q.after.as_ref().map_or("", CallId::as_str);
+            let filters = SummaryFilter {
+                session_id: q.session_id,
+                model_id: q.model_id,
+                since: q.since,
+                until: q.until,
+            };
+            let small = small_time_window(&s.conn, filters.since, filters.until)?;
+            let sql = call_query!(
+                filters,
+                small,
+                "SELECT *",
+                " AND id>?5 ORDER BY id LIMIT ?6"
+            );
+            let mut stmt = s.conn.prepare_cached(sql)?;
+            bind_filters(&mut stmt, &filters)?;
+            stmt.raw_bind_parameter(5, q.after.as_ref().map_or("", CallId::as_str))?;
+            stmt.raw_bind_parameter(6, limit)?;
             Ok(Json(
-                stmt.query_map(
-                    params![after, q.session_id, q.model_id, q.since, q.until, limit],
-                    row,
-                )?
-                .collect::<rusqlite::Result<_>>()?,
+                stmt.raw_query()
+                    .mapped(row)
+                    .collect::<rusqlite::Result<_>>()?,
             ))
         })
         .await
@@ -546,11 +656,11 @@ async fn list(State(app): State<App>, Query(q): Query<Filter>) -> Result<Json<Ve
 async fn one(State(app): State<App>, Path(id): Path<CallId>) -> Result<Json<Call>> {
     app.db
         .call(move |s| {
-            Ok(Json(s.conn.query_row(
-                "SELECT * FROM llm_calls WHERE id=?",
-                [id],
-                row,
-            )?))
+            Ok(Json(
+                s.conn
+                    .prepare_cached("SELECT * FROM llm_calls WHERE id=?")?
+                    .query_row([id], row)?,
+            ))
         })
         .await
 }
@@ -598,8 +708,11 @@ async fn summary(
     check_time_range(q.since, q.until)?;
     app.db
         .call(move |s| {
-            let mut summary = s.conn.prepare_cached(
-                "SELECT
+            // Feed the original table order to the floating-point aggregates. Select only
+            // the numeric inputs and status so the sorter never carries JSON payloads.
+            let small = small_time_window(&s.conn, q.since, q.until)?;
+            let aggregate_sql = call_query!(q, small,
+                concat!("SELECT
                    count(*),
                    coalesce(sum(CASE WHEN status='succeeded' THEN 1 ELSE 0 END), 0),
                    coalesce(sum(CASE WHEN status IN ('failed','cancelled','interrupted') THEN 1 ELSE 0 END), 0),
@@ -618,14 +731,13 @@ async fn summary(
                    avg(CASE WHEN status='succeeded' AND ttft_ms IS NOT NULL THEN CAST(ttft_ms AS REAL) END),
                    avg(CASE WHEN status='succeeded' AND output_tokens > 0 AND finished_at IS NOT NULL AND ttft_ms IS NOT NULL
                                  AND (finished_at - started_at - ttft_ms) > 0
-                            THEN (CAST(output_tokens AS REAL) * 1000.0) / CAST(finished_at - started_at - ttft_ms AS REAL) END)
-                 FROM llm_calls
-                 WHERE (?1 IS NULL OR session_id=?1)
-                   AND (?2 IS NULL OR model_id=?2)
-                   AND (?3 IS NULL OR started_at>=?3)
-                   AND (?4 IS NULL OR started_at<=?4)",
-            )?
-            .query_row(params![q.session_id, q.model_id, q.since, q.until], |r| {
+                            THEN (CAST(output_tokens AS REAL) * 1000.0) / CAST(finished_at - started_at - ttft_ms AS REAL) END)", " FROM (SELECT ",
+                  "status,input_uncached_tokens,cache_read_tokens,cache_write_tokens,cache_write_1h_tokens,output_tokens,reasoning_tokens,cost_nano_usd,",
+                  "retry_count,request_bytes,response_bytes,ttfb_ms,ttft_ms,finished_at,started_at"),
+                " ORDER BY rowid)");
+            let mut stmt = s.conn.prepare_cached(aggregate_sql)?;
+            bind_filters(&mut stmt, &q)?;
+            let mut summary = stmt.raw_query().next()?.map(|r| -> rusqlite::Result<CallsSummary> {
                 Ok(CallsSummary {
                     call_count: r.get(0)?,
                     succeeded_count: r.get(1)?,
@@ -647,31 +759,16 @@ async fn summary(
                     avg_ttft_ms: round2(r.get(15)?),
                     avg_net_tps: round2(r.get(16)?),
                 })
-            })?;
-            summary.last_input_tokens = s.conn.prepare_cached(
-                "SELECT coalesce(input_uncached_tokens, 0) + coalesce(cache_read_tokens, 0) + coalesce(cache_write_tokens, 0)
-                 FROM llm_calls
-                 WHERE (?1 IS NULL OR session_id=?1)
-                   AND (?2 IS NULL OR model_id=?2)
-                   AND (?3 IS NULL OR started_at>=?3)
-                   AND (?4 IS NULL OR started_at<=?4)
-                   AND status='succeeded'
-                   AND (input_uncached_tokens IS NOT NULL OR cache_read_tokens IS NOT NULL OR cache_write_tokens IS NOT NULL)
-                 ORDER BY id DESC LIMIT 1",
-            )?
-            .query_row(params![q.session_id, q.model_id, q.since, q.until], |r| r.get(0))
-            .optional()?;
-            let mut saved_stmt = s.conn.prepare_cached(
-                "SELECT pricing_snapshot, cache_read_tokens
-                 FROM llm_calls
-                 WHERE (?1 IS NULL OR session_id=?1)
-                   AND (?2 IS NULL OR model_id=?2)
-                   AND (?3 IS NULL OR started_at>=?3)
-                   AND (?4 IS NULL OR started_at<=?4)
-                   AND cache_read_tokens > 0
-                   AND pricing_snapshot IS NOT NULL",
-            )?;
-            let mut rows = saved_stmt.query(params![q.session_id, q.model_id, q.since, q.until])?;
+            }).transpose()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let mut last = s.conn.prepare_cached(call_query!(q, small,
+                "SELECT coalesce(input_uncached_tokens,0)+coalesce(cache_read_tokens,0)+coalesce(cache_write_tokens,0)",
+                " AND status='succeeded' AND (input_uncached_tokens IS NOT NULL OR cache_read_tokens IS NOT NULL OR cache_write_tokens IS NOT NULL) ORDER BY id DESC LIMIT 1"))?;
+            bind_filters(&mut last, &q)?;
+            summary.last_input_tokens = last.raw_query().next()?.map(|r| r.get(0)).transpose()?;
+            let mut saved_stmt = s.conn.prepare_cached(call_query!(q, small, "SELECT pricing_snapshot,cache_read_tokens",
+                " AND cache_read_tokens>0 AND pricing_snapshot IS NOT NULL"))?;
+            bind_filters(&mut saved_stmt, &q)?;
+            let mut rows = saved_stmt.raw_query();
             let mut saved_total = 0i64;
             while let Some(r) = rows.next()? {
                 let snap: Option<Value> = r.get(0)?;

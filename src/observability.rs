@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     env, fs,
     path::Path,
     sync::OnceLock,
@@ -186,7 +186,7 @@ struct HlcRuntimeStats {
     drift_ms: i64,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 struct StorageRowCounts {
     sessions: i64,
     items: i64,
@@ -298,6 +298,45 @@ struct RuntimeSnapshot {
     proxy: ProxyRuntimeStats,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct LogicalCounts {
+    rows: StorageRowCounts,
+    attachment_bytes: i64,
+    missing_attachments: i64,
+    watched_sessions: i64,
+    mcp_configured: i64,
+    mcp_enabled: i64,
+}
+
+fn logical_counts(s: &mut store::Store) -> Result<LogicalCounts> {
+    let changes = s.conn.total_changes();
+    let version = s
+        .conn
+        .prepare_cached("PRAGMA data_version")?
+        .query_row([], |r| r.get(0))?;
+    let committed = s.conn.is_autocommit();
+    if committed
+        && let Some((old_changes, old_version, counts)) = s.runtime_counts
+        && (old_changes, old_version) == (changes, version)
+    {
+        return Ok(counts);
+    }
+    let counts = s.conn.prepare_cached(
+        "SELECT (SELECT count(*) FROM sessions WHERE deleted=0), (SELECT count(*) FROM items),
+                (SELECT count(*) FROM llm_calls), a.n, a.bytes, a.missing,
+                (SELECT count(*) FROM watched_sessions), m.n, m.enabled
+         FROM (SELECT count(*) AS n, coalesce(sum(CASE WHEN data IS NOT NULL THEN byte_len ELSE 0 END),0) AS bytes,
+                      coalesce(sum(data IS NULL),0) AS missing FROM attachments) a
+         CROSS JOIN (SELECT count(*) AS n, coalesce(sum(enabled=1),0) AS enabled FROM mcp_servers WHERE deleted=0) m",
+    )?.query_row([], |r| Ok(LogicalCounts {
+        rows: StorageRowCounts { sessions: r.get(0)?, items: r.get(1)?, llm_calls: r.get(2)?, attachments: r.get(3)? },
+        attachment_bytes: r.get(4)?, missing_attachments: r.get(5)?, watched_sessions: r.get(6)?,
+        mcp_configured: r.get(7)?, mcp_enabled: r.get(8)?,
+    }))?;
+    s.runtime_counts = committed.then_some((changes, version, counts));
+    Ok(counts)
+}
+
 async fn runtime_snapshot(State(app): State<App>) -> Result<Json<RuntimeSnapshot>> {
     let mode = app.system.mode().await;
     let started_at = started_at_ms();
@@ -328,35 +367,27 @@ async fn runtime_snapshot(State(app): State<App>) -> Result<Json<RuntimeSnapshot
     let db_snap = app
         .db
         .call(|s| {
-            let page_size: i64 = s.conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
-            let page_count: i64 = s.conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
-            let freelist_count: i64 =
-                s.conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
-            let user_version: i64 = s.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            let journal_mode: String =
-                s.conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-            let sessions: i64 = s
+            let page_size: i64 = s
                 .conn
-                .query_row("SELECT count(*) FROM sessions WHERE deleted=0", [], |r| r.get(0))?;
-            let items: i64 = s.conn.query_row("SELECT count(*) FROM items", [], |r| r.get(0))?;
-            let llm_calls: i64 =
-                s.conn.query_row("SELECT count(*) FROM llm_calls", [], |r| r.get(0))?;
-            let (attachments, attachment_bytes, missing_attachments): (i64, i64, i64) =
-                s.conn.query_row(
-                    "SELECT count(*), coalesce(sum(CASE WHEN data IS NOT NULL THEN byte_len ELSE 0 END), 0),
-                            coalesce(sum(CASE WHEN data IS NULL THEN 1 ELSE 0 END), 0)
-                     FROM attachments",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )?;
-            let watched_sessions: i64 =
-                s.conn.query_row("SELECT count(*) FROM watched_sessions", [], |r| r.get(0))?;
-            let (mcp_configured, mcp_enabled): (i64, i64) = s.conn.query_row(
-                "SELECT count(*), coalesce(sum(CASE WHEN enabled=1 THEN 1 ELSE 0 END), 0)
-                 FROM mcp_servers WHERE deleted=0",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
+                .prepare_cached("PRAGMA page_size")?
+                .query_row([], |r| r.get(0))?;
+            let page_count: i64 = s
+                .conn
+                .prepare_cached("PRAGMA page_count")?
+                .query_row([], |r| r.get(0))?;
+            let freelist_count: i64 = s
+                .conn
+                .prepare_cached("PRAGMA freelist_count")?
+                .query_row([], |r| r.get(0))?;
+            let user_version: i64 = s
+                .conn
+                .prepare_cached("PRAGMA user_version")?
+                .query_row([], |r| r.get(0))?;
+            let journal_mode: String = s
+                .conn
+                .prepare_cached("PRAGMA journal_mode")?
+                .query_row([], |r| r.get(0))?;
+            let counts = logical_counts(s)?;
             let active_clients = s.mcp.active_clients(&s.conn)?;
             let (cm_active, cm_fg, cm_bg, cm_limit) = codemode::task_pool_stats(s);
             let active_sessions = s.active.len();
@@ -370,17 +401,12 @@ async fn runtime_snapshot(State(app): State<App>) -> Result<Json<RuntimeSnapshot
                 freelist_count,
                 user_version,
                 journal_mode,
-                StorageRowCounts {
-                    sessions,
-                    items,
-                    llm_calls,
-                    attachments,
-                },
-                attachment_bytes,
-                missing_attachments,
-                watched_sessions,
-                mcp_configured,
-                mcp_enabled,
+                counts.rows,
+                counts.attachment_bytes,
+                counts.missing_attachments,
+                counts.watched_sessions,
+                counts.mcp_configured,
+                counts.mcp_enabled,
                 active_clients,
                 (cm_active, cm_fg, cm_bg, cm_limit),
                 active_sessions,
@@ -771,21 +797,27 @@ async fn session_diagnostics(
             };
             let mut ranked: Vec<(u64, i64, TopContextItemDiag)> = Vec::with_capacity(11);
             {
-                let mut ctx_stmt = s.conn.prepare_cached(
-                    "SELECT ac.position, i.id, i.kind, length(CAST(i.payload AS BLOB)), i.origin_node_id, i.payload
-                     FROM active_context ac
-                     JOIN items i ON i.id=ac.item_id
-                     WHERE ac.session_id=?1
-                     ORDER BY ac.position ASC",
-                )?;
-                let mut rows = ctx_stmt.query([sid])?;
+                macro_rules! context_sizes {
+                    ($bytes:literal) => { concat!("SELECT ac.position, i.id, i.kind, ", $bytes,
+                        ", i.origin_node_id, CASE WHEN i.kind='reasoning' OR ?2 THEN i.payload END
+                         FROM active_context ac JOIN items i ON i.id=ac.item_id
+                         WHERE ac.session_id=?1 ORDER BY ac.position") };
+                }
+                let mut ctx_stmt = s.conn.prepare_cached(if s.has_octet_length {
+                    context_sizes!("octet_length(i.payload)")
+                } else { context_sizes!("length(CAST(i.payload AS BLOB))") })?;
+                // Legacy SQLite-valid JSON can still fail serde decoding. Prove the projection
+                // once per committed database state before skipping non-reasoning bodies.
+                let proof = (sid, s.conn.total_changes());
+                let verify_json = s.diagnostic_json_proof != Some(proof);
+                let mut rows = ctx_stmt.query((sid, verify_json))?;
                 while let Some(r) = rows.next()? {
                     let position: i64 = r.get(0)?;
                     let item_id: ItemId = r.get(1)?;
                     let kind: String = r.get(2)?;
                     let bytes = u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0);
                     let origin_node_id: String = r.get(4)?;
-                    let payload: Value = r.get(5)?;
+                    let payload: Option<Value> = r.get(5)?;
                     total_items += 1;
                     total_payload_bytes = total_payload_bytes.saturating_add(bytes);
                     let entry = by_kind.entry(kind.clone()).or_insert(KindBreakdown {
@@ -795,7 +827,7 @@ async fn session_diagnostics(
                     entry.count += 1;
                     entry.payload_bytes = entry.payload_bytes.saturating_add(bytes);
                     if kind == "reasoning"
-                        && reasoning_would_skip(protocol, provider_id, &model_key, &payload)
+                        && payload.as_ref().is_some_and(|p| reasoning_would_skip(protocol, provider_id, &model_key, p))
                     {
                         skipped_reasoning.count += 1;
                         skipped_reasoning.payload_bytes =
@@ -808,7 +840,6 @@ async fn session_diagnostics(
                             .last()
                             .is_some_and(|(w, p, _)| (weight, position) > (*w, *p));
                     if qualifies {
-                        let preview = preview_item(&kind, &payload);
                         ranked.push((
                             weight,
                             position,
@@ -820,7 +851,7 @@ async fn session_diagnostics(
                                 attachment_bytes: att_bytes,
                                 created_at: item_id.timestamp_ms(),
                                 origin_node_id,
-                                preview,
+                                preview: String::new(),
                             },
                         ));
                         ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
@@ -829,12 +860,17 @@ async fn session_diagnostics(
                         }
                     }
                 }
+                s.diagnostic_json_proof = s.conn.is_autocommit().then_some(proof);
             }
-            let top_items: Vec<TopContextItemDiag> =
-                ranked.into_iter().map(|(_, _, v)| v).collect();
+            let mut payload_stmt = s.conn.prepare_cached("SELECT payload FROM items WHERE id=?")?;
+            let top_items = ranked.into_iter().map(|(_, _, mut item)| {
+                let payload = payload_stmt.query_row([item.item_id], |r| r.get(0))?;
+                item.preview = preview_item(&item.kind, &payload);
+                Ok(item)
+            }).collect::<rusqlite::Result<Vec<_>>>()?;
 
             // Prompt cache break detection over succeeded calls
-            let mut cache_breaks = Vec::new();
+            let mut cache_breaks = VecDeque::with_capacity(20);
             {
                 let mut call_stmt = s.conn.prepare_cached(
                     "SELECT id, started_at, input_end_position, input_uncached_tokens, cache_read_tokens, metrics
@@ -850,15 +886,16 @@ async fn session_diagnostics(
                     let pos: Option<i64> = r.get(2)?;
                     let uncached: Option<i64> = r.get(3)?;
                     let cached: Option<i64> = r.get(4)?;
-                    let metrics: Option<Value> = r.get(5)?;
                     if let (Some(u), Some(c)) = (uncached, cached) {
                         if let Some((prev_pos, prev_cached)) = prev
                             && prev_cached > 0
                             && c == 0
                             && pos.zip(prev_pos).is_none_or(|(cur, old)| cur >= old)
                         {
+                            let metrics: Option<Value> = r.get(5)?;
+                            if cache_breaks.len() == 20 { cache_breaks.pop_front(); }
                             let diff = metrics.as_ref().and_then(|m| m.get("cache_diff"));
-                            cache_breaks.push(CacheBreakDiag {
+                            cache_breaks.push_back(CacheBreakDiag {
                                 call_id,
                                 started_at,
                                 input_end_position: pos,
@@ -879,10 +916,6 @@ async fn session_diagnostics(
                     }
                 }
             }
-            if cache_breaks.len() > 20 {
-                let drop_n = cache_breaks.len() - 20;
-                cache_breaks.drain(..drop_n);
-            }
 
             // DAG branches + LCA relative to active_head
             let pruned_roots_count: i64 = s.conn.prepare_cached(
@@ -901,26 +934,17 @@ async fn session_diagnostics(
                     parent_map.insert(r.get(0)?, (r.get(1)?, r.get(2)?));
                 }
             }
-            let mut active_ancestors: HashMap<ContextNodeId, i64> = HashMap::new();
+            // Seed the active path, then compress each remaining parent walk into this map.
+            // Inserting a provisional miss also terminates cycles and dangling paths.
+            let mut nearest = HashMap::new();
             let mut active_depth = 0i64;
-            if let Some(ah) = info.active_head {
-                let mut cur = Some(ah);
-                let mut guard = 0usize;
-                while let Some(nid) = cur {
-                    if guard > parent_map.len() + 1 {
-                        break;
-                    }
-                    guard += 1;
-                    let Some(&(p, d)) = parent_map.get(&nid) else {
-                        break;
-                    };
-                    if nid == ah {
-                        active_depth = d;
-                    }
-                    active_ancestors.insert(nid, d);
-                    cur = p;
-                }
+            let mut cur = info.active_head;
+            while let Some(id) = cur && let Some(&(parent, depth)) = parent_map.get(&id) {
+                if nearest.insert(id, (Some(id), depth)).is_some() { break; }
+                if Some(id) == info.active_head { active_depth = depth; }
+                cur = parent;
             }
+            let mut path = Vec::new();
             let branches: Vec<BranchDiag> = leaves
                 .into_iter()
                 .map(|leaf| {
@@ -929,19 +953,14 @@ async fn session_diagnostics(
                         (Some(leaf.head_id), leaf.depth)
                     } else {
                         let mut cur = Some(leaf.head_id);
-                        let mut guard = 0usize;
-                        let mut found = (None, 0i64);
-                        while let Some(nid) = cur {
-                            if guard > parent_map.len() + 1 {
-                                break;
-                            }
-                            guard += 1;
-                            if let Some(&d) = active_ancestors.get(&nid) {
-                                found = (Some(nid), d);
-                                break;
-                            }
-                            cur = parent_map.get(&nid).and_then(|(p, _)| *p);
+                        let mut found = (None, 0);
+                        while let Some(id) = cur {
+                            if let Some(&ancestor) = nearest.get(&id) { found = ancestor; break; }
+                            nearest.insert(id, (None, 0));
+                            path.push(id);
+                            cur = parent_map.get(&id).and_then(|(parent, _)| *parent);
                         }
+                        for id in path.drain(..) { nearest.insert(id, found); }
                         found
                     };
                     BranchDiag {
@@ -984,7 +1003,7 @@ async fn session_diagnostics(
                     by_kind,
                     skipped_reasoning,
                     top_items,
-                    cache_breaks,
+                    cache_breaks: cache_breaks.into(),
                 },
                 dag: SessionDagDiag {
                     pruned_roots_count,

@@ -588,12 +588,13 @@ pub fn check_call_input(
     protocol: crate::model::Protocol,
     modalities: &Value,
     end: i64,
+    head: Option<crate::id::ContextNodeId>,
 ) -> Result<()> {
     let modalities_key = modalities.to_string();
     let prefix = tx
         .validation_cache
         .get_prefix(sid, model, protocol, &modalities_key, end);
-    check_session_after(tx, sid, protocol, modalities, prefix)?;
+    check_session_after(tx, sid, protocol, modalities, prefix, head)?;
     tx.validation_cache
         .record(sid, model, protocol, modalities_key, end);
     Ok(())
@@ -605,7 +606,12 @@ pub fn check_session(
     protocol: crate::model::Protocol,
     modalities: &Value,
 ) -> Result<()> {
-    check_session_after(conn, sid, protocol, modalities, 0)
+    let active_head: Option<crate::id::ContextNodeId> = conn
+        .prepare_cached("SELECT active_head FROM sessions WHERE id=? AND deleted=0")?
+        .query_row([sid], |r| r.get(0))
+        .optional()?
+        .flatten();
+    check_session_after(conn, sid, protocol, modalities, 0, active_head)
 }
 
 fn check_session_after(
@@ -614,12 +620,8 @@ fn check_session_after(
     protocol: crate::model::Protocol,
     modalities: &Value,
     position: i64,
+    active_head: Option<crate::id::ContextNodeId>,
 ) -> Result<()> {
-    let active_head: Option<crate::id::ContextNodeId> = conn
-        .prepare_cached("SELECT active_head FROM sessions WHERE id=? AND deleted=0")?
-        .query_row([sid], |r| r.get(0))
-        .optional()?
-        .flatten();
     // Match context order first, then the tool results publish_tools will append for the
     // active branch, and finally the unwithdrawn queue take_pending will append by id.
     let queries = [

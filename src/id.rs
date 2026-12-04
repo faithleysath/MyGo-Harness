@@ -258,12 +258,10 @@ impl<K: Prefix> Id<K> {
     }
 
     pub fn timestamp_ms(&self) -> i64 {
-        let Some(raw) = decode_base32(&self.bytes[4..]) else {
-            return 0;
-        };
-        let mut ts_bytes = [0u8; 8];
-        ts_bytes[2..8].copy_from_slice(&raw[0..6]);
-        i64::try_from(u64::from_be_bytes(ts_bytes)).unwrap_or(i64::MAX)
+        // The first ten validated digits contain two padding bits and the 48-bit timestamp.
+        self.bytes[4..14]
+            .iter()
+            .fold(0, |ms, &b| (ms << 5) | i64::from(DECODE[b as usize]))
     }
 
     pub fn suffix(&self) -> &str {

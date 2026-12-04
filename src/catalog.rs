@@ -181,23 +181,39 @@ async fn restore_model(State(app): State<App>, Path(id): Path<ModelId>) -> Resul
     set_archived(app, "llm_models", id, false).await
 }
 
+pub(crate) fn capability_columns(
+    row: &rusqlite::Row<'_>,
+    i: usize,
+) -> rusqlite::Result<(bool, Value, Value, Value)> {
+    Ok((
+        row.get(i)?,
+        row.get(i + 1)?,
+        row.get(i + 2)?,
+        row.get(i + 3)?,
+    ))
+}
+
 pub fn available_capabilities(
     conn: &Connection,
     id: ModelId,
 ) -> Result<(Value, Value, Value, Protocol)> {
-    let (available, modalities, efforts, cache_ttls, protocol) = conn
+    let ((available, modalities, efforts, cache_ttls), protocol) = conn
         .prepare_cached(
             "SELECT available,input_modalities,reasoning_efforts,cache_ttls,protocol FROM model_catalog WHERE id=?",
         )?
-        .query_row([id], |r| {
-            Ok((
-                r.get::<_, bool>(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-            ))
-        })?;
+        .query_row([id], |r| Ok((capability_columns(r, 0)?, r.get(4)?)))?;
+    check_capabilities(id, available, &modalities, &efforts, &cache_ttls, protocol)?;
+    Ok((modalities, efforts, cache_ttls, protocol))
+}
+
+pub(crate) fn check_capabilities(
+    id: ModelId,
+    available: bool,
+    modalities: &Value,
+    efforts: &Value,
+    cache_ttls: &Value,
+    protocol: Protocol,
+) -> Result<()> {
     if !available {
         return Err(Error::conflict(format!(
             "model {id} or its provider is archived; select another model"
@@ -206,13 +222,13 @@ pub fn available_capabilities(
     // Independent catalog edits can converge to an incompatible provider/model pair.
     if let Some(reason) = unsupported_capability(
         protocol,
-        options(&modalities),
-        options(&efforts),
-        options(&cache_ttls),
+        options(modalities),
+        options(efforts),
+        options(cache_ttls),
     ) {
         return Err(Error::conflict(format!("model {id}: {reason}")));
     }
-    Ok((modalities, efforts, cache_ttls, protocol))
+    Ok(())
 }
 
 fn options(value: &Value) -> impl Iterator<Item = &str> {

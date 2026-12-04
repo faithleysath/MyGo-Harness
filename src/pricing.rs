@@ -1,4 +1,8 @@
-use std::collections::HashSet;
+use std::{
+    cell::RefCell,
+    collections::{HashSet, VecDeque},
+    rc::Rc,
+};
 
 use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -273,15 +277,63 @@ pub struct PricingSnapshot<'a> {
     matched_tier_index: Option<usize>,
 }
 
-pub fn snapshot(pricing: &Value, at_ms: i64) -> Option<Value> {
-    let book = PriceBook::parse(pricing).ok()?;
-    let at = DateTime::from_timestamp_millis(at_ms)?;
-    let (_, version) = book
+pub(crate) struct CompiledBook {
+    book: PriceBook,
+    starts: Vec<(DateTime<Utc>, usize)>,
+}
+
+pub(crate) fn compiled_book(
+    row: &rusqlite::Row<'_>,
+    col: usize,
+) -> rusqlite::Result<Option<Rc<CompiledBook>>> {
+    use rusqlite::types::ValueRef;
+    thread_local! {
+        static BOOKS: RefCell<VecDeque<(Box<[u8]>, Rc<CompiledBook>)>> = const { RefCell::new(VecDeque::new()) };
+    }
+    let raw = match row.get_ref(col)? {
+        ValueRef::Null => return Ok(None),
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes,
+        _ => &[][..],
+    };
+    let cacheable = !raw.is_empty() && raw.len() <= 128 * 1024;
+    if cacheable
+        && let Some(book) = BOOKS.with_borrow(|cache| {
+            cache
+                .iter()
+                .find(|(key, _)| key.as_ref() == raw)
+                .map(|(_, book)| Rc::clone(book))
+        })
+    {
+        return Ok(Some(book));
+    }
+    let Ok(book) = PriceBook::parse(&row.get(col)?) else {
+        return Ok(None);
+    };
+    let mut starts: Vec<_> = book
         .versions
         .iter()
-        .filter_map(|v| Some((effective_from(&v.effective_from)?, v)))
-        .filter(|(start, _)| *start <= at)
-        .max_by_key(|(start, _)| *start)?;
+        .enumerate()
+        .filter_map(|(i, v)| Some((effective_from(&v.effective_from)?, i)))
+        .collect();
+    starts.sort_unstable(); // For equal starts, the last original version wins.
+    let compiled = Rc::new(CompiledBook { book, starts });
+    if cacheable {
+        BOOKS.with_borrow_mut(|cache| {
+            if cache.len() == 8 {
+                cache.pop_front();
+            }
+            cache.push_back((raw.into(), Rc::clone(&compiled)));
+        });
+    }
+    Ok(Some(compiled))
+}
+
+pub(crate) fn snapshot(compiled: &CompiledBook, at_ms: i64) -> Option<Value> {
+    let at = DateTime::from_timestamp_millis(at_ms)?;
+    let end = compiled.starts.partition_point(|(start, _)| *start <= at);
+    let (_, index) = compiled.starts[..end].last()?;
+    let book = &compiled.book;
+    let version = &book.versions[*index];
     let weekday = at.weekday().number_from_monday() as u8;
     let minute = (at.hour() * 60 + at.minute()) as u16;
     let mut period_index = None;

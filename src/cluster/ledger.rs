@@ -724,6 +724,15 @@ pub fn list_watched_sessions(conn: &Connection) -> Result<Vec<SessionId>> {
     Ok(rows)
 }
 
+pub(crate) fn branch_head_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BranchHead> {
+    Ok(BranchHead {
+        head_id: r.get(0)?,
+        depth: r.get(1)?,
+        last_item_id: r.get(2)?,
+        origin_node_id: r.get(3)?,
+    })
+}
+
 pub fn list_session_leaves(conn: &Connection, sid: SessionId) -> Result<Vec<BranchHead>> {
     let mut stmt = conn.prepare_cached(
         "SELECT head_id, depth, last_item_id, origin_node_id
@@ -732,14 +741,7 @@ pub fn list_session_leaves(conn: &Connection, sid: SessionId) -> Result<Vec<Bran
          ORDER BY depth DESC, head_id DESC",
     )?;
     let rows = stmt
-        .query_map([sid], |r| {
-            Ok(BranchHead {
-                head_id: r.get(0)?,
-                depth: r.get(1)?,
-                last_item_id: r.get(2)?,
-                origin_node_id: r.get(3)?,
-            })
-        })?
+        .query_map([sid], branch_head_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }

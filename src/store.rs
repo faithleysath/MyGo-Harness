@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::OpenOptions,
     ops::Deref,
     path::{Path, PathBuf},
@@ -282,9 +282,14 @@ pub struct Store {
     pub pending_wakes: HashSet<SessionId>,
     pub active: HashMap<SessionId, Control>,
     pub tasks: HashMap<ItemId, crate::codemode::Task>,
+    pub pending_message_cache: crate::codemode::ledger::PendingMessageCache,
     pub task_counts: HashMap<SessionId, usize>,
     pub mcp: crate::mcp::Connections,
-    pub wake_sequences: HashMap<SessionId, watch::Sender<u64>>,
+    pub wake_sequences: BTreeMap<SessionId, watch::Sender<u64>>,
+    wake_cleanup_after: Option<SessionId>,
+    pub has_octet_length: bool,
+    pub diagnostic_json_proof: Option<(SessionId, u64)>,
+    pub runtime_counts: Option<(u64, i64, crate::observability::LogicalCounts)>,
     pub session_run_gen: HashMap<SessionId, u64>,
     pub session_reset_gen: HashMap<SessionId, u64>,
     pub streams: Hub,
@@ -308,6 +313,10 @@ impl Db {
         }
         options.open(path)?;
         let mut conn = Connection::open(path)?;
+        conn.set_prepared_statement_cache_capacity(64);
+        let has_octet_length = conn
+            .query_row("SELECT octet_length('')", [], |r| r.get::<_, i64>(0))
+            .is_ok();
         conn.execute_batch("PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")?;
         let tx = conn.transaction()?;
         let initialized: bool = tx.query_row(
@@ -337,6 +346,7 @@ impl Db {
             |r| r.get(0),
         )?;
         presence.set_has_null_attachments(has_null_att);
+        let pending_message_cache = crate::codemode::ledger::PendingMessageCache::open(&tx)?;
         let mut startup_staged = StagedSignals::default();
         let mut validation_cache = ValidationCache::default();
         {
@@ -347,12 +357,19 @@ impl Db {
                 staged: &mut startup_staged,
                 validation_cache: &mut validation_cache,
             };
+            let probe = "SELECT id FROM llm_calls INDEXED BY calls_in_flight
+                         WHERE status='in_flight' AND origin_node_id=?1 LIMIT 2";
             let call_ids = {
-                let mut stmt = db_tx.prepare(
-                    "SELECT id FROM llm_calls WHERE status='in_flight' AND origin_node_id=?1",
-                )?;
-                stmt.query_map([&local_node_id], |r| r.get::<_, CallId>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
+                let mut stmt = db_tx.prepare(probe)?;
+                let mut rows = stmt.query([&local_node_id])?;
+                let first = rows.next()?.map(|r| r.get::<_, CallId>(0));
+                // Defer conversion errors until the probe has established the scan order.
+                if rows.next()?.is_some() {
+                    db_tx.prepare("SELECT id FROM llm_calls WHERE status='in_flight' AND origin_node_id=?1")?
+                        .query_map([&local_node_id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?
+                } else {
+                    first.transpose()?.into_iter().collect()
+                }
             };
             for cid in call_ids {
                 let seq = next_origin_seq(&db_tx, CALLS_SCOPE, &local_node_id)?;
@@ -399,9 +416,14 @@ impl Db {
                     pending_wakes: HashSet::new(),
                     active: HashMap::new(),
                     tasks: HashMap::new(),
+                    pending_message_cache,
                     task_counts: HashMap::new(),
                     mcp: Default::default(),
-                    wake_sequences: HashMap::new(),
+                    wake_sequences: BTreeMap::new(),
+                    wake_cleanup_after: None,
+                    has_octet_length,
+                    diagnostic_json_proof: None,
+                    runtime_counts: None,
                     session_run_gen: HashMap::new(),
                     session_reset_gen: HashMap::new(),
                     streams,
@@ -584,7 +606,7 @@ impl Db {
 }
 
 impl Enqueue {
-    fn insert(&self, tx: &mut DbTx<'_>) -> Result<Enqueued> {
+    fn insert(self, tx: &mut DbTx<'_>) -> Result<Enqueued> {
         if let Some(key) = &self.key {
             let mut lookup = tx.prepare_cached(
                 "SELECT id,json_extract(payload,'$.content') FROM items
@@ -611,7 +633,8 @@ impl Enqueue {
         crate::media::validate_message(tx, &self.content, protocol, &modalities)?;
         let id = ItemId::new()?;
         let seq = next_origin_seq(tx, &session_scope(self.sid), tx.node_id)?;
-        let payload = json!({"content": self.content, "role": "user"});
+        let mut payload = json!({"role": "user"});
+        payload["content"] = self.content;
         tx.prepare_cached(
             "INSERT INTO items(id,session_id,kind,payload,idempotency_key,origin_node_id,origin_seq)
              VALUES(?1,?2,'user_message',?3,?4,?5,?6)",
@@ -758,6 +781,7 @@ impl Store {
     }
 
     fn commit_batch(&mut self, batch: &mut Vec<Write>) {
+        let singleton = batch.len() == 1;
         let starting = batch[0].start_session.is_some();
         let mut replies = Vec::with_capacity(batch.len());
         let mut pending = batch.drain(..);
@@ -790,12 +814,32 @@ impl Store {
                         continue;
                     }
                 }
-                // A failed multi-statement operation must not leave part of its reply in the DB.
-                let mut write_staged = StagedSignals::default();
-                let savepoint = tx.savepoint();
                 let active = write
                     .start_session
                     .is_some_and(|id| active_map.contains_key(&id));
+                // With one job the outer transaction is already its rollback boundary.
+                if singleton {
+                    let (ok, reply) = (write.apply)(
+                        Ok(&mut DbTx {
+                            conn: &tx,
+                            node_id: local_node_id,
+                            hlc,
+                            staged: &mut batch_staged,
+                            validation_cache,
+                        }),
+                        active,
+                    );
+                    replies.push(reply);
+                    if !ok {
+                        batch_staged.clear();
+                        validation_cache.clear();
+                        return Ok(tx.rollback()?);
+                    }
+                    break;
+                }
+                // A failed multi-statement operation must not leave part of its reply in the DB.
+                let mut write_staged = StagedSignals::default();
+                let savepoint = tx.savepoint();
                 let (ok, reply) = match &savepoint {
                     Ok(sp) => {
                         let mut db_tx = DbTx {
@@ -835,7 +879,8 @@ impl Store {
     }
 
     pub fn wake_waiters(&mut self, sid: SessionId) {
-        if let std::collections::hash_map::Entry::Occupied(entry) = self.wake_sequences.entry(sid) {
+        if let std::collections::btree_map::Entry::Occupied(entry) = self.wake_sequences.entry(sid)
+        {
             if entry.get().receiver_count() > 0 {
                 entry.get().send_modify(|sequence| *sequence += 1);
             } else {
@@ -850,7 +895,19 @@ impl Store {
             rx.borrow_and_update();
             return rx;
         }
-        self.wake_sequences.retain(|_, s| s.receiver_count() > 0);
+        // Advance a bounded sweep even when many unrelated sessions have live waiters.
+        use std::ops::Bound::{Excluded, Unbounded};
+        for _ in 0..4 {
+            let from = self.wake_cleanup_after.map_or(Unbounded, Excluded);
+            let Some((&id, sender)) = self.wake_sequences.range((from, Unbounded)).next() else {
+                self.wake_cleanup_after = None;
+                break;
+            };
+            self.wake_cleanup_after = Some(id);
+            if sender.receiver_count() == 0 {
+                self.wake_sequences.remove(&id);
+            }
+        }
         let (tx, mut rx) = watch::channel(0);
         rx.borrow_and_update();
         self.wake_sequences.insert(sid, tx);
@@ -915,6 +972,14 @@ impl Store {
     }
 
     pub fn session_view(&self, mut s: Session) -> Session {
+        if let Ok(branches) = list_session_leaves(&self.conn, s.id) {
+            s.branches = branches;
+        }
+        self.session_presence(&mut s);
+        s
+    }
+
+    fn session_presence(&self, s: &mut Session) {
         if self.is_local_busy(s.id) {
             s.runner_node_id = Some(self.local_node_id.clone());
         } else if self.presence.known_peer_count() > 0
@@ -934,10 +999,6 @@ impl Store {
         } else {
             s.runner_node_id = None;
         }
-        if let Ok(branches) = list_session_leaves(&self.conn, s.id) {
-            s.branches = branches;
-        }
-        s
     }
 
     pub fn refresh_local_presence(&self, sid: SessionId) {
@@ -1075,14 +1136,78 @@ fn history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryItem> {
     })
 }
 
-pub const SESSION_SELECT: &str = "SELECT id,title,created_at,updated_at,coalesce(local_status,status),reasoning_effort,
+macro_rules! session_sql {
+    ($($suffix:literal),+) => { concat!("SELECT id,title,created_at,updated_at,coalesce(local_status,status),reasoning_effort,
                 CASE WHEN local_status IS NOT NULL THEN local_error ELSE last_error END,
-                model_id,active_head,cache_ttl
-         FROM sessions";
+                model_id,active_head,cache_ttl FROM sessions ", $($suffix),+) };
+}
 
 pub fn session(conn: &Connection, sid: SessionId) -> Result<Session> {
-    let mut stmt = conn.prepare_cached(&format!("{SESSION_SELECT} WHERE id=? AND deleted=0"))?;
-    Ok(stmt.query_row([sid], session_row)?)
+    Ok(conn
+        .prepare_cached(session_sql!("WHERE id=? AND deleted=0"))?
+        .query_row([sid], session_row)?)
+}
+
+impl Store {
+    pub fn session_page(
+        &self,
+        after: &str,
+        limit: i64,
+        watched: Option<bool>,
+    ) -> Result<Vec<Session>> {
+        macro_rules! page {
+            ($watch:literal) => {
+                session_sql!("WHERE deleted=0 AND id>? ", $watch, " ORDER BY id LIMIT ?")
+            };
+        }
+        let sql = match watched {
+            Some(true) => {
+                page!("AND EXISTS(SELECT 1 FROM watched_sessions w WHERE w.session_id=sessions.id)")
+            }
+            Some(false) => page!(
+                "AND NOT EXISTS(SELECT 1 FROM watched_sessions w WHERE w.session_id=sessions.id)"
+            ),
+            None => page!(""),
+        };
+        let mut sessions = self
+            .conn
+            .prepare_cached(sql)?
+            .query_map((after, limit), session_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if sessions.is_empty() {
+            return Ok(sessions);
+        }
+        let ids: Vec<_> = sessions.iter().map(|s| s.id).collect();
+        let mut load = || -> rusqlite::Result<()> {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT head_id,depth,last_item_id,origin_node_id,session_id FROM session_leaves
+                 WHERE session_id IN (SELECT value FROM json_each(?1)) ORDER BY session_id,depth DESC,head_id DESC",
+            )?;
+            let mut leaves = stmt.query([json!(ids)])?;
+            let mut page = sessions.iter_mut().peekable();
+            while let Some(row) = leaves.next()? {
+                let sid: SessionId = row.get(4)?;
+                while page.peek().is_some_and(|s| s.id < sid) {
+                    page.next();
+                }
+                if let Some(s) = page.peek_mut()
+                    && s.id == sid
+                {
+                    s.branches
+                        .push(crate::cluster::ledger::branch_head_row(row)?);
+                }
+            }
+            Ok(())
+        };
+        let loaded = load().is_ok();
+        for s in &mut sessions {
+            if !loaded {
+                s.branches = list_session_leaves(&self.conn, s.id).unwrap_or_default();
+            }
+            self.session_presence(s);
+        }
+        Ok(sessions)
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1260,7 +1385,6 @@ pub fn publish_tools(
 ) -> Result<(Vec<ItemId>, Option<ContextNodeId>)> {
     let mut recovered = Vec::new();
     let mut to_append = Vec::new();
-    let mut after: Option<ItemId> = None;
     let cur_head: Option<ContextNodeId> = match expected_head {
         Some(h) => {
             let actual: Option<ContextNodeId> = tx
@@ -1275,80 +1399,64 @@ pub fn publish_tools(
             .prepare_cached("SELECT active_head FROM sessions WHERE id=? AND deleted=0")?
             .query_row([sid], |r| r.get(0))?,
     };
-    let next_row = |conn: &Connection, after: Option<ItemId>| -> Result<Option<(ItemId, String, Option<ItemId>)>> {
-        let after_str = after.as_ref().map_or("", ItemId::as_str);
-        if let Some(cid) = filter_call_id {
-            let mut stmt = conn.prepare_cached(
-                "SELECT c.id, json_extract(c.payload,'$.call_id'),
-                        (SELECT r.id FROM items r WHERE r.session_id=c.session_id AND r.kind='function_call_output' AND r.target_id=c.id ORDER BY r.id LIMIT 1)
-                 FROM items c
-                 WHERE c.session_id=?1 AND c.kind='function_call' AND c.id>?2 AND c.llm_call_id=?3
-                   AND NOT EXISTS(SELECT 1 FROM context_nodes n WHERE n.session_id=?1 AND n.item_id=c.id)
-                 ORDER BY c.id LIMIT 1",
-            )?;
-            Ok(stmt
-                .query_row(params![sid, after_str, cid], |r| {
-                    Ok((
-                        r.get::<_, ItemId>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<ItemId>>(2)?,
-                    ))
-                })
-                .optional()?)
-        } else {
-            let mut stmt = conn.prepare_cached(
-                "SELECT c.id, json_extract(c.payload,'$.call_id'),
-                        (SELECT r.id FROM items r WHERE r.session_id=c.session_id AND r.kind='function_call_output' AND r.target_id=c.id ORDER BY r.id LIMIT 1)
-                 FROM items c
-                 WHERE c.session_id=?1 AND c.kind='function_call' AND c.id>?2
-                   AND NOT EXISTS(SELECT 1 FROM context_nodes n WHERE n.session_id=?1 AND n.item_id=c.id)
-                   AND EXISTS(
-                     SELECT 1 FROM llm_calls lc
-                     WHERE lc.id = c.llm_call_id
-                       AND (
-                         lc.input_head IS ?3
-                         OR (?3 IS NOT NULL AND EXISTS(
-                             SELECT 1 FROM active_context ac
-                             JOIN items ai ON ai.id = ac.item_id
-                             WHERE ac.session_id = ?1 AND ac.node_id = ?3 AND ai.llm_call_id = lc.id
-                         ))
-                       )
-                   )
-                 ORDER BY c.id LIMIT 1",
-            )?;
-            Ok(stmt
-                .query_row(params![sid, after_str, cur_head], |r| {
-                    Ok((
-                        r.get::<_, ItemId>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<ItemId>>(2)?,
-                    ))
-                })
-                .optional()?)
-        }
+    let sql = if filter_call_id.is_some() {
+        "SELECT c.id, json_extract(c.payload,'$.call_id'),
+                (SELECT r.id FROM items r INDEXED BY items_by_target
+                 WHERE r.session_id=c.session_id AND r.kind='function_call_output' AND r.target_id=c.id
+                 ORDER BY r.id LIMIT 1)
+         FROM items c INDEXED BY items_by_llm_call
+         WHERE c.session_id=?1 AND c.kind='function_call' AND c.llm_call_id=?2
+           AND NOT EXISTS(SELECT 1 FROM context_nodes n WHERE n.session_id=?1 AND n.item_id=c.id)
+         ORDER BY c.id"
+    } else {
+        "SELECT c.id, json_extract(c.payload,'$.call_id'),
+                (SELECT r.id FROM items r INDEXED BY items_by_target
+                 WHERE r.session_id=c.session_id AND r.kind='function_call_output' AND r.target_id=c.id
+                 ORDER BY r.id LIMIT 1)
+         FROM items c
+         WHERE c.session_id=?1 AND c.kind='function_call'
+           AND NOT EXISTS(SELECT 1 FROM context_nodes n WHERE n.session_id=?1 AND n.item_id=c.id)
+           AND EXISTS(SELECT 1 FROM llm_calls lc WHERE lc.id=c.llm_call_id
+                      AND (lc.input_head IS ?2 OR (?2 IS NOT NULL AND EXISTS(
+                          SELECT 1 FROM active_context ac JOIN items ai ON ai.id=ac.item_id
+                          WHERE ac.session_id=?1 AND ac.node_id=?2 AND ai.llm_call_id=lc.id))))
+         ORDER BY c.id"
     };
-    let mut calls = Vec::new();
+    let key = filter_call_id
+        .as_ref()
+        .map(CallId::as_str)
+        .or_else(|| cur_head.as_ref().map(ContextNodeId::as_str));
     let mut results = Vec::new();
-    while let Some((id, call, output)) = next_row(tx.conn, after)? {
-        after = Some(id);
-        let result = match output {
-            Some(id) => id,
-            None if recovering => {
-                let payload = json!({"type":"function_call_output","call_id":call,"output":"Execution interrupted; result unknown."});
-                let result_id = add_item(tx, sid, "function_call_output", &payload, Some(id), None)?;
-                recovered.push(result_id);
-                result_id
-            }
-            None => return Err(Error::internal("missing tool result")),
-        };
-        calls.push(id);
-        results.push(result);
+    {
+        let mut stmt = tx.prepare_cached(sql)?;
+        let mut rows = stmt.query((sid, key))?;
+        while let Some(row) = rows.next()? {
+            let id = row.get::<_, ItemId>(0)?;
+            let call = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
+            let result = match row.get::<_, Option<ItemId>>(2)? {
+                Some(result) => Ok(result),
+                None if recovering => Err((id, call.to_owned())),
+                None => return Err(Error::internal("missing tool result")),
+            };
+            to_append.push(id);
+            results.push(result);
+        }
     }
-    if calls.is_empty() {
+    if to_append.is_empty() {
         return Ok((recovered, cur_head));
     }
-    to_append.extend(calls);
-    to_append.extend(results);
+    for result in results {
+        let id = match result {
+            Ok(id) => id,
+            Err((tool, call)) => {
+                let payload = json!({"type":"function_call_output","call_id":call,"output":"Execution interrupted; result unknown."});
+                let id = add_item(tx, sid, "function_call_output", &payload, Some(tool), None)?;
+                recovered.push(id);
+                id
+            }
+        };
+        to_append.push(id);
+    }
     let created = append_context_items_at(tx, sid, &to_append, expected_head, None)?;
     Ok((recovered, created.last().copied().or(cur_head)))
 }
@@ -1411,8 +1519,15 @@ fn migrate_schema(conn: &Connection, version: i64) -> Result<()> {
     }
     Ok(())
 }
-const HISTORY_BRANCH_FILTER: &str = " AND (EXISTS(SELECT 1 FROM active_context ac WHERE ac.session_id=items.session_id AND ac.item_id=items.id) \
-      OR NOT EXISTS(SELECT 1 FROM context_nodes cn WHERE cn.session_id=items.session_id AND cn.item_id=items.id))";
+macro_rules! history_ids_sql {
+    ($branch:expr, $key:literal, $order:literal) => {{
+        const BASE: &str = concat!("SELECT id FROM items WHERE session_id=?1", $key, $order);
+        const BRANCH: &str = concat!("SELECT id FROM items WHERE session_id=?1", $key,
+            " AND (EXISTS(SELECT 1 FROM active_context ac WHERE ac.session_id=items.session_id AND ac.item_id=items.id)
+               OR NOT EXISTS(SELECT 1 FROM context_nodes cn WHERE cn.session_id=items.session_id AND cn.item_id=items.id))", $order);
+        if $branch { BRANCH } else { BASE }
+    }};
+}
 
 fn has_inactive_branch(conn: &Connection, sid: SessionId) -> Result<bool> {
     Ok(conn
@@ -1437,35 +1552,30 @@ pub fn history_snapshot(
     tail: bool,
     limit: i64,
 ) -> Result<Vec<ItemId>> {
-    let extra = if has_inactive_branch(conn, sid)? {
-        HISTORY_BRANCH_FILTER
-    } else {
-        ""
-    };
+    let branch = has_inactive_branch(conn, sid)?;
     let mut ids: Vec<ItemId> = if tail {
-        let sql = format!(
-            "SELECT id FROM items WHERE session_id=?1{extra} ORDER BY id DESC LIMIT ?2"
-        );
-        conn.prepare_cached(&sql)?
+        conn.prepare_cached(history_ids_sql!(branch, "", " ORDER BY id DESC LIMIT ?2"))?
             .query_map((sid, limit), |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?
     } else if let Some(before) = before {
-        let sql = format!(
-            "SELECT id FROM items WHERE session_id=?1 AND id<?2{extra} ORDER BY id DESC LIMIT ?3"
-        );
-        conn.prepare_cached(&sql)?
-            .query_map((sid, before, limit), |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?
+        conn.prepare_cached(history_ids_sql!(
+            branch,
+            " AND id<?2",
+            " ORDER BY id DESC LIMIT ?3"
+        ))?
+        .query_map((sid, before, limit), |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?
     } else {
-        let sql = format!(
-            "SELECT id FROM items WHERE session_id=?1 AND id>?2{extra} ORDER BY id ASC LIMIT ?3"
-        );
-        conn.prepare_cached(&sql)?
-            .query_map(
-                params![sid, after.as_ref().map_or("", ItemId::as_str), limit],
-                |r| r.get(0),
-            )?
-            .collect::<rusqlite::Result<_>>()?
+        conn.prepare_cached(history_ids_sql!(
+            branch,
+            " AND id>?2",
+            " ORDER BY id ASC LIMIT ?3"
+        ))?
+        .query_map(
+            params![sid, after.as_ref().map_or("", ItemId::as_str), limit],
+            |r| r.get(0),
+        )?
+        .collect::<rusqlite::Result<_>>()?
     };
     if tail || before.is_some() {
         ids.reverse();
@@ -1506,126 +1616,113 @@ pub fn context_snapshot(
     Ok(rows)
 }
 
-fn fill_json_chunk<T>(
+struct JsonChunk {
+    bytes: Vec<u8>,
+    next: usize,
+    // A row already encoded for the following chunk, including its leading comma.
+    overflow: Option<(u64, Vec<u8>)>,
+}
+
+fn fill_json_chunk<T, P: rusqlite::Params>(
+    conn: &Connection,
     items: &[T],
     offset: usize,
-    mut bytes: Vec<u8>,
-    mut comma: bool,
-    mut read_row: impl FnMut(&T) -> Result<String>,
-) -> Result<(Vec<u8>, usize)> {
+    overflow: Option<(u64, Vec<u8>)>,
+    sql: &str,
+    bind: impl Fn(&T) -> P,
+) -> Result<JsonChunk> {
     let mut next = offset;
-    for item in &items[offset..] {
-        let raw_str = read_row(item)?;
-        let raw = raw_str.as_bytes();
-        if next > offset && bytes.len() + raw.len() + 1 > BATCH_BYTES {
-            break;
-        }
-        if comma {
-            bytes.push(b',');
-        }
-        bytes.extend_from_slice(raw);
-        comma = true;
+    let mut bytes = if let Some((rev, row)) = overflow
+        && rev == conn.total_changes()
+    {
         next += 1;
-        if bytes.len() >= BATCH_BYTES {
+        row
+    } else if offset == 0 {
+        vec![b'[']
+    } else {
+        Vec::new()
+    };
+    let mut overflow = None;
+    let mut stmt = conn.prepare_cached(sql)?;
+    while next < items.len() && bytes.len() < BATCH_BYTES {
+        stmt.query_row(bind(&items[next]), |r| {
+            let raw = r.get_ref(0)?.as_str()?.as_bytes();
+            if next > offset && bytes.len() + 1 + raw.len() > BATCH_BYTES {
+                let mut row = Vec::with_capacity(1 + raw.len());
+                row.push(b',');
+                row.extend_from_slice(raw);
+                overflow = Some((conn.total_changes(), row));
+            } else {
+                if next != 0 {
+                    bytes.push(b',');
+                }
+                bytes.extend_from_slice(raw);
+                next += 1;
+            }
+            Ok(())
+        })
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Error::internal("missing row in saved history"),
+            other => other.into(),
+        })?;
+        if overflow.is_some() {
             break;
         }
     }
-    Ok((bytes, next))
+    Ok(JsonChunk {
+        bytes,
+        next,
+        overflow,
+    })
 }
 
-fn missing_history_row(e: rusqlite::Error) -> Error {
-    match e {
-        rusqlite::Error::QueryReturnedNoRows => Error::internal("missing row in saved history"),
-        other => other.into(),
-    }
-}
-
-async fn stream_json_rows<T: Send + Sync + 'static>(
+fn stream_json_rows<T: Send + Sync + 'static>(
+    conn: &Connection,
     db: Db,
     items: Vec<T>,
-    mut prefix: Vec<u8>,
-    suffix: &'static [u8],
-    chunk_fn: fn(&Connection, &[T], usize, Vec<u8>, bool) -> Result<(Vec<u8>, usize)>,
+    chunk_fn: fn(&Connection, &[T], usize, Option<(u64, Vec<u8>)>) -> Result<JsonChunk>,
 ) -> Result<Body> {
     let total = items.len();
     if total == 0 {
-        prefix.extend_from_slice(suffix);
-        return Ok(Body::from(prefix));
+        return Ok(Body::from("[]"));
+    }
+    let mut first = chunk_fn(conn, &items, 0, None)?;
+    if first.next == total {
+        first.bytes.push(b']');
+        return Ok(Body::from(first.bytes));
     }
     let items = Arc::new(items);
-    let first_items = items.clone();
-    let (mut bytes, mut next) = db
-        .call(move |s| chunk_fn(&s.conn, &first_items, 0, prefix, false))
-        .await?;
-    if next >= total {
-        bytes.extend_from_slice(suffix);
-        return Ok(Body::from(bytes));
-    }
     let stream = async_stream::stream! {
-        yield Ok::<Bytes, Error>(Bytes::from(bytes));
-        while next < total {
-            let batch_items = items.clone();
-            let res = db
-                .call(move |s| chunk_fn(&s.conn, &batch_items, next, Vec::new(), true))
-                .await;
-            match res {
-                Ok((mut chunk, next_idx)) => {
-                    next = next_idx;
-                    if next >= total {
-                        chunk.extend_from_slice(suffix);
-                    }
-                    yield Ok(Bytes::from(chunk));
-                }
-                Err(err) => {
-                    yield Err(err);
-                    break;
-                }
+        let mut chunk = first;
+        loop {
+            let done = chunk.next == total;
+            if done { chunk.bytes.push(b']'); }
+            yield Ok::<_, Error>(Bytes::from(chunk.bytes));
+            if done { break; }
+            let page = items.clone();
+            match db.call(move |s| chunk_fn(&s.conn, &page, chunk.next, chunk.overflow)).await {
+                Ok(next) => chunk = next,
+                Err(error) => { yield Err(error); break; }
             }
         }
     };
     Ok(Body::from_stream(stream))
 }
 
-fn history_chunk(
-    conn: &Connection,
-    items: &[ItemId],
-    offset: usize,
-    bytes: Vec<u8>,
-    comma: bool,
-) -> Result<(Vec<u8>, usize)> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT json_object('id',id,'kind',kind,'payload',json(payload),'target_id',target_id,'llm_call_id',llm_call_id,'created_at',?2,'origin_node_id',origin_node_id)
-         FROM items WHERE id=?1",
-    )?;
-    fill_json_chunk(items, offset, bytes, comma, |&id| {
-        stmt.query_row(params![id, id.timestamp_ms()], |r| r.get(0))
-            .map_err(missing_history_row)
+pub fn history_body(conn: &Connection, db: Db, items: Vec<ItemId>) -> Result<Body> {
+    stream_json_rows(conn, db, items, |conn, items, offset, overflow| {
+        fill_json_chunk(conn, items, offset, overflow,
+            "SELECT json_object('id',id,'kind',kind,'payload',json(payload),'target_id',target_id,'llm_call_id',llm_call_id,'created_at',?2,'origin_node_id',origin_node_id)
+             FROM items WHERE id=?1", |&id| (id, id.timestamp_ms()))
     })
 }
 
-fn context_chunk(
-    conn: &Connection,
-    items: &[(i64, ItemId)],
-    offset: usize,
-    bytes: Vec<u8>,
-    comma: bool,
-) -> Result<(Vec<u8>, usize)> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT json_object('position',?1,'item_id',id,'llm_call_id',llm_call_id,'created_at',?3,'origin_node_id',origin_node_id,'payload',json(payload))
-         FROM items WHERE id=?2",
-    )?;
-    fill_json_chunk(items, offset, bytes, comma, |&(pos, id)| {
-        stmt.query_row(params![pos, id, id.timestamp_ms()], |r| r.get(0))
-            .map_err(missing_history_row)
+pub fn context_body(conn: &Connection, db: Db, items: Vec<(i64, ItemId)>) -> Result<Body> {
+    stream_json_rows(conn, db, items, |conn, items, offset, overflow| {
+        fill_json_chunk(conn, items, offset, overflow,
+            "SELECT json_object('position',?1,'item_id',id,'llm_call_id',llm_call_id,'created_at',?3,'origin_node_id',origin_node_id,'payload',json(payload))
+             FROM items WHERE id=?2", |&(pos, id)| (pos, id, id.timestamp_ms()))
     })
-}
-
-pub async fn history_body(db: Db, items: Vec<ItemId>) -> Result<Body> {
-    stream_json_rows(db, items, vec![b'['], b"]", history_chunk).await
-}
-
-pub async fn context_body(db: Db, items: Vec<(i64, ItemId)>) -> Result<Body> {
-    stream_json_rows(db, items, vec![b'['], b"]", context_chunk).await
 }
 
 pub fn resolve_fork_target_node(
@@ -1992,12 +2089,11 @@ fn recent_tool_steps(conn: &Connection, sid: SessionId) -> Result<Vec<ToolStepSu
     struct RowItem {
         id: ItemId,
         kind: String,
-        payload: Value,
         target_id: Option<ItemId>,
         llm_call_id: Option<CallId>,
     }
     let mut stmt = conn.prepare_cached(
-        "SELECT i.id, i.kind, i.payload, i.target_id, i.llm_call_id
+        "SELECT i.id, i.kind, i.target_id, i.llm_call_id
          FROM active_context ac
          JOIN items i ON i.id = ac.item_id
          WHERE ac.session_id = ?1
@@ -2009,32 +2105,18 @@ fn recent_tool_steps(conn: &Connection, sid: SessionId) -> Result<Vec<ToolStepSu
             Ok(RowItem {
                 id: r.get(0)?,
                 kind: r.get(1)?,
-                payload: r.get(2)?,
-                target_id: r.get(3)?,
-                llm_call_id: r.get(4)?,
+                target_id: r.get(2)?,
+                llm_call_id: r.get(3)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.reverse();
 
-    let mut output_failed: HashMap<ItemId, bool> = HashMap::new();
-    let mut calls_with_tools: HashSet<CallId> = HashSet::new();
-    for row in &rows {
-        match row.kind.as_str() {
-            "function_call_output" => {
-                if let Some(target) = row.target_id {
-                    output_failed.insert(target, tool_output_is_failure(&row.payload["output"]));
-                }
-            }
-            "function_call" => {
-                if let Some(cid) = row.llm_call_id {
-                    calls_with_tools.insert(cid);
-                }
-            }
-            _ => {}
-        }
-    }
-
+    let calls_with_tools: HashSet<_> = rows
+        .iter()
+        .filter(|r| r.kind == "function_call")
+        .filter_map(|r| r.llm_call_id)
+        .collect();
     let mut start = 0usize;
     for (idx, row) in rows.iter().enumerate().rev() {
         match row.kind.as_str() {
@@ -2054,6 +2136,27 @@ fn recent_tool_steps(conn: &Connection, sid: SessionId) -> Result<Vec<ToolStepSu
         }
     }
 
+    let calls: HashSet<_> = rows[start..]
+        .iter()
+        .filter(|r| r.kind == "function_call")
+        .map(|r| r.id)
+        .collect();
+    if calls.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut payload_stmt = conn.prepare_cached("SELECT payload FROM items WHERE id=?")?;
+    let mut payload = |id: ItemId| payload_stmt.query_row([id], |r| r.get::<_, Value>(0));
+    let mut output_failed = HashMap::new();
+    // Outputs may precede the boundary in a replayed branch. The last one in the window wins.
+    for row in rows.iter().rev() {
+        if row.kind == "function_call_output"
+            && let Some(target) = row.target_id
+            && calls.contains(&target)
+            && let std::collections::hash_map::Entry::Vacant(entry) = output_failed.entry(target)
+        {
+            entry.insert(tool_output_is_failure(&payload(row.id)?["output"]));
+        }
+    }
     let mut raw_steps: Vec<Vec<(Option<String>, bool)>> = Vec::new();
     let mut in_call_run = false;
     let mut last_cid: Option<CallId> = None;
@@ -2068,8 +2171,9 @@ fn recent_tool_steps(conn: &Connection, sid: SessionId) -> Result<Vec<ToolStepSu
                 if !same_step || raw_steps.is_empty() {
                     raw_steps.push(Vec::new());
                 }
-                let name = row.payload["name"].as_str().unwrap_or_default();
-                let args = row.payload["arguments"].as_str().unwrap_or_default();
+                let call = payload(row.id)?;
+                let name = call["name"].as_str().unwrap_or_default();
+                let args = call["arguments"].as_str().unwrap_or_default();
                 let failed = output_failed.get(&row.id).copied().unwrap_or(false);
                 raw_steps
                     .last_mut()
@@ -2119,16 +2223,24 @@ pub fn loop_reminder_for_pending(
     let Some((llm_call_id, name, arguments)) = row else {
         return Ok(None);
     };
-    let this_failed = tool_output_is_failure(output);
     let pending_step = if let Some(cid) = llm_call_id {
+        let waiting: bool = conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM items c INDEXED BY items_by_llm_call
+             WHERE c.llm_call_id=?2 AND c.session_id=?1 AND c.kind='function_call' AND c.id!=?3
+               AND NOT EXISTS(SELECT 1 FROM items r INDEXED BY items_by_target
+                    WHERE r.kind='function_call_output' AND r.target_id=c.id AND r.session_id=c.session_id))",
+        )?.query_row((sid, cid, original), |r| r.get(0))?;
+        if waiting {
+            return Ok(None);
+        }
         let mut stmt = conn.prepare_cached(
             "SELECT c.id,
                     coalesce(json_extract(c.payload,'$.name'),''),
                     coalesce(json_extract(c.payload,'$.arguments'),''),
-                    (SELECT r.payload FROM items r
+                    (SELECT r.payload FROM items r INDEXED BY items_by_target
                      WHERE r.session_id=c.session_id AND r.kind='function_call_output' AND r.target_id=c.id
                      ORDER BY r.id LIMIT 1)
-             FROM items c
+             FROM items c INDEXED BY items_by_llm_call
              WHERE c.session_id=?1 AND c.llm_call_id=?2 AND c.kind='function_call'
              ORDER BY c.id",
         )?;
@@ -2145,7 +2257,10 @@ pub fn loop_reminder_for_pending(
         let mut calls = Vec::with_capacity(siblings.len());
         for (id, cname, cargs, existing_out) in siblings {
             if id == original {
-                calls.push((call_signature(&cname, &cargs), this_failed));
+                calls.push((
+                    call_signature(&cname, &cargs),
+                    tool_output_is_failure(output),
+                ));
             } else {
                 let Some(out_payload) = existing_out else {
                     // Another sibling tool in this step is still running; defer check to the last output.
@@ -2159,7 +2274,10 @@ pub fn loop_reminder_for_pending(
         }
         summarize_step(calls)
     } else {
-        summarize_step(vec![(call_signature(&name, &arguments), this_failed)])
+        summarize_step(vec![(
+            call_signature(&name, &arguments),
+            tool_output_is_failure(output),
+        )])
     };
     let Some(pending_step) = pending_step else {
         return Ok(None);

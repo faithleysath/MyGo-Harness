@@ -126,46 +126,60 @@ impl Connections {
     ) -> Result<Vec<ActiveMcpClientView>> {
         let now = Instant::now();
         let mut out = Vec::with_capacity(self.slots.len());
-        let mut srv_stmt = conn.prepare_cached(
-            "SELECT name, transport, config_json FROM mcp_servers WHERE id=?1 AND deleted=0",
+        let ids: BTreeSet<_> = self
+            .slots
+            .iter()
+            .filter(|(_, (slot, _))| slot.available())
+            .map(|(&(_, server), _)| server)
+            .collect();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let mut servers = HashMap::with_capacity(ids.len());
+        let mut stmt = conn.prepare_cached(
+            "SELECT s.id,s.name,s.transport,s.config_json,o.credentials,o.pending,o.rejected
+             FROM mcp_servers s LEFT JOIN mcp_oauth o ON o.server_id=s.id
+             WHERE s.id IN (SELECT value FROM json_each(?1)) AND s.deleted=0",
         )?;
-        let mut oauth_stmt = conn.prepare_cached(
-            "SELECT credentials, pending, rejected FROM mcp_oauth WHERE server_id=?1",
-        )?;
+        let mut rows = stmt.query([json!(ids)])?;
+        while let Some(r) = rows.next()? {
+            let server_id: McpServerId = r.get(0)?;
+            let (Ok(name), Ok(transport), Ok(config)) = (
+                r.get::<_, String>(1),
+                r.get::<_, String>(2),
+                r.get::<_, String>(3),
+            ) else {
+                continue;
+            };
+            let oauth = serde_json::from_str::<Value>(&config).is_ok_and(|v| !v["oauth"].is_null());
+            let (status, expires) = if oauth {
+                match (
+                    r.get::<_, Option<String>>(4),
+                    r.get::<_, Option<String>>(5),
+                    r.get::<_, bool>(6),
+                ) {
+                    (Ok(Some(creds)), Ok(_), Ok(false)) => (
+                        "authorized",
+                        serde_json::from_str::<Value>(&creds)
+                            .ok()
+                            .and_then(|v| v["expires_at"].as_i64()),
+                    ),
+                    (Ok(_), Ok(Some(_)), Ok(_)) => ("pending", None),
+                    _ => ("required", None),
+                }
+            } else {
+                ("disabled", None)
+            };
+            servers.insert(server_id, (name, transport, status, expires));
+        }
         for (&(sid, server_id), (slot, touched)) in &self.slots {
             if !slot.available() {
                 continue;
             }
-            let (name, transport, config_json): (String, String, String) = srv_stmt
-                .query_row([server_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .unwrap_or_else(|_| (server_id.as_str().to_owned(), "unknown".into(), "{}".into()));
-            let has_oauth = serde_json::from_str::<Value>(&config_json)
-                .ok()
-                .and_then(|v| v.get("oauth").cloned())
-                .is_some_and(|v| !v.is_null());
-            let (oauth_status, oauth_expires_at) = if !has_oauth {
-                ("disabled", None)
-            } else {
-                match oauth_stmt
-                    .query_row([server_id], |r| {
-                        Ok((
-                            r.get::<_, Option<String>>(0)?,
-                            r.get::<_, Option<String>>(1)?,
-                            r.get::<_, bool>(2)?,
-                        ))
-                    })
-                    .ok()
-                {
-                    Some((Some(creds), _, false)) => {
-                        let exp = serde_json::from_str::<Value>(&creds)
-                            .ok()
-                            .and_then(|v| v.get("expires_at").and_then(Value::as_i64));
-                        ("authorized", exp)
-                    }
-                    Some((_, Some(_), _)) => ("pending", None),
-                    _ => ("required", None),
-                }
-            };
+            let (name, transport, oauth_status, oauth_expires_at) = servers
+                .get(&server_id)
+                .cloned()
+                .unwrap_or_else(|| (server_id.to_string(), "unknown".into(), "disabled", None));
             let pid = slot.client.get().and_then(Client::stdio_pid);
             let connected = slot.client.get().is_some();
             let inflight_calls = Arc::strong_count(slot).saturating_sub(1);

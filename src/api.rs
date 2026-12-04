@@ -686,21 +686,8 @@ async fn list_sessions(
     check_limit(page.limit)?;
     app.db
         .call(move |s| {
-            let watch_clause = match page.watched {
-                Some(true) => " AND EXISTS(SELECT 1 FROM watched_sessions w WHERE w.session_id=sessions.id)",
-                Some(false) => " AND NOT EXISTS(SELECT 1 FROM watched_sessions w WHERE w.session_id=sessions.id)",
-                None => "",
-            };
-            let sql = format!(
-                "{} WHERE deleted=0 AND id>?{} ORDER BY id LIMIT ?",
-                store::SESSION_SELECT, watch_clause
-            );
-            let mut stmt = s.conn.prepare_cached(&sql)?;
             let after = page.after.as_ref().map_or("", SessionId::as_str);
-            let rows = stmt
-                .query_map((after, page.limit), store::session_row)?
-                .map(|r| r.map(|row| s.session_view(row)))
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let rows = s.session_page(after, page.limit, page.watched)?;
             Ok(Json(rows))
         })
         .await
@@ -790,8 +777,8 @@ macro_rules! messages_sql {
                             WHERE k.session_id=i.session_id AND k.idempotency_key=i.idempotency_key AND k.kind='user_message'
                           ) THEN 'included'
                           WHEN EXISTS(
-                            SELECT 1 FROM items k
-                            JOIN items w ON w.session_id=k.session_id AND w.kind='withdrawal' AND w.target_id=k.id
+                            SELECT 1 FROM items k INDEXED BY items_by_idempotency
+                            CROSS JOIN items w INDEXED BY items_by_target ON w.session_id=k.session_id AND w.kind='withdrawal' AND w.target_id=k.id
                             WHERE k.session_id=i.session_id AND k.idempotency_key=i.idempotency_key AND k.kind='user_message'
                           ) THEN 'withdrawn'
                           ELSE 'queued'
@@ -799,7 +786,7 @@ macro_rules! messages_sql {
                       ELSE
                         CASE
                           WHEN EXISTS(SELECT 1 FROM context_nodes c WHERE c.session_id=i.session_id AND c.item_id=i.id) THEN 'included'
-                          WHEN EXISTS(SELECT 1 FROM items w WHERE w.session_id=i.session_id AND w.kind='withdrawal' AND w.target_id=i.id) THEN 'withdrawn'
+                          WHEN EXISTS(SELECT 1 FROM items w INDEXED BY items_by_target WHERE w.session_id=i.session_id AND w.kind='withdrawal' AND w.target_id=i.id) THEN 'withdrawn'
                           ELSE 'queued'
                         END
                     END AS status
@@ -888,16 +875,14 @@ pub(crate) async fn withdraw_local(app: &App, sid: SessionId, mid: ItemId) -> Re
     app.db
         .write(
             move |conn| {
-                let idemp_key: Option<String> = conn.query_row(
+                let idemp_key: Option<String> = conn.prepare_cached(
                     "SELECT idempotency_key FROM items WHERE session_id=?1 AND id=?2 AND kind='user_message'",
-                    (sid, mid),
-                    |r| r.get(0),
-                )?;
+                )?.query_row((sid, mid), |r| r.get(0))?;
                 let (withdrawn, included) = match idemp_key.as_deref() {
-                    Some(key) => conn.query_row(
+                    Some(key) => conn.prepare_cached(
                         "SELECT EXISTS(
-                                SELECT 1 FROM items k
-                                JOIN items w ON w.session_id=k.session_id AND w.kind='withdrawal' AND w.target_id=k.id
+                                SELECT 1 FROM items k INDEXED BY items_by_idempotency
+                                CROSS JOIN items w INDEXED BY items_by_target ON w.session_id=k.session_id AND w.kind='withdrawal' AND w.target_id=k.id
                                 WHERE k.session_id=?1 AND k.idempotency_key=?2 AND k.kind='user_message'
                             ),
                             EXISTS(
@@ -905,15 +890,11 @@ pub(crate) async fn withdraw_local(app: &App, sid: SessionId, mid: ItemId) -> Re
                                 JOIN context_nodes c ON c.session_id=k.session_id AND c.item_id=k.id
                                 WHERE k.session_id=?1 AND k.idempotency_key=?2 AND k.kind='user_message'
                             )",
-                        (sid, key),
-                        |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
-                    )?,
-                    None => conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM items WHERE session_id=?1 AND kind='withdrawal' AND target_id=?2),
+                    )?.query_row((sid, key), |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)))?,
+                    None => conn.prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM items INDEXED BY items_by_target WHERE session_id=?1 AND kind='withdrawal' AND target_id=?2),
                                 EXISTS(SELECT 1 FROM context_nodes WHERE session_id=?1 AND item_id=?2)",
-                        (sid, mid),
-                        |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
-                    )?,
+                    )?.query_row((sid, mid), |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)))?,
                 };
                 if included {
                     return Err(Error::conflict("message already included"));
@@ -993,7 +974,8 @@ async fn history(
         app.cluster.ensure_session_watched(sid).await?;
     }
     let expected_view = page.view.clone();
-    let (items, view) = app
+    let db = app.db.clone();
+    let (body, view) = app
         .db
         .call(move |s| {
             session(&s.conn, sid)?;
@@ -1011,10 +993,9 @@ async fn history(
                 page.tail,
                 page.limit,
             )?;
-            Ok((items, view))
+            Ok((store::history_body(&s.conn, db, items)?, view))
         })
         .await?;
-    let body = store::history_body(app.db, items).await?;
     Ok(json_response(body, &view))
 }
 
@@ -1038,7 +1019,8 @@ async fn context(
         app.cluster.ensure_session_watched(sid).await?;
     }
     let expected_view = page.view.clone();
-    let (items, view) = app
+    let db = app.db.clone();
+    let (body, view) = app
         .db
         .call(move |s| {
             session(&s.conn, sid)?;
@@ -1056,10 +1038,9 @@ async fn context(
                 page.tail,
                 page.limit,
             )?;
-            Ok((items, view))
+            Ok((store::context_body(&s.conn, db, items)?, view))
         })
         .await?;
-    let body = store::context_body(app.db, items).await?;
     Ok(json_response(body, &view))
 }
 

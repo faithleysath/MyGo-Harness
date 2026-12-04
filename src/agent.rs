@@ -205,7 +205,16 @@ impl App {
                     // Validate active context + pending items against the model's protocol BEFORE
                     // moving pending messages into append-only active_context so unsupported MIME
                     // types never poison the active branch.
-                    crate::media::check_session(conn, sid, protocol, &modalities)?;
+                    let end = store::max_context_position(conn, sid)?;
+                    crate::media::check_call_input(
+                        conn,
+                        sid,
+                        model_id,
+                        protocol,
+                        &modalities,
+                        end,
+                        current.active_head,
+                    )?;
                     let recovered = if unfinished {
                         store::publish_tools(conn, sid, true, None, Some(current.active_head))?.0
                     } else {
