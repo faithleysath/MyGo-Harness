@@ -160,17 +160,27 @@ CREATE INDEX calls_by_started ON llm_calls(started_at, id);
 CREATE INDEX calls_in_flight ON llm_calls(id) WHERE status = 'in_flight';
 CREATE INDEX calls_by_input_head ON llm_calls(input_head) WHERE input_head IS NOT NULL;
 
+CREATE TABLE attachment_blobs (
+    content_hash BLOB PRIMARY KEY CHECK (length(content_hash) = 32),
+    byte_len INTEGER NOT NULL CHECK (byte_len > 0),
+    data BLOB NOT NULL CHECK (length(data) = byte_len)
+);
+
 CREATE TABLE attachments (
     id TEXT PRIMARY KEY,
     mime_type TEXT NOT NULL,
     content_hash BLOB NOT NULL CHECK (length(content_hash) = 32),
     byte_len INTEGER NOT NULL CHECK (byte_len > 0),
     created_at INTEGER NOT NULL DEFAULT 0,
-    data BLOB
+    local_present INTEGER NOT NULL DEFAULT 0 CHECK (local_present IN (0, 1))
 );
-CREATE INDEX attachments_by_hash ON attachments(content_hash) WHERE data IS NOT NULL;
-CREATE INDEX attachments_missing ON attachments(id) WHERE data IS NULL;
+CREATE INDEX attachments_by_hash ON attachments(content_hash);
+CREATE INDEX attachments_missing ON attachments(id) WHERE local_present = 0;
 CREATE INDEX attachments_by_created ON attachments(created_at, id);
+CREATE TRIGGER attachments_delete_blob AFTER DELETE ON attachments BEGIN
+    DELETE FROM attachment_blobs WHERE content_hash=OLD.content_hash
+        AND NOT EXISTS (SELECT 1 FROM attachments WHERE content_hash=OLD.content_hash);
+END;
 
 CREATE TABLE item_attachments (
     session_id TEXT NOT NULL,
@@ -270,6 +280,12 @@ CREATE TABLE active_context (
 CREATE INDEX active_context_by_item ON active_context(session_id, item_id);
 CREATE INDEX active_context_by_node ON active_context(session_id, node_id);
 
+CREATE TABLE unattached_items (
+    session_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    PRIMARY KEY (session_id, item_id)
+) WITHOUT ROWID;
+
 CREATE TABLE pending_inputs (
     session_id TEXT NOT NULL,
     item_id TEXT NOT NULL,
@@ -299,6 +315,7 @@ CREATE TABLE local_node (
     meta_seq INTEGER NOT NULL DEFAULT 1 CHECK (meta_seq > 0),
     membership_gen INTEGER NOT NULL DEFAULT 1 CHECK (membership_gen > 0),
     catalog_rev INTEGER NOT NULL DEFAULT 0 CHECK (catalog_rev >= 0),
+    hlc_high_water TEXT NOT NULL DEFAULT '',
     release_channel TEXT NOT NULL DEFAULT 'stable' CHECK (release_channel IN ('stable','prerelease')),
     release_source TEXT NOT NULL DEFAULT ''
 );
@@ -340,4 +357,4 @@ CREATE TABLE watched_sessions (
     session_id TEXT PRIMARY KEY
 ) WITHOUT ROWID;
 
-PRAGMA user_version = 5;
+PRAGMA user_version = 1;

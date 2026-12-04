@@ -177,29 +177,20 @@ async fn upload(State(app): State<App>, headers: HeaderMap, body: Body) -> Resul
         return Err(Error::bad("expected a complete, nonempty attachment"));
     }
     let hash = hash.finalize();
-    let created_at = chrono::Utc::now().timestamp_millis();
     let saved = app
         .db
         .write(
-            move |conn| {
+            move |tx| {
                 let _permits = (slot, budget);
-                let id = AttachmentId::new()?;
-                let rowid = conn.prepare_cached(INSERT_ATTACHMENT)?.insert((
-                    id,
-                    mime.as_ref(),
-                    hash.as_bytes().as_slice(),
-                    bytes as i64,
-                    created_at,
-                    ZeroBlob(bytes as u64),
-                ))?;
-                let mut blob =
-                    conn.blob_open(rusqlite::MAIN_DB, "attachments", "data", rowid, false)?;
-                let mut offset = 0;
-                for block in blocks {
-                    blob.write_at(&block, offset)?;
-                    offset += block.len();
-                }
-                blob.close()?;
+                let id =
+                    insert_local_attachment(tx, &mime, hash.as_bytes(), bytes as i64, |blob| {
+                        let mut offset = 0;
+                        for block in blocks {
+                            blob.write_at(&block, offset)?;
+                            offset += block.len();
+                        }
+                        Ok(())
+                    })?;
                 Ok(Attachment {
                     id,
                     mime_type: mime.to_string(),
@@ -211,8 +202,80 @@ async fn upload(State(app): State<App>, headers: HeaderMap, body: Body) -> Resul
     Ok((StatusCode::CREATED, Json(saved)).into_response())
 }
 
-const INSERT_ATTACHMENT: &str =
-    "INSERT INTO attachments(id,mime_type,content_hash,byte_len,created_at,data) VALUES(?,?,?,?,?,?)";
+pub(crate) fn attachment_blob_present(
+    conn: &Connection,
+    hash: &[u8; 32],
+    len: i64,
+) -> Result<bool> {
+    // Until bytes arrive, the first alias establishes the expected length for this hash.
+    let known = conn
+        .prepare_cached(
+            "SELECT byte_len, 1 FROM attachment_blobs WHERE content_hash=?1
+         UNION ALL SELECT byte_len, 0 FROM attachments WHERE content_hash=?1 LIMIT 1",
+        )?
+        .query_row([hash], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)))
+        .optional()?;
+    match known {
+        Some((other, _)) if other != len => Err(Error::conflict(
+            "attachment hash has conflicting byte lengths",
+        )),
+        Some((_, present)) => Ok(present),
+        None => Ok(false),
+    }
+}
+
+pub(crate) fn store_attachment_blob(
+    conn: &Connection,
+    hash: &[u8; 32],
+    len: i64,
+    write: impl FnOnce(&mut rusqlite::blob::Blob<'_>) -> Result<()>,
+) -> Result<usize> {
+    if attachment_blob_present(conn, hash, len)? {
+        // A popular blob can have many aliases. The missing index is usually empty.
+        if !has_missing_attachments(conn)? {
+            return Ok(0);
+        }
+    } else {
+        let rowid = conn
+            .prepare_cached(
+                "INSERT INTO attachment_blobs(content_hash,byte_len,data) VALUES(?1,?2,?3)",
+            )?
+            .insert((hash, len, ZeroBlob(len as u64)))?;
+        let mut blob =
+            conn.blob_open(rusqlite::MAIN_DB, "attachment_blobs", "data", rowid, false)?;
+        write(&mut blob)?;
+        blob.close()?;
+    }
+    Ok(conn
+        .prepare_cached(
+            "UPDATE attachments SET local_present=1 WHERE content_hash=?1 AND local_present=0",
+        )?
+        .execute([hash])?)
+}
+
+fn insert_local_attachment(
+    tx: &mut DbTx<'_>,
+    mime: &mime::Mime,
+    hash: &[u8; 32],
+    len: i64,
+    write: impl FnOnce(&mut rusqlite::blob::Blob<'_>) -> Result<()>,
+) -> Result<AttachmentId> {
+    let id = AttachmentId::new()?;
+    let filled = store_attachment_blob(tx, hash, len, write)?;
+    tx.staged.attachment_presence_changed |= filled > 0;
+    tx.prepare_cached(
+        "INSERT INTO attachments(id,mime_type,content_hash,byte_len,created_at,local_present)
+         VALUES(?1,?2,?3,?4,?5,1)",
+    )?
+    .execute((
+        id,
+        mime.as_ref(),
+        hash,
+        len,
+        chrono::Utc::now().timestamp_millis(),
+    ))?;
+    Ok(id)
+}
 
 pub(crate) const ATTACHMENT_GC_GRACE_MS: i64 = 24 * 60 * 60 * 1000;
 const ATTACHMENT_GC_BATCH: usize = 64;
@@ -238,6 +301,7 @@ pub fn gc_orphan_attachments(tx: &mut DbTx<'_>, cutoff_ms: i64, limit: usize) ->
         )?
         .execute(rusqlite::params![cutoff_ms, limit_i64])?;
     if deleted > 0 {
+        tx.staged.attachment_presence_changed = true;
         tx.clear_validation_cache();
     }
     Ok(deleted)
@@ -261,18 +325,7 @@ pub async fn reap_orphan_attachments(db: Db, stopping: tokio_util::sync::Cancell
             let res = db
                 .write(
                     move |tx| gc_orphan_attachments(tx, cutoff_ms, ATTACHMENT_GC_BATCH),
-                    |s, deleted| {
-                        if deleted > 0 && s.presence.has_null_attachments() {
-                            let still_missing: bool = s
-                                .conn
-                                .prepare_cached(
-                                    "SELECT EXISTS(SELECT 1 FROM attachments WHERE data IS NULL)",
-                                )?
-                                .query_row([], |r| r.get(0))?;
-                            s.presence.set_has_null_attachments(still_missing);
-                        }
-                        Ok(deleted)
-                    },
+                    |_, deleted| Ok(deleted),
                 )
                 .await;
             match res {
@@ -306,7 +359,7 @@ pub fn attachment_mime(value: &str) -> Result<mime::Mime> {
 }
 
 pub fn save_attachment(
-    conn: &Connection,
+    tx: &mut DbTx<'_>,
     mime: &mime::Mime,
     data: &[u8],
     hash: &blake3::Hash,
@@ -314,18 +367,9 @@ pub fn save_attachment(
     if data.is_empty() || data.len() > MAX_ATTACHMENT_BYTES {
         return Err(Error::bad("expected 1 byte to 50 MiB of attachment data"));
     }
-    let byte_len = i64::try_from(data.len()).map_err(|_| Error::bad("attachment too large"))?;
-    let created_at = chrono::Utc::now().timestamp_millis();
-    let id = AttachmentId::new()?;
-    conn.prepare_cached(INSERT_ATTACHMENT)?.execute((
-        id,
-        mime.as_ref(),
-        hash.as_bytes().as_slice(),
-        byte_len,
-        created_at,
-        data,
-    ))?;
-    Ok(id)
+    insert_local_attachment(tx, mime, hash.as_bytes(), data.len() as i64, |blob| {
+        Ok(blob.write_at(data, 0)?)
+    })
 }
 
 const MEDIA_FRAME: usize = 192 * 1024; // Interior blocks must be divisible by three.
@@ -392,12 +436,14 @@ impl EncodedBlocks {
 
 impl AttachmentBlob {
     fn lookup(conn: &Connection, id: AttachmentId) -> Result<Self> {
-        let (mime, rowid, hash, len): (String, i64, [u8; 32], Option<u32>) = conn
+        let (mime, rowid, hash, len): (String, Option<i64>, [u8; 32], u32) = conn
             .prepare_cached(
-                "SELECT mime_type,rowid,content_hash,length(data) FROM attachments WHERE id=?",
+                "SELECT a.mime_type,b.rowid,a.content_hash,a.byte_len FROM attachments a
+                 LEFT JOIN attachment_blobs b ON b.content_hash=a.content_hash AND a.local_present=1
+                   AND b.byte_len=a.byte_len AND length(b.data)=a.byte_len WHERE a.id=?1",
             )?
             .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-        let len = len.ok_or_else(|| {
+        let rowid = rowid.ok_or_else(|| {
             Error::conflict(format!("attachment {id} bytes are unavailable locally"))
         })?;
         Ok(Self {
@@ -409,8 +455,30 @@ impl AttachmentBlob {
         })
     }
 
+    fn validate(&self, conn: &Connection) -> Result<()> {
+        let current = conn.prepare_cached(
+            "SELECT 1 FROM attachments a JOIN attachment_blobs b ON b.content_hash=a.content_hash
+             WHERE a.id=?1 AND b.rowid=?2 AND a.content_hash=?3 AND a.mime_type=?4 AND a.byte_len=?5
+               AND a.local_present=1 AND b.byte_len=?5 AND length(b.data)=?5",
+        )?.exists((self.id, self.rowid, &self.hash, self.mime.as_ref(), self.len as i64))?;
+        if !current {
+            return Err(Error::conflict(format!(
+                "attachment {} bytes are unavailable locally",
+                self.id
+            )));
+        }
+        Ok(())
+    }
+
     fn read(&self, conn: &Connection, offset: usize, n: usize) -> Result<Bytes> {
-        let blob = conn.blob_open(rusqlite::MAIN_DB, "attachments", "data", self.rowid, true)?;
+        self.validate(conn)?;
+        let blob = conn.blob_open(
+            rusqlite::MAIN_DB,
+            "attachment_blobs",
+            "data",
+            self.rowid,
+            true,
+        )?;
         let mut bytes = vec![0; n];
         blob.read_at_exact(&mut bytes, offset)?;
         Ok(bytes.into())
@@ -425,10 +493,11 @@ impl AttachmentBlob {
                 let key = (self.hash, self.len, offset);
                 let cacheable = offset + MEDIA_READ.min(self.len - offset) <= ENCODED_PREFIX;
                 let (bytes, encoded) = db.call(move |s| {
-                    let current = s.conn.prepare_cached("SELECT 1 FROM attachments WHERE id=? AND rowid=? AND content_hash=? AND mime_type=? AND byte_len=? AND length(data)=byte_len")?
-                        .exists((blob.id, blob.rowid, &blob.hash, blob.mime.as_ref(), blob.len as i64))?;
-                    if !current { return Err(Error::conflict(format!("attachment {} bytes are unavailable locally", blob.id))); }
-                    if cacheable && let Some(bytes) = CACHE.lock().unwrap().get(&key) { return Ok((bytes, true)); }
+                    let hit = cacheable.then(|| CACHE.lock().unwrap().get(&key)).flatten();
+                    if let Some(bytes) = hit {
+                        blob.validate(&s.conn)?;
+                        return Ok((bytes, true));
+                    }
                     Ok((blob.read(&s.conn, offset, MEDIA_READ.min(blob.len - offset))?, false))
                 }).await?;
                 let mut bytes = if encoded { bytes } else {
@@ -870,24 +939,19 @@ async fn delete_attachment(
                     .execute([id])?;
                 tx.prepare_cached("DELETE FROM attachments WHERE id=?1")?
                     .execute([id])?;
+                tx.staged.attachment_presence_changed = true;
                 tx.clear_validation_cache();
                 Ok(())
             },
-            |s, ()| {
-                if s.presence.has_null_attachments() {
-                    let still_missing: bool = s
-                        .conn
-                        .prepare_cached(
-                            "SELECT EXISTS(SELECT 1 FROM attachments WHERE data IS NULL)",
-                        )?
-                        .query_row([], |r| r.get(0))?;
-                    s.presence.set_has_null_attachments(still_missing);
-                }
-                Ok(())
-            },
+            |_, ()| Ok(()),
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) fn has_missing_attachments(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM attachments WHERE local_present = 0)")?
+        .query_row([], |r| r.get(0))
 }
 
 pub fn missing_session_context_attachments(
@@ -897,7 +961,7 @@ pub fn missing_session_context_attachments(
     let mut stmt = conn.prepare_cached(
         "SELECT DISTINCT a.id
          FROM item_attachments ia
-         JOIN attachments a INDEXED BY attachments_missing ON a.id = ia.attachment_id AND a.data IS NULL
+         JOIN attachments a INDEXED BY attachments_missing ON a.id = ia.attachment_id AND a.local_present = 0
          WHERE ia.session_id = ?1
            AND (
              EXISTS (SELECT 1 FROM active_context c WHERE c.session_id = ?1 AND c.item_id = ia.item_id)

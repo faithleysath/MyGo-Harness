@@ -696,17 +696,16 @@ async fn patch_server(
                 };
                 save(&mut db_tx, Some((id, &mut s.mcp)), fields)
             };
-            let (value, cancel_login) = match res {
-                Ok(v) => {
+            let (value, cancel_login) = res
+                .and_then(|v| {
                     tx.commit()?;
-                    s.staged.merge(staged);
-                    v
-                }
-                Err(err) => {
+                    Ok(v)
+                })
+                .inspect_err(|_| {
+                    s.hlc.invalidate_persisted();
                     s.validation_cache.clear();
-                    return Err(err);
-                }
-            };
+                })?;
+            s.staged.merge(staged);
             if cancel_login {
                 s.mcp.oauth().cancel_login(id);
             }

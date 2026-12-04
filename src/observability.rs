@@ -321,18 +321,31 @@ fn logical_counts(s: &mut store::Store) -> Result<LogicalCounts> {
     {
         return Ok(counts);
     }
-    let counts = s.conn.prepare_cached(
-        "SELECT (SELECT count(*) FROM sessions WHERE deleted=0), (SELECT count(*) FROM items),
-                (SELECT count(*) FROM llm_calls), a.n, a.bytes, a.missing,
-                (SELECT count(*) FROM watched_sessions), m.n, m.enabled
-         FROM (SELECT count(*) AS n, coalesce(sum(CASE WHEN data IS NOT NULL THEN byte_len ELSE 0 END),0) AS bytes,
-                      coalesce(sum(data IS NULL),0) AS missing FROM attachments) a
-         CROSS JOIN (SELECT count(*) AS n, coalesce(sum(enabled=1),0) AS enabled FROM mcp_servers WHERE deleted=0) m",
-    )?.query_row([], |r| Ok(LogicalCounts {
-        rows: StorageRowCounts { sessions: r.get(0)?, items: r.get(1)?, llm_calls: r.get(2)?, attachments: r.get(3)? },
-        attachment_bytes: r.get(4)?, missing_attachments: r.get(5)?, watched_sessions: r.get(6)?,
-        mcp_configured: r.get(7)?, mcp_enabled: r.get(8)?,
-    }))?;
+    let counts = s
+        .conn
+        .prepare_cached(
+            "SELECT (SELECT count(*) FROM sessions WHERE deleted=0), (SELECT count(*) FROM items),
+                (SELECT count(*) FROM llm_calls), (SELECT count(*) FROM attachments),
+                (SELECT coalesce(sum(byte_len),0) FROM attachment_blobs),
+                (SELECT count(*) FROM attachments WHERE local_present=0),
+                (SELECT count(*) FROM watched_sessions), count(*), coalesce(sum(enabled=1),0)
+         FROM mcp_servers WHERE deleted=0",
+        )?
+        .query_row([], |r| {
+            Ok(LogicalCounts {
+                rows: StorageRowCounts {
+                    sessions: r.get(0)?,
+                    items: r.get(1)?,
+                    llm_calls: r.get(2)?,
+                    attachments: r.get(3)?,
+                },
+                attachment_bytes: r.get(4)?,
+                missing_attachments: r.get(5)?,
+                watched_sessions: r.get(6)?,
+                mcp_configured: r.get(7)?,
+                mcp_enabled: r.get(8)?,
+            })
+        })?;
     s.runtime_counts = committed.then_some((changes, version, counts));
     Ok(counts)
 }
@@ -763,7 +776,7 @@ async fn session_diagnostics(
             let mut missing_attachment_ids = Vec::new();
             {
                 let mut att_stmt = s.conn.prepare_cached(
-                    "SELECT ia.item_id, a.id, a.byte_len, (a.data IS NULL)
+                    "SELECT ia.item_id, a.id, a.byte_len, (a.local_present=0)
                      FROM active_context ac
                      JOIN item_attachments ia ON ia.session_id=ac.session_id AND ia.item_id=ac.item_id
                      JOIN attachments a ON a.id=ia.attachment_id

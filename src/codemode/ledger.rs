@@ -389,24 +389,23 @@ fn modalities_and_protocol(
         .query_row([sid], |r| Ok((r.get(0)?, r.get(1)?)))?)
 }
 
-pub(super) fn materialize(conn: &Connection, sid: SessionId, parts: Parts<'_>) -> Result<Value> {
-    Ok(materialize_checked(conn, sid, parts)?.0)
+pub(super) fn materialize(tx: &mut DbTx<'_>, sid: SessionId, parts: Parts<'_>) -> Result<Value> {
+    Ok(materialize_checked(tx, sid, parts)?.0)
 }
 
 fn materialize_checked(
-    conn: &Connection,
+    tx: &mut DbTx<'_>,
     sid: SessionId,
     parts_in: Parts<'_>,
 ) -> Result<(Value, Value)> {
-    if conn.is_autocommit() {
+    if tx.is_autocommit() {
         return Err(Error::internal(
             "codemode output requires a delivery transaction",
         ));
     }
     // A client error can be converted to a text-only terminal status in the same
     // outer transaction. Roll back any attachments created before that error.
-    conn.execute_batch("SAVEPOINT codemode_blocks")?;
-    let result = (|| {
+    tx.savepoint("codemode_blocks", |tx| {
         let iter = parts_in.iter();
         let mut parts = Vec::with_capacity(iter.size_hint().1.unwrap_or(0));
         for part in iter {
@@ -425,22 +424,17 @@ fn materialize_checked(
                             "{kind} block cannot contain MIME {mime}"
                         )));
                     }
-                    let id = media::save_attachment(conn, &mime, data, hash)?;
+                    let id = media::save_attachment(tx, &mime, data, hash)?;
                     json!({"type":kind,"attachment_id":id})
                 }
             };
             parts.push(block);
         }
         let content = Value::Array(parts);
-        let (modalities, protocol) = modalities_and_protocol(conn, sid)?;
-        media::check_parts(conn, &content, protocol, &modalities)?;
+        let (modalities, protocol) = modalities_and_protocol(tx, sid)?;
+        media::check_parts(tx, &content, protocol, &modalities)?;
         Ok((content, modalities))
-    })();
-    if result.is_err() {
-        conn.execute_batch("ROLLBACK TO codemode_blocks")?;
-    }
-    conn.execute_batch("RELEASE codemode_blocks")?;
-    result
+    })
 }
 
 pub fn recover(tx: &mut DbTx<'_>) -> Result<()> {

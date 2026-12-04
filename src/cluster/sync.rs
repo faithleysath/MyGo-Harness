@@ -217,46 +217,30 @@ fn ordered_chunks<F: Future<Output = Result<Vec<u8>>>>(
     }
 }
 
-fn fill_attachment_aliases(
-    conn: &rusqlite::Connection,
-    att: &MissingAttachment,
-    rowid: i64,
-) -> Result<()> {
-    conn.prepare_cached(
-        "UPDATE attachments SET data=(SELECT data FROM attachments WHERE rowid=?1)
-         WHERE content_hash=?2 AND byte_len=?3 AND data IS NULL",
-    )?
-    .execute(params![rowid, att.hash, att.len])?;
-    Ok(())
-}
-
 fn missing_attachment(
     conn: &rusqlite::Connection,
     id: AttachmentId,
 ) -> Result<Option<MissingAttachment>> {
-    let (hash, len, has_data) = conn
+    let (hash, len, stored_len) = conn
         .prepare_cached(
-            "SELECT content_hash,byte_len,data IS NOT NULL FROM attachments WHERE id=?",
+            "SELECT a.content_hash,a.byte_len,b.byte_len FROM attachments a
+         LEFT JOIN attachment_blobs b ON b.content_hash=a.content_hash WHERE a.id=?1",
         )?
-        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, bool>(2)?)))?;
-    if has_data {
+        .query_row([id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<i64>>(2)?))
+        })?;
+    if let Some(stored_len) = stored_len {
+        if stored_len != len {
+            return Err(Error::conflict(
+                "attachment hash has conflicting byte lengths",
+            ));
+        }
         return Ok(None);
     }
     if !(1..=crate::media::MAX_ATTACHMENT_BYTES as i64).contains(&len) {
         return Err(Error::bad("attachment exceeds allowed byte budget"));
     }
-    let att = MissingAttachment { id, hash, len };
-    let source = conn
-        .prepare_cached(
-            "SELECT rowid FROM attachments WHERE content_hash=?1 AND data IS NOT NULL AND length(data)=?2 LIMIT 1",
-        )?
-        .query_row(params![hash, len], |r| r.get(0))
-        .optional()?;
-    if let Some(rowid) = source {
-        fill_attachment_aliases(conn, &att, rowid)?;
-        return Ok(None);
-    }
-    Ok(Some(att))
+    Ok(Some(MissingAttachment { id, hash, len }))
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -964,7 +948,7 @@ impl SyncEngine {
                             .join(",");
                         let sql = format!(
                             "WITH requested(hash) AS (VALUES {values}) SELECT hash FROM requested
-                             WHERE EXISTS(SELECT 1 FROM attachments WHERE content_hash=hash AND data IS NOT NULL)"
+                             WHERE EXISTS(SELECT 1 FROM attachment_blobs WHERE content_hash=hash)"
                         );
                         let mut stmt = s.conn.prepare_cached(&sql)?;
                         let rows =
@@ -992,7 +976,7 @@ impl SyncEngine {
                         let (rowid, byte_len): (i64, i64) = s
                             .conn
                             .prepare_cached(
-                                "SELECT rowid, byte_len FROM attachments WHERE content_hash=? AND data IS NOT NULL LIMIT 1",
+                                "SELECT rowid, byte_len FROM attachment_blobs WHERE content_hash=?",
                             )?
                             .query_row([content_hash.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))?;
                         let total = usize::try_from(byte_len).unwrap_or(0);
@@ -1004,7 +988,7 @@ impl SyncEngine {
                         }
                         let blob = s.conn.blob_open(
                             rusqlite::MAIN_DB,
-                            "attachments",
+                            "attachment_blobs",
                             "data",
                             rowid,
                             true,
@@ -2000,13 +1984,8 @@ impl SyncEngine {
                     }
                 }
                 if missing.is_empty() && s.presence.has_null_attachments() {
-                    let still_missing: bool = s
-                        .conn
-                        .prepare_cached(
-                            "SELECT EXISTS(SELECT 1 FROM attachments WHERE data IS NULL)",
-                        )?
-                        .query_row([], |r| r.get(0))?;
-                    s.presence.set_has_null_attachments(still_missing);
+                    s.presence
+                        .set_has_null_attachments(crate::media::has_missing_attachments(&s.conn)?);
                 }
                 Ok(missing)
             })
@@ -2209,35 +2188,28 @@ impl SyncEngine {
                 if cancelled.is_cancelled() {
                     return Err(Error::conflict("attachment download cancelled"));
                 }
-                let rowid: Option<i64> = tx
-                    .query_row(
-                        "UPDATE attachments SET data=zeroblob(?3)
-                         WHERE id=?1 AND content_hash=?2 AND byte_len=?3 AND data IS NULL
-                         RETURNING rowid",
-                        params![att.id, att.hash, att.len],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                if let Some(rowid) = rowid {
-                    let mut blob =
-                        tx.blob_open(rusqlite::MAIN_DB, "attachments", "data", rowid, false)?;
-                    if std::io::copy(&mut file, &mut blob)? != att.len as u64 {
+                if !tx
+                    .prepare_cached(
+                        "SELECT 1 FROM attachments WHERE id=?1 AND content_hash=?2 AND byte_len=?3",
+                    )?
+                    .exists(params![att.id, att.hash, att.len])?
+                {
+                    return Err(Error::conflict(
+                        "attachment metadata changed during download",
+                    ));
+                }
+                crate::media::store_attachment_blob(&tx, &att.hash, att.len, |blob| {
+                    if std::io::copy(&mut file, blob)? != att.len as u64 {
                         return Err(Error::internal("attachment staging file length changed"));
                     }
-                    blob.close()?;
-                    fill_attachment_aliases(&tx, &att, rowid)?;
-                } else if missing_attachment(&tx, att.id)?.is_some() {
-                    return Err(Error::conflict("attachment metadata changed during download"));
-                }
+                    Ok(())
+                })?;
                 if cancelled.is_cancelled() {
                     return Err(Error::conflict("attachment download cancelled"));
                 }
                 tx.commit()?;
-                let still_missing: bool = s.conn.prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM attachments WHERE data IS NULL)",
-                )?
-                .query_row([], |r| r.get(0))?;
-                s.presence.set_has_null_attachments(still_missing);
+                s.presence
+                    .set_has_null_attachments(crate::media::has_missing_attachments(&s.conn)?);
                 Ok(())
             })
             .await

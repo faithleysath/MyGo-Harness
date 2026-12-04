@@ -27,6 +27,7 @@ pub struct StagedSignals {
     pub catalog: bool,
     pub sessions: HashSet<SessionId>,
     pub peers_changed: bool,
+    pub attachment_presence_changed: bool,
 }
 
 impl StagedSignals {
@@ -45,6 +46,7 @@ impl StagedSignals {
     pub fn merge(&mut self, other: Self) {
         self.catalog |= other.catalog;
         self.peers_changed |= other.peers_changed;
+        self.attachment_presence_changed |= other.attachment_presence_changed;
         self.sessions.extend(other.sessions);
     }
 
@@ -56,6 +58,7 @@ impl StagedSignals {
         self.catalog = false;
         self.sessions.clear();
         self.peers_changed = false;
+        self.attachment_presence_changed = false;
     }
 }
 
@@ -63,10 +66,12 @@ pub fn session_scope(sid: SessionId) -> String {
     format!("session:{sid}")
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub struct HlcClock {
     wall_ms: u64,
     logical: u32,
+    high_water: String,
+    persisted: bool,
 }
 
 fn valid_hlc_node_part(node: &str) -> bool {
@@ -100,22 +105,22 @@ fn parse_hlc(ts: &str) -> Option<(u64, u32)> {
     Some((wall_ms, logical))
 }
 
-pub fn validate_hlc(ts: &str) -> Result<()> {
+fn hlc_parts(ts: &str) -> Result<(u64, u32)> {
     if ts.is_empty() {
-        return Ok(());
+        return Ok((0, 0));
     }
-    parse_hlc(ts).ok_or_else(|| Error::bad("invalid HLC timestamp"))?;
-    Ok(())
+    parse_hlc(ts).ok_or_else(|| Error::bad("invalid HLC timestamp"))
 }
 
 impl HlcClock {
-    pub fn observe(&mut self, ts: &str) {
-        if let Some((w, l)) = parse_hlc(ts)
-            && (w, l) > (self.wall_ms, self.logical)
-        {
-            self.wall_ms = w;
-            self.logical = l;
+    pub fn observe(&mut self, conn: &Connection, ts: &str) -> Result<()> {
+        let parts = hlc_parts(ts)?;
+        if ts > self.high_water.as_str() {
+            (self.wall_ms, self.logical) = parts;
+            ts.clone_into(&mut self.high_water);
+            self.persisted = false;
         }
+        self.persist(conn)
     }
 
     pub fn drift_ms(&self) -> i64 {
@@ -126,7 +131,7 @@ impl HlcClock {
         (self.wall_ms as i64).saturating_sub(now)
     }
 
-    pub fn tick(&mut self, node_id: &str) -> Result<String> {
+    pub fn tick(&mut self, conn: &Connection, node_id: &str) -> Result<String> {
         if !valid_hlc_node_part(node_id) {
             return Err(Error::bad("invalid local node_id for HLC"));
         }
@@ -150,110 +155,38 @@ impl HlcClock {
         }
         self.wall_ms = next_wall;
         self.logical = next_logical;
-        Ok(format!("{next_wall:016x}:{next_logical:08x}:{node_id}"))
+        let ts = format!("{next_wall:016x}:{next_logical:08x}:{node_id}");
+        ts.clone_into(&mut self.high_water);
+        self.persisted = false;
+        self.persist(conn)?;
+        Ok(ts)
+    }
+
+    fn persist(&mut self, conn: &Connection) -> Result<()> {
+        if !self.persisted {
+            conn.prepare_cached(
+                "UPDATE local_node SET hlc_high_water=?1 WHERE id=1 AND hlc_high_water < ?1",
+            )?
+            .execute([&self.high_water])?;
+            self.persisted = true;
+        }
+        Ok(())
+    }
+
+    // Keep the clock monotonic, but retry its disk write after a rollback.
+    pub fn invalidate_persisted(&mut self) {
+        self.persisted = false;
     }
 
     pub fn seed_from_db(&mut self, conn: &Connection) -> Result<()> {
-        {
-            let timestamps: [Option<String>; 4] = conn.query_row(
-                "SELECT max(name_ts), max(endpoint_ts), max(protocol_ts), max(archived_ts) FROM llm_providers",
-                [],
-                |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
-            )?;
-            for ts in timestamps.into_iter().flatten() {
-                self.observe(&ts);
-            }
-        }
-        {
-            let timestamps: [Option<String>; 8] = conn.query_row(
-                "SELECT max(identity_ts), max(context_window_ts), max(max_output_ts), max(input_modalities_ts),
-                        max(reasoning_efforts_ts), max(cache_ttls_ts), max(pricing_ts), max(archived_ts)
-                 FROM llm_models",
-                [],
-                |r| {
-                    Ok([
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                    ])
-                },
-            )?;
-            for ts in timestamps.into_iter().flatten() {
-                self.observe(&ts);
-            }
-        }
-        {
-            let row: (
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-            ) = conn.query_row(
-                "SELECT max(name_ts), max(description_ts), max(enabled_ts), max(allowed_tools_ts),
-                        max(timeout_ts), max(headers_epoch_ts), max(headers_ts),
-                        max(auth_config_ts), max(oauth_epoch_ts), max(oauth_ts)
-                 FROM mcp_servers",
-                [],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                        r.get(8)?,
-                        r.get(9)?,
-                    ))
-                },
-            )?;
-            for ts in [
-                row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                self.observe(&ts);
-            }
-        }
-        {
-            let (a, b, c, d): (
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-            ) = conn.query_row(
-                "SELECT max(title_ts), max(status_ts), max(selection_ts), max(active_head_ts) FROM sessions",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?;
-            for ts in [a, b, c, d].into_iter().flatten() {
-                self.observe(&ts);
-            }
-        }
-        {
-            let (revoked_ts, admitted_ts): (Option<String>, Option<String>) = conn.query_row(
-                "SELECT max(revoked_ts), max(admitted_ts) FROM cluster_peer_states",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            for ts in [revoked_ts, admitted_ts].into_iter().flatten() {
-                self.observe(&ts);
-            }
-        }
+        let ts: String = conn.query_row(
+            "SELECT hlc_high_water FROM local_node WHERE id=1",
+            [],
+            |r| r.get(0),
+        )?;
+        (self.wall_ms, self.logical) = hlc_parts(&ts)?;
+        self.high_water = ts;
+        self.persisted = true;
         Ok(())
     }
 }
@@ -1441,6 +1374,11 @@ fn on_item_inserted_with_keys(
     target_id: Option<ItemId>,
     keys: &mut PendingKeys,
 ) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO unattached_items(session_id, item_id) SELECT ?1, ?2
+         WHERE NOT EXISTS(SELECT 1 FROM context_nodes WHERE session_id=?1 AND item_id=?2)",
+    )?
+    .execute(params![sid, id])?;
     let mut att_refs = HashSet::new();
     collect_attachment_ids_from_value(payload, &mut att_refs);
     if !att_refs.is_empty() {
@@ -1505,6 +1443,8 @@ fn on_context_node_inserted(
     defer_leaf_rebuild: bool,
     keys: &mut PendingKeys,
 ) -> Result<()> {
+    conn.prepare_cached("DELETE FROM unattached_items WHERE session_id=?1 AND item_id=?2")?
+        .execute(params![sid, item_id])?;
     if !keys.reconcile(conn, sid, item_id)? {
         conn.prepare_cached("DELETE FROM pending_inputs WHERE session_id=?1 AND item_id=?2")?
             .execute(params![sid, item_id])?;
@@ -1726,6 +1666,8 @@ fn cleanup_deleted_session_data(tx: &mut DbTx<'_>, sid: SessionId) -> Result<()>
         .execute([sid])?;
     conn.prepare_cached("DELETE FROM context_nodes WHERE session_id=?")?
         .execute([sid])?;
+    conn.prepare_cached("DELETE FROM unattached_items WHERE session_id=?")?
+        .execute([sid])?;
     conn.prepare_cached("DELETE FROM items WHERE session_id=?")?
         .execute([sid])?;
     conn.prepare_cached("DELETE FROM item_attachments WHERE session_id=?")?
@@ -1864,8 +1806,7 @@ pub fn merge_provider_wire(
 ) -> Result<(bool, Option<ProviderId>)> {
     id::observe_id(w.id);
     for ts in [&w.name_ts, &w.endpoint_ts, &w.protocol_ts, &w.archived_ts] {
-        validate_hlc(ts)?;
-        tx.observe_hlc(ts);
+        tx.observe_hlc(ts)?;
     }
     let conn = tx.conn;
 
@@ -1935,8 +1876,7 @@ pub fn merge_model_wire(tx: &mut DbTx<'_>, w: &ModelWire) -> Result<(bool, Optio
         &w.pricing_ts,
         &w.archived_ts,
     ] {
-        validate_hlc(ts)?;
-        tx.observe_hlc(ts);
+        tx.observe_hlc(ts)?;
     }
     let conn = tx.conn;
     let wire_cache_ttls = if serde_json::from_str::<Value>(&w.cache_ttls)
@@ -2189,27 +2129,24 @@ pub fn merge_mcp_server_wire(
     w: &McpServerWire,
 ) -> Result<(bool, Option<McpChange>)> {
     id::observe_id(w.id);
-    for ts in [
-        &w.name_ts,
-        &w.description_ts,
-        &w.enabled_ts,
-        &w.allowed_tools_ts,
-        &w.timeout_ts,
-        &w.headers_epoch_ts,
-        &w.headers_ts,
-        &w.auth_config_ts,
-        &w.oauth_epoch_ts,
-        &w.oauth_ts,
-    ] {
-        validate_hlc(ts)?;
-        tx.observe_hlc(ts);
-    }
-    if let Some(ref g) = w.oauth {
-        validate_hlc(&g.auth_config_ts)?;
-        tx.observe_hlc(&g.auth_config_ts);
-    }
-
     tx.savepoint("merge_mcp_server", |tx| {
+        for ts in [
+            &w.name_ts,
+            &w.description_ts,
+            &w.enabled_ts,
+            &w.allowed_tools_ts,
+            &w.timeout_ts,
+            &w.headers_epoch_ts,
+            &w.headers_ts,
+            &w.auth_config_ts,
+            &w.oauth_epoch_ts,
+            &w.oauth_ts,
+        ] {
+            tx.observe_hlc(ts)?;
+        }
+        if let Some(ref g) = w.oauth {
+            tx.observe_hlc(&g.auth_config_ts)?;
+        }
         let conn = tx.conn;
         struct LocalMcp {
             name: String,
@@ -2647,9 +2584,13 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
     if let Some(head) = w.active_head {
         id::observe_id(head);
     }
-    for ts in [&w.title_ts, &w.status_ts, &w.selection_ts, &w.active_head_ts] {
-        validate_hlc(ts)?;
-        tx.observe_hlc(ts);
+    for ts in [
+        &w.title_ts,
+        &w.status_ts,
+        &w.selection_ts,
+        &w.active_head_ts,
+    ] {
+        tx.observe_hlc(ts)?;
     }
     let conn = tx.conn;
 
@@ -3047,14 +2988,8 @@ fn merge_peer_state_wire(tx: &mut DbTx<'_>, wire: &PeerStateWire) -> Result<(boo
     if wire.node_id.parse::<iroh::EndpointId>().is_err() {
         return Err(Error::bad("invalid peer_state node_id"));
     }
-    if !wire.revoked_ts.is_empty() {
-        validate_hlc(&wire.revoked_ts)?;
-        tx.observe_hlc(&wire.revoked_ts);
-    }
-    if !wire.admitted_ts.is_empty() {
-        validate_hlc(&wire.admitted_ts)?;
-        tx.observe_hlc(&wire.admitted_ts);
-    }
+    tx.observe_hlc(&wire.revoked_ts)?;
+    tx.observe_hlc(&wire.admitted_ts)?;
     let existing: Option<(String, String)> = tx
         .prepare_cached("SELECT revoked_ts, admitted_ts FROM cluster_peer_states WHERE node_id=?1")?
         .query_row([&wire.node_id], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -3189,31 +3124,12 @@ pub fn merge_attachment_refs(conn: &Connection, refs: &[AttachmentRef]) -> Resul
         if r.byte_len <= 0 || r.byte_len > crate::media::MAX_ATTACHMENT_BYTES as i64 {
             return Err(Error::bad("invalid attachment metadata byte_len"));
         }
-        let inserted = conn
-            .prepare_cached(
-                "INSERT INTO attachments(id, mime_type, content_hash, byte_len, created_at, data)
-                 VALUES(?1, ?2, ?3, ?4, ?5, NULL)
-                 ON CONFLICT(id) DO NOTHING",
-            )?
-            .execute(params![r.id, &r.mime_type, r.content_hash.as_slice(), r.byte_len, now])?;
-        if inserted > 0 {
-            let alias: Option<i64> = conn
-                .prepare_cached(
-                    "SELECT rowid FROM attachments
-                     WHERE content_hash=?1 AND byte_len=?2 AND data IS NOT NULL LIMIT 1",
-                )?
-                .query_row(params![r.content_hash.as_slice(), r.byte_len], |row| row.get(0))
-                .optional()?;
-            if let Some(rowid) = alias {
-                conn.prepare_cached(
-                    "UPDATE attachments SET data=(SELECT data FROM attachments WHERE rowid=?1)
-                     WHERE id=?2 AND data IS NULL",
-                )?
-                .execute(params![rowid, r.id])?;
-            } else {
-                has_missing = true;
-            }
-        }
+        let present = crate::media::attachment_blob_present(conn, &r.content_hash, r.byte_len)?;
+        let inserted = conn.prepare_cached(
+            "INSERT INTO attachments(id, mime_type, content_hash, byte_len, created_at, local_present)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO NOTHING",
+        )?.execute(params![r.id, &r.mime_type, &r.content_hash, r.byte_len, now, present])?;
+        has_missing |= inserted > 0 && !present;
     }
     Ok(has_missing)
 }

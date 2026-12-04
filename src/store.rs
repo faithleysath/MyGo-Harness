@@ -56,11 +56,11 @@ impl Deref for DbTx<'_> {
 
 impl DbTx<'_> {
     pub fn tick_hlc(&mut self) -> Result<String> {
-        self.hlc.tick(self.node_id)
+        self.hlc.tick(self.conn, self.node_id)
     }
 
-    pub fn observe_hlc(&mut self, ts: &str) {
-        self.hlc.observe(ts);
+    pub fn observe_hlc(&mut self, ts: &str) -> Result<()> {
+        self.hlc.observe(self.conn, ts)
     }
 
     pub fn stage_catalog(&mut self) {
@@ -110,10 +110,9 @@ impl DbTx<'_> {
                 Ok(val)
             }
             Err(err) => {
-                let _ = self
-                    .conn
-                    .execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}"));
+                self.hlc.invalidate_persisted();
                 self.validation_cache.clear();
+                self.conn.execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}"))?;
                 Err(err)
             }
         }
@@ -336,15 +335,14 @@ impl Db {
             [],
             |r| r.get(0),
         )?;
-        if !initialized {
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if !initialized && version == 0 {
             tx.execute_batch(include_str!("../schema.sql"))?;
-            crate::cluster::identity::ensure_local_node(&tx)?;
         } else {
-            let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            migrate_schema(&tx, version)?;
+            migrate_schema(version)?;
             crate::id::seed_from_db(&tx)?;
-            crate::cluster::identity::ensure_local_node(&tx)?;
         }
+        crate::cluster::identity::ensure_local_node(&tx)?;
         let mut hlc = HlcClock::default();
         hlc.seed_from_db(&tx)?;
         let local = crate::cluster::identity::load_local_node(&tx)?;
@@ -352,12 +350,7 @@ impl Db {
         presence.set_local_node_id(local_node_id.clone());
         let peer_count = crate::cluster::identity::count_peers(&tx)?;
         presence.set_known_peer_count(peer_count);
-        let has_null_att: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM attachments WHERE data IS NULL)",
-            [],
-            |r| r.get(0),
-        )?;
-        presence.set_has_null_attachments(has_null_att);
+        presence.set_has_null_attachments(crate::media::has_missing_attachments(&tx)?);
         let mut startup_staged = StagedSignals::default();
         let mut validation_cache = ValidationCache::default();
         {
@@ -391,20 +384,13 @@ impl Db {
                 db_tx.stage_catalog();
             }
             let running_sids = {
-                let mut stmt = db_tx.prepare(
-                    "SELECT id FROM sessions INDEXED BY sessions_local_active
-                     WHERE deleted=0 AND local_status IN ('running','pausing') LIMIT 2",
-                )?;
-                let mut rows = stmt.query([])?;
-                let first = rows.next()?.map(|r| r.get::<_, SessionId>(0));
-                if rows.next()?.is_some() {
-                    // Multiple recoveries allocate sync_rev in scan order. Keep the v4 scan
-                    // by hiding the partial-index predicate from the planner on this path.
-                    db_tx.prepare("SELECT id FROM sessions WHERE deleted=0 AND coalesce(local_status,'') IN ('running','pausing')")?
-                        .query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?
-                } else {
-                    first.transpose()?.into_iter().collect()
-                }
+                db_tx
+                    .prepare(
+                        "SELECT id FROM sessions INDEXED BY sessions_local_active
+                     WHERE deleted=0 AND local_status IN ('running','pausing') ORDER BY id",
+                    )?
+                    .query_map([], |r| r.get::<_, SessionId>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
             };
             let now = chrono::Utc::now().timestamp_millis();
             for sid in running_sids {
@@ -526,17 +512,12 @@ impl Db {
     ) -> Result<Enqueued> {
         self.write(
             move |tx| {
-                let has_null = if attachments.is_empty() {
-                    false
-                } else {
-                    merge_attachment_refs(tx, &attachments)?
-                };
-                Ok((Enqueue { sid, content, key }.insert(tx)?, has_null))
-            },
-            move |store, (saved, has_null)| {
-                if has_null {
-                    store.presence.set_has_null_attachments(true);
+                if !attachments.is_empty() && merge_attachment_refs(tx, &attachments)? {
+                    tx.staged.attachment_presence_changed = true;
                 }
+                Enqueue { sid, content, key }.insert(tx)
+            },
+            move |store, saved| {
                 if let Enqueued::Created(id) = saved {
                     store.wake_waiters(sid);
                     store.item_saved(sid, id)?;
@@ -690,29 +671,9 @@ impl Store {
     // Run an explicit SQLite transaction on the Store thread, merging staged sync signals only
     // after COMMIT and clearing validation cache on rollback.
     pub fn transaction<T>(&mut self, f: impl FnOnce(&mut DbTx<'_>) -> Result<T>) -> Result<T> {
-        let tx = self.conn.transaction()?;
-        let mut child_staged = StagedSignals::default();
-        let res = {
-            let mut db_tx = DbTx {
-                conn: &tx,
-                node_id: &self.local_node_id,
-                hlc: &mut self.hlc,
-                staged: &mut child_staged,
-                validation_cache: &mut self.validation_cache,
-            };
-            f(&mut db_tx)
-        };
-        match res {
-            Ok(val) => {
-                tx.commit().inspect_err(|_| self.validation_cache.clear())?;
-                self.staged.merge(child_staged);
-                Ok(val)
-            }
-            Err(err) => {
-                self.validation_cache.clear();
-                Err(err)
-            }
-        }
+        let (value, staged) = self.run_transaction(f)?;
+        self.staged.merge(staged);
+        Ok(value)
     }
 
     // Run a write transaction whose staged sync signals are discarded (used by inbound peer sync
@@ -735,28 +696,31 @@ impl Store {
         &mut self,
         f: impl FnOnce(&mut DbTx<'_>) -> Result<T>,
     ) -> Result<T> {
+        self.run_transaction(f).map(|(value, _)| value)
+    }
+
+    fn run_transaction<T>(
+        &mut self,
+        f: impl FnOnce(&mut DbTx<'_>) -> Result<T>,
+    ) -> Result<(T, StagedSignals)> {
         let tx = self.conn.transaction()?;
-        let mut ignored = StagedSignals::default();
-        let res = {
-            let mut db_tx = DbTx {
-                conn: &tx,
-                node_id: &self.local_node_id,
-                hlc: &mut self.hlc,
-                staged: &mut ignored,
-                validation_cache: &mut self.validation_cache,
-            };
-            f(&mut db_tx)
-        };
-        match res {
-            Ok(val) => {
-                tx.commit().inspect_err(|_| self.validation_cache.clear())?;
-                Ok(val)
-            }
-            Err(err) => {
+        let mut staged = StagedSignals::default();
+        let result = f(&mut DbTx {
+            conn: &tx,
+            node_id: &self.local_node_id,
+            hlc: &mut self.hlc,
+            staged: &mut staged,
+            validation_cache: &mut self.validation_cache,
+        });
+        result
+            .and_then(|value| {
+                tx.commit()?;
+                Ok((value, staged))
+            })
+            .inspect_err(|_| {
+                self.hlc.invalidate_persisted();
                 self.validation_cache.clear();
-                Err(err)
-            }
-        }
+            })
     }
 
     pub fn is_local_busy(&self, sid: SessionId) -> bool {
@@ -766,6 +730,11 @@ impl Store {
     }
 
     pub fn notify_staged(&self, staged: StagedSignals) {
+        if staged.attachment_presence_changed {
+            self.presence.set_has_null_attachments(
+                crate::media::has_missing_attachments(&self.conn).unwrap_or(true),
+            );
+        }
         if staged.peers_changed
             && let Ok(count) = crate::cluster::identity::count_peers(&self.conn)
         {
@@ -857,6 +826,7 @@ impl Store {
                     replies.push(reply);
                     if !ok {
                         batch_staged.clear();
+                        hlc.invalidate_persisted();
                         validation_cache.clear();
                         return Ok(tx.rollback()?);
                     }
@@ -884,6 +854,7 @@ impl Store {
                     savepoint.commit()?;
                     batch_staged.merge(write_staged);
                 } else {
+                    hlc.invalidate_persisted();
                     validation_cache.clear();
                     savepoint.finish()?;
                 }
@@ -892,6 +863,7 @@ impl Store {
             Ok(())
         })();
         if let Err(error) = &committed {
+            self.hlc.invalidate_persisted();
             self.validation_cache.clear();
             replies.extend(pending.map(|write| (write.apply)(Err(error.clone()), false).1));
         } else {
@@ -1492,74 +1464,15 @@ pub fn publish_tools(
 }
 
 const BATCH_BYTES: usize = 64 * 1024;
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 1;
 
-fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        if row.get::<_, String>(1)?.eq_ignore_ascii_case(column) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn apply_idempotent_sql(conn: &Connection, sql: &str) -> Result<()> {
-    for raw in sql.split(';') {
-        let stmt = raw.trim();
-        if stmt.is_empty() {
-            continue;
-        }
-        let tokens: Vec<&str> = stmt.split_whitespace().collect();
-        if tokens.len() >= 6
-            && tokens[0].eq_ignore_ascii_case("ALTER")
-            && tokens[1].eq_ignore_ascii_case("TABLE")
-            && tokens[3].eq_ignore_ascii_case("ADD")
-            && tokens[4].eq_ignore_ascii_case("COLUMN")
-            && has_column(conn, tokens[2], tokens[5])?
-        {
-            continue;
-        }
-        conn.execute_batch(&format!("{stmt};"))?;
-    }
-    Ok(())
-}
-
-fn migrate_schema(conn: &Connection, version: i64) -> Result<()> {
-    if !(1..=SCHEMA_VERSION).contains(&version) {
-        return Err(Error::internal(
-            "incompatible database schema; select a new database directory",
-        ));
-    }
-    if version < 2 {
-        apply_idempotent_sql(conn, include_str!("../migrations/0002_call_observability.sql"))?;
-    }
-    if version < 3 {
-        apply_idempotent_sql(conn, include_str!("../migrations/0003_peer_revocations.sql"))?;
-    }
-    if version < 4 {
-        apply_idempotent_sql(conn, include_str!("../migrations/0004_anthropic_cache_ttl.sql"))?;
-    }
-    if version < 5 {
-        apply_idempotent_sql(conn, include_str!("../migrations/0005_perf_indexes.sql"))?;
-    }
-    let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if current != SCHEMA_VERSION {
+fn migrate_schema(version: i64) -> Result<()> {
+    if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(
-            "database schema migration verification failed: expected v{SCHEMA_VERSION}, got v{current}"
+            "incompatible database schema version {version} (expected {SCHEMA_VERSION}), start with a fresh database"
         )));
     }
     Ok(())
-}
-macro_rules! history_ids_sql {
-    ($branch:expr, $key:literal, $order:literal) => {{
-        const BASE: &str = concat!("SELECT id FROM items WHERE session_id=?1", $key, $order);
-        const BRANCH: &str = concat!("SELECT id FROM items WHERE session_id=?1", $key,
-            " AND (EXISTS(SELECT 1 FROM active_context ac WHERE ac.session_id=items.session_id AND ac.item_id=items.id)
-               OR NOT EXISTS(SELECT 1 FROM context_nodes cn WHERE cn.session_id=items.session_id AND cn.item_id=items.id))", $order);
-        if $branch { BRANCH } else { BASE }
-    }};
 }
 
 fn has_inactive_branch(conn: &Connection, sid: SessionId) -> Result<bool> {
@@ -1575,8 +1488,7 @@ fn has_inactive_branch(conn: &Connection, sid: SessionId) -> Result<bool> {
         .query_row([sid], |r| r.get(0))?)
 }
 
-    // Capture an immutable snapshot list of <= 200 keys in one DB read so branch switches
-    // cannot mix two branches or lose rows while streaming response chunks.
+// Capture the visible IDs together so a branch switch cannot mix pages while streaming.
 pub fn history_snapshot(
     conn: &Connection,
     sid: SessionId,
@@ -1586,31 +1498,53 @@ pub fn history_snapshot(
     limit: i64,
 ) -> Result<Vec<ItemId>> {
     let branch = has_inactive_branch(conn, sid)?;
-    let mut ids: Vec<ItemId> = if tail {
-        conn.prepare_cached(history_ids_sql!(branch, "", " ORDER BY id DESC LIMIT (?2+0)"))?
-            .query_map((sid, limit), |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?
-    } else if let Some(before) = before {
-        conn.prepare_cached(history_ids_sql!(
-            branch,
-            " AND id<?2",
-            " ORDER BY id DESC LIMIT (?3+0)"
-        ))?
-        .query_map((sid, before, limit), |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?
-    } else {
-        conn.prepare_cached(history_ids_sql!(
-            branch,
-            " AND id>?2",
-            " ORDER BY id ASC LIMIT (?3+0)"
-        ))?
-        .query_map(
-            params![sid, after.as_ref().map_or("", ItemId::as_str), limit],
-            |r| r.get(0),
-        )?
-        .collect::<rusqlite::Result<_>>()?
+    let mut ids = Vec::<ItemId>::new();
+    let mut collect = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> rusqlite::Result<()> {
+        let mut stmt = conn.prepare_cached(sql)?;
+        let mut rows = stmt.query(args)?;
+        while let Some(row) = rows.next()? {
+            ids.push(row.get(0)?);
+        }
+        Ok(())
     };
-    if tail || before.is_some() {
+    macro_rules! page {
+        ($order:literal, $args:expr $(, $cmp:literal)?) => {{
+            let args = $args;
+            if branch {
+                // Drive the join from the ordered context index even when most items are inactive.
+                collect(concat!("SELECT DISTINCT c.item_id FROM active_context c CROSS JOIN items i
+                    ON i.session_id=c.session_id AND i.id=c.item_id WHERE c.session_id=?1",
+                    $(" AND c.item_id", $cmp,)? " ORDER BY c.item_id ", $order, " LIMIT (?+0)"), args)?;
+                collect(concat!("SELECT item_id FROM unattached_items WHERE session_id=?1",
+                    $(" AND item_id", $cmp,)? " ORDER BY item_id ", $order, " LIMIT (?+0)"), args)?;
+            } else {
+                collect(concat!("SELECT id FROM items WHERE session_id=?1",
+                    $(" AND id", $cmp,)? " ORDER BY id ", $order, " LIMIT (?+0)"), args)?;
+            }
+        }};
+    }
+    if tail {
+        page!("DESC", params![sid, limit]);
+    } else if let Some(before) = before {
+        page!("DESC", params![sid, before, limit], "<?2");
+    } else {
+        page!(
+            "ASC",
+            params![sid, after.as_ref().map_or("", ItemId::as_str), limit],
+            ">?2"
+        );
+    }
+    let descending = tail || before.is_some();
+    if branch {
+        ids.sort_unstable();
+        ids.dedup();
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        if descending {
+            ids.drain(..ids.len().saturating_sub(limit));
+        } else {
+            ids.truncate(limit);
+        }
+    } else if descending {
         ids.reverse();
     }
     Ok(ids)
