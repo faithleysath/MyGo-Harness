@@ -88,6 +88,7 @@ struct McpServerInfo {
     timeout_ms: u32,
     revision: i64,
 }
+#[derive(Clone)]
 pub(super) struct Endpoint {
     pub id: McpServerId,
     pub revision: i64,
@@ -96,6 +97,7 @@ pub(super) struct Endpoint {
     pub allowed_tools: Option<BTreeSet<String>>,
     pub transport: Transport,
 }
+#[derive(Clone)]
 pub(super) enum Transport {
     Http {
         url: String,
@@ -265,20 +267,69 @@ fn by_id(conn: &Connection, id: McpServerId) -> Result<McpServerInfo> {
 pub(super) fn endpoint_by_id(conn: &Connection, id: McpServerId) -> Result<Endpoint> {
     load(conn, id)?.endpoint(true)
 }
-pub(super) fn endpoint(conn: &Connection, name: &str) -> Result<Endpoint> {
-    let mut stmt = conn.prepare_cached(&format!(
-        "{SELECT} WHERE deleted=0 AND enabled=1 AND (id=?1 OR name=?1) LIMIT 2"
-    ))?;
-    let mut rows = stmt
-        .query_map([name], stored)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    match rows.len() {
-        0 => Err(Error::bad("MCP server is unknown or disabled")),
-        1 => rows.pop().unwrap().endpoint(false),
-        _ => Err(Error::conflict(
+pub(super) fn endpoint(
+    conn: &Connection,
+    name: &str,
+    cache: &mut super::Connections,
+) -> Result<std::sync::Arc<Endpoint>> {
+    let mut stmt = conn.prepare_cached("SELECT id,revision FROM mcp_servers WHERE deleted=0 AND enabled=1 AND (id=?1 OR name=?1) LIMIT 2")?;
+    let mut rows = stmt.query([name])?;
+    let Some(row) = rows.next()? else {
+        return Err(Error::bad("MCP server is unknown or disabled"));
+    };
+    let id = row.get(0)?;
+    let revision: i64 = row.get(1)?;
+    if rows.next()?.is_some() {
+        return Err(Error::conflict(
             "ambiguous MCP server name; specify server id or rename duplicate",
-        )),
+        ));
     }
+    if let Some((_, hit, _)) = cache
+        .configs
+        .iter()
+        .find(|(key, ep, _)| *key == id && ep.revision == revision)
+    {
+        return Ok(hit.clone());
+    }
+    let endpoint = std::sync::Arc::new(load(conn, id)?.endpoint(false)?);
+    // Charge strings and per-entry container overhead as well as the parsed config itself.
+    let allowed = endpoint
+        .allowed_tools
+        .iter()
+        .flatten()
+        .map(|s| s.capacity() + 64)
+        .sum::<usize>();
+    let bytes = size_of::<Endpoint>()
+        + allowed
+        + match &endpoint.transport {
+            Transport::Http { url, headers, .. } => {
+                url.capacity()
+                    + headers
+                        .iter()
+                        .map(|(k, v)| k.as_str().len() + v.len() + 96)
+                        .sum::<usize>()
+            }
+            Transport::Stdio(s) => {
+                s.command.capacity()
+                    + s.cwd.as_ref().map_or(0, String::capacity)
+                    + s.args.capacity() * size_of::<String>()
+                    + s.args.iter().map(String::capacity).sum::<usize>()
+                    + s.env
+                        .iter()
+                        .map(|(k, v)| k.capacity() + v.capacity() + 96)
+                        .sum::<usize>()
+            }
+        };
+    cache.configs.retain(|(key, _, _)| *key != id);
+    if bytes <= super::BYTE_LIMIT {
+        while cache.configs.len() >= super::MAX_CONNECTIONS
+            || bytes + cache.configs.iter().map(|e| e.2).sum::<usize>() > super::BYTE_LIMIT
+        {
+            cache.configs.pop_front();
+        }
+        cache.configs.push_back((id, endpoint.clone(), bytes));
+    }
+    Ok(endpoint)
 }
 pub(super) fn enabled_servers(conn: &Connection) -> Result<Value> {
     let mut stmt = conn.prepare_cached(

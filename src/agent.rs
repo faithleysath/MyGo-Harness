@@ -11,7 +11,10 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Default)]
@@ -57,29 +60,22 @@ pub async fn start(
 }
 
 impl App {
-    pub fn wake(&self, sid: SessionId) {
+    pub fn wake(&self, sid: SessionId, ticket: ItemId) {
         let app = self.clone();
         self.workers.spawn(async move {
-            let result = if app.exec.presence().known_peer_count() > 0 {
-                app.exec.start_wake_run(&app, sid).await
-            } else {
-                match app.start_worker_inner(sid, true, true).await {
-                    Err(err) if crate::cluster::exec::is_membership_changed_err(&err) => {
-                        app.exec.start_wake_run(&app, sid).await
+            loop {
+                let result = app.exec.start_wake_run(&app, sid, ticket).await;
+                let stopping = app.stopping.is_cancelled();
+                let again = app.db.call(move |s| {
+                    let Some(pending) = s.pending_wakes.get_mut(&sid).filter(|w| w.ticket == ticket) else { return Ok(false); };
+                    if std::mem::take(&mut pending.again) && !stopping && !s.closing && !s.active.contains_key(&sid)
+                        && s.presence.remote_owner(sid).is_none() && session(&s.conn, sid).is_ok_and(|current| current.status == SessionStatus::Idle) {
+                        return Ok(true);
                     }
-                    other => other,
-                }
-            };
-            if let Err(e) = result
-                && !app.stopping.is_cancelled()
-            {
-                tracing::error!(%sid, error=%e, "could not start session for a task event");
-                // Preserve a visible recovery path if the selected model became unavailable.
-                let _ = app
-                    .db
-                    .call(move |s| {
-                        s.pending_wakes.remove(&sid);
-                        s.refresh_local_presence(sid);
+                    s.pending_wakes.remove(&sid);
+                    s.refresh_local_presence(sid);
+                    if let Err(e) = result && !stopping {
+                        tracing::error!(%sid, error=%e, "could not start session for a task event");
                         let can_sync_pause = !matches!(
                             e.0,
                             axum::http::StatusCode::SERVICE_UNAVAILABLE
@@ -108,50 +104,40 @@ impl App {
                                 s.notify_status(sid, "paused", &msg, now);
                             }
                         }
-                        Ok(())
-                    })
-                    .await;
-            } else {
-                let _ = app
-                    .db
-                    .call(move |s| {
-                        if s.pending_wakes.remove(&sid) {
-                            s.refresh_local_presence(sid);
-                        }
-                        Ok(())
-                    })
-                    .await;
+                    }
+                    Ok(false)
+                }).await;
+                if !matches!(again, Ok(true)) { break; }
             }
         });
     }
 
-    pub async fn start_local_checked(&self, sid: SessionId, verify_standalone: bool) -> Result<Session> {
-        self.start_worker_inner(sid, false, verify_standalone).await
+    pub async fn start_local_checked(
+        &self,
+        sid: SessionId,
+        verify_standalone: bool,
+    ) -> Result<Session> {
+        self.start_worker_inner(sid, None, verify_standalone).await
     }
 
     pub(crate) async fn start_wake_checked(
         &self,
         sid: SessionId,
+        ticket: ItemId,
         verify_standalone: bool,
     ) -> Result<Session> {
-        self.start_worker_inner(sid, true, verify_standalone).await
+        self.start_worker_inner(sid, Some(ticket), verify_standalone)
+            .await
     }
 
     async fn start_worker_inner(
         &self,
         sid: SessionId,
-        automatic: bool,
+        ticket: Option<ItemId>,
         verify_standalone: bool,
     ) -> Result<Session> {
+        let automatic = ticket.is_some();
         if automatic && self.exec.presence().remote_owner(sid).is_some() {
-            let _ = self
-                .db
-                .call(move |s| {
-                    s.pending_wakes.remove(&sid);
-                    s.refresh_local_presence(sid);
-                    Ok(())
-                })
-                .await;
             return self
                 .db
                 .call(move |s| Ok(s.session_view(session(&s.conn, sid)?)))
@@ -161,10 +147,14 @@ impl App {
         self.db
             .start_write(
                 sid,
+                ticket,
                 move |conn, active| {
                     if verify_standalone {
-                        let has_peers: bool =
-                            conn.query_row("SELECT EXISTS(SELECT 1 FROM cluster_peers)", [], |r| r.get(0))?;
+                        let has_peers: bool = conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM cluster_peers)",
+                            [],
+                            |r| r.get(0),
+                        )?;
                         if has_peers {
                             return Err(Error::conflict(
                                 "cluster membership changed while starting session",
@@ -225,7 +215,15 @@ impl App {
                     Ok((session(conn, sid)?, StartEffect::Worker(recovered, now)))
                 },
                 move |s, (current, effect)| {
-                    s.pending_wakes.remove(&sid);
+                    // This committed start observed all earlier notifications. A later
+                    // event gets a fresh ticket, even while the cluster gate winds down.
+                    if ticket.is_none()
+                        || s.pending_wakes
+                            .get(&sid)
+                            .is_some_and(|w| Some(w.ticket) == ticket)
+                    {
+                        s.pending_wakes.remove(&sid);
+                    }
                     match effect {
                         StartEffect::None => {
                             s.refresh_local_presence_with(
@@ -327,6 +325,7 @@ impl App {
     }
 }
 fn request_pause(s: &mut Store, sid: SessionId, hard: bool, reason: &str) -> Result<()> {
+    s.pending_wakes.remove(&sid);
     if let Some(control) = s.active.get(&sid).cloned() {
         if !control.soft.is_cancelled() {
             s.status(sid, "pausing", reason)?;
@@ -511,7 +510,7 @@ impl App {
             }
             // The buffered terminal reply and its billing record can commit together.
             let final_report = if streamed.is_ok() && output.final_item.is_some() {
-                Some(report)
+                Some(Arc::new(Mutex::new(report)))
             } else {
                 let (status, reason): (&str, Option<String>) = match &streamed {
                     Ok(()) => ("succeeded", None),
@@ -550,7 +549,13 @@ impl App {
                         let _ = self
                             .db
                             .call(move |s| {
-                                report.finish(&mut s.tx(), call_id, "succeeded", None, finished_at)
+                                report.lock().unwrap().finish(
+                                    &mut s.tx(),
+                                    call_id,
+                                    "succeeded",
+                                    None,
+                                    finished_at,
+                                )
                             })
                             .await;
                     }
@@ -675,7 +680,7 @@ impl App {
                             step_head = next_head;
                         }
                         if let Some(report) = final_report {
-                            report.finish(conn, call_id, "succeeded", None, finished_at)?;
+                            report.lock().unwrap().finish(conn, call_id, "succeeded", None, finished_at)?;
                         }
                         let saved = if let Some(item) = output.final_item {
                             let (id, next_head) = store::add_context_item_at(
@@ -781,7 +786,7 @@ impl App {
                         let _ = self
                             .db
                             .call(move |s| {
-                                report.finish(&mut s.tx(), call_id, "succeeded", None, finished_at)
+                                report.lock().unwrap().finish(&mut s.tx(), call_id, "succeeded", None, finished_at)
                             })
                             .await;
                     }

@@ -239,7 +239,7 @@ impl Report {
     }
 
     pub fn finish(
-        mut self,
+        &mut self,
         tx: &mut DbTx<'_>,
         id: CallId,
         status: &str,
@@ -261,16 +261,16 @@ impl Report {
                 crate::cluster::ledger::CALLS_SCOPE,
                 &origin_node_id,
             )?;
-            let full_usage = self.usage.filter(Value::is_object);
+            let full_usage = self.usage.as_ref().filter(|v| v.is_object());
             let bill = pricing::settle(
                 self.protocol,
                 self.cache_ttl.as_deref(),
                 snapshot,
-                full_usage.as_ref(),
+                full_usage,
             );
-            let stored_usage = full_usage.as_ref().and_then(|v| bounded_json(v, MAX_STORED_RAW_USAGE_BYTES));
+            let stored_usage = full_usage.and_then(|v| bounded_json(v, MAX_STORED_RAW_USAGE_BYTES));
             let stored_reason = reason.map(|r| truncate_utf8(r, MAX_STORED_ERROR_SUMMARY_BYTES));
-            let stored_response_id = clamp_response_id(self.response_id);
+            let stored_response_id = self.response_id.as_deref().filter(|s| s.len() <= MAX_STORED_RESPONSE_ID_BYTES);
             if let Some(ended_at) = self.stream_ended_at {
                 let commit_ms = (Utc::now().timestamp_millis() - ended_at).max(0);
                 let obj = self

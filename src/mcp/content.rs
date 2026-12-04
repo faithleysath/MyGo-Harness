@@ -124,7 +124,7 @@ fn as_object(result: &Value) -> Result<&serde_json::Map<String, Value>, String> 
         .ok_or_else(|| "invalid MCP response".to_owned())
 }
 
-pub(super) fn tool(result: Value) -> Result<Reply, String> {
+pub(super) fn tool(mut result: Value) -> Result<Reply, String> {
     let obj = as_object(&result)?;
     let is_error = match obj.get("isError") {
         None | Some(Value::Null) => false,
@@ -146,9 +146,10 @@ pub(super) fn tool(result: Value) -> Result<Reply, String> {
     for item in items {
         content.push(media.block(item)?);
     }
-    let mut value = json!({"isError":is_error,"content":content});
-    if let Some(structured) = obj.get("structuredContent").filter(|v| !v.is_null()) {
-        value["structuredContent"] = structured.clone();
+    let mut value = json!({"isError":is_error});
+    value["content"] = Value::Array(content);
+    if let Some(structured) = result.get_mut("structuredContent").filter(|v| !v.is_null()) {
+        value["structuredContent"] = structured.take();
     }
     Ok(media.reply(value))
 }

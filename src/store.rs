@@ -174,7 +174,7 @@ type Acknowledge = Box<dyn FnOnce(&mut Store, &Result<()>)>;
 type ApplyWrite = Box<dyn FnOnce(Result<&mut DbTx<'_>>, bool) -> (bool, Acknowledge) + Send>;
 
 struct Write {
-    start_session: Option<SessionId>,
+    start_session: Option<(SessionId, Option<ItemId>)>,
     expected_run_gen: Option<(SessionId, u64)>,
     apply: ApplyWrite,
 }
@@ -185,7 +185,12 @@ impl Write {
         match self.start_session {
             None => !starts,
             // A repeated start must observe the worker published by the previous commit.
-            Some(sid) => starts && !batch.iter().any(|write| write.start_session == Some(sid)),
+            Some((sid, _)) => {
+                starts
+                    && !batch
+                        .iter()
+                        .any(|write| write.start_session.is_some_and(|(id, _)| id == sid))
+            }
         }
     }
 }
@@ -275,6 +280,11 @@ impl Db {
     }
 }
 
+pub struct PendingWake {
+    pub ticket: ItemId,
+    pub again: bool,
+}
+
 pub struct Store {
     pub conn: Connection,
     pub local_node_id: String,
@@ -282,7 +292,7 @@ pub struct Store {
     pub staged: StagedSignals,
     pub validation_cache: ValidationCache,
     pub presence: Arc<PresenceState>,
-    pub pending_wakes: HashSet<SessionId>,
+    pub pending_wakes: HashMap<SessionId, PendingWake>,
     pub active: HashMap<SessionId, Control>,
     pub tasks: HashMap<ItemId, crate::codemode::Task>,
     pub pending_message_cache: crate::codemode::ledger::PendingMessageCache,
@@ -416,7 +426,7 @@ impl Db {
                     staged: StagedSignals::default(),
                     validation_cache,
                     presence,
-                    pending_wakes: HashSet::new(),
+                    pending_wakes: HashMap::new(),
                     active: HashMap::new(),
                     tasks: HashMap::new(),
                     pending_message_cache,
@@ -559,15 +569,17 @@ impl Db {
     pub async fn start_write<T: 'static, R: Send + 'static>(
         &self,
         sid: SessionId,
+        ticket: Option<ItemId>,
         apply: impl FnOnce(&mut DbTx<'_>, bool) -> Result<T> + Send + 'static,
         publish: impl FnOnce(&mut Store, T) -> Result<R> + Send + 'static,
     ) -> Result<R> {
-        self.grouped_write(Some(sid), None, apply, publish).await
+        self.grouped_write(Some((sid, ticket)), None, apply, publish)
+            .await
     }
 
     async fn grouped_write<T: 'static, R: Send + 'static>(
         &self,
-        start_session: Option<SessionId>,
+        start_session: Option<(SessionId, Option<ItemId>)>,
         expected_run_gen: Option<(SessionId, u64)>,
         apply: impl FnOnce(&mut DbTx<'_>, bool) -> Result<T> + Send + 'static,
         publish: impl FnOnce(&mut Store, T) -> Result<R> + Send + 'static,
@@ -742,7 +754,7 @@ impl Store {
 
     pub fn is_local_busy(&self, sid: SessionId) -> bool {
         self.active.contains_key(&sid)
-            || self.pending_wakes.contains(&sid)
+            || self.pending_wakes.contains_key(&sid)
             || crate::codemode::has_session_tasks(self, sid)
     }
 
@@ -808,18 +820,21 @@ impl Store {
                         .is_some_and(|run| run.run_gen == expected_gen);
                     if !valid {
                         let (_, reply) = (write.apply)(
-                            Err(Error::conflict(
-                                "session superseded by cluster update",
-                            )),
+                            Err(Error::conflict("session superseded by cluster update")),
                             false,
                         );
                         replies.push(reply);
                         continue;
                     }
                 }
-                let active = write
-                    .start_session
-                    .is_some_and(|id| active_map.contains_key(&id));
+                let active = write.start_session.is_some_and(|(id, ticket)| {
+                    active_map.contains_key(&id)
+                        || ticket.is_some_and(|t| {
+                            self.pending_wakes
+                                .get(&id)
+                                .is_none_or(|wake| wake.ticket != t)
+                        })
+                });
                 // With one job the outer transaction is already its rollback boundary.
                 if singleton {
                     let (ok, reply) = (write.apply)(
@@ -1012,7 +1027,7 @@ impl Store {
     }
 
     pub fn force_refresh_local_presence(&self, sid: SessionId) {
-        let active = self.active.contains_key(&sid) || self.pending_wakes.contains(&sid);
+        let active = self.active.contains_key(&sid) || self.pending_wakes.contains_key(&sid);
         let active_tasks = crate::codemode::count_session_tasks(self, sid);
         if !active && active_tasks == 0 {
             self.presence.set_local(sid, None);
@@ -1020,7 +1035,9 @@ impl Store {
         }
         let occ = session(&self.conn, sid).ok().map(|info| SessionOccupancy {
             session_id: sid,
-            status: if active && !matches!(info.status, SessionStatus::Running | SessionStatus::Pausing) {
+            status: if active
+                && !matches!(info.status, SessionStatus::Running | SessionStatus::Pausing)
+            {
                 SessionStatus::Running
             } else {
                 info.status
@@ -1042,7 +1059,7 @@ impl Store {
         if self.presence.known_peer_count() == 0 && !self.presence.has_any_local_state() {
             return;
         }
-        let active = self.active.contains_key(&sid) || self.pending_wakes.contains(&sid);
+        let active = self.active.contains_key(&sid) || self.pending_wakes.contains_key(&sid);
         let active_tasks = crate::codemode::count_session_tasks(self, sid);
         if !active && active_tasks == 0 {
             self.presence.set_local(sid, None);
@@ -1052,7 +1069,9 @@ impl Store {
             sid,
             Some(SessionOccupancy {
                 session_id: sid,
-                status: if active && !matches!(status, SessionStatus::Running | SessionStatus::Pausing) {
+                status: if active
+                    && !matches!(status, SessionStatus::Running | SessionStatus::Pausing)
+                {
                     SessionStatus::Running
                 } else {
                     status

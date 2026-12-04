@@ -349,18 +349,18 @@ impl Messages {
         let output = &payload["output"];
         let content = parts(output)?;
         if matches!(self.protocol, Protocol::OpenaiChat) {
-            let media = content.iter().any(|part| text(part).is_none());
             if replay_media {
-                if media {
+                let mut media = content
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| text(p).is_none())
+                    .peekable();
+                if media.peek().is_some() {
                     self.close(page);
                     page.json
                         .extend_from_slice(br#",{"role":"user","content":["#);
                     page.text_block(&format!("Media returned by tool call {id}:"))?;
-                    for (i, part) in content
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, p)| text(p).is_none())
-                    {
+                    for (i, part) in media {
                         page.json.push(b',');
                         page.part(conn, self.protocol, part)
                             .map_err(|err| at_part(i, err))?;
@@ -374,13 +374,15 @@ impl Messages {
                 .extend_from_slice(br#",{"role":"tool","tool_call_id":"#);
             page.value(id)?;
             page.json.extend_from_slice(br#", "content":""#);
+            let mut media = false;
             for (i, part) in content.iter().enumerate() {
                 if i > 0 {
                     page.json.extend_from_slice(br#"\n"#);
                 }
-                page.fragment(
-                    text(part).unwrap_or("[Media in the following message for this tool call.]"),
-                )?;
+                page.fragment(text(part).unwrap_or_else(|| {
+                    media = true;
+                    "[Media in the following message for this tool call.]"
+                }))?;
             }
             page.json.extend_from_slice(br#""}"#);
             return Ok(media);

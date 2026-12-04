@@ -35,6 +35,25 @@ use tokio_util::sync::CancellationToken;
 // Media travels separately from the JSON returned to QuickJS. Base64 counts against the wire budget.
 const BYTE_LIMIT: usize = 2 * 1024 * 1024;
 const WIRE_LIMIT: usize = 16 * 1024 * 1024;
+fn json_size(value: &Value, limit: usize) -> Option<usize> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(buf.len())
+                .ok_or(std::io::ErrorKind::WriteZero)?;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut left = Count(limit);
+    serde_json::to_writer(&mut left, value).ok()?;
+    Some(limit - left.0)
+}
+
 const MAX_CONNECTIONS: usize = 64;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
@@ -64,6 +83,7 @@ impl Slot {
 #[derive(Default)]
 pub struct Connections {
     slots: HashMap<(SessionId, McpServerId), (Arc<Slot>, Instant)>,
+    configs: std::collections::VecDeque<(McpServerId, Arc<config::Endpoint>, usize)>,
     oauth: oauth::Runtime,
 }
 impl Connections {
@@ -94,6 +114,7 @@ impl Connections {
         Ok(slot)
     }
     fn forget(&mut self, id: McpServerId) {
+        self.configs.retain(|(key, _, _)| *key != id);
         self.slots.retain(|(_, server), (slot, _)| {
             if *server == id {
                 slot.retire();
@@ -314,11 +335,10 @@ async fn discover(
     for _ in 0..64 {
         slot.check()?;
         seen.insert(cursor.clone());
-        let mut page = client.list_tools(cursor).await?;
+        let page = client.list_tools(cursor).await?;
         let raw_tools = page
-            .get_mut("tools")
-            .and_then(Value::as_array_mut)
-            .map(std::mem::take)
+            .get("tools")
+            .and_then(Value::as_array)
             .ok_or(McpError::InvalidResponse)?;
         if raw_tools.len() > 4096 {
             return Err("MCP server returned more than 4096 tools in one page"
@@ -351,7 +371,9 @@ async fn discover(
             tools.push(json!({"name":name,"description":description,"inputSchema":schema}));
         }
         if !tools.is_empty() || cursor.is_none() || count >= 4096 {
-            return Ok(Reply::value(json!({"tools":tools,"nextCursor":cursor})));
+            let mut reply = json!({"nextCursor":cursor});
+            reply["tools"] = Value::Array(tools);
+            return Ok(Reply::value(reply));
         }
     }
     // A sparse name filter can span more pages than one scan. The caller can continue from here.
@@ -389,10 +411,10 @@ pub async fn execute(
     };
     let name = server.to_owned();
     let tool_name = tool.map(str::to_owned);
-    let (slot, mut endpoint) = app
+    let (slot, endpoint) = app
         .db
         .call(move |s| {
-            let endpoint = config::endpoint(&s.conn, &name)?;
+            let endpoint = config::endpoint(&s.conn, &name, &mut s.mcp)?;
             if let (Some(allowed), Some(tool)) = (&endpoint.allowed_tools, tool_name)
                 && !allowed.contains(&tool)
             {
@@ -402,7 +424,7 @@ pub async fn execute(
         })
         .await
         .map_err(|e| e.to_string())?;
-    let allowed = endpoint.allowed_tools.take();
+    let allowed = endpoint.allowed_tools.as_ref();
     let duration = Duration::from_millis(endpoint.timeout_ms.into());
     let started = Instant::now();
     let mut sent = false;
@@ -411,7 +433,7 @@ pub async fn execute(
         slot.check()?;
         let client = slot
             .client
-            .get_or_try_init(|| connect(app, endpoint))
+            .get_or_try_init(|| connect(app, (*endpoint).clone()))
             .await?;
         slot.check()?;
         let attempt = match op {
@@ -419,7 +441,7 @@ pub async fn execute(
                 stage("discovering");
                 let query = serde_json::from_value(args.clone())
                     .map_err(|_| "expected string query and cursor")?;
-                discover(client, &slot, query, allowed.as_ref()).await
+                discover(client, &slot, query, allowed).await
             }
             _ => {
                 stage(match op {
@@ -438,7 +460,7 @@ pub async fn execute(
             AttemptError::Local(reason) => reason,
             AttemptError::Service(err) => errors::request(err, &slot, op, sent),
         })?;
-        if reply.value.to_string().len() > BYTE_LIMIT {
+        if json_size(&reply.value, BYTE_LIMIT).is_none() {
             return Err(if sent {
                 "MCP tool replied but its JSON exceeds the byte limit; do not replay a write"
             } else {

@@ -2,8 +2,8 @@ mod messages;
 mod parts;
 mod wire;
 pub(crate) use wire::{
-    BuiltBody, RequestBodyStats, WireRequest, messages_input, reasoning_replayable,
-    record_cache_diff,
+    BuiltBody, ReplayBody, RequestBodyStats, SlotHashes, WireRequest, messages_input,
+    reasoning_replayable, record_cache_diff,
 };
 
 use axum::{
@@ -14,9 +14,14 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use futures_util::{Stream, StreamExt};
 use rusqlite::{Connection, OptionalExtension, blob::ZeroBlob};
 use serde_json::Value;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
 use tokio::sync::Semaphore;
 
 use crate::{
@@ -322,46 +327,126 @@ pub fn save_attachment(
     Ok(id)
 }
 
-#[derive(Clone, Copy)]
+const MEDIA_FRAME: usize = 192 * 1024; // Interior blocks must be divisible by three.
+const MEDIA_READ: usize = MEDIA_FRAME * 4;
+const ENCODED_BUDGET: usize = 4 * 1024 * 1024;
+
+#[derive(Clone)]
 struct AttachmentBlob {
+    id: AttachmentId,
+    mime: Arc<str>,
+    hash: [u8; 32],
     rowid: i64,
     len: usize,
 }
 
+#[derive(Default)]
+struct EncodedBlocks {
+    entries: VecDeque<(([u8; 32], usize, usize), Bytes)>,
+}
+
+impl EncodedBlocks {
+    fn get(&mut self, key: &([u8; 32], usize, usize)) -> Option<Bytes> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let hit = self.entries.remove(pos)?;
+        let bytes = hit.1.clone();
+        self.entries.push_back(hit);
+        Some(bytes)
+    }
+
+    fn put(&mut self, key: ([u8; 32], usize, usize), encoded: String) -> Bytes {
+        static BYTES: Semaphore = Semaphore::const_new(ENCODED_BUDGET);
+        struct Encoded {
+            data: String,
+            _permit: tokio::sync::SemaphorePermit<'static>,
+        }
+        impl AsRef<[u8]> for Encoded {
+            fn as_ref(&self) -> &[u8] {
+                self.data.as_bytes()
+            }
+        }
+        if let Some(hit) = self.get(&key) {
+            return hit;
+        }
+        if self.entries.len() == 64 {
+            self.entries.pop_front();
+        }
+        loop {
+            if let Ok(permit) = BYTES.try_acquire_many(encoded.capacity() as u32) {
+                let bytes = Bytes::from_owner(Encoded {
+                    data: encoded,
+                    _permit: permit,
+                });
+                self.entries.push_back((key, bytes.clone()));
+                return bytes;
+            }
+            // An evicted frame may still be in Hyper's send queue.
+            if self.entries.pop_front().is_none() {
+                return Bytes::from(encoded);
+            }
+        }
+    }
+}
+
 impl AttachmentBlob {
-    fn lookup(conn: &Connection, id: AttachmentId) -> Result<(String, Self)> {
-        let (mime, rowid, len): (String, i64, Option<u32>) = conn
-            .prepare_cached("SELECT mime_type,rowid,length(data) FROM attachments WHERE id=?")?
-            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    fn lookup(conn: &Connection, id: AttachmentId) -> Result<Self> {
+        let (mime, rowid, hash, len): (String, i64, [u8; 32], Option<u32>) = conn
+            .prepare_cached(
+                "SELECT mime_type,rowid,content_hash,length(data) FROM attachments WHERE id=?",
+            )?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         let len = len.ok_or_else(|| {
             Error::conflict(format!("attachment {id} bytes are unavailable locally"))
         })?;
-        Ok((
-            mime,
-            Self {
-                rowid,
-                len: len as usize,
-            },
-        ))
+        Ok(Self {
+            id,
+            mime: mime.into(),
+            hash,
+            rowid,
+            len: len as usize,
+        })
+    }
+
+    fn read(&self, conn: &Connection, offset: usize, n: usize) -> Result<Bytes> {
+        let blob = conn.blob_open(rusqlite::MAIN_DB, "attachments", "data", self.rowid, true)?;
+        let mut bytes = vec![0; n];
+        blob.read_at_exact(&mut bytes, offset)?;
+        Ok(bytes.into())
+    }
+
+    fn encoded_chunks(self, db: Db) -> impl Stream<Item = Result<Bytes>> {
+        static CACHE: std::sync::LazyLock<Mutex<EncodedBlocks>> =
+            std::sync::LazyLock::new(Mutex::default);
+        async_stream::try_stream! {
+            for offset in (0..self.len).step_by(MEDIA_READ) {
+                let blob = self.clone();
+                let key = (self.hash, self.len, offset);
+                // Keep the first two batches of large attachments; a full scan must not evict its own prefix.
+                let cacheable = offset < 2 * MEDIA_READ;
+                let (bytes, encoded) = db.call(move |s| {
+                    let current = s.conn.prepare_cached("SELECT 1 FROM attachments WHERE id=? AND rowid=? AND content_hash=? AND mime_type=? AND byte_len=? AND length(data)=byte_len")?
+                        .exists((blob.id, blob.rowid, &blob.hash, blob.mime.as_ref(), blob.len as i64))?;
+                    if !current { return Err(Error::conflict(format!("attachment {} bytes are unavailable locally", blob.id))); }
+                    if cacheable && let Some(bytes) = CACHE.lock().unwrap().get(&key) { return Ok((bytes, true)); }
+                    Ok((blob.read(&s.conn, offset, MEDIA_READ.min(blob.len - offset))?, false))
+                }).await?;
+                let mut bytes = if encoded { bytes } else {
+                    let text = BASE64_STANDARD.encode(bytes);
+                    if cacheable { CACHE.lock().unwrap().put(key, text) } else { Bytes::from(text) }
+                };
+                while !bytes.is_empty() { yield bytes.split_to((MEDIA_FRAME / 3 * 4).min(bytes.len())); }
+            }
+        }
     }
 
     fn chunks(self, db: Db) -> impl Stream<Item = Result<Bytes>> {
         // Each fresh blob handle walks the overflow chain to its offset. Read four
         // frames per open, then release SQLite before yielding any network bytes.
-        const FRAME: usize = 192 * 1024; // multiple of three for unpadded interior base64
-        const READ: usize = 4 * FRAME;
         async_stream::try_stream! {
-            for offset in (0..self.len).step_by(READ) {
-                let n = READ.min(self.len - offset);
-                let mut bytes = db.call(move |s| {
-                    let blob = s.conn.blob_open(rusqlite::MAIN_DB, "attachments", "data", self.rowid, true)?;
-                    let mut bytes = vec![0; n];
-                    blob.read_at_exact(&mut bytes, offset)?;
-                    Ok(Bytes::from(bytes))
-                }).await?;
-                while !bytes.is_empty() {
-                    yield bytes.split_to(FRAME.min(bytes.len()));
-                }
+            for offset in (0..self.len).step_by(MEDIA_READ) {
+                let blob = self.clone();
+                let mut bytes = db.call(move |s| blob.read(&s.conn, offset, MEDIA_READ.min(blob.len - offset))).await?;
+                while !bytes.is_empty() { yield bytes.split_to(MEDIA_FRAME.min(bytes.len())); }
             }
         }
     }
@@ -369,13 +454,13 @@ impl AttachmentBlob {
 
 async fn download(State(app): State<App>, Path(id): Path<AttachmentId>) -> Result<Response> {
     app.cluster.ensure_attachment_data(id).await?;
-    let (mime, blob) = app
+    let blob = app
         .db
         .call(move |s| AttachmentBlob::lookup(&s.conn, id))
         .await?;
     Ok((
         [
-            (header::CONTENT_TYPE, mime),
+            (header::CONTENT_TYPE, blob.mime.to_string()),
             (header::CONTENT_LENGTH, blob.len.to_string()),
             (header::CONTENT_DISPOSITION, "attachment".to_owned()),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),

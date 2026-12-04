@@ -80,33 +80,30 @@ pub(super) async fn attempt(
             })?
         }
         "mcp.resources" => {
-            let mut page = client.list_resources(page_cursor(args)?).await?;
+            let page = client.list_resources(page_cursor(args)?).await?;
             let next = next_cursor(&page)?;
             let resources = page
-                .get_mut("resources")
+                .get("resources")
                 .filter(|v| v.is_array())
-                .map(Value::take)
                 .ok_or(McpError::InvalidResponse)?;
             Reply::value(json!({"resources":resources,"nextCursor":next}))
         }
         "mcp.resourceTemplates" => {
-            let mut page = client.list_resource_templates(page_cursor(args)?).await?;
+            let page = client.list_resource_templates(page_cursor(args)?).await?;
             let next = next_cursor(&page)?;
             let templates = page
-                .get_mut("resourceTemplates")
+                .get("resourceTemplates")
                 .filter(|v| v.is_array())
-                .map(Value::take)
                 .ok_or(McpError::InvalidResponse)?;
             Reply::value(json!({"resourceTemplates":templates,"nextCursor":next}))
         }
         "mcp.readResource" => content::resource(client.read_resource(string(args, "uri")?).await?)?,
         "mcp.prompts" => {
-            let mut page = client.list_prompts(page_cursor(args)?).await?;
+            let page = client.list_prompts(page_cursor(args)?).await?;
             let next = next_cursor(&page)?;
             let prompts = page
-                .get_mut("prompts")
+                .get("prompts")
                 .filter(|v| v.is_array())
-                .map(Value::take)
                 .ok_or(McpError::InvalidResponse)?;
             Reply::value(json!({"prompts":prompts,"nextCursor":next}))
         }
@@ -122,7 +119,11 @@ pub(super) async fn attempt(
             } else {
                 None
             };
-            content::prompt(client.get_prompt(string(args, "name")?, prompt_args).await?)?
+            content::prompt(
+                client
+                    .get_prompt(string(args, "name")?, prompt_args)
+                    .await?,
+            )?
         }
         _ => return Err(AttemptError::Local("unknown MCP operation".into())),
     };

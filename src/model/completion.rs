@@ -122,8 +122,8 @@ impl Block {
                     name
                 };
                 let arguments = if truncated {
-                    let valid_obj = serde_json::from_str::<Value>(&self.content)
-                        .is_ok_and(|v| v.is_object());
+                    let valid_obj =
+                        serde_json::from_str::<Value>(&self.content).is_ok_and(|v| v.is_object());
                     if valid_obj {
                         self.content
                     } else {
@@ -166,6 +166,88 @@ impl Block {
         item["protocol"] = protocol.as_str().into();
         Ok(Some(item))
     }
+}
+
+// A one-choice delta is the common Chat shape. Unsupported value types, escapes or
+// mixed tool/usage/terminal frames fall through before changing decoder state.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatChunk<'a> {
+    #[serde(borrow)]
+    id: Option<&'a str>,
+    #[serde(rename = "type")]
+    kind: Option<&'a str>,
+    error: Option<()>,
+    usage: Option<()>,
+    #[serde(rename = "object")]
+    _object: Option<&'a str>,
+    #[serde(rename = "model")]
+    _model: Option<&'a str>,
+    #[serde(rename = "created")]
+    _created: Option<i64>,
+    #[serde(rename = "system_fingerprint")]
+    _fingerprint: Option<&'a str>,
+    #[serde(rename = "service_tier")]
+    _tier: Option<&'a str>,
+    choices: [ChatChoice<'a>; 1],
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatChoice<'a> {
+    index: Option<u64>,
+    finish_reason: Option<()>,
+    #[serde(rename = "logprobs")]
+    _logprobs: Option<()>,
+    #[serde(borrow)]
+    delta: ChatDelta<'a>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatDelta<'a> {
+    content: Option<&'a str>,
+    refusal: Option<&'a str>,
+    reasoning_content: Option<&'a str>,
+    reasoning: Option<&'a str>,
+    #[serde(rename = "role")]
+    _role: Option<&'a str>,
+    #[serde(borrow)]
+    tool_calls: Option<[ToolDelta<'a>; 1]>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolDelta<'a> {
+    index: u64,
+    id: Option<&'a str>,
+    #[serde(rename = "type")]
+    _kind: Option<&'a str>,
+    #[serde(borrow)]
+    function: ToolFunction<'a>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolFunction<'a> {
+    name: Option<&'a str>,
+    arguments: Option<&'a str>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageChunk<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    index: usize,
+    error: Option<()>,
+    #[serde(borrow)]
+    delta: MessageDelta<'a>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageDelta<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    text: Option<&'a str>,
+    thinking: Option<&'a str>,
+    partial_json: Option<&'a str>,
+    signature: Option<&'a str>,
 }
 
 impl Decoder {
@@ -250,6 +332,66 @@ impl Decoder {
                 _ => Err(super::transient("incomplete model stream")),
             };
         }
+        match &mut self.state {
+            State::Chat(chat) if chat.finish.is_none() => {
+                if let Ok(chunk) = serde_json::from_str::<ChatChunk>(data) {
+                    let [choice] = chunk.choices;
+                    if chunk.kind != Some("error")
+                        && chunk.error.is_none()
+                        && chunk.usage.is_none()
+                        && choice.index.unwrap_or(0) == 0
+                        && choice.finish_reason.is_none()
+                    {
+                        if report.response_id.is_none() {
+                            report.response_id = chunk.id.map(str::to_owned);
+                        }
+                        let d = choice.delta;
+                        chat.fragments(
+                            d.reasoning_content
+                                .filter(|s| !s.is_empty())
+                                .or(d.reasoning),
+                            d.content,
+                            d.refusal,
+                            &mut self.drafts,
+                            sink,
+                        )?;
+                        if let Some([tool]) = d.tool_calls {
+                            chat.tool_delta(
+                                tool.index,
+                                tool.id.unwrap_or_default(),
+                                tool.function.name.unwrap_or_default(),
+                                tool.function.arguments,
+                                &mut self.drafts,
+                                sink,
+                            )?;
+                        }
+                        return Ok(false);
+                    }
+                }
+            }
+            State::Messages(messages) => {
+                if let Ok(chunk) = serde_json::from_str::<MessageChunk>(data)
+                    && chunk.kind == "content_block_delta"
+                    && chunk.error.is_none()
+                    && messages.active == Some(chunk.index)
+                {
+                    messages.delta(
+                        chunk.index,
+                        Some(chunk.delta.kind),
+                        |field| match field {
+                            "text" => chunk.delta.text,
+                            "thinking" => chunk.delta.thinking,
+                            "signature" => chunk.delta.signature,
+                            _ => chunk.delta.partial_json,
+                        },
+                        &mut self.drafts,
+                        sink,
+                    )?;
+                    return Ok(false);
+                }
+            }
+            _ => (),
+        }
         let mut event: Value =
             serde_json::from_str(data).map_err(|_| fatal("invalid model event JSON"))?;
         if !event["error"].is_null() || event["type"] == "error" {
@@ -293,6 +435,69 @@ struct Chat {
 }
 
 impl Chat {
+    fn tool_delta(
+        &mut self,
+        wire_index: u64,
+        id_fragment: &str,
+        name_fragment: &str,
+        args: Option<&str>,
+        drafts: &mut Drafts,
+        sink: &mut DeltaBatcher<'_>,
+    ) -> Result<()> {
+        let slot = match self.tools.entry(wire_index) {
+            std::collections::btree_map::Entry::Vacant(slot) => *slot.insert(drafts.start(
+                Kind::Tool {
+                    id: id_fragment.into(),
+                    name: name_fragment.into(),
+                },
+                sink,
+            )?),
+            std::collections::btree_map::Entry::Occupied(slot) => {
+                let index = *slot.get();
+                drafts.charge(id_fragment.len() + name_fragment.len())?;
+                let Kind::Tool { id, name } = &mut drafts.blocks[index].kind else {
+                    unreachable!()
+                };
+                id.push_str(id_fragment);
+                name.push_str(name_fragment);
+                index
+            }
+        };
+        if let Some(args) = args {
+            drafts.append(slot, args, sink)?;
+        }
+        Ok(())
+    }
+
+    fn fragments(
+        &mut self,
+        thinking: Option<&str>,
+        text: Option<&str>,
+        refusal: Option<&str>,
+        drafts: &mut Drafts,
+        sink: &mut DeltaBatcher<'_>,
+    ) -> Result<()> {
+        for (slot, fragment, kind) in [
+            (
+                &mut self.thinking,
+                thinking,
+                Kind::Thinking {
+                    signature: String::new(),
+                },
+            ),
+            (&mut self.text, text, Kind::Text),
+            (&mut self.refusal, refusal, Kind::Refusal),
+        ] {
+            if let Some(fragment) = fragment.filter(|s| !s.is_empty()) {
+                let index = match *slot {
+                    Some(i) => i,
+                    None => *slot.insert(drafts.start(kind, sink)?),
+                };
+                drafts.append(index, fragment, sink)?;
+            }
+        }
+        Ok(())
+    }
     fn frame(
         &mut self,
         event: &mut Value,
@@ -332,56 +537,30 @@ impl Chat {
             }
             return Ok(());
         }
-        for (slot, fragment, kind) in [
-            (
-                &mut self.thinking,
-                delta["reasoning_content"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| delta["reasoning"].as_str()),
-                Kind::Thinking {
-                    signature: String::new(),
-                },
-            ),
-            (&mut self.text, delta["content"].as_str(), Kind::Text),
-            (&mut self.refusal, delta["refusal"].as_str(), Kind::Refusal),
-        ] {
-            if let Some(fragment) = fragment.filter(|s| !s.is_empty()) {
-                let index = match *slot {
-                    Some(index) => index,
-                    None => *slot.insert(drafts.start(kind, sink)?),
-                };
-                drafts.append(index, fragment, sink)?;
-            }
-        }
+        self.fragments(
+            delta["reasoning_content"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| delta["reasoning"].as_str()),
+            delta["content"].as_str(),
+            delta["refusal"].as_str(),
+            drafts,
+            sink,
+        )?;
         for call in delta["tool_calls"].as_array().into_iter().flatten() {
             let wire_index = call["index"]
                 .as_u64()
                 .ok_or_else(|| fatal("missing chat tool_call index"))?;
             let id_fragment = call["id"].as_str().unwrap_or_default();
             let name_fragment = call["function"]["name"].as_str().unwrap_or_default();
-            let slot = match self.tools.entry(wire_index) {
-                std::collections::btree_map::Entry::Vacant(slot) => *slot.insert(drafts.start(
-                    Kind::Tool {
-                        id: id_fragment.into(),
-                        name: name_fragment.into(),
-                    },
-                    sink,
-                )?),
-                std::collections::btree_map::Entry::Occupied(slot) => {
-                    let index = *slot.get();
-                    drafts.charge(id_fragment.len() + name_fragment.len())?;
-                    let Kind::Tool { id, name } = &mut drafts.blocks[index].kind else {
-                        unreachable!()
-                    };
-                    id.push_str(id_fragment);
-                    name.push_str(name_fragment);
-                    index
-                }
-            };
-            if let Some(args) = call["function"]["arguments"].as_str() {
-                drafts.append(slot, args, sink)?;
-            }
+            self.tool_delta(
+                wire_index,
+                id_fragment,
+                name_fragment,
+                call["function"]["arguments"].as_str(),
+                drafts,
+                sink,
+            )?;
         }
         self.finish = choice["finish_reason"].as_str().map(|reason| match reason {
             "stop" | "tool_calls" => Ok(()),
@@ -444,21 +623,21 @@ impl Messages {
         Ok(())
     }
 
-    fn append_delta(
+    fn delta<'a>(
         &self,
         slot: usize,
-        delta: &Value,
+        kind: Option<&str>,
+        value: impl Fn(&str) -> Option<&'a str>,
         drafts: &mut Drafts,
         sink: &mut DeltaBatcher<'_>,
     ) -> Result<()> {
-        let field = match (&drafts.blocks[slot].kind, delta["type"].as_str()) {
+        let field = match (&drafts.blocks[slot].kind, kind) {
             (Kind::Text, Some("text_delta")) => "text",
             (Kind::Thinking { .. }, Some("thinking_delta")) => "thinking",
             (Kind::Tool { .. }, Some("input_json_delta")) => "partial_json",
             (Kind::Thinking { .. }, Some("signature_delta")) => {
-                let sig = delta["signature"]
-                    .as_str()
-                    .ok_or_else(|| fatal("missing thinking signature delta"))?;
+                let sig =
+                    value("signature").ok_or_else(|| fatal("missing thinking signature delta"))?;
                 drafts.charge(sig.len())?;
                 if let Kind::Thinking { signature } = &mut drafts.blocks[slot].kind {
                     signature.push_str(sig);
@@ -467,9 +646,7 @@ impl Messages {
             }
             _ => return Err(fatal("unexpected Anthropic content delta")),
         };
-        let text = delta[field]
-            .as_str()
-            .ok_or_else(|| fatal("missing Anthropic delta value"))?;
+        let text = value(field).ok_or_else(|| fatal("missing Anthropic delta value"))?;
         drafts.append(slot, text, sink)
     }
 
@@ -501,7 +678,14 @@ impl Messages {
                 self.start_block(&event["content_block"], drafts, sink)?;
             }
             Some("content_block_delta") if self.active.is_some() && self.active == index => {
-                self.append_delta(self.active.unwrap(), &event["delta"], drafts, sink)?;
+                let d = &event["delta"];
+                self.delta(
+                    self.active.unwrap(),
+                    d["type"].as_str(),
+                    |key| d[key].as_str(),
+                    drafts,
+                    sink,
+                )?;
             }
             Some("content_block_stop") if self.active.is_some() && self.active == index => {
                 let slot = self.active.take().unwrap();

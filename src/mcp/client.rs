@@ -124,7 +124,8 @@ impl Drop for HttpTransport {
 struct CacheEntry {
     key: (&'static str, Option<String>),
     expires_at: Instant,
-    val: Value,
+    val: Arc<Value>,
+    bytes: usize,
 }
 
 #[derive(Default)]
@@ -141,7 +142,7 @@ impl ResponseCache {
         }
     }
 
-    fn get(&mut self, epoch: u64, key: &(&'static str, Option<String>)) -> Option<Value> {
+    fn get(&mut self, epoch: u64, key: &(&'static str, Option<String>)) -> Option<Arc<Value>> {
         self.sync_epoch(epoch);
         if epoch < self.epoch {
             return None;
@@ -159,7 +160,8 @@ impl ResponseCache {
         req_epoch: u64,
         cur_epoch: u64,
         key: (&'static str, Option<String>),
-        val: Value,
+        val: Arc<Value>,
+        size: usize,
     ) {
         self.sync_epoch(cur_epoch);
         if req_epoch != cur_epoch || cur_epoch != self.epoch {
@@ -168,17 +170,20 @@ impl ResponseCache {
         let now = Instant::now();
         self.entries.retain(|entry| entry.expires_at > now);
         let expires_at = now + Duration::from_secs(5);
-        if let Some(existing) = self.entries.iter_mut().find(|entry| entry.key == key) {
-            existing.expires_at = expires_at;
-            existing.val = val;
+        let bytes = size + key.1.as_ref().map_or(0, String::capacity);
+        self.entries.retain(|entry| entry.key != key);
+        if bytes > super::BYTE_LIMIT {
             return;
         }
-        if self.entries.len() >= 4 {
+        while self.entries.len() >= 4
+            || bytes + self.entries.iter().map(|e| e.bytes).sum::<usize>() > super::BYTE_LIMIT
+        {
             self.entries.remove(0);
         }
         self.entries.push(CacheEntry {
             key,
             expires_at,
+            bytes,
             val,
         });
     }
@@ -192,7 +197,7 @@ pub(super) struct Client {
     cache_epoch: Arc<AtomicU64>,
 }
 
-pub(super) fn parse_rpc_message(msg: &Value) -> Result<Value, McpError> {
+pub(super) fn parse_rpc_message(mut msg: Value) -> Result<Value, McpError> {
     if let Some(err) = msg.get("error") {
         let Some(obj) = err.as_object() else {
             return Err(McpError::InvalidResponse);
@@ -205,8 +210,8 @@ pub(super) fn parse_rpc_message(msg: &Value) -> Result<Value, McpError> {
             .to_owned();
         return Err(McpError::Protocol { code, message });
     }
-    msg.get("result")
-        .cloned()
+    msg.get_mut("result")
+        .map(Value::take)
         .ok_or(McpError::InvalidResponse)
 }
 
@@ -214,7 +219,7 @@ fn check_rpc_error(body: &[u8]) -> Result<(), McpError> {
     if let Ok(msg) = serde_json::from_slice::<Value>(body)
         && msg.get("error").is_some()
     {
-        parse_rpc_message(&msg)?;
+        parse_rpc_message(msg)?;
     }
     Ok(())
 }
@@ -344,11 +349,7 @@ enum IncomingRpc {
     Ignore,
 }
 
-fn match_rpc_message(
-    msg: &Value,
-    expected_id: u64,
-    cache_epoch: &AtomicU64,
-) -> IncomingRpc {
+fn match_rpc_message(msg: Value, expected_id: u64, cache_epoch: &AtomicU64) -> IncomingRpc {
     if let Some(method) = msg.get("method").and_then(Value::as_str) {
         if let Some(id) = msg.get("id")
             && !id.is_null()
@@ -444,7 +445,7 @@ impl HttpTransport {
         (headers, session_was_attached)
     }
 
-    async fn post_reply(&self, payload: &[u8]) {
+    async fn post_reply(&self, payload: Vec<u8>) {
         if self.inner.closed.load(Ordering::Acquire) {
             return;
         }
@@ -464,7 +465,7 @@ impl HttpTransport {
                 .http
                 .post(&self.inner.url)
                 .headers(headers)
-                .body(payload.to_vec())
+                .body(payload)
                 .send(),
         )
         .await
@@ -478,7 +479,7 @@ impl HttpTransport {
 
     async fn handle_sse_message(
         &self,
-        msg: &Value,
+        msg: Value,
         expected_id: u64,
     ) -> Option<Result<Value, McpError>> {
         match match_rpc_message(msg, expected_id, &self.inner.cache_epoch) {
@@ -490,7 +491,7 @@ impl HttpTransport {
                     json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"method not found"}})
                 };
                 if let Ok(bytes) = serde_json::to_vec(&reply) {
-                    self.post_reply(&bytes).await;
+                    self.post_reply(bytes).await;
                 }
                 None
             }
@@ -500,7 +501,7 @@ impl HttpTransport {
 
     async fn post(
         &self,
-        payload: &[u8],
+        payload: Vec<u8>,
         expected_id: Option<u64>,
     ) -> Result<Option<Value>, McpError> {
         if self.inner.closed.load(Ordering::Acquire) {
@@ -518,7 +519,7 @@ impl HttpTransport {
             .http
             .post(&self.inner.url)
             .headers(headers)
-            .body(payload.to_vec())
+            .body(payload)
             .send()
             .await
             .map_err(classify_reqwest_error)?;
@@ -582,7 +583,7 @@ impl HttpTransport {
             let body = read_bounded(response).await?;
             let msg =
                 serde_json::from_slice::<Value>(&body).map_err(|_| McpError::InvalidResponse)?;
-            return match match_rpc_message(&msg, expected_id, &self.inner.cache_epoch) {
+            return match match_rpc_message(msg, expected_id, &self.inner.cache_epoch) {
                 IncomingRpc::Response(res) => res.map(Some),
                 IncomingRpc::ServerRequest { .. } | IncomingRpc::Ignore => {
                     Err(McpError::InvalidResponse)
@@ -599,7 +600,7 @@ impl HttpTransport {
                         continue;
                     }
                     if let Ok(msg) = serde_json::from_slice::<Value>(&event)
-                        && let Some(res) = self.handle_sse_message(&msg, expected_id).await
+                        && let Some(res) = self.handle_sse_message(msg, expected_id).await
                     {
                         return res.map(Some);
                     }
@@ -608,7 +609,7 @@ impl HttpTransport {
             if let Some(event) = decoder.finish()?
                 && !event.is_empty()
                 && let Ok(msg) = serde_json::from_slice::<Value>(&event)
-                && let Some(res) = self.handle_sse_message(&msg, expected_id).await
+                && let Some(res) = self.handle_sse_message(msg, expected_id).await
             {
                 return res.map(Some);
             }
@@ -741,31 +742,54 @@ impl Client {
         }
     }
 
-    async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
-        let mut msg = json!({"jsonrpc": "2.0", "method": method});
-        if let Some(ref p) = params {
-            msg["params"] = p.clone();
+    fn payload(&self, msg: &Value) -> Result<Vec<u8>, McpError> {
+        if matches!(self.transport, Transport::Stdio(_)) {
+            struct Line(Vec<u8>);
+            impl std::io::Write for Line {
+                fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                    self.0.reserve(bytes.len() + 1);
+                    self.0.extend_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut line = Line(Vec::with_capacity(128));
+            serde_json::to_writer(&mut line, msg).map_err(|_| McpError::InvalidResponse)?;
+            line.0.push(b'\n');
+            Ok(line.0)
+        } else {
+            serde_json::to_vec(msg).map_err(|_| McpError::InvalidResponse)
         }
-        let payload = serde_json::to_vec(&msg).map_err(|_| McpError::InvalidResponse)?;
+    }
+
+    async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
+        let mut msg = json!({"jsonrpc":"2.0","method":method});
+        if let Some(p) = params {
+            msg["params"] = p;
+        }
+        let payload = self.payload(&msg)?;
         match &self.transport {
             Transport::Http(http) => {
-                http.post(&payload, None).await?;
+                http.post(payload, None).await?;
                 Ok(())
             }
-            Transport::Stdio(stdio) => stdio.notify(&payload).await,
+            Transport::Stdio(stdio) => stdio.notify(payload).await,
         }
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        let payload = serde_json::to_vec(&msg).map_err(|_| McpError::InvalidResponse)?;
+        let mut msg = json!({"jsonrpc":"2.0","id":id,"method":method});
+        msg["params"] = params;
+        let payload = self.payload(&msg)?;
         match &self.transport {
             Transport::Http(http) => http
-                .post(&payload, Some(id))
+                .post(payload, Some(id))
                 .await?
                 .ok_or(McpError::InvalidResponse),
-            Transport::Stdio(stdio) => stdio.request(id, &payload).await,
+            Transport::Stdio(stdio) => stdio.request(id, payload).await,
         }
     }
 
@@ -773,7 +797,7 @@ impl Client {
         &self,
         method: &'static str,
         cursor: Option<String>,
-    ) -> Result<Value, McpError> {
+    ) -> Result<Arc<Value>, McpError> {
         let key = (method, cursor.clone());
         let req_epoch = self.cache_epoch.load(Ordering::Acquire);
         if let Some(cache) = &self.cache
@@ -785,29 +809,34 @@ impl Client {
             Some(c) => json!({"cursor": c}),
             None => json!({}),
         };
-        let result = self.request(method, params).await?;
-        if let Some(cache) = &self.cache {
+        let result = Arc::new(self.request(method, params).await?);
+        if let Some(cache) = &self.cache
+            && let Some(size) = super::json_size(&result, super::BYTE_LIMIT)
+        {
             let cur_epoch = self.cache_epoch.load(Ordering::Acquire);
             cache
                 .lock()
                 .await
-                .insert(req_epoch, cur_epoch, key, result.clone());
+                .insert(req_epoch, cur_epoch, key, result.clone(), size);
         }
         Ok(result)
     }
 
-    pub(super) async fn list_tools(&self, cursor: Option<String>) -> Result<Value, McpError> {
+    pub(super) async fn list_tools(&self, cursor: Option<String>) -> Result<Arc<Value>, McpError> {
         self.list_cached("tools/list", cursor).await
     }
 
-    pub(super) async fn list_resources(&self, cursor: Option<String>) -> Result<Value, McpError> {
+    pub(super) async fn list_resources(
+        &self,
+        cursor: Option<String>,
+    ) -> Result<Arc<Value>, McpError> {
         self.list_cached("resources/list", cursor).await
     }
 
     pub(super) async fn list_resource_templates(
         &self,
         cursor: Option<String>,
-    ) -> Result<Value, McpError> {
+    ) -> Result<Arc<Value>, McpError> {
         self.list_cached("resources/templates/list", cursor).await
     }
 
@@ -815,7 +844,10 @@ impl Client {
         self.request("resources/read", json!({"uri": uri})).await
     }
 
-    pub(super) async fn list_prompts(&self, cursor: Option<String>) -> Result<Value, McpError> {
+    pub(super) async fn list_prompts(
+        &self,
+        cursor: Option<String>,
+    ) -> Result<Arc<Value>, McpError> {
         self.list_cached("prompts/list", cursor).await
     }
 

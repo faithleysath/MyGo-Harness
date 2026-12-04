@@ -1363,9 +1363,14 @@ impl ExecPlane {
         self.finish_connected_start(sid, gate, started).await
     }
 
-    pub async fn start_wake_run(&self, app: &App, sid: SessionId) -> Result<Session> {
+    pub async fn start_wake_run(
+        &self,
+        app: &App,
+        sid: SessionId,
+        ticket: crate::id::ItemId,
+    ) -> Result<Session> {
         if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
-            match app.start_wake_checked(sid, true).await {
+            match app.start_wake_checked(sid, ticket, true).await {
                 Err(err) if is_membership_changed_err(&err) => {}
                 other => return other,
             }
@@ -1375,13 +1380,13 @@ impl ExecPlane {
         let _guard = lock.lock().await;
 
         if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
-            match app.start_wake_checked(sid, true).await {
+            match app.start_wake_checked(sid, ticket, true).await {
                 Err(err) if is_membership_changed_err(&err) => {}
                 other => return other,
             }
         }
         if self.presence.local_owner(sid).is_some() {
-            return app.start_wake_checked(sid, false).await;
+            return app.start_wake_checked(sid, ticket, false).await;
         }
 
         let gate = self
@@ -1392,7 +1397,7 @@ impl ExecPlane {
                 },
             )
             .await?;
-        let started = app.start_wake_checked(sid, false).await;
+        let started = app.start_wake_checked(sid, ticket, false).await;
         self.finish_connected_start(sid, gate, started).await
     }
 
@@ -2738,7 +2743,7 @@ impl ExecServer {
                 &mut send,
                 &ExecResp::SseEvent {
                     event: "stream.snapshot".into(),
-                    data: snap.to_string(),
+                    data: snap.data().to_owned(),
                 },
             )
             .await
@@ -2755,12 +2760,12 @@ impl ExecServer {
                 ev = stream.next(&self.app) => ev,
             };
             match next {
-                NextSessionNotice::Event { event, data, .. } => {
+                NextSessionNotice::Event(notice) => {
                     if write_exec_frame(
                         &mut send,
                         &ExecResp::SseEvent {
-                            event: event.into_owned(),
-                            data: data.to_string(),
+                            event: notice.name().into(),
+                            data: notice.data().to_owned(),
                         },
                     )
                     .await

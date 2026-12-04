@@ -59,12 +59,13 @@ pub(super) async fn body(
     .await
 }
 #[derive(Deserialize)]
-struct Frame {
-    #[serde(rename = "type")]
-    kind: String,
+struct Frame<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: std::borrow::Cow<'a, str>,
     item: Option<Value>,
     output_index: Option<u32>,
-    delta: Option<String>,
+    #[serde(default, borrow, deserialize_with = "borrow_delta")]
+    delta: Option<std::borrow::Cow<'a, str>>,
     message: Option<String>,
     code: Option<Value>,
     error: Option<Value>,
@@ -79,7 +80,14 @@ struct ResponseMetadata {
     error: Option<Value>,
     incomplete_details: Option<Value>,
 }
-impl Frame {
+fn borrow_delta<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<std::borrow::Cow<'de, str>>, D::Error> {
+    #[derive(Deserialize)]
+    struct Text<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+    Ok(Option::<Text>::deserialize(d)?.map(|v| v.0))
+}
+impl Frame<'_> {
     fn observe(&mut self, report: &mut Report) {
         if let Some(r) = &mut self.response {
             if let Some(id) = r.id.take() {
@@ -96,11 +104,20 @@ impl Turn<'_> {
     pub(super) async fn responses_frame(
         &mut self,
         data: &str,
+        single_line: bool,
     ) -> std::result::Result<bool, Failure> {
         if data.trim_end() == "[DONE]" {
             return Err(transient("missing response.completed"));
         }
         let mut frame: Frame = serde_json::from_str(data).map_err(|e| {
+            // Preserve the error coordinates of the original newline-terminated SSE payload.
+            let e = if single_line && e.is_eof() {
+                serde_json::from_str::<Frame>(&format!("{data}\n"))
+                    .err()
+                    .unwrap_or(e)
+            } else {
+                e
+            };
             fatal(format!(
                 "invalid model event at line {}, column {}",
                 e.line(),
@@ -108,7 +125,7 @@ impl Turn<'_> {
             ))
         })?;
         frame.observe(&mut self.out.report);
-        match frame.kind.as_str() {
+        match frame.kind.as_ref() {
             "response.completed" => {
                 self.batcher.flush();
                 if let Some((idx, item)) = self.pending_answer.take() {
@@ -148,7 +165,11 @@ impl Turn<'_> {
                     .and_then(|r| r.error.as_ref())
                     .or(frame.error.as_ref());
                 let detail = err_obj
-                    .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
+                    .and_then(|e| {
+                        e.get("message")
+                            .and_then(Value::as_str)
+                            .or_else(|| e.as_str())
+                    })
                     .or(frame.message.as_deref())
                     .or(incomplete_reason)
                     .unwrap_or("model request unsuccessful");

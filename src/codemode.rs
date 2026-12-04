@@ -461,10 +461,22 @@ fn notice(s: &mut Store, sid: SessionId, id: ItemId) {
 }
 fn event_saved(s: &mut Store, app: &App, sid: SessionId, id: ItemId, notify: bool) {
     notice(s, sid, id);
-    if notify && !s.closing && !s.active.contains_key(&sid) && s.presence.remote_owner(sid).is_none() {
-        s.pending_wakes.insert(sid);
-        s.refresh_local_presence(sid);
-        app.wake(sid);
+    if notify
+        && !s.closing
+        && !s.active.contains_key(&sid)
+        && s.presence.remote_owner(sid).is_none()
+    {
+        match s.pending_wakes.entry(sid) {
+            std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().again = true,
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(crate::store::PendingWake {
+                    ticket: id,
+                    again: false,
+                });
+                s.refresh_local_presence(sid);
+                app.wake(sid, id);
+            }
+        }
     }
 }
 
@@ -1224,12 +1236,7 @@ fn remove_task(s: &mut Store, id: ItemId) -> Task {
     task
 }
 
-fn complete(
-    s: &mut Store,
-    app: &App,
-    id: ItemId,
-    result: &Outcome,
-) -> Result<()> {
+fn complete(s: &mut Store, app: &App, id: ItemId, result: &Outcome) -> Result<()> {
     let (sid, cur_gen) = {
         let task = &s.tasks[&id];
         (task.origin.sid, s.reset_gen(task.origin.sid))
@@ -1239,7 +1246,7 @@ fn complete(
         let mut task = remove_task(s, id);
         s.refresh_local_presence(sid);
         if !s.active.contains_key(&sid)
-            && !s.pending_wakes.contains(&sid)
+            && !s.pending_wakes.contains_key(&sid)
             && !has_session_tasks(s, sid)
             && let Ok(info) = session(&s.conn, sid)
         {
@@ -1248,7 +1255,9 @@ fn complete(
         s.wake_waiters(sid);
         task.delivered();
         if let Some(k) = task.kill {
-            let _ = k.reply.send(json!({"id": id.task_id(), "status": "not_active"}));
+            let _ = k
+                .reply
+                .send(json!({"id": id.task_id(), "status": "not_active"}));
         }
         return Ok(());
     }
@@ -1358,7 +1367,7 @@ fn complete(
     }
     s.refresh_local_presence(sid);
     if !s.active.contains_key(&sid)
-        && !s.pending_wakes.contains(&sid)
+        && !s.pending_wakes.contains_key(&sid)
         && !has_session_tasks(s, sid)
         && let Ok(info) = session(&s.conn, sid)
     {

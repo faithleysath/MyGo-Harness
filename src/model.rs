@@ -25,7 +25,8 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 use tokio_util::{
-    codec::{FramedRead, LinesCodec},
+    bytes::{Bytes, BytesMut},
+    codec::{Decoder, FramedRead, LinesCodecError},
     io::StreamReader,
     sync::CancellationToken,
 };
@@ -106,7 +107,7 @@ pub struct Output {
     pub tasks: JoinSet<Result<()>>,
     pub deferred_waits: Vec<(crate::codemode::Call, String)>,
     pub current_head: Option<ContextNodeId>,
-    pub slot_hashes: Vec<u64>,
+    pub slot_hashes: crate::media::SlotHashes,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -125,8 +126,8 @@ struct RetryBodyKey {
 
 pub struct CachedBody {
     key: RetryBodyKey,
-    bytes: axum::body::Bytes,
-    slot_hashes: Vec<u64>,
+    bytes: crate::media::ReplayBody,
+    slot_hashes: crate::media::SlotHashes,
 }
 pub enum Failure {
     Cancelled,
@@ -389,7 +390,9 @@ async fn read_error_detail(res: reqwest::Response) -> Option<String> {
     let mut stream = res.bytes_stream();
     let _ = timeout(Duration::from_secs(5), async {
         while let Some(Ok(chunk)) = stream.next().await {
-            let take = ERROR_BODY_LIMIT.saturating_sub(bytes.len()).min(chunk.len());
+            let take = ERROR_BODY_LIMIT
+                .saturating_sub(bytes.len())
+                .min(chunk.len());
             bytes.extend_from_slice(&chunk[..take]);
             if bytes.len() >= ERROR_BODY_LIMIT {
                 break;
@@ -421,6 +424,60 @@ async fn read_error_detail(res: reqwest::Response) -> Option<String> {
     }
     Some(trimmed.to_owned())
 }
+// Both consumers stop at the first error. Keep the undecoded suffix in FramedRead
+// across cancellation, and hand completed lines out as views of its read buffer.
+pub(crate) struct SseLines {
+    limit: usize,
+    scanned: usize,
+}
+impl SseLines {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self { limit, scanned: 0 }
+    }
+}
+impl Decoder for SseLines {
+    type Item = Bytes;
+    type Error = LinesCodecError;
+    fn decode(
+        &mut self,
+        buf: &mut BytesMut,
+    ) -> std::result::Result<Option<Bytes>, LinesCodecError> {
+        let end = buf.len().min(self.limit + 1);
+        if let Some(n) = buf[self.scanned..end].iter().position(|&b| b == b'\n') {
+            let n = n + self.scanned;
+            self.scanned = 0;
+            let mut line = buf.split_to(n + 1).freeze();
+            line.truncate(n);
+            if line.ends_with(b"\r") {
+                line.truncate(n - 1);
+            }
+            Ok(Some(line))
+        } else if buf.len() > self.limit {
+            Err(LinesCodecError::MaxLineLengthExceeded)
+        } else {
+            self.scanned = end;
+            Ok(None)
+        }
+    }
+    fn decode_eof(
+        &mut self,
+        buf: &mut BytesMut,
+    ) -> std::result::Result<Option<Bytes>, LinesCodecError> {
+        if let Some(line) = self.decode(buf)? {
+            return Ok(Some(line));
+        }
+        self.scanned = 0;
+        if buf.is_empty() || &buf[..] == b"\r" {
+            return Ok(None);
+        }
+        let mut last = buf.split().freeze();
+        if last.ends_with(b"\r") {
+            last.truncate(last.len() - 1);
+        }
+        Ok(Some(last))
+    }
+}
+
 const IDLE: Duration = Duration::from_secs(60);
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
 const INSTRUCTIONS: &str = concat!(
@@ -551,9 +608,12 @@ impl<'a> DeltaBatcher<'a> {
         if let Some((idx, field)) = self.key.take() {
             self.flush_at = None;
             if !self.buf.is_empty() {
-                let delta = std::mem::take(&mut self.buf);
                 self.streams
-                    .append_delta(self.sid, self.call_id, idx, field, &delta);
+                    .append_delta(self.sid, self.call_id, idx, field, &self.buf);
+                self.buf.clear();
+                if self.buf.capacity() > 16 * 1024 {
+                    self.buf = String::new();
+                }
             }
         }
     }
@@ -844,22 +904,33 @@ impl App {
             prev_cache_end: input.prev_cache_end,
         };
         let body = if let Some(cached) = retry_body.as_ref().filter(|c| c.key == body_key) {
-            let bytes = cached.bytes.clone();
             body_stats
                 .request_bytes
-                .store(bytes.len() as u64, Ordering::Relaxed);
+                .store(cached.bytes.len as u64, Ordering::Relaxed);
             body_stats.body_done_ms.store(0, Ordering::Relaxed);
             body_stats.set_slot_hashes(cached.slot_hashes.clone());
-            reqwest::Body::from(bytes)
+            cached.bytes.body()
         } else {
             let built = match protocol {
                 Protocol::OpenaiResponses => {
-                    responses::body(self.db.clone(), sid, &input, call_origin, body_stats.clone())
-                        .await?
+                    responses::body(
+                        self.db.clone(),
+                        sid,
+                        &input,
+                        call_origin,
+                        body_stats.clone(),
+                    )
+                    .await?
                 }
                 _ => {
-                    request::body(self.db.clone(), sid, &input, call_origin, body_stats.clone())
-                        .await?
+                    request::body(
+                        self.db.clone(),
+                        sid,
+                        &input,
+                        call_origin,
+                        body_stats.clone(),
+                    )
+                    .await?
                 }
             };
             if let Some(bytes) = built.reusable {
@@ -893,6 +964,9 @@ impl App {
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream")
             .body(body);
+        if let Some(cached) = retry_body {
+            request = request.header(reqwest::header::CONTENT_LENGTH, cached.bytes.len);
+        }
         if protocol == Protocol::AnthropicMessages {
             request = request.header("anthropic-version", "2023-06-01");
             if let Some(key) = &input.api_key {
@@ -913,10 +987,11 @@ impl App {
             let mut last_progress = Instant::now();
             let mut header_deadline: Option<Instant> = None;
             loop {
-                let done_uploading =
-                    stats.body_done_ms.load(Ordering::Relaxed) != crate::media::RequestBodyStats::UNSET_MS;
+                let done_uploading = stats.body_done_ms.load(Ordering::Relaxed)
+                    != crate::media::RequestBodyStats::UNSET_MS;
                 let (next_wake, timeout_reason) = if done_uploading {
-                    let deadline = *header_deadline.get_or_insert_with(|| Instant::now() + HEADER_WAIT);
+                    let deadline =
+                        *header_deadline.get_or_insert_with(|| Instant::now() + HEADER_WAIT);
                     (deadline, Some("model response header timeout"))
                 } else {
                     let cur = stats.request_bytes.load(Ordering::Relaxed);
@@ -961,7 +1036,8 @@ impl App {
                 }
             }
         };
-        telemetry.ttfb_ms = Some(i64::try_from(send_start.elapsed().as_millis()).unwrap_or(i64::MAX));
+        telemetry.ttfb_ms =
+            Some(i64::try_from(send_start.elapsed().as_millis()).unwrap_or(i64::MAX));
         telemetry.http_version = Some(http_version_str(res.version()));
         telemetry.remote_addr = res.remote_addr().map(|a| a.to_string());
         telemetry.upstream = extract_upstream_headers(res.headers());
@@ -969,7 +1045,9 @@ impl App {
         out.report.http_status = Some(status.as_u16());
         if !status.is_success() {
             let (is_transient, custom_kind) = should_retry_http(status, res.headers());
-            let retry_after = is_transient.then(|| parse_retry_after(res.headers())).flatten();
+            let retry_after = is_transient
+                .then(|| parse_retry_after(res.headers()))
+                .flatten();
             let detail = read_error_detail(res).await;
             telemetry.write_to(&mut out.report, None);
             let kind = custom_kind
@@ -1009,11 +1087,9 @@ impl App {
                 resp_counter.fetch_add(chunk.len() as u64, Ordering::Relaxed);
             })
             .map_err(io::Error::other);
-        let mut lines = FramedRead::new(
-            StreamReader::new(bytes),
-            LinesCodec::new_with_max_length(FRAME_LIMIT),
-        );
-        let mut data = String::new();
+        let mut lines = FramedRead::new(StreamReader::new(bytes), SseLines::new(FRAME_LIMIT));
+        let mut first: Option<Bytes> = None;
+        let mut multi = String::new();
         let mut completion = completion::Decoder::new(protocol);
         let mut deadline = Instant::now() + IDLE;
         let mut turn = Turn {
@@ -1027,7 +1103,13 @@ impl App {
             pending_answer: None,
             in_progress_tools: std::collections::BTreeMap::new(),
         };
+        let mut lines_left = 64;
         let result: std::result::Result<(), Failure> = loop {
+            if lines_left == 0 {
+                tokio::task::yield_now().await;
+                lines_left = 64;
+            }
+            lines_left -= 1;
             let flush_at = turn.batcher.flush_at;
             let line = tokio::select! {
                 biased;
@@ -1049,15 +1131,21 @@ impl App {
                     }
                 }
             };
-            if line.starts_with(':') {
+            let Ok(text) = std::str::from_utf8(&line) else {
+                break Err(transient("model stream read failed"));
+            };
+            if text.starts_with(':') {
                 deadline = Instant::now() + IDLE;
                 continue;
             }
-            if data.is_empty() {
-                let trimmed = line.trim_start();
+            if first.is_none() && multi.is_empty() {
+                let trimmed = text.trim_start();
                 if trimmed.len() >= 5
-                    && (trimmed[..5].eq_ignore_ascii_case("<html")
-                        || (trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("<!doctype")))
+                    && (trimmed.as_bytes()[..5].eq_ignore_ascii_case(b"<html")
+                        || trimmed
+                            .as_bytes()
+                            .get(..9)
+                            .is_some_and(|s| s.eq_ignore_ascii_case(b"<!doctype")))
                 {
                     break Err(upstream_error(
                         "upstream returned HTML markup inside event stream",
@@ -1067,17 +1155,31 @@ impl App {
                     ));
                 }
             }
-            if let Some(field) = line.strip_prefix("data:") {
-                if data.len() + field.len() + 1 > FRAME_LIMIT {
+            if let Some(field) = text.strip_prefix("data:") {
+                let used = first.as_ref().map_or(multi.len(), |b| b.len() + 1);
+                if used + field.len() + 1 > FRAME_LIMIT {
                     break Err(fatal("model event exceeds size limit"));
                 }
-                data.push_str(field.strip_prefix(' ').unwrap_or(field));
-                data.push('\n');
+                let field = field.strip_prefix(' ').unwrap_or(field);
+                if first.is_none() && multi.is_empty() {
+                    first = Some(line.slice(line.len() - field.len()..));
+                } else {
+                    if let Some(old) = first.take() {
+                        multi.push_str(std::str::from_utf8(&old).expect("validated line"));
+                        multi.push('\n');
+                    }
+                    multi.push_str(field);
+                    multi.push('\n');
+                }
                 continue;
             }
-            if !line.is_empty() || data.is_empty() {
+            if !line.is_empty() || (first.is_none() && multi.is_empty()) {
                 continue;
             }
+            let single = first.take();
+            let data = single.as_deref().map_or(multi.as_str(), |b| {
+                std::str::from_utf8(b).expect("validated line")
+            });
             telemetry.sse_events = telemetry.sse_events.saturating_add(1);
             if telemetry.first_sse_ms.is_none() {
                 telemetry.first_sse_ms =
@@ -1138,13 +1240,13 @@ impl App {
                     Err(e) => break Err(e),
                 }
             } else {
-                match turn.responses_frame(&data).await {
+                match turn.responses_frame(data, single.is_some()).await {
                     Ok(true) => break Ok(()),
                     Ok(false) => (),
                     Err(e) => break Err(e),
                 }
             }
-            data.clear();
+            multi.clear();
             deadline = Instant::now() + IDLE;
         };
         telemetry.write_to(&mut turn.out.report, Some(&turn.batcher.timing));

@@ -5,18 +5,15 @@ use crate::{
     store::session,
 };
 use axum::{
+    body::{Body, Bytes},
     extract::{Path, State},
-    http::HeaderValue,
-    response::{
-        IntoResponse, Response,
-        sse::{Event, KeepAlive, Sse},
-    },
+    http::{HeaderValue, header},
+    response::{IntoResponse, Response},
 };
-use futures_util::Stream;
-use serde::Serialize;
+use futures_util::{Stream, StreamExt};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     convert::Infallible,
     sync::{
@@ -40,29 +37,105 @@ pub struct Notice {
     seq: u64,
     name: &'static str,
     item_id: Option<ItemId>,
-    data: Arc<str>,
+    frame: Bytes,
 }
 
 impl Notice {
-    fn into_event(self) -> Event {
-        Event::default().event(self.name).data(self.data.as_ref())
+    fn json(
+        seq: u64,
+        name: &'static str,
+        item_id: Option<ItemId>,
+        value: &impl Serialize,
+    ) -> serde_json::Result<Self> {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(b"event: ");
+        frame.extend_from_slice(name.as_bytes());
+        frame.extend_from_slice(b"\ndata: ");
+        serde_json::to_writer(&mut frame, value)?;
+        frame.extend_from_slice(b"\n\n");
+        Ok(Self {
+            seq,
+            name,
+            item_id,
+            frame: frame.into(),
+        })
     }
+
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    // Only compact JSON produced by json() enters a Notice.
+    pub fn data(&self) -> &str {
+        let start = b"event: ".len() + self.name.len() + b"\ndata: ".len();
+        std::str::from_utf8(&self.frame[start..self.frame.len() - 2]).expect("serialized JSON")
+    }
+}
+
+fn text_frame(event: &str, data: &str) -> Bytes {
+    assert!(!event.contains(['\r', '\n']));
+    let mut out = Vec::with_capacity(event.len() + data.len() + 16);
+    out.extend_from_slice(b"event: ");
+    out.extend_from_slice(event.as_bytes());
+    out.push(b'\n');
+    if !data.is_empty() {
+        out.extend_from_slice(b"data: ");
+        for part in data.split_inclusive(['\r', '\n']) {
+            out.extend_from_slice(part.as_bytes());
+            if part.ends_with(['\r', '\n']) {
+                out.extend_from_slice(b"data: ");
+            }
+        }
+        out.push(b'\n');
+    }
+    out.push(b'\n');
+    out.into()
+}
+
+fn sse_response(stream: impl Stream<Item = Bytes> + Send + 'static) -> Response {
+    let interval = Duration::from_secs(15);
+    let timer = tokio::time::sleep(interval);
+    let frames = async_stream::stream! {
+        tokio::pin!(stream, timer);
+        loop {
+            let frame = tokio::select! {
+                biased;
+                next = stream.next() => match next { Some(bytes) => bytes, None => break },
+                _ = &mut timer => Bytes::from_static(b":\n\n"),
+            };
+            timer.as_mut().reset(tokio::time::Instant::now() + interval);
+            yield Ok::<_, Infallible>(frame);
+        }
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        Body::from_stream(frames),
+    )
+        .into_response()
 }
 
 #[derive(Serialize)]
 struct DraftItem {
-    output_index: u32,
+    // The former Value snapshot sorted these keys lexicographically.
+    arguments: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    call_id: Option<String>,
     kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    call_id: Option<String>,
-    text: String,
+    output_index: u32,
     reasoning: String,
-    arguments: String,
+    text: String,
 }
 
 impl DraftItem {
+    fn bytes(&self) -> usize {
+        self.arguments.len() + self.text.len() + self.reasoning.len()
+    }
+
     fn new(output_index: u32, kind: String, name: Option<String>, call_id: Option<String>) -> Self {
         Self {
             output_index,
@@ -79,6 +152,16 @@ impl DraftItem {
 struct ActiveDraft {
     llm_call_id: CallId,
     items: BTreeMap<u32, DraftItem>,
+    bytes: usize,
+}
+impl ActiveDraft {
+    fn new(llm_call_id: CallId) -> Self {
+        Self {
+            llm_call_id,
+            items: BTreeMap::new(),
+            bytes: 0,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -87,36 +170,76 @@ struct SessionStream {
     draft: Option<ActiveDraft>,
     last_cleared: Option<CallId>,
     next_seq: u64,
+    view_changes: u64,
+    // Discarded on every draft mutation, even when no receiver advances next_seq.
+    snapshot: Option<Notice>,
 }
 
 impl SessionStream {
-    fn send(&mut self, name: &'static str, item_id: Option<ItemId>, data: Arc<str>) {
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
+    fn draft_for(&mut self, call: CallId) -> &mut ActiveDraft {
+        self.snapshot = None;
+        if self.draft.as_ref().is_none_or(|d| d.llm_call_id != call) {
+            self.draft = Some(ActiveDraft::new(call));
+        }
+        self.draft.as_mut().unwrap()
+    }
+
+    fn draft_bytes(&self) -> usize {
+        self.draft.as_ref().map_or(0, |d| d.bytes)
+    }
+
+    fn subscribers(&self) -> usize {
+        self.tx
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .map_or(0, |tx| tx.receiver_count())
+    }
+
+    fn send(&mut self, name: &'static str, item_id: Option<ItemId>, data: &impl Serialize) {
         if let Some(tx) = self.tx.as_ref().and_then(|w| w.upgrade())
             && tx.receiver_count() > 0
+            && let Ok(notice) = Notice::json(self.next_seq, name, item_id, data)
         {
-            let _ = tx.send(Notice {
-                seq,
-                name,
-                item_id,
-                data,
-            });
+            self.next_seq = self.next_seq.wrapping_add(1);
+            let _ = tx.send(notice);
         }
     }
-}
 
-fn draft_snapshot(draft: &ActiveDraft) -> Value {
-    json!({
-        "llm_call_id": draft.llm_call_id,
-        "items": draft.items.values().collect::<Vec<_>>(),
-    })
-}
-
-#[derive(Default)]
-struct HubState {
-    sessions: HashMap<SessionId, SessionStream>,
-    view_revs: HashMap<SessionId, u64>,
+    fn snapshot(&mut self) -> Option<Notice> {
+        if self.snapshot.is_none() {
+            self.snapshot = if let Some(draft) = &self.draft {
+                #[derive(Serialize)]
+                struct Snapshot<'a> {
+                    items: Items<'a>,
+                    llm_call_id: CallId,
+                }
+                struct Items<'a>(&'a BTreeMap<u32, DraftItem>);
+                impl Serialize for Items<'_> {
+                    fn serialize<S: serde::Serializer>(
+                        &self,
+                        s: S,
+                    ) -> std::result::Result<S::Ok, S::Error> {
+                        s.collect_seq(self.0.values())
+                    }
+                }
+                Notice::json(
+                    0,
+                    "stream.snapshot",
+                    None,
+                    &Snapshot {
+                        items: Items(&draft.items),
+                        llm_call_id: draft.llm_call_id,
+                    },
+                )
+                .ok()
+            } else {
+                self.last_cleared.and_then(|id| {
+                    Notice::json(0, "stream.clear", None, &json!({"llm_call_id":id})).ok()
+                })
+            };
+        }
+        self.snapshot.clone()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -132,7 +255,7 @@ pub struct HubStats {
 struct HubInner {
     global: broadcast::Sender<Notice>,
     instance_id: String,
-    state: Mutex<HubState>,
+    sessions: Mutex<HashMap<SessionId, Arc<Mutex<SessionStream>>>>,
     lagged_resyncs: AtomicU64,
     relayed_dedups: AtomicU64,
 }
@@ -149,59 +272,77 @@ impl Hub {
         Ok(Self(Arc::new(HubInner {
             global,
             instance_id,
-            state: Mutex::default(),
+            sessions: Mutex::default(),
             lagged_resyncs: AtomicU64::new(0),
             relayed_dedups: AtomicU64::new(0),
         })))
     }
 
-    pub fn stats(&self) -> HubStats {
-        let state = self.0.state.lock().unwrap();
-        let mut session_subscribers = 0usize;
-        let mut active_drafts = 0usize;
-        let mut active_draft_bytes = 0usize;
-        for s in state.sessions.values() {
-            if let Some(tx) = s.tx.as_ref().and_then(|w| w.upgrade()) {
-                session_subscribers = session_subscribers.saturating_add(tx.receiver_count());
+    fn with_session<R>(
+        &self,
+        sid: SessionId,
+        create: bool,
+        f: impl FnOnce(&mut SessionStream) -> R,
+    ) -> Option<R> {
+        let stream = {
+            let mut sessions = self.0.sessions.lock().unwrap();
+            if create {
+                sessions.entry(sid).or_default().clone()
+            } else {
+                sessions.get(&sid)?.clone()
             }
-            if let Some(d) = &s.draft {
-                active_drafts += 1;
-                for item in d.items.values() {
-                    active_draft_bytes = active_draft_bytes
-                        .saturating_add(item.text.len())
-                        .saturating_add(item.reasoning.len())
-                        .saturating_add(item.arguments.len());
+        };
+        let mut state = stream.lock().unwrap();
+        let result = f(&mut state);
+        let idle = state.draft.is_none() && state.tx.as_ref().is_none_or(|w| w.strong_count() == 0);
+        if idle {
+            state.last_cleared = None;
+            state.snapshot = None;
+        }
+        let retire = idle && state.view_changes == 0;
+        drop(state);
+        if retire {
+            let mut sessions = self.0.sessions.lock().unwrap();
+            // A concurrent publisher or subscriber can have revived (or replaced) this entry.
+            if Arc::strong_count(&stream) == 2
+                && sessions.get(&sid).is_some_and(|s| Arc::ptr_eq(s, &stream))
+            {
+                let s = stream.lock().unwrap();
+                if s.draft.is_none()
+                    && s.view_changes == 0
+                    && s.tx.as_ref().is_none_or(|w| w.strong_count() == 0)
+                {
+                    sessions.remove(&sid);
                 }
             }
+            drop(stream);
         }
-        HubStats {
+        Some(result)
+    }
+
+    pub fn stats(&self) -> HubStats {
+        let ids: Vec<_> = self.0.sessions.lock().unwrap().keys().copied().collect();
+        let mut stats = HubStats {
             global_subscribers: self.0.global.receiver_count(),
-            session_subscribers,
-            active_drafts,
-            active_draft_bytes,
+            session_subscribers: 0,
+            active_drafts: 0,
+            active_draft_bytes: 0,
             lagged_resyncs: self.0.lagged_resyncs.load(Ordering::Relaxed),
             relayed_dedups: self.0.relayed_dedups.load(Ordering::Relaxed),
+        };
+        for sid in ids {
+            self.with_session(sid, false, |s| {
+                stats.session_subscribers += s.subscribers();
+                stats.active_drafts += usize::from(s.draft.is_some());
+                stats.active_draft_bytes += s.draft_bytes();
+            });
         }
+        stats
     }
 
     pub fn session_stats(&self, sid: SessionId) -> (usize, usize) {
-        let state = self.0.state.lock().unwrap();
-        let Some(s) = state.sessions.get(&sid) else {
-            return (0, 0);
-        };
-        let subs = s
-            .tx
-            .as_ref()
-            .and_then(|w| w.upgrade())
-            .map_or(0, |tx| tx.receiver_count());
-        let draft_bytes = s.draft.as_ref().map_or(0, |d| {
-            d.items.values().fold(0usize, |acc, item| {
-                acc.saturating_add(item.text.len())
-                    .saturating_add(item.reasoning.len())
-                    .saturating_add(item.arguments.len())
-            })
-        });
-        (subs, draft_bytes)
+        self.with_session(sid, false, |s| (s.subscribers(), s.draft_bytes()))
+            .unwrap_or_default()
     }
 
     fn record_lagged(&self) {
@@ -221,70 +362,44 @@ impl Hub {
     }
 
     pub fn publish_global(&self, name: &'static str, data: Value) {
-        if self.0.global.receiver_count() > 0 {
-            let _ = self.0.global.send(Notice {
-                seq: 0,
-                name,
-                item_id: None,
-                data: data.to_string().into(),
-            });
-        }
+        self.publish_global_serializable(name, &data);
     }
 
     pub fn publish_global_serializable<T: Serialize>(&self, name: &'static str, data: &T) {
-        if self.0.global.receiver_count() > 0
-            && let Ok(text) = serde_json::to_string(data)
+        if self.has_global_subscribers()
+            && let Ok(notice) = Notice::json(0, name, None, data)
         {
-            let _ = self.0.global.send(Notice {
-                seq: 0,
-                name,
-                item_id: None,
-                data: text.into(),
-            });
+            let _ = self.0.global.send(notice);
         }
+    }
+
+    fn view(&self, changes: u64) -> String {
+        format!("{}:{}", self.0.instance_id, changes + 1)
     }
 
     pub fn view_token(&self, sid: SessionId) -> String {
-        let rev = self
-            .0
-            .state
-            .lock()
-            .unwrap()
-            .view_revs
-            .get(&sid)
-            .copied()
-            .unwrap_or(1);
-        format!("{}:{rev}", self.0.instance_id)
+        self.view(
+            self.with_session(sid, false, |s| s.view_changes)
+                .unwrap_or_default(),
+        )
     }
 
     pub fn bump_view_rev(&self, sid: SessionId) -> String {
-        let mut state = self.0.state.lock().unwrap();
-        let next = state.view_revs.get(&sid).copied().unwrap_or(1) + 1;
-        state.view_revs.insert(sid, next);
-        format!("{}:{next}", self.0.instance_id)
+        self.with_session(sid, true, |s| {
+            s.view_changes += 1;
+            s.snapshot = None;
+            self.view(s.view_changes)
+        })
+        .unwrap()
     }
 
     pub fn has_session_subscribers(&self, sid: SessionId) -> bool {
-        let state = self.0.state.lock().unwrap();
-        state
-            .sessions
-            .get(&sid)
-            .and_then(|s| s.tx.as_ref())
-            .and_then(|w| w.upgrade())
-            .is_some_and(|tx| tx.receiver_count() > 0)
+        self.with_session(sid, false, |s| s.subscribers() > 0)
+            .unwrap_or(false)
     }
 
     pub fn publish_session(&self, sid: SessionId, name: &'static str, data: Value) {
-        let mut state = self.0.state.lock().unwrap();
-        if let Some(entry) = state.sessions.get_mut(&sid)
-            && entry
-                .tx
-                .as_ref()
-                .and_then(|w| w.upgrade())
-                .is_some_and(|tx| tx.receiver_count() > 0)
-        {
-            entry.send(name, None, data.to_string().into());
-        }
+        self.publish_session_serializable(sid, name, None, &data);
     }
 
     pub fn publish_session_serializable<T: Serialize>(
@@ -294,17 +409,7 @@ impl Hub {
         item_id: Option<ItemId>,
         data: &T,
     ) {
-        let mut state = self.0.state.lock().unwrap();
-        if let Some(entry) = state.sessions.get_mut(&sid)
-            && entry
-                .tx
-                .as_ref()
-                .and_then(|w| w.upgrade())
-                .is_some_and(|tx| tx.receiver_count() > 0)
-            && let Ok(text) = serde_json::to_string(data)
-        {
-            entry.send(name, item_id, text.into());
-        }
+        self.with_session(sid, false, |s| s.send(name, item_id, data));
     }
 
     fn subscribe_session(
@@ -313,61 +418,48 @@ impl Hub {
     ) -> (
         broadcast::Sender<Notice>,
         broadcast::Receiver<Notice>,
-        Option<Value>,
+        Option<Notice>,
         String,
         u64,
     ) {
-        let mut state = self.0.state.lock().unwrap();
-        let rev = state.view_revs.get(&sid).copied().unwrap_or(1);
-        let view = format!("{}:{rev}", self.0.instance_id);
-        let entry = state.sessions.entry(sid).or_default();
-        let tx = match entry.tx.as_ref().and_then(|w| w.upgrade()) {
-            Some(tx) => tx,
-            None => {
-                let (tx, _) = broadcast::channel(SESSION_CHANNEL_CAPACITY);
-                entry.tx = Some(tx.downgrade());
-                tx
-            }
-        };
-        let rx = tx.subscribe();
-        let draft_seq = entry.next_seq;
-        let snapshot = entry
-            .draft
-            .as_ref()
-            .filter(|d| !d.items.is_empty())
-            .map(draft_snapshot);
-        (tx, rx, snapshot, view, draft_seq)
+        self.with_session(sid, true, |entry| {
+            let tx = entry
+                .tx
+                .as_ref()
+                .and_then(|w| w.upgrade())
+                .unwrap_or_else(|| {
+                    let (tx, _) = broadcast::channel(SESSION_CHANNEL_CAPACITY);
+                    entry.tx = Some(tx.downgrade());
+                    tx
+                });
+            let rx = tx.subscribe();
+            let snapshot = if entry.draft.as_ref().is_some_and(|d| !d.items.is_empty()) {
+                entry.snapshot()
+            } else {
+                None
+            };
+            (
+                tx,
+                rx,
+                snapshot,
+                self.view(entry.view_changes),
+                entry.next_seq,
+            )
+        })
+        .unwrap()
     }
 
-    fn lag_recovery(&self, sid: SessionId) -> (String, Option<(Cow<'static, str>, Arc<str>)>, u64) {
-        let state = self.0.state.lock().unwrap();
-        let rev = state.view_revs.get(&sid).copied().unwrap_or(1);
-        let view = format!("{}:{rev}", self.0.instance_id);
-        let Some(entry) = state.sessions.get(&sid) else {
-            return (view, None, 0);
-        };
-        let recovery = if let Some(d) = &entry.draft {
-            Some((
-                Cow::Borrowed("stream.snapshot"),
-                Arc::from(draft_snapshot(d).to_string()),
-            ))
-        } else {
-            entry.last_cleared.map(|call_id| {
-                (
-                    Cow::Borrowed("stream.clear"),
-                    Arc::from(json!({"llm_call_id": call_id}).to_string()),
-                )
-            })
-        };
-        (view, recovery, entry.next_seq)
+    fn lag_recovery(&self, sid: SessionId) -> (String, Option<Notice>, u64) {
+        self.with_session(sid, false, |s| {
+            (self.view(s.view_changes), s.snapshot(), s.next_seq)
+        })
+        .unwrap_or_else(|| (self.view(0), None, 0))
     }
 
     pub fn start_call(&self, sid: SessionId, llm_call_id: CallId) {
-        let mut state = self.0.state.lock().unwrap();
-        let entry = state.sessions.entry(sid).or_default();
-        entry.draft = Some(ActiveDraft {
-            llm_call_id,
-            items: BTreeMap::new(),
+        self.with_session(sid, true, |entry| {
+            entry.snapshot = None;
+            entry.draft = Some(ActiveDraft::new(llm_call_id));
         });
     }
 
@@ -380,42 +472,36 @@ impl Hub {
         name: Option<String>,
         call_id: Option<String>,
     ) {
-        let mut state = self.0.state.lock().unwrap();
-        let entry = state.sessions.entry(sid).or_default();
-        let draft = entry.draft.get_or_insert_with(|| ActiveDraft {
-            llm_call_id,
-            items: BTreeMap::new(),
+        self.with_session(sid, true, |entry| {
+            if entry.subscribers() > 0 {
+                #[derive(Serialize)]
+                struct Started<'a> {
+                    call_id: &'a Option<String>,
+                    kind: &'a str,
+                    llm_call_id: CallId,
+                    name: &'a Option<String>,
+                    output_index: u32,
+                }
+                entry.send(
+                    "item.started",
+                    None,
+                    &Started {
+                        call_id: &call_id,
+                        kind: &kind,
+                        llm_call_id,
+                        name: &name,
+                        output_index,
+                    },
+                );
+            }
+            let draft = entry.draft_for(llm_call_id);
+            if let Some(old) = draft.items.insert(
+                output_index,
+                DraftItem::new(output_index, kind, name, call_id),
+            ) {
+                draft.bytes -= old.bytes();
+            }
         });
-        if draft.llm_call_id != llm_call_id {
-            *draft = ActiveDraft {
-                llm_call_id,
-                items: BTreeMap::new(),
-            };
-        }
-        draft.items.insert(
-            output_index,
-            DraftItem::new(output_index, kind.clone(), name.clone(), call_id.clone()),
-        );
-        if entry
-            .tx
-            .as_ref()
-            .and_then(|w| w.upgrade())
-            .is_some_and(|tx| tx.receiver_count() > 0)
-        {
-            entry.send(
-                "item.started",
-                None,
-                json!({
-                    "llm_call_id": llm_call_id,
-                    "output_index": output_index,
-                    "kind": kind,
-                    "name": name,
-                    "call_id": call_id,
-                })
-                .to_string()
-                .into(),
-            );
-        }
     }
 
     pub fn append_delta(
@@ -429,119 +515,86 @@ impl Hub {
         if delta.is_empty() {
             return;
         }
-        let mut state = self.0.state.lock().unwrap();
-        let entry = state.sessions.entry(sid).or_default();
-        let draft = entry.draft.get_or_insert_with(|| ActiveDraft {
-            llm_call_id,
-            items: BTreeMap::new(),
-        });
-        if draft.llm_call_id != llm_call_id {
-            *draft = ActiveDraft {
-                llm_call_id,
-                items: BTreeMap::new(),
+        self.with_session(sid, true, |entry| {
+            let draft = entry.draft_for(llm_call_id);
+            let item = draft.items.entry(output_index).or_insert_with(|| {
+                let kind = match field {
+                    "arguments" => "function_call",
+                    "reasoning" => "reasoning",
+                    _ => "message",
+                };
+                DraftItem::new(output_index, kind.to_owned(), None, None)
+            });
+            let target = match field {
+                "reasoning" => &mut item.reasoning,
+                "arguments" => &mut item.arguments,
+                _ => &mut item.text,
             };
-        }
-        let item = draft.items.entry(output_index).or_insert_with(|| {
-            let kind = match field {
-                "arguments" => "function_call",
-                "reasoning" => "reasoning",
-                _ => "message",
-            };
-            DraftItem::new(output_index, kind.to_owned(), None, None)
-        });
-        let target = match field {
-            "reasoning" => &mut item.reasoning,
-            "arguments" => &mut item.arguments,
-            _ => &mut item.text,
-        };
-        if target.len() < MAX_DRAFT_FIELD_BYTES {
-            let keep = delta.floor_char_boundary(MAX_DRAFT_FIELD_BYTES - target.len());
-            target.push_str(&delta[..keep]);
-        }
-        if entry
-            .tx
-            .as_ref()
-            .and_then(|w| w.upgrade())
-            .is_some_and(|tx| tx.receiver_count() > 0)
-        {
+            if target.len() < MAX_DRAFT_FIELD_BYTES {
+                let keep = delta.floor_char_boundary(MAX_DRAFT_FIELD_BYTES - target.len());
+                target.push_str(&delta[..keep]);
+                draft.bytes += keep;
+            }
+            #[derive(Serialize)]
+            struct Delta<'a> {
+                delta: &'a str,
+                field: &'a str,
+                llm_call_id: CallId,
+                output_index: u32,
+            }
             entry.send(
                 "item.delta",
                 None,
-                json!({
-                    "llm_call_id": llm_call_id,
-                    "output_index": output_index,
-                    "field": field,
-                    "delta": delta,
-                })
-                .to_string()
-                .into(),
+                &Delta {
+                    delta,
+                    field,
+                    llm_call_id,
+                    output_index,
+                },
             );
-        }
+        });
     }
 
     pub fn finish_item(&self, sid: SessionId, llm_call_id: CallId, output_index: u32) {
-        let mut state = self.0.state.lock().unwrap();
-        let Some(entry) = state.sessions.get_mut(&sid) else {
-            return;
-        };
-        if let Some(draft) = &mut entry.draft
-            && draft.llm_call_id == llm_call_id
-        {
-            draft.items.remove(&output_index);
-        }
+        self.with_session(sid, false, |entry| {
+            if let Some(draft) = &mut entry.draft
+                && draft.llm_call_id == llm_call_id
+            {
+                if let Some(old) = draft.items.remove(&output_index) {
+                    draft.bytes -= old.bytes();
+                }
+                entry.snapshot = None;
+            }
+        });
     }
 
     pub fn clear_call(&self, sid: SessionId, llm_call_id: CallId, emit_clear: bool) {
-        let mut state = self.0.state.lock().unwrap();
-        if let Some(entry) = state.sessions.get_mut(&sid)
-            && entry
+        self.with_session(sid, false, |entry| {
+            if entry
                 .draft
                 .as_ref()
                 .is_some_and(|d| d.llm_call_id == llm_call_id)
-        {
-            let old = entry.draft.take().unwrap();
-            entry.last_cleared = Some(llm_call_id);
-            if emit_clear
-                && !old.items.is_empty()
-                && entry
-                    .tx
-                    .as_ref()
-                    .and_then(|w| w.upgrade())
-                    .is_some_and(|tx| tx.receiver_count() > 0)
             {
-                entry.send(
-                    "stream.clear",
-                    None,
-                    json!({"llm_call_id": llm_call_id}).to_string().into(),
-                );
+                let old = entry.draft.take().unwrap();
+                entry.snapshot = None;
+                entry.last_cleared = Some(llm_call_id);
+                if emit_clear && !old.items.is_empty() && entry.subscribers() > 0 {
+                    entry.send("stream.clear", None, &json!({"llm_call_id":llm_call_id}));
+                }
             }
-        }
-        Self::remove_idle_stream(&mut state.sessions, sid);
-    }
-
-    fn remove_idle_stream(sessions: &mut HashMap<SessionId, SessionStream>, sid: SessionId) {
-        if let std::collections::hash_map::Entry::Occupied(entry) = sessions.entry(sid) {
-            let stream = entry.get();
-            if stream.draft.is_none() && stream.tx.as_ref().is_none_or(|w| w.strong_count() == 0) {
-                entry.remove();
-            }
-        }
+        });
     }
 
     pub fn remove_session(&self, sid: SessionId) {
-        let mut state = self.0.state.lock().unwrap();
-        state.sessions.remove(&sid);
-        state.view_revs.remove(&sid);
+        self.0.sessions.lock().unwrap().remove(&sid);
     }
 }
 
-pub async fn subscribe_global(
-    State(app): State<App>,
-) -> Sse<impl Stream<Item = std::result::Result<Event, Infallible>>> {
+pub async fn subscribe_global(State(app): State<App>) -> Response {
     let (tx, mut rx) = app.streams.subscribe_global();
-    let stream = async_stream::stream! {
+    sse_response(async_stream::stream! {
         let _tx = tx;
-        yield Ok(Event::default().event("ready").data("{}"));
+        yield Bytes::from_static(b"event: ready\ndata: {}\n\n");
         loop {
             let received = tokio::select! {
                 biased;
@@ -549,24 +602,19 @@ pub async fn subscribe_global(
                 msg = rx.recv() => msg,
             };
             match received {
-                Ok(msg) => yield Ok(msg.into_event()),
+                Ok(msg) => yield msg.frame,
                 Err(RecvError::Lagged(_)) => {
                     app.streams.record_lagged();
-                    yield Ok(Event::default().event("resync").data("{}"));
+                    yield Bytes::from_static(b"event: resync\ndata: {}\n\n");
                 }
                 Err(RecvError::Closed) => break,
             }
         }
-    };
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    })
 }
 
 pub enum NextSessionNotice {
-    Event {
-        event: Cow<'static, str>,
-        item_id: Option<ItemId>,
-        data: Arc<str>,
-    },
+    Event(Notice),
     ClusterActive,
     Closed,
 }
@@ -578,7 +626,7 @@ pub struct SessionEventStream {
     rx: broadcast::Receiver<Notice>,
     initial_payload: String,
     initial_view: String,
-    initial_snapshot: Option<Arc<str>>,
+    initial_snapshot: Option<Notice>,
     min_seq: u64,
     queued: VecDeque<NextSessionNotice>,
 }
@@ -586,7 +634,7 @@ pub struct SessionEventStream {
 impl Drop for SessionEventStream {
     fn drop(&mut self) {
         drop(self.sender.take());
-        Hub::remove_idle_stream(&mut self.hub.0.state.lock().unwrap().sessions, self.sid);
+        self.hub.with_session(self.sid, false, |_| ());
     }
 }
 
@@ -601,8 +649,8 @@ impl SessionEventStream {
                     Err(e) => return Err(e),
                 };
                 let initial = s.session_view(info);
-                let payload = serde_json::to_string(&initial)
-                    .map_err(|e| Error::internal(e.to_string()))?;
+                let payload =
+                    serde_json::to_string(&initial).map_err(|e| Error::internal(e.to_string()))?;
                 let (sender, rx, snapshot, initial_view, draft_seq) =
                     s.streams.subscribe_session(sid);
                 Ok(Some((
@@ -625,7 +673,7 @@ impl SessionEventStream {
             rx,
             initial_payload,
             initial_view,
-            initial_snapshot: snapshot.map(|s| Arc::from(s.to_string())),
+            initial_snapshot: snapshot,
             min_seq: draft_seq,
             queued: VecDeque::new(),
         }))
@@ -639,7 +687,7 @@ impl SessionEventStream {
         &self.initial_view
     }
 
-    pub fn take_initial_snapshot(&mut self) -> Option<Arc<str>> {
+    pub fn take_initial_snapshot(&mut self) -> Option<Notice> {
         self.initial_snapshot.take()
     }
 
@@ -696,23 +744,15 @@ impl SessionEventStream {
                     if notice.seq < self.min_seq {
                         continue;
                     }
-                    return NextSessionNotice::Event {
-                        event: Cow::Borrowed(notice.name),
-                        item_id: notice.item_id,
-                        data: notice.data,
-                    };
+                    return NextSessionNotice::Event(notice);
                 }
                 Incoming::Msg(Err(RecvError::Lagged(_))) => {
                     self.hub.record_lagged();
                     let (view, recovery, draft_seq) = self.hub.lag_recovery(self.sid);
                     self.min_seq = self.min_seq.max(draft_seq);
                     self.queued.clear();
-                    if let Some((event, data)) = recovery {
-                        self.queued.push_back(NextSessionNotice::Event {
-                            event,
-                            item_id: None,
-                            data,
-                        });
+                    if let Some(notice) = recovery {
+                        self.queued.push_back(NextSessionNotice::Event(notice));
                     }
                     // Advance rx past pre-recovery messages already covered by resync + recovery
                     // so the ring buffer regains full headroom before returning resync.
@@ -720,23 +760,21 @@ impl SessionEventStream {
                         match self.rx.try_recv() {
                             Ok(n) if n.seq < self.min_seq => continue,
                             Ok(n) => {
-                                self.queued.push_back(NextSessionNotice::Event {
-                                    event: Cow::Borrowed(n.name),
-                                    item_id: n.item_id,
-                                    data: n.data,
-                                });
+                                self.queued.push_back(NextSessionNotice::Event(n));
                                 break;
                             }
-                            Err(TryRecvError::Empty | TryRecvError::Closed | TryRecvError::Lagged(_)) => {
+                            Err(
+                                TryRecvError::Empty
+                                | TryRecvError::Closed
+                                | TryRecvError::Lagged(_),
+                            ) => {
                                 break;
                             }
                         }
                     }
-                    return NextSessionNotice::Event {
-                        event: Cow::Borrowed("resync"),
-                        item_id: None,
-                        data: Arc::from(json!({ "view": view }).to_string()),
-                    };
+                    return NextSessionNotice::Event(
+                        Notice::json(0, "resync", None, &json!({"view": view})).unwrap(),
+                    );
                 }
                 Incoming::Msg(Err(RecvError::Closed)) => return NextSessionNotice::Closed,
             }
@@ -784,13 +822,43 @@ impl SeenSavedItems {
         if event != "item.saved" {
             return true;
         }
-        let Ok(v) = serde_json::from_str::<Value>(data) else {
-            return true;
-        };
-        let Some(id) = v.get("id").and_then(Value::as_str).and_then(|s| s.parse().ok()) else {
-            return true;
-        };
-        self.insert(id)
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Id,
+            #[serde(other)]
+            Other,
+        }
+        struct SavedId;
+        impl<'de> serde::de::Visitor<'de> for SavedId {
+            type Value = Option<ItemId>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("saved item")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut id = None;
+                while let Some(field) = map.next_key::<Field>()? {
+                    match field {
+                        Field::Id => {
+                            let raw = map.next_value::<&serde_json::value::RawValue>()?;
+                            id = serde_json::from_str(raw.get()).ok();
+                        }
+                        Field::Other => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(id)
+            }
+        }
+        let mut parser = serde_json::Deserializer::from_str(data);
+        let id = serde::Deserializer::deserialize_map(&mut parser, SavedId)
+            .ok()
+            .flatten();
+        parser.end().is_err() || id.is_none_or(|id| self.insert(id))
     }
 }
 
@@ -817,17 +885,17 @@ pub async fn subscribe(State(app): State<App>, Path(sid): Path<SessionId>) -> Re
     let initial_view = local.initial_view().to_owned();
     let mut cluster_rx = app.exec.presence().subscribe_cluster_active();
     let stream = async_stream::stream! {
-        yield Ok::<Event, Infallible>(Event::default().event("ready").data(local.initial_payload()));
+        yield text_frame("ready", local.initial_payload());
         let mut snapshot_sent = false;
         if !multi_node && !*cluster_rx.borrow_and_update() {
             if let Some(snap) = local.take_initial_snapshot() {
-                yield Ok(Event::default().event("stream.snapshot").data(snap.as_ref()));
+                yield snap.frame;
             }
             snapshot_sent = true;
             loop {
                 match local.next_or_cluster(&app.stopping, &mut cluster_rx).await {
-                    NextSessionNotice::Event { event, data, .. } => {
-                        yield Ok(Event::default().event(event).data(data.as_ref()));
+                    NextSessionNotice::Event(notice) => {
+                        yield notice.frame;
                     }
                     NextSessionNotice::Closed => return,
                     NextSessionNotice::ClusterActive => break,
@@ -852,7 +920,7 @@ pub async fn subscribe(State(app): State<App>, Path(sid): Path<SessionId>) -> Re
             seen = Some(SeenSavedItems::new());
             local.take_initial_snapshot();
         } else if !snapshot_sent && let Some(snap) = local.take_initial_snapshot() {
-            yield Ok(Event::default().event("stream.snapshot").data(snap.as_ref()));
+            yield snap.frame;
         } else {
             local.take_initial_snapshot();
         }
@@ -932,7 +1000,7 @@ pub async fn subscribe(State(app): State<App>, Path(sid): Path<SessionId>) -> Re
                         .as_mut()
                         .is_none_or(|s| s.accept_relayed(&event, &data));
                     if accept {
-                        yield Ok(Event::default().event(event).data(data));
+                        yield text_frame(&event, &data);
                     } else {
                         app.streams.record_relayed_dedup();
                     }
@@ -943,7 +1011,7 @@ pub async fn subscribe(State(app): State<App>, Path(sid): Path<SessionId>) -> Re
                     }
                     let view = app.streams.view_token(sid);
                     let payload = json!({ "view": view }).to_string();
-                    yield Ok(Event::default().event("resync").data(payload));
+                    yield text_frame("resync", &payload);
                     if runner_rx.borrow().is_some() {
                         let shift = retry_attempts.min(3);
                         let delay_ms = 250u64 << shift;
@@ -954,12 +1022,12 @@ pub async fn subscribe(State(app): State<App>, Path(sid): Path<SessionId>) -> Re
                         retry_attempts = 0;
                     }
                 }
-                SseTurn::Local(NextSessionNotice::Event { event, item_id, data }) => {
+                SseTurn::Local(NextSessionNotice::Event(notice)) => {
                     let accept = seen
                         .as_mut()
-                        .is_none_or(|s| s.accept_local(event.as_ref(), item_id));
+                        .is_none_or(|s| s.accept_local(notice.name, notice.item_id));
                     if accept {
-                        yield Ok(Event::default().event(event).data(data.as_ref()));
+                        yield notice.frame;
                     }
                 }
                 SseTurn::Local(NextSessionNotice::ClusterActive) => continue,
@@ -970,7 +1038,7 @@ pub async fn subscribe(State(app): State<App>, Path(sid): Path<SessionId>) -> Re
             old.cancel.cancel();
         }
     };
-    let mut res = Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
+    let mut res = sse_response(stream);
     if let Ok(hv) = HeaderValue::from_str(&initial_view) {
         res.headers_mut().insert("x-history-view", hv);
     }

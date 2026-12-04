@@ -1,5 +1,4 @@
 use axum::body::Bytes;
-use base64::prelude::{BASE64_STANDARD, Engine as _};
 use futures_util::{StreamExt, pin_mut};
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::Serialize;
@@ -21,7 +20,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    id::{CallId, ContextNodeId, ProviderId, SessionId},
+    id::{AttachmentId, CallId, ContextNodeId, ProviderId, SessionId},
     model::Protocol,
     store::Db,
 };
@@ -56,20 +55,195 @@ struct MemoKey {
     model_key: String,
 }
 
+// Completed pages are immutable. Only the short last page is filled on extension.
+const SLOT_PAGE: usize = 256;
+const TEXT_PAGE: usize = 8 * 1024;
+// Permits follow the allocation, including after eviction while a slow upload or retry holds it.
+type Permit = tokio::sync::SemaphorePermit<'static>;
+static MEMO_BYTES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_MEMO_TOTAL_BYTES);
+
+fn reserve(bytes: usize) -> Option<Permit> {
+    if bytes > MAX_MEMO_TOTAL_BYTES {
+        return None;
+    }
+    loop {
+        if let Ok(permit) = MEMO_BYTES.try_acquire_many(bytes as u32) {
+            return Some(permit);
+        }
+        if !wire_memo().lock().unwrap().evict_one() {
+            return None;
+        }
+    }
+}
+
+#[derive(Default)]
+struct SharedPage<T> {
+    values: Box<[T]>,
+    permit: Option<Permit>,
+}
+impl<T> SharedPage<T> {
+    fn new(values: Box<[T]>, eligible: bool) -> Self {
+        let bytes = std::mem::size_of_val(&*values) + size_of::<Self>() + 2 * size_of::<usize>();
+        let permit = eligible.then(|| reserve(bytes)).flatten();
+        Self { values, permit }
+    }
+    fn cached(&self) -> bool {
+        self.values.is_empty() || self.permit.is_some()
+    }
+}
+impl<T> std::ops::Deref for SharedPage<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        &self.values
+    }
+}
+impl AsRef<[u8]> for SharedPage<u8> {
+    fn as_ref(&self) -> &[u8] {
+        &self.values
+    }
+}
+
+fn freeze(bytes: Vec<u8>) -> (Bytes, bool) {
+    if bytes.is_empty() {
+        return (Bytes::new(), true);
+    }
+    let page = SharedPage::new(bytes.into_boxed_slice(), true);
+    let cached = page.cached();
+    (Bytes::from_owner(page), cached)
+}
+
+type HashTable = SharedPage<Arc<SharedPage<u64>>>;
+type HashPages = Arc<HashTable>;
+fn extend_hashes(base: &HashPages, mut suffix: &[u64]) -> HashPages {
+    if suffix.is_empty() {
+        return base.clone();
+    }
+    let mut pages = base.to_vec();
+    let eligible = base.cached() && suffix.len() <= MAX_MEMO_TOTAL_BYTES / size_of::<u64>();
+    if let Some(last) = pages.last_mut()
+        && last.len() < SLOT_PAGE
+    {
+        let take = suffix.len().min(SLOT_PAGE - last.len());
+        let data = last.iter().chain(&suffix[..take]).copied().collect();
+        *last = Arc::new(SharedPage::new(data, eligible));
+        suffix = &suffix[take..];
+    }
+    pages.extend(
+        suffix
+            .chunks(SLOT_PAGE)
+            .map(|chunk| Arc::new(SharedPage::new(chunk.into(), eligible))),
+    );
+    let eligible = eligible && pages.iter().all(|p| p.cached());
+    Arc::new(SharedPage::new(pages.into_boxed_slice(), eligible))
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct SlotHashes {
+    prefix: Option<u64>,
+    pages: HashPages,
+    // The head at memo.end was verified in read_collect. A weak identity also covers
+    // a partially filled hash page that was copied to append its new suffix.
+    verified_base: std::sync::Weak<HashTable>,
+}
+
+impl SlotHashes {
+    fn first_diff(&self, next: &Self) -> Option<(usize, &'static str)> {
+        if self.prefix != next.prefix {
+            return Some((0, "config_changed"));
+        }
+        if Arc::ptr_eq(&self.pages, &next.pages)
+            || next.verified_base.as_ptr() == Arc::as_ptr(&self.pages)
+        {
+            return None;
+        }
+        let mut pos = 1;
+        for (a, b) in self.pages.iter().zip(next.pages.iter()) {
+            if !Arc::ptr_eq(a, b) {
+                if let Some(i) = a.iter().zip(b.iter()).position(|(a, b)| a != b) {
+                    return Some((pos + i, "item_changed"));
+                }
+                if b.len() < a.len() {
+                    return Some((pos + b.len(), "context_shortened"));
+                }
+            }
+            pos += b.len();
+        }
+        (next.pages.len() < self.pages.len()).then_some((pos, "context_shortened"))
+    }
+}
+
 struct MemoEntry {
     head: ContextNodeId,
     end: i64,
-    bytes: Vec<u8>,
+    chunks: Vec<Bytes>,
+    len: usize,
     can_mark_end: bool,
+    partial: bool,
+    permit: Option<Permit>,
     messages: Messages,
-    pos_hashes: Vec<u64>,
+    pos_hashes: HashPages,
+}
+
+impl MemoEntry {
+    fn chunks_after(base: Option<&Self>, delta: Bytes) -> Vec<Bytes> {
+        let mut chunks = base.map_or_else(Vec::new, |m| m.chunks.clone());
+        if !delta.is_empty() {
+            if let Some(tail) = chunks.last_mut()
+                && tail.len() + delta.len() <= TEXT_PAGE
+            {
+                let mut joined = Vec::with_capacity(tail.len() + delta.len());
+                joined.extend_from_slice(tail);
+                joined.extend_from_slice(&delta);
+                let (joined, cached) = freeze(joined);
+                if cached {
+                    *tail = joined;
+                } else {
+                    chunks.push(delta);
+                }
+            } else {
+                chunks.push(delta);
+            }
+        }
+        chunks
+    }
+
+    fn cache(mut self, key: MemoKey) {
+        if !self.pos_hashes.cached() || self.chunks.len() > 2 * MAX_MEMO_SESSION_BYTES / TEXT_PAGE {
+            return;
+        }
+        let bytes = size_of::<Self>()
+            + self.chunks.capacity() * size_of::<Bytes>()
+            + size_of::<(MemoKey, u64, Arc<Self>)>()
+            + key.model_key.capacity()
+            + 2 * size_of::<usize>();
+        let Some(permit) = reserve(bytes) else {
+            return;
+        };
+        self.permit = Some(permit);
+        let mut cache = wire_memo().lock().unwrap();
+        cache.clock = cache.clock.wrapping_add(1);
+        let clock = cache.clock;
+        cache.entries.insert(key, (clock, Arc::new(self)));
+        if cache.entries.len() > MAX_MEMO_SESSIONS {
+            cache.evict_one();
+        }
+    }
+
+    fn append_to(&self, wire: &mut Vec<Bytes>, mark: bool, suffix: &'static [u8]) {
+        wire.extend(self.chunks.iter().cloned());
+        if mark && self.can_mark_end {
+            let last = wire.last_mut().unwrap();
+            *last = last.slice(..last.len() - 1);
+            wire.push(Bytes::from_static(suffix));
+        }
+    }
 }
 
 #[derive(Default)]
 struct WireMemoCache {
     clock: u64,
-    total_bytes: usize,
     entries: HashMap<MemoKey, (u64, Arc<MemoEntry>)>,
+    last: HashMap<SessionId, (u64, i64, SlotHashes, Permit)>,
 }
 
 impl WireMemoCache {
@@ -80,28 +254,23 @@ impl WireMemoCache {
         Some(Arc::clone(&entry.1))
     }
 
-    fn put(&mut self, key: MemoKey, entry: Arc<MemoEntry>) {
-        if entry.bytes.len() > MAX_MEMO_SESSION_BYTES {
-            return;
+    fn evict_one(&mut self) -> bool {
+        let memo = self.entries.iter().min_by_key(|(_, (ts, _))| ts);
+        let last = self.last.iter().min_by_key(|(_, (ts, ..))| ts);
+        if let Some((sid, (ts, ..))) = last
+            && (self.last.len() > MAX_SLOT_SESSIONS
+                || (self.entries.len() <= MAX_MEMO_SESSIONS
+                    && memo.is_none_or(|(_, (m, _))| ts < m)))
+        {
+            let sid = *sid;
+            self.last.remove(&sid);
+        } else if let Some((key, _)) = memo {
+            let key = key.clone();
+            self.entries.remove(&key);
+        } else {
+            return false;
         }
-        self.clock = self.clock.wrapping_add(1);
-        if let Some((_, old)) = self.entries.insert(key, (self.clock, Arc::clone(&entry))) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.bytes.len());
-        }
-        self.total_bytes = self.total_bytes.saturating_add(entry.bytes.len());
-        while self.entries.len() > MAX_MEMO_SESSIONS || self.total_bytes > MAX_MEMO_TOTAL_BYTES {
-            let Some(victim) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (ts, _))| *ts)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            if let Some((_, removed)) = self.entries.remove(&victim) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
-            }
-        }
+        true
     }
 }
 
@@ -110,73 +279,39 @@ fn wire_memo() -> &'static Mutex<WireMemoCache> {
     CACHE.get_or_init(|| Mutex::new(WireMemoCache::default()))
 }
 
-#[derive(Default)]
-struct LastSlotsCache {
-    clock: u64,
-    entries: HashMap<SessionId, (u64, i64, Vec<u64>)>,
-}
-
-fn last_slots_cache() -> &'static Mutex<LastSlotsCache> {
-    static CACHE: OnceLock<Mutex<LastSlotsCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(LastSlotsCache::default()))
-}
-
-/// Compares the current succeeded call's slot hashes (`[prefix_hash, pos_1_hash, ...]`) against
-/// the session's previous succeeded call, updates the baseline, and returns compact cache-diff
-/// attribution metadata for `llm_calls.metrics`.
 pub(crate) fn record_cache_diff(
     sid: SessionId,
     started_at: i64,
     finished_at: i64,
-    slots: &[u64],
+    slots: &SlotHashes,
 ) -> Option<Value> {
-    if slots.is_empty() {
-        return None;
-    }
-    let mut cache = last_slots_cache().lock().unwrap();
-    cache.clock = cache.clock.wrapping_add(1);
-    let clock = cache.clock;
-    let prev = cache.entries.insert(sid, (clock, finished_at, slots.to_vec()));
-    while cache.entries.len() > MAX_SLOT_SESSIONS {
-        let Some(victim) = cache
-            .entries
-            .iter()
-            .min_by_key(|(_, (ts, _, _))| *ts)
-            .map(|(k, _)| *k)
-        else {
-            break;
-        };
-        cache.entries.remove(&victim);
-    }
-    let (_, prev_finished_at, prev_slots) = prev?;
-    let idle_ms = (started_at - prev_finished_at).max(0);
-    let common = prev_slots.len().min(slots.len());
-    for i in 0..common {
-        if prev_slots[i] != slots[i] {
-            let reason = if i == 0 {
-                "config_changed"
-            } else {
-                "item_changed"
-            };
-            return Some(json!({
-                "reason": reason,
-                "first_diff_pos": i as i64,
-                "idle_ms": idle_ms,
-            }));
+    slots.prefix?;
+    let permit = slots
+        .pages
+        .cached()
+        .then(|| reserve(size_of::<(SessionId, u64, i64, SlotHashes, Permit)>()))
+        .flatten();
+    let prev = {
+        let mut cache = wire_memo().lock().unwrap();
+        cache.clock = cache.clock.wrapping_add(1);
+        let clock = cache.clock;
+        let prev = cache.last.remove(&sid);
+        if let Some(permit) = permit {
+            cache
+                .last
+                .insert(sid, (clock, finished_at, slots.clone(), permit));
+            if cache.last.len() > MAX_SLOT_SESSIONS {
+                cache.evict_one();
+            }
         }
-    }
-    if slots.len() < prev_slots.len() {
-        Some(json!({
-            "reason": "context_shortened",
-            "first_diff_pos": slots.len() as i64,
-            "idle_ms": idle_ms,
-        }))
-    } else {
-        Some(json!({
-            "reason": "prefix_unchanged",
-            "idle_ms": idle_ms,
-        }))
-    }
+        prev
+    };
+    let (_, previous_end, previous, _) = prev?;
+    let idle_ms = (started_at - previous_end).max(0);
+    Some(match previous.first_diff(slots) {
+        Some((pos, reason)) => json!({"reason": reason, "first_diff_pos": pos, "idle_ms": idle_ms}),
+        None => json!({"reason": "prefix_unchanged", "idle_ms": idle_ms}),
+    })
 }
 
 pub(crate) fn reasoning_replayable(
@@ -187,7 +322,9 @@ pub(crate) fn reasoning_replayable(
 ) -> bool {
     let source_proto = payload.get("protocol").and_then(Value::as_str);
     let proto_ok = match target {
-        Protocol::OpenaiResponses => !matches!(source_proto, Some("openai-chat" | "anthropic-messages")),
+        Protocol::OpenaiResponses => {
+            !matches!(source_proto, Some("openai-chat" | "anthropic-messages"))
+        }
         Protocol::OpenaiChat => source_proto == Some("openai-chat"),
         Protocol::AnthropicMessages => source_proto == Some("anthropic-messages"),
     };
@@ -196,7 +333,10 @@ pub(crate) fn reasoning_replayable(
     }
     // Cryptographic thinking signatures (Anthropic) and encrypted reasoning (Responses)
     // are scoped to the issuing provider and model; skip them after a same-protocol switch.
-    if matches!(target, Protocol::AnthropicMessages | Protocol::OpenaiResponses) {
+    if matches!(
+        target,
+        Protocol::AnthropicMessages | Protocol::OpenaiResponses
+    ) {
         if let Some(pid) = payload.get("provider_id").and_then(Value::as_str)
             && pid != provider_id.as_str()
         {
@@ -213,7 +353,14 @@ pub(crate) fn reasoning_replayable(
 
 // Offsets refer to the JSON before inserting base64. Only real content fields
 // create an offset, so arbitrary user or model text can never act as a marker.
+#[derive(Default)]
+struct AttachmentLookups {
+    changes: u64,
+    entries: HashMap<AttachmentId, AttachmentBlob>,
+}
+
 pub(super) struct Page {
+    attachments: AttachmentLookups,
     pub(super) json: Vec<u8>,
     pub(super) blobs: Vec<(usize, AttachmentBlob)>,
     pub(super) defer_cache_marks: bool,
@@ -225,6 +372,7 @@ impl Page {
     fn new(json: Vec<u8>, defer_cache_marks: bool) -> Self {
         Self {
             json,
+            attachments: AttachmentLookups::default(),
             blobs: Vec::new(),
             defer_cache_marks,
             cache_marks: Vec::new(),
@@ -244,6 +392,27 @@ impl serde_json::ser::Formatter for Fragment {
 }
 
 impl Page {
+    pub(super) fn attachment(
+        &mut self,
+        conn: &Connection,
+        id: AttachmentId,
+    ) -> Result<AttachmentBlob> {
+        let cache = &mut self.attachments;
+        let changes = conn.total_changes();
+        if cache.changes != changes {
+            cache.entries.clear();
+            cache.changes = changes;
+        }
+        if let Some(blob) = cache.entries.get(&id) {
+            return Ok(blob.clone());
+        }
+        let blob = AttachmentBlob::lookup(conn, id)?;
+        if cache.entries.len() < 64 {
+            cache.entries.insert(id, blob.clone());
+        }
+        Ok(blob)
+    }
+
     pub(super) fn value(&mut self, value: &(impl Serialize + ?Sized)) -> Result<()> {
         serde_json::to_writer(&mut self.json, value).map_err(|e| Error::internal(e.to_string()))
     }
@@ -258,20 +427,24 @@ impl Page {
             .map_err(|e| Error::internal(e.to_string()))
     }
 
-    fn responses_message(
-        &mut self,
-        conn: &Connection,
-        kind: &str,
-        mut payload: Value,
-    ) -> Result<()> {
+    fn responses_message(&mut self, conn: &Connection, kind: &str, payload: Value) -> Result<()> {
         if kind == "codemode_event" {
-            let source = event_label(&payload)?;
-            let mut content = payload["content"].take();
-            content
-                .as_array_mut()
-                .ok_or_else(|| Error::internal("missing event content"))?
-                .insert(0, json!({"type":"text","text":source}));
-            payload = json!({"role":"user","content":content});
+            let label = event_label(&payload)?;
+            let parts = payload["content"]
+                .as_array()
+                .ok_or_else(|| Error::internal("missing event content"))?;
+            // Value's object order is content, role. Preserve the injected text block's validation.
+            self.json
+                .extend_from_slice(br#"{"content":[{"type":"input_text","text":"#);
+            self.value(&label)?;
+            self.json.push(b'}');
+            for (i, part) in parts.iter().enumerate() {
+                self.json.push(b',');
+                self.part(conn, Protocol::OpenaiResponses, part)
+                    .map_err(|e| at_part(i + 1, e))?;
+            }
+            self.json.extend_from_slice(br#"],"role":"user"}"#);
+            return Ok(());
         }
         let tool = kind == "function_call_output";
         let field = if tool { "output" } else { "content" };
@@ -414,6 +587,8 @@ struct History {
     prev_cache_end: Option<i64>,
     messages: Messages,
     pos_hashes: Vec<u64>,
+    base_hashes: HashPages,
+    attachments: AttachmentLookups,
 }
 
 enum CollectOutcome {
@@ -422,12 +597,13 @@ enum CollectOutcome {
         delta_json: Vec<u8>,
         delta_marks: Vec<usize>,
         messages: Messages,
-        pos_hashes: Vec<u64>,
+        pos_hashes: HashPages,
     },
     Stream {
         base: Option<Arc<MemoEntry>>,
         delta_page: Page,
         next: Box<History>,
+        checkpoint: Option<MemoEntry>,
     },
 }
 
@@ -610,7 +786,7 @@ impl History {
                 }
             }
         }
-        if let Some(slot) = usize::try_from(pos - 1)
+        if let Some(slot) = usize::try_from(pos - 1 - (self.end - self.pos_hashes.len() as i64))
             .ok()
             .and_then(|idx| self.pos_hashes.get_mut(idx))
         {
@@ -663,8 +839,7 @@ impl History {
             if at_memo == Some(memo.head) {
                 self.after = memo.end;
                 self.messages = memo.messages.clone();
-                let copy_len = memo.pos_hashes.len().min(self.pos_hashes.len());
-                self.pos_hashes[..copy_len].copy_from_slice(&memo.pos_hashes[..copy_len]);
+                self.base_hashes = memo.pos_hashes.clone();
                 Some(memo)
             } else {
                 None
@@ -672,7 +847,10 @@ impl History {
         } else {
             None
         };
-        let base_len = base.as_ref().map_or(0, |m| m.bytes.len());
+        self.pos_hashes = vec![FNV_OFFSET; (self.end - self.after) as usize];
+        let base_len = base.as_ref().map_or(0, |m| m.len);
+        let base_end = self.after;
+        let mut safe = None;
         let mut page = Page::new(Vec::new(), true);
         let mut stmt = conn.prepare_cached(
             "SELECT c.position,i.kind,i.payload,i.llm_call_id FROM active_context c JOIN items i ON i.id=c.item_id
@@ -680,7 +858,34 @@ impl History {
         )?;
         loop {
             if !page.blobs.is_empty() || base_len + page.json.len() >= MAX_MEMO_SESSION_BYTES {
+                // Publish only a complete, media-free Items boundary, never the middle of a tool turn.
+                let checkpoint = if let Some((end, bytes, messages)) = safe {
+                    let head = conn
+                        .prepare_cached(
+                            "SELECT node_id FROM active_context WHERE session_id=? AND position=?",
+                        )?
+                        .query_row((self.sid, end), |r| r.get(0))?;
+                    let (delta, cached) = freeze(page.json[..bytes].to_vec());
+                    cached.then(|| MemoEntry {
+                        head,
+                        end,
+                        len: base_len + bytes,
+                        chunks: MemoEntry::chunks_after(base.as_deref(), delta),
+                        messages,
+                        pos_hashes: extend_hashes(
+                            &self.base_hashes,
+                            &self.pos_hashes[..(end - base_end) as usize],
+                        ),
+                        partial: true,
+                        can_mark_end: false,
+                        permit: None,
+                    })
+                } else {
+                    None
+                };
+                self.attachments = std::mem::take(&mut page.attachments);
                 return Ok(CollectOutcome::Stream {
+                    checkpoint,
                     base,
                     delta_page: page,
                     next: Box::new(self),
@@ -693,7 +898,7 @@ impl History {
                         delta_json: page.json,
                         delta_marks: page.cache_marks,
                         messages: self.messages,
-                        pos_hashes: self.pos_hashes,
+                        pos_hashes: extend_hashes(&self.base_hashes, &self.pos_hashes),
                     });
                 }
                 continue;
@@ -709,6 +914,9 @@ impl History {
                 {
                     break;
                 }
+                if matches!(self.pass, Pass::Items) && self.after > base_end {
+                    safe = Some((self.after, page.json.len(), self.messages.clone()));
+                }
                 let Some(next) = rows.next()? else { break };
                 row = next;
             }
@@ -718,9 +926,10 @@ impl History {
     fn read_stream_page(
         mut self,
         conn: &Connection,
-    ) -> Result<(Page, Option<Self>, Option<Vec<u64>>)> {
+    ) -> Result<(Page, Option<Self>, Option<HashPages>)> {
         self.verify_head(conn)?;
         let mut page = Page::new(Vec::new(), false);
+        page.attachments = std::mem::take(&mut self.attachments);
         let mut remaining = 256;
         let mut stmt = conn.prepare_cached(
             "SELECT c.position,i.kind,i.payload,i.llm_call_id FROM active_context c JOIN items i ON i.id=c.item_id
@@ -731,11 +940,16 @@ impl History {
                 if self.finish_pass()? {
                     self.messages.close(&mut page);
                     page.json.extend_from_slice(b"]}");
-                    return Ok((page, None, Some(self.pos_hashes)));
+                    return Ok((
+                        page,
+                        None,
+                        Some(extend_hashes(&self.base_hashes, &self.pos_hashes)),
+                    ));
                 }
                 continue;
             }
             if remaining == 0 || page.json.len() >= 64 * 1024 || !page.blobs.is_empty() {
+                self.attachments = std::mem::take(&mut page.attachments);
                 return Ok((page, Some(self), None));
             }
             let mut rows = stmt.query((self.sid, self.after, self.limit(), remaining))?;
@@ -763,7 +977,7 @@ pub(crate) struct RequestBodyStats {
     pub request_media_bytes: AtomicU64,
     pub body_done_ms: AtomicU64,
     pub streamed: std::sync::atomic::AtomicBool,
-    pub slot_hashes: Mutex<Vec<u64>>,
+    pub slot_hashes: Mutex<SlotHashes>,
 }
 
 impl RequestBodyStats {
@@ -775,15 +989,15 @@ impl RequestBodyStats {
             request_media_bytes: AtomicU64::new(0),
             body_done_ms: AtomicU64::new(Self::UNSET_MS),
             streamed: std::sync::atomic::AtomicBool::new(false),
-            slot_hashes: Mutex::new(Vec::new()),
+            slot_hashes: Mutex::default(),
         })
     }
 
-    pub fn set_slot_hashes(&self, slots: Vec<u64>) {
+    pub fn set_slot_hashes(&self, slots: SlotHashes) {
         *self.slot_hashes.lock().unwrap() = slots;
     }
 
-    pub fn take_slot_hashes(&self) -> Vec<u64> {
+    pub fn take_slot_hashes(&self) -> SlotHashes {
         std::mem::take(&mut *self.slot_hashes.lock().unwrap())
     }
 }
@@ -802,9 +1016,27 @@ pub(crate) struct WireRequest {
     pub stats: Arc<RequestBodyStats>,
 }
 
+#[derive(Clone)]
+pub(crate) struct ReplayBody {
+    chunks: Arc<[Bytes]>,
+    pub len: usize,
+}
+
+impl ReplayBody {
+    pub fn body(&self) -> reqwest::Body {
+        if let [only] = &*self.chunks {
+            return only.clone().into();
+        }
+        let chunks = self.chunks.clone();
+        reqwest::Body::wrap_stream(futures_util::stream::iter(
+            (0..chunks.len()).map(move |i| Ok::<_, io::Error>(chunks[i].clone())),
+        ))
+    }
+}
+
 pub(crate) struct BuiltBody {
     pub body: reqwest::Body,
-    pub reusable: Option<Bytes>,
+    pub reusable: Option<ReplayBody>,
 }
 
 pub(crate) async fn messages_input(db: Db, mut req: WireRequest) -> Result<BuiltBody> {
@@ -818,10 +1050,16 @@ pub(crate) async fn messages_input(db: Db, mut req: WireRequest) -> Result<Built
         req.stats
             .body_done_ms
             .store(req.origin.elapsed().as_millis() as u64, Ordering::Relaxed);
-        req.stats.set_slot_hashes(vec![prefix_hash]);
+        req.stats.set_slot_hashes(SlotHashes {
+            prefix: Some(prefix_hash),
+            ..SlotHashes::default()
+        });
         return Ok(BuiltBody {
             body: bytes.clone().into(),
-            reusable: Some(bytes),
+            reusable: Some(ReplayBody {
+                len: bytes.len(),
+                chunks: Arc::from([bytes]),
+            }),
         });
     }
     let prev_cache_end = req.prev_cache_end.filter(|&p| p > 0 && p < req.end);
@@ -835,11 +1073,11 @@ pub(crate) async fn messages_input(db: Db, mut req: WireRequest) -> Result<Built
         let mut cache = wire_memo().lock().unwrap();
         cache.get(&memo_key).filter(|m| {
             m.end <= req.end
+                && (!m.partial || (req.end > m.end && prev_cache_end != Some(m.end)))
                 && (!matches!(req.protocol, Protocol::AnthropicMessages)
                     || prev_cache_end.is_none_or(|p| p >= m.end))
         })
     };
-    let end_usize = usize::try_from(req.end).unwrap_or(0);
     let history = History {
         sid: req.sid,
         end: req.end,
@@ -852,7 +1090,9 @@ pub(crate) async fn messages_input(db: Db, mut req: WireRequest) -> Result<Built
         cache_ttl: req.cache_ttl.clone(),
         prev_cache_end,
         messages: Messages::new(req.protocol),
-        pos_hashes: vec![FNV_OFFSET; end_usize],
+        pos_hashes: Vec::new(),
+        base_hashes: Arc::default(),
+        attachments: AttachmentLookups::default(),
     };
     let outcome = db
         .call(move |s| history.read_collect(&s.conn, candidate))
@@ -878,94 +1118,122 @@ pub(crate) async fn messages_input(db: Db, mut req: WireRequest) -> Result<Built
                     && delta_marks.last() == Some(&(delta_json.len() - 1))
             };
 
-            let base_len = base.as_ref().map_or(0, |m| m.bytes.len());
+            let (delta, cacheable) = freeze(delta_json);
             if let Some(head) = req.head
                 && !exact_memo_end
-                && base_len + delta_json.len() <= MAX_MEMO_SESSION_BYTES
+                && cacheable
             {
-                let mut memo_bytes = Vec::with_capacity(base_len + delta_json.len());
-                if let Some(m) = &base {
-                    memo_bytes.extend_from_slice(&m.bytes);
-                }
-                memo_bytes.extend_from_slice(&delta_json);
-                let entry = Arc::new(MemoEntry {
+                let chunks = MemoEntry::chunks_after(base.as_deref(), delta.clone());
+                let len = base.as_ref().map_or(0, |m| m.len) + delta.len();
+                let entry = MemoEntry {
                     head,
                     end: req.end,
-                    bytes: memo_bytes,
+                    chunks,
+                    len,
                     can_mark_end,
+                    partial: false,
+                    permit: None,
                     messages: messages.clone(),
                     pos_hashes: pos_hashes.clone(),
-                });
-                wire_memo().lock().unwrap().put(memo_key, entry);
+                };
+                entry.cache(memo_key);
             }
 
-            let mut wire = req.prefix;
-            wire.reserve(base_len + delta_json.len() + delta_marks.len() * suffix.len() + 64);
+            let mut wire = vec![Bytes::from(req.prefix)];
             if let Some(m) = &base {
-                wire.extend_from_slice(&m.bytes);
-                if anthropic
-                    && m.can_mark_end
-                    && (prev_cache_end == Some(m.end) || m.end == req.end)
-                {
-                    wire.pop();
-                    wire.extend_from_slice(suffix);
-                }
+                m.append_to(
+                    &mut wire,
+                    anthropic && (prev_cache_end == Some(m.end) || m.end == req.end),
+                    suffix,
+                );
             }
-            let mut empty_blobs = Vec::new();
-            splice_cache_marks(&mut wire, &delta_json, &delta_marks, suffix, &mut empty_blobs, 0);
-            let mut tail = Page::new(wire, false);
+            let mut start = 0;
+            for mark in delta_marks {
+                if mark > start {
+                    wire.push(delta.slice(start..mark));
+                }
+                wire.push(Bytes::from_static(suffix));
+                start = mark + 1;
+            }
+            if start < delta.len() {
+                wire.push(delta.slice(start..));
+            }
+            let mut tail = Page::new(Vec::new(), false);
             messages.close(&mut tail);
             tail.json.extend_from_slice(b"]}");
-
-            let bytes = Bytes::from(tail.json);
+            wire.push(tail.json.into());
+            let replay = ReplayBody {
+                len: wire.iter().map(Bytes::len).sum(),
+                chunks: wire.into(),
+            };
             stats
                 .request_bytes
-                .store(bytes.len() as u64, Ordering::Relaxed);
+                .store(replay.len as u64, Ordering::Relaxed);
             stats
                 .body_done_ms
                 .store(origin.elapsed().as_millis() as u64, Ordering::Relaxed);
-            let mut slots = Vec::with_capacity(1 + pos_hashes.len());
-            slots.push(prefix_hash);
-            slots.extend_from_slice(&pos_hashes);
-            stats.set_slot_hashes(slots);
+            stats.set_slot_hashes(SlotHashes {
+                prefix: Some(prefix_hash),
+                pages: pos_hashes,
+                verified_base: base
+                    .as_ref()
+                    .map_or_else(Default::default, |m| Arc::downgrade(&m.pos_hashes)),
+            });
             Ok(BuiltBody {
-                body: bytes.clone().into(),
-                reusable: Some(bytes),
+                body: replay.body(),
+                reusable: Some(replay),
             })
         }
         CollectOutcome::Stream {
             base,
             delta_page,
             next,
+            checkpoint,
         } => {
-            let mut out = req.prefix;
-            if let Some(m) = &base {
-                out.extend_from_slice(&m.bytes);
-                if anthropic && m.can_mark_end && prev_cache_end == Some(m.end) {
-                    out.pop();
-                    out.extend_from_slice(suffix);
-                }
+            if let Some(entry) = checkpoint {
+                entry.cache(memo_key);
             }
-            let front_len = out.len();
+            let mut front = vec![Bytes::from(req.prefix)];
+            if let Some(m) = &base {
+                m.append_to(
+                    &mut front,
+                    anthropic && prev_cache_end == Some(m.end),
+                    suffix,
+                );
+            }
             let mut blobs = delta_page.blobs;
-            splice_cache_marks(
-                &mut out,
-                &delta_page.json,
-                &delta_page.cache_marks,
-                suffix,
-                &mut blobs,
-                front_len,
-            );
+            let out = if delta_page.cache_marks.is_empty() {
+                delta_page.json
+            } else {
+                let mut out = Vec::new();
+                splice_cache_marks(
+                    &mut out,
+                    &delta_page.json,
+                    &delta_page.cache_marks,
+                    suffix,
+                    &mut blobs,
+                    0,
+                );
+                out
+            };
             let mut page = Page {
                 json: out,
+                attachments: AttachmentLookups::default(),
                 blobs,
                 defer_cache_marks: false,
                 cache_marks: Vec::new(),
                 last_mark_suffix_len: 0,
             };
+            let verified_base = Arc::downgrade(&next.base_hashes);
             let mut next = Some(*next);
             stats.streamed.store(true, Ordering::Relaxed);
             let stream = async_stream::try_stream! {
+                for chunk in front {
+                    if !chunk.is_empty() {
+                        stats.request_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                        yield chunk;
+                    }
+                }
                 loop {
                     let mut json = Bytes::from(page.json);
                     let mut start = 0;
@@ -978,10 +1246,10 @@ pub(crate) async fn messages_input(db: Db, mut req: WireRequest) -> Result<Built
                             yield slice;
                         }
                         start = at;
-                        let chunks = blob.chunks(db.clone());
+                        let chunks = blob.encoded_chunks(db.clone());
                         pin_mut!(chunks);
                         while let Some(bytes) = chunks.next().await {
-                            let encoded = Bytes::from(BASE64_STANDARD.encode(bytes?));
+                            let encoded = bytes?;
                             let len = encoded.len() as u64;
                             stats.request_bytes.fetch_add(len, Ordering::Relaxed);
                             stats.request_media_bytes.fetch_add(len, Ordering::Relaxed);
@@ -1000,10 +1268,7 @@ pub(crate) async fn messages_input(db: Db, mut req: WireRequest) -> Result<Built
                     page = next_page;
                     next = rest;
                     if let Some(pos_hashes) = final_hashes {
-                        let mut slots = Vec::with_capacity(1 + pos_hashes.len());
-                        slots.push(prefix_hash);
-                        slots.extend_from_slice(&pos_hashes);
-                        stats.set_slot_hashes(slots);
+                        stats.set_slot_hashes(SlotHashes { prefix: Some(prefix_hash), pages: pos_hashes, verified_base: verified_base.clone() });
                     }
                 }
                 stats

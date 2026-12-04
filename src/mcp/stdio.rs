@@ -20,6 +20,7 @@ use tokio_util::{
     sync::CancellationToken,
 };
 
+#[derive(Clone)]
 pub(super) struct StdioConfig {
     pub command: String,
     pub args: Vec<String>,
@@ -146,13 +147,6 @@ impl Drop for PendingGuard<'_> {
     }
 }
 
-fn framed_line(payload: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(payload.len() + 1);
-    bytes.extend_from_slice(payload);
-    bytes.push(b'\n');
-    bytes
-}
-
 impl StdioTransport {
     pub(super) fn start(spawned: SpawnedChild, cache_epoch: Arc<AtomicU64>) -> Self {
         let pid = spawned.child.pid();
@@ -233,14 +227,14 @@ impl StdioTransport {
         self.shutdown.cancel();
     }
 
-    pub(super) async fn notify(&self, payload: &[u8]) -> Result<(), McpError> {
+    pub(super) async fn notify(&self, payload: Vec<u8>) -> Result<(), McpError> {
         if self.is_closed() {
             return Err(self.closed_error());
         }
         let (ack_tx, ack_rx) = oneshot::channel();
         self.writer_tx
             .send(WriteFrame {
-                bytes: framed_line(payload),
+                bytes: payload,
                 ack: Some(ack_tx),
             })
             .await
@@ -251,7 +245,7 @@ impl StdioTransport {
         }
     }
 
-    pub(super) async fn request(&self, id: u64, payload: &[u8]) -> Result<Value, McpError> {
+    pub(super) async fn request(&self, id: u64, payload: Vec<u8>) -> Result<Value, McpError> {
         if self.is_closed() {
             return Err(self.closed_error());
         }
@@ -272,7 +266,7 @@ impl StdioTransport {
         };
         let (ack_tx, ack_rx) = oneshot::channel();
         request_slot.send(WriteFrame {
-            bytes: framed_line(payload),
+            bytes: payload,
             ack: Some(ack_tx),
         });
         if !matches!(ack_rx.await, Ok(Ok(()))) {
@@ -372,61 +366,65 @@ async fn run_reader(
 ) {
     let mut lines = FramedRead::new(stdout, LinesCodec::new_with_max_length(super::WIRE_LIMIT));
     let mut terminal_error = None;
-    loop {
-        let next = tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => break,
-            _ = child.leader_exit() => break,
-            line = lines.next() => line,
-        };
-        let Some(result) = next else { break };
-        let line = match result {
-            Ok(line) => line,
-            Err(LinesCodecError::MaxLineLengthExceeded) => {
-                terminal_error = Some(McpError::ResponseTooLarge(super::WIRE_LIMIT));
-                break;
-            }
-            Err(_) => break,
-        };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if let Some(method) = msg.get("method").and_then(Value::as_str) {
-            if let Some(req_id) = msg.get("id")
-                && !req_id.is_null()
-            {
-                let reply = if method == "ping" {
-                    json!({"jsonrpc":"2.0","id":req_id,"result":{}})
-                } else {
-                    json!({"jsonrpc":"2.0","id":req_id,"error":{"code":-32601,"message":"method not found"}})
-                };
-                if let Ok(mut bytes) = serde_json::to_vec(&reply) {
-                    bytes.push(b'\n');
-                    let frame = WriteFrame { bytes, ack: None };
-                    tokio::select! {
-                        biased;
-                        _ = shutdown.cancelled() => break,
-                        _ = child.leader_exit() => break,
-                        sent = writer_tx.send(frame) => if sent.is_err() { break },
-                    }
+    {
+        let exit = child.leader_exit();
+        tokio::pin!(exit);
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                _ = &mut exit => break,
+                line = lines.next() => line,
+            };
+            let Some(result) = next else { break };
+            let line = match result {
+                Ok(line) => line,
+                Err(LinesCodecError::MaxLineLengthExceeded) => {
+                    terminal_error = Some(McpError::ResponseTooLarge(super::WIRE_LIMIT));
+                    break;
                 }
-            } else if matches!(
-                method,
-                "notifications/tools/list_changed"
-                    | "notifications/prompts/list_changed"
-                    | "notifications/resources/list_changed"
-            ) {
-                cache_epoch.fetch_add(1, Ordering::Release);
+                Err(_) => break,
+            };
+            if line.trim().is_empty() {
+                continue;
             }
-            continue;
-        }
-        if let Some(id) = msg.get("id").and_then(Value::as_u64) {
-            let res = super::client::parse_rpc_message(&msg);
-            if let Some(tx) = pending.lock().unwrap().remove(&id) {
-                let _ = tx.send(res);
+            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                if let Some(req_id) = msg.get("id")
+                    && !req_id.is_null()
+                {
+                    let reply = if method == "ping" {
+                        json!({"jsonrpc":"2.0","id":req_id,"result":{}})
+                    } else {
+                        json!({"jsonrpc":"2.0","id":req_id,"error":{"code":-32601,"message":"method not found"}})
+                    };
+                    if let Ok(mut bytes) = serde_json::to_vec(&reply) {
+                        bytes.push(b'\n');
+                        let frame = WriteFrame { bytes, ack: None };
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.cancelled() => break,
+                            _ = &mut exit => break,
+                            sent = writer_tx.send(frame) => if sent.is_err() { break },
+                        }
+                    }
+                } else if matches!(
+                    method,
+                    "notifications/tools/list_changed"
+                        | "notifications/prompts/list_changed"
+                        | "notifications/resources/list_changed"
+                ) {
+                    cache_epoch.fetch_add(1, Ordering::Release);
+                }
+                continue;
+            }
+            if let Some(id) = msg.get("id").and_then(Value::as_u64) {
+                let res = super::client::parse_rpc_message(msg);
+                if let Some(tx) = pending.lock().unwrap().remove(&id) {
+                    let _ = tx.send(res);
+                }
             }
         }
     }
@@ -447,9 +445,7 @@ async fn run_reader(
 
     let mut waiters = pending.lock().unwrap();
     for (_, tx) in waiters.drain() {
-        let err = terminal_error
-            .clone()
-            .unwrap_or(McpError::TransportClosed);
+        let err = terminal_error.clone().unwrap_or(McpError::TransportClosed);
         let _ = tx.send(Err(err));
     }
 }

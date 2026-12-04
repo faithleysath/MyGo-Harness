@@ -116,14 +116,14 @@ impl Page {
                     kind,
                     attachment_id,
                 } => {
-                    let (mime, blob) =
-                        AttachmentBlob::lookup(conn, attachment_id).map_err(|e| {
-                            if e.0 == axum::http::StatusCode::NOT_FOUND {
-                                Error::bad(format!("attachment {attachment_id} does not exist"))
-                            } else {
-                                e
-                            }
-                        })?;
+                    let blob = self.attachment(conn, attachment_id).map_err(|e| {
+                        if e.0 == axum::http::StatusCode::NOT_FOUND {
+                            Error::bad(format!("attachment {attachment_id} does not exist"))
+                        } else {
+                            e
+                        }
+                    })?;
+                    let mime = blob.mime.clone();
                     check_mime(kind.as_str(), attachment_id, &mime)?;
                     check_protocol_mime(protocol, &mime)?;
                     let essence = mime.split(';').next().unwrap_or(&mime).trim();

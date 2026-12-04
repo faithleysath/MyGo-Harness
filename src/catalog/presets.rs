@@ -34,6 +34,12 @@ impl PresetModel {
 
 #[derive(Serialize)]
 struct Preset {
+    #[serde(skip)]
+    match_id: String,
+    #[serde(skip)]
+    match_name: String,
+    #[serde(skip)]
+    match_url: String,
     id: String,
     name: String,
     base_url: String,
@@ -312,12 +318,41 @@ fn preset(id: &str, value: &SourceProvider<'_>, source_models: &RawObject<'_>) -
     models.sort_unstable_by(|a, b| a.model_key.cmp(&b.model_key));
     models.dedup_by(|a, b| a.model_key == b.model_key);
     Some(Preset {
+        match_id: normalized_name(id),
+        match_name: normalized_name(value.name.as_str().unwrap_or(id)),
+        match_url: endpoint(api, protocol),
         id: id.to_owned(),
         name: value.name.as_str().unwrap_or(id).to_owned(),
         base_url: api.to_owned(),
         protocol,
         models,
     })
+}
+
+fn normalized_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '_'))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+fn endpoint(url: &str, protocol: Protocol) -> String {
+    fn path(value: &str, protocol: Protocol) -> &str {
+        let value = value.trim_end_matches('/');
+        if protocol == Protocol::AnthropicMessages {
+            value.strip_suffix("/v1").unwrap_or(value)
+        } else {
+            value
+        }
+    }
+    let url = url.trim();
+    match reqwest::Url::parse(url) {
+        Ok(parsed) => format!(
+            "{}{}",
+            parsed.origin().ascii_serialization(),
+            path(parsed.path(), protocol)
+        ),
+        Err(_) => path(url, protocol).to_owned(),
+    }
 }
 
 impl Directory {
@@ -364,39 +399,14 @@ impl Directory {
     }
 
     pub fn models(&self, name: &str, api: &str, protocol: Protocol) -> &[PresetModel] {
-        fn normalized_name(name: &str) -> String {
-            name.chars()
-                .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '_'))
-                .flat_map(char::to_lowercase)
-                .collect()
-        }
-        fn endpoint(url: &str, protocol: Protocol) -> String {
-            fn path(value: &str, protocol: Protocol) -> &str {
-                let value = value.trim_end_matches('/');
-                if protocol == Protocol::AnthropicMessages {
-                    value.strip_suffix("/v1").unwrap_or(value)
-                } else {
-                    value
-                }
-            }
-            let url = url.trim();
-            match reqwest::Url::parse(url) {
-                Ok(parsed) => format!(
-                    "{}{}",
-                    parsed.origin().ascii_serialization(),
-                    path(parsed.path(), protocol)
-                ),
-                Err(_) => path(url, protocol).to_owned(),
-            }
-        }
         let name = normalized_name(name);
         let api = endpoint(api, protocol);
         let mut best_score = 0;
         let mut best = None;
         for preset in self.providers.iter().filter(|p| p.protocol == protocol) {
-            let same_url = !api.is_empty() && endpoint(&preset.base_url, protocol) == api;
-            let same_name = !name.is_empty()
-                && (normalized_name(&preset.id) == name || normalized_name(&preset.name) == name);
+            let same_url = !api.is_empty() && preset.match_url == api;
+            let same_name =
+                !name.is_empty() && (preset.match_id == name || preset.match_name == name);
             let score = u8::from(same_url) * 2 + u8::from(same_name);
             if score > best_score {
                 best_score = score;

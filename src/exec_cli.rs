@@ -2,6 +2,8 @@ use crate::{Cli, style::Style};
 use futures_util::{StreamExt, TryStreamExt};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::{
     collections::HashSet,
     ffi::OsString,
@@ -10,9 +12,7 @@ use std::{
     process::ExitCode,
     time::Duration,
 };
-#[cfg(unix)]
-use std::path::PathBuf;
-use tokio_util::codec::{FramedRead, LinesCodec};
+use tokio_util::codec::FramedRead;
 use tokio_util::io::StreamReader;
 
 const SSE_LINE_LIMIT: usize = 4 * 1024 * 1024;
@@ -540,9 +540,20 @@ async fn resolve_model_id(client: &ApiClient, spec: Option<&str>) -> Result<Stri
 }
 
 fn default_title(prompt: &str) -> String {
-    let clean = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out = String::new();
-    for ch in clean.chars() {
+    let mut out = String::with_capacity(prompt.len().min(80));
+    let mut space = false;
+    for ch in prompt.chars() {
+        if out.len() == 80 {
+            break;
+        }
+        if ch.is_whitespace() {
+            space = !out.is_empty();
+            continue;
+        }
+        if space {
+            out.push(' ');
+            space = false;
+        }
         if out.len() + ch.len_utf8() > 80 {
             break;
         }
@@ -551,11 +562,14 @@ fn default_title(prompt: &str) -> String {
     out
 }
 
-fn emit_json_line(value: &Value) {
-    let mut out = io::stdout().lock();
-    let _ = serde_json::to_writer(&mut out, value);
+fn json_line(out: &mut impl Write, value: &impl serde::Serialize) {
+    let _ = serde_json::to_writer(&mut *out, value);
     let _ = out.write_all(b"\n");
     let _ = out.flush();
+}
+
+fn emit_json_line(value: &Value) {
+    json_line(&mut io::stdout().lock(), value);
 }
 
 fn extract_assistant_text(payload: &Value) -> String {
@@ -589,6 +603,7 @@ enum RunOutcome {
 }
 
 struct HumanPrinter {
+    out: io::StdoutLock<'static>,
     streamed_text_calls: HashSet<String>,
     wrote_stdout: bool,
     last_stdout_newline: bool,
@@ -597,6 +612,7 @@ struct HumanPrinter {
 impl HumanPrinter {
     fn new() -> Self {
         Self {
+            out: io::stdout().lock(),
             streamed_text_calls: HashSet::new(),
             wrote_stdout: false,
             last_stdout_newline: true,
@@ -607,18 +623,16 @@ impl HumanPrinter {
         if text.is_empty() {
             return;
         }
-        let mut out = io::stdout().lock();
-        let _ = out.write_all(text.as_bytes());
-        let _ = out.flush();
+        let _ = self.out.write_all(text.as_bytes());
+        let _ = self.out.flush();
         self.wrote_stdout = true;
         self.last_stdout_newline = text.ends_with('\n');
     }
 
     fn ensure_stdout_newline(&mut self) {
         if self.wrote_stdout && !self.last_stdout_newline {
-            let mut out = io::stdout().lock();
-            let _ = out.write_all(b"\n");
-            let _ = out.flush();
+            let _ = self.out.write_all(b"\n");
+            let _ = self.out.flush();
             self.last_stdout_newline = true;
         }
     }
@@ -629,7 +643,9 @@ impl HumanPrinter {
                 if data["field"].as_str() == Some("text")
                     && let Some(delta) = data["delta"].as_str()
                 {
-                    if let Some(cid) = data["llm_call_id"].as_str() {
+                    if let Some(cid) = data["llm_call_id"].as_str()
+                        && !self.streamed_text_calls.contains(cid)
+                    {
                         self.streamed_text_calls.insert(cid.to_owned());
                     }
                     self.write_stdout_text(delta);
@@ -706,7 +722,11 @@ async fn exec_async(options: Options, endpoint: Endpoint, prompt: Option<String>
                 body.insert("title".into(), json!(title));
             }
             match client
-                .send_json::<SessionSummary>(reqwest::Method::POST, "/sessions", &Value::Object(body))
+                .send_json::<SessionSummary>(
+                    reqwest::Method::POST,
+                    "/sessions",
+                    &Value::Object(body),
+                )
                 .await
             {
                 Ok(s) => (s, true),
@@ -743,7 +763,11 @@ async fn exec_async(options: Options, endpoint: Endpoint, prompt: Option<String>
                 client.get_json::<SessionSummary>(&path).await
             } else {
                 client
-                    .send_json::<SessionSummary>(reqwest::Method::PATCH, &path, &Value::Object(patch))
+                    .send_json::<SessionSummary>(
+                        reqwest::Method::PATCH,
+                        &path,
+                        &Value::Object(patch),
+                    )
                     .await
             };
             match res {
@@ -796,7 +820,10 @@ async fn exec_async(options: Options, endpoint: Endpoint, prompt: Option<String>
         Ok(res) if res.status().is_success() => res,
         Ok(res) => {
             let err = ApiClient::read_api_error(res).await;
-            eprintln!("{} subscribe events: {err}", Style::stderr().error("error:"));
+            eprintln!(
+                "{} subscribe events: {err}",
+                Style::stderr().error("error:")
+            );
             return ExitCode::FAILURE;
         }
         Err(e) => {
@@ -854,7 +881,7 @@ async fn exec_async(options: Options, endpoint: Endpoint, prompt: Option<String>
     let byte_stream = sse_res.bytes_stream().map_err(io::Error::other);
     let mut lines = FramedRead::new(
         StreamReader::new(byte_stream),
-        LinesCodec::new_with_max_length(SSE_LINE_LIMIT),
+        crate::model::SseLines::new(SSE_LINE_LIMIT),
     );
     let mut printer = HumanPrinter::new();
     let deadline = options.timeout.map(|d| tokio::time::Instant::now() + d);
@@ -916,7 +943,10 @@ async fn exec_async(options: Options, endpoint: Endpoint, prompt: Option<String>
             }
         };
 
-        let line = line.strip_suffix('\r').unwrap_or(&line);
+        let Ok(line) = std::str::from_utf8(&line) else {
+            break RunOutcome::StreamError("SSE read error: Unable to decode input as UTF8".into());
+        };
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if line.is_empty() {
             if cur_data.is_empty() {
                 cur_event.clear();
@@ -927,15 +957,37 @@ async fn exec_async(options: Options, endpoint: Endpoint, prompt: Option<String>
             } else {
                 cur_event.as_str()
             };
+            if !options.json
+                && !matches!(
+                    event_name,
+                    "session.status"
+                        | "item.delta"
+                        | "item.started"
+                        | "item.saved"
+                        | "attempt.retry"
+                )
+            {
+                cur_event.clear();
+                cur_data.clear();
+                continue;
+            }
             let parsed = serde_json::from_str::<Value>(&cur_data)
                 .unwrap_or_else(|_| Value::String(cur_data.clone()));
-
             if options.json {
-                emit_json_line(&json!({
-                    "type": "event",
-                    "event": event_name,
-                    "data": parsed,
-                }));
+                #[derive(serde::Serialize)]
+                struct Line<'a> {
+                    data: &'a Value,
+                    event: &'a str,
+                    r#type: &'static str,
+                }
+                json_line(
+                    &mut printer.out,
+                    &Line {
+                        data: &parsed,
+                        event: event_name,
+                        r#type: "event",
+                    },
+                );
             } else {
                 printer.handle_event(event_name, &parsed);
             }
@@ -944,10 +996,7 @@ async fn exec_async(options: Options, endpoint: Endpoint, prompt: Option<String>
                 match parsed["status"].as_str() {
                     Some("idle") => break RunOutcome::Idle,
                     Some("paused") => {
-                        let reason = parsed["reason"]
-                            .as_str()
-                            .unwrap_or("")
-                            .to_owned();
+                        let reason = parsed["reason"].as_str().unwrap_or("").to_owned();
                         break RunOutcome::Paused(reason);
                     }
                     _ => {}
