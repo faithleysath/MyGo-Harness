@@ -6,7 +6,7 @@ MyGo Harness 死守一条**最小完备原语原则**：外层只递给模型 `c
 
 - **`cluster`**（`nodes()`、`node(target)`）：发现集群节点并取出目标节点句柄，所有文件（`fs`）、命令（`proc`）、网络（`http`）、外部工具（`mcp`）与节点 API（`mygo`）调用一律收敛进 `cluster.node(target)` 返回的节点句柄（选项字段统一用 `camelCase`，如 `timeoutMs`、`followSymlinks`、`followRedirects`）；
 - **`session`**（`id`、`emit(value)`）：标识当前会话，并在长任务运行期间主动投递进度消息；
-- **`task`**（`id`、`list()`、`status(id)`、`kill(id)`、`renew(id, durationSeconds)`）：在脚本内直接列出、透视、停止或续租同会话任务；
+- **`task`**（`id`、`detach(value?)`、`list()`、`status(id)`、`kill(id)`、`renew(id, durationSeconds)`）：在脚本内主动提前转后台，或直接列出、透视、停止、续租同会话任务；
 - **计时、日志与 Web 标准全局**：`sleep`、`console`、`Date`、`TextEncoder`/`TextDecoder`、`URL`/`URLSearchParams`、`atob`/`btoa`。
 
 模型想跨机器同时查十个文件、把节点 A 的文件流式写到节点 B、再并发调节点 C 上的 MCP 汇总结果，只要写一段 JS 脚本跑一次 `codemode`，在车间里就地筛选加工完再把干货带出来。
@@ -35,7 +35,7 @@ MyGo Harness 死守一条**最小完备原语原则**：外层只递给模型 `c
 5. **沙箱引导与 Web 标准全局（`bootstrap.js`、`decoder.js`、`webapi.js`）**：QuickJS 本身不带浏览器/Node 的全局接口，因此每间新车间在跑用户代码前会依次装入三段随二进制嵌入的引导脚本（release 构建会先通过 [build.rs](../build.rs) 调 `bun` 运行 [tools/minify-codemode.mjs](../tools/minify-codemode.mjs) 压缩后写入 `OUT_DIR`）：
    - [src/codemode/decoder.js](../src/codemode/decoder.js)：带品牌校验和原型缓存的 UTF-8 `TextEncoder`/`TextDecoder`（提前锁住 `TypedArray`、`DataView`、`ArrayBuffer` 原型 getter，防脚本造假对象欺骗长度或偏移），按 **64 KiB** 分块推进（单次总上限 **8 MiB**），支持 `{ stream: true }` 暂存跨块劈开的合法多字节 UTF-8 前缀、自动剥离首部 BOM，并将孤立 UTF-16 代理对安全转为 `U+FFFD`；
    - [src/codemode/webapi.js](../src/codemode/webapi.js)：WHATWG 风格的 `URL`（含 `URL.canParse` 与双向联动 `url.search` 的 `url.searchParams`）、`URLSearchParams` 以及 `atob`/`btoa`（支持忽略 ASCII 空白与宽松 `=` 填充、上限 8 MiB），底层直接复用项目已有的 `reqwest::Url`、`form_urlencoded` 与 `base64` 原生解析，不增加任何第三方 Rust 依赖；
-   - [src/codemode/bootstrap.js](../src/codemode/bootstrap.js)：挂载全部冻结命名空间 `cluster`、`session`、`task`、可取消 `sleep`、`console`（通过 `JSON.stringify` replacer 把各类二进制视图优雅渲染成 `Uint8Array(1024)`，不展开成上万个数字下标），并构造节点能力代理与统一请求预处理 `prepareRequest`。
+   - [src/codemode/bootstrap.js](../src/codemode/bootstrap.js)：挂载全部冻结命名空间 `cluster`、`session`、`task`、可取消 `sleep`、`console`（通过 `JSON.stringify` replacer 把各类二进制视图优雅渲染成 `Uint8Array(1024)`，不展开成上万个数字下标），并构造节点能力代理、统一请求预处理 `prepareRequest`、响应头不可枚举原型 `headers.get(name)` 与严格选项校验 `expectOpts`（对常用简写直接归一化，对其余非 plain-object 参数即时抛 `TypeError`，绝不静默解构吞参）。
 
 ---
 
@@ -49,7 +49,7 @@ MyGo Harness 死守一条**最小完备原语原则**：外层只递给模型 `c
 
 为了防单个失控脚本把宿主进程拖垮，车间门口站着两道流量闸门：
 - **单车间闸门（`HOST_CALLS`）**：一个虚拟机同时最多挂 **16 个**在途宿主调用（或打开的流句柄），并且刻意在**调用入口**和**读完 JS 参数之后**连检两次，堵死参数 `getter` 重入偷塞调用的漏洞。
-- **全进程闸门（`IO_SLOTS`）**：除可取消延时 `sleep` 和独立计量的 `session.emit` 之外，所有异步宿主操作在进程级共享 **32 个**并发槽位。拿到的槽位许可（Permit）会跟着 `HostResult` 一直陪着直到 JS 线程真正唤醒 `Promise` 才释放——专门防止脚本发了一堆请求却卡住不读结果、把已完成的大响应体全憋在内存里。
+- **全进程闸门（`IO_SLOTS`）**：除可取消延时 `sleep` 和独立计量的 `session.emit`、`task.detach` 之外，所有异步宿主操作在进程级共享 **32 个**并发槽位。拿到的槽位许可（Permit）会跟着 `HostResult` 一直陪着直到 JS 线程真正唤醒 `Promise` 才释放——专门防止脚本发了一堆请求却卡住不读结果、把已完成的大响应体全憋在内存里。
 - **参数与缓冲上限**：单次传进宿主的参数 JSON 信封上限 **256 KiB**；所有缓冲型文本或二进制输入/输出一律上限 **8 MiB**；文件系统与操作系统出错时，JS 异常对象上会自动贴好 POSIX 风格 `error.code`（如 `ENOENT`、`EACCES`、`EFBIG`、`EXDEV`、`ENOTSUP` 等）。
 
 ### 1. 统一流句柄与跨节点流适配器（`src/codemode/streams.rs`）
@@ -62,10 +62,10 @@ MyGo Harness 死守一条**最小完备原语原则**：外层只递给模型 `c
 
 ### 2. 文件系统 `node.fs.*`（`src/codemode/files.rs`）
 
-直接以目标节点服务进程权限操作该节点本地文件（相对路径统一解析到目标节点服务用户的 `HOME` 目录），即使跑在没装 Unix Shell 工具链的精简容器或 Windows 上也能照常工作：
-- `node.fs.read(path, { encoding?, stream?, offset?, length? })`：支持三种形态——整块或按字节切片（`offset`、`length` 只用于缓冲模式，单次最多 **8 MiB**）读出 `Uint8Array`、传 `encoding: 'utf8'` 直接拿解码后的字符串（与 `stream: true` 互斥），或传 `{ stream: true }` 拿到 **64 KiB** 块的异步字节流（流式读取不限 8 MiB 体积，与 `offset`/`length` 互斥）；
+直接以目标节点服务进程权限操作该节点本地文件（相对路径以及裸 `~`、`~/`（Windows 含 `~\`，且自动折叠重复斜杠防止路径逃逸）统一解析到目标节点服务用户的 `HOME` 目录），即使跑在没装 Unix Shell 工具链的精简容器或 Windows 上也能照常工作：
+- `node.fs.read(path, 'utf8' | { encoding?, stream?, offset?, length? })`：支持三种形态——整块或按字节切片（`offset`、`length` 只用于缓冲模式，单次最多 **8 MiB**）读出 `Uint8Array`、传 `'utf8'`/`'utf-8'` 字符串简写或 `{ encoding: 'utf8' }` 直接拿解码后的字符串（与 `stream: true` 互斥），或传 `{ stream: true }` 拿到 **64 KiB** 块的异步字节流（流式读取不限 8 MiB 体积，与 `offset`/`length` 互斥）；
 - `node.fs.write(path, textOrBytesOrStream, { append? })`：支持字符串、`Uint8Array` 或异步字节流（流式写入不限体积，可直接对接另一节点的读流），返回实际写入字节数；
-- `node.fs.readDir(path)`、`node.fs.stat(path, { followSymlinks? })`（返回 `{ type, size, mtimeMs }`，支持 1970 年前负时间戳）、`node.fs.realpath(path)`（规范化解析符号链接与相对路径，返回绝对规范路径）、`node.fs.mkdir(path, { recursive? })`、`node.fs.rename(from, to)`、`node.fs.remove(path, { recursive? })`（专门规范化路径去掉末尾 `/` 或 `/.`，保证删除指向目录的符号链接本身而不顺着删进目标目录）。
+- `node.fs.readDir(path?)`（省略路径默认读 `'.'` 即 `HOME`）、`node.fs.stat(path, { followSymlinks? })`（返回 `{ type, size, mtimeMs }`，支持 1970 年前负时间戳）、`node.fs.realpath(path)`（规范化解析符号链接与相对/`~/` 路径，返回绝对规范路径）、`node.fs.mkdir(path, { recursive? })`、`node.fs.rename(from, to)`、`node.fs.remove(path, { recursive? })`（专门规范化路径去掉末尾 `/` 或 `/.`，保证删除指向目录的符号链接本身而不顺着删进目标目录）。
 
 **`fs` 模块里藏得最深的是防卡死与 TOCTOU（检查与打开时间差）防线**：如果模型拿 `node.fs.read` 去打开 `/dev/zero`、设备节点或阻塞的命名管道，一读就把工人线程甚至阻塞池彻底挂死了。所以 `open_regular` 在 `spawn_blocking` 里连设三道卡：
 1. **Windows 事前拦截**：直接拒绝 `\\.\` 设备命名空间、`\\?\` 原始前缀及 UNC 里的 `pipe`/`mailslot` 共享路径；
@@ -75,13 +75,13 @@ MyGo Harness 死守一条**最小完备原语原则**：外层只递给模型 `c
 ### 3. 网络请求 `node.http.request`（`src/codemode/io.rs`）
 
 - 底层用目标节点专用的 `reqwest::Client`（独立连接池，30 秒连接超时，**不自动重试、默认不跟重定向**），与模型流请求隔离，请求真实从目标节点所在网络发出。
-- 传 `{ url, method, headers, body, timeoutMs, stream, followRedirects }`（只允许 `http:` / `https:`）。通过与 `node.mygo.request` 共用的 `prepareRequest` 预处理请求体：除字符串、`Uint8Array` 与异步流外，传入普通 JS JSON 对象或数组会自动序列化为 JSON，并在未显式指定 `content-type` 时补上 `content-type: application/json`。
+- 同时接受 `(url, opts?)` 简写与 `{ url, method, headers, body, timeoutMs, stream, followRedirects }` 单对象形式（`url` 可为字符串或 `URL` 实例，只允许 `http:` / `https:`）。通过与 `node.mygo.request` 共用的 `prepareRequest` 预处理请求体：除字符串、`Uint8Array` 与异步流外，传入普通 JS JSON 对象或数组会自动序列化为 JSON，并在未显式指定 `content-type` 时补上 `content-type: application/json`。
 - **显式可选的重定向开关**：`followRedirects` 默认 `false`（防止静默跳转触发内网 SSRF 或带错凭据）。设为 `true` 时手工跟随最多 **10 跳** `301`/`302`/`303`/`307`/`308` HTTP(S) 重定向（不支持与流式上传请求体同时使用）；一旦**跨 origin 跳转立刻剥离 `authorization`、`proxy-authorization` 与 `cookie` 请求头**，遇到 `303` 或 `POST` 跳转 `301`/`302` 自动降成 `GET` 并清空请求体与 `content-type`/`content-length`。
-- 返回 `{ status, headers, body }`：缓冲模式下 `body` 是 `Uint8Array`（最多 8 MiB），并贴心地附带同步 `.text()` 和 `.json()` 方法；传 `stream: true` 则一拿到响应头就立刻返回，让脚本自己拿 `body` 边拉边解码或直接流式转存到任意节点的 `fs.write`。
+- 返回 `{ status, ok, headers, body, text(), json() }`：`ok` 遵循 Fetch 惯例（`200 <= status < 300`）；`headers` 为普通小写键值对象，同时在不可枚举原型上挂有大小写不敏感的 `headers.get(name)`（多值逗号拼接，且不污染 `Object.keys` / `for..in` / `JSON.stringify`）；缓冲模式下 `body` 是 `Uint8Array`（最多 8 MiB），并在响应对象本身提供同步 `res.text()` 和 `res.json()`；传 `stream: true` 则一拿到响应头就立刻返回，让脚本自己拿 `res.body` 边拉边解码或直接流式转存到任意节点的 `fs.write`。
 
 ### 4. 受管命令与进程笼 `node.proc.exec`（`process.rs` & `windows.rs`）
 
-`node.proc.exec(program, args, { cwd, env, stdin, timeoutMs })` 在目标节点直接拉起可执行文件（默认 `cwd` 统一解析到目标节点服务用户的 `HOME` 目录，**不经过 Shell**；Windows 节点上 `.bat`/`.cmd` 需显式经 `cmd.exe` 调用；若因找不到程序触发 `program_not_found` 且 `program` 字符串里带着空白或 Shell 元字符如 `|`、`&`、`;`、`>`、`<`、`$`、`` ` ``，报错会主动附带“不经 Shell，请拆参数数组或显式调 `sh`/`bash`/`cmd.exe`”的提示）。
+`node.proc.exec(program, args, { cwd, env, stdin, timeoutMs })` 在目标节点直接拉起可执行文件（默认 `cwd` 解析到目标节点服务用户的 `HOME` 目录，传入相对路径与 `~`/`~/` 同样展开到 `HOME`，**不经过 Shell**；Windows 节点上 `.bat`/`.cmd` 需显式经 `cmd.exe` 调用；若因找不到程序触发 `program_not_found` 且 `program` 字符串里带着空白或 Shell 元字符如 `|`、`&`、`;`、`>`、`<`、`$`、`` ` ``，报错会主动附带“不经 Shell，请拆参数数组或显式调 `sh`/`bash`/`cmd.exe`”的提示）。
 
 返回值格式为 `{ exit_code, signal, timed_out, stdout, stderr, truncated }`，其中 `stdout` 与 `stderr` 各自最多保留 **1 MiB**，并采用**保留首尾各一段的截断策略**：前 **256 KiB** 头加上最新 **768 KiB** 尾（严格按 UTF-8 字符边界切分，中间拼 `\n... [truncated N bytes] ...\n` 并置 `truncated: true`）——既不丢编译开头的环境与配置，也不丢结尾报错的完整调用栈。
 
@@ -99,13 +99,13 @@ MyGo Harness 死守一条**最小完备原语原则**：外层只递给模型 `c
 
 ### 5. 节点内网接口 `node.mygo.request` 与外部工具 `node.mcp.*`
 
-- **节点管理内网接口 `node.mygo.request`（`api.rs` + `io.rs`）**：接受 `{ path, method, headers, body, timeoutMs, stream }`，直接在目标节点通过 `tower::ServiceExt::oneshot` 走内部路由 `api::internal_routes(app)`（若目标是远端节点则先经 `mygo/cap/1` 送达该节点后再 `oneshot`）。它**不走目标节点外部 Bearer Token 鉴权**，只要求 `path` 是合法的站内相对路径（`/` 开头、非 `//`、无控制字符/空格）。与 `node.http.request` 共用 `prepareRequest`（普通 JS 对象自动序列化为 JSON 并补 `content-type: application/json`）；调 SSE 接口时强制传 `stream: true` 且流读取同样受 `timeoutMs` 约束。内部路由专门挂载了 **`GET /openapi.json`**——模型忘了某个管理接口的字段或路由时，在任意节点调一次 `node.mygo.request({ path: '/openapi.json' })` 就能当场查完整契约。
-- **外部工具扩展 `node.mcp.*`（8 个接口）**：`node.mcp.servers()` 列出目标节点已启用的服务清单（`[{ id, name, description, shared }]`，含全集群共享与本机私有服务），配合 `tools`、`call`、`resources`、`resourceTemplates`、`readResource`、`prompts`、`getPrompt` 覆盖 MCP 全量能力，详见 [第 6 篇](06-mcp-and-oauth.md)。
+- **节点管理内网接口 `node.mygo.request`（`api.rs` + `io.rs`）**：同时接受 `(path, opts?)` 简写与 `{ path, method, headers, body, timeoutMs, stream }` 对象形式，直接在目标节点通过 `tower::ServiceExt::oneshot` 走包含 `/system/*` 在内的全量路由 `api::internal_routes(app)`（与外部 API 及 `/openapi.json` 严格同源；若目标是远端节点则先经 `mygo/cap/1` 送达该节点后再 `oneshot`）。它**不走目标节点外部 Bearer Token 鉴权**，只要求 `path` 是合法的站内相对路径（`/` 开头、非 `//`、无控制字符/空格）。与 `node.http.request` 共用 `prepareRequest` 与 `{ status, ok, headers, body, text(), json() }` 响应形态；调 SSE 接口时强制传 `stream: true` 且流读取同样受 `timeoutMs` 约束。内部路由专门挂载了 **`GET /openapi.json`**——模型忘了某个管理接口的字段或路由时，在任意节点调一次 `node.mygo.request('/openapi.json')` 就能当场查完整契约。
+- **外部工具扩展 `node.mcp.*`（8 个接口）**：`node.mcp.servers()` 列出目标节点已启用的服务清单（`[{ id, name, description, shared }]`，含全集群共享与本机私有服务），`node.mcp.tools(server, queryOrOpts?)` 支持直接传查询字符串或 `{ query, cursor }`，配合 `call`、`resources`、`resourceTemplates`、`readResource`、`prompts`、`getPrompt` 覆盖 MCP 全量能力，详见 [第 6 篇](06-mcp-and-oauth.md)。
 
 ### 6. 会话、任务与基础工具全局（`session` / `task` / `sleep` / `console`）
 
 - **`session`**：`session.id` 标识当前会话；`await session.emit(textOrBlocks)` 允许长脚本在后台运行期间向会话主动投一条消息事件（受令牌桶 + 队列上限限流、单次文本上限 **256 KiB**、`trigger_code` 探针中禁用，详见 [第 5 篇](05-codemode-lifecycle.md)）。
-- **`task`**：`task.id` 是当前脚本的任务号（`cm_<26位后缀>`，在 `trigger_code` 探针里为 `null`）；`task.list()` 返回本会话活跃任务裸数组；`task.status(id)` 查实时透视快照或已完工摘要（两者共享至少 **100ms** 的节流间隔防死循环打爆记账员）；`task.kill(id)` 停止指定任务并尽量等回最终状态；`task.renew(id, durationSeconds)` 为另一条活任务重设剩余租期（`kill`/`renew` 免受 100ms 查询节流，`trigger_code` 禁用，详情均见 [第 5 篇](05-codemode-lifecycle.md)）。
+- **`task`**：`task.id` 是当前脚本的任务号（`cm_<26位后缀>`，在 `trigger_code` 探针里为 `null`）；`task.detach(value?)` 将当前任务主动提前转后台并立即把可选载荷交付给当前回合（免受 100ms 查询节流，`trigger_code` 禁用）；`task.list()` 返回本会话活跃任务裸数组；`task.status(id)` 查实时透视快照或已完工摘要（两者共享至少 **100ms** 的节流间隔防死循环打爆记账员）；`task.kill(id)` 停止指定任务并尽量等回最终状态；`task.renew(id, durationSeconds)` 为另一条活任务重设剩余租期（`kill`/`renew` 免受 100ms 查询节流，`trigger_code` 禁用，详情均见 [第 5 篇](05-codemode-lifecycle.md)）。
 - **`sleep(ms)`**：可取消的非阻塞延时（不占全局 `IO_SLOTS`，占单 VM `HOST_CALLS`）。
 - **`console.{log,info,debug,warn,error,assert,clear}`**：不经异步调度，直接在本地同步写入内存实时板并留存最新 **256 KiB** 尾部（二进制视图按 `Uint8Array(1024)` 等摘要渲染）。
 
@@ -122,7 +122,7 @@ MyGo Harness 死守一条**最小完备原语原则**：外层只递给模型 `c
 2. **`console` 尾部合并**：无论脚本成功还是抛错、走前台还是转后台，实时板里攒下的最新 **256 KiB** `console` 日志都会跟着结果一起带回——没返回值就拿日志当正文，有返回值就拼在后面标上 `Console output:`。
 
 为了同时守住**模型上下文窗口**和**进程内存安全**，交账前必须过**两道独立预算闸门**：
-- **纯文本上下文闸门（`MAX_TEXT_BYTES = 256 KiB`，组装上限 `MAX_RAW_TEXT_BYTES = 8 MiB`）**：单次交给模型的合并纯文本上限为 **256 KiB**，按场景差异化收尾——**前台 `codemode`、`session.emit` 与 `codemode_wait` 探针超限直接报错失败**（不污染 `active_context`，让脚本在 JS 里先切片、筛选或汇总）；**后台任务 `completed` 事件不舍得丢掉长跑成果**，会把合并文本保留前 **64 KiB** 与后 **`192 KiB - 128 B`**（UTF-8 安全切分并插入省略字节数标记）再入账；
+- **纯文本上下文闸门（`MAX_TEXT_BYTES = 256 KiB`，组装上限 `MAX_RAW_TEXT_BYTES = 8 MiB`）**：单次交给模型的合并纯文本上限为 **256 KiB**，按场景差异化收尾——**`session.emit` 与 `task.detach(value)` 超限直接拒绝报错**；**前台 `codemode` 与 `codemode_wait` 探针超限不再伪装成 `failed`**，而是返回 **`status: "output_too_large"`**，在 `message` 中明确声明脚本已成功执行、切勿重跑副作用，并仅附带 UTF-8 安全的 **头 2 KiB + 尾 2 KiB 预览**（既不往上下文硬灌垃圾，又能让模型看清数据结构按需过滤）；**后台任务 `completed` 事件不舍得丢掉长跑成果**，会把合并文本保留前 **64 KiB** 与后 **`192 KiB - 128 B`**（UTF-8 安全切分并插入省略字节数标记）再入账；
 - **媒体与全局内存闸门**：每块数据额外加计 **128 字节**元开销，单次输出/事件总预算（含图片/音频/视频原始字节）封顶 **52 MiB**（`TASK_BYTES`），全进程所有在途未落盘的输出共享 **192 MiB** 全局预算（`OUTPUT_BUDGET` 信号量，结果一消费或 `Drop` 立刻归还）。
 
 最后记账员把这包 `Blocks` 真正写进 SQLite 时，在事务里先立一个 **`SAVEPOINT codemode_blocks`**（[src/codemode/ledger.rs](../src/codemode/ledger.rs)）：

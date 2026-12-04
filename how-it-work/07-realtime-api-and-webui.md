@@ -40,7 +40,7 @@
 
 ## HTTP API 全景、三条路由面与内置 OpenAPI 文档
 
-整套系统共暴露 **47 条路径、64 个操作**，完整 OpenAPI `3.1.0` 契约包含 **106 个 Schema**（含开放式多态 `ItemPayload`、9 阶段调用遥测、双端 NAT/传输路径、`RuntimeSnapshot`、`SessionDiagnostics` 与任务实时内存/I/O 快照）与 **19 组复用错误响应（`#/components/responses`）**（单行压缩 JSON 约 **118.6 KiB / 121,413 字节**），在编译期嵌进 [src/openapi.json](../src/openapi.json)。会话对象携带 `runner_node_id`、`active_head` 与 `branches`（`BranchHead[]`）；`/history`、`/context` 与 `/events` 统一通过 `X-History-View` 与 `?view=` 校验视图连续性（失配即返 `409 Conflict`）。
+整套系统共暴露 **47 条路径、64 个操作**，完整 OpenAPI `3.1.0` 契约包含 **106 个 Schema**（含开放式多态 `ItemPayload`、9 阶段调用遥测、双端 NAT/传输路径、`RuntimeSnapshot`、`SessionDiagnostics` 与任务实时内存/I/O 快照）与 **19 组复用错误响应（`#/components/responses`）**（单行压缩 JSON 约 **118.5 KiB / 121,358 字节**），在编译期嵌进 [src/openapi.json](../src/openapi.json)。会话对象携带 `runner_node_id`、`active_head` 与 `branches`（`BranchHead[]`）；`/history`、`/context` 与 `/events` 统一通过 `X-History-View` 与 `?view=` 校验视图连续性（失配即返 `409 Conflict`）。
 
 | 模块 | 路由一览 | 核心职责 |
 | :--- | :--- | :--- |
@@ -53,7 +53,7 @@
 | **MCP 与 OAuth**（10） | `GET/POST /mcp/servers`，`GET/PATCH/DELETE /mcp/servers/{id}`，`POST .../test`<br>`GET/DELETE .../oauth`，`POST .../oauth/login`，`POST .../oauth/callback` | 注册传输与 `shared` 开关、并发 4 体检探测、启动/手动/撤销 OAuth 2.1 |
 | **集群与同步**（7） | `GET /cluster`，`PATCH /cluster/self`，`POST /cluster/invite`，`POST /cluster/join`<br>`POST /cluster/leave`，`DELETE /cluster/peers/{node_id}`，`POST /cluster/sync` | 查集群（含本机/对端双端 NAT、`iroh` 路径与指标、HLC 偏移、节点负载与同步统计）、改节点名片、经 `mygo/join/1` 准入加入、原地轮换密钥退群、删同伴与触发同步 |
 | **本机更新设置**（2） | `GET/PUT /settings/release` | 读写本节点发布通道（`stable` / `prerelease`）与更新源（不上网同步） |
-| **系统、运行时与自更新**（6） | `GET /runtime`<br>`GET /system/info`，`GET /system/updates`，`GET /system/changelog`，`POST /system/update`，`POST /system/restart` | `GET /runtime` 只读暴露进程 RSS/FD、Tokio 调度、SQLite WAL/写批处理、全部并发池水位、活跃 MCP 与脱敏代理环境（同时向 `codemode` 开放）；`/system/*` 管理版本与自更新重启（不向 `codemode` 沙箱开放） |
+| **系统、运行时与自更新**（6） | `GET /runtime`<br>`GET /system/info`，`GET /system/updates`，`GET /system/changelog`，`POST /system/update`，`POST /system/restart` | `GET /runtime` 只读暴露进程 RSS/FD、Tokio 调度、SQLite WAL/写批处理、全部并发池水位、活跃 MCP 与脱敏代理环境；`/system/*` 管理版本与自更新重启——两者均并入统一业务路由，与外部 API 及 `codemode` 沙箱严格同源 |
 
 ### 三条不同的路由出口（[src/main.rs](../src/main.rs)、[src/api.rs](../src/api.rs)）
 
@@ -61,7 +61,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **TCP 监听** | **必须带 Bearer Token**（拒绝多头、恒定时间比对 `ConstantTimeEq`） | 放行（JS 自己弹登录门禁） | **仅回环地址免 Token 可见**；非回环直接 404 | 同左，仅回环可见 | 不挂载（均 404） |
 | **Unix Socket**（限 Unix） | **免 Token 放行**（靠文件权限 `0600` 鉴权） | 放行 | 不挂载 | 不挂载 | **挂载免 Token**（返 `{ pid, listen, token }`，`no-store`） |
-| **进程内 `mygo.request`** | **免 Token 直调**（不经网络栈，不含 `/system/*`） | 不挂载 | **挂载免 Token** | 不挂载 | 不挂载 |
+| **进程内 `mygo.request`** | **免 Token 直调**（不经网络栈，含 `/system/*`，与外部 API 同源） | 不挂载 | **挂载免 Token** | 不挂载 | 不挂载 |
 
 `/docs` 页面（[src/docs.rs](../src/docs.rs)）是一个极简 HTML 加载页，以 SRI 校验（`credentials: 'omit'`）从 jsDelivr（8 秒超时自动回退 npmmirror 20 秒）加载 Scalar UI 渲染 `/openapi.json`，禁用遥测。
 

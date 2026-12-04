@@ -10,12 +10,13 @@
 
 ## 两把外层工具、沙箱内 `task.*` 与三只 HTTP 遥控器
 
-按最小完备原语原则，模型外层每轮能调用的工具一共只有 **`codemode`** 和 **`codemode_wait`** 两把（定义在 [src/tools.rs](../src/tools.rs)）。列出任务、隔窗偷看进度、续租和掐停本质上都是可组合的操作，因此全部收进沙箱里的 **`task.*`** 命名空间——模型写一段 `codemode` 脚本就能顺手批量巡检或清理一批后台任务，不用在外层工具列表里堆四把专职遥控器（其中有副作用的 `kill` 和 `renew` 在 `trigger_code` 探针里禁用）；面向 WebUI 与运维控制端，HTTP API 则另提供三只任务遥控器：
+按最小完备原语原则，模型外层每轮能调用的工具一共只有 **`codemode`** 和 **`codemode_wait`** 两把（定义在 [src/tools.rs](../src/tools.rs)）。主动转后台、列出任务、隔窗偷看进度、续租和掐停本质上都是可组合的操作，因此全部收进沙箱里的 **`task.*`** 命名空间——模型写一段 `codemode` 脚本就能把服务起好探活就绪后再转后台，或顺手批量巡检清理一批后台任务，不用在外层工具列表里堆多余开关和专职遥控器（其中 `detach`、`kill` 和 `renew` 在 `trigger_code` 探针里禁用）；面向 WebUI 与运维控制端，HTTP API 则另提供三只任务遥控器：
 
 | 入口 | 归属 | 作用 | 参数 / 约束亮点 |
 | :--- | :--- | :--- | :--- |
-| **`codemode`** | 模型工具 | 启动一段异步 JS 脚本 | `code` 必填（<= 256 KiB），可选 `background`（默认 `false`）、`label`（<= 256 B） |
+| **`codemode`** | 模型工具 | 启动一段异步 JS 脚本 | `code` 必填（<= 256 KiB），可选 `label`（<= 256 B）；一律前台起步，90 秒自动转后台 |
 | **`codemode_wait`** | 模型工具 | 在当前 `step` 原地等动静，或派一次性探针赛跑 | 传 `{}` 纯等信/等任务；可选 `trigger_code`（<= 256 KiB） |
+| **`task.detach(value?)`** | 沙箱原语 | 提前把当前任务转后台并立即交付可选载荷给当前回合 | 可选 `value`（支持文本/JSON/内容块，文本上限 **256 KiB**）；已转后台后无参幂等返 `already_detached: true`，带值转走限流事件通道；`trigger_code` 禁用 |
 | **`task.list()`** | 沙箱原语 | 列出本会话仍在跑（含正在停止）的任务 | 无参数，按原调用 `id` 升序直接返回裸数组 `[...]`，与 `task.status` 共享 **100ms** 节流 |
 | **`task.status(id)`** | 沙箱原语 | 查单个任务的实时透视快照或已完工摘要 | 必填 29 字符 `cm_<26位小写 Crockford Base32 后缀>`；普通脚本开启去重与折叠，`trigger_code` 拿完整快照 |
 | **`task.renew(id, durationSeconds)`** | 沙箱原语 | 把另一条活任务剩余租期从现在起重置为指定秒数 | 必填 `id` 和 `durationSeconds`（**1 到 86400 秒**）；**禁止续租自身**，免受 100ms 查询节流，`trigger_code` 禁用 |
@@ -27,7 +28,7 @@
 每个脚本开跑时，都会从它那笔 `function_call` 在 `items` 表里的 TypeID 主键 `origin`（形如 `itm_<26位后缀>`）直接换前缀命名，任务编号就是 **`cm_<26位后缀>`**。为了同时护住机器内存与调度通道，系统采用**“后台配额 + 前台应急预留”**的双轨容量控制（所有名额统一通过 `VmSlot` 占住，直到工人线程把进程组彻底清场才摘掉）：
 
 - **后台硬上限**：全进程最多同时存在 **256 个**、单个会话最多 **32 个**任务（`MAX_TASKS` / `MAX_SESSION_TASKS`）。
-- **前台应急预留（+16 全局 / +2 单会话）**：前台 `codemode` 调用与 `codemode_wait` 带的 `trigger_code` 探针额外享有应急配额（放宽至全进程 **272 个**、单会话 **34 个**）。**这道预留只防一件事**：既然 `task.list` 和 `task.kill` 都在 `codemode` 沙箱里跑，万一某个会话把 32 个后台工位全塞满死循环任务，模型仍能拿到应急工位进沙箱查账清理，绝不会把自己锁死在门外；等前台脚本真跑到 90 秒准备转后台时，还会回头再核一次 **256 / 32** 纯后台上限——塞不下就直接按 `"task capacity reached"` 报错收尾，绝不把应急名额变成后台偷渡口。
+- **前台应急预留（+16 全局 / +2 单会话）**：所有 `codemode` 调用与 `codemode_wait` 带的 `trigger_code` 探针都从前台应急配额起步（放宽至全进程 **272 个**、单会话 **34 个**）。**这道预留只防一件事**：既然 `task.list` 和 `task.kill` 都在 `codemode` 沙箱里跑，万一某个会话把 32 个后台工位全塞满死循环任务，模型仍能拿到应急工位进沙箱查账清理，绝不会把自己锁死在门外；等脚本主动调 `task.detach` 或前台跑到 90 秒自动转后台时，都会回头复核 **256 / 32** 纯后台上限——主动 `detach` 塞不下直接抛错不强杀脚本，90 秒自动转后台塞不下则按 `"task capacity reached"` 停止并走前台交卷，绝不把应急名额变成后台偷渡口。
 
 ---
 
@@ -35,8 +36,8 @@
 
 车间跑起来后，第一件事是跟当前 `step` 对账。模型发起一次 `codemode` 之后，在**怎么交还 `function_call_output`** 这一步一分为二（[src/codemode/mod.rs](../src/codemode/mod.rs)）：
 
-- **快活走前台**：默认（`background: false`）在当前 `step` 里先等等看。只要 **90 秒**（`FRONT_WAIT`）内跑完，最终输出直接写进配对的 `function_call_output`（此时 `codemode_call_item_id` 留空 `NULL`），当前 `step` 拿着完整答卷直接进下一轮，跟普通同步工具一模一样（若合并纯文本超过 **256 KiB** 则报错让脚本自行筛选切片，不往上下文硬灌垃圾；若成功却既无返回值也无日志输出，自动附上 `hint` 提醒使用 `return` 或 `console.log`）。
-- **慢活打欠条转后台**：只要满足“模型显式传了 `background: true`”或者“前台等满 **90 秒**还没交卷（且当前会话没收到硬暂停、进程没在关闭、后台配额 256/32 未满）”，程序就不再让当前 `step` 干陪着了——当场先写一张**后台收据**顶上 `function_call_output` 的坑位（告诉模型 `cm_<26位后缀>` 已转后台，状态 `background`，可以先干别的独立工作，要等结果就传 `{}` 调 `codemode_wait`），同时在这条结果行上盖一个特殊印章：**`codemode_call_item_id = "itm_<26位后缀>"`**（如果满 90 秒时后台容量恰好已满，任务则按 `failed: "task capacity reached"` 停止并走前台交卷）。
+- **快活走前台**：每次 `codemode` 都先在前台跑起来，在当前 `step` 里等等看。只要 **90 秒**（`FRONT_WAIT`）内跑完，最终输出直接写进配对的 `function_call_output`（此时 `codemode_call_item_id` 留空 `NULL`），当前 `step` 拿着完整答卷直接进下一轮，跟普通同步工具一模一样（若合并纯文本超过 **256 KiB**，不再标 `failed`，而是返回 **`status: "output_too_large"`**，在 `message` 中明确告知脚本已成功执行、切勿重跑副作用，并仅附带头尾各 **2 KiB** 预览供模型看清结构后再按需筛选；若成功却既无返回值也无日志输出，自动附上 `hint` 提醒使用 `return` 或 `console.log`）。
+- **慢活打欠条转后台**：只要满足“脚本内主动调用 **`await task.detach(value?)`**（例如启动常驻服务并探活就绪后，把端口等就绪信息随收据立即交回当前回合，同时脚本继续在后台保活）”或者“前台等满 **90 秒**还没交卷（且当前会话没收到硬暂停、进程没在关闭、后台配额 256/32 未满）”，程序就不再让当前 `step` 干陪着了——当场先写一张**后台收据**顶上 `function_call_output` 的坑位（若 `task.detach` 传入了 `value`，会把物化后的内容块一并附在收据之后立即送回当前回合；收据同时提醒模型 `cm_<26位后缀>` 已转后台，可以先干别的独立工作，要等结果就传 `{}` 调 `codemode_wait`），并在这条结果行上盖一个特殊印章：**`codemode_call_item_id = "itm_<26位后缀>"`**。如果脚本在 90 秒自动转后台之后才调用 `task.detach(value)`，无参调用会幂等返回 `already_detached: true`，带值调用则自动复用 `session.emit` 的令牌桶与队列上限发成一条 `message` 事件，既不丢数据也不绕过限流。
 
 **`function_call_output` 上的 `codemode_call_item_id` 只管一件事：区分这笔工具结果交的是“最终答卷”，还是只打了张“后台欠条”。** 前台结清时它是 `NULL`；转后台打欠条时它指回原调用 `itm_<26位后缀>`。省掉这个印章，后面收到迟到结果或者崩溃重启翻账本时，光看见“已经有了一条 `function_call_output`”，程序根本分不清这单活是早就办完了，还是只打过欠条、还欠着真正的完工答卷！
 
@@ -86,7 +87,7 @@
   4. 核对本会话活跃任务     ──▶ 刚才还有任务现在全退光了？返回 woke (no_active_tasks)
      （含同一步刚派的兄弟） ──▶ 一开始就空车间且没带探针？当场报 error ("no active codemode tasks")
   5. 等满 60 分钟兜底？     ──▶ 返回 timeout（附 active_tasks 数）
-  6. 探针脚本跑完出结果了？  ──▶ 返回 woke ("trigger") 或 error ("trigger_failed")
+  6. 探针脚本跑完出结果了？  ──▶ 返回 woke / output_too_large ("trigger") 或 error ("trigger_failed")
   7. 以上全无               ──▶ 挂上唤醒弦进入监听（若带 trigger_code 则拉起探针赛跑）
 ```
 
@@ -96,8 +97,8 @@
 2. **一根唤醒弦盯所有动静**：记账员在内存的 `wake_sequences` 里按需给正在等的会话拉一根单调递增的 `watch` 序号（没人等时自动清理回收）。纯传 `{}` 时只监听这根弦，**完全不占 QuickJS 工人线程**；只要用户投信、后台报信、任务启停或发生暂停，记账员顺手拨动这根弦，等待器立刻醒来重跑上面 1~6 步。
 3. **一次性探针 `trigger_code`**：当用户想在空车间等外部状态，或者等某个后台命令日志里出现 `"READY"` / `"ERR"` 时，可以传一段 `trigger_code`。它和普通任务一样占一个 `VmSlot` 在 QuickJS 里跑（占用前台应急配额 272 / 34），但有四点严格区别：
    - **没有 `Store::tasks` 登记**（`task.list()` 看不见、不能续租、不收租期提醒、崩溃重启也绝不恢复重跑）；
-   - **禁止调 `session.emit`、`task.kill` 与 `task.renew`**，且 `task.id === null`；在探针内调 `task.status(id)` 会绕过指纹去重与门外折叠，直接拿到最新全量尾部用于条件判断；
-   - **它是一次性脚本而不是周期回调**：自己写 `while` + `await sleep(500)` 轮询，只要 `return` 任何值（包括 `null` / `undefined`）或脚本跑到底就立刻算唤醒（合并不超过 256 KiB 纯文本返回，超限报 `trigger_failed`）；
+   - **禁止调 `session.emit`、`task.detach`、`task.kill` 与 `task.renew`**，且 `task.id === null`；在探针内调 `task.status(id)` 会绕过指纹去重与门外折叠，直接拿到最新全量尾部用于条件判断；
+   - **它是一次性脚本而不是周期回调**：自己写 `while` + `await sleep(500)` 轮询，只要 `return` 任何值（包括 `null` / `undefined`）或脚本跑到底就立刻算唤醒（合并不超过 256 KiB 纯文本返回，超限时与前台 `codemode` 保持一致，返回 `status: "output_too_large"`、`reason: "trigger"` 并附头尾各 2 KiB 预览）；
    - **只准做无副作用检查**：一旦等待期间门外进信、原来在跑的任务全退光、收到软暂停或到 60 分钟，1~5 步优先级高于第 6 步，等待器会立刻拉闸取消探针、等它把自己的子进程组收干净，然后**直接丢弃探针输出**。
 
 ---
