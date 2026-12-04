@@ -399,6 +399,7 @@ impl App {
         let mut retries = 0;
         let mut attempt = 0u64;
         let mut prior_retries: Vec<calls::RetryRecord> = Vec::new();
+        let mut retry_body: Option<model::CachedBody> = None;
         let run_gen = control.run_gen;
         loop {
             enum BeginOutcome {
@@ -451,10 +452,13 @@ impl App {
             };
             attempt += 1;
             let call_id = input.call_id;
+            let call_started_ms = chrono::Utc::now().timestamp_millis();
             let attempt_started = std::time::Instant::now();
             self.streams.start_call(sid, call_id);
-            let mut output = model::Output::default();
-            output.current_head = input.head;
+            let mut output = model::Output {
+                current_head: input.head,
+                ..Default::default()
+            };
             let has_null_att = self.exec.presence().has_null_attachments();
             let streamed = tokio::select! {
                 biased;
@@ -466,8 +470,15 @@ impl App {
                             .await
                             .map_err(Failure::Fatal)?;
                     }
-                    self.stream(sid, input, &mut output, &control.hard, run_gen)
-                        .await
+                    self.stream(
+                        sid,
+                        input,
+                        &mut output,
+                        &control.hard,
+                        run_gen,
+                        &mut retry_body,
+                    )
+                    .await
                 } => result,
             };
             let finished_at = chrono::Utc::now().timestamp_millis();
@@ -476,6 +487,19 @@ impl App {
             let last_http_status = output.report.http_status;
             let mut report = std::mem::take(&mut output.report);
             report.attach_retries(&prior_retries);
+            if streamed.is_ok()
+                && let Some(cache_diff) = crate::media::record_cache_diff(
+                    sid,
+                    call_started_ms,
+                    finished_at,
+                    &output.slot_hashes,
+                )
+            {
+                let obj = report.metrics.get_or_insert_with(|| json!({}));
+                if let Some(map) = obj.as_object_mut() {
+                    map.insert("cache_diff".into(), cache_diff);
+                }
+            }
             // The buffered terminal reply and its billing record can commit together.
             let final_report = if streamed.is_ok() && output.final_item.is_some() {
                 Some(report)
@@ -615,6 +639,7 @@ impl App {
             }
             retries = 0;
             prior_retries.clear();
+            retry_body = None;
             let tools = output.tools;
             let final_output_index = output.final_output_index;
             let soft = control.soft.clone();

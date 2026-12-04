@@ -143,9 +143,22 @@ impl Discovery {
             return result;
         }
         let update = match fetch(client.get(DIRECTORY_URL), DIRECTORY_LIMIT, "models.dev").await {
-            Ok(body) => tokio::task::spawn_blocking(move || Directory::parse(&body))
-                .await
-                .map_err(|_| Error::internal("catalog worker stopped"))?,
+            Ok(body) => {
+                // Parse the ~6.5 MiB catalog JSON on a dedicated one-shot thread so its
+                // temporary allocations/thread arena are released back to the OS on exit.
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                std::thread::Builder::new()
+                    .name("models-catalog".into())
+                    .spawn(move || {
+                        let parsed = Directory::parse(&body);
+                        drop(body);
+                        crate::heap::trim();
+                        let _ = tx.send(parsed);
+                    })
+                    .map_err(|e| Error::internal(format!("catalog worker spawn failed: {e}")))?;
+                rx.await
+                    .map_err(|_| Error::internal("catalog worker stopped"))?
+            }
             Err(error) => Err(error),
         };
         let mut entry = self.cache.lock().unwrap();

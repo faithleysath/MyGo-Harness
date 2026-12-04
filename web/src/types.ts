@@ -685,6 +685,9 @@ export interface CacheBreakDiag {
   prev_input_end_position: number | null;
   prev_cache_read_tokens: number;
   input_uncached_tokens: number;
+  attribution?: string;
+  first_diff_position?: number;
+  idle_ms?: number;
 }
 
 export interface BranchDiag {

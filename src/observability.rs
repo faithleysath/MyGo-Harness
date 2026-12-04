@@ -542,6 +542,12 @@ struct CacheBreakDiag {
     prev_input_end_position: Option<i64>,
     prev_cache_read_tokens: i64,
     input_uncached_tokens: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attribution: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_diff_position: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idle_ms: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -831,7 +837,7 @@ async fn session_diagnostics(
             let mut cache_breaks = Vec::new();
             {
                 let mut call_stmt = s.conn.prepare_cached(
-                    "SELECT id, started_at, input_end_position, input_uncached_tokens, cache_read_tokens
+                    "SELECT id, started_at, input_end_position, input_uncached_tokens, cache_read_tokens, metrics
                      FROM llm_calls
                      WHERE session_id=?1 AND status='succeeded'
                      ORDER BY id ASC",
@@ -844,12 +850,14 @@ async fn session_diagnostics(
                     let pos: Option<i64> = r.get(2)?;
                     let uncached: Option<i64> = r.get(3)?;
                     let cached: Option<i64> = r.get(4)?;
+                    let metrics: Option<Value> = r.get(5)?;
                     if let (Some(u), Some(c)) = (uncached, cached) {
                         if let Some((prev_pos, prev_cached)) = prev
                             && prev_cached > 0
                             && c == 0
                             && pos.zip(prev_pos).is_none_or(|(cur, old)| cur >= old)
                         {
+                            let diff = metrics.as_ref().and_then(|m| m.get("cache_diff"));
                             cache_breaks.push(CacheBreakDiag {
                                 call_id,
                                 started_at,
@@ -857,6 +865,14 @@ async fn session_diagnostics(
                                 prev_input_end_position: prev_pos,
                                 prev_cache_read_tokens: prev_cached,
                                 input_uncached_tokens: u,
+                                attribution: diff
+                                    .and_then(|d| d.get("reason"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned),
+                                first_diff_position: diff
+                                    .and_then(|d| d.get("first_diff_pos"))
+                                    .and_then(Value::as_i64),
+                                idle_ms: diff.and_then(|d| d.get("idle_ms")).and_then(Value::as_i64),
                             });
                         }
                         prev = Some((pos, c));

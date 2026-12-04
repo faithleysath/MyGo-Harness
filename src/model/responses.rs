@@ -14,7 +14,7 @@ pub(super) async fn body(
     input: &Input,
     origin: Instant,
     stats: Arc<crate::media::RequestBodyStats>,
-) -> Result<reqwest::Body> {
+) -> Result<crate::media::BuiltBody> {
     static STATIC_TOOLS_AND_DEV: OnceLock<Vec<u8>> = OnceLock::new();
     let tools_and_dev = STATIC_TOOLS_AND_DEV.get_or_init(|| {
         let tools = serde_json::to_string(&tools::strict_definitions())
@@ -42,17 +42,19 @@ pub(super) async fn body(
     prefix.extend_from_slice(tools_and_dev);
     crate::media::messages_input(
         db,
-        sid,
-        input.end,
-        input.head,
-        prefix,
-        Protocol::OpenaiResponses,
-        input.provider_id,
-        input.model.clone(),
-        None,
-        None,
-        origin,
-        stats,
+        crate::media::WireRequest {
+            sid,
+            end: input.end,
+            head: input.head,
+            prefix,
+            protocol: Protocol::OpenaiResponses,
+            provider_id: input.provider_id,
+            model_key: input.model.clone(),
+            cache_ttl: None,
+            prev_cache_end: None,
+            origin,
+            stats,
+        },
     )
     .await
 }

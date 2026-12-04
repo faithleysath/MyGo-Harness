@@ -470,7 +470,9 @@ mod platform {
 
     pub(super) struct Child {
         inner: Option<std::process::Child>,
+        child_pid: Pid,
         pgid: Pid,
+        watcher: Option<crate::codemode::Watcher>,
         exits: tokio::signal::unix::Signal,
     }
     impl Child {
@@ -497,11 +499,20 @@ mod platform {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let exits = signal(SignalKind::child())?;
-        let inner = cmd.process_group(0).as_std_mut().spawn()?;
-        let pgid = Pid::from_child(&inner);
+        let watcher = crate::codemode::try_watcher();
+        let group_raw = watcher
+            .as_ref()
+            .map_or(0, crate::codemode::Watcher::group_raw);
+        let inner = cmd.process_group(group_raw).as_std_mut().spawn()?;
+        let child_pid = Pid::from_child(&inner);
+        let pgid = watcher
+            .as_ref()
+            .map_or(child_pid, crate::codemode::Watcher::group);
         let mut guard = Child {
             inner: Some(inner),
+            child_pid,
             pgid,
+            watcher,
             exits,
         };
         // Own the process group before the fallible registrations with the async reactor.
@@ -528,11 +539,11 @@ mod platform {
     }
     impl Child {
         pub(super) async fn leader_exit(&mut self) -> io::Result<()> {
-            crate::codemode::observe_exit(self.pgid, &mut self.exits).await
+            crate::codemode::observe_exit(self.child_pid, &mut self.exits).await
         }
         pub(super) async fn finish(&mut self) -> io::Result<()> {
             if let Some(child) = self.inner.take() {
-                crate::codemode::reap_group(child, self.pgid)
+                crate::codemode::reap_group(child, self.pgid, self.watcher.take())
                     .await
                     .map_err(io::Error::other)??;
             }
@@ -542,7 +553,11 @@ mod platform {
     impl Drop for Child {
         fn drop(&mut self) {
             if let Some(child) = self.inner.take() {
-                drop(crate::codemode::reap_group(child, self.pgid));
+                drop(crate::codemode::reap_group(
+                    child,
+                    self.pgid,
+                    self.watcher.take(),
+                ));
             }
         }
     }

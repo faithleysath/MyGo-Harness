@@ -24,6 +24,7 @@ enum Open {
 
 // A message can span any number of SQLite pages. Keep only its open JSON field
 // between reads, including when it contains many adjacent messages or parallel tools.
+#[derive(Clone)]
 pub(super) struct Messages {
     protocol: Protocol,
     open: Open,
@@ -49,15 +50,23 @@ fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| Error::bad(format!("missing {key} in model history")))
 }
 
+pub(super) fn mark_cache_suffix(cache_ttl: Option<&str>) -> &'static [u8] {
+    if cache_ttl == Some("1h") {
+        br#","cache_control":{"type":"ephemeral","ttl":"1h"}}"#
+    } else {
+        br#","cache_control":{"type":"ephemeral"}}"#
+    }
+}
+
 fn mark_ephemeral_cache(page: &mut Page, before: usize, cache_ttl: Option<&str>) {
     if page.json.len() > before && page.json.last() == Some(&b'}') {
-        page.json.pop();
-        if cache_ttl == Some("1h") {
-            page.json
-                .extend_from_slice(br#","cache_control":{"type":"ephemeral","ttl":"1h"}}"#);
+        if page.defer_cache_marks {
+            page.cache_marks.push(page.json.len() - 1);
         } else {
-            page.json
-                .extend_from_slice(br#","cache_control":{"type":"ephemeral"}}"#);
+            let suffix = mark_cache_suffix(cache_ttl);
+            page.json.pop();
+            page.json.extend_from_slice(suffix);
+            page.last_mark_suffix_len = suffix.len();
         }
     }
 }

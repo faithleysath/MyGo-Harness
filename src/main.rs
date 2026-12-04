@@ -7,7 +7,12 @@ mod codemode;
 mod daemon;
 mod docs;
 mod events;
+mod heap;
 mod id;
+
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static ALLOC: heap::Direct = heap::Direct;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[cfg_attr(windows, path = "install/windows.rs")]
 mod install;

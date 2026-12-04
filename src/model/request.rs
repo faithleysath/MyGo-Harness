@@ -107,7 +107,7 @@ pub(super) async fn body(
     input: &Input,
     origin: std::time::Instant,
     stats: std::sync::Arc<media::RequestBodyStats>,
-) -> Result<reqwest::Body> {
+) -> Result<media::BuiltBody> {
     let protocol = input.protocol;
     let mut fields = json!({"model":input.model});
     let effort = input.effort.as_deref();
@@ -150,17 +150,19 @@ pub(super) async fn body(
     prefix.extend_from_slice(static_fields(protocol, input.cache_ttl.as_deref()));
     media::messages_input(
         db,
-        sid,
-        input.end,
-        input.head,
-        prefix,
-        protocol,
-        input.provider_id,
-        input.model.clone(),
-        input.cache_ttl.clone(),
-        input.prev_cache_end,
-        origin,
-        stats,
+        media::WireRequest {
+            sid,
+            end: input.end,
+            head: input.head,
+            prefix,
+            protocol,
+            provider_id: input.provider_id,
+            model_key: input.model.clone(),
+            cache_ttl: input.cache_ttl.clone(),
+            prev_cache_end: input.prev_cache_end,
+            origin,
+            stats,
+        },
     )
     .await
 }

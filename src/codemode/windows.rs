@@ -106,21 +106,33 @@ fn encode_env_block(mut entries: Vec<(Vec<u16>, OsString)>) -> Vec<u16> {
 }
 
 fn environment(opts: &Value) -> io::Result<Option<Vec<u16>>> {
-    let Some(overrides) = opts["env"].as_object().filter(|e| !e.is_empty()) else {
-        return Ok(None);
-    };
     let mut entries = Vec::new();
-    // Stable sorting below keeps overrides ahead of inherited keys of any case.
-    for (key, value) in overrides.iter().rev() {
-        let value = value
-            .as_str()
-            .ok_or_else(|| io::Error::other("env values must be strings"))?;
-        if key.is_empty() || key.contains(['\0', '=']) || value.contains('\0') {
-            return Err(io::Error::other("invalid environment name or value"));
+    // Stable sorting below keeps earlier entries ahead of later keys of any case:
+    // explicit opts.env > non-interactive defaults > inherited env (minus internal markers).
+    if let Some(overrides) = opts["env"].as_object() {
+        for (key, value) in overrides.iter().rev() {
+            let value = value
+                .as_str()
+                .ok_or_else(|| io::Error::other("env values must be strings"))?;
+            if key.is_empty() || key.contains(['\0', '=']) || value.contains('\0') {
+                return Err(io::Error::other("invalid environment name or value"));
+            }
+            entries.push((wide(key.as_ref()), OsString::from(value)));
         }
+    }
+    for &(key, value) in super::DEFAULT_NON_INTERACTIVE_ENV {
         entries.push((wide(key.as_ref()), OsString::from(value)));
     }
-    entries.extend(env::vars_os().map(|(key, value)| (wide(&key), value)));
+    for (key, value) in env::vars_os() {
+        let stripped = key.to_str().is_some_and(|k| {
+            super::STRIPPED_ENV
+                .iter()
+                .any(|drop_key| k.eq_ignore_ascii_case(drop_key))
+        });
+        if !stripped {
+            entries.push((wide(&key), value));
+        }
+    }
     Ok(Some(encode_env_block(entries)))
 }
 

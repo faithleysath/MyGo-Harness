@@ -23,7 +23,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
+    DEFAULT_NON_INTERACTIVE_ENV, STRIPPED_ENV,
     io::drain,
+    lifeline::{Watcher, try_watcher},
     live::{CommandPreview, Stream},
 };
 
@@ -41,7 +43,6 @@ pub(super) async fn execute(
     command
         .args(argv)
         .current_dir(cwd)
-        .process_group(0)
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -49,6 +50,12 @@ pub(super) async fn execute(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for name in STRIPPED_ENV {
+        command.env_remove(name);
+    }
+    for &(name, value) in DEFAULT_NON_INTERACTIVE_ENV {
+        command.env(name, value);
+    }
     if let Some(env) = opts["env"].as_object() {
         for (name, value) in env {
             command.env(name, value.as_str().ok_or("env values must be strings")?);
@@ -57,27 +64,32 @@ pub(super) async fn execute(
     // Subscribe before launch so even an immediate child exit wakes the waiter.
     let mut exits = signal(SignalKind::child()).map_err(|e| format!("spawn_failed: {e}"))?;
     enum SpawnOutcome {
-        Child(Child),
+        Child(Child, Option<Watcher>),
         TimedOut,
     }
     let start_cancel = cancel.clone();
-    let SpawnOutcome::Child(mut child) = tokio::task::spawn_blocking(move || {
+    let SpawnOutcome::Child(mut child, watcher) = tokio::task::spawn_blocking(move || {
         if start_cancel.is_cancelled() {
             return Err("cancelled".to_owned());
         }
         if deadline.is_some_and(|t| Instant::now() >= t) {
             return Ok(SpawnOutcome::TimedOut);
         }
-        command.spawn().map(SpawnOutcome::Child).map_err(|e| {
-            let program = command.get_program().to_string_lossy();
-            if e.kind() == io::ErrorKind::NotFound
-                && command.get_current_dir().is_none_or(|cwd| cwd.is_dir())
-            {
-                super::io::program_not_found_error(&program, &e)
-            } else {
-                format!("spawn_failed: {program}: {e}")
-            }
-        })
+        let watcher = try_watcher();
+        command.process_group(watcher.as_ref().map_or(0, Watcher::group_raw));
+        command
+            .spawn()
+            .map(|child| SpawnOutcome::Child(child, watcher))
+            .map_err(|e| {
+                let program = command.get_program().to_string_lossy();
+                if e.kind() == io::ErrorKind::NotFound
+                    && command.get_current_dir().is_none_or(|cwd| cwd.is_dir())
+                {
+                    super::io::program_not_found_error(&program, &e)
+                } else {
+                    format!("spawn_failed: {program}: {e}")
+                }
+            })
     })
     .await
     .map_err(|e| e.to_string())??
@@ -92,11 +104,12 @@ pub(super) async fn execute(
         ));
     };
 
-    let pgid = Pid::from_child(&child);
+    let child_pid = Pid::from_child(&child);
+    let pgid = watcher.as_ref().map_or(child_pid, Watcher::group);
     let (input, stdout, stderr) = match pipes(&mut child) {
         Ok(pipes) => pipes,
         Err(e) => {
-            clean_group(child, pgid).await?;
+            clean_group(child, pgid, watcher).await?;
             return Err(format!("pipe_failed: {e}"));
         }
     };
@@ -109,10 +122,10 @@ pub(super) async fn execute(
                 Some(at) => tokio::time::sleep_until(at).await,
                 None => std::future::pending().await,
             } } => Ok(true),
-            observed = observe_exit(pgid, &mut exits) => observed.map(|()| false).map_err(|e| e.to_string()),
+            observed = observe_exit(child_pid, &mut exits) => observed.map(|()| false).map_err(|e| e.to_string()),
         };
         finished.cancel();
-        let status = clean_group(child, pgid).await?;
+        let status = clean_group(child, pgid, watcher).await?;
         let timed_out = outcome?;
         Ok::<_, String>((status, timed_out))
     };
@@ -188,8 +201,12 @@ pub(crate) async fn observe_exit(
     }
 }
 
-async fn clean_group(child: Child, pgid: Pid) -> Result<ExitStatus, String> {
-    reap_group(child, pgid)
+async fn clean_group(
+    child: Child,
+    pgid: Pid,
+    watcher: Option<Watcher>,
+) -> Result<ExitStatus, String> {
+    reap_group(child, pgid, watcher)
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
@@ -199,12 +216,14 @@ async fn clean_group(child: Child, pgid: Pid) -> Result<ExitStatus, String> {
 pub(crate) fn reap_group(
     mut child: Child,
     pgid: Pid,
+    watcher: Option<Watcher>,
 ) -> tokio::task::JoinHandle<io::Result<ExitStatus>> {
     let killed = kill_process_group(pgid, Signal::KILL);
     tokio::task::spawn_blocking(move || {
         let status = child
             .wait()
             .map_err(|e| io::Error::other(format!("wait_failed: {e}")))?;
+        drop(watcher);
         match killed {
             Ok(()) | Err(Errno::SRCH) => Ok(status),
             // Darwin can report EPERM when only the zombie leader remains.

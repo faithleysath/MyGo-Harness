@@ -1,9 +1,13 @@
 pub(crate) mod files;
 pub(crate) mod io;
 pub mod ledger;
+#[cfg(unix)]
+mod lifeline;
 mod live;
 mod output;
 mod process;
+#[cfg(unix)]
+pub(crate) use lifeline::{Watcher, try_watcher};
 #[cfg(unix)]
 pub(crate) use process::{observe_exit, reap_group};
 mod streams;
@@ -12,6 +16,20 @@ mod vm;
 mod windows;
 #[cfg(windows)]
 pub(crate) use windows::{JobProcess, spawn_stdio_in_job};
+
+/// Internal daemon/service markers that must not leak into user commands spawned via `proc.exec`.
+const STRIPPED_ENV: &[&str] = &[
+    "MYGO_DAEMON_CHILD",
+    "MYGO_SERVICE_CHILD",
+    "MYGO_LAUNCHER_RESTART",
+];
+
+/// Non-interactive defaults for `proc.exec` (overridable via explicit `opts.env`).
+const DEFAULT_NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GCM_INTERACTIVE", "Never"),
+    ("SSH_ASKPASS_REQUIRE", "never"),
+];
 
 use crate::{
     App, Error, Result,

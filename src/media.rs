@@ -1,7 +1,10 @@
 mod messages;
 mod parts;
 mod wire;
-pub(crate) use wire::{RequestBodyStats, messages_input, reasoning_replayable};
+pub(crate) use wire::{
+    BuiltBody, RequestBodyStats, WireRequest, messages_input, reasoning_replayable,
+    record_cache_diff,
+};
 
 use axum::{
     Json, Router,

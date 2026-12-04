@@ -30,7 +30,7 @@ use tokio_util::{
     sync::CancellationToken,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Protocol {
     #[default]
@@ -106,6 +106,27 @@ pub struct Output {
     pub tasks: JoinSet<Result<()>>,
     pub deferred_waits: Vec<(crate::codemode::Call, String)>,
     pub current_head: Option<ContextNodeId>,
+    pub slot_hashes: Vec<u64>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RetryBodyKey {
+    sid: SessionId,
+    end: i64,
+    head: Option<ContextNodeId>,
+    protocol: Protocol,
+    provider_id: crate::id::ProviderId,
+    model: String,
+    effort: Option<String>,
+    max_output_tokens: Option<i64>,
+    cache_ttl: Option<String>,
+    prev_cache_end: Option<i64>,
+}
+
+pub struct CachedBody {
+    key: RetryBodyKey,
+    bytes: axum::body::Bytes,
+    slot_hashes: Vec<u64>,
 }
 pub enum Failure {
     Cancelled,
@@ -802,6 +823,7 @@ impl App {
         out: &mut Output,
         hard: &CancellationToken,
         run_gen: u64,
+        retry_body: &mut Option<CachedBody>,
     ) -> std::result::Result<(), Failure> {
         out.current_head = input.head;
         let protocol = input.protocol;
@@ -809,15 +831,48 @@ impl App {
         out.report.cache_ttl = input.cache_ttl.clone();
         let call_origin = std::time::Instant::now();
         let body_stats = crate::media::RequestBodyStats::new();
-        let body = match protocol {
-            Protocol::OpenaiResponses => {
-                responses::body(self.db.clone(), sid, &input, call_origin, body_stats.clone())
-                    .await?
+        let body_key = RetryBodyKey {
+            sid,
+            end: input.end,
+            head: input.head,
+            protocol,
+            provider_id: input.provider_id,
+            model: input.model.clone(),
+            effort: input.effort.clone(),
+            max_output_tokens: input.max_output_tokens,
+            cache_ttl: input.cache_ttl.clone(),
+            prev_cache_end: input.prev_cache_end,
+        };
+        let body = if let Some(cached) = retry_body.as_ref().filter(|c| c.key == body_key) {
+            let bytes = cached.bytes.clone();
+            body_stats
+                .request_bytes
+                .store(bytes.len() as u64, Ordering::Relaxed);
+            body_stats.body_done_ms.store(0, Ordering::Relaxed);
+            body_stats.set_slot_hashes(cached.slot_hashes.clone());
+            reqwest::Body::from(bytes)
+        } else {
+            let built = match protocol {
+                Protocol::OpenaiResponses => {
+                    responses::body(self.db.clone(), sid, &input, call_origin, body_stats.clone())
+                        .await?
+                }
+                _ => {
+                    request::body(self.db.clone(), sid, &input, call_origin, body_stats.clone())
+                        .await?
+                }
+            };
+            if let Some(bytes) = built.reusable {
+                let slots = body_stats.slot_hashes.lock().unwrap().clone();
+                *retry_body = Some(CachedBody {
+                    key: body_key,
+                    bytes,
+                    slot_hashes: slots,
+                });
+            } else {
+                *retry_body = None;
             }
-            _ => {
-                request::body(self.db.clone(), sid, &input, call_origin, body_stats.clone())
-                    .await?
-            }
+            built.body
         };
         let build_ms = i64::try_from(call_origin.elapsed().as_millis()).unwrap_or(i64::MAX);
         let mut telemetry = CallTelemetry {
@@ -1093,6 +1148,7 @@ impl App {
             deadline = Instant::now() + IDLE;
         };
         telemetry.write_to(&mut turn.out.report, Some(&turn.batcher.timing));
+        turn.out.slot_hashes = telemetry.body_stats.take_slot_hashes();
         // Spawn deferred `codemode_wait` calls only after all sibling `function_call` items
         // from this model response have been persisted, avoiding false "no active tasks" races.
         if !hard.is_cancelled() {

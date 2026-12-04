@@ -772,17 +772,24 @@ export function Composer({
                       </div>
                     )}
 
-                    {cb.cache_breaks.length > 0 && (
-                      <div class="obs-warn-row xs">
-                        <Icon n="alert" s={12} />
-                        <span>
-                          {t("Prompt cache breaks")}:{" "}
-                          <strong class="mono">{cb.cache_breaks.length}</strong> (last pos #
-                          {cb.cache_breaks[cb.cache_breaks.length - 1].input_end_position ?? "?"}, prev cached{" "}
-                          {formatTokens(cb.cache_breaks[cb.cache_breaks.length - 1].prev_cache_read_tokens)})
-                        </span>
-                      </div>
-                    )}
+                    {cb.cache_breaks.length > 0 && (() => {
+                      const lastBreak = cb.cache_breaks[cb.cache_breaks.length - 1];
+                      const attr = lastBreak.attribution
+                        ? `, ${lastBreak.attribution}${lastBreak.first_diff_position != null ? ` @#${lastBreak.first_diff_position}` : ""}`
+                        : "";
+                      return (
+                        <div class="obs-warn-row xs">
+                          <Icon n="alert" s={12} />
+                          <span>
+                            {t("Prompt cache breaks")}:{" "}
+                            <strong class="mono">{cb.cache_breaks.length}</strong> (last pos #
+                            {lastBreak.input_end_position ?? "?"}, prev cached{" "}
+                            {formatTokens(lastBreak.prev_cache_read_tokens)}
+                            {attr})
+                          </span>
+                        </div>
+                      );
+                    })()}
 
                     {diag.state_machine.pending_codemode_events.length > 0 && (
                       <div class="obs-section">
