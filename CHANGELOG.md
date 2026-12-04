@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [v0.1.0-rc.13] - 2026-12-04
+
+### Added
+- `mygo exec` thin CLI client for running prompts or attaching to existing sessions from the terminal (`-s/--session`, `-m/--model`, `--reasoning`, `--cache-ttl`, `--title`, `--node`, `--timeout`, `--json` NDJSON streaming, piped `stdin`, auto-discovery of local user/system daemons or `--url`/`--token`, standard exit codes `0`/`1`/`2`/`124`/`130`/`143`, and graceful soft-pause on timeout or signals).
+- Schema v4 idempotent migration (`migrations/0004_anthropic_cache_ttl.sql`) with Anthropic `5m`/`1h` prompt cache TTL selection (`cache_ttls` on models, `cache_ttl` on sessions and calls), a 3rd sliding cache breakpoint at the previous call's `input_end_position`, and separate `cache_write_1h` billing and telemetry across API and WebUI.
+- Prompt cache break attribution (`cache_diff` via per-position FNV-1a hashes) recorded in `llm_calls.metrics` and surfaced in `GET /sessions/{sid}/diagnostics` and the WebUI Context Diagnostics popover to distinguish config/branch changes from upstream TTL expiration.
+- History-derived anti-loop guard (`recent_tool_streak`) that injects a `harness_notice` on the 3rd and 5th consecutive identical-tool or all-error steps without mutating history, and automatically pauses the session on the 8th consecutive step.
+- Cross-platform crash lifeline for `proc.exec` and stdio MCP subprocesses (shared `O_CLOEXEC` POSIX pipe + watcher process group on Unix; `JobObject` on Windows) along with non-interactive process env hygiene (`GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=Never`, `SSH_ASKPASS_REQUIRE=never`, stripping internal `MYGO_*` markers).
+- Incremental `WireMemo` LRU prefix encoder (bounded at 64 sessions / 16 MiB total / 2 MiB per session) and per-step `CachedBody` reuse across transient retries to avoid redundant SQLite reads and JSON serialization on long text loops.
+- Daemon RSS memory hygiene: macOS zero-dependency `Direct` global allocator (`mmap`/`munmap` for `>= 32 KiB` allocations) and a short-lived dedicated parsing thread + `malloc_trim(0)` on Linux glibc for `models.dev` catalog imports.
+
+### Changed
+- Enabled `strict: true` tool schemas on OpenAI Responses (keeping `strict: false` on OpenAI Chat for gateway compatibility) and tagged stored reasoning blocks with `provider_id` and `model_key` so cross-model/cross-provider reasoning signatures are safely skipped on replay.
+- Hardened upstream retry and error handling: honor `x-should-retry`, stop immediately on zero-quota `429` responses, parse `Retry-After` numeric/epoch/RFC 2822/Go-duration and `x-ratelimit-reset-*` headers, capture sanitized 8 KiB bodies on non-SSE 2xx responses, and distinguish Anthropic `model_context_window_exceeded`.
+- Updated `README.md`, `README.zh-CN.md`, and `how-it-work/` documentation for Schema v4, 1h cache TTL & `cache_diff`, protocol/anti-loop guards, `WireMemo`, process lifelines, RSS hygiene, `mygo exec`, and WebUI token persistence.
+
+### Fixed
+- Fixed WebUI losing authentication on page reload after opening via `mygo webui`: `#token=...` is now persisted to `localStorage` once `GET /cluster` succeeds (falling back to memory when storage is unavailable), without letting invalid hash tokens overwrite existing stored tokens, and clearing rejected stale tokens on `401`.
+- Fixed output-limit truncation mid-tool-call (Chat `length`, Anthropic `max_tokens`, Responses `response.incomplete`) by wrapping partial arguments into a valid `function_call` paired with a synthetic error `function_call_output` so the model can recover instead of pausing the session, and added upfront batch `call_id` validation before dispatching tool calls.
+
 ## [v0.1.0-rc.12] - 2026-12-04
 
 ### Added
