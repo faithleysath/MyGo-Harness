@@ -74,15 +74,15 @@
 ### 1. 构建、压缩与强 ETag 嵌入（`web/build.mjs` & `src/webui.rs`）
 
 执行 `bun run build` 先跑 `tsc --noEmit` 全量类型检查，随后输出三份静态资源编译期通过 `include_bytes!` 焊进二进制（`src/webui/` 为构建产物不纳入 Git）：
-- `bun` 打包 + 确定性 `gzip -9` → **`src/webui/app.js.gz`（约 79.5 KiB / 81,442 字节）**；
-- 状态机压缩 CSS + gzip → **`src/webui/app.css.gz`（约 11.6 KiB / 11,897 字节）**；
+- `bun` 打包 + 确定性 `gzip -9` → **`src/webui/app.js.gz`（约 81.8 KiB / 83,715 字节）**；
+- 状态机压缩 CSS + gzip → **`src/webui/app.css.gz`（约 12.0 KiB / 12,327 字节）**；
 - 内联无闪屏主题探测脚本 → **`src/webui/index.html`（1,034 字节）**。
 
 服务端在编译期用 `const fn fnv1a_64` 计算资源摘要并通过 `OnceLock` 缓存强 ETag（命中 `If-None-Match` 直接回 `304`），`.js` / `.css` 直接附带 `Content-Encoding: gzip` 输出。
 
 ### 2. 鉴权门禁、手写 SSE 与引用计数媒体缓存（`web/src/api.ts`、`web/src/appStore.ts`）
 
-- **一次性 URL Token 与免密自动绕过**：打开网页先检查 `#token=...` 并存入 `localStorage.mygo_token`（立刻 `history.replaceState` 抹掉 URL 痕迹），再探一下 `GET /cluster`——若通过 Unix Socket 打开空 Token 直接返回 `200` 就跳过登录框，返回 `401` 则弹 `TokenGate`。
+- **一次性 URL Token 与免密自动绕过**：打开网页先将 `#token=...` 暂存到内存并立刻用 `history.replaceState` 抹掉 URL 中的 `token` 参数（保留其他 hash 参数），再探一下 `GET /cluster`——返回 `200` 后才将有效的 URL Token 写入 `localStorage.mygo_token`（若浏览器禁用存储则回退保留在内存；通过 Unix Socket 打开空 Token 直接返回 `200` 则跳过登录框），返回 `401` 则丢弃本次无效 URL Token（不覆盖已有本地 Token；若原本用的是已失效的本地 Token 则清空 `localStorage.mygo_token`）并弹 `TokenGate`。
 - **手写 SSE & 引用计数媒体缓存**：浏览器原生 `EventSource` 不允许加 `Authorization` 请求头，所以前端用 `fetch` 逐行解码 `ReadableStream`（支持 `500ms -> 8s` 指数退避重连）；附件媒体经 `acquireMediaUrl` / `release` 进入 48 项引用计数 LRU 缓存（并发去重，已挂载中的 `<img>`/`<audio>`/`<video>` 及 `Lightbox` 即使被 LRU 淘汰也绝不提前 `URL.revokeObjectURL`，直到最后一个引用卸载才释放，并在 `onError` 时自动失效重拉一次）。
 
 ### 3. 前端状态收口与四大防错机关（`web/src/appStore.ts`、`web/src/state.ts`）
