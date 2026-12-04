@@ -15,7 +15,7 @@ MyGo Harness 用“目录四道铁门 + 附件分表实时展开 + 开跑冻快�
 所有模型信息都分成两级存在 SQLite 里（[schema.sql](../schema.sql)、[src/catalog.rs](../src/catalog.rs)）：
 
 - **`llm_providers`（供应商）**：登记 `name`、`base_url` 和可选 `api_key`。其中 `base_url` 必须是纯正的 `http`/`https` 根地址，禁止夹带用户名、密码、query 或 `#fragment`；`api_key` 传空串视为清空，查询投影 `ProviderInfo` 只返回 `has_api_key: bool`、绝不回显明文；集群同步时，`base_url` 与 `api_key` 共用同一个原子 HLC 时间戳 `endpoint_ts`，防跨机拼错地址与密钥。
-- **`llm_models`（模型）**：挂在某个 `provider_id` 下，记录 `model_key`、可选正整数 `context_window_tokens`、`input_modalities`（非空去重数组，只能取 `text`、`image`、`audio`、`video`）、`reasoning_efforts`（去重非空、无首尾空白的字符串数组）和可选的 `pricing` 价目表。
+- **`llm_models`（模型）**：挂在某个 `provider_id` 下，记录 `model_key`、可选正整数 `context_window_tokens` 与 `max_output_tokens`、`input_modalities`（非空去重数组，只能取 `text`、`image`、`audio`、`video`）、`reasoning_efforts`（去重非空、无首尾空白的字符串数组）、`cache_ttls`（Anthropic 模型可选 `["5m", "1h"]`，其余协议须为空）和可选的 `pricing` 价目表。
 
 ### 软归档与名字复用
 
@@ -36,9 +36,9 @@ MyGo Harness 用“目录四道铁门 + 附件分表实时展开 + 开跑冻快�
 | 铁门 | 在哪拦截 | 它只管哪件事、省掉会漏掉什么 |
 | :--- | :--- | :--- |
 | **1. 跑过一次就锁死身份** | `PATCH /models/{id}`<br>（`Model::check_update`） | 只要 `llm_calls` 里已经记过哪怕一笔调用，该模型的 `provider_id` 和 `model_key` 就永久锁死不可改（返 `409`）。省掉它，改一下 `model_key` 就会把昨天跑旧模型的花费算到新模型头上。 |
-| **2. 缩减能力先扫所有相关会话** | `PATCH /models/{id}`<br>（`Model::check_update`） | 想从模型里删掉某个 `reasoning_effort` 或某项 `input_modality`？先扫描所有正在使用该模型的未删除会话：检查 `reasoning_effort` 是否正在使用；若缩减了 `input_modalities`（[src/catalog.rs](../src/catalog.rs)），则先确认该会话活跃分支历史已在本地完整收敛（`session_branch_complete`，不完整直接返 `409` 提示先同步再改模态），再跑 `media::check_session` 逐项验光全部已入账与门外媒体。 |
-| **3. 换会话模型与发信前协议级 MIME 验光** | `POST /sessions/{sid}/messages`<br>`PATCH /sessions/{sid}`<br>`PUT /sessions/{sid}/run` | 每场会话必须绑定明确模型（`sessions.model_id NOT NULL`），切换时不允许传 `model_id: null`（直接返 `400`）。入队、换模型/换供应商协议以及点火执行（严格在 `take_pending` 把排队消息并进只增 `active_context` 之前）都会按目标 `Protocol` 统一走 [src/media/parts.rs](../src/media/parts.rs) 的 `check_protocol_mime` 精确校对具体 MIME 类型（例如 Anthropic 仅放行 `jpeg`/`png`/`gif`/`webp`，OpenAI Chat 额外放行 `mp3`/`wav`，防止 `image/avif`、`audio/flac` 等不支持的格式落进 `active_context` 毒死整条分支）；换模型时仅凭 `attachments` 元数据验光，无需预先下载远端原文件。 |
-| **4. 归档供应商拒绝挂新模型** | `POST /models` / `PATCH /models/{id}` | 不能往已归档的供应商下面添新模型或把模型挪过去（返 `409`）。同时针对单个会话的 `Selection` 配置，没选模型时一律不准单填 `reasoning_effort`。 |
+| **2. 缩减能力先扫所有相关会话** | `PATCH /models/{id}`<br>（`Model::check_update`） | 想从模型里删掉某个 `reasoning_effort`、某个 `cache_ttl` 或某项 `input_modality`？先扫描所有正在使用该模型的未删除会话：检查 `reasoning_effort` 与 `cache_ttl` 是否正在使用；若缩减了 `input_modalities`（[src/catalog.rs](../src/catalog.rs)），则先确认该会话活跃分支历史已在本地完整收敛（`session_branch_complete`，不完整直接返 `409` 提示先同步再改模态），再跑 `media::check_session` 逐项验光全部已入账与门外媒体。 |
+| **3. 换会话模型与发信前协议级 MIME 验光** | `POST /sessions/{sid}/messages`<br>`PATCH /sessions/{sid}`<br>`PUT /sessions/{sid}/run` | 每场会话必须绑定明确模型（`sessions.model_id NOT NULL`），切换时不允许传 `model_id: null`（直接返 `400`）。入队、换模型/换供应商协议以及点火执行（严格在 `take_pending` 把排队消息并进只增 `active_context` 之前）都会按目标 `Protocol` 统一走 [src/media/parts.rs](../src/media/parts.rs) 的 `check_protocol_mime` 精确校对具体 MIME 类型（例如 Anthropic 仅放行 `jpeg`/`png`/`gif`/`webp`，OpenAI Chat 额外放行 `mp3`/`wav`，防止 `image/avif`、`audio/flac` 等不支持的格式落进 `active_context` 毒死整条分支）；换模型时仅凭 `attachments` 元数据验光，无需预先下载远端原文件。另外，思考块（`reasoning`）入库时会打上 `provider_id` 与 `model_key` 身份标签，回放时由 `media::reasoning_replayable` 核对协议、供应商与模型三者匹配——即使在同一协议内切换不同模型（例如 Claude Sonnet 切到 Opus，或换到不同网关），旧思考签名/密文也会自动跳过而不被上游 400 拒收。 |
+| **4. 归档供应商拒绝挂新模型** | `POST /models` / `PATCH /models/{id}` | 不能往已归档的供应商下面添新模型或把模型挪过去（返 `409`）。同时针对单个会话的 `Selection` 配置，没选模型时一律不准单填 `reasoning_effort` 或 `cache_ttl`（三者共享同一枚 `selection_ts` 原子 LWW 同步）。 |
 
 ---
 
@@ -91,7 +91,7 @@ PriceBook（强制 timezone = "UTC"）
        ├─ default_tiers[]（默认阶梯价）
        └─ periods[]（分时段规则：ISO 周 1..=7、start_minute..end_minute 0..1440 同日不可重叠、可选 exclude_holidays）
             └─ tiers[]（按 up_to_input_tokens 严格递增，最后一级必为 null 无上限）
-                 └─ rates: { input, cache_read, cache_write, output }（十进制字符串：美元 / 百万 token）
+                 └─ rates: { input, cache_read, cache_write, cache_write_1h?, output }（十进制字符串：美元 / 百万 token）
 ```
 
 这里有一个很谨慎的细节：**节假日判断不猜未知年份**。如果命中的时段勾了 `exclude_holidays: true`，但调用当年的年份压根没填进日历的 `covered_years` 里，`is_holiday` 直接返回 `None`，宁可跳过生成快照让这单 `cost_nano_usd` 留空，也绝不胡乱按“非节假日”打折或原价记账。
@@ -100,21 +100,24 @@ PriceBook（强制 timezone = "UTC"）
 
 为了防止上游吐出超长脏字段撑爆数据库或阻塞 `CatalogSync` 分页，[src/calls.rs](../src/calls.rs)、`Store::status_checked` 与同步落库路径统一守死上限：`upstream_response_id` 超过 **`MAX_STORED_RESPONSE_ID_BYTES`（1024 字节）**直接置空丢弃，`raw_usage` 超过 **64 KiB** 置空；`error_summary` 与会话的 `last_error` / `local_error` 一律经 `truncate_utf8` 按 UTF-8 字符边界安全截断在 **8192 字节**内。
 
-### 零浮点 `cost_nano_usd` 与双口径缓存结算
+### 零浮点 `cost_nano_usd`、Anthropic 三断点 1h 缓存与失配归因
 
 钱这东西最怕 IEEE 754 浮点数丢精度，所以数据库里存的金额单位叫 **`cost_nano_usd`**（十亿分之一美元，`1 USD = 10^9 nano-USD`）：
 - 价目表里写的是“美元 / 百万 token”，换算成每单个 token 的 `nano-USD`，刚好就是把小数点右移 **3** 位（乘以 `1000`）！
 - 计算时把字符串拆成整数部分和小数部分，用 `u128` 累加整数纳美分，小数位超过 3 位的余数放进一个 `Vec<u8>` 逐位做十进制乘法和进位，最后只在十分位满 `5` 时向上四舍五入 `1` 纳美元——**全程零浮点运算**，哪怕几百万 token 也能精确到十亿分之一美元。
 
-在拆解上游返回的 `usage` 时，不同厂商对“提示词缓存”的汇报口径不一，MyGo Harness 用一套双口径规则防错：
-- **没有单独收缓存写入费的模型**（比如 DeepSeek 风格，只报 `input_tokens` 和 `cached_tokens`，缓存写入按普通输入收费）：只要当前阶梯没配正数 `cache_write` 费率，程序就把 `cache_write_tokens` 记为 `0`，稳妥算出 `input_uncached_tokens = input_tokens - cache_read_tokens`；
-- **单独配了正数 `cache_write` 费率的模型**（比如按较高/较低写入单价单独计费的厂商）：程序强要求上游响应的 `input_tokens_details.cache_write_tokens` 必须明确给出数值；如果缺了这个字段，程序**宁可让 `cost_nano_usd` 保持 `NULL`**（算入未计价统计），也绝不把缓存写入混成普通输入瞎算一通。同样，只要出现 `cache_read + cache_write > input_tokens` 这种自相矛盾的计数，也置空不记假账。
+在提示词缓存与计费上，程序同时照顾了**命中率**、**精确算账**与**掉缓存排障**：
+- **Anthropic `5m`/`1h` TTL 与第 3 断点**：Anthropic 模型可在目录启用 `cache_ttls: ["5m", "1h"]`（预设自动带出），会话可选 `cache_ttl: "1h"`（发送 `cache_control: {"type":"ephemeral","ttl":"1h"}`）。除了系统提示词（断点 1）和本轮最末消息块（断点 2），`calls::begin` 还会查出当前分支上最近一次成功调用的 `input_end_position` 作为**第 3 断点**——即使这一轮尾巴突然来了超大工具输出或变动，上一轮已经烤热的前缀仍稳稳命中。
+- **双口径 + 1h 缓存独立计费**：
+  - 没有单独收缓存写入费的模型（只报 `input_tokens` 和 `cached_tokens`）：未配正数 `cache_write` 费率时把 `cache_write_tokens` 记为 `0`，算出 `input_uncached_tokens = input_tokens - cache_read_tokens`；
+  - 单独配了 `cache_write` / `cache_write_1h` 费率的模型（如 Anthropic）：按嵌套 `usage.cache_creation.{ephemeral_5m_input_tokens, ephemeral_1h_input_tokens}` 或扁平 `cache_creation_input_tokens` + 本单 `cache_ttl == "1h"` 拆出 `cache_write_tokens`（5m）与 `cache_write_1h_tokens`（1h），分别乘对应费率结算；字段缺失或自相矛盾（如 `cache_read + cache_write > input_tokens`）时宁可让 `cost_nano_usd` 保持 `NULL`，绝不记假账。
+- **缓存失配首次分叉归因（`cache_diff`）**：每次编码请求时顺手给前缀（槽 0）和 `active_context` 每个位置（槽 `1..=end`）算一个 FNV-1a 64 位哈希（不把滑动 `cache_control` 算进位置哈希）。每笔成功调用收尾时，与该会话上一笔成功调用的槽哈希逐位比对，把精简的 `cache_diff`（`reason`: `prefix_unchanged` / `config_changed` / `item_changed` / `context_shortened`、`first_diff_pos`、`idle_ms`）写进 `llm_calls.metrics`；`GET /sessions/{sid}/diagnostics` 的 `cache_breaks` 和 WebUI 诊断浮层直接透出，一眼分清掉缓存到底是客户端改了配置/切了分支，还是上游 TTL 到期。
 
 ### 对账与前端用量接口
 
-所有调用账单可以通过三个只读接口查询（`GET /calls` 游标分页可按 `session_id`、`model_id` 筛选；`GET /calls/{id}` 查单笔详情；`GET /calls/summary` 查汇总）。`summary` 不仅聚合总调用数、成功/失败数、四类 token 总量和 `cost_nano_usd` 总额，还专门吐出两个贴心数字：
+所有调用账单可以通过三个只读接口查询（`GET /calls` 游标分页可按 `session_id`、`model_id` 筛选；`GET /calls/{id}` 查单笔详情；`GET /calls/summary` 查汇总）。`summary` 不仅聚合总调用数、成功/失败数、五类 token 总量（含 `cache_write_1h_tokens`）和 `cost_nano_usd` 总额，还专门吐出两个贴心数字：
 - **`unpriced_succeeded_count`**：有多少笔成功调用因为没配价目表或日历/缓存口径不全没算出钱（提醒你总花费只是部分统计）；
-- **`last_input_tokens`**：最近一次成功调用吃进的总输入 token 数（`input_uncached + cache_read + cache_write`），WebUI 顶栏拿它除以模型的 `context_window_tokens`，正好能算出当前上下文窗口已经填了多少。
+- **`last_input_tokens`**：最近一次成功调用吃进的总输入 token 数（`input_uncached + cache_read + cache_write + cache_write_1h`），WebUI 顶栏拿它除以模型的 `context_window_tokens`，正好能算出当前上下文窗口已经填了多少。
 
 ---
 

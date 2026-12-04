@@ -45,7 +45,7 @@
 | 模块 | 路由一览 | 核心职责 |
 | :--- | :--- | :--- |
 | **供应商、模型与目录**（14） | `GET/POST /providers`，`GET/PATCH/DELETE /providers/{id}`，`POST .../restore`，`GET .../remote-models`<br>`GET/POST /models`，`GET/PATCH/DELETE /models/{id}`，`POST .../restore`，`GET /catalog/presets` | 维护多上游地址/密钥（脱敏）、远端模型发现、`models.dev` 预设目录、模态/档位/价目表及软归档恢复 |
-| **会话与账本**（13） | `GET/POST /sessions`（支持 `?watched=true\|false`），`GET/PATCH/DELETE /sessions/{sid}`<br>`GET/PUT/DELETE /sessions/{sid}/watch`<br>`POST /sessions/{sid}/fork`，`DELETE /sessions/{sid}/branches/{head_id}`<br>`GET /sessions/{sid}/history`，`GET /sessions/{sid}/context`，`GET /sessions/{sid}/diagnostics` | 管理会话生命周期、显式开关本机持续同步监听、免切换直接 Fork、剪除冲突分支、DAG 分支切换（本地切 `active_head` 时即停旧分支后台 `codemode` 任务）、带 `created_at`/`origin_node_id` 与 `view` 的流式分页，以及只读深度诊断（上下文构成、跨协议跳过推理、缓存失效点、Top-10 重条目、分支 LCA/ahead/behind 与同步向量） |
+| **会话与账本**（13） | `GET/POST /sessions`（支持 `?watched=true\|false`），`GET/PATCH/DELETE /sessions/{sid}`<br>`GET/PUT/DELETE /sessions/{sid}/watch`<br>`POST /sessions/{sid}/fork`，`DELETE /sessions/{sid}/branches/{head_id}`<br>`GET /sessions/{sid}/history`，`GET /sessions/{sid}/context`，`GET /sessions/{sid}/diagnostics` | 管理会话生命周期、显式开关本机持续同步监听、免切换直接 Fork、剪除冲突分支、DAG 分支切换（本地切 `active_head` 时即停旧分支后台 `codemode` 任务）、带 `created_at`/`origin_node_id` 与 `view` 的流式分页，以及只读深度诊断（上下文构成、跨协议/跨模型跳过推理、缓存失效点及其 `cache_diff` 归因、Top-10 重条目、分支 LCA/ahead/behind 与同步向量） |
 | **排队消息**（3） | `GET/POST /sessions/{sid}/messages`，`DELETE /sessions/{sid}/messages/{mid}` | 投信（`Idempotency-Key` 幂等）、查排队、撤回未进上下文输入 |
 | **运行、流与任务**（7） | `GET /events`，`GET /sessions/{sid}/events`<br>`PUT/DELETE /sessions/{sid}/run`<br>`GET .../tasks`，`GET/DELETE .../tasks/{tid}` | 点火（可传 `{ "node" }` 指定直连同伴，离线返 `503`、群内已占用返 `409`、完全断网本机直接跑）/软硬暂停（`?mode=soft\|hard`）、订阅实时 SSE、查活跃任务列表（默认轻量摘要，`?include_output=true` 附带实时尾部、QuickJS 内存采样、I/O 槽位与宿主机原语调用统计）及查停单个任务 |
 | **媒体附件**（3） | `POST /attachments`，`GET/DELETE /attachments/{id}` | 上传不超过 50 MiB 多模态原文件（限流返 `429`）、跨节点分块流式下载，以及手动删除不再被存活分支或待处理输入引用的附件 |
@@ -105,7 +105,7 @@
   - 按会话保存文本草稿与粘贴/拖拽附件；发送锁定快照并生成 `Idempotency-Key`（4xx 重置、5xx/网络报错保留防重投，且仅在发送期间没继续打字才清空框）；
   - 多节点时右下角出现**执行节点选择器**（可指定在线节点跑下一轮）；
   - 运行中支持 **`Pause`**（软暂停） / **`Stop`**（硬暂停）、上方折叠任务栏默认每 2 秒仅拉取轻量任务摘要（`?include_output=false`），展开 `Inspect` 查看详情时按需请求 `?include_output=true` 展示实时终端尾部、QuickJS 堆内存/I/O 槽位与宿主机调用统计并支持 `Kill`；
-  - 顶栏集成 `Chat` / `Trace` / `Context` 三视图（`Trace`/`Context` 同时显示记录时间与来源节点）、多分支 **`Branches` 管理浮层**（展开时按需拉取 `/diagnostics` 展示各分支相对当前分支的 `+ahead/-behind` 与分叉深度，直接支持切换、免切换 Fork 与删除非激活冲突分支）、右上角一键整会话 Fork 按钮、`@runner` 徽标、标题编辑与模型/推理档位切换；底部遥测条保留用量跳转，点击右侧上下文占比环按需弹出**上下文诊断浮层**（类型占比条、跨协议跳过推理/缓存失效警告与 Top-10 重条目）。
+  - 顶栏集成 `Chat` / `Trace` / `Context` 三视图（`Trace`/`Context` 同时显示记录时间与来源节点）、多分支 **`Branches` 管理浮层**（展开时按需拉取 `/diagnostics` 展示各分支相对当前分支的 `+ahead/-behind` 与分叉深度，直接支持切换、免切换 Fork 与删除非激活冲突分支）、右上角一键整会话 Fork 按钮、`@runner` 徽标、标题编辑与模型/推理档位/Anthropic 缓存 TTL（`5m`/`1h`）切换；底部遥测条保留用量跳转，点击右侧上下文占比环按需弹出**上下文诊断浮层**（类型占比条、跨协议/跨模型跳过推理、缓存失效与 `cache_diff` 归因警告及 Top-10 重条目）。
 - **设置弹窗（`Settings.tsx` + `web/src/settings/*`）**：轻量弹窗壳稳定监听 `Escape`，按页签拆分为 5 个独立模块——`ModelsTab`（供应商/模型管理、远端与 `models.dev` 导入、轻量结构校验的 `PricingEditor`，权威校验交由 `src/pricing.rs`）、`McpTab`（内聚 MCP 表单逻辑、全集群 `shared` 开关、全部 4 种 OAuth 状态译文与 `Promise.allSettled` 容错、弹窗登录与跨机手动粘贴 `Submit Callback`）、`ClusterTab`（节点名片、本机 NAT/HLC 偏移与 `iroh` 指标、对端直连/中继延迟徽章与展开后的双端 NAT/候选路径/同步状态、邀请码/加入/换群/退群与成员管理）、`UsageTab`（时间区间快选、缓存省钱与速率/流量汇总、逐条调用 L2/L3 9 阶段遥测展开）与 `GeneralTab`（本机更新通道/源设置、语言与明暗主题、`/docs`、登出，以及底部可展开的 `Runtime & Diagnostics` 进程/SQLite/并发池/活跃 MCP/脱敏代理面板）。
 
 ---

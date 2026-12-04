@@ -59,7 +59,15 @@
 
 安装服务时，如果目标位置还没装可执行文件，Unix 会用 `RenameFlags::NOREPLACE` 自动把当前二进制安全补装过去；若目标处已经躺着另一份不同版本的二进制，则会打一行警告保留原地不动，由你决定是否显式覆盖。另外需要留意：虽然临时文件写失败会自动清理，但一旦 plist/unit 文件已经成功写入磁盘而后面 `launchctl`/`systemctl` 启用失败，程序**不会自动删除已写好的配置和数据目录**，方便你排查现场。
 
-### 3. 自更新 `mygo update`（`src/update.rs`、`src/update/release.rs`）
+### 3. 终端薄客户端 `mygo exec`（[src/exec_cli.rs](../src/exec_cli.rs)）
+
+除了浏览器 WebUI 和直接调 HTTP API，同一枚 `mygo` 二进制还内置了薄 CLI 客户端 **`mygo exec`**，方便在终端、Shell 管道或 CI 脚本里直接驱动本地或远端守护进程：
+- **免配置自动寻址**：未传 `--url` 时，Unix 侧自动复用与 `mygo webui` 相同的发现逻辑（依次查用户级/系统级服务或本机 Unix Socket 的 `/_runtime`，也支持 `--unix-socket`/`--socket` 指定路径），Windows 自动读本机用户级私有命名管道；也可通过 `--url` / `--token`（或环境变量 `MYGO_URL` / `MYGO_TOKEN`）直连远端节点。
+- **新建与续聊一体**：省略 `-s` 自动创建新会话（目录里只有 1 个可用模型时自动选中，多模型时用 `-m <mdl_...|model_key>` 指定，并支持 `--reasoning`、`--cache-ttl 5m|1h`、`--title`、`--node`）；传 `-s <ses_...>` 则续聊或挂载观看已有会话；提示词支持位置参数、`-` 或非 TTY 管道 `stdin`。
+- **先订 SSE 再点火，零竞态输出**：客户端严格先建立 `GET /sessions/{sid}/events` SSE 连接，再发 `PUT /sessions/{sid}/run`，确保极快回答也不会漏掉结束事件。默认模式把助手正文实时流式写往 `stdout`（方便重定向管道）、把会话号/工具名/重试摘要打到 `stderr`；加 **`--json`** 则往 `stdout` 逐行刷新 NDJSON（`session` / `event` / `result`）。
+- **标准脚本退出码与优雅软暂停**：会话正常回 `idle` 退 **`0`**，落入 `paused` 或接口报错退 **`1`**，参数错退 **`2`**；**`--timeout <SECS>`** 到点会先向守护进程发 `DELETE /sessions/{sid}/run?mode=soft` 再退 **`124`**；收到 `SIGINT` / `SIGTERM` 同样发软暂停并分别退 **`130`** / **`143`**，避免关掉终端后后台继续空烧 Token。
+
+### 4. 自更新 `mygo update`（`src/update.rs`、`src/update/release.rs`）
 
 执行 `mygo update` 时，程序直接以只读方式打开本机 SQLite 读取 `release_channel`（`stable` / `prerelease`）与 `release_source`（无需经 HTTP 回环向运行中的 daemon 绕一圈，命令行 `--channel`/`--source` 与环境变量优先级更高），通过懒初始化复用的 HTTP 客户端拉取发布清单、校验 `BLAKE3SUMS` 哈希后原子替换并按需重启服务。
 

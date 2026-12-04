@@ -31,12 +31,14 @@
 curl -fsSL https://mygo.isok.dev/install.sh | sh
 ```
 
-装完后直接用 `mygo` 完成日常管理，无需再跑安装脚本：
+装完后直接用 `mygo` 完成日常管理与终端执行，无需再跑安装脚本：
 
 ```sh
-mygo service status   # 查看 WebUI 地址与一次性 Bearer Token
-mygo update           # 自动校验 BLAKE3SUMS 并原地更新
-mygo uninstall        # 一并卸载后台服务与可执行文件
+mygo exec "总结一下 ./README.md"  # 终端直接跑任务（支持 --json、-s 续聊、--timeout）
+mygo webui                         # 一键打开本机 WebUI 并自动登录
+mygo service status                # 查看 WebUI 地址与一次性 Bearer Token
+mygo update                        # 自动校验 BLAKE3SUMS 并原地更新
+mygo uninstall                     # 一并卸载后台服务与可执行文件
 ```
 
 在 **Windows** 上，从 [GitHub Releases](https://github.com/faithleysath/MyGo-Harness/releases) 下载 `mygo-x86_64-pc-windows-msvc.exe` 并直接双击——内置托盘启动器会自动完成用户级安装、写入 `PATH`、启动后台服务并免密打开 WebUI。
@@ -53,9 +55,9 @@ mygo daemon --foreground  # 前台运行，日志输出到 stderr
 - **单二进制与极致轻量**：纯 Rust（`1.100.0`，edition 2024）构建，内嵌约 65 KB gzip 的 Preact 前端与 Scalar OpenAPI 文档，底层采用只增 SQLite 账本、顺手拼车合批落盘与可分叉上下文 DAG。
 - **极简 2-Tool `codemode` 车间**：外层只给模型 `codemode` 与 `codemode_wait` 两把工具；在 QuickJS（`rquickjs`）沙箱内自由编排跨节点 `fs`、`http`、`proc.exec`、`mcp` 与 `mygo.request`（含跨节点流式读写），只返回提炼结果，省下大量多轮 Token。
 - **零配置 P2P 私有集群**：节点凭邀请码经 `iroh` QUIC（`mygo/{cluster,exec,cap,join}/1`）直连组群，基于半格律 CRDT 无冲突合流，无主从、无选民，天然实现控制面与执行面分离。
-- **三大主流协议与可视化定价**：原生支持 **OpenAI Responses**、**OpenAI Chat Completions** 与 **Anthropic Messages**；在线对接 [`models.dev`](https://models.dev/) 供应商预设与定价、一键拉取远端模型列表、可视化价格表编辑与整数纳美元精确计费。
-- **完整 MCP 与 OAuth 2.1**：支持 `stdio` 与 `streamable-http` 双传输及 OAuth 2.1，支持节点私有或全群共享。
-- **三平台统一 CLI**：macOS、Linux、Windows 提供一致的 `daemon`、`install`、`uninstall`、`service`、`update` 体验（Linux/macOS 支持 `--system`，三平台统一支持 `--channel stable|prerelease`、`--source`）。
+- **三大主流协议与可视化定价**：原生支持 **OpenAI Responses**（启用 `strict: true` 严格工具 schema）、**OpenAI Chat Completions** 与 **Anthropic Messages**（支持 `5m`/`1h` 提示词缓存 TTL、三断点滑动缓存与 `cache_write_1h` 独立计费）；在线对接 [`models.dev`](https://models.dev/) 供应商预设与定价、一键拉取远端模型列表、可视化价格表编辑与整数纳美元精确计费。
+- **完整 MCP 与 OAuth 2.1**：支持 `stdio`（带 Unix 崩溃生命线 / Windows `JobObject` 进程树托管）与 `streamable-http` 双传输及 OAuth 2.1，支持节点私有或全群共享。
+- **三平台统一 CLI**：macOS、Linux、Windows 提供一致的 `exec`、`webui`、`daemon`、`install`、`uninstall`、`service`、`update` 体验（Linux/macOS 支持 `--system`，三平台统一支持 `--channel stable|prerelease`、`--source`）。
 
 ### 架构与文档
 

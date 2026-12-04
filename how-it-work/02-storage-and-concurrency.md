@@ -13,7 +13,7 @@
 主进程启动后，干活的核心其实只有两条线：
 
 - **网络与调度线**：Tokio 单线程异步运行时（`Builder::new_current_thread()`），接 HTTP、推 SSE、连大模型、做异步 I/O。
-- **独占记账线**：一条名叫 `sqlite` 的专用操作系统线程，手里攥着**全进程唯一一条 SQLite 连接**打开当前工作目录的 `mygo.sqlite3`（Unix 下文件权限 `0600`）。外部所有读写都要排进一条容量 **64** 的 `mpsc` 通道（`Db`），由这一个人串行接单。开库时按 `PRAGMA user_version`（当前为 **`3`**）自动运行内嵌于 [src/store.rs](../src/store.rs) 的幂等向前迁移（如 [migrations/0002_call_observability.sql](../migrations/0002_call_observability.sql) 为 `llm_calls` 补齐遥测列，[migrations/0003_peer_revocations.sql](../migrations/0003_peer_revocations.sql) 新增集群撤权表 `cluster_peer_states`），老库升级免删库重建。
+- **独占记账线**：一条名叫 `sqlite` 的专用操作系统线程，手里攥着**全进程唯一一条 SQLite 连接**打开当前工作目录的 `mygo.sqlite3`（Unix 下文件权限 `0600`）。外部所有读写都要排进一条容量 **64** 的 `mpsc` 通道（`Db`），由这一个人串行接单。开库时按 `PRAGMA user_version`（当前为 **`4`**）自动运行内嵌于 [src/store.rs](../src/store.rs) 的幂等向前迁移（[migrations/0002_call_observability.sql](../migrations/0002_call_observability.sql) 补齐 `llm_calls` 遥测列，[migrations/0003_peer_revocations.sql](../migrations/0003_peer_revocations.sql) 新增集群撤权表 `cluster_peer_states`，[migrations/0004_anthropic_cache_ttl.sql](../migrations/0004_anthropic_cache_ttl.sql) 增加 Anthropic 1h 缓存 TTL 与 1h 计费列），老库升级免删库重建。
 
 连接参数故意开了 `PRAGMA journal_mode=WAL`，却又锁死 `PRAGMA locking_mode=EXCLUSIVE`——压根**不搞多读单写连接池**。好处非常实在：
 1. **消灭并发读写锁撕裂**：查改库和内存状态表（`active`、`tasks`、`mcp`、`wake_sequences`）同在一条线程上按序完成，绝不会出现“库里写完了但内存还没记上”的窗口；
@@ -66,9 +66,19 @@
 
 1. **三选一分页与两类游标**：`limit` 统一为 `1..=200`（默认 50）。只有 `/sessions/{sid}/history`（`itm_...`）和 `/sessions/{sid}/context`（`active_context` 从 1 递增的整型 `position`）完整支持 `after`、`before`、`tail=true` 三种互斥游标；其余列表接口仅支持 `after`。
 2. **先拍主键快照、再校验 `X-History-View`**：`JsonRows` 在开读瞬间调 `history_snapshot` 或 `context_snapshot`，先把这页命中的最多 200 条主键清单连同 **`X-History-View`**（`<instance_id>:<view_rev>`）抓在手里。单分支会话走 `has_inactive_branch` 零开销快路径；存在并行分支时则只过滤保留当前活跃分支与未入枝的排队/撤回项。调用方传回 `?view=<token>` 时，只要服务重启、切换分支或乱序同步推进了视图号，就直接返 **`409 Conflict`** 催前端整页重拉，防死混页。
-3. **分瓢接力释放库锁**：拿到主键清单后，每次捞取最多 **256 行 / 64 KiB**（单条本身超 64 KiB 也完整放行）就立刻松开 SQLite 窗口，通过 `async_stream` 边吐结果边排下一瓢（顺手从 UUIDv7 主键高 48 位零开销解码出 `created_at` 并附带 `origin_node_id`，无需多存时间列）。喂模型时，`media::wire::model_input` 也同样在翻页前复核 `active_head == pinned_head`，再由 `AttachmentBlob::chunks` 用 `blob_open` 每批最多读 4 帧 × 192 KiB 实时编码 Base64 往外流，不在库里存冗余 Base64，也不在内存憋大缓冲区。
+3. **分瓢接力释放库锁与增量 `WireMemo` / 重试体复用**：拿到主键清单后，每次捞取最多 **256 行 / 64 KiB**（单条本身超 64 KiB 也完整放行）就立刻松开 SQLite 窗口，通过 `async_stream` 边吐结果边排下一瓢（顺手从 UUIDv7 主键高 48 位零开销解码出 `created_at` 并附带 `origin_node_id`，无需多存时间列）。喂模型时（[src/media/wire.rs](../src/media/wire.rs)）：
+   - **增量 `WireMemo`（纯文本长循环零重复编码）**：多步工具循环里前 98% 的历史其实纹丝不动。`WireMemo` 按 `(sid, protocol, provider_id, model_key)` 维护一个严格有界的内存 LRU（上限 **64 个会话 / 16 MiB 总量 / 单会话 2 MiB**），把已编好的“未贴 `cache_control` 的纯前缀字节”和 `Messages` 状态机快照记下来。下一轮只核对 `active_context` 在缓存终点处的 `node_id` 没变，就只向 SQLite 查新增的末尾几行，再把 Anthropic 的 1–2 处 `cache_control` 断点按偏移精确拼接进去，输出与冷编码**逐字节一致**；一旦切分支、出现大媒体附件或单会话超 2 MiB，就自动回退到原有的 `async_stream` 分页流式路径（`AttachmentBlob::chunks` 每批最多读 4 帧 × 192 KiB 现读现编 Base64），绝不在内存里憋大缓冲区。
+   - **重试体零查库复用**：非流式请求体还会以 `Bytes` 挂在当前 `step` 的 `CachedBody` 上（按上下文终点、分支头、模型、推理档位和缓存 TTL 校验键）；遇瞬时错误退避重试时直接 `Bytes::clone()` 原样重发，省去再次查库与序列化。
 
-> **能力边界**：它省下的是本机**峰值内存**和**占锁时长**；最终喂给上游模型的总上下文字符和字节数并不会变少。
+> **能力边界**：分块流式和增量缓存省下的是本机**峰值内存**、**占锁时长**与**重复序列化 CPU**；最终喂给上游模型的总上下文字符和字节数并不会变少。
+
+---
+
+## 常驻进程的 RSS 内存卫生（[src/heap.rs](../src/heap.rs) + [src/catalog/discovery.rs](../src/catalog/discovery.rs)）
+
+守护进程常驻跑几天几周，最怕“干完一票大活，活释放了，进程常驻内存（RSS）却死活降不回去”：
+- **`models.dev` 一次性解析线程**：拉取并反序列化约 6.5 MiB 的 `models.dev` 完整目录 JSON 时，不再占用可复用的 Tokio 阻塞池线程，而是拉一条短命的专用线程 `models-catalog` 解完即扔，线程退出前调一次 `heap::trim()`——在 Linux glibc 上直接调用 `malloc_trim(0)`，连同独立线程 arena 一起把空闲页还给操作系统；
+- **macOS 零依赖 `Direct` 全局分配器**：macOS 系统 malloc 会把 `>= 32 KiB` 到几兆的块归进“medium zone”，释放后仍算在进程 RSS 里。在 `#[cfg(target_os = "macos")]` 下，[src/heap.rs](../src/heap.rs) 直接用极薄的 `extern "C"` 绑定 `mmap`/`munmap`/`sysconf`（不引入任何第三方 crate）注册为 `#[global_allocator]`：凡是 `>= 32 KiB` 且对齐不超过系统页大小的块直接走 `mmap`、`dealloc` 时当场 `munmap` 还给内核，小块仍原样交给 `std::alloc::System`。
 
 ---
 

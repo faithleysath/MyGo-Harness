@@ -80,18 +80,20 @@ MyGo Harness 死守一条**最小完备原语原则**：外层只递给模型 `c
 - **显式可选的重定向开关**：`followRedirects` 默认 `false`（防止静默跳转触发内网 SSRF 或带错凭据）。设为 `true` 时手工跟随最多 **10 跳** `301`/`302`/`303`/`307`/`308` HTTP(S) 重定向（不支持与流式上传请求体同时使用）；一旦**跨 origin 跳转立刻剥离 `authorization`、`proxy-authorization` 与 `cookie` 请求头**，遇到 `303` 或 `POST` 跳转 `301`/`302` 自动降成 `GET` 并清空请求体与 `content-type`/`content-length`。
 - 返回 `{ status, ok, headers, body, text(), json() }`：`ok` 遵循 Fetch 惯例（`200 <= status < 300`）；`headers` 为普通小写键值对象，同时在不可枚举原型上挂有大小写不敏感的 `headers.get(name)`（多值逗号拼接，且不污染 `Object.keys` / `for..in` / `JSON.stringify`）；缓冲模式下 `body` 是 `Uint8Array`（最多 8 MiB），并在响应对象本身提供同步 `res.text()` 和 `res.json()`；传 `stream: true` 则一拿到响应头就立刻返回，让脚本自己拿 `res.body` 边拉边解码或直接流式转存到任意节点的 `fs.write`。
 
-### 4. 受管命令与进程笼 `node.proc.exec`（`process.rs` & `windows.rs`）
+### 4. 受管命令与进程笼 `node.proc.exec`（`process.rs`、`lifeline.rs` & `windows.rs`）
 
 `node.proc.exec(program, args, { cwd, env, stdin, timeoutMs })` 在目标节点直接拉起可执行文件（默认 `cwd` 解析到目标节点服务用户的 `HOME` 目录，传入相对路径与 `~`/`~/` 同样展开到 `HOME`，**不经过 Shell**；Windows 节点上 `.bat`/`.cmd` 需显式经 `cmd.exe` 调用；若因找不到程序触发 `program_not_found` 且 `program` 字符串里带着空白或 Shell 元字符如 `|`、`&`、`;`、`>`、`<`、`$`、`` ` ``，报错会主动附带“不经 Shell，请拆参数数组或显式调 `sh`/`bash`/`cmd.exe`”的提示）。
 
+在环境变量上，Unix 与 Windows 统一做了**非交互净化**：自动剥离守护进程内部标记（`MYGO_DAEMON_CHILD`、`MYGO_SERVICE_CHILD`、`MYGO_LAUNCHER_RESTART`），并默认注入 `GIT_TERMINAL_PROMPT=0`、`GCM_INTERACTIVE=Never`、`SSH_ASKPASS_REQUIRE=never`（避免无 TTY 的 `git`/`ssh` 命令死等密码弹窗；显式传入 `opts.env` 仍可按需覆盖）。
+
 返回值格式为 `{ exit_code, signal, timed_out, stdout, stderr, truncated }`，其中 `stdout` 与 `stderr` 各自最多保留 **1 MiB**，并采用**保留首尾各一段的截断策略**：前 **256 KiB** 头加上最新 **768 KiB** 尾（严格按 UTF-8 字符边界切分，中间拼 `\n... [truncated N bytes] ...\n` 并置 `truncated: true`）——既不丢编译开头的环境与配置，也不丢结尾报错的完整调用栈。
 
-但外部命令最危险的是**拉起一串孙子进程**：要是脚本超时或被取消时只杀最外层领头进程，孙子进程还会留在后台野跑，甚至死死攥着输出管道写端不放，把等待管道关闭的代码活活拖死。所以 MyGo Harness 在两个平台上分别搭了一座**关住整棵进程树的笼子**：
+但外部命令最危险的是**拉起一串孙子进程**，以及**守护进程自己被 `SIGKILL`/OOM 突然打死后没人收尸**：要是脚本超时或被取消时只杀最外层领头进程，孙子进程还会留在后台野跑；要是主进程自己崩了，常规退出清理根本来不及跑。所以 MyGo Harness 在两个平台上分别搭了一座**连崩溃都能自毁清场的进程笼**：
 
-| 平台 | 建笼子方式 | 防逃逸与退场机制 |
+| 平台 | 建笼子方式 | 防逃逸、崩溃自毁与退场机制 |
 | :--- | :--- | :--- |
-| **Unix**<br>（`process.rs`） | 在 `spawn_blocking` 里事先订好 `SIGCHLD`，以 `process_group(0)` 启动进程，让子进程成为新进程组组长（`pgid = pid`）。 | 用 `waitid(WaitId::Pid(pid), EXITED \| NOWAIT \| NOHANG)` 监听退出——**`NOWAIT` 故意保留僵尸领头进程占住 PID 坑位**，防止操作系统把同一个 PID 重新分给别人；收网时（`reap_group`）先用 `kill_process_group(pgid, SIGKILL)` 把整组子孙连根拔掉，最后才 `child.wait()` 回收坑位。 |
-| **Windows**<br>（`windows.rs`） | 创建带 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 `JobObject`，按 MSVC CRT 规则转义命令行，按 Windows 大小写无关语义合并环境变量，建唯一命名管道（输入非阻塞、输出异步）。 | 调用 `CreateProcessW` 时通过 `STARTUPINFOEXW` 扩展属性列表，在进程诞生的**同一瞬间**把 `PROC_THREAD_ATTRIBUTE_JOB_LIST` 焊死在作业上，并用 `HANDLE_LIST` 白名单锁死仅继承 `[stdin, stdout, stderr]` 三个句柄，孙子进程毫无机会逃出笼子；通过 Windows 线程池等待通知退出，退场时先 `TerminateJobObject` 再轮询 `ActiveProcesses == 0`。 |
+| **Unix**<br>（`process.rs` + `lifeline.rs`） | 全进程共用一根带 `O_CLOEXEC` 的 POSIX 管道作为“生命线”（写端只握在守护进程手里）。起命令前先以 `process_group(0)` 起一个清空环境的 `/bin/sh` 看门进程把读端接在 `stdin`，再把真正命令放进看门进程所在的进程组（若在无 `/bin/sh` 的 distroless 容器里，则自动降级回 `process_group(0)`）；MCP `stdio` 子进程也复用同一条生命线。 | 正常监听真实子进程 `child_pid` 的 `waitid(EXITED \| NOWAIT \| NOHANG)`，退场时 `reap_group` 调 `kill_process_group(pgid, SIGKILL)` 一次性连同子孙与看门进程清场，并在阻塞线程里把两者一起 `wait()` 回收不留僵尸；万一守护进程被 `SIGKILL`/OOM 打死，内核自动关掉生命线写端，看门进程读到 EOF 当场执行 `kill -s KILL 0` 带着整组同归于尽。 |
+| **Windows**<br>（`windows.rs`） | 创建带 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 `JobObject`，按 MSVC CRT 规则转义命令行，按 Windows 大小写无关语义合并环境变量（优先级：`opts.env` > 非交互默认值 > 剥离内部标记后的继承环境），建唯一命名管道（输入非阻塞、输出异步）。 | 调用 `CreateProcessW` 时通过 `STARTUPINFOEXW` 扩展属性列表，在进程诞生的**同一瞬间**把 `PROC_THREAD_ATTRIBUTE_JOB_LIST` 焊死在作业上，并用 `HANDLE_LIST` 白名单锁死仅继承 `[stdin, stdout, stderr]` 三个句柄，孙子进程毫无机会逃出笼子；进程崩掉内核关闭 Job 句柄同样整组自动销毁，正常退场先 `TerminateJobObject` 再轮询 `ActiveProcesses == 0`。 |
 
 无论是正常退出、`timeoutMs` 到点（杀光整组后仍返回 **`timed_out: true`** 连同按首尾策略收到的输出，不丢弃现场），还是任务被强行取消：
 - `io::drain` 从主进程退出起最多给 **250 毫秒**管道排空宽限期，超时还没关就果断截断并标 `truncated = true`；

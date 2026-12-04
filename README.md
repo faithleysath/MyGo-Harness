@@ -34,9 +34,11 @@ curl -fsSL https://mygo.isok.dev/install.sh | sh
 Once installed, manage everything directly with `mygo` (no need to re-run the install script):
 
 ```sh
-mygo service status   # view WebUI address and one-time Bearer token
-mygo update           # verify BLAKE3SUMS and self-update in place
-mygo uninstall        # remove the service and executable
+mygo exec "summarize ./README.md"  # run a prompt from your terminal (--json, -s <sid>, --timeout)
+mygo webui                         # open WebUI and sign in automatically
+mygo service status                # view WebUI address and one-time Bearer token
+mygo update                        # verify BLAKE3SUMS and self-update in place
+mygo uninstall                     # remove the service and executable
 ```
 
 On **Windows**, download `mygo-x86_64-pc-windows-msvc.exe` from [GitHub Releases](https://github.com/faithleysath/MyGo-Harness/releases) and double-click it—the built-in tray launcher installs `mygo.exe` to your user directory, adds `PATH`, starts the background service, and opens the WebUI signed in automatically.
@@ -53,9 +55,9 @@ mygo daemon --foreground  # foreground mode, logs to stderr
 - **Single Binary & Tiny Footprint**: Pure Rust (`1.100.0`, edition 2024) with a ~65 KB gzipped Preact WebUI, interactive Scalar OpenAPI docs, and an append-only SQLite ledger with batched single-writer commits and branching context DAGs.
 - **Minimal 2-Tool `codemode` Sandbox**: Exposes only `codemode` and `codemode_wait` to the model. Inside QuickJS (`rquickjs`), scripts compose `fs`, `http`, `proc.exec`, `mcp`, and `mygo.request` across nodes—including direct cross-node streaming—and return only distilled results.
 - **Zero-Config Private P2P Cluster**: Peer nodes join via invite codes over `iroh` QUIC (`mygo/{cluster,exec,cap,join}/1`), converge conflict-free with semilattice CRDTs, and separate control from execution without a master node or quorum.
-- **Multi-Protocol Models & Visual Pricing**: Native **OpenAI Responses**, **OpenAI Chat Completions**, and **Anthropic Messages** support; online provider presets and pricing via [`models.dev`](https://models.dev/), one-click remote `/models` discovery, visual PriceBook editing, and exact integer nano-USD billing.
-- **MCP & OAuth 2.1**: Supports both `stdio` and `streamable-http` MCP servers with OAuth 2.1, scoped per-node or shared across the cluster.
-- **Unified Cross-Platform CLI**: Consistent `daemon`, `install`, `uninstall`, `service`, and `update` commands across macOS, Linux, and Windows (`--system` on Linux/macOS, `--channel stable|prerelease`, `--source`).
+- **Multi-Protocol Models & Visual Pricing**: Native **OpenAI Responses** (with `strict: true` tool schemas), **OpenAI Chat Completions**, and **Anthropic Messages** (with 5m/1h prompt cache TTLs, 3-breakpoint sliding cache, and `cache_write_1h` billing); online provider presets and pricing via [`models.dev`](https://models.dev/), one-click remote `/models` discovery, visual PriceBook editing, and exact integer nano-USD billing.
+- **MCP & OAuth 2.1**: Supports both `stdio` (guarded by a POSIX pipe crash lifeline / Windows `JobObject`) and `streamable-http` MCP servers with OAuth 2.1, scoped per-node or shared across the cluster.
+- **Unified Cross-Platform CLI**: Consistent `exec`, `webui`, `daemon`, `install`, `uninstall`, `service`, and `update` commands across macOS, Linux, and Windows (`--system` on Linux/macOS, `--channel stable|prerelease`, `--source`).
 
 ### Architecture & Documentation
 
