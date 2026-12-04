@@ -59,7 +59,7 @@ MyGo Harness 的同步模型建立在**半格律（Semilattice）CRDT** 上。�
 
 - **五张因果表**：聊天正文与分支生命周期由 `items`、`context_nodes`、`turn_settled`、`invalidated_warnings` 和 **`pruned_context_nodes`**（冲突分支剪除墓碑）组成，每行带来源标签 `(origin_node_id, origin_seq)`，本机靠 `sync_vectors(scope = "session:<sid>")` 记住见过对方第几号；任何正文变更（含撤回、工具回执、`codemode_event`、剪枝、回合结账与远端合流）都会顺手推进本机 `sessions.sync_rev`，让 `CatalogSync` 天然成为全群变更公告板。
 - **全自动变更驱动同步、有界热集与无副作用按需读**：系统不再暴露手动 `/watch` 概念。普通写入、开跑、Fork 或剪枝会话自动进入本机内部有界热工作集 **`sync_hot_sessions`**（上限 **64 个**，按最近活跃时间自动降冷，正在运行、有待处理输入、有后台任务或开着 SSE 的会话豁免；降冷只停后台自动跟进、绝不删本地历史）。纯 `GET` 读接口（查详情/历史/消息/上下文/诊断/任务）遇到冷会话且存在在线同伴时，只走 `sync_session_on_demand` 做一次性按需拉齐、**永不写入热集**；浏览器开着 SSE 期间靠 `Hub` 内存活跃订阅实时跟进 `NotifyDirty`，关页即释放。
-- **零二次转义直传与统一 2 MiB 分块（`read_session_delta`）**：导出第一阶段优先借 `octet_length` 核算体积并批量补全内联行；正文不超过 **`MAX_INLINE_ITEM_PAYLOAD_BYTES`（1,000,000 字节）** 时，原始 UTF-8 JSON 字节直接紧贴拼入帧二进制体（`inline_payload_len` 定界，免去外层 JSON 二次字符串转义拷贝）；超长正文则只发摘要（长度 + BLAKE3 哈希），收方落库前专门用 `GetItemPayloadChunk` 按 **2 MiB（`RPC_BODY_MAX`）** 并发分块补齐（上限 `MAX_ITEM_PAYLOAD_BYTES = 32 MiB`，发送方走 SQLite `blob_open` 按偏移直读，避免整列拷贝进内存）并验哈希。
+- **`postcard` 二进制帧头、零二次转义直传与统一 2 MiB 分块（`read_session_delta`）**：`mygo/cluster/1` 同步通道的 `RpcReq`/`RpcResp` 帧头全部采用紧凑二进制 `postcard` 编码（并把握手校验升级到 `CLUSTER_WIRE_VERSION = 3`，严拒尾部冗余字节；握手 `AuthMsg` 与携带动态 JSON 的 `cap`/`exec` 控制面仍保持 JSON）。导出第一阶段优先借 `octet_length` 核算体积并批量补全内联行；正文不超过 **`MAX_INLINE_ITEM_PAYLOAD_BYTES`（1,000,000 字节）** 时，原始 UTF-8 JSON 字节直接紧贴拼入帧二进制体（`inline_payload_len` 定界，免去外层字符串转义拷贝）；超长正文则只发摘要（长度 + BLAKE3 哈希），收方落库前专门用 `GetItemPayloadChunk` 按 **2 MiB（`RPC_BODY_MAX`）** 并发分块补齐（上限 `MAX_ITEM_PAYLOAD_BYTES = 32 MiB`，发送方走 SQLite `blob_open` 按偏移直读，避免整列拷贝进内存）并验哈希。
 - **定点去重与乱序对齐（`apply_session_delta`）**：全量落库使用明确主键/唯一约束的 `ON CONFLICT(...) DO NOTHING`，绝不用笼统的 `INSERT OR IGNORE` 吞掉异常；幂等键对账与剪枝会话叶节点维护统一下沉到批尾成批处理（常规无新剪枝时对剪枝会话走增量叶节点快路径，回退查最深叶时走 `session_leaves_by_depth` 索引，并由 `ensure_active_head_not_pruned` 过滤已剪枝节点及后代）；顺序追加页在满足 `max(id)` 快速证明时跳过全量 `prev_max_visible` 扫描，直接刷新 `pending_inputs`、`unattached_items` 与 `active_context`。一旦发现分支切走或乱序补进了老消息（`out_of_order_view`），立刻推进视图版本号 `view_rev`（并由 `abort_active_session_worker` 拦停旧本地 Worker，**保留在线 SSE 通道继续投递 `session.reset` 而不致聋**），保证前端绝不混页。
 
 ### 3. 全节点同步 vs 按需同步速查（[schema.sql](../schema.sql) 全部 24 张表）
@@ -74,7 +74,7 @@ MyGo Harness 的同步模型建立在**半格律（Semilattice）CRDT** 上。�
 
 **工程防护边界**：
 - **入站队列、定向重试与变更驱动反熵**：4 个固定入站工人配 `InboundState` 有界队列（`MAX_INBOUND_QUEUE = 4096`），由 `pop_inbound_work` 防止单个慢 peer 堵死他人；`NotifyDirty` 推送失败按 `(membership_gen, peer)` 定向补发，不牵连其他正常同伴；每 **30 秒**后台反熵只跑 1 次 `CatalogSync`，仅对被标脏的 `sync_hot_sessions` 与发生变动的在看 SSE 会话按 `SESSION_SYNC_WINDOW = 6` 并发拉取（0 变动时发 **0 次** `SessionSync`）；
-- **并发与帧预算**：按 `peer` 和 `(sid, peer)` 加细粒度锁，`buffer_unordered(4)` 并发拉取；单条 RPC 封顶 2 MiB 请求头 / 12 MiB 响应头 / 2 MiB 体、全局 **32 MiB** 帧字节预算，超过 **64 KiB** 的 JSON 编解码自动卸去阻塞线程池；
+- **并发与帧预算**：按 `peer` 和 `(sid, peer)` 加细粒度锁，`buffer_unordered(4)` 并发拉取；单条 RPC 封顶 2 MiB 请求头 / 12 MiB 响应头 / 2 MiB 体、全局 **32 MiB** 帧字节预算，超过 **64 KiB** 的编码与 **256 KiB** 的解码自动卸去阻塞线程池；
 - **尽力同步 vs 严格同步**：常规写入口与探测先走不阻塞失联节点的 **`sync_session_best_effort`**；一旦发现某在线邻居记录领先于本机，再调 **`sync_session_strict`** 把对方进度精确追齐。
 
 ### 4. 离线并发之后，怎么自然合拢？
