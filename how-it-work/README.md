@@ -64,7 +64,7 @@ flowchart TB
 | 第 6 篇 | [外部工具扩展：MCP 协议、双传输与 OAuth 2.1](06-mcp-and-oauth.md) | 脚本怎么连外部工具，怎么防泄密、防 SSRF、并发和跨节点刷新不丢令牌 | 按会话懒连接池、标准 `initialize` 握手与按通知能力缓存、Stdio 两槽预占、`BinaryData` 打包、结构化错误脱敏与未知结果语义、诊断体检、OAuth 2.1 全链路（含受 SSRF 保护的 RFC 7009 撤销）、`EpochLwwAction` 纪元时间戳、`shared` 开关与跨节点刷新协调 |
 | 第 7 篇 | [实时流、HTTP API、内置文档与 WebUI](07-realtime-api-and-webui.md) | 打字机实时流怎么不错不漏、前端怎么同步状态、接口怎么暴露 | 统一 `Hub` 单通道预组帧 SSE（共享 `Bytes`、容量 256）与取消安全 `lag_recovery`、`ALPN mygo/exec/1` 按会话共享跨节点中继、47 路径 / 66 操作接口全景（含 `GET /calls?ids=...` 批量查与 `GET/DELETE /attachments`）、三条路由面、Scalar 文档、编译期 ETag 内嵌 Preact WebUI（`appStore.ts` + 拆分页签 + 引用计数媒体缓存） |
 | 第 8 篇 | [私有集群：无冲突同步与 1-hop 直连协作](08-cluster-sync-and-execution.md) | 多台设备组群后，数据怎么自动合流不打架，直连网内怎么防撞车、断网孤岛又如何自由运行 | 单机按需绑定 QUIC、`mygo/join/1` 入群与握手 `wire_version` 防呆、`leave` 退群与全群撤权（`cluster_peer_states`）、PEX 单事务采样与地址变更监听、半格律 CRDT（HLC LWW + 因果向量 + `CatalogSync` 变更驱动与有界热集 `sync_hot_sessions` + 原始体直传与 2 MiB 分块）、三档 24 张表、直接 Fork 与分支剪除、1-hop 直连白板占有、并发 `CheckOccupancy` 门口探测 |
-| 第 9 篇 | [部署运维与瘦身发布](09-deployment-testing-and-tooling.md) | 怎么跨平台安装、终端直跑、自更新、托管服务与自动发版 | 启动握手管道、Token 保密、`mygo exec` 薄 CLI 客户端、三平台 CLI 与 `mygo update`（`BLAKE3SUMS`）、Windows 一体化托盘启动器、`install.sh`、GitHub Actions 多平台 UPX/DMG 瘦身发布 |
+| 第 9 篇 | [部署运维与瘦身发布](09-deployment-testing-and-tooling.md) | 怎么跨平台安装、终端直跑、自更新、托管服务与自动发版 | 启动握手管道、Token 保密、`mygo exec` 薄 CLI 客户端、三平台 CLI 与 `mygo update`（`BLAKE3SUMS`）、Windows 一体化托盘启动器、`install.sh`、GitHub Actions 多平台原生压缩包发布（`.tar.gz`/`.zip`/`.dmg`）与按需压测 |
 
 ---
 

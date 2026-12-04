@@ -15,7 +15,7 @@
 
 1. **手写轻量核心协议与工具层（`7eaccb9`）**：移除 `rmcp`、`oauth2`、`clap`、`bigdecimal`、`chrono-tz`、`regex-lite`、`process-wrap`、`async-trait`、`sse-stream` 等 12 个重依赖，改为自研精简 MCP 客户端、受 SSRF 保护的 OAuth 2.1 客户端、统一 `CliArgs` 参数解析、纯整数 UTC 计费与原生进程笼。
 2. **链接平台 SQLite（`fbba290`）**：放弃 `rusqlite/bundled`（省去整份内嵌 C 源码编译与约 1 MiB 体积），macOS/Linux 链接系统 `libsqlite3`，Windows 经 `build.rs` 链接系统 `winsqlite3`（x86 切 C ABI 变体）。
-3. **静态内嵌 `openapi.json` + CDN-SRI Scalar（`967df9b`、`7eaccb9`）**：彻底移除 `utoipa` / `utoipa-axum`，将去缩进的 `src/openapi.json`（约 124 KiB）经 `include_bytes!` 直接静态内嵌，且**不盲目返回 pre-gzip**（`codemode` 的 `n.mygo.request('/openapi.json')` 进程内直调与裸 `curl` 均不自动解压 gzip；而发版 DMG/UPX 本身已将其压至约 22 KiB）；`/docs` 页通过 SRI 哈希从 jsDelivr/npmmirror 加载 Scalar，绝不把数 MB 文档前端焊进二进制。
+3. **静态内嵌 `openapi.json` + CDN-SRI Scalar（`967df9b`、`7eaccb9`）**：彻底移除 `utoipa` / `utoipa-axum`，将去缩进的 `src/openapi.json`（约 124 KiB）经 `include_bytes!` 直接静态内嵌，且**不盲目返回 pre-gzip**（`codemode` 的 `n.mygo.request('/openapi.json')` 进程内直调与裸 `curl` 均不自动解压 gzip；而发版压缩包 `.dmg`/`.tar.gz`/`.zip` 本身已将其压至约 22–28 KiB）；`/docs` 页通过 SRI 哈希从 jsDelivr/npmmirror 加载 Scalar，绝不把数 MB 文档前端焊进二进制。
 4. **零依赖 RSS 卫生（`src/heap.rs`）与单依赖内嵌 WebUI（`web/`）**：不引入 `jemalloc`/`mimalloc`，仅用 152 行 `Direct` 分配器在 macOS 把 `>= 32 KiB` 分配直走 `mmap`/`munmap`（绕开 Apple medium zone 滞留 RSS）、Linux glibc 辅以 `malloc_trim(0)`；WebUI 运行时**仅依赖 `preact@11`**，自研零依赖 `appStore.ts`、线性扫描 JSX Markdown（无 `dangerouslySetInnerHTML`）与引用计数 `mediaCache`，编译期预 gzip + FNV-1a ETag 内嵌且不把 `src/webui/` 纳入 Git 污染仓库。
 
 ## 放弃的方案与原因

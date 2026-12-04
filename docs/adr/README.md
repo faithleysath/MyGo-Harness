@@ -47,7 +47,7 @@
 | 编号 | 决策 | 状态 | 一句话取舍 |
 | :--- | :--- | :--- | :--- |
 | [0015](0015-lean-dependencies-hand-rolled-protocols-and-static-contracts.md) | 克制依赖哲学：手写轻量协议、链接平台 SQLite、静态契约与零膨胀内存/前端 | Accepted | 连砍 `utoipa`/`rmcp`/`oauth2`/`clap`/`bigdecimal`/`bundled SQLite` 等重依赖，自研 152 行 `heap.rs` 与单依赖 Preact WebUI |
-| [0016](0016-slim-release-toolchain-and-compiler-optimization-boundaries.md) | 瘦身发版与编译边界：单 TLS、去 `portmapper`、局部 `-O3` 与 Nightly `build-std` | Accepted | 统一 `rustls-ring`、仅 6 热点 crate 开 `-O3`、发版用 Nightly `build-std`，明确拒绝 PGO、Order-File 与 macOS UPX（成品 6.32 MiB） |
+| [0016](0016-slim-release-toolchain-and-compiler-optimization-boundaries.md) | 瘦身发版与编译边界：单 TLS、去 `portmapper`、局部 `-O3` 与 Nightly `build-std` | Accepted | 统一 `rustls-ring`、仅 6 热点 crate 开 `-O3`、发版用 Nightly `build-std` + 压缩包分发，全平台拒绝 UPX、PGO 与 Order-File |
 
 ## 编写与维护约定
 

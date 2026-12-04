@@ -41,7 +41,7 @@ mygo update                        # verify BLAKE3SUMS and self-update in place
 mygo uninstall                     # remove the service and executable
 ```
 
-On **Windows**, download `mygo-x86_64-pc-windows-msvc.exe` from [GitHub Releases](https://github.com/faithleysath/MyGo-Harness/releases) and double-click it—the built-in tray launcher installs `mygo.exe` to your user directory, adds `PATH`, starts the background service, and opens the WebUI signed in automatically.
+On **Windows**, download `mygo-x86_64-pc-windows-msvc.zip` (or `aarch64`) from [GitHub Releases](https://github.com/faithleysath/MyGo-Harness/releases), extract it, and double-click `mygo.exe`—the built-in tray launcher installs `mygo.exe` to your user directory, adds `PATH`, starts the background service, and opens the WebUI signed in automatically.
 
 Or try it locally without installing a service (default `127.0.0.1:26946`, OpenAPI at `/docs`):
 

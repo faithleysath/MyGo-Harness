@@ -41,7 +41,7 @@ mygo update                        # 自动校验 BLAKE3SUMS 并原地更新
 mygo uninstall                     # 一并卸载后台服务与可执行文件
 ```
 
-在 **Windows** 上，从 [GitHub Releases](https://github.com/faithleysath/MyGo-Harness/releases) 下载 `mygo-x86_64-pc-windows-msvc.exe` 并直接双击——内置托盘启动器会自动完成用户级安装、写入 `PATH`、启动后台服务并免密打开 WebUI。
+在 **Windows** 上，从 [GitHub Releases](https://github.com/faithleysath/MyGo-Harness/releases) 下载 `mygo-x86_64-pc-windows-msvc.zip`（或 `aarch64`），解压后直接双击 `mygo.exe`——内置托盘启动器会自动完成用户级安装、写入 `PATH`、启动后台服务并免密打开 WebUI。
 
 也可以不装服务直接临时试跑（默认监听 `127.0.0.1:26946`，交互式接口文档位于 `/docs`）：
 
