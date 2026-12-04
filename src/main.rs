@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 mod agent;
 mod api;
 mod calls;
@@ -519,6 +521,7 @@ fn cli_error(err: io::Error) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let command = parse();
     #[cfg(windows)]
     if !matches!(command, Ok(Cli::Launcher)) {
@@ -644,23 +647,13 @@ async fn serve(
         |n| n.get(),
     );
     let app = {
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        let tls = {
-            let mut builder = native_tls::TlsConnector::builder();
-            // Match the ALPN list of the enabled reqwest HTTP/1.1 features.
-            builder.request_alpns(&["http/1.1"]);
-            builder.build()?
-        };
         let make_client = || {
-            let builder = reqwest::Client::builder()
+            reqwest::Client::builder()
                 // Each retry gets its own llm_calls row in the worker loop.
                 .retry(reqwest::retry::never())
                 .connect_timeout(Duration::from_secs(30))
-                .redirect(reqwest::redirect::Policy::none());
-            // Share the system trust store while building separate connection pools.
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
-            let builder = builder.tls_backend_preconfigured(tls.clone());
-            builder.build()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
         };
         let streams = events::Hub::new()?;
         let signal = Arc::new(cluster::ClusterSignal::new());

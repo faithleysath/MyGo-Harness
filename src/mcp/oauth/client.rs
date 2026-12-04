@@ -284,29 +284,13 @@ struct ResponseData {
     body: Vec<u8>,
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn shared_oauth_tls() -> std::result::Result<native_tls::TlsConnector, String> {
-    static TLS: std::sync::OnceLock<std::result::Result<native_tls::TlsConnector, String>> =
-        std::sync::OnceLock::new();
-    TLS.get_or_init(|| {
-        let mut tls = native_tls::TlsConnector::builder();
-        tls.request_alpns(&["http/1.1"]);
-        tls.build()
-            .map_err(|e| format!("OAuth TLS initialization failed: {e}"))
-    })
-    .clone()
-}
-
 impl OAuthHttp {
     pub(super) fn new(base_url: &Url) -> std::result::Result<Self, String> {
         let resolver = Arc::new(MetadataResolver::new(base_url));
-        let builder = Client::builder()
+        let http = Client::builder()
             .timeout(HTTP_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(resolver.clone());
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        let builder = builder.tls_backend_preconfigured(shared_oauth_tls()?);
-        let http = builder
+            .dns_resolver(resolver.clone())
             .build()
             .map_err(|e| format!("OAuth HTTP client initialization failed: {e}"))?;
         Ok(Self { http, resolver })

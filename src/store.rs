@@ -331,7 +331,7 @@ impl Db {
         let has_octet_length = conn
             .query_row("SELECT octet_length('')", [], |r| r.get::<_, i64>(0))
             .is_ok();
-        conn.execute_batch("PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")?;
+        conn.execute_batch("PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
         let tx = conn.transaction()?;
         let initialized: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*')",
@@ -699,7 +699,7 @@ impl Store {
     }
 
     // Explicit SQLite transaction variant of `tx_silent` so multi-statement inbound sync commits
-    // in a single fsync while keeping staged sync signals suppressed.
+    // atomically in one WAL transaction while keeping staged sync signals suppressed.
     pub fn transaction_silent<T>(
         &mut self,
         f: impl FnOnce(&mut DbTx<'_>) -> Result<T>,

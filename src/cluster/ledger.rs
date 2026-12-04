@@ -308,10 +308,6 @@ pub struct ProviderWire {
     pub sync_rev: i64,
 }
 
-fn default_empty_json_array() -> String {
-    "[]".to_owned()
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelWire {
     pub id: ModelId,
@@ -326,9 +322,7 @@ pub struct ModelWire {
     pub input_modalities_ts: String,
     pub reasoning_efforts: String,
     pub reasoning_efforts_ts: String,
-    #[serde(default = "default_empty_json_array")]
     pub cache_ttls: String,
-    #[serde(default)]
     pub cache_ttls_ts: String,
     pub pricing: Option<String>,
     pub pricing_ts: String,
@@ -385,7 +379,6 @@ pub struct SessionWire {
     pub status_ts: String,
     pub model_id: String,
     pub reasoning_effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_ttl: Option<String>,
     pub selection_ts: String,
     pub active_head: Option<ContextNodeId>,
@@ -400,10 +393,8 @@ pub struct LlmCallWire {
     pub session_id: Option<SessionId>,
     pub model_id: ModelId,
     pub reasoning_effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_ttl: Option<String>,
     pub input_end_position: Option<i64>,
-    #[serde(default)]
     pub input_head: Option<ContextNodeId>,
     pub started_at: i64,
     pub finished_at: Option<i64>,
@@ -415,24 +406,16 @@ pub struct LlmCallWire {
     pub input_uncached_tokens: Option<i64>,
     pub cache_read_tokens: Option<i64>,
     pub cache_write_tokens: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_1h_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
     pub pricing_snapshot: Option<String>,
     pub cost_nano_usd: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_bytes: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_bytes: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttfb_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttft_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_count: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<String>,
     pub origin_node_id: String,
     pub origin_seq: i64,
@@ -445,11 +428,8 @@ pub struct ItemWire {
     pub kind: String,
     #[serde(skip)]
     pub payload: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_payload_len: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload_len: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload_hash: Option<[u8; 32]>,
     pub target_id: Option<ItemId>,
     pub llm_call_id: Option<CallId>,
@@ -497,11 +477,8 @@ pub struct PrunedContextNodeWire {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PeerStateWire {
     pub node_id: String,
-    #[serde(default)]
     pub revoked_ts: String,
-    #[serde(default)]
     pub admitted_ts: String,
-    #[serde(default)]
     pub sync_rev: i64,
 }
 
@@ -510,42 +487,26 @@ pub struct CatalogDelta {
     pub db_epoch: String,
     pub next_rev: i64,
     pub has_more: bool,
-    #[serde(default)]
     pub providers: Vec<ProviderWire>,
-    #[serde(default)]
     pub models: Vec<ModelWire>,
-    #[serde(default)]
     pub mcp_servers: Vec<McpServerWire>,
-    #[serde(default)]
     pub sessions: Vec<SessionWire>,
-    #[serde(default)]
     pub peer_states: Vec<PeerStateWire>,
-    #[serde(default)]
     pub calls: Vec<LlmCallWire>,
-    #[serde(default)]
     pub calls_vector: BTreeMap<String, i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionDelta {
     pub session_id: SessionId,
-    #[serde(default)]
     pub deleted: bool,
-    #[serde(default)]
     pub has_more: bool,
-    #[serde(default)]
     pub attachments: Vec<AttachmentRef>,
-    #[serde(default)]
     pub items: Vec<ItemWire>,
-    #[serde(default)]
     pub context_nodes: Vec<ContextNodeWire>,
-    #[serde(default)]
     pub turn_settled: Vec<TurnSettledWire>,
-    #[serde(default)]
     pub invalidated_warnings: Vec<InvalidatedWarningWire>,
-    #[serde(default)]
     pub pruned_context_nodes: Vec<PrunedContextNodeWire>,
-    #[serde(default)]
     pub advanced_vector: BTreeMap<String, i64>,
 }
 

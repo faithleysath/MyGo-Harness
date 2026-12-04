@@ -54,7 +54,6 @@ const RPC_TIMEOUT_DATA: Duration = Duration::from_secs(20);
 const RPC_TIMEOUT_OAUTH: Duration = Duration::from_secs(45);
 
 #[derive(Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
 enum RpcReq {
     ExchangePeers {
         self_info: PeerInfo,
@@ -65,16 +64,12 @@ enum RpcReq {
         sessions: Vec<SessionId>,
     },
     CatalogSync {
-        #[serde(default)]
         peer_db_epoch: String,
-        #[serde(default)]
         since_rev: i64,
-        #[serde(default)]
         calls_vector: BTreeMap<String, i64>,
     },
     SessionSync {
         session_id: SessionId,
-        #[serde(default)]
         vector: BTreeMap<String, i64>,
     },
     GetItemPayloadChunk {
@@ -97,17 +92,13 @@ enum RpcReq {
     OAuthRefresh {
         server_id: McpServerId,
         generation: String,
-        #[serde(default)]
         caller_server: Option<McpServerWire>,
-        #[serde(default)]
         rejected_token_hash: Option<[u8; 32]>,
-        #[serde(default)]
         hops_left: u8,
     },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum OAuthRefreshStatus {
     Refreshed,
     UpToDate,
@@ -115,7 +106,6 @@ pub enum OAuthRefreshStatus {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
 enum RpcResp {
     Peers {
         self_info: PeerInfo,
@@ -140,6 +130,19 @@ enum RpcResp {
     Error {
         message: String,
     },
+}
+
+fn encode_rpc<T: Serialize>(val: &T) -> Result<Vec<u8>> {
+    postcard::to_allocvec(val).map_err(|e| Error::internal(format!("RPC encode failed: {e}")))
+}
+
+fn decode_rpc_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    let (val, rest) =
+        postcard::take_from_bytes(bytes).map_err(|e| Error::bad(format!("invalid RPC frame: {e}")))?;
+    if !rest.is_empty() {
+        return Err(Error::bad("trailing bytes in RPC header"));
+    }
+    Ok(val)
 }
 
 #[derive(Debug, Serialize)]
@@ -391,24 +394,17 @@ impl SyncEngine {
             _ => false,
         };
         if needs_offload {
-            self.run_blocking(move || {
-                serde_json::to_vec(&resp).map_err(|e| Error::internal(e.to_string()))
-            })
-            .await?
+            self.run_blocking(move || encode_rpc(&resp)).await?
         } else {
-            serde_json::to_vec(&resp).map_err(|e| Error::internal(e.to_string()))
+            encode_rpc(&resp)
         }
     }
 
-    async fn decode_json<T: DeserializeOwned + Send + 'static>(&self, bytes: Vec<u8>) -> Result<T> {
+    async fn decode_rpc<T: DeserializeOwned + Send + 'static>(&self, bytes: Vec<u8>) -> Result<T> {
         if bytes.len() > 256 * 1024 {
-            self.run_blocking(move || {
-                serde_json::from_slice(&bytes)
-                    .map_err(|e| Error::bad(format!("invalid RPC JSON: {e}")))
-            })
-            .await?
+            self.run_blocking(move || decode_rpc_bytes(&bytes)).await?
         } else {
-            serde_json::from_slice(&bytes).map_err(|e| Error::bad(format!("invalid RPC JSON: {e}")))
+            decode_rpc_bytes(&bytes)
         }
     }
 
@@ -669,7 +665,7 @@ impl SyncEngine {
         } else {
             None
         };
-        let bytes = serde_json::to_vec(req).map_err(|e| Error::internal(e.to_string()))?;
+        let bytes = encode_rpc(req)?;
         self.rpc_encoded(peer_id, mgen, bytes.into(), timeout).await
     }
 
@@ -705,7 +701,7 @@ impl SyncEngine {
         .await
         .map_err(|_| Error::internal("cluster RPC timed out"))??;
 
-        let resp: RpcResp = self.decode_json(hdr).await?;
+        let resp: RpcResp = self.decode_rpc(hdr).await?;
         if let RpcResp::Error { message } = resp {
             return Err(Error::conflict(message));
         }
@@ -754,7 +750,7 @@ impl SyncEngine {
                     RPC_READ_DEADLINE,
                 )
                 .await?;
-                let req: RpcReq = self.decode_json(hdr).await?;
+                let req: RpcReq = self.decode_rpc(hdr).await?;
                 drop(permits);
                 self.dispatch_rpc(&from_peer, req, conn_gen).await
             } => r,
@@ -777,7 +773,7 @@ impl SyncEngine {
             }
             Err(err) => {
                 tracing::warn!(peer = %from_peer, status = %err.0, error = %err.1, "cluster RPC failed");
-                if let Ok(hdr) = serde_json::to_vec(&RpcResp::Error { message: err.1 }) {
+                if let Ok(hdr) = encode_rpc(&RpcResp::Error { message: err.1 }) {
                     let _ =
                         write_frame_timed(&mut send, hdr.into(), None, RPC_WRITE_DEADLINE).await;
                 }
@@ -1167,7 +1163,7 @@ impl SyncEngine {
             .step_by(256)
             .map(|start| {
                 let end = (start + 256).min(sessions.len());
-                serde_json::to_vec(&RpcReq::NotifyDirty {
+                encode_rpc(&RpcReq::NotifyDirty {
                     catalog: catalog && start == 0,
                     sessions: sessions[start..end].to_vec(),
                 })
@@ -1993,10 +1989,9 @@ impl SyncEngine {
         let mut hashes: Vec<_> = missing.iter().map(|att| att.hash).collect();
         hashes.sort_unstable();
         hashes.dedup();
-        let req = serde_json::to_vec(&RpcReq::HasAttachments {
+        let req = encode_rpc(&RpcReq::HasAttachments {
             hashes: hashes.clone(),
-        })
-        .map_err(|e| Error::internal(e.to_string()))?;
+        })?;
         let req = Bytes::from(req);
         let mgen = self.net.membership_gen();
         let sources: HashMap<_, _> = hashes
