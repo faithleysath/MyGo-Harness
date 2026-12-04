@@ -103,7 +103,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libsqlite3-dev xz-utils curl
+          sudo apt-get install -y --no-install-recommends pkg-config libsqlite3-dev xz-utils curl
           curl -fsSL "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/upx-${UPX_VERSION}-${{ matrix.upx_arch }}.tar.xz" -o /tmp/upx.tar.xz
           tar -xf /tmp/upx.tar.xz -C /tmp
           sudo install -m 755 "/tmp/upx-${UPX_VERSION}-${{ matrix.upx_arch }}/upx" /usr/local/bin/upx
@@ -119,13 +119,14 @@ jobs:
           $upxDir = Join-Path "$env:TEMP\upx" "upx-$env:UPX_VERSION-${{ matrix.upx_arch }}"
           Add-Content -Path $env:GITHUB_PATH -Value $upxDir
 
-      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: dtolnay/rust-toolchain@nightly-2026-12-04
         with:
           targets: ${{ matrix.target }}
+          components: rust-src
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-nightly-${{ matrix.target }}
 
       - name: Resolve release version
         id: ver
@@ -154,9 +155,9 @@ jobs:
             unset MYGO_RELEASE_VERSION
           fi
           if [ "${NO_UPX}" = "true" ]; then
-            python3 scripts/release.py --target "${{ matrix.target }}" --no-upx
+            python3 scripts/release.py --target "${{ matrix.target }}" --no-upx --build-std
           else
-            python3 scripts/release.py --target "${{ matrix.target }}"
+            python3 scripts/release.py --target "${{ matrix.target }}" --build-std
           fi
 
       - uses: actions/upload-artifact@v4
