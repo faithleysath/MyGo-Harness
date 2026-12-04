@@ -1,30 +1,57 @@
 # Architecture Decision Records (ADR)
 
-本目录记录 MyGo Harness 中**反直觉、跨模块、有硬取舍**的核心架构决策，回答“**为什么选 A 没选 B，什么条件下才该推翻**”。
+本目录记录 MyGo Harness 演进历史上**反直觉、跨模块、有硬取舍（乃至亲手推翻重来过）**的核心架构决策，回答“**为什么选 A 没选 B，什么条件下才该推翻**”。
 
 - 想知道系统**现在怎么运转**，读 [how-it-work/README.md](../../how-it-work/README.md)；
 - 想知道日常开发**必须守哪些红线**，读 [AGENTS.md](../../AGENTS.md)；
 - 准备改动核心设计、依赖、存储语义或协议前，**先扫一眼下表**，避免重复踩坑或把既有取舍“好心改坏”。
 
-## 决策索引
+## 决策索引（共 16 篇，按 5 层架构分组）
+
+### A · 核心运行模型与存储底座
 
 | 编号 | 决策 | 状态 | 一句话取舍 |
 | :--- | :--- | :--- | :--- |
-| [0001](0001-single-thread-tokio-exclusive-sqlite.md) | 单线程 Tokio + 独占 SQLite + 顺手拼车 | Accepted | 不搞数据库连接池，换来库与内存状态单线原子一致、零锁撕裂与极低常驻内存 |
-| [0002](0002-sqlite-wal-synchronous-normal.md) | SQLite 采用 `WAL + synchronous=NORMAL` | Accepted | 放弃每步 `F_FULLFSYNC`（4.03 ms → 0.017 ms），换取写入热路径 3× 以上提速；进程崩不丢、整机断电不坏库 |
-| [0003](0003-per-job-isolated-quickjs-runtime.md) | 每次独立 QuickJS 沙盒，拒绝池化复用 | Accepted | 每次脚本花亚毫秒级重建运行时，换取 100% 物理隔离、杜绝原型链与全局状态串味 |
-| [0004](0004-static-embedded-openapi-json.md) | 静态内嵌 `openapi.json`（放弃运行时生成与盲目 gzip） | Accepted | 删掉 `utoipa` 省下远超 124 KiB 的生成代码与堆内存；不盲目返 gzip 以兼容进程内直调与 `curl` |
-| [0005](0005-change-driven-sync-bounded-hot-set.md) | 变更驱动同步 + 64 有界内部热集（移除 `/watch`） | Accepted | 读接口绝不写热集、空闲巡检 0 RPC，以内部有界热集与按需拉齐替代会无限膨胀的公开订阅表 |
-| [0006](0006-cluster-quic-alpn-v1-wire-version-and-postcard.md) | 集群 QUIC `/1` ALPN + `wire_version` 防呆 + 数据面 `postcard` | Accepted | 数据面切 `postcard` 省字段名与编解码开销，握手与动态 JSON 控制面留 JSON 避免二次编解码 |
-| [0007](0007-content-addressed-attachment-blobs.md) | 附件按 BLAKE3 哈希物理去重（`attachment_blobs` + `blob_open`） | Accepted | 拆分元数据与 rowid 物理块表，配合流式 `blob_open` 与删除触发器，峰值传输内存降 42% |
-| [0008](0008-unified-rustls-no-portmapper-nightly-build-std.md) | 统一 `rustls-ring`、关 `portmapper` 与 Nightly `build-std` 发版 | Accepted | 消除双 TLS 与 UPnP 冗余，CI 守稳定版而发版重编裁剪标准库，单二进制压至约 6.3 MiB |
-| [0009](0009-minimal-complete-primitives-two-outer-tools.md) | 最小完备原语：外层只留 `codemode` + `codemode_wait` | Accepted | 拒绝把 `bash`/`git`/`fs` 拆成一堆外层工具，靠沙箱内正交原语组合防工具表膨胀 |
-| [0010](0010-one-hop-presence-and-offline-dag-branching.md) | 1-hop 直连占有 + 离线孤岛自由分叉 | Accepted | 不引入 Raft/Paxos 等重型共识，换取单机零开销、断网随时可跑与重连后 DAG 无损保留双分支 |
-| [0011](0011-hot-crate-opt-level-no-pgo-or-order-file.md) | 热点 crate 局部 `opt-level = 3`，拒绝 PGO 与 Order-File | Accepted | 只给 6 个纯 CPU 热点开 `-O3`，拒绝高维护成本的 PGO 与符号重排，兼顾体积与 6 平台可复现构建 |
+| [0001](0001-single-thread-tokio-exclusive-sqlite.md) | 单线程 Tokio + 独占 SQLite 记账员 + 顺手拼车 | Accepted | 放弃多线程连接池，换来库与内存态单线原子一致、零锁撕裂与 ~10.5 MiB 常驻内存 |
+| [0002](0002-sqlite-wal-synchronous-normal.md) | SQLite 采用 `WAL + synchronous=NORMAL`（放弃 `fullfsync`） | Accepted | 放弃每步硬件 `F_FULLFSYNC`（4.032 ms → 0.017 ms），换写入热路径 3–4× 提速；进程崩不丢、断电不坏库 |
+| [0003](0003-append-only-items-context-dag-and-dual-status.md) | 只增流水账 + Git 式上下文 DAG + 推导式断点与双轨状态 | Accepted | 永不改删旧 `items`、不存可变游标/布尔列、运行态不上网，统一软硬暂停、`steer`、崩溃恢复与多端分叉 |
+| [0004](0004-semilattice-crdt-triggerless-schema-and-typeids.md) | 半格律 CRDT、无外键/无触发器 Schema 与带前缀 UUIDv7 TypeID | Accepted | 推翻线性哈希链并放弃跨表外键与校验触发器，换乱序到达无损收敛与无中心协调类型安全主键 |
+| [0005](0005-content-addressed-attachment-blobs.md) | 附件按 BLAKE3 哈希物理去重（`attachment_blobs` + `blob_open`） | Accepted | 留库内并刻意不加 `WITHOUT ROWID` 保流式 `blob_open`，兼得单文件原子性、零重复拷贝与峰值 RSS 降 45% |
+
+### B · 多协议大模型、提示词缓存与安全边界
+
+| 编号 | 决策 | 状态 | 一句话取舍 |
+| :--- | :--- | :--- | :--- |
+| [0006](0006-stateless-replay-prompt-cache-and-integer-utc-billing.md) | 无状态多协议全量重放、提示词缓存优先与纯整数 UTC 计费 | Accepted | 强制 `store: false` 拒绑厂商线程态、禁全局默认模型与历史改写，换三协议自由切换、高缓存命中与零浮点计费 |
+| [0007](0007-dual-surface-local-trust-boundary.md) | 双面本地信任边界（无 Token Socket + 纯内存 Bearer + 进程内自省） | Accepted | TCP 强守纯内存临时 Token 防本机越权，本机 CLI 走 OS 隔离 IPC 免配置，沙箱直调路由不碰 HTTP 凭据 |
+
+### C · Codemode 沙箱与执行隔离
+
+| 编号 | 决策 | 状态 | 一句话取舍 |
+| :--- | :--- | :--- | :--- |
+| [0008](0008-minimal-complete-primitives-two-outer-tools.md) | 最小完备原语：外层仅保留 `codemode` 与 `codemode_wait` | Accepted | 从 6 把坍缩为 2 把外层工具，把 `task.*`/`session.emit`/宿主机能力全收进沙箱，防工具表膨胀与缓存击穿 |
+| [0009](0009-per-job-isolated-quickjs-runtime.md) | 每次调用独立创建 QuickJS 沙盒（拒绝上下文池化复用） | Accepted | 以亚毫秒级重建开销（端到端 0.66 ms）换 100% 物理隔离，杜绝原型链与全局状态跨会话串味 |
+| [0010](0010-codemode-handoff-wakeup-chord-and-process-lifeline.md) | 90 秒前后台分流、零轮询唤醒弦与受管进程笼（含崩溃生命线） | Accepted | 慢活打欠条、等信零轮询零 Token 浪费、前台超限显式报错；进程组 + `O_CLOEXEC` 管道生命线连 `SIGKILL` 都不漏孤儿 |
+
+### D · 实时流与私有集群
+
+| 编号 | 决策 | 状态 | 一句话取舍 |
+| :--- | :--- | :--- | :--- |
+| [0011](0011-unified-single-channel-sse-hub-and-shared-relay.md) | 统一单通道预组帧 SSE 广播中心（放弃双通道合并）与共享远端中继 | Accepted | 删掉易错的双通道归并，以单一有序共享 `Bytes` 通道 + 无 `.await` 掉队恢复保取消安全，N 个窗口共享 1 条远端流 |
+| [0012](0012-one-hop-presence-and-offline-dag-branching.md) | 1-hop 直连占有 + 离线孤岛自由分叉（放弃 Paxos 与多跳 Gossip） | Accepted | 两次亲手删掉 3,600+ 行 Paxos 与 6 跳 Gossip 代码，以 1-hop 白板敲门 + DAG 双分支换 100% 离线可用 |
+| [0013](0013-change-driven-sync-bounded-hot-set.md) | 变更驱动同步 + 64 有界内部热集（移除公开 `/watch`） | Accepted | 砍掉会无限膨胀的公开 `/watch`，守住纯读零写副作用与空闲巡检 0 RPC |
+| [0014](0014-on-demand-quic-four-alpn-planes-and-split-wire-encoding.md) | 按需绑定 QUIC、四平面 ALPN 与分平面线编码（`postcard` vs JSON） | Accepted | 单机零 UDP 绑定；数据面切 `postcard` + 原始体直传 + 2 MiB 分块，握手与动态控制面留 JSON，握手 `wire_version` 守门 |
+
+### E · 零膨胀依赖、内存卫生与瘦身发版
+
+| 编号 | 决策 | 状态 | 一句话取舍 |
+| :--- | :--- | :--- | :--- |
+| [0015](0015-lean-dependencies-hand-rolled-protocols-and-static-contracts.md) | 克制依赖哲学：手写轻量协议、链接平台 SQLite、静态契约与零膨胀内存/前端 | Accepted | 连砍 `utoipa`/`rmcp`/`oauth2`/`clap`/`bigdecimal`/`bundled SQLite` 等重依赖，自研 152 行 `heap.rs` 与单依赖 Preact WebUI |
+| [0016](0016-slim-release-toolchain-and-compiler-optimization-boundaries.md) | 瘦身发版与编译边界：单 TLS、去 `portmapper`、局部 `-O3` 与 Nightly `build-std` | Accepted | 统一 `rustls-ring`、仅 6 热点 crate 开 `-O3`、发版用 Nightly `build-std`，明确拒绝 PGO、Order-File 与 macOS UPX（成品 6.32 MiB） |
 
 ## 编写与维护约定
 
 1. **只记大事**：只记录跨模块、反直觉、有真实代价取舍的决策；常规实现细节与 bug 修复不写 ADR。
-2. **一屏写完**：使用 [0000-template.md](0000-template.md)，控制在约 40–65 行，说清背景、决策、放弃的方案与推翻条件。
+2. **一屏写完**：使用 [0000-template.md](0000-template.md)，控制在约 25–45 行，说清背景、决策、放弃的方案与推翻条件。
 3. **历史只增不改**：旧决策被推翻时不删原文件，只把原文件状态改为 `Superseded by ADR-XXXX` 并新增编号文档。
 4. **遵循文档审批**：新建或修改 ADR 同样遵守 [AGENTS.md](../../AGENTS.md) 规则 1 与规则 4，须先获用户明确同意。
