@@ -177,7 +177,10 @@ export function CallTelemetryDetail({
           {cachePct != null ? ` (${cachePct}%)` : ""}
         </span>
         {(call.cache_write_tokens ?? 0) > 0 && (
-          <span>{t("Cache write")} {formatTokens(call.cache_write_tokens)}</span>
+          <span>
+            {t("Cache write")} {formatTokens(call.cache_write_tokens)}
+            {(call.cache_write_1h_tokens ?? 0) > 0 ? ` (1h: ${formatTokens(call.cache_write_1h_tokens)})` : ""}
+          </span>
         )}
         <span>
           {t("Output")} {formatTokens(call.output_tokens ?? 0)}

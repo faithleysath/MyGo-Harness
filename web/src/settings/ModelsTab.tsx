@@ -32,6 +32,7 @@ interface ModelFormState {
   max_output_tokens: number | string;
   input_modalities: string[];
   reasoning_efforts: string;
+  cache_ttls: string[];
   pricing: PriceBook | null;
 }
 
@@ -162,6 +163,7 @@ export function ModelsTab({
         max_output_tokens: metadata.max_output_tokens ?? previous.max_output_tokens,
         input_modalities: metadata.input_modalities,
         reasoning_efforts: metadata.reasoning_efforts.join(", "),
+        cache_ttls: metadata.cache_ttls,
         pricing: metadata.pricing ?? previous.pricing,
         pricingRevision: previous.pricingRevision + 1,
       } : previous);
@@ -222,6 +224,7 @@ export function ModelsTab({
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean),
+      cache_ttls: modelProvider?.protocol === "anthropic-messages" ? f.cache_ttls : [],
       pricing: f.pricing,
     };
     const original = f.original && {
@@ -231,6 +234,7 @@ export function ModelsTab({
       max_output_tokens: f.original.max_output_tokens,
       input_modalities: f.original.input_modalities,
       reasoning_efforts: f.original.reasoning_efforts,
+      cache_ttls: f.original.cache_ttls ?? [],
       pricing: f.original.pricing,
     };
     const patch = original && Object.fromEntries(Object.entries(body).filter(([key, value]) =>
@@ -447,18 +451,20 @@ export function ModelsTab({
             type="button"
             class="btn-ghost btn-xs"
             disabled={visibleProviders.filter((p) => !p.archived_at).length === 0}
-            onClick={() =>
+            onClick={() => {
+              const firstProv = visibleProviders.find((p) => !p.archived_at);
               openModelForm({
                 id: null,
-                provider_id: visibleProviders.find((p) => !p.archived_at)?.id || "",
+                provider_id: firstProv?.id || "",
                 model_key: "",
                 context_window_tokens: "",
                 max_output_tokens: "",
                 input_modalities: ["text"],
                 reasoning_efforts: "low, medium, high",
+                cache_ttls: firstProv?.protocol === "anthropic-messages" ? ["5m", "1h"] : [],
                 pricing: null,
-              })
-            }
+              });
+            }}
           >
             {t("+ Model")}
           </button>
@@ -520,6 +526,26 @@ export function ModelsTab({
                 </label>
               ))}
             </div>
+            {modelProvider?.protocol === "anthropic-messages" && (
+              <div class="row gap-2">
+                <span class="muted small">{t("Cache TTL")}:</span>
+                {(["5m", "1h"] as const).map((ttl) => (
+                  <label key={ttl} class="check-row">
+                    <input
+                      type="checkbox"
+                      checked={modelForm.cache_ttls.includes(ttl)}
+                      onChange={(e) => {
+                        const next = e.currentTarget.checked
+                          ? [...new Set([...modelForm.cache_ttls, ttl])]
+                          : modelForm.cache_ttls.filter((x) => x !== ttl);
+                        setModelForm({ ...modelForm, cache_ttls: next });
+                      }}
+                    />
+                    {ttl}
+                  </label>
+                ))}
+              </div>
+            )}
             <PricingEditor key={`${modelForm.instance}:${modelForm.pricingRevision}`} value={modelForm.pricing} onChange={(pricing) => setModelForm((previous) => previous && previous.instance === modelForm.instance ? { ...previous, pricing } : previous)} />
             {err && <div class="err-inline" role="alert">{err}</div>}
             <div class="sticky-form-actions">
@@ -547,6 +573,9 @@ export function ModelsTab({
                     <span>{m.input_modalities.join(", ")}</span>
                     <span class="mono">{t("ctx")} {m.context_window_tokens ? formatTokens(m.context_window_tokens) : "—"}</span>
                     <span>{t("efforts")} [{m.reasoning_efforts.join(", ") || t("None")}]</span>
+                    {(m.cache_ttls?.length ?? 0) > 0 && (
+                      <span>{t("Cache TTL")} [{m.cache_ttls!.join(", ")}]</span>
+                    )}
                   </div>
                 </div>
                 <div class="row gap-1" style="flex-shrink:0">
@@ -563,6 +592,7 @@ export function ModelsTab({
                         max_output_tokens: m.max_output_tokens ?? "",
                         input_modalities: m.input_modalities,
                         reasoning_efforts: m.reasoning_efforts.join(", "),
+                        cache_ttls: m.cache_ttls ?? [],
                         pricing: m.pricing,
                       })
                     }

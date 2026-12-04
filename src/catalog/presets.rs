@@ -13,6 +13,7 @@ pub(super) struct PresetModel {
     max_output_tokens: Option<i64>,
     input_modalities: Vec<&'static str>,
     reasoning_efforts: Vec<String>,
+    cache_ttls: Vec<&'static str>,
     pricing: Option<Box<RawValue>>,
 }
 
@@ -25,6 +26,7 @@ impl PresetModel {
             max_output_tokens: None,
             input_modalities: vec!["text"],
             reasoning_efforts: vec![],
+            cache_ttls: vec![],
             pricing: None,
         }
     }
@@ -160,7 +162,7 @@ fn decimal(value: &RawValue) -> Option<String> {
 
 fn rates(cost: &RawObject<'_>) -> Value {
     let mut rates = serde_json::Map::new();
-    for key in ["input", "output", "cache_read", "cache_write"] {
+    for key in ["input", "output", "cache_read", "cache_write", "cache_write_1h"] {
         if let Some(decimal) = cost.get(key).and_then(|value| decimal(value)) {
             rates.insert(key.to_owned(), Value::String(decimal));
         }
@@ -273,6 +275,9 @@ fn model(key: &str, raw: &RawValue, protocol: Protocol, base_url: &str) -> Optio
         } else if options.is_none() || protocol == Protocol::AnthropicMessages {
             model.reasoning_efforts = ["low", "medium", "high"].map(String::from).into();
         }
+    }
+    if protocol == Protocol::AnthropicMessages {
+        model.cache_ttls = vec!["5m", "1h"];
     }
     model.pricing = pricing(value.cost);
     Some(model)

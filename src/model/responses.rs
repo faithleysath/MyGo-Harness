@@ -47,6 +47,8 @@ pub(super) async fn body(
         input.head,
         prefix,
         Protocol::OpenaiResponses,
+        None,
+        None,
         origin,
         stats,
     )

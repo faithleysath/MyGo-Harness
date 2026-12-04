@@ -63,7 +63,7 @@ export interface ComposerProps {
   onKillTask: (tid: string) => void;
   onPatchSession: (
     sid: string,
-    patch: Partial<Pick<SessionInfo, "model_id" | "reasoning_effort">>
+    patch: Partial<Pick<SessionInfo, "model_id" | "reasoning_effort" | "cache_ttl">>
   ) => void;
   onOpenUsage: (sid: string) => void;
   onOpenModels?: () => void;
@@ -127,6 +127,7 @@ export function Composer({
   );
   const currentModel = models.find((m) => m.id === session.model_id);
   const efforts = currentModel?.reasoning_efforts || [];
+  const cacheTtls = currentModel?.cache_ttls || [];
   const ctxLimit = currentModel?.context_window_tokens;
   const lastIn = summary?.last_input_tokens;
   const ctxPct =
@@ -268,6 +269,17 @@ export function Composer({
   const effortValue = session.reasoning_effort ?? "";
   const effortIncompatible =
     Boolean(effortValue) && efforts.length > 0 && !efforts.includes(effortValue);
+
+  const cacheTtlOptions = useMemo<MenuSelectOption[]>(
+    () => [
+      { value: "", label: t("auto") },
+      ...cacheTtls.map((ttl) => ({ value: ttl, label: `TTL ${ttl}` })),
+    ],
+    [cacheTtls, t]
+  );
+  const cacheTtlValue = session.cache_ttl ?? "";
+  const cacheTtlIncompatible =
+    Boolean(cacheTtlValue) && cacheTtls.length > 0 && !cacheTtls.includes(cacheTtlValue);
 
   const onKeyDown = (e: TargetedKeyboardEvent<HTMLTextAreaElement>) => {
     if (ime.isImeEnter(e)) return;
@@ -594,7 +606,7 @@ export function Composer({
               }
               onChange={(val) => {
                 if (!val) return;
-                onPatchSession(session.id, { model_id: val, reasoning_effort: null });
+                onPatchSession(session.id, { model_id: val, reasoning_effort: null, cache_ttl: null });
               }}
             />
 
@@ -613,6 +625,24 @@ export function Composer({
                 ariaLabel={t("Reasoning Effort")}
                 emptyText={t("No options")}
                 onChange={(val) => onPatchSession(session.id, { reasoning_effort: val || null })}
+              />
+            )}
+
+            {(cacheTtls.length > 0 || Boolean(cacheTtlValue)) && (
+              <MenuSelect
+                compact
+                placement="top"
+                align="right"
+                value={cacheTtlValue}
+                options={cacheTtlOptions}
+                fallbackLabel={
+                  cacheTtlIncompatible ? `${cacheTtlValue} (${t("Incompatible")})` : undefined
+                }
+                fallbackMuted={cacheTtlIncompatible}
+                title={t("Cache TTL")}
+                ariaLabel={t("Cache TTL")}
+                emptyText={t("No options")}
+                onChange={(val) => onPatchSession(session.id, { cache_ttl: val || null })}
               />
             )}
 

@@ -86,6 +86,9 @@ export function modelMetadata(model: CatalogModel, protocol: ProviderProtocol) {
     max_output_tokens: model.max_output_tokens,
     input_modalities: modalities.length ? modalities : ["text"],
     reasoning_efforts: [...new Set(model.reasoning_efforts.filter((effort) => protocol !== "anthropic-messages" || ["none", "low", "medium", "high"].includes(effort)))],
+    cache_ttls: protocol === "anthropic-messages"
+      ? [...new Set((model.cache_ttls ?? ["5m", "1h"]).filter((ttl) => ttl === "5m" || ttl === "1h"))]
+      : [],
     pricing: model.pricing,
   };
 }

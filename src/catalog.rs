@@ -181,23 +181,38 @@ async fn restore_model(State(app): State<App>, Path(id): Path<ModelId>) -> Resul
     set_archived(app, "llm_models", id, false).await
 }
 
-pub fn available_capabilities(conn: &Connection, id: ModelId) -> Result<(Value, Value, Protocol)> {
-    let (available, modalities, efforts, protocol) = conn
+pub fn available_capabilities(
+    conn: &Connection,
+    id: ModelId,
+) -> Result<(Value, Value, Value, Protocol)> {
+    let (available, modalities, efforts, cache_ttls, protocol) = conn
         .prepare_cached(
-            "SELECT available,input_modalities,reasoning_efforts,protocol FROM model_catalog WHERE id=?",
+            "SELECT available,input_modalities,reasoning_efforts,cache_ttls,protocol FROM model_catalog WHERE id=?",
         )?
-        .query_row([id], |r| Ok((r.get::<_, bool>(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        .query_row([id], |r| {
+            Ok((
+                r.get::<_, bool>(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+            ))
+        })?;
     if !available {
         return Err(Error::conflict(format!(
             "model {id} or its provider is archived; select another model"
         )));
     }
     // Independent catalog edits can converge to an incompatible provider/model pair.
-    if let Some(reason) = unsupported_capability(protocol, options(&modalities), options(&efforts))
-    {
+    if let Some(reason) = unsupported_capability(
+        protocol,
+        options(&modalities),
+        options(&efforts),
+        options(&cache_ttls),
+    ) {
         return Err(Error::conflict(format!("model {id}: {reason}")));
     }
-    Ok((modalities, efforts, protocol))
+    Ok((modalities, efforts, cache_ttls, protocol))
 }
 
 fn options(value: &Value) -> impl Iterator<Item = &str> {
@@ -212,16 +227,20 @@ fn unsupported_capability<'a>(
     protocol: Protocol,
     mut modalities: impl Iterator<Item = &'a str>,
     mut efforts: impl Iterator<Item = &'a str>,
+    mut cache_ttls: impl Iterator<Item = &'a str>,
 ) -> Option<String> {
     if let Some(m) = modalities.find(|m| !supports_modality(protocol, m)) {
         return Some(format!("{} does not support {m} input", protocol.as_str()));
     }
-    efforts.find(|e| !protocol.supports_effort(e)).map(|e| {
-        format!(
+    if let Some(e) = efforts.find(|e| !protocol.supports_effort(e)) {
+        return Some(format!(
             "{} does not support reasoning_effort {e}",
             protocol.as_str()
-        )
-    })
+        ));
+    }
+    cache_ttls
+        .find(|ttl| !protocol.supports_cache_ttl(ttl))
+        .map(|ttl| format!("{} does not support cache_ttl {ttl}", protocol.as_str()))
 }
 
 fn supports_modality(protocol: Protocol, modality: &str) -> bool {
@@ -235,16 +254,20 @@ fn supports_modality(protocol: Protocol, modality: &str) -> bool {
 
 fn check_provider_models(conn: &Connection, id: ProviderId, protocol: Protocol) -> Result<()> {
     let mut stmt = conn.prepare_cached(
-        "SELECT id,input_modalities,reasoning_efforts FROM llm_models WHERE provider_id=? ORDER BY id",
+        "SELECT id,input_modalities,reasoning_efforts,cache_ttls FROM llm_models WHERE provider_id=? ORDER BY id",
     )?;
     let mut rows = stmt.query([id])?;
     while let Some(row) = rows.next()? {
         let model_id: ModelId = row.get(0)?;
         let modalities: Value = row.get(1)?;
         let efforts: Value = row.get(2)?;
-        if let Some(reason) =
-            unsupported_capability(protocol, options(&modalities), options(&efforts))
-        {
+        let cache_ttls: Value = row.get(3)?;
+        if let Some(reason) = unsupported_capability(
+            protocol,
+            options(&modalities),
+            options(&efforts),
+            options(&cache_ttls),
+        ) {
             return Err(Error::conflict(format!("model {model_id}: {reason}")));
         }
         let mut sessions = conn.prepare_cached(
@@ -479,10 +502,12 @@ struct Model {
     input_modalities: Vec<String>,
     #[serde(default)]
     reasoning_efforts: Vec<String>,
+    #[serde(default)]
+    cache_ttls: Vec<String>,
     pricing: Option<Value>,
 }
 
-const MODEL: &str = "SELECT id,provider_id,model_key,context_window_tokens,max_output_tokens,input_modalities,reasoning_efforts,pricing,archived_at,provider_archived_at FROM model_catalog";
+const MODEL: &str = "SELECT id,provider_id,model_key,context_window_tokens,max_output_tokens,input_modalities,reasoning_efforts,cache_ttls,pricing,archived_at,provider_archived_at FROM model_catalog";
 
 fn string_array(row: &Row, index: usize) -> rusqlite::Result<Vec<String>> {
     let raw: String = row.get(index)?;
@@ -499,7 +524,8 @@ impl Model {
             max_output_tokens: row.get(4)?,
             input_modalities: string_array(row, 5)?,
             reasoning_efforts: string_array(row, 6)?,
-            pricing: row.get(7)?,
+            cache_ttls: string_array(row, 7)?,
+            pricing: row.get(8)?,
         })
     }
 
@@ -533,6 +559,14 @@ impl Model {
         {
             return Err(Error::bad("expected distinct nonblank reasoning_efforts"));
         }
+        seen.clear();
+        if self
+            .cache_ttls
+            .iter()
+            .any(|t| !matches!(t.as_str(), "5m" | "1h") || !seen.insert(t))
+        {
+            return Err(Error::bad("expected distinct cache_ttls from 5m, 1h"));
+        }
         pricing::validate(self.pricing.as_ref().unwrap_or(&Value::Null))
     }
 
@@ -552,11 +586,15 @@ impl Model {
             .reasoning_efforts
             .iter()
             .any(|e| !self.reasoning_efforts.contains(e));
+        let fewer_ttls = old
+            .cache_ttls
+            .iter()
+            .any(|t| !self.cache_ttls.contains(t));
         let fewer_modalities = old
             .input_modalities
             .iter()
             .any(|m| !self.input_modalities.contains(m));
-        if !fewer_efforts && !fewer_modalities {
+        if !fewer_efforts && !fewer_ttls && !fewer_modalities {
             return Ok(());
         }
         let modalities = json!(self.input_modalities);
@@ -564,7 +602,7 @@ impl Model {
             .prepare_cached("SELECT protocol FROM llm_providers WHERE id=?")?
             .query_row([self.provider_id], |r| r.get(0))?;
         let mut sessions = conn.prepare_cached(
-            "SELECT id,reasoning_effort FROM sessions WHERE model_id=? AND deleted=0 ORDER BY id",
+            "SELECT id,reasoning_effort,cache_ttl FROM sessions WHERE model_id=? AND deleted=0 ORDER BY id",
         )?;
         let mut rows = sessions.query([id])?;
         while let Some(row) = rows.next()? {
@@ -575,6 +613,14 @@ impl Model {
             {
                 return Err(Error::conflict(format!(
                     "reasoning_effort {e} is in use by session {sid}"
+                )));
+            }
+            if fewer_ttls
+                && let Some(t) = row.get::<_, Option<String>>(2)?
+                && !self.cache_ttls.contains(&t)
+            {
+                return Err(Error::conflict(format!(
+                    "cache_ttl {t} is in use by session {sid}"
                 )));
             }
             if fewer_modalities {
@@ -599,6 +645,7 @@ struct ModelInfo {
     max_output_tokens: Option<i64>,
     input_modalities: Vec<String>,
     reasoning_efforts: Vec<String>,
+    cache_ttls: Vec<String>,
     pricing: Option<Value>,
     archived_at: Option<i64>,
     provider_archived_at: Option<i64>,
@@ -614,9 +661,10 @@ fn public_model(row: &Row) -> rusqlite::Result<ModelInfo> {
         max_output_tokens: model.max_output_tokens,
         input_modalities: model.input_modalities,
         reasoning_efforts: model.reasoning_efforts,
+        cache_ttls: model.cache_ttls,
         pricing: model.pricing,
-        archived_at: row.get(8)?,
-        provider_archived_at: row.get(9)?,
+        archived_at: row.get(9)?,
+        provider_archived_at: row.get(10)?,
     })
 }
 
@@ -649,6 +697,7 @@ fn save_model(tx: &mut DbTx<'_>, id: Option<ModelId>, fields: Document) -> Resul
     let has_max_output = fields.contains_key("max_output_tokens");
     let has_modalities = fields.contains_key("input_modalities");
     let has_efforts = fields.contains_key("reasoning_efforts");
+    let has_cache_ttls = fields.contains_key("cache_ttls");
     let has_pricing = fields.contains_key("pricing");
     let model = document(old.as_ref(), fields)?;
     model.validate()?;
@@ -670,6 +719,7 @@ fn save_model(tx: &mut DbTx<'_>, id: Option<ModelId>, fields: Document) -> Resul
         protocol,
         model.input_modalities.iter().map(String::as_str),
         model.reasoning_efforts.iter().map(String::as_str),
+        model.cache_ttls.iter().map(String::as_str),
     ) {
         return Err(Error::bad(reason));
     }
@@ -704,6 +754,7 @@ fn save_model(tx: &mut DbTx<'_>, id: Option<ModelId>, fields: Document) -> Resul
     let max_output_ts = (is_new || has_max_output).then_some(ts.as_str());
     let mod_ts = (is_new || has_modalities).then_some(ts.as_str());
     let eff_ts = (is_new || has_efforts).then_some(ts.as_str());
+    let ttl_ts = (is_new || has_cache_ttls).then_some(ts.as_str());
     let price_ts = (is_new || has_pricing).then_some(ts.as_str());
     let id: ModelId = tx.query_row(
         "INSERT INTO llm_models(
@@ -712,22 +763,25 @@ fn save_model(tx: &mut DbTx<'_>, id: Option<ModelId>, fields: Document) -> Resul
             max_output_tokens,max_output_ts,
             input_modalities,input_modalities_ts,
             reasoning_efforts,reasoning_efforts_ts,
+            cache_ttls,cache_ttls_ts,
             pricing,pricing_ts,sync_rev
-         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
          ON CONFLICT(id) DO UPDATE SET
            provider_id=excluded.provider_id,
            model_key=excluded.model_key,
-           identity_ts=coalesce(?16, llm_models.identity_ts),
+           identity_ts=coalesce(?18, llm_models.identity_ts),
            context_window_tokens=excluded.context_window_tokens,
-           context_window_ts=coalesce(?17, llm_models.context_window_ts),
+           context_window_ts=coalesce(?19, llm_models.context_window_ts),
            max_output_tokens=excluded.max_output_tokens,
-           max_output_ts=coalesce(?18, llm_models.max_output_ts),
+           max_output_ts=coalesce(?20, llm_models.max_output_ts),
            input_modalities=excluded.input_modalities,
-           input_modalities_ts=coalesce(?19, llm_models.input_modalities_ts),
+           input_modalities_ts=coalesce(?21, llm_models.input_modalities_ts),
            reasoning_efforts=excluded.reasoning_efforts,
-           reasoning_efforts_ts=coalesce(?20, llm_models.reasoning_efforts_ts),
+           reasoning_efforts_ts=coalesce(?22, llm_models.reasoning_efforts_ts),
+           cache_ttls=excluded.cache_ttls,
+           cache_ttls_ts=coalesce(?23, llm_models.cache_ttls_ts),
            pricing=excluded.pricing,
-           pricing_ts=coalesce(?21, llm_models.pricing_ts),
+           pricing_ts=coalesce(?24, llm_models.pricing_ts),
            sync_rev=excluded.sync_rev
          RETURNING id",
         params![
@@ -743,6 +797,8 @@ fn save_model(tx: &mut DbTx<'_>, id: Option<ModelId>, fields: Document) -> Resul
             ts,
             json!(model.reasoning_efforts),
             ts,
+            json!(model.cache_ttls),
+            ts,
             model.pricing,
             ts,
             rev,
@@ -751,6 +807,7 @@ fn save_model(tx: &mut DbTx<'_>, id: Option<ModelId>, fields: Document) -> Resul
             max_output_ts,
             mod_ts,
             eff_ts,
+            ttl_ts,
             price_ts
         ],
         |r| r.get(0),

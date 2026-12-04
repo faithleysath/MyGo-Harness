@@ -45,11 +45,16 @@ fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| Error::bad(format!("missing {key} in model history")))
 }
 
-fn mark_ephemeral_cache(page: &mut Page, before: usize) {
+fn mark_ephemeral_cache(page: &mut Page, before: usize, cache_ttl: Option<&str>) {
     if page.json.len() > before && page.json.last() == Some(&b'}') {
         page.json.pop();
-        page.json
-            .extend_from_slice(br#","cache_control":{"type":"ephemeral"}}"#);
+        if cache_ttl == Some("1h") {
+            page.json
+                .extend_from_slice(br#","cache_control":{"type":"ephemeral","ttl":"1h"}}"#);
+        } else {
+            page.json
+                .extend_from_slice(br#","cache_control":{"type":"ephemeral"}}"#);
+        }
     }
 }
 
@@ -214,6 +219,7 @@ impl Messages {
         payload: &Value,
         call: Option<CallId>,
         mark_cache: bool,
+        cache_ttl: Option<&str>,
     ) -> Result<()> {
         let chat = matches!(self.protocol, Protocol::OpenaiChat);
         match kind {
@@ -224,7 +230,7 @@ impl Messages {
                 let before = page.json.len();
                 self.user(page, conn, parts(&payload["content"])?, label.as_deref())?;
                 if mark_cache && !chat {
-                    mark_ephemeral_cache(page, before);
+                    mark_ephemeral_cache(page, before, cache_ttl);
                 }
             }
             "assistant_message" => {
@@ -241,7 +247,7 @@ impl Messages {
                         })?)?;
                     }
                     if mark_cache {
-                        mark_ephemeral_cache(page, before);
+                        mark_ephemeral_cache(page, before, cache_ttl);
                     }
                 }
             }
@@ -321,6 +327,7 @@ impl Messages {
         payload: &Value,
         replay_media: bool,
         mark_cache: bool,
+        cache_ttl: Option<&str>,
     ) -> Result<bool> {
         let id = field(payload, "call_id")?;
         let output = &payload["output"];
@@ -375,7 +382,7 @@ impl Messages {
         }
         page.json.push(b'}');
         if mark_cache {
-            mark_ephemeral_cache(page, before);
+            mark_ephemeral_cache(page, before, cache_ttl);
         }
         Ok(false)
     }

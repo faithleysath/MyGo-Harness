@@ -197,6 +197,7 @@ function sameSession(a: SessionInfo, b: SessionInfo): boolean {
     a.status === b.status &&
     a.model_id === b.model_id &&
     a.reasoning_effort === b.reasoning_effort &&
+    a.cache_ttl === b.cache_ttl &&
     a.last_error === b.last_error &&
     a.updated_at === b.updated_at &&
     a.runner_node_id === b.runner_node_id

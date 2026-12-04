@@ -18,9 +18,20 @@ use serde_json::Value;
 
 // Called inside the transaction which pins the session's input prefix.
 pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
-    let (model_id, model, url, key, effort, prices, head, protocol, max_output_tokens) = tx
+    let (
+        model_id,
+        model,
+        url,
+        key,
+        effort,
+        cache_ttl,
+        prices,
+        head,
+        protocol,
+        max_output_tokens,
+    ) = tx
         .prepare_cached(
-            "SELECT m.id,m.model_key,p.base_url,p.api_key,s.reasoning_effort,m.pricing,s.active_head,p.protocol,m.max_output_tokens
+            "SELECT m.id,m.model_key,p.base_url,p.api_key,s.reasoning_effort,s.cache_ttl,m.pricing,s.active_head,p.protocol,m.max_output_tokens
              FROM sessions s JOIN llm_models m ON m.id=s.model_id JOIN llm_providers p ON p.id=m.provider_id WHERE s.id=? AND s.deleted=0",
         )?
         .query_row([sid], |r| {
@@ -30,10 +41,11 @@ pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
                 r.get(2)?,
                 r.get(3)?,
                 r.get::<_, Option<String>>(4)?,
-                r.get::<_, Option<Value>>(5)?,
-                r.get::<_, Option<crate::id::ContextNodeId>>(6)?,
-                r.get(7)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<Value>>(6)?,
+                r.get::<_, Option<crate::id::ContextNodeId>>(7)?,
                 r.get(8)?,
+                r.get(9)?,
             ))
         })?;
     if end > 0 {
@@ -51,8 +63,29 @@ pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
     } else if head.is_some() {
         return Err(Error::conflict("session active context is incomplete"));
     }
-    let (modalities, _, _) = crate::catalog::available_capabilities(tx, model_id)?;
+    let (modalities, _, _, _) = crate::catalog::available_capabilities(tx, model_id)?;
     media::check_call_input(tx, sid, model_id, protocol, &modalities, end)?;
+    let prev_cache_end = if protocol == crate::model::Protocol::AnthropicMessages && end > 1 {
+        tx.prepare_cached(
+            "SELECT lc.input_end_position
+             FROM llm_calls lc
+             JOIN active_context ac
+               ON ac.session_id = lc.session_id
+              AND ac.position = lc.input_end_position
+              AND (lc.input_head IS NULL OR ac.node_id = lc.input_head)
+             WHERE lc.session_id = ?1
+               AND lc.status = 'succeeded'
+               AND lc.input_end_position IS NOT NULL
+               AND lc.input_end_position > 0
+               AND lc.input_end_position < ?2
+             ORDER BY lc.id DESC
+             LIMIT 1",
+        )?
+        .query_row(params![sid, end], |r| r.get::<_, i64>(0))
+        .optional()?
+    } else {
+        None
+    };
     let started_at = Utc::now().timestamp_millis();
     let snapshot = prices
         .as_ref()
@@ -64,14 +97,15 @@ pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
         tx.node_id,
     )?;
     tx.prepare_cached(
-        "INSERT INTO llm_calls(id,session_id,model_id,reasoning_effort,input_end_position,input_head,started_at,status,pricing_snapshot,origin_node_id,origin_seq)
-         VALUES(?,?,?,?,?,?,?,'in_flight',?,?,?)",
+        "INSERT INTO llm_calls(id,session_id,model_id,reasoning_effort,cache_ttl,input_end_position,input_head,started_at,status,pricing_snapshot,origin_node_id,origin_seq)
+         VALUES(?,?,?,?,?,?,?,?,?,'in_flight',?,?,?)",
     )?
     .execute(params![
         call_id,
         sid,
         model_id,
         effort,
+        cache_ttl,
         end,
         head,
         started_at,
@@ -88,6 +122,8 @@ pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
         api_key: key,
         max_output_tokens,
         effort,
+        cache_ttl,
+        prev_cache_end,
         end,
         head,
     })
@@ -149,6 +185,7 @@ pub struct RetryRecord {
 #[derive(Clone, Default)]
 pub struct Report {
     pub protocol: crate::model::Protocol,
+    pub cache_ttl: Option<String>,
     pub response_id: Option<String>,
     pub http_status: Option<u16>,
     pub usage: Option<Value>,
@@ -203,7 +240,12 @@ impl Report {
                 &origin_node_id,
             )?;
             let full_usage = self.usage.filter(Value::is_object);
-            let bill = pricing::settle(self.protocol, snapshot, full_usage.as_ref());
+            let bill = pricing::settle(
+                self.protocol,
+                self.cache_ttl.as_deref(),
+                snapshot,
+                full_usage.as_ref(),
+            );
             let stored_usage = clamp_raw_usage(full_usage);
             let stored_reason = reason.map(|r| truncate_utf8(r, MAX_STORED_ERROR_SUMMARY_BYTES));
             let stored_response_id = clamp_response_id(self.response_id);
@@ -220,7 +262,7 @@ impl Report {
             tx.prepare_cached(
                 "UPDATE llm_calls SET finished_at=?, status=?, error_summary=?, upstream_response_id=?,
                  http_status=?, raw_usage=?, input_uncached_tokens=?, cache_read_tokens=?, cache_write_tokens=?,
-                 output_tokens=?, cost_nano_usd=?, pricing_snapshot=?,
+                 cache_write_1h_tokens=?, output_tokens=?, cost_nano_usd=?, pricing_snapshot=?,
                  request_bytes=?, response_bytes=?, ttfb_ms=?, ttft_ms=?, reasoning_tokens=?, retry_count=?, metrics=?,
                  origin_seq=? WHERE id=? AND status='in_flight'",
             )?
@@ -234,6 +276,7 @@ impl Report {
                 bill.input_uncached_tokens,
                 bill.cache_read_tokens,
                 bill.cache_write_tokens,
+                bill.cache_write_1h_tokens,
                 bill.output_tokens,
                 bill.cost_nano_usd,
                 bill.snapshot,
@@ -267,6 +310,7 @@ struct Call {
     model_id: ModelId,
     origin_node_id: String,
     reasoning_effort: Option<String>,
+    cache_ttl: Option<String>,
     input_end_position: Option<i64>,
     started_at: i64,
     finished_at: Option<i64>,
@@ -279,6 +323,7 @@ struct Call {
     input_uncached_tokens: Option<i64>,
     cache_read_tokens: Option<i64>,
     cache_write_tokens: Option<i64>,
+    cache_write_1h_tokens: Option<i64>,
     output_tokens: Option<i64>,
     reasoning_tokens: Option<i64>,
     pricing_snapshot: Option<Value>,
@@ -351,6 +396,7 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Call> {
         model_id: r.get("model_id")?,
         origin_node_id: r.get("origin_node_id")?,
         reasoning_effort: r.get("reasoning_effort")?,
+        cache_ttl: r.get("cache_ttl")?,
         input_end_position: r.get("input_end_position")?,
         started_at,
         finished_at,
@@ -363,6 +409,7 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Call> {
         input_uncached_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        cache_write_1h_tokens: r.get("cache_write_1h_tokens")?,
         output_tokens,
         reasoning_tokens: r.get("reasoning_tokens")?,
         pricing_snapshot,
@@ -522,6 +569,7 @@ struct CallsSummary {
     input_uncached_tokens: i64,
     cache_read_tokens: i64,
     cache_write_tokens: i64,
+    cache_write_1h_tokens: i64,
     output_tokens: i64,
     reasoning_tokens: i64,
     cost_nano_usd: i64,
@@ -555,6 +603,7 @@ async fn summary(
                    coalesce(sum(coalesce(input_uncached_tokens, 0)), 0),
                    coalesce(sum(coalesce(cache_read_tokens, 0)), 0),
                    coalesce(sum(coalesce(cache_write_tokens, 0)), 0),
+                   coalesce(sum(coalesce(cache_write_1h_tokens, 0)), 0),
                    coalesce(sum(coalesce(output_tokens, 0)), 0),
                    coalesce(sum(coalesce(reasoning_tokens, 0)), 0),
                    coalesce(sum(coalesce(cost_nano_usd, 0)), 0),
@@ -581,18 +630,19 @@ async fn summary(
                     input_uncached_tokens: r.get(3)?,
                     cache_read_tokens: r.get(4)?,
                     cache_write_tokens: r.get(5)?,
-                    output_tokens: r.get(6)?,
-                    reasoning_tokens: r.get(7)?,
-                    cost_nano_usd: r.get(8)?,
+                    cache_write_1h_tokens: r.get(6)?,
+                    output_tokens: r.get(7)?,
+                    reasoning_tokens: r.get(8)?,
+                    cost_nano_usd: r.get(9)?,
                     cache_saved_nano_usd: 0,
-                    unpriced_succeeded_count: r.get(9)?,
+                    unpriced_succeeded_count: r.get(10)?,
                     last_input_tokens: None,
-                    retry_count: r.get(10)?,
-                    total_request_bytes: r.get(11)?,
-                    total_response_bytes: r.get(12)?,
-                    avg_ttfb_ms: round2(r.get(13)?),
-                    avg_ttft_ms: round2(r.get(14)?),
-                    avg_net_tps: round2(r.get(15)?),
+                    retry_count: r.get(11)?,
+                    total_request_bytes: r.get(12)?,
+                    total_response_bytes: r.get(13)?,
+                    avg_ttfb_ms: round2(r.get(14)?),
+                    avg_ttft_ms: round2(r.get(15)?),
+                    avg_net_tps: round2(r.get(16)?),
                 })
             })?;
             summary.last_input_tokens = s.conn.prepare_cached(

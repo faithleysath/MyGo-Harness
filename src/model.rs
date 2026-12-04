@@ -52,6 +52,10 @@ impl Protocol {
         self != Self::AnthropicMessages || request::thinking_budget(effort).is_some()
     }
 
+    pub fn supports_cache_ttl(self, ttl: &str) -> bool {
+        self == Self::AnthropicMessages && matches!(ttl, "5m" | "1h")
+    }
+
     fn url(self, base: &str) -> String {
         let base = base.trim_end_matches('/');
         let path = match self {
@@ -86,6 +90,8 @@ pub struct Input {
     pub api_key: Option<String>,
     pub max_output_tokens: Option<i64>,
     pub effort: Option<String>,
+    pub cache_ttl: Option<String>,
+    pub prev_cache_end: Option<i64>,
     pub end: i64,
     pub head: Option<ContextNodeId>,
 }
@@ -660,6 +666,7 @@ impl App {
         out.current_head = input.head;
         let protocol = input.protocol;
         out.report.protocol = protocol;
+        out.report.cache_ttl = input.cache_ttl.clone();
         let call_origin = std::time::Instant::now();
         let body_stats = crate::media::RequestBodyStats::new();
         let body = match protocol {

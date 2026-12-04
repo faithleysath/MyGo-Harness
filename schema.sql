@@ -27,6 +27,8 @@ CREATE TABLE llm_models (
     input_modalities_ts TEXT NOT NULL DEFAULT '',
     reasoning_efforts TEXT NOT NULL CHECK(json_type(reasoning_efforts)='array'),
     reasoning_efforts_ts TEXT NOT NULL DEFAULT '',
+    cache_ttls TEXT NOT NULL DEFAULT '[]' CHECK(json_type(cache_ttls)='array'),
+    cache_ttls_ts TEXT NOT NULL DEFAULT '',
     pricing TEXT CHECK(pricing IS NULL OR json_type(pricing)='object'),
     pricing_ts TEXT NOT NULL DEFAULT '',
     archived_at INTEGER,
@@ -44,6 +46,7 @@ SELECT m.id,
        m.max_output_tokens,
        m.input_modalities,
        m.reasoning_efforts,
+       m.cache_ttls,
        m.pricing,
        m.archived_at,
        p.archived_at AS provider_archived_at,
@@ -106,6 +109,7 @@ CREATE TABLE sessions (
     local_error TEXT NOT NULL DEFAULT '',
     model_id TEXT NOT NULL,
     reasoning_effort TEXT,
+    cache_ttl TEXT CHECK (cache_ttl IS NULL OR cache_ttl IN ('5m','1h')),
     selection_ts TEXT NOT NULL DEFAULT '',
     active_head TEXT,
     active_head_ts TEXT NOT NULL DEFAULT '',
@@ -121,6 +125,7 @@ CREATE TABLE llm_calls (
     session_id TEXT,
     model_id TEXT NOT NULL,
     reasoning_effort TEXT,
+    cache_ttl TEXT CHECK (cache_ttl IS NULL OR cache_ttl IN ('5m','1h')),
     input_end_position INTEGER,
     input_head TEXT,
     started_at INTEGER NOT NULL,
@@ -133,6 +138,7 @@ CREATE TABLE llm_calls (
     input_uncached_tokens INTEGER CHECK(input_uncached_tokens IS NULL OR input_uncached_tokens>=0),
     cache_read_tokens INTEGER CHECK(cache_read_tokens IS NULL OR cache_read_tokens>=0),
     cache_write_tokens INTEGER CHECK(cache_write_tokens IS NULL OR cache_write_tokens>=0),
+    cache_write_1h_tokens INTEGER CHECK(cache_write_1h_tokens IS NULL OR cache_write_1h_tokens>=0),
     output_tokens INTEGER CHECK(output_tokens IS NULL OR output_tokens>=0),
     pricing_snapshot TEXT CHECK(pricing_snapshot IS NULL OR json_valid(pricing_snapshot)),
     cost_nano_usd INTEGER CHECK(cost_nano_usd IS NULL OR cost_nano_usd>=0),
@@ -328,4 +334,4 @@ CREATE TABLE watched_sessions (
     session_id TEXT PRIMARY KEY
 ) WITHOUT ROWID;
 
-PRAGMA user_version = 3;
+PRAGMA user_version = 4;

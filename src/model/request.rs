@@ -7,12 +7,15 @@ use crate::{Error, Result, id::SessionId, media, store::Db, tools};
 
 // Only the model and effort vary between calls. Cache the instructions and tool schemas
 // in wire format so a retry or a long-running tool loop need not reserialize them.
-fn static_fields(protocol: Protocol) -> &'static [u8] {
+fn static_fields(protocol: Protocol, cache_ttl: Option<&str>) -> &'static [u8] {
     static CHAT: OnceLock<Vec<u8>> = OnceLock::new();
-    static MESSAGES: OnceLock<Vec<u8>> = OnceLock::new();
+    static MESSAGES_5M: OnceLock<Vec<u8>> = OnceLock::new();
+    static MESSAGES_1H: OnceLock<Vec<u8>> = OnceLock::new();
+    let is_1h = protocol == Protocol::AnthropicMessages && cache_ttl == Some("1h");
     let cache = match protocol {
         Protocol::OpenaiChat => &CHAT,
-        Protocol::AnthropicMessages => &MESSAGES,
+        Protocol::AnthropicMessages if is_1h => &MESSAGES_1H,
+        Protocol::AnthropicMessages => &MESSAGES_5M,
         Protocol::OpenaiResponses => unreachable!(),
     };
     cache.get_or_init(|| {
@@ -40,8 +43,12 @@ fn static_fields(protocol: Protocol) -> &'static [u8] {
             serde_json::to_writer(&mut bytes, &system).unwrap();
         } else {
             bytes.extend_from_slice(br#","system":"#);
-            let system =
-                json!([{"type":"text","text":INSTRUCTIONS,"cache_control":{"type":"ephemeral"}}]);
+            let cc = if is_1h {
+                json!({"type":"ephemeral","ttl":"1h"})
+            } else {
+                json!({"type":"ephemeral"})
+            };
+            let system = json!([{"type":"text","text":INSTRUCTIONS,"cache_control":cc}]);
             serde_json::to_writer(&mut bytes, &system).unwrap();
             bytes.extend_from_slice(br#","messages":["#);
         }
@@ -140,9 +147,18 @@ pub(super) async fn body(
     }
     let mut prefix = serde_json::to_vec(&fields).map_err(|e| Error::internal(e.to_string()))?;
     prefix.pop(); // The static fields continue the same object and open its messages array.
-    prefix.extend_from_slice(static_fields(protocol));
+    prefix.extend_from_slice(static_fields(protocol, input.cache_ttl.as_deref()));
     media::messages_input(
-        db, sid, input.end, input.head, prefix, protocol, origin, stats,
+        db,
+        sid,
+        input.end,
+        input.head,
+        prefix,
+        protocol,
+        input.cache_ttl.clone(),
+        input.prev_cache_end,
+        origin,
+        stats,
     )
     .await
 }

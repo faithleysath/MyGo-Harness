@@ -132,6 +132,8 @@ type Document = Json<Map<String, Value>>;
 struct Selection {
     model_id: Option<ModelId>,
     reasoning_effort: Option<String>,
+    #[serde(default)]
+    cache_ttl: Option<String>,
 }
 
 impl Selection {
@@ -148,7 +150,8 @@ impl Selection {
         let Some(id) = self.model_id else {
             return Err(Error::bad("model_id is required"));
         };
-        let (modalities, efforts, protocol) = crate::catalog::available_capabilities(conn, id)?;
+        let (modalities, efforts, cache_ttls, protocol) =
+            crate::catalog::available_capabilities(conn, id)?;
         if let Some(effort) = &self.reasoning_effort
             && !efforts
                 .as_array()
@@ -156,6 +159,15 @@ impl Selection {
         {
             return Err(Error::bad(format!(
                 "model {id} does not support effort {effort}; available: {efforts}"
+            )));
+        }
+        if let Some(cache_ttl) = &self.cache_ttl
+            && !cache_ttls
+                .as_array()
+                .is_some_and(|opts| opts.iter().any(|v| v.as_str() == Some(cache_ttl)))
+        {
+            return Err(Error::bad(format!(
+                "model {id} does not support cache_ttl {cache_ttl}; available: {cache_ttls}"
             )));
         }
         Ok((modalities, protocol))
@@ -188,6 +200,7 @@ async fn create_session(
                 let next = Selection {
                     model_id: None,
                     reasoning_effort: None,
+                    cache_ttl: None,
                 }
                 .apply(fields)?;
                 next.validate(conn)?;
@@ -199,9 +212,9 @@ async fn create_session(
                 let ts = conn.tick_hlc()?;
                 let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
                 conn.execute(
-                    "INSERT INTO sessions(id,title,title_ts,created_at,updated_at,status_ts,model_id,reasoning_effort,selection_ts,sync_rev)
-                     VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    params![id, title, ts, now, now, ts, model_id, next.reasoning_effort, ts, rev],
+                    "INSERT INTO sessions(id,title,title_ts,created_at,updated_at,status_ts,model_id,reasoning_effort,cache_ttl,selection_ts,sync_rev)
+                     VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    params![id, title, ts, now, now, ts, model_id, next.reasoning_effort, next.cache_ttl, ts, rev],
                 )?;
                 crate::cluster::ledger::mark_session_watched(conn, id)?;
                 conn.stage_catalog();
@@ -253,8 +266,9 @@ pub(crate) async fn patch_session_local(
     if fields.is_empty() {
         return Err(Error::bad("expected session settings"));
     }
-    let has_selection =
-        fields.contains_key("model_id") || fields.contains_key("reasoning_effort");
+    let has_selection = fields.contains_key("model_id")
+        || fields.contains_key("reasoning_effort")
+        || fields.contains_key("cache_ttl");
     let title = extract_title(&mut fields)?;
     let active_head_req: Option<crate::id::ContextNodeId> = match fields.remove("active_head") {
         None => None,
@@ -310,6 +324,7 @@ pub(crate) async fn patch_session_local(
                 let current = Selection {
                     model_id: Some(cur_sess.model_id),
                     reasoning_effort: cur_sess.reasoning_effort,
+                    cache_ttl: cur_sess.cache_ttl,
                 };
                 let old_id = current.model_id;
                 let next = current.apply(fields)?;
@@ -335,16 +350,18 @@ pub(crate) async fn patch_session_local(
                     "UPDATE sessions
                      SET model_id=?2,
                          reasoning_effort=?3,
-                         selection_ts=coalesce(?4, selection_ts),
-                         title=coalesce(?5, title),
-                         title_ts=coalesce(?6, title_ts),
-                         updated_at=max(updated_at, ?7),
-                         sync_rev=?8
+                         cache_ttl=?4,
+                         selection_ts=coalesce(?5, selection_ts),
+                         title=coalesce(?6, title),
+                         title_ts=coalesce(?7, title_ts),
+                         updated_at=max(updated_at, ?8),
+                         sync_rev=?9
                      WHERE id=?1 AND deleted=0",
                     params![
                         sid,
                         model_id,
                         next.reasoning_effort,
+                        next.cache_ttl,
                         sel_ts,
                         title,
                         title_ts,
@@ -407,8 +424,9 @@ async fn fork_session(
     if from_head_req.is_some() && from_item_req.is_some() {
         return Err(Error::bad("specify at most one of from_head or from_item"));
     }
-    let has_model_override =
-        fields.contains_key("model_id") || fields.contains_key("reasoning_effort");
+    let has_model_override = fields.contains_key("model_id")
+        || fields.contains_key("reasoning_effort")
+        || fields.contains_key("cache_ttl");
     if !fields.is_empty() {
         if fields.get("model_id").is_some_and(Value::is_null) {
             return Err(Error::bad("model_id cannot be null"));
@@ -456,12 +474,13 @@ async fn fork_session(
                     let next = Selection {
                         model_id: Some(cur_sess.model_id),
                         reasoning_effort: cur_sess.reasoning_effort,
+                        cache_ttl: cur_sess.cache_ttl,
                     }
                     .apply(fields)?;
                     let mid = next
                         .model_id
                         .ok_or_else(|| Error::bad("model_id is required"))?;
-                    Some((mid, next.reasoning_effort))
+                    Some((mid, next.reasoning_effort, next.cache_ttl))
                 } else {
                     None
                 };

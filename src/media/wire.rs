@@ -197,6 +197,8 @@ struct History {
     after: i64,
     pass: Pass,
     protocol: Protocol,
+    cache_ttl: Option<String>,
+    prev_cache_end: Option<i64>,
     messages: Messages,
 }
 
@@ -255,6 +257,9 @@ impl History {
         } else {
             let call: Option<CallId> = row.get(3)?;
             let anthropic = matches!(self.protocol, Protocol::AnthropicMessages);
+            let cache_ttl = self.cache_ttl.as_deref();
+            let is_cache_pos =
+                |p: i64| anthropic && (p == self.end || self.prev_cache_end == Some(p));
             match &mut self.pass {
                 Pass::Items => {
                     if kind == "function_call" {
@@ -268,9 +273,9 @@ impl History {
                             "tool result has no preceding tool call in model history",
                         ));
                     }
-                    let mark_cache = anthropic && pos == self.end && kind != "function_call";
+                    let mark_cache = kind != "function_call" && is_cache_pos(pos);
                     self.messages
-                        .item(page, conn, kind, &row.get(2)?, call, mark_cache)?;
+                        .item(page, conn, kind, &row.get(2)?, call, mark_cache, cache_ttl)?;
                 }
                 Pass::Calls {
                     id,
@@ -288,7 +293,7 @@ impl History {
                     {
                         *outstanding += 1;
                         self.messages
-                            .item(page, conn, kind, &row.get(2)?, call, false)?;
+                            .item(page, conn, kind, &row.get(2)?, call, false, cache_ttl)?;
                     } else {
                         self.finish_pass()?;
                         return Ok(false);
@@ -297,11 +302,16 @@ impl History {
                 Pass::Results {
                     last, first_media, ..
                 } => {
-                    let mark_cache = anthropic && pos == *last && *last == self.end;
+                    let mark_cache = pos == *last && is_cache_pos(*last);
                     if kind == "function_call_output"
-                        && self
-                            .messages
-                            .result(page, conn, &row.get(2)?, false, mark_cache)?
+                        && self.messages.result(
+                            page,
+                            conn,
+                            &row.get(2)?,
+                            false,
+                            mark_cache,
+                            cache_ttl,
+                        )?
                     {
                         first_media.get_or_insert(pos);
                     }
@@ -309,7 +319,7 @@ impl History {
                 Pass::Media { .. } => {
                     if kind == "function_call_output" {
                         self.messages
-                            .result(page, conn, &row.get(2)?, true, false)?;
+                            .result(page, conn, &row.get(2)?, true, false, cache_ttl)?;
                     }
                 }
             }
@@ -398,6 +408,8 @@ pub(crate) async fn messages_input(
     head: Option<ContextNodeId>,
     mut prefix: Vec<u8>,
     protocol: Protocol,
+    cache_ttl: Option<String>,
+    prev_cache_end: Option<i64>,
     origin: Instant,
     stats: Arc<RequestBodyStats>,
 ) -> Result<reqwest::Body> {
@@ -418,6 +430,8 @@ pub(crate) async fn messages_input(
         after: 0,
         pass: Pass::Items,
         protocol,
+        cache_ttl,
+        prev_cache_end: prev_cache_end.filter(|&p| p > 0 && p < end),
         messages: Messages::new(protocol),
     };
     let (mut page, mut next) = db.call(move |s| history.read(&s.conn, prefix)).await?;

@@ -180,7 +180,7 @@ impl App {
                         return Ok((current, StartEffect::None));
                     }
                     let model_id = current.model_id;
-                    let (modalities, _, protocol) =
+                    let (modalities, _, _, protocol) =
                         crate::catalog::available_capabilities(conn, model_id)?;
                     if current.status == SessionStatus::Pausing {
                         return Err(Error::conflict("session is pausing"));

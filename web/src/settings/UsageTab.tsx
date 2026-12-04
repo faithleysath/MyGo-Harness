@@ -244,6 +244,7 @@ export function UsageTab({
                     <span class="mono">{model ? model.model_key : c.model_id}</span>
                     <span class={`pill pill-${c.status}`}>{statusText(c.status, locale)}</span>
                     {c.reasoning_effort && <span class="pill">{c.reasoning_effort}</span>}
+                    {c.cache_ttl && <span class="pill">TTL {c.cache_ttl}</span>}
                     {(c.retry_count ?? 0) > 0 && (
                       <span class="pill pill-paused xs">+{c.retry_count} {t("retries")}</span>
                     )}

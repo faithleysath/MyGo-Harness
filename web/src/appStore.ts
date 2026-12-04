@@ -978,9 +978,11 @@ export async function createSession(): Promise<"ok" | "no_models" | "error"> {
     }
     let savedModelId: string | null = null;
     let savedEffort: string | null = null;
+    let savedCacheTtl: string | null = null;
     try {
       savedModelId = localStorage.getItem("mygo_last_model_id");
       savedEffort = localStorage.getItem("mygo_last_reasoning_effort");
+      savedCacheTtl = localStorage.getItem("mygo_last_cache_ttl");
     } catch {}
     const selected =
       (savedModelId ? available.find((x) => x.id === savedModelId) : undefined) || available[0];
@@ -988,10 +990,14 @@ export async function createSession(): Promise<"ok" | "no_models" | "error"> {
     if (savedEffort && selected.reasoning_efforts.includes(savedEffort)) {
       body.reasoning_effort = savedEffort;
     }
+    if (savedCacheTtl && selected.cache_ttls?.includes(savedCacheTtl)) {
+      body.cache_ttl = savedCacheTtl;
+    }
     const s = await apiFetch<SessionInfo>("/sessions", { method: "POST", body });
     try {
       localStorage.setItem("mygo_last_model_id", s.model_id);
       if (s.reasoning_effort) localStorage.setItem("mygo_last_reasoning_effort", s.reasoning_effort);
+      if (s.cache_ttl) localStorage.setItem("mygo_last_cache_ttl", s.cache_ttl);
     } catch {}
     const added = globalSync
       ? globalSync.onLocalCreated(s)
@@ -1022,19 +1028,24 @@ export async function deleteSession(sid: string): Promise<void> {
 
 export async function patchSession(
   sid: string,
-  patch: Partial<Pick<SessionInfo, "title" | "model_id" | "reasoning_effort" | "active_head">>
+  patch: Partial<Pick<SessionInfo, "title" | "model_id" | "reasoning_effort" | "cache_ttl" | "active_head">>
 ): Promise<void> {
   setBannerErr("");
   const baseVersion = globalSync?.getSessionVersion(sid) ?? 0;
   try {
     const updated = await apiFetch<SessionInfo>(`/sessions/${sid}`, { method: "PATCH", body: patch });
-    if (patch.model_id !== undefined || patch.reasoning_effort !== undefined) {
+    if (patch.model_id !== undefined || patch.reasoning_effort !== undefined || patch.cache_ttl !== undefined) {
       try {
         localStorage.setItem("mygo_last_model_id", updated.model_id);
         if (updated.reasoning_effort) {
           localStorage.setItem("mygo_last_reasoning_effort", updated.reasoning_effort);
         } else {
           localStorage.removeItem("mygo_last_reasoning_effort");
+        }
+        if (updated.cache_ttl) {
+          localStorage.setItem("mygo_last_cache_ttl", updated.cache_ttl);
+        } else {
+          localStorage.removeItem("mygo_last_cache_ttl");
         }
       } catch {}
     }

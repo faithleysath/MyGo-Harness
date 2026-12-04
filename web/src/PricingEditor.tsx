@@ -9,6 +9,7 @@ export interface PriceRates {
   output?: string | null;
   cache_read?: string | null;
   cache_write?: string | null;
+  cache_write_1h?: string | null;
 }
 
 export interface PriceTier {
@@ -58,19 +59,20 @@ type Errors = Record<string, Msg>;
 type RateKey = keyof PriceRates;
 type T = (message: Msg) => string;
 
-const rateKeys: RateKey[] = ["input", "output", "cache_read", "cache_write"];
+const rateKeys: RateKey[] = ["input", "output", "cache_read", "cache_write", "cache_write_1h"];
 const rateLabels: Record<RateKey, Msg> = {
   input: "Input",
   output: "Output",
   cache_read: "Cache Read",
   cache_write: "Cache Write",
+  cache_write_1h: "Cache Write (1h)",
 };
 const weekdays: Msg[] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 function emptyTier(): DraftTier {
   return {
     up_to_input_tokens: null,
-    rates: { input: null, output: null, cache_read: null, cache_write: null },
+    rates: { input: null, output: null, cache_read: null, cache_write: null, cache_write_1h: null },
   };
 }
 

@@ -169,12 +169,23 @@ impl HlcClock {
             }
         }
         {
-            let timestamps: [Option<String>; 7] = conn.query_row(
+            let timestamps: [Option<String>; 8] = conn.query_row(
                 "SELECT max(identity_ts), max(context_window_ts), max(max_output_ts), max(input_modalities_ts),
-                        max(reasoning_efforts_ts), max(pricing_ts), max(archived_ts)
+                        max(reasoning_efforts_ts), max(cache_ttls_ts), max(pricing_ts), max(archived_ts)
                  FROM llm_models",
                 [],
-                |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?]),
+                |r| {
+                    Ok([
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ])
+                },
             )?;
             for ts in timestamps.into_iter().flatten() {
                 self.observe(&ts);
@@ -365,6 +376,10 @@ pub struct ProviderWire {
     pub sync_rev: i64,
 }
 
+fn default_empty_json_array() -> String {
+    "[]".to_owned()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelWire {
     pub id: ModelId,
@@ -379,6 +394,10 @@ pub struct ModelWire {
     pub input_modalities_ts: String,
     pub reasoning_efforts: String,
     pub reasoning_efforts_ts: String,
+    #[serde(default = "default_empty_json_array")]
+    pub cache_ttls: String,
+    #[serde(default)]
+    pub cache_ttls_ts: String,
     pub pricing: Option<String>,
     pub pricing_ts: String,
     pub archived_at: Option<i64>,
@@ -434,6 +453,8 @@ pub struct SessionWire {
     pub status_ts: String,
     pub model_id: String,
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl: Option<String>,
     pub selection_ts: String,
     pub active_head: Option<ContextNodeId>,
     pub active_head_ts: String,
@@ -447,6 +468,8 @@ pub struct LlmCallWire {
     pub session_id: Option<SessionId>,
     pub model_id: ModelId,
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl: Option<String>,
     pub input_end_position: Option<i64>,
     #[serde(default)]
     pub input_head: Option<ContextNodeId>,
@@ -460,6 +483,8 @@ pub struct LlmCallWire {
     pub input_uncached_tokens: Option<i64>,
     pub cache_read_tokens: Option<i64>,
     pub cache_write_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
     pub pricing_snapshot: Option<String>,
     pub cost_nano_usd: Option<i64>,
@@ -639,6 +664,31 @@ fn lww_take_pair<A, B>(
     } else {
         false
     }
+}
+
+fn lww_take_triple<A, B, C>(
+    cur_a: &mut A,
+    cur_b: &mut B,
+    cur_c: &mut C,
+    cur_ts: &mut String,
+    in_a: A,
+    in_b: B,
+    in_c: C,
+    in_ts: &str,
+) -> bool {
+    if in_ts > cur_ts.as_str() {
+        *cur_a = in_a;
+        *cur_b = in_b;
+        *cur_c = in_c;
+        *cur_ts = in_ts.to_owned();
+        true
+    } else {
+        false
+    }
+}
+
+fn sanitize_cache_ttl(v: Option<&str>) -> Option<String> {
+    v.filter(|s| matches!(*s, "5m" | "1h")).map(str::to_owned)
 }
 
 pub fn mark_session_watched(conn: &Connection, sid: SessionId) -> Result<bool> {
@@ -1749,6 +1799,7 @@ pub fn merge_model_wire(tx: &mut DbTx<'_>, w: &ModelWire) -> Result<(bool, Optio
         &w.max_output_ts,
         &w.input_modalities_ts,
         &w.reasoning_efforts_ts,
+        &w.cache_ttls_ts,
         &w.pricing_ts,
         &w.archived_ts,
     ] {
@@ -1756,6 +1807,13 @@ pub fn merge_model_wire(tx: &mut DbTx<'_>, w: &ModelWire) -> Result<(bool, Optio
         tx.observe_hlc(ts);
     }
     let conn = tx.conn;
+    let wire_cache_ttls = if serde_json::from_str::<Value>(&w.cache_ttls)
+        .is_ok_and(|v| v.is_array())
+    {
+        w.cache_ttls.clone()
+    } else {
+        "[]".to_owned()
+    };
 
     let local = conn
         .prepare_cached(
@@ -1764,6 +1822,7 @@ pub fn merge_model_wire(tx: &mut DbTx<'_>, w: &ModelWire) -> Result<(bool, Optio
                     max_output_tokens, max_output_ts,
                     input_modalities, input_modalities_ts,
                     reasoning_efforts, reasoning_efforts_ts,
+                    cache_ttls, cache_ttls_ts,
                     pricing, pricing_ts, archived_at, archived_ts
              FROM llm_models WHERE id=?",
         )?
@@ -1780,10 +1839,12 @@ pub fn merge_model_wire(tx: &mut DbTx<'_>, w: &ModelWire) -> Result<(bool, Optio
                 r.get::<_, String>(8)?,
                 r.get::<_, String>(9)?,
                 r.get::<_, String>(10)?,
-                r.get::<_, Option<String>>(11)?,
+                r.get::<_, String>(11)?,
                 r.get::<_, String>(12)?,
-                r.get::<_, Option<i64>>(13)?,
+                r.get::<_, Option<String>>(13)?,
                 r.get::<_, String>(14)?,
+                r.get::<_, Option<i64>>(15)?,
+                r.get::<_, String>(16)?,
             ))
         })
         .optional()?;
@@ -1800,6 +1861,8 @@ pub fn merge_model_wire(tx: &mut DbTx<'_>, w: &ModelWire) -> Result<(bool, Optio
         modalities_ts,
         efforts,
         efforts_ts,
+        cache_ttls,
+        cache_ttls_ts,
         pricing,
         pricing_ts,
         archived_at,
@@ -1817,6 +1880,8 @@ pub fn merge_model_wire(tx: &mut DbTx<'_>, w: &ModelWire) -> Result<(bool, Optio
             w.input_modalities_ts.clone(),
             w.reasoning_efforts.clone(),
             w.reasoning_efforts_ts.clone(),
+            wire_cache_ttls,
+            w.cache_ttls_ts.clone(),
             w.pricing.clone(),
             w.pricing_ts.clone(),
             w.archived_at,
@@ -1834,6 +1899,8 @@ pub fn merge_model_wire(tx: &mut DbTx<'_>, w: &ModelWire) -> Result<(bool, Optio
             mut modalities_ts,
             mut efforts,
             mut efforts_ts,
+            mut cache_ttls,
+            mut cache_ttls_ts,
             mut pricing,
             mut pricing_ts,
             mut archived_at,
@@ -1867,6 +1934,12 @@ pub fn merge_model_wire(tx: &mut DbTx<'_>, w: &ModelWire) -> Result<(bool, Optio
                 w.reasoning_efforts.clone(),
                 &w.reasoning_efforts_ts,
             );
+            changed |= lww_take(
+                &mut cache_ttls,
+                &mut cache_ttls_ts,
+                wire_cache_ttls,
+                &w.cache_ttls_ts,
+            );
             changed |= lww_take(&mut pricing, &mut pricing_ts, w.pricing.clone(), &w.pricing_ts);
             changed |= lww_take(
                 &mut archived_at,
@@ -1889,6 +1962,8 @@ pub fn merge_model_wire(tx: &mut DbTx<'_>, w: &ModelWire) -> Result<(bool, Optio
                 modalities_ts,
                 efforts,
                 efforts_ts,
+                cache_ttls,
+                cache_ttls_ts,
                 pricing,
                 pricing_ts,
                 archived_at,
@@ -1905,14 +1980,16 @@ pub fn merge_model_wire(tx: &mut DbTx<'_>, w: &ModelWire) -> Result<(bool, Optio
             max_output_tokens, max_output_ts,
             input_modalities, input_modalities_ts,
             reasoning_efforts, reasoning_efforts_ts,
+            cache_ttls, cache_ttls_ts,
             pricing, pricing_ts, archived_at, archived_ts, sync_rev
-         ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(id) DO UPDATE SET
             provider_id=excluded.provider_id, model_key=excluded.model_key, identity_ts=excluded.identity_ts,
             context_window_tokens=excluded.context_window_tokens, context_window_ts=excluded.context_window_ts,
             max_output_tokens=excluded.max_output_tokens, max_output_ts=excluded.max_output_ts,
             input_modalities=excluded.input_modalities, input_modalities_ts=excluded.input_modalities_ts,
             reasoning_efforts=excluded.reasoning_efforts, reasoning_efforts_ts=excluded.reasoning_efforts_ts,
+            cache_ttls=excluded.cache_ttls, cache_ttls_ts=excluded.cache_ttls_ts,
             pricing=excluded.pricing, pricing_ts=excluded.pricing_ts,
             archived_at=excluded.archived_at, archived_ts=excluded.archived_ts,
             sync_rev=excluded.sync_rev",
@@ -1930,6 +2007,8 @@ pub fn merge_model_wire(tx: &mut DbTx<'_>, w: &ModelWire) -> Result<(bool, Optio
         modalities_ts,
         efforts,
         efforts_ts,
+        cache_ttls,
+        cache_ttls_ts,
         pricing,
         pricing_ts,
         archived_at,
@@ -2446,7 +2525,7 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
         .prepare_cached(
             "SELECT title, title_ts, created_at, updated_at,
                     status, last_error, status_ts,
-                    model_id, reasoning_effort, selection_ts,
+                    model_id, reasoning_effort, cache_ttl, selection_ts,
                     active_head, active_head_ts, deleted
              FROM sessions WHERE id=?",
         )?
@@ -2461,15 +2540,16 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
                 r.get::<_, String>(6)?,
                 r.get::<_, String>(7)?,
                 r.get::<_, Option<String>>(8)?,
-                r.get::<_, String>(9)?,
-                r.get::<_, Option<ContextNodeId>>(10)?,
-                r.get::<_, String>(11)?,
-                r.get::<_, bool>(12)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, String>(10)?,
+                r.get::<_, Option<ContextNodeId>>(11)?,
+                r.get::<_, String>(12)?,
+                r.get::<_, bool>(13)?,
             ))
         })
         .optional()?;
 
-    if local.as_ref().is_some_and(|r| r.12) {
+    if local.as_ref().is_some_and(|r| r.13) {
         return Ok(SessionMergeResult::Unchanged);
     }
     if w.deleted {
@@ -2477,14 +2557,14 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
         conn.prepare_cached(
             "INSERT INTO sessions(
                 id, title, title_ts, created_at, updated_at,
-                status, last_error, status_ts, model_id, reasoning_effort, selection_ts,
+                status, last_error, status_ts, model_id, reasoning_effort, cache_ttl, selection_ts,
                 active_head, active_head_ts, deleted, sync_rev
-             ) VALUES(?1,'','',0,0,'idle','','','',NULL,'',NULL,'',1,?2)
+             ) VALUES(?1,'','',0,0,'idle','','','',NULL,NULL,'',NULL,'',1,?2)
              ON CONFLICT(id) DO UPDATE SET
                 deleted=1, title='', title_ts='', created_at=0, updated_at=0,
                 status='idle', last_error='', status_ts='',
                 local_status=NULL, local_error='',
-                model_id='', reasoning_effort=NULL, selection_ts='',
+                model_id='', reasoning_effort=NULL, cache_ttl=NULL, selection_ts='',
                 active_head=NULL, active_head_ts='', sync_rev=excluded.sync_rev",
         )?
         .execute(params![w.id, rev])?;
@@ -2498,6 +2578,7 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
     }
 
     let wire_status = if w.status == "paused" { "paused" } else { "idle" };
+    let wire_cache_ttl = sanitize_cache_ttl(w.cache_ttl.as_deref());
     let bounded_wire_err = crate::calls::truncate_utf8(
         w.last_error.as_str(),
         crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES,
@@ -2518,6 +2599,7 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
         status_ts,
         model_id,
         reasoning_effort,
+        cache_ttl,
         selection_ts,
         active_head,
         active_head_ts,
@@ -2533,6 +2615,7 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
             w.status_ts.clone(),
             w.model_id.clone(),
             w.reasoning_effort.clone(),
+            wire_cache_ttl,
             w.selection_ts.clone(),
             w.active_head,
             w.active_head_ts.clone(),
@@ -2548,6 +2631,7 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
             mut status_ts,
             mut model_id,
             mut reasoning_effort,
+            mut cache_ttl,
             mut selection_ts,
             mut active_head,
             mut active_head_ts,
@@ -2575,12 +2659,14 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
                 &w.status_ts,
             );
             if !w.model_id.is_empty() {
-                changed |= lww_take_pair(
+                changed |= lww_take_triple(
                     &mut model_id,
                     &mut reasoning_effort,
+                    &mut cache_ttl,
                     &mut selection_ts,
                     w.model_id.clone(),
                     w.reasoning_effort.clone(),
+                    wire_cache_ttl,
                     &w.selection_ts,
                 );
             }
@@ -2603,6 +2689,7 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
                 status_ts,
                 model_id,
                 reasoning_effort,
+                cache_ttl,
                 selection_ts,
                 active_head,
                 active_head_ts,
@@ -2615,15 +2702,15 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
     conn.prepare_cached(
         "INSERT INTO sessions(
             id, title, title_ts, created_at, updated_at,
-            status, last_error, status_ts, model_id, reasoning_effort, selection_ts,
+            status, last_error, status_ts, model_id, reasoning_effort, cache_ttl, selection_ts,
             active_head, active_head_ts, deleted, sync_rev
-         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,?14)
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,0,?15)
          ON CONFLICT(id) DO UPDATE SET
             title=excluded.title, title_ts=excluded.title_ts,
             created_at=excluded.created_at, updated_at=excluded.updated_at,
             status=excluded.status, last_error=excluded.last_error, status_ts=excluded.status_ts,
             model_id=excluded.model_id, reasoning_effort=excluded.reasoning_effort,
-            selection_ts=excluded.selection_ts,
+            cache_ttl=excluded.cache_ttl, selection_ts=excluded.selection_ts,
             active_head=excluded.active_head, active_head_ts=excluded.active_head_ts,
             sync_rev=excluded.sync_rev",
     )?
@@ -2638,6 +2725,7 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
         status_ts,
         model_id,
         reasoning_effort,
+        cache_ttl,
         selection_ts,
         active_head,
         active_head_ts,
@@ -2706,6 +2794,8 @@ pub fn merge_llm_call_wire(conn: &Connection, w: &LlmCallWire) -> Result<bool> {
     let ttfb_ms = w.ttfb_ms.filter(|v| *v >= 0);
     let ttft_ms = w.ttft_ms.filter(|v| *v >= 0);
     let reasoning_tokens = w.reasoning_tokens.filter(|v| *v >= 0);
+    let cache_write_1h_tokens = w.cache_write_1h_tokens.filter(|v| *v >= 0);
+    let cache_ttl = sanitize_cache_ttl(w.cache_ttl.as_deref());
     let retry_count = w.retry_count.unwrap_or(0).max(0);
 
     let mut changed = false;
@@ -2713,19 +2803,20 @@ pub fn merge_llm_call_wire(conn: &Connection, w: &LlmCallWire) -> Result<bool> {
         None => {
             conn.prepare_cached(
                 "INSERT INTO llm_calls(
-                    id, session_id, model_id, reasoning_effort, input_end_position, input_head,
+                    id, session_id, model_id, reasoning_effort, cache_ttl, input_end_position, input_head,
                     started_at, finished_at, status, upstream_response_id, http_status,
                     error_summary, raw_usage, input_uncached_tokens, cache_read_tokens,
-                    cache_write_tokens, output_tokens, pricing_snapshot, cost_nano_usd,
+                    cache_write_tokens, cache_write_1h_tokens, output_tokens, pricing_snapshot, cost_nano_usd,
                     request_bytes, response_bytes, ttfb_ms, ttft_ms, reasoning_tokens,
                     retry_count, metrics, origin_node_id, origin_seq
-                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             )?
             .execute(params![
                 w.id,
                 effective_sid,
                 w.model_id,
                 &w.reasoning_effort,
+                &cache_ttl,
                 w.input_end_position,
                 w.input_head,
                 w.started_at,
@@ -2738,6 +2829,7 @@ pub fn merge_llm_call_wire(conn: &Connection, w: &LlmCallWire) -> Result<bool> {
                 w.input_uncached_tokens,
                 w.cache_read_tokens,
                 w.cache_write_tokens,
+                cache_write_1h_tokens,
                 w.output_tokens,
                 &w.pricing_snapshot,
                 w.cost_nano_usd,
@@ -2771,10 +2863,10 @@ pub fn merge_llm_call_wire(conn: &Connection, w: &LlmCallWire) -> Result<bool> {
                          SET session_id=?2, finished_at=?3, status=?4, upstream_response_id=?5,
                              http_status=?6, error_summary=?7, raw_usage=?8,
                              input_uncached_tokens=?9, cache_read_tokens=?10,
-                             cache_write_tokens=?11, output_tokens=?12,
-                             pricing_snapshot=?13, cost_nano_usd=?14,
-                             request_bytes=?15, response_bytes=?16, ttfb_ms=?17, ttft_ms=?18,
-                             reasoning_tokens=?19, retry_count=?20, metrics=?21, origin_seq=?22
+                             cache_write_tokens=?11, cache_write_1h_tokens=?12, output_tokens=?13,
+                             pricing_snapshot=?14, cost_nano_usd=?15,
+                             request_bytes=?16, response_bytes=?17, ttfb_ms=?18, ttft_ms=?19,
+                             reasoning_tokens=?20, retry_count=?21, metrics=?22, origin_seq=?23
                          WHERE id=?1",
                     )?
                     .execute(params![
@@ -2789,6 +2881,7 @@ pub fn merge_llm_call_wire(conn: &Connection, w: &LlmCallWire) -> Result<bool> {
                         w.input_uncached_tokens,
                         w.cache_read_tokens,
                         w.cache_write_tokens,
+                        cache_write_1h_tokens,
                         w.output_tokens,
                         &w.pricing_snapshot,
                         w.cost_nano_usd,
@@ -3522,6 +3615,7 @@ pub fn read_catalog_delta(
                 max_output_tokens, max_output_ts,
                 input_modalities, input_modalities_ts,
                 reasoning_efforts, reasoning_efforts_ts,
+                cache_ttls, cache_ttls_ts,
                 pricing, pricing_ts, archived_at, archived_ts, sync_rev
          FROM llm_models WHERE id=?1",
     )?;
@@ -3531,7 +3625,7 @@ pub fn read_catalog_delta(
     let mut mcp_stmt = conn.prepare_cached(&mcp_sql)?;
     let mut sess_stmt = conn.prepare_cached(
         "SELECT id, title, title_ts, created_at, updated_at,
-                status, last_error, status_ts, model_id, reasoning_effort, selection_ts,
+                status, last_error, status_ts, model_id, reasoning_effort, cache_ttl, selection_ts,
                 active_head, active_head_ts, deleted, sync_rev
          FROM sessions WHERE id=?1",
     )?;
@@ -3566,11 +3660,13 @@ pub fn read_catalog_delta(
                             input_modalities_ts: r.get(9)?,
                             reasoning_efforts: r.get(10)?,
                             reasoning_efforts_ts: r.get(11)?,
-                            pricing: r.get(12)?,
-                            pricing_ts: r.get(13)?,
-                            archived_at: r.get(14)?,
-                            archived_ts: r.get(15)?,
-                            sync_rev: r.get(16)?,
+                            cache_ttls: r.get(12)?,
+                            cache_ttls_ts: r.get(13)?,
+                            pricing: r.get(14)?,
+                            pricing_ts: r.get(15)?,
+                            archived_at: r.get(16)?,
+                            archived_ts: r.get(17)?,
+                            sync_rev: r.get(18)?,
                         })
                     })
                     .optional()?
@@ -3600,11 +3696,12 @@ pub fn read_catalog_delta(
                             status_ts: r.get(7)?,
                             model_id: r.get(8)?,
                             reasoning_effort: r.get(9)?,
-                            selection_ts: r.get(10)?,
-                            active_head: r.get(11)?,
-                            active_head_ts: r.get(12)?,
-                            deleted: r.get(13)?,
-                            sync_rev: r.get(14)?,
+                            cache_ttl: r.get(10)?,
+                            selection_ts: r.get(11)?,
+                            active_head: r.get(12)?,
+                            active_head_ts: r.get(13)?,
+                            deleted: r.get(14)?,
+                            sync_rev: r.get(15)?,
                         })
                     })
                     .optional()?
@@ -3657,10 +3754,10 @@ pub fn read_catalog_delta(
          ORDER BY origin_seq ASC, id ASC LIMIT ?7",
     )?;
     let mut call_full_stmt = conn.prepare_cached(
-        "SELECT id, session_id, model_id, reasoning_effort, input_end_position, input_head,
+        "SELECT id, session_id, model_id, reasoning_effort, cache_ttl, input_end_position, input_head,
                 started_at, finished_at, status, upstream_response_id, http_status,
                 error_summary, raw_usage, input_uncached_tokens, cache_read_tokens,
-                cache_write_tokens, output_tokens, pricing_snapshot, cost_nano_usd,
+                cache_write_tokens, cache_write_1h_tokens, output_tokens, pricing_snapshot, cost_nano_usd,
                 request_bytes, response_bytes, ttfb_ms, ttft_ms, reasoning_tokens,
                 retry_count, metrics, origin_node_id, origin_seq
          FROM llm_calls WHERE id = ?1",
@@ -3717,35 +3814,37 @@ pub fn read_catalog_delta(
                         session_id: r.get(1)?,
                         model_id: r.get(2)?,
                         reasoning_effort: r.get(3)?,
-                        input_end_position: r.get(4)?,
-                        input_head: r.get(5)?,
-                        started_at: r.get(6)?,
-                        finished_at: r.get(7)?,
-                        status: r.get(8)?,
-                        upstream_response_id: crate::calls::clamp_response_id(r.get(9)?),
-                        http_status: r.get(10)?,
-                        error_summary: r.get::<_, Option<String>>(11)?.map(|s| {
+                        cache_ttl: r.get(4)?,
+                        input_end_position: r.get(5)?,
+                        input_head: r.get(6)?,
+                        started_at: r.get(7)?,
+                        finished_at: r.get(8)?,
+                        status: r.get(9)?,
+                        upstream_response_id: crate::calls::clamp_response_id(r.get(10)?),
+                        http_status: r.get(11)?,
+                        error_summary: r.get::<_, Option<String>>(12)?.map(|s| {
                             crate::calls::truncate_utf8(
                                 &s,
                                 crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES,
                             )
                         }),
-                        raw_usage: crate::calls::clamp_raw_usage_str(r.get(12)?),
-                        input_uncached_tokens: r.get(13)?,
-                        cache_read_tokens: r.get(14)?,
-                        cache_write_tokens: r.get(15)?,
-                        output_tokens: r.get(16)?,
-                        pricing_snapshot: r.get(17)?,
-                        cost_nano_usd: r.get(18)?,
-                        request_bytes: r.get(19)?,
-                        response_bytes: r.get(20)?,
-                        ttfb_ms: r.get(21)?,
-                        ttft_ms: r.get(22)?,
-                        reasoning_tokens: r.get(23)?,
-                        retry_count: Some(r.get(24)?),
-                        metrics: crate::calls::clamp_metrics_str(r.get(25)?),
-                        origin_node_id: r.get(26)?,
-                        origin_seq: r.get(27)?,
+                        raw_usage: crate::calls::clamp_raw_usage_str(r.get(13)?),
+                        input_uncached_tokens: r.get(14)?,
+                        cache_read_tokens: r.get(15)?,
+                        cache_write_tokens: r.get(16)?,
+                        cache_write_1h_tokens: r.get(17)?,
+                        output_tokens: r.get(18)?,
+                        pricing_snapshot: r.get(19)?,
+                        cost_nano_usd: r.get(20)?,
+                        request_bytes: r.get(21)?,
+                        response_bytes: r.get(22)?,
+                        ttfb_ms: r.get(23)?,
+                        ttft_ms: r.get(24)?,
+                        reasoning_tokens: r.get(25)?,
+                        retry_count: Some(r.get(26)?),
+                        metrics: crate::calls::clamp_metrics_str(r.get(27)?),
+                        origin_node_id: r.get(28)?,
+                        origin_seq: r.get(29)?,
                     })
                 })
                 .optional()?

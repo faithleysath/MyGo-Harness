@@ -211,7 +211,7 @@ function TopBar({
   onOpenSidebar: () => void;
   onPatchSession: (
     sid: string,
-    patch: Partial<Pick<SessionInfo, "title" | "model_id" | "reasoning_effort" | "active_head">>
+    patch: Partial<Pick<SessionInfo, "title" | "model_id" | "reasoning_effort" | "cache_ttl" | "active_head">>
   ) => void;
   onForkSession: (sid: string, opts?: { from_head?: string; from_item?: string }) => void;
   onDeleteBranch: (sid: string, headId: string) => void;

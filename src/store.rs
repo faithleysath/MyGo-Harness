@@ -607,7 +607,7 @@ impl Enqueue {
         let model_id: ModelId = tx
             .prepare_cached("SELECT model_id FROM sessions WHERE id=? AND deleted=0")?
             .query_row([self.sid], |row| row.get(0))?;
-        let (modalities, _, protocol) = crate::catalog::available_capabilities(tx, model_id)?;
+        let (modalities, _, _, protocol) = crate::catalog::available_capabilities(tx, model_id)?;
         crate::media::validate_message(tx, &self.content, protocol, &modalities)?;
         let id = ItemId::new()?;
         let seq = next_origin_seq(tx, &session_scope(self.sid), tx.node_id)?;
@@ -1077,7 +1077,7 @@ fn history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryItem> {
 
 pub const SESSION_SELECT: &str = "SELECT id,title,created_at,updated_at,coalesce(local_status,status),reasoning_effort,
                 CASE WHEN local_status IS NOT NULL THEN local_error ELSE last_error END,
-                model_id,active_head
+                model_id,active_head,cache_ttl
          FROM sessions";
 
 pub fn session(conn: &Connection, sid: SessionId) -> Result<Session> {
@@ -1093,6 +1093,8 @@ pub struct Session {
     pub updated_at: i64,
     pub status: SessionStatus,
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub cache_ttl: Option<String>,
     pub last_error: String,
     pub model_id: ModelId,
     #[serde(default)]
@@ -1141,6 +1143,7 @@ pub fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         updated_at: row.get(3)?,
         status: row.get(4)?,
         reasoning_effort: row.get(5)?,
+        cache_ttl: row.get(9)?,
         last_error: row.get(6)?,
         model_id: row.get(7)?,
         active_head: row.get(8)?,
@@ -1351,7 +1354,7 @@ pub fn publish_tools(
 }
 
 const BATCH_BYTES: usize = 64 * 1024;
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
@@ -1396,6 +1399,9 @@ fn migrate_schema(conn: &Connection, version: i64) -> Result<()> {
     }
     if version < 3 {
         apply_idempotent_sql(conn, include_str!("../migrations/0003_peer_revocations.sql"))?;
+    }
+    if version < 4 {
+        apply_idempotent_sql(conn, include_str!("../migrations/0004_anthropic_cache_ttl.sql"))?;
     }
     let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if current != SCHEMA_VERSION {
@@ -1667,13 +1673,14 @@ pub fn fork_session_from_node(
     src_sid: SessionId,
     target_node: Option<ContextNodeId>,
     title_override: Option<String>,
-    model_override: Option<(ModelId, Option<String>)>,
+    model_override: Option<(ModelId, Option<String>, Option<String>)>,
 ) -> Result<Session> {
     let conn = tx.conn;
     let src = session(conn, src_sid)?;
-    let (model_id, reasoning_effort, validate_modalities) = match model_override {
-        Some((mid, eff)) => {
-            let (modalities, efforts, protocol) = crate::catalog::available_capabilities(conn, mid)?;
+    let (model_id, reasoning_effort, cache_ttl, validate_modalities) = match model_override {
+        Some((mid, eff, ttl)) => {
+            let (modalities, efforts, cache_ttls, protocol) =
+                crate::catalog::available_capabilities(conn, mid)?;
             if let Some(ref effort) = eff
                 && !efforts
                     .as_array()
@@ -1683,9 +1690,18 @@ pub fn fork_session_from_node(
                     "model {mid} does not support effort {effort}; available: {efforts}"
                 )));
             }
-            (mid, eff, Some((protocol, modalities)))
+            if let Some(ref cache_ttl) = ttl
+                && !cache_ttls
+                    .as_array()
+                    .is_some_and(|opts| opts.iter().any(|v| v.as_str() == Some(cache_ttl)))
+            {
+                return Err(Error::bad(format!(
+                    "model {mid} does not support cache_ttl {cache_ttl}; available: {cache_ttls}"
+                )));
+            }
+            (mid, eff, ttl, Some((protocol, modalities)))
         }
-        None => (src.model_id, src.reasoning_effort, None),
+        None => (src.model_id, src.reasoning_effort, src.cache_ttl, None),
     };
 
     let new_title = match title_override {
@@ -1791,8 +1807,8 @@ pub fn fork_session_from_node(
     let ts = tx.tick_hlc()?;
     let rev = next_catalog_rev(tx)?;
     tx.execute(
-        "INSERT INTO sessions(id,title,title_ts,created_at,updated_at,status_ts,model_id,reasoning_effort,selection_ts,sync_rev)
-         VALUES(?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO sessions(id,title,title_ts,created_at,updated_at,status_ts,model_id,reasoning_effort,cache_ttl,selection_ts,sync_rev)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?)",
         params![
             new_sid,
             new_title,
@@ -1802,6 +1818,7 @@ pub fn fork_session_from_node(
             ts,
             model_id,
             reasoning_effort,
+            cache_ttl,
             ts,
             rev
         ],

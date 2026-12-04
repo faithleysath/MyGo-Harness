@@ -74,6 +74,8 @@ struct Rates {
     input: Option<String>,
     cache_read: Option<String>,
     cache_write: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_write_1h: Option<String>,
     output: Option<String>,
 }
 
@@ -186,6 +188,7 @@ fn validate_tiers(tiers: &[Tier]) -> Result<()> {
             &tier.rates.input,
             &tier.rates.cache_read,
             &tier.rates.cache_write,
+            &tier.rates.cache_write_1h,
             &tier.rates.output,
         ]
         .into_iter()
@@ -328,6 +331,7 @@ pub struct Settlement {
     pub input_uncached_tokens: Option<i64>,
     pub cache_read_tokens: Option<i64>,
     pub cache_write_tokens: Option<i64>,
+    pub cache_write_1h_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
     pub reasoning_tokens: Option<i64>,
     pub cost_nano_usd: Option<i64>,
@@ -364,13 +368,14 @@ fn count(value: &Value) -> Option<i64> {
 }
 
 impl Settlement {
-    fn cost(&self, rates: &Rates) -> Option<i64> {
+    fn cost(&self, rates: &Rates, cache_write_5m: Option<i64>, cache_write_1h: Option<i64>) -> Option<i64> {
         let mut sum_int = 0u128;
         let mut sum_frac = Vec::new();
         for (rate, quantity) in [
             (&rates.input, self.input_uncached_tokens?),
             (&rates.cache_read, self.cache_read_tokens?),
-            (&rates.cache_write, self.cache_write_tokens?),
+            (&rates.cache_write, cache_write_5m?),
+            (&rates.cache_write_1h, cache_write_1h?),
             (&rates.output, self.output_tokens?),
         ] {
             if quantity > 0 {
@@ -397,6 +402,7 @@ fn match_tier(snapshot: &mut Value, input: i64) -> Option<Rates> {
 
 pub fn settle(
     protocol: crate::model::Protocol,
+    cache_ttl: Option<&str>,
     snapshot: Option<Value>,
     usage: Option<&Value>,
 ) -> Settlement {
@@ -411,7 +417,34 @@ pub fn settle(
         let optional_count = |key: &str| usage.get(key).map_or(Some(0), count);
         result.input_uncached_tokens = count(&usage["input_tokens"]);
         result.cache_read_tokens = optional_count("cache_read_input_tokens");
-        result.cache_write_tokens = optional_count("cache_creation_input_tokens");
+        let flat_write = usage.get("cache_creation_input_tokens").map(count);
+        let (write_5m, write_1h, total_write) = match usage.get("cache_creation") {
+            Some(Value::Object(cc)) => {
+                let w5 = cc
+                    .get("ephemeral_5m_input_tokens")
+                    .map_or(Some(0), count);
+                let w1h = cc
+                    .get("ephemeral_1h_input_tokens")
+                    .map_or(Some(0), count);
+                let sum = w5.and_then(|a| a.checked_add(w1h?));
+                match (flat_write, sum) {
+                    (Some(Some(flat)), Some(s)) if flat == s => (w5, w1h, Some(flat)),
+                    (None, Some(s)) => (w5, w1h, Some(s)),
+                    _ => (None, None, flat_write.flatten()),
+                }
+            }
+            Some(Value::Null) | None => {
+                let total = flat_write.unwrap_or(Some(0));
+                if cache_ttl == Some("1h") {
+                    (Some(0), total, total)
+                } else {
+                    (total, Some(0), total)
+                }
+            }
+            Some(_) => (None, None, flat_write.flatten()),
+        };
+        result.cache_write_tokens = total_write;
+        result.cache_write_1h_tokens = write_1h;
         result.output_tokens = count(&usage["output_tokens"]);
         result.reasoning_tokens = count(&usage["thinking_tokens"])
             .or_else(|| count(&usage["output_tokens_details"]["reasoning_tokens"]));
@@ -423,7 +456,9 @@ pub fn settle(
             .snapshot
             .as_mut()
             .and_then(|saved| match_tier(saved, total?));
-        result.cost_nano_usd = rates.as_ref().and_then(|rates| result.cost(rates));
+        result.cost_nano_usd = rates
+            .as_ref()
+            .and_then(|rates| result.cost(rates, write_5m, write_1h));
         return result;
     }
     let (input, details, output) = match protocol {
@@ -472,6 +507,8 @@ pub fn settle(
             .and_then(|remaining| remaining.checked_sub(written))
             .filter(|n| *n >= 0);
     }
-    result.cost_nano_usd = rates.as_ref().and_then(|rates| result.cost(rates));
+    result.cost_nano_usd = rates
+        .as_ref()
+        .and_then(|rates| result.cost(rates, result.cache_write_tokens, Some(0)));
     result
 }

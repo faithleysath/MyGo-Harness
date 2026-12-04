@@ -20,6 +20,7 @@ export interface SessionInfo {
   updated_at: number;
   status: SessionStatus;
   reasoning_effort: string | null;
+  cache_ttl?: string | null;
   last_error: string;
   model_id: string;
   runner_node_id: string | null;
@@ -194,6 +195,7 @@ export interface ModelInfo {
   max_output_tokens: number | null;
   input_modalities: string[];
   reasoning_efforts: string[];
+  cache_ttls?: string[];
   pricing: PriceBook | null;
   archived_at: number | null;
   provider_archived_at: number | null;
@@ -206,6 +208,7 @@ export interface CatalogModel {
   max_output_tokens: number | null;
   input_modalities: string[];
   reasoning_efforts: string[];
+  cache_ttls?: string[];
   pricing: PriceBook | null;
 }
 
@@ -315,6 +318,7 @@ export interface CallsSummary {
   input_uncached_tokens: number;
   cache_read_tokens: number;
   cache_write_tokens: number;
+  cache_write_1h_tokens?: number;
   output_tokens: number;
   reasoning_tokens?: number;
   cost_nano_usd: number;
@@ -378,6 +382,7 @@ export interface LlmCallInfo {
   model_id: string;
   origin_node_id?: string;
   reasoning_effort: string | null;
+  cache_ttl?: string | null;
   input_end_position: number | null;
   started_at: number;
   finished_at: number | null;
@@ -389,6 +394,7 @@ export interface LlmCallInfo {
   input_uncached_tokens: number | null;
   cache_read_tokens: number | null;
   cache_write_tokens: number | null;
+  cache_write_1h_tokens?: number | null;
   output_tokens: number | null;
   reasoning_tokens?: number | null;
   cost_nano_usd: number | null;
