@@ -192,7 +192,6 @@ struct StorageRowCounts {
     items: i64,
     llm_calls: i64,
     attachments: i64,
-    hot_sync_sessions: i64,
 }
 
 #[derive(Serialize)]
@@ -304,6 +303,7 @@ pub(crate) struct LogicalCounts {
     rows: StorageRowCounts,
     attachment_bytes: i64,
     missing_attachments: i64,
+    hot_sync_sessions: i64,
     mcp_configured: i64,
     mcp_enabled: i64,
 }
@@ -338,10 +338,10 @@ fn logical_counts(s: &mut store::Store) -> Result<LogicalCounts> {
                     items: r.get(1)?,
                     llm_calls: r.get(2)?,
                     attachments: r.get(3)?,
-                    hot_sync_sessions: r.get(6)?,
                 },
                 attachment_bytes: r.get(4)?,
                 missing_attachments: r.get(5)?,
+                hot_sync_sessions: r.get(6)?,
                 mcp_configured: r.get(7)?,
                 mcp_enabled: r.get(8)?,
             })
@@ -417,7 +417,7 @@ async fn runtime_snapshot(State(app): State<App>) -> Result<Json<RuntimeSnapshot
                 counts.rows,
                 counts.attachment_bytes,
                 counts.missing_attachments,
-                counts.rows.hot_sync_sessions,
+                counts.hot_sync_sessions,
                 counts.mcp_configured,
                 counts.mcp_enabled,
                 active_clients,
