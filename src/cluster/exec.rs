@@ -48,7 +48,7 @@ const EXEC_REQ_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const EXEC_SHORT_TIMEOUT: Duration = Duration::from_secs(10);
 const EXEC_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const EXEC_OP_TIMEOUT: Duration = Duration::from_secs(30);
-const CLAIM_TTL: Duration = Duration::from_secs(5);
+const CLAIM_TTL: Duration = Duration::from_secs(10);
 const MAX_PRESENCE_SESSIONS_PER_NODE: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,7 +231,10 @@ impl PresenceState {
     }
 
     fn prune_expired_claims_locked(inner: &mut PresenceInner, now: Instant) {
-        inner.local_claims.retain(|_, c| now < c.expires_at);
+        // Keep committing local claims alive until their RAII ClaimReleaseGuard releases them.
+        inner
+            .local_claims
+            .retain(|_, c| c.committing || now < c.expires_at);
         inner.remote_claims.retain(|_, c| now < c.expires_at);
     }
 
@@ -1111,7 +1114,11 @@ impl ExecPlane {
             Ok(inner) => inner,
             Err(_) => {
                 cancel.cancel();
-                if let Some(conn) = active_conn.into_inner().unwrap() {
+                // Do not evict a healthy pooled connection on an application-level RPC timeout;
+                // dropping the future resets only this QUIC stream and preserves unrelated SSE relays.
+                if let Some(conn) = active_conn.into_inner().unwrap()
+                    && conn.close_reason().is_some()
+                {
                     self.net.evict_exec_conn(peer_id, &conn);
                 }
                 Err(Error(
@@ -1461,6 +1468,10 @@ impl ExecPlane {
                 continue;
             }
 
+            // Run potentially slow best-effort sync BEFORE acquiring the short-lived claim so
+            // multi-page or slow peer syncs cannot burn through CLAIM_TTL before CheckOccupancy.
+            self.sync.sync_session_best_effort(sid).await?;
+
             if self.presence.local_owner(sid).is_some()
                 || self.presence.remote_owner(sid).is_some()
             {
@@ -1491,10 +1502,6 @@ impl ExecPlane {
                 claim_id.clone(),
             );
 
-            if let Err(err) = self.sync.sync_session_best_effort(sid).await {
-                claim_guard.release_now().await;
-                return Err(err);
-            }
             let (local_id, local_head_ts, local_vector) =
                 match self.validate_pre_probe_preconditions(sid, purpose, false).await {
                     Ok(v) => v,
@@ -2540,6 +2547,20 @@ impl ExecServer {
                         runner_node_id: Some(s.local_node_id.clone()),
                         status,
                         active_tasks: local_active_tasks,
+                        occupied_by_claim: false,
+                        session_deleted: false,
+                        session_active_head_ts,
+                        session_vector,
+                    });
+                }
+                if let Some((owner_id, remote_occ)) = presence.remote_owner(sid)
+                    && owner_id != claim_owner
+                {
+                    return Ok(ExecResp::Occupancy {
+                        occupied: true,
+                        runner_node_id: Some(owner_id),
+                        status: Some(remote_occ.status),
+                        active_tasks: remote_occ.active_tasks,
                         occupied_by_claim: false,
                         session_deleted: false,
                         session_active_head_ts,

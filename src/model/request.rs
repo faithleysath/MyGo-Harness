@@ -49,27 +49,39 @@ fn static_fields(protocol: Protocol) -> &'static [u8] {
     })
 }
 
-// Official Claude IDs gained adaptive thinking in 4.6. Older IDs and private model
-// aliases use the Messages API's original fixed-budget form.
+// Official Claude IDs gained adaptive thinking in 4.6. Handle direct IDs as well
+// as router/gateway prefixes (e.g. `anthropic/claude-opus-4.6`,
+// `us.anthropic.claude-opus-4-6-v1:0`) and version-first aliases (`claude-4-6-opus`).
 fn adaptive_thinking(model: &str) -> bool {
-    let Some(name) = model.strip_prefix("claude-") else {
+    let lower = model.to_ascii_lowercase();
+    let Some((_, rest)) = lower.rsplit_once("claude-") else {
         return false;
     };
-    let mut fields = name.split('-');
-    let family = fields.next();
-    let major = fields.next();
-    if family == Some("mythos") && major == Some("preview") {
-        return true;
+    let tokens: Vec<&str> = rest
+        .split(['-', '.', '_', ':', '/'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let is_family = |s: &str| matches!(s, "opus" | "sonnet" | "haiku" | "fable" | "mythos");
+    match tokens.as_slice() {
+        [family, "preview", ..] if *family == "mythos" => true,
+        [family, major, rest @ ..] if is_family(family) => {
+            let Some(major) = major.parse::<u8>().ok() else {
+                return false;
+            };
+            let minor = rest
+                .first()
+                .and_then(|n| n.parse::<u8>().ok())
+                .unwrap_or(0);
+            (major, minor) >= (4, 6)
+        }
+        [major, minor, family, ..] if is_family(family) => {
+            let (Ok(major), Ok(minor)) = (major.parse::<u8>(), minor.parse::<u8>()) else {
+                return false;
+            };
+            (major, minor) >= (4, 6)
+        }
+        _ => false,
     }
-    let major = major.and_then(|n| n.parse::<u8>().ok()).unwrap_or(0);
-    let minor = fields
-        .next()
-        .and_then(|n| n.parse::<u8>().ok())
-        .unwrap_or(0);
-    matches!(
-        family,
-        Some("opus" | "sonnet" | "haiku" | "fable" | "mythos")
-    ) && (major, minor) >= (4, 6)
 }
 
 pub(super) fn thinking_budget(effort: &str) -> Option<u32> {

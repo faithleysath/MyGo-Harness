@@ -1311,6 +1311,16 @@ impl ClusterNet {
             conn.close(1u32.into(), b"unsupported alpn");
             return;
         };
+        let remote_id = conn.remote_id().to_string();
+        let revoked = self
+            .db
+            .call(move |s| crate::cluster::identity::is_peer_revoked(&s.conn, &remote_id))
+            .await
+            .unwrap_or(false);
+        if revoked {
+            conn.close(3u32.into(), b"peer revoked");
+            return;
+        }
         let (mgen, cluster_secret, gen_cancel) = self.auth_context();
         let res = tokio::select! {
             _ = gen_cancel.cancelled() => {
@@ -1522,6 +1532,7 @@ impl ClusterNet {
                         return Err(Error::conflict("membership changed during admission"));
                     }
                     let now = chrono::Utc::now().timestamp_millis();
+                    crate::cluster::identity::admit_peer_state(tx, &remote_peer.node_id)?;
                     upsert_peer_if_gen(tx, &local.node_id, &remote_peer, now, true, mgen)?;
                     if crate::cluster::identity::get_peer(tx.conn, &remote_peer.node_id)?.is_none()
                     {
@@ -1847,17 +1858,26 @@ impl ClusterNet {
         let registered = self
             .db
             .call(move |s| {
-                let local = load_local_node(&s.conn)?;
-                if local.membership_gen != mgen {
-                    return Err(Error::conflict("membership changed during register"));
-                }
-                let now = chrono::Utc::now().timestamp_millis();
-                upsert_peer_if_gen(&mut s.tx(), &self_id, &remote_peer, now, true, mgen)?;
-                Ok(())
+                s.transaction(|tx| {
+                    let local = load_local_node(tx.conn)?;
+                    if local.membership_gen != mgen {
+                        return Err(Error::conflict("membership changed during register"));
+                    }
+                    if crate::cluster::identity::is_peer_revoked(tx.conn, &remote_peer.node_id)? {
+                        return Err(Error::bad("peer revoked"));
+                    }
+                    let now = chrono::Utc::now().timestamp_millis();
+                    upsert_peer_if_gen(tx, &self_id, &remote_peer, now, true, mgen)?;
+                    Ok(())
+                })
             })
             .await;
-        if registered.is_err() {
-            conn.close(2u32.into(), b"cluster changed");
+        if let Err(err) = registered {
+            if err.1 == "peer revoked" {
+                conn.close(3u32.into(), b"peer revoked");
+            } else {
+                conn.close(2u32.into(), b"cluster changed");
+            }
             return;
         }
         if gen_cancel.is_cancelled() || self.membership_gen() != mgen {

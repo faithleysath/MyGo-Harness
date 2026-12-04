@@ -2,7 +2,7 @@ use super::client::McpError;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     io,
     sync::{
         Arc,
@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     sync::{Mutex, mpsc, oneshot},
     task::JoinHandle,
 };
@@ -27,10 +27,61 @@ pub(super) struct StdioConfig {
     pub cwd: Option<String>,
 }
 
+const STDERR_RING_BYTES: usize = 8 * 1024;
+
+#[derive(Default)]
+struct StderrRing {
+    buf: VecDeque<u8>,
+}
+
+impl StderrRing {
+    fn push(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if bytes.len() >= STDERR_RING_BYTES {
+            self.buf.clear();
+            self.buf
+                .extend(&bytes[bytes.len() - STDERR_RING_BYTES..]);
+            return;
+        }
+        let overflow = self
+            .buf
+            .len()
+            .saturating_add(bytes.len())
+            .saturating_sub(STDERR_RING_BYTES);
+        if overflow > 0 {
+            self.buf.drain(..overflow);
+        }
+        self.buf.extend(bytes);
+    }
+
+    fn snapshot(&self, secrets: &[String]) -> Option<String> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        let raw: Vec<u8> = self.buf.iter().copied().collect();
+        let mut text = String::from_utf8_lossy(&raw).into_owned();
+        for secret in secrets {
+            if secret.len() >= 4 {
+                text = text.replace(secret, "[redacted]");
+            }
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    }
+}
+
 pub(super) struct SpawnedChild {
     child: platform::Child,
     stdout: platform::Stdout,
     stdin: platform::Stdin,
+    stderr: platform::Stderr,
+    secrets: Vec<String>,
 }
 
 pub(super) fn spawn(
@@ -39,11 +90,19 @@ pub(super) fn spawn(
 ) -> io::Result<SpawnedChild> {
     let resolved_cwd =
         crate::codemode::files::resolve_cwd(default_cwd.as_deref(), config.cwd.as_deref())?;
-    let (child, stdout, stdin) = platform::spawn(config, resolved_cwd)?;
+    let secrets: Vec<String> = config
+        .env
+        .values()
+        .filter(|v| v.len() >= 4)
+        .cloned()
+        .collect();
+    let (child, stdout, stdin, stderr) = platform::spawn(config, resolved_cwd)?;
     Ok(SpawnedChild {
         child,
         stdout,
         stdin,
+        stderr,
+        secrets,
     })
 }
 
@@ -58,6 +117,7 @@ pub(super) struct StdioTransport {
     writer_tx: mpsc::Sender<WriteFrame>,
     pending: PendingMap,
     closed: Arc<AtomicBool>,
+    closed_detail: Arc<std::sync::Mutex<Option<String>>>,
     shutdown: CancellationToken,
     reader: Mutex<Option<JoinHandle<()>>>,
     pid: Option<u32>,
@@ -99,6 +159,8 @@ impl StdioTransport {
         let (writer_tx, writer_rx) = mpsc::channel::<WriteFrame>(128);
         let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
+        let closed_detail = Arc::new(std::sync::Mutex::new(None));
+        let stderr_ring = Arc::new(std::sync::Mutex::new(StderrRing::default()));
         let shutdown = CancellationToken::new();
 
         let writer_closed = closed.clone();
@@ -110,18 +172,29 @@ impl StdioTransport {
             writer_shutdown,
         ));
 
+        let stderr_handle = tokio::spawn(run_stderr_reader(
+            spawned.stderr,
+            stderr_ring.clone(),
+            shutdown.clone(),
+        ));
+
         let task_writer_tx = writer_tx.clone();
         let task_pending = pending.clone();
         let task_closed = closed.clone();
+        let task_closed_detail = closed_detail.clone();
         let task_shutdown = shutdown.clone();
         let reader = tokio::spawn(async move {
             run_reader(
                 spawned.child,
                 spawned.stdout,
                 writer_handle,
+                stderr_handle,
+                stderr_ring,
+                spawned.secrets,
                 task_writer_tx,
                 task_pending,
                 task_closed,
+                task_closed_detail,
                 task_shutdown,
                 cache_epoch,
             )
@@ -132,9 +205,18 @@ impl StdioTransport {
             writer_tx,
             pending,
             closed,
+            closed_detail,
             shutdown,
             reader: Mutex::new(Some(reader)),
             pid,
+        }
+    }
+
+    fn closed_error(&self) -> McpError {
+        if let Some(detail) = self.closed_detail.lock().unwrap().clone() {
+            McpError::TransportClosedWithDetail(detail)
+        } else {
+            McpError::TransportClosed
         }
     }
 
@@ -153,7 +235,7 @@ impl StdioTransport {
 
     pub(super) async fn notify(&self, payload: &[u8]) -> Result<(), McpError> {
         if self.is_closed() {
-            return Err(McpError::TransportClosed);
+            return Err(self.closed_error());
         }
         let (ack_tx, ack_rx) = oneshot::channel();
         self.writer_tx
@@ -162,16 +244,16 @@ impl StdioTransport {
                 ack: Some(ack_tx),
             })
             .await
-            .map_err(|_| McpError::TransportClosed)?;
+            .map_err(|_| self.closed_error())?;
         match ack_rx.await {
             Ok(Ok(())) => Ok(()),
-            _ => Err(McpError::TransportClosed),
+            _ => Err(self.closed_error()),
         }
     }
 
     pub(super) async fn request(&self, id: u64, payload: &[u8]) -> Result<Value, McpError> {
         if self.is_closed() {
-            return Err(McpError::TransportClosed);
+            return Err(self.closed_error());
         }
         // Admit the request and its possible cancellation together. Drop can then queue
         // the notice synchronously, behind the request, even when the pipe is backed up.
@@ -179,7 +261,7 @@ impl StdioTransport {
             .writer_tx
             .reserve_many(2)
             .await
-            .map_err(|_| McpError::TransportClosed)?;
+            .map_err(|_| self.closed_error())?;
         let request_slot = slots.next().unwrap();
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
@@ -194,9 +276,9 @@ impl StdioTransport {
             ack: Some(ack_tx),
         });
         if !matches!(ack_rx.await, Ok(Ok(()))) {
-            return Err(McpError::TransportClosed);
+            return Err(self.closed_error());
         }
-        rx.await.unwrap_or(Err(McpError::TransportClosed))
+        rx.await.unwrap_or_else(|_| Err(self.closed_error()))
     }
 
     pub(super) async fn close(&self, timeout: Duration) {
@@ -248,14 +330,43 @@ async fn run_writer<W: tokio::io::AsyncWrite + Unpin>(
     }
 }
 
+async fn run_stderr_reader<R: tokio::io::AsyncRead + Unpin>(
+    mut stderr: R,
+    ring: Arc<std::sync::Mutex<StderrRing>>,
+    shutdown: CancellationToken,
+) {
+    let mut buf = [0u8; 2048];
+    loop {
+        let n = tokio::select! {
+            biased;
+            res = stderr.read(&mut buf) => match res {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            },
+            _ = shutdown.cancelled() => {
+                // Drain briefly if bytes are already buffered after child exit, then exit.
+                match tokio::time::timeout(Duration::from_millis(50), stderr.read(&mut buf)).await {
+                    Ok(Ok(n)) if n > 0 => n,
+                    _ => break,
+                }
+            }
+        };
+        ring.lock().unwrap().push(&buf[..n]);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_reader(
     mut child: platform::Child,
     stdout: platform::Stdout,
     writer_handle: JoinHandle<()>,
+    stderr_handle: JoinHandle<()>,
+    stderr_ring: Arc<std::sync::Mutex<StderrRing>>,
+    secrets: Vec<String>,
     writer_tx: mpsc::Sender<WriteFrame>,
     pending: PendingMap,
     closed: Arc<AtomicBool>,
+    closed_detail: Arc<std::sync::Mutex<Option<String>>>,
     shutdown: CancellationToken,
     cache_epoch: Arc<AtomicU64>,
 ) {
@@ -325,6 +436,14 @@ async fn run_reader(
     let _ = tokio::time::timeout(Duration::from_millis(150), writer_handle).await;
     let _ = tokio::time::timeout(Duration::from_millis(150), child.leader_exit()).await;
     let _ = child.finish().await;
+    let _ = tokio::time::timeout(Duration::from_millis(100), stderr_handle).await;
+
+    if let Some(detail) = stderr_ring.lock().unwrap().snapshot(&secrets) {
+        *closed_detail.lock().unwrap() = Some(detail.clone());
+        if terminal_error.is_none() {
+            terminal_error = Some(McpError::TransportClosedWithDetail(detail));
+        }
+    }
 
     let mut waiters = pending.lock().unwrap();
     for (_, tx) in waiters.drain() {
@@ -341,12 +460,13 @@ mod platform {
     use rustix::process::Pid;
     use std::process::Stdio;
     use tokio::{
-        process::{ChildStdin, ChildStdout, Command},
+        process::{ChildStderr, ChildStdin, ChildStdout, Command},
         signal::unix::{SignalKind, signal},
     };
 
     pub(super) type Stdout = ChildStdout;
     pub(super) type Stdin = ChildStdin;
+    pub(super) type Stderr = ChildStderr;
 
     pub(super) struct Child {
         inner: Option<std::process::Child>,
@@ -361,7 +481,7 @@ mod platform {
     pub(super) fn spawn(
         config: StdioConfig,
         resolved_cwd: std::path::PathBuf,
-    ) -> io::Result<(Child, Stdout, Stdin)> {
+    ) -> io::Result<(Child, Stdout, Stdin, Stderr)> {
         let mut cmd = Command::new(config.command);
         // Keep executable lookup and OS runtime paths; never inherit the daemon's secret environment.
         cmd.env_clear();
@@ -372,10 +492,10 @@ mod platform {
         }
         cmd.args(config.args).envs(config.env);
         cmd.current_dir(resolved_cwd);
-        // A server may log credentials or flood stderr. The null device provides a nonblocking sink.
+        // Capture stderr into a bounded nonblocking ring buffer so startup crashes remain diagnosable.
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         let exits = signal(SignalKind::child())?;
         let inner = cmd.process_group(0).as_std_mut().spawn()?;
         let pgid = Pid::from_child(&inner);
@@ -398,7 +518,13 @@ mod platform {
                 .take()
                 .ok_or_else(|| io::Error::other("stdio stdin unavailable"))?,
         )?;
-        Ok((guard, stdout, stdin))
+        let stderr = ChildStderr::from_std(
+            child
+                .stderr
+                .take()
+                .ok_or_else(|| io::Error::other("stdio stderr unavailable"))?,
+        )?;
+        Ok((guard, stdout, stdin, stderr))
     }
     impl Child {
         pub(super) async fn leader_exit(&mut self) -> io::Result<()> {
@@ -430,6 +556,7 @@ mod platform {
 
     pub(super) type Stdout = NamedPipeServer;
     pub(super) type Stdin = NamedPipeServer;
+    pub(super) type Stderr = NamedPipeServer;
 
     pub(super) struct Child {
         inner: crate::codemode::JobProcess,
@@ -443,7 +570,7 @@ mod platform {
     pub(super) fn spawn(
         config: StdioConfig,
         resolved_cwd: std::path::PathBuf,
-    ) -> io::Result<(Child, Stdout, Stdin)> {
+    ) -> io::Result<(Child, Stdout, Stdin, Stderr)> {
         if std::path::Path::new(config.command.trim_end_matches([' ', '.']))
             .extension()
             .is_some_and(|s| s.eq_ignore_ascii_case("cmd") || s.eq_ignore_ascii_case("bat"))
@@ -465,13 +592,13 @@ mod platform {
                 env_entries.push((OsString::from(name), value));
             }
         }
-        let (inner, stdout, stdin) = crate::codemode::spawn_stdio_in_job(
+        let (inner, stdout, stdin, stderr) = crate::codemode::spawn_stdio_in_job(
             &config.command,
             &config.args,
             &resolved_cwd,
             env_entries,
         )?;
-        Ok((Child { inner }, stdout, stdin))
+        Ok((Child { inner }, stdout, stdin, stderr))
     }
 
     impl Child {

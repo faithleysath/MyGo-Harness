@@ -607,8 +607,8 @@ impl Enqueue {
         let model_id: ModelId = tx
             .prepare_cached("SELECT model_id FROM sessions WHERE id=? AND deleted=0")?
             .query_row([self.sid], |row| row.get(0))?;
-        let (modalities, _) = crate::catalog::available_capabilities(tx, model_id)?;
-        crate::media::validate_message(tx, &self.content, &modalities)?;
+        let (modalities, _, protocol) = crate::catalog::available_capabilities(tx, model_id)?;
+        crate::media::validate_message(tx, &self.content, protocol, &modalities)?;
         let id = ItemId::new()?;
         let seq = next_origin_seq(tx, &session_scope(self.sid), tx.node_id)?;
         let payload = json!({"content": self.content, "role": "user"});
@@ -682,6 +682,36 @@ impl Store {
             validation_cache: &mut self.validation_cache,
         };
         f(&mut db_tx)
+    }
+
+    // Explicit SQLite transaction variant of `tx_silent` so multi-statement inbound sync commits
+    // in a single fsync while keeping staged sync signals suppressed.
+    pub fn transaction_silent<T>(
+        &mut self,
+        f: impl FnOnce(&mut DbTx<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let tx = self.conn.transaction()?;
+        let mut ignored = StagedSignals::default();
+        let res = {
+            let mut db_tx = DbTx {
+                conn: &tx,
+                node_id: &self.local_node_id,
+                hlc: &mut self.hlc,
+                staged: &mut ignored,
+                validation_cache: &mut self.validation_cache,
+            };
+            f(&mut db_tx)
+        };
+        match res {
+            Ok(val) => {
+                tx.commit()?;
+                Ok(val)
+            }
+            Err(err) => {
+                self.validation_cache.clear();
+                Err(err)
+            }
+        }
     }
 
     pub fn is_local_busy(&self, sid: SessionId) -> bool {
@@ -1321,7 +1351,7 @@ pub fn publish_tools(
 }
 
 const BATCH_BYTES: usize = 64 * 1024;
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
@@ -1363,6 +1393,9 @@ fn migrate_schema(conn: &Connection, version: i64) -> Result<()> {
     }
     if version < 2 {
         apply_idempotent_sql(conn, include_str!("../migrations/0002_call_observability.sql"))?;
+    }
+    if version < 3 {
+        apply_idempotent_sql(conn, include_str!("../migrations/0003_peer_revocations.sql"))?;
     }
     let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if current != SCHEMA_VERSION {
@@ -1640,7 +1673,7 @@ pub fn fork_session_from_node(
     let src = session(conn, src_sid)?;
     let (model_id, reasoning_effort, validate_modalities) = match model_override {
         Some((mid, eff)) => {
-            let (modalities, efforts) = crate::catalog::available_capabilities(conn, mid)?;
+            let (modalities, efforts, protocol) = crate::catalog::available_capabilities(conn, mid)?;
             if let Some(ref effort) = eff
                 && !efforts
                     .as_array()
@@ -1650,7 +1683,7 @@ pub fn fork_session_from_node(
                     "model {mid} does not support effort {effort}; available: {efforts}"
                 )));
             }
-            (mid, eff, Some(modalities))
+            (mid, eff, Some((protocol, modalities)))
         }
         None => (src.model_id, src.reasoning_effort, None),
     };
@@ -1826,8 +1859,8 @@ pub fn fork_session_from_node(
         }
     }
 
-    if let Some(ref modalities) = validate_modalities {
-        crate::media::check_session(tx, new_sid, modalities)?;
+    if let Some((protocol, ref modalities)) = validate_modalities {
+        crate::media::check_session(tx, new_sid, protocol, modalities)?;
     }
 
     session(tx, new_sid)

@@ -344,6 +344,7 @@ pub fn apply_join(
             params![new_secret.as_slice(), next_gen],
         )?;
         tx.conn.execute("DELETE FROM cluster_peers", [])?;
+        tx.conn.execute("DELETE FROM cluster_peer_states", [])?;
         tx.conn.execute("DELETE FROM peer_catalog_cursors", [])?;
         crate::mcp::oauth::clear_all_pending_refreshes(tx.conn)?;
         tx.stage_peers_changed();
@@ -351,6 +352,9 @@ pub fn apply_join(
     } else {
         local.membership_gen
     };
+    if is_peer_revoked(tx.conn, &peer.node_id)? {
+        admit_peer_state(tx, &peer.node_id)?;
+    }
     let now = chrono::Utc::now().timestamp_millis();
     upsert_peer(tx, &local.node_id, &peer, now, true)?;
     Ok((secret_changed, next_gen, new_secret, peer))
@@ -366,6 +370,7 @@ pub fn apply_leave(tx: &mut DbTx<'_>) -> Result<(i64, [u8; 32], LocalNode)> {
         params![new_secret.as_slice(), next_gen],
     )?;
     tx.conn.execute("DELETE FROM cluster_peers", [])?;
+    tx.conn.execute("DELETE FROM cluster_peer_states", [])?;
     tx.conn.execute("DELETE FROM peer_catalog_cursors", [])?;
     crate::mcp::oauth::clear_all_pending_refreshes(tx.conn)?;
     tx.stage_peers_changed();
@@ -414,6 +419,9 @@ pub fn upsert_peer(
 ) -> Result<bool> {
     let conn = tx.conn;
     if peer.node_id == self_node_id || peer.node_id.parse::<EndpointId>().is_err() {
+        return Ok(false);
+    }
+    if is_peer_revoked(conn, &peer.node_id)? {
         return Ok(false);
     }
     if validate_peer_fields(peer).is_err() {
@@ -668,17 +676,64 @@ pub fn sample_peers_for_pex(mut peers: Vec<PeerInfo>, limit: usize) -> Vec<PeerI
     peers
 }
 
-pub fn delete_peer(tx: &mut DbTx<'_>, node_id: &str) -> Result<bool> {
+pub fn is_peer_revoked(conn: &Connection, node_id: &str) -> Result<bool> {
+    let row: Option<(String, String)> = conn
+        .prepare_cached("SELECT revoked_ts, admitted_ts FROM cluster_peer_states WHERE node_id=?1")?
+        .query_row([node_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    Ok(row.is_some_and(|(revoked_ts, admitted_ts)| {
+        !revoked_ts.is_empty() && revoked_ts.as_str() > admitted_ts.as_str()
+    }))
+}
+
+pub fn admit_peer_state(tx: &mut DbTx<'_>, node_id: &str) -> Result<()> {
+    let ts = tx.tick_hlc()?;
+    let rev = crate::cluster::ledger::next_catalog_rev(tx.conn)?;
+    tx.conn.prepare_cached(
+        "INSERT INTO cluster_peer_states(node_id, revoked_ts, admitted_ts, sync_rev)
+         VALUES(?1, '', ?2, ?3)
+         ON CONFLICT(node_id) DO UPDATE SET
+           admitted_ts = CASE WHEN excluded.admitted_ts > admitted_ts THEN excluded.admitted_ts ELSE admitted_ts END,
+           sync_rev = excluded.sync_rev",
+    )?
+    .execute(params![node_id, ts, rev])?;
+    tx.stage_catalog();
+    Ok(())
+}
+
+pub fn purge_peer_local_records(tx: &mut DbTx<'_>, node_id: &str) -> Result<bool> {
     let changed = tx
         .conn
         .execute("DELETE FROM cluster_peers WHERE node_id=?", [node_id])?;
+    tx.conn.execute(
+        "DELETE FROM peer_catalog_cursors WHERE peer_node_id=?",
+        [node_id],
+    )?;
+    crate::mcp::oauth::clear_pending_refreshes_for_coordinator(tx.conn, node_id)?;
     if changed > 0 {
-        tx.conn.execute(
-            "DELETE FROM peer_catalog_cursors WHERE peer_node_id=?",
-            [node_id],
-        )?;
-        crate::mcp::oauth::clear_pending_refreshes_for_coordinator(tx.conn, node_id)?;
         tx.stage_peers_changed();
     }
     Ok(changed > 0)
+}
+
+pub fn delete_peer(tx: &mut DbTx<'_>, node_id: &str) -> Result<bool> {
+    let local = load_local_node(tx.conn)?;
+    if node_id == local.node_id {
+        return Err(Error::bad("cannot remove the local node from the cluster"));
+    }
+    let removed = purge_peer_local_records(tx, node_id)?;
+    if removed {
+        let ts = tx.tick_hlc()?;
+        let rev = crate::cluster::ledger::next_catalog_rev(tx.conn)?;
+        tx.conn.prepare_cached(
+            "INSERT INTO cluster_peer_states(node_id, revoked_ts, admitted_ts, sync_rev)
+             VALUES(?1, ?2, '', ?3)
+             ON CONFLICT(node_id) DO UPDATE SET
+               revoked_ts = CASE WHEN excluded.revoked_ts > revoked_ts THEN excluded.revoked_ts ELSE revoked_ts END,
+               sync_rev = excluded.sync_rev",
+        )?
+        .execute(params![node_id, ts, rev])?;
+        tx.stage_catalog();
+    }
+    Ok(removed)
 }

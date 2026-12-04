@@ -45,6 +45,14 @@ fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| Error::bad(format!("missing {key} in model history")))
 }
 
+fn mark_ephemeral_cache(page: &mut Page, before: usize) {
+    if page.json.len() > before && page.json.last() == Some(&b'}') {
+        page.json.pop();
+        page.json
+            .extend_from_slice(br#","cache_control":{"type":"ephemeral"}}"#);
+    }
+}
+
 impl Page {
     pub(super) fn join_text(&mut self, content: &[Value], separator: &[u8]) -> Result<()> {
         for (i, part) in content.iter().enumerate() {
@@ -205,6 +213,7 @@ impl Messages {
         kind: &str,
         payload: &Value,
         call: Option<CallId>,
+        mark_cache: bool,
     ) -> Result<()> {
         let chat = matches!(self.protocol, Protocol::OpenaiChat);
         match kind {
@@ -212,7 +221,11 @@ impl Messages {
                 let label = (kind == "codemode_event")
                     .then(|| event_label(payload))
                     .transpose()?;
+                let before = page.json.len();
                 self.user(page, conn, parts(&payload["content"])?, label.as_deref())?;
+                if mark_cache && !chat {
+                    mark_ephemeral_cache(page, before);
+                }
             }
             "assistant_message" => {
                 let content = parts(&payload["content"])?;
@@ -220,11 +233,15 @@ impl Messages {
                     self.chat_field(page, call, Open::ChatText);
                     page.join_text(content, br#"\n"#)?;
                 } else {
+                    let before = page.json.len();
                     for (i, part) in content.iter().enumerate() {
                         self.block(page, Open::AssistantBlocks);
                         page.text_block(text(part).ok_or_else(|| {
                             at_part(i, Error::bad("expected assistant text or refusal"))
                         })?)?;
+                    }
+                    if mark_cache {
+                        mark_ephemeral_cache(page, before);
                     }
                 }
             }
@@ -303,6 +320,7 @@ impl Messages {
         conn: &Connection,
         payload: &Value,
         replay_media: bool,
+        mark_cache: bool,
     ) -> Result<bool> {
         let id = field(payload, "call_id")?;
         let output = &payload["output"];
@@ -345,6 +363,7 @@ impl Messages {
             return Ok(media);
         }
         self.block(page, Open::UserBlocks);
+        let before = page.json.len();
         page.json
             .extend_from_slice(br#"{"type":"tool_result","tool_use_id":"#);
         page.value(id)?;
@@ -355,6 +374,9 @@ impl Messages {
             page.content_array(conn, self.protocol, content, None)?;
         }
         page.json.push(b'}');
+        if mark_cache {
+            mark_ephemeral_cache(page, before);
+        }
         Ok(false)
     }
 }

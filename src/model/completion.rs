@@ -198,25 +198,21 @@ impl Decoder {
                 State::Chat(chat) => match chat.finish {
                     Some(Ok(())) => Ok(true),
                     Some(Err(reason)) => Err(fatal(reason)),
-                    None => Err(Failure::Transient("missing chat finish_reason".into())),
+                    None => Err(super::transient("missing chat finish_reason")),
                 },
-                _ => Err(Failure::Transient("incomplete model stream".into())),
+                _ => Err(super::transient("incomplete model stream")),
             };
         }
         let mut event: Value =
             serde_json::from_str(data).map_err(|_| fatal("invalid model event JSON"))?;
         if !event["error"].is_null() || event["type"] == "error" {
             let error = &event["error"];
-            let transient = matches!(
-                error["type"].as_str(),
-                Some("overloaded_error" | "rate_limit_error" | "api_error" | "timeout_error")
-            ) || error["code"]
-                .as_u64()
-                .is_some_and(|c| matches!(c, 408 | 429 | 500..=599));
+            let transient = super::is_transient_upstream_error(error);
             return Err(upstream_error(
                 "model stream error",
                 error["message"]
                     .as_str()
+                    .or_else(|| error.as_str())
                     .unwrap_or("upstream request unsuccessful"),
                 key,
                 transient,

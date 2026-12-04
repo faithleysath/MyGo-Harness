@@ -237,6 +237,16 @@ impl HlcClock {
                 self.observe(&ts);
             }
         }
+        {
+            let (revoked_ts, admitted_ts): (Option<String>, Option<String>) = conn.query_row(
+                "SELECT max(revoked_ts), max(admitted_ts) FROM cluster_peer_states",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            for ts in [revoked_ts, admitted_ts].into_iter().flatten() {
+                self.observe(&ts);
+            }
+        }
         Ok(())
     }
 }
@@ -524,6 +534,17 @@ pub struct PrunedContextNodeWire {
     pub origin_seq: i64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PeerStateWire {
+    pub node_id: String,
+    #[serde(default)]
+    pub revoked_ts: String,
+    #[serde(default)]
+    pub admitted_ts: String,
+    #[serde(default)]
+    pub sync_rev: i64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CatalogDelta {
     pub db_epoch: String,
@@ -537,6 +558,8 @@ pub struct CatalogDelta {
     pub mcp_servers: Vec<McpServerWire>,
     #[serde(default)]
     pub sessions: Vec<SessionWire>,
+    #[serde(default)]
+    pub peer_states: Vec<PeerStateWire>,
     #[serde(default)]
     pub calls: Vec<LlmCallWire>,
     #[serde(default)]
@@ -576,6 +599,7 @@ pub struct CatalogMergeOutcome {
     pub resync_sessions: BTreeSet<SessionId>,
     pub switched_sessions: BTreeSet<SessionId>,
     pub deleted_sessions: BTreeSet<SessionId>,
+    pub revoked_peers: Vec<String>,
 }
 
 #[derive(Default)]
@@ -620,6 +644,13 @@ fn lww_take_pair<A, B>(
 pub fn mark_session_watched(conn: &Connection, sid: SessionId) -> Result<bool> {
     let changed = conn
         .prepare_cached("INSERT OR IGNORE INTO watched_sessions(session_id) VALUES(?)")?
+        .execute([sid])?;
+    Ok(changed > 0)
+}
+
+pub fn unmark_session_watched(conn: &Connection, sid: SessionId) -> Result<bool> {
+    let changed = conn
+        .prepare_cached("DELETE FROM watched_sessions WHERE session_id=?")?
         .execute([sid])?;
     Ok(changed > 0)
 }
@@ -1307,7 +1338,8 @@ pub fn on_item_inserted(
     Ok(())
 }
 
-pub fn on_context_node_inserted(
+#[allow(clippy::too_many_arguments)]
+fn on_context_node_inserted(
     conn: &Connection,
     sid: SessionId,
     id: ContextNodeId,
@@ -1315,6 +1347,7 @@ pub fn on_context_node_inserted(
     depth: i64,
     item_id: ItemId,
     origin_node_id: &str,
+    defer_leaf_rebuild: bool,
 ) -> Result<()> {
     let key: Option<String> = conn
         .prepare_cached("SELECT idempotency_key FROM items WHERE id=?1 AND session_id=?2")?
@@ -1327,21 +1360,20 @@ pub fn on_context_node_inserted(
         conn.prepare_cached("DELETE FROM pending_inputs WHERE session_id=?1 AND item_id=?2")?
             .execute(params![sid, item_id])?;
     }
-    if has_pruned_context_nodes(conn, sid)? {
-        rebuild_session_leaves(conn, sid)?;
-    } else {
-        if let Some(pid) = parent_id {
-            conn.prepare_cached("DELETE FROM session_leaves WHERE session_id=?1 AND head_id=?2")?
-                .execute(params![sid, pid])?;
-        }
-        conn.prepare_cached(
-            "INSERT INTO session_leaves(session_id, head_id, depth, last_item_id, origin_node_id)
-             SELECT ?1, ?2, ?3, ?4, ?5
-             WHERE NOT EXISTS(SELECT 1 FROM context_nodes WHERE session_id=?1 AND parent_id=?2)
-             ON CONFLICT(session_id, head_id) DO NOTHING",
-        )?
-        .execute(params![sid, id, depth, item_id, origin_node_id])?;
+    if defer_leaf_rebuild {
+        return Ok(());
     }
+    if let Some(pid) = parent_id {
+        conn.prepare_cached("DELETE FROM session_leaves WHERE session_id=?1 AND head_id=?2")?
+            .execute(params![sid, pid])?;
+    }
+    conn.prepare_cached(
+        "INSERT INTO session_leaves(session_id, head_id, depth, last_item_id, origin_node_id)
+         SELECT ?1, ?2, ?3, ?4, ?5
+         WHERE NOT EXISTS(SELECT 1 FROM context_nodes WHERE session_id=?1 AND parent_id=?2)
+         ON CONFLICT(session_id, head_id) DO NOTHING",
+    )?
+    .execute(params![sid, id, depth, item_id, origin_node_id])?;
     Ok(())
 }
 
@@ -1382,6 +1414,7 @@ pub fn append_context_items_at(
         None => 0,
     };
 
+    let has_pruned = has_pruned_context_nodes(tx, sid)?;
     let mut created = Vec::with_capacity(item_ids.len());
     for &item_id in item_ids {
         let cid = ContextNodeId::new()?;
@@ -1392,7 +1425,7 @@ pub fn append_context_items_at(
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?
         .execute(params![cid, sid, parent_id, depth, item_id, tx.node_id, origin_seq])?;
-        on_context_node_inserted(tx, sid, cid, parent_id, depth, item_id, tx.node_id)?;
+        on_context_node_inserted(tx, sid, cid, parent_id, depth, item_id, tx.node_id, has_pruned)?;
         tx.prepare_cached(
             "INSERT INTO active_context(session_id, position, node_id, item_id)
              VALUES(?1, ?2, ?3, ?4)",
@@ -1400,6 +1433,9 @@ pub fn append_context_items_at(
         .execute(params![sid, depth, cid, item_id])?;
         parent_id = Some(cid);
         created.push(cid);
+    }
+    if has_pruned {
+        rebuild_session_leaves(tx, sid)?;
     }
 
     let last_head = *created.last().unwrap();
@@ -2777,6 +2813,60 @@ pub fn merge_llm_call_wire(conn: &Connection, w: &LlmCallWire) -> Result<bool> {
     Ok(changed)
 }
 
+fn merge_peer_state_wire(tx: &mut DbTx<'_>, wire: &PeerStateWire) -> Result<(bool, bool)> {
+    if wire.node_id.parse::<iroh::EndpointId>().is_err() {
+        return Err(Error::bad("invalid peer_state node_id"));
+    }
+    if !wire.revoked_ts.is_empty() {
+        validate_hlc(&wire.revoked_ts)?;
+        tx.observe_hlc(&wire.revoked_ts);
+    }
+    if !wire.admitted_ts.is_empty() {
+        validate_hlc(&wire.admitted_ts)?;
+        tx.observe_hlc(&wire.admitted_ts);
+    }
+    let existing: Option<(String, String)> = tx
+        .prepare_cached("SELECT revoked_ts, admitted_ts FROM cluster_peer_states WHERE node_id=?1")?
+        .query_row([&wire.node_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let (cur_revoked, cur_admitted) = existing.clone().unwrap_or_default();
+    let next_revoked = if wire.revoked_ts > cur_revoked {
+        wire.revoked_ts.clone()
+    } else {
+        cur_revoked
+    };
+    let next_admitted = if wire.admitted_ts > cur_admitted {
+        wire.admitted_ts.clone()
+    } else {
+        cur_admitted
+    };
+    let now_revoked = !next_revoked.is_empty() && next_revoked.as_str() > next_admitted.as_str();
+    let changed = match existing {
+        None => !next_revoked.is_empty() || !next_admitted.is_empty(),
+        Some((r, a)) => next_revoked != r || next_admitted != a,
+    };
+    if changed {
+        let rev = next_catalog_rev(tx)?;
+        tx.prepare_cached(
+            "INSERT INTO cluster_peer_states(node_id, revoked_ts, admitted_ts, sync_rev)
+             VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(node_id) DO UPDATE SET
+               revoked_ts=excluded.revoked_ts,
+               admitted_ts=excluded.admitted_ts,
+               sync_rev=excluded.sync_rev",
+        )?
+        .execute(params![&wire.node_id, &next_revoked, &next_admitted, rev])?;
+    }
+    let mut disconnected = false;
+    if now_revoked && wire.node_id != tx.node_id {
+        let purged = crate::cluster::identity::purge_peer_local_records(tx, &wire.node_id)?;
+        if changed || purged {
+            disconnected = true;
+        }
+    }
+    Ok((changed, disconnected))
+}
+
 pub fn apply_catalog_delta(tx: &mut DbTx<'_>, delta: &CatalogDelta) -> Result<CatalogMergeOutcome> {
     tx.savepoint("merge_catalog_delta", |tx| {
         let mut out = CatalogMergeOutcome::default();
@@ -2827,6 +2917,15 @@ pub fn apply_catalog_delta(tx: &mut DbTx<'_>, delta: &CatalogDelta) -> Result<Ca
                         }
                     }
                 }
+            }
+        }
+        for ps in &delta.peer_states {
+            let (changed, disconnected) = merge_peer_state_wire(tx, ps)?;
+            if changed {
+                out.changed = true;
+            }
+            if disconnected {
+                out.revoked_peers.push(ps.node_id.clone());
             }
         }
         for call in &delta.calls {
@@ -3014,6 +3113,8 @@ pub fn apply_session_delta(tx: &mut DbTx<'_>, delta: &SessionDelta) -> Result<Se
             }
         }
 
+        let had_pruned = has_pruned_context_nodes(conn, sid)?;
+        let defer_leaves = had_pruned || !delta.pruned_context_nodes.is_empty();
         let mut newly_branched_preexisting = HashSet::new();
         for node in &delta.context_nodes {
             id::observe_id(node.id);
@@ -3061,6 +3162,7 @@ pub fn apply_session_delta(tx: &mut DbTx<'_>, delta: &SessionDelta) -> Result<Se
                     node.depth,
                     node.item_id,
                     &node.origin_node_id,
+                    defer_leaves,
                 )?;
                 out.changed = true;
                 content_touched = true;
@@ -3155,7 +3257,7 @@ pub fn apply_session_delta(tx: &mut DbTx<'_>, delta: &SessionDelta) -> Result<Se
             }
         }
 
-        if pruned_inserted {
+        if pruned_inserted || (nodes_inserted && defer_leaves) {
             rebuild_session_leaves(tx, sid)?;
         }
         if (pruned_inserted || nodes_inserted)
@@ -3234,6 +3336,7 @@ enum CatalogKey {
     Model(ModelId),
     Mcp(McpServerId),
     Session(SessionId),
+    PeerState(String),
 }
 
 struct CatalogMeta {
@@ -3366,6 +3469,29 @@ pub fn read_catalog_delta(
         collect_bounded_metas(list, |m| m.sync_rev, &mut metas, &mut safe_ceiling);
     }
 
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT node_id, sync_rev,
+                    length(node_id) + length(revoked_ts) + length(admitted_ts) + 128
+             FROM cluster_peer_states WHERE sync_rev > ?1
+             ORDER BY sync_rev ASC, node_id ASC LIMIT ?2",
+        )?;
+        let list = stmt
+            .query_map(params![since_rev, DELTA_PAGE_LIMIT as i64], |r| {
+                let raw_bytes: i64 = r.get(2)?;
+                Ok(CatalogMeta {
+                    sync_rev: r.get(1)?,
+                    est_bytes: usize::try_from(raw_bytes)
+                        .unwrap_or(192)
+                        .saturating_mul(2)
+                        .saturating_add(128),
+                    key: CatalogKey::PeerState(r.get(0)?),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        collect_bounded_metas(list, |m| m.sync_rev, &mut metas, &mut safe_ceiling);
+    }
+
     metas.retain(|r| r.sync_rev <= safe_ceiling);
     metas.sort_by_key(|m| m.sync_rev);
 
@@ -3408,6 +3534,10 @@ pub fn read_catalog_delta(
                 status, last_error, status_ts, model_id, reasoning_effort, selection_ts,
                 active_head, active_head_ts, deleted, sync_rev
          FROM sessions WHERE id=?1",
+    )?;
+    let mut peer_state_stmt = conn.prepare_cached(
+        "SELECT node_id, revoked_ts, admitted_ts, sync_rev
+         FROM cluster_peer_states WHERE node_id=?1",
     )?;
 
     for key in selected {
@@ -3482,6 +3612,21 @@ pub fn read_catalog_delta(
                     delta.sessions.push(s);
                 }
             }
+            CatalogKey::PeerState(node_id) => {
+                if let Some(ps) = peer_state_stmt
+                    .query_row([&node_id], |r| {
+                        Ok(PeerStateWire {
+                            node_id: r.get(0)?,
+                            revoked_ts: r.get(1)?,
+                            admitted_ts: r.get(2)?,
+                            sync_rev: r.get(3)?,
+                        })
+                    })
+                    .optional()?
+                {
+                    delta.peer_states.push(ps);
+                }
+            }
         }
     }
 
@@ -3489,6 +3634,7 @@ pub fn read_catalog_delta(
         && delta.models.is_empty()
         && delta.mcp_servers.is_empty()
         && delta.sessions.is_empty()
+        && delta.peer_states.is_empty()
     {
         delta.next_rev = head_rev;
     } else if !delta.has_more && total_rows > 0 {

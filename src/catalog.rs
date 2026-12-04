@@ -181,7 +181,7 @@ async fn restore_model(State(app): State<App>, Path(id): Path<ModelId>) -> Resul
     set_archived(app, "llm_models", id, false).await
 }
 
-pub fn available_capabilities(conn: &Connection, id: ModelId) -> Result<(Value, Value)> {
+pub fn available_capabilities(conn: &Connection, id: ModelId) -> Result<(Value, Value, Protocol)> {
     let (available, modalities, efforts, protocol) = conn
         .prepare_cached(
             "SELECT available,input_modalities,reasoning_efforts,protocol FROM model_catalog WHERE id=?",
@@ -197,7 +197,7 @@ pub fn available_capabilities(conn: &Connection, id: ModelId) -> Result<(Value, 
     {
         return Err(Error::conflict(format!("model {id}: {reason}")));
     }
-    Ok((modalities, efforts))
+    Ok((modalities, efforts, protocol))
 }
 
 fn options(value: &Value) -> impl Iterator<Item = &str> {
@@ -239,13 +239,23 @@ fn check_provider_models(conn: &Connection, id: ProviderId, protocol: Protocol) 
     )?;
     let mut rows = stmt.query([id])?;
     while let Some(row) = rows.next()? {
-        let modalities = row.get(1)?;
-        let efforts = row.get(2)?;
+        let model_id: ModelId = row.get(0)?;
+        let modalities: Value = row.get(1)?;
+        let efforts: Value = row.get(2)?;
         if let Some(reason) =
             unsupported_capability(protocol, options(&modalities), options(&efforts))
         {
-            let model_id: ModelId = row.get(0)?;
             return Err(Error::conflict(format!("model {model_id}: {reason}")));
+        }
+        let mut sessions = conn.prepare_cached(
+            "SELECT id FROM sessions WHERE model_id=? AND deleted=0 ORDER BY id",
+        )?;
+        let mut srows = sessions.query([model_id])?;
+        while let Some(srow) = srows.next()? {
+            let sid: crate::id::SessionId = srow.get(0)?;
+            if crate::cluster::ledger::session_branch_complete(conn, sid)? {
+                media::check_session(conn, sid, protocol, &modalities)?;
+            }
         }
     }
     Ok(())
@@ -550,6 +560,9 @@ impl Model {
             return Ok(());
         }
         let modalities = json!(self.input_modalities);
+        let protocol: Protocol = conn
+            .prepare_cached("SELECT protocol FROM llm_providers WHERE id=?")?
+            .query_row([self.provider_id], |r| r.get(0))?;
         let mut sessions = conn.prepare_cached(
             "SELECT id,reasoning_effort FROM sessions WHERE model_id=? AND deleted=0 ORDER BY id",
         )?;
@@ -570,7 +583,7 @@ impl Model {
                         "session {sid} history is incomplete locally; sync before removing model input modalities"
                     )));
                 }
-                media::check_session(conn, sid, &modalities)?;
+                media::check_session(conn, sid, protocol, &modalities)?;
             }
         }
         Ok(())
@@ -764,9 +777,9 @@ async fn patch_model(
     save(app, Some(id), fields, save_model).await
 }
 
-pub fn model_input_modalities(conn: &Connection, id: ModelId) -> Result<Value> {
-    conn.prepare_cached("SELECT input_modalities FROM llm_models WHERE id=?")?
-        .query_row([id], |r| r.get(0))
+pub fn model_input_modalities(conn: &Connection, id: ModelId) -> Result<(Value, Protocol)> {
+    conn.prepare_cached("SELECT input_modalities,protocol FROM model_catalog WHERE id=?")?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?
         .ok_or_else(|| Error::bad("unknown model_id"))
 }

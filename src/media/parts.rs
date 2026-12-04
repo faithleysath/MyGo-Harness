@@ -4,6 +4,52 @@ use serde_json::Value;
 use super::{AttachmentBlob, ContentBlock, check_mime, wire::Page};
 use crate::{Error, Result, id::AttachmentId, model::Protocol};
 
+pub(crate) fn check_protocol_mime(protocol: Protocol, mime: &str) -> Result<()> {
+    let essence = mime.split(';').next().unwrap_or(mime).trim();
+    let image = matches!(
+        essence,
+        "image/jpeg" | "image/png" | "image/gif" | "image/webp"
+    );
+    match protocol {
+        Protocol::OpenaiResponses => {
+            if essence.starts_with("image/") && !image {
+                return Err(Error::bad(format!(
+                    "openai-responses cannot send image MIME {essence}; expected JPEG, PNG, GIF or WebP"
+                )));
+            }
+            Ok(())
+        }
+        Protocol::OpenaiChat => {
+            if image
+                || matches!(
+                    essence,
+                    "audio/mpeg"
+                        | "audio/mp3"
+                        | "audio/wav"
+                        | "audio/x-wav"
+                        | "audio/vnd.wave"
+                        | "audio/wave"
+                )
+            {
+                Ok(())
+            } else {
+                Err(Error::bad(format!(
+                    "openai-chat cannot send MIME {essence}; expected JPEG, PNG, GIF, WebP, WAV or MP3"
+                )))
+            }
+        }
+        Protocol::AnthropicMessages => {
+            if image {
+                Ok(())
+            } else {
+                Err(Error::bad(format!(
+                    "anthropic-messages cannot send MIME {essence}; expected JPEG, PNG, GIF or WebP"
+                )))
+            }
+        }
+    }
+}
+
 pub(super) fn parts(content: &Value) -> Result<&[Value]> {
     match content {
         Value::String(_) => Ok(std::slice::from_ref(content)),
@@ -79,7 +125,8 @@ impl Page {
                             }
                         })?;
                     check_mime(kind.as_str(), attachment_id, &mime)?;
-                    let essence = mime.split(';').next().unwrap_or(&mime);
+                    check_protocol_mime(protocol, &mime)?;
+                    let essence = mime.split(';').next().unwrap_or(&mime).trim();
                     if matches!(protocol, Protocol::OpenaiResponses) {
                         self.responses_media(attachment_id, essence, blob)
                     } else {

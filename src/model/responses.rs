@@ -1,4 +1,7 @@
-use super::{Failure, INSTRUCTIONS, Input, Protocol, Turn, fatal, has_answer, upstream_error};
+use super::{
+    Failure, INSTRUCTIONS, Input, Protocol, Turn, fatal, has_answer, is_transient_upstream_error,
+    transient, upstream_error,
+};
 use crate::{Error, Result, calls::Report, id::SessionId, store::Db, tools};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -18,12 +21,18 @@ pub(super) async fn body(
             serde_json::to_string(&tools::definitions()).expect("serialize tool definitions");
         let dev = json!({"role":"developer","content":[{"type":"input_text","text":INSTRUCTIONS}]})
             .to_string();
-        format!(r#","tools":{tools},"stream":true,"store":false,"input":[{dev}"#).into_bytes()
+        format!(
+            r#","tools":{tools},"stream":true,"store":false,"include":["reasoning.encrypted_content"],"input":[{dev}"#
+        )
+        .into_bytes()
     });
-    let mut prefix = Vec::with_capacity(tools_and_dev.len() + 128);
+    let mut prefix = Vec::with_capacity(tools_and_dev.len() + 192);
     prefix.extend_from_slice(b"{\"model\":");
     serde_json::to_writer(&mut prefix, &input.model)
         .map_err(|e| Error::internal(format!("encode model name: {e}")))?;
+    prefix.extend_from_slice(b",\"prompt_cache_key\":");
+    serde_json::to_writer(&mut prefix, &sid.to_string())
+        .map_err(|e| Error::internal(format!("encode prompt_cache_key: {e}")))?;
     if let Some(e) = &input.effort {
         prefix.extend_from_slice(b",\"reasoning\":{\"effort\":");
         serde_json::to_writer(&mut prefix, e)
@@ -51,6 +60,8 @@ struct Frame {
     output_index: Option<u32>,
     delta: Option<String>,
     message: Option<String>,
+    code: Option<Value>,
+    error: Option<Value>,
     response: Option<ResponseMetadata>,
 }
 
@@ -60,6 +71,7 @@ struct ResponseMetadata {
     id: Option<String>,
     usage: Option<Value>,
     error: Option<Value>,
+    incomplete_details: Option<Value>,
 }
 impl Frame {
     fn observe(&mut self, report: &mut Report) {
@@ -80,7 +92,7 @@ impl Turn<'_> {
         data: &str,
     ) -> std::result::Result<bool, Failure> {
         if data.trim_end() == "[DONE]" {
-            return Err(Failure::Transient("missing response.completed".into()));
+            return Err(transient("missing response.completed"));
         }
         let mut frame: Frame = serde_json::from_str(data).map_err(|e| {
             fatal(format!(
@@ -100,19 +112,33 @@ impl Turn<'_> {
             }
             "response.failed" | "response.incomplete" | "error" => {
                 self.batcher.flush();
-                let detail = frame
+                let err_obj = frame
                     .response
                     .as_ref()
                     .and_then(|r| r.error.as_ref())
-                    .and_then(|e| e.get("message"))
-                    .and_then(Value::as_str)
+                    .or(frame.error.as_ref());
+                let detail = err_obj
+                    .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
                     .or(frame.message.as_deref())
+                    .or_else(|| {
+                        frame
+                            .response
+                            .as_ref()
+                            .and_then(|r| r.incomplete_details.as_ref())
+                            .and_then(|d| d.get("reason"))
+                            .and_then(Value::as_str)
+                    })
                     .unwrap_or("model request unsuccessful");
+                let is_transient = frame.kind != "response.incomplete"
+                    && (err_obj.is_some_and(is_transient_upstream_error)
+                        || frame.code.as_ref().is_some_and(|code| {
+                            is_transient_upstream_error(&json!({"code": code}))
+                        }));
                 return Err(upstream_error(
                     &frame.kind,
                     detail,
                     self.input.api_key.as_deref(),
-                    false,
+                    is_transient,
                 ));
             }
             "response.output_item.added" => {

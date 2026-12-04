@@ -14,10 +14,11 @@ use std::{
     rc::{Rc, Weak},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::Poll,
     thread,
+    time::Instant,
 };
 use tokio::{
     runtime::Builder,
@@ -31,7 +32,32 @@ const IO_BYTES: usize = 8 * MIB;
 const METADATA_BYTES: usize = 256 * 1024;
 const HOST_CALLS: usize = 16;
 const JOBS_PER_TURN: usize = 64;
+const SYNC_CPU_LIMIT_MS: u64 = 30_000;
+const MAX_UNHANDLED_REJECTIONS: usize = 16;
 static IO_SLOTS: Semaphore = Semaphore::const_new(32);
+
+fn exempt_from_io_slots(op: &str) -> bool {
+    matches!(
+        op,
+        "sleep" | "task.list" | "task.status" | "task.kill" | "task.renew" | "cluster.nodes"
+    )
+}
+
+struct SyncTurnGuard<'a>(&'a AtomicU64);
+
+impl<'a> SyncTurnGuard<'a> {
+    fn enter(slot: &'a AtomicU64, origin: Instant) -> Self {
+        let elapsed = u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
+        slot.store(elapsed.saturating_add(1), Ordering::Relaxed);
+        Self(slot)
+    }
+}
+
+impl Drop for SyncTurnGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+}
 
 pub(crate) fn io_slots_stats() -> (usize, usize) {
     (32usize.saturating_sub(IO_SLOTS.available_permits()), 32)
@@ -119,6 +145,7 @@ type HostResult = (Result<Reply, HostError>, Option<SemaphorePermit<'static>>);
 type Completed = Result<(Id, HostResult), JoinError>;
 type Callback = Persistent<Function<'static>>;
 type Resolvers = RefCell<HashMap<Id, (Callback, Callback)>>;
+type UnhandledRejections = Rc<RefCell<Vec<(Persistent<Value<'static>>, String)>>>;
 
 struct Scope {
     host: Host,
@@ -213,34 +240,137 @@ async fn drive(scope: &Rc<Scope>, code: &str) -> Result<(), String> {
     let rt = AsyncRuntime::new().map_err(|e| e.to_string())?;
     rt.set_memory_limit(96 * MIB).await;
     rt.set_max_stack_size(256 * 1024).await;
-    let (cancel, stop) = (scope.cancel.clone(), scope.stop.clone());
-    rt.set_interrupt_handler(Some(Box::new(move || {
-        cancel.is_cancelled() || stop.is_cancelled()
-    })))
-    .await;
+    let origin = Instant::now();
+    let turn_started_ms = Arc::new(AtomicU64::new(0));
+    let cpu_tripped = Arc::new(AtomicBool::new(false));
+    {
+        let (cancel, stop) = (scope.cancel.clone(), scope.stop.clone());
+        let turn_started = turn_started_ms.clone();
+        let tripped = cpu_tripped.clone();
+        rt.set_interrupt_handler(Some(Box::new(move || {
+            if cancel.is_cancelled() || stop.is_cancelled() {
+                return true;
+            }
+            let started = turn_started.load(Ordering::Relaxed);
+            if started != 0 {
+                let now = u64::try_from(origin.elapsed().as_millis())
+                    .unwrap_or(u64::MAX - 1)
+                    .saturating_add(1);
+                if now.saturating_sub(started) >= SYNC_CPU_LIMIT_MS {
+                    tripped.store(true, Ordering::Relaxed);
+                    return true;
+                }
+            }
+            false
+        })))
+        .await;
+    }
+    let unhandled: UnhandledRejections = Rc::default();
+    {
+        let unhandled_ref = unhandled.clone();
+        rt.set_host_promise_rejection_tracker(Some(Box::new(
+            move |ctx, promise, reason, is_handled| {
+                let mut list = unhandled_ref.borrow_mut();
+                if is_handled {
+                    list.retain(|(saved, _)| {
+                        saved
+                            .clone()
+                            .restore(&ctx)
+                            .map(|v| v != promise)
+                            .unwrap_or(false)
+                    });
+                } else if list.len() < MAX_UNHANDLED_REJECTIONS {
+                    let msg = describe_value(reason);
+                    list.push((Persistent::save(&ctx, promise), msg));
+                }
+            },
+        )))
+        .await;
+    }
     let context = AsyncContext::full(&rt).await.map_err(|e| e.to_string())?;
+    let outcome = drive_in_context(
+        scope,
+        code,
+        &rt,
+        &context,
+        origin,
+        &turn_started_ms,
+        &cpu_tripped,
+        &unhandled,
+    )
+    .await;
+    unhandled.borrow_mut().clear();
+    rt.set_host_promise_rejection_tracker(None).await;
+    rt.set_interrupt_handler(None).await;
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_in_context(
+    scope: &Rc<Scope>,
+    code: &str,
+    rt: &AsyncRuntime,
+    context: &AsyncContext,
+    origin: Instant,
+    turn_started_ms: &AtomicU64,
+    cpu_tripped: &AtomicBool,
+    unhandled: &UnhandledRejections,
+) -> Result<(), String> {
+    let cpu_error = || {
+        "script exceeded 30s synchronous execution limit (event loop blocked)".to_owned()
+    };
     // Only weak references to these JS handles enter native functions owned by the VM.
     let resolvers = Rc::new(Resolvers::default());
-    let root = context
-        .with(|ctx| {
-            let start = || {
-                install(&ctx, scope, &resolvers)?;
-                let mut options = EvalOptions::default();
-                options.filename = Some("codemode.js".into());
-                let body = format!("(async () => {{{code}\n}})()");
-                ctx.eval_with_options::<Persistent<Promise<'static>>, _>(body, options)
-            };
-            start().map_err(|e| {
-                scope.accepting.set(false);
-                describe(&ctx, e)
+    let root = {
+        let _guard = SyncTurnGuard::enter(turn_started_ms, origin);
+        context
+            .with(|ctx| {
+                let start = || {
+                    install(&ctx, scope, &resolvers)?;
+                    let mut options = EvalOptions::default();
+                    options.filename = Some("codemode.js".into());
+                    let body = format!("(async () => {{{code}\n}})()");
+                    ctx.eval_with_options::<Persistent<Promise<'static>>, _>(body, options)
+                };
+                start().map_err(|e| {
+                    scope.accepting.set(false);
+                    if cpu_tripped.load(Ordering::Relaxed) {
+                        cpu_error()
+                    } else {
+                        describe(&ctx, e)
+                    }
+                })
             })
+            .await?
+    };
+
+    let check_root = |ctx: &Ctx<'_>| -> Result<bool, String> {
+        let check = || {
+            let promise = root.clone().restore(ctx)?;
+            let Some(value) = promise.result::<Value>() else {
+                return Ok(false);
+            };
+            // Returning a content block or describing an error can invoke JS getters.
+            scope.accepting.set(false);
+            let value = value?;
+            if !value.is_undefined() {
+                *scope.output.borrow_mut() = blocks(ctx, value, true)?;
+            }
+            Ok(true)
+        };
+        check().map_err(|e| {
+            if cpu_tripped.load(Ordering::Relaxed) {
+                cpu_error()
+            } else {
+                describe(ctx, e)
+            }
         })
-        .await?;
+    };
 
     let mut ready = None;
-    let mut last_mem_sample = std::time::Instant::now()
+    let mut last_mem_sample = Instant::now()
         .checked_sub(std::time::Duration::from_secs(1))
-        .unwrap_or_else(std::time::Instant::now);
+        .unwrap_or_else(Instant::now);
     loop {
         if last_mem_sample.elapsed() >= std::time::Duration::from_millis(250) {
             let usage = rt.memory_usage().await;
@@ -253,32 +383,19 @@ async fn drive(scope: &Rc<Scope>, code: &str) -> Result<(), String> {
                 str_size: usage.str_size,
                 atom_count: usage.atom_count,
             });
-            last_mem_sample = std::time::Instant::now();
+            last_mem_sample = Instant::now();
         }
         let mut idle = false;
         for turn in 0..JOBS_PER_TURN {
             if scope.stopped() {
                 return Err("codemode task cancelled".into());
             }
-            let finished = context
-                .with(|ctx| {
-                    let check = || {
-                        let promise = root.clone().restore(&ctx)?;
-                        let Some(value) = promise.result::<Value>() else {
-                            return Ok(false);
-                        };
-                        // Returning a content block or describing an error can invoke JS getters.
-                        scope.accepting.set(false);
-                        let value = value?;
-                        if !value.is_undefined() {
-                            *scope.output.borrow_mut() = blocks(&ctx, value, true)?;
-                        }
-                        Ok(true)
-                    };
-                    check().map_err(|e| describe(&ctx, e))
-                })
-                .await?;
+            let finished = {
+                let _guard = SyncTurnGuard::enter(turn_started_ms, origin);
+                context.with(|ctx| check_root(&ctx)).await?
+            };
             if finished {
+                flush_unhandled_rejections(scope, context, &root, unhandled).await;
                 return Ok(());
             }
             if turn == 0
@@ -286,17 +403,33 @@ async fn drive(scope: &Rc<Scope>, code: &str) -> Result<(), String> {
                     .take()
                     .or_else(|| scope.jobs.borrow_mut().try_join_next_with_id())
             {
+                let _guard = SyncTurnGuard::enter(turn_started_ms, origin);
                 context
-                    .with(|ctx| settle(&ctx, &resolvers, done).map_err(|e| describe(&ctx, e)))
+                    .with(|ctx| {
+                        settle(&ctx, &resolvers, done).map_err(|e| {
+                            if cpu_tripped.load(Ordering::Relaxed) {
+                                cpu_error()
+                            } else {
+                                describe(&ctx, e)
+                            }
+                        })
+                    })
                     .await?;
             }
-            match rt.execute_pending_job().await {
+            let step = {
+                let _guard = SyncTurnGuard::enter(turn_started_ms, origin);
+                rt.execute_pending_job().await
+            };
+            match step {
                 Ok(true) => (),
                 Ok(false) => {
                     idle = true;
                     break;
                 }
                 Err(exception) => {
+                    if cpu_tripped.load(Ordering::Relaxed) {
+                        return Err(cpu_error());
+                    }
                     return Err(exception
                         .0
                         .with(|ctx| describe(&ctx, Error::Exception))
@@ -305,7 +438,21 @@ async fn drive(scope: &Rc<Scope>, code: &str) -> Result<(), String> {
             }
         }
         if idle {
-            // An empty JoinSet means the root can only wake through cancellation.
+            if scope.jobs.borrow().is_empty() {
+                // One final check in case the root promise settled on the last tick.
+                let finished = {
+                    let _guard = SyncTurnGuard::enter(turn_started_ms, origin);
+                    context.with(|ctx| check_root(&ctx)).await?
+                };
+                if finished {
+                    flush_unhandled_rejections(scope, context, &root, unhandled).await;
+                    return Ok(());
+                }
+                return Err(
+                    "codemode script deadlocked: top-level promise never settled with no pending host operations"
+                        .into(),
+                );
+            }
             ready = tokio::select! {
                 biased;
                 _ = scope.cancel.cancelled() => return Err("codemode task cancelled".into()),
@@ -317,6 +464,42 @@ async fn drive(scope: &Rc<Scope>, code: &str) -> Result<(), String> {
             };
         } else {
             tokio::task::yield_now().await;
+        }
+    }
+}
+
+async fn flush_unhandled_rejections(
+    scope: &Rc<Scope>,
+    context: &AsyncContext,
+    root: &Persistent<Promise<'static>>,
+    unhandled: &UnhandledRejections,
+) {
+    let pending: Vec<(Persistent<Value<'static>>, String)> =
+        unhandled.borrow_mut().drain(..).collect();
+    if pending.is_empty() {
+        return;
+    }
+    let messages = context
+        .with(|ctx| {
+            let root_val = root.clone().restore(&ctx).ok().map(|p| p.into_value());
+            let mut out = Vec::new();
+            for (saved, msg) in pending {
+                let is_root = root_val
+                    .as_ref()
+                    .and_then(|rv| saved.restore(&ctx).ok().map(|v| &v == rv))
+                    .unwrap_or(false);
+                if !is_root {
+                    out.push(msg);
+                }
+            }
+            out
+        })
+        .await;
+    if !messages.is_empty() {
+        let mut live = scope.host.live.lock().unwrap();
+        for msg in messages {
+            let line = format!("warn: Unhandled promise rejection: {msg}");
+            live.log(Some(line.as_bytes()));
         }
     }
 }
@@ -371,13 +554,14 @@ fn install<'js>(ctx: &Ctx<'js>, scope: &Rc<Scope>, resolvers: &Rc<Resolvers>) ->
             ctx.clone(),
             move |ctx: Ctx<'js>, op: String, meta: JsString<'js>, data: Value<'js>| {
                 scope.admit(&ctx)?;
-                let permit = if op == "sleep" {
+                let permit = if exempt_from_io_slots(&op) {
                     None
                 } else {
                     Some(IO_SLOTS.try_acquire().map_err(|_| {
                         Exception::throw_message(&ctx, "backpressure: global I/O limit reached")
                     })?)
                 };
+                let counts_io_slot = permit.is_some();
                 let meta = meta.to_cstring()?;
                 if meta.len() > METADATA_BYTES {
                     return Err(Exception::throw_range(
@@ -392,19 +576,29 @@ fn install<'js>(ctx: &Ctx<'js>, scope: &Rc<Scope>, resolvers: &Rc<Resolvers>) ->
                 let host = scope.host.clone();
                 let op_name = op.clone();
                 scope.dispatch(&ctx, &resolvers, permit, async move {
-                    struct IoSlotGuard(Arc<std::sync::Mutex<super::live::LiveState>>);
+                    struct IoSlotGuard {
+                        live: Arc<std::sync::Mutex<super::live::LiveState>>,
+                        counted: bool,
+                    }
                     impl Drop for IoSlotGuard {
                         fn drop(&mut self) {
-                            let mut live = self.0.lock().unwrap();
-                            live.io_slots_used = live.io_slots_used.saturating_sub(1);
+                            if self.counted {
+                                let mut live = self.live.lock().unwrap();
+                                live.io_slots_used = live.io_slots_used.saturating_sub(1);
+                            }
                         }
                     }
                     {
                         let mut live = host.live.lock().unwrap();
-                        live.io_slots_used = live.io_slots_used.saturating_add(1);
+                        if counts_io_slot {
+                            live.io_slots_used = live.io_slots_used.saturating_add(1);
+                        }
                         live.record_host_call(&op_name, in_bytes);
                     }
-                    let _guard = IoSlotGuard(host.live.clone());
+                    let _guard = IoSlotGuard {
+                        live: host.live.clone(),
+                        counted: counts_io_slot,
+                    };
                     let res = host.io(op, args, data).await;
                     if let Ok(ref reply) = res
                         && let Some(ref out_bytes) = reply.data
@@ -1066,7 +1260,10 @@ fn describe(ctx: &Ctx<'_>, error: Error) -> String {
     if !matches!(error, Error::Exception) {
         return error.to_string();
     }
-    let thrown = ctx.catch();
+    describe_value(ctx.catch())
+}
+
+fn describe_value(thrown: Value<'_>) -> String {
     let bounded = |s: JsString<'_>| -> Option<String> {
         let s = s.to_cstring().ok()?;
         let bytes = string_bytes(&s);

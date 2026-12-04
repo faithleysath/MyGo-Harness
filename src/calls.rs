@@ -51,8 +51,8 @@ pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
     } else if head.is_some() {
         return Err(Error::conflict("session active context is incomplete"));
     }
-    let (modalities, _) = crate::catalog::available_capabilities(tx, model_id)?;
-    media::check_call_input(tx, sid, model_id, &modalities, end)?;
+    let (modalities, _, _) = crate::catalog::available_capabilities(tx, model_id)?;
+    media::check_call_input(tx, sid, model_id, protocol, &modalities, end)?;
     let started_at = Utc::now().timestamp_millis();
     let snapshot = prices
         .as_ref()

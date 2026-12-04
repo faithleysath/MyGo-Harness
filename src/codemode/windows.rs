@@ -443,7 +443,7 @@ pub(crate) fn spawn_stdio_in_job(
     argv: &[String],
     cwd: &Path,
     env_entries: Vec<(OsString, OsString)>,
-) -> io::Result<(JobProcess, NamedPipeServer, NamedPipeServer)> {
+) -> io::Result<(JobProcess, NamedPipeServer, NamedPipeServer, NamedPipeServer)> {
     let mut cmd = command_line(program, argv)?;
     let cwd = std::path::absolute(cwd)?;
     if !cwd.is_dir() {
@@ -464,9 +464,10 @@ pub(crate) fn spawn_stdio_in_job(
             .collect(),
     );
     let cwd = wide(cwd.as_os_str());
-    let ((stdout, child_out), (stdin, child_in)) = tokio::runtime::Handle::current()
-        .block_on(async { tokio::try_join!(output_pipe(), async_input_pipe()) })?;
-    let child_err = File::open(r"\\.\NUL")?;
+    let ((stdout, child_out), (stdin, child_in), (stderr, child_err)) =
+        tokio::runtime::Handle::current().block_on(async {
+            tokio::try_join!(output_pipe(), async_input_pipe(), output_pipe())
+        })?;
     let (job, process) = spawn_in_job(
         &path,
         &mut cmd,
@@ -477,7 +478,7 @@ pub(crate) fn spawn_stdio_in_job(
         None,
     )?
     .expect("no deadline");
-    Ok((JobProcess { job, process }, stdout, stdin))
+    Ok((JobProcess { job, process }, stdout, stdin, stderr))
 }
 
 enum LaunchOutcome {

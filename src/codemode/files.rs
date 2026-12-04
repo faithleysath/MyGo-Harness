@@ -494,10 +494,11 @@ fn read_buffered(
     let too_large = || io::Error::new(io::ErrorKind::FileTooLarge, "file exceeds 8 MiB");
     let size = file.metadata()?.len();
     let start = offset.unwrap_or(0);
-    if start >= size || length == Some(0) {
+    // Virtual regular files (e.g., Linux `/proc/*`, `/sys/*`) report `st_size == 0` yet yield data on read.
+    if length == Some(0) || (size > 0 && start >= size) {
         return Ok(Vec::new());
     }
-    let available = size - start;
+    let available = size.saturating_sub(start);
     let limit = match length {
         Some(n) if n > BODY_LIMIT as u64 => return Err(too_large()),
         Some(n) => n as usize,

@@ -2,7 +2,7 @@ use axum::body::Bytes;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use futures_util::{StreamExt, pin_mut};
 use rusqlite::{Connection, OptionalExtension, Row};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     io::{self, Write},
@@ -115,50 +115,59 @@ impl Page {
     }
 
     fn responses(&mut self, conn: &Connection, kind: &str, row: &Row<'_>) -> Result<()> {
-        let raw = row
-            .get_ref(2)?
-            .as_bytes()
-            .map_err(|e| Error::internal(e.to_string()))?;
-        if matches!(kind, "reasoning" | "assistant_message") {
-            #[derive(Deserialize)]
-            struct Source {
-                id: Option<serde::de::IgnoredAny>,
-                protocol: Option<String>,
-            }
-            let src: Source =
-                serde_json::from_slice(raw).map_err(|e| Error::internal(e.to_string()))?;
-            if kind == "reasoning"
-                && matches!(
-                    src.protocol.as_deref(),
-                    Some("openai-chat" | "anthropic-messages")
-                )
-            {
+        if matches!(
+            kind,
+            "user_message" | "function_call_output" | "codemode_event"
+        ) {
+            self.json.push(b','); // the Responses prefix already contains the developer message
+            return self.responses_message(conn, kind, row.get(2)?);
+        }
+        let mut payload: Value = row.get(2)?;
+        let source_proto = payload.get("protocol").and_then(Value::as_str);
+        if kind == "reasoning" {
+            if matches!(source_proto, Some("openai-chat" | "anthropic-messages")) {
                 return Ok(());
             }
-            if kind == "assistant_message"
-                && (matches!(
-                    src.protocol.as_deref(),
-                    Some("openai-chat" | "anthropic-messages")
-                ) || src.id.is_none())
+            // Stateless (`store: false`) Responses replay requires `encrypted_content` and must not
+            // resend unstored server-generated item IDs (`rs_...`).
+            let has_encrypted = payload
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            if !has_encrypted {
+                return Ok(());
+            }
+            if let Some(obj) = payload.as_object_mut() {
+                obj.remove("id");
+                obj.remove("status");
+            }
+            self.json.push(b',');
+            return self.value(&payload);
+        }
+        if kind == "assistant_message" {
+            if matches!(source_proto, Some("openai-chat" | "anthropic-messages"))
+                || payload.get("type").and_then(Value::as_str) != Some("message")
             {
-                let payload: Value = row.get(2)?;
                 self.json
                     .extend_from_slice(br#",{"role":"assistant","content":""#);
                 self.join_text(parts(&payload["content"])?, br#"\n"#)?;
                 self.json.extend_from_slice(br#""}"#);
                 return Ok(());
             }
+            if let Some(obj) = payload.as_object_mut() {
+                obj.remove("id");
+                obj.remove("status");
+            }
+            self.json.push(b',');
+            return self.value(&payload);
         }
-        self.json.push(b','); // the Responses prefix already contains the developer message
-        if matches!(
-            kind,
-            "user_message" | "function_call_output" | "codemode_event"
-        ) {
-            self.responses_message(conn, kind, row.get(2)?)?;
-        } else {
-            self.json.extend_from_slice(raw);
+        // Strip unstored upstream IDs/status (e.g., `fc_...` on `function_call`) for `store: false`.
+        if let Some(obj) = payload.as_object_mut() {
+            obj.remove("id");
+            obj.remove("status");
         }
-        Ok(())
+        self.json.push(b',');
+        self.value(&payload)
     }
 }
 
@@ -245,6 +254,7 @@ impl History {
             page.responses(conn, kind, row)?;
         } else {
             let call: Option<CallId> = row.get(3)?;
+            let anthropic = matches!(self.protocol, Protocol::AnthropicMessages);
             match &mut self.pass {
                 Pass::Items => {
                     if kind == "function_call" {
@@ -258,7 +268,9 @@ impl History {
                             "tool result has no preceding tool call in model history",
                         ));
                     }
-                    self.messages.item(page, conn, kind, &row.get(2)?, call)?;
+                    let mark_cache = anthropic && pos == self.end && kind != "function_call";
+                    self.messages
+                        .item(page, conn, kind, &row.get(2)?, call, mark_cache)?;
                 }
                 Pass::Calls {
                     id,
@@ -275,22 +287,29 @@ impl History {
                         && (first_result.is_none() || (id.is_some() && *id == call))
                     {
                         *outstanding += 1;
-                        self.messages.item(page, conn, kind, &row.get(2)?, call)?;
+                        self.messages
+                            .item(page, conn, kind, &row.get(2)?, call, false)?;
                     } else {
                         self.finish_pass()?;
                         return Ok(false);
                     }
                 }
-                Pass::Results { first_media, .. } => {
+                Pass::Results {
+                    last, first_media, ..
+                } => {
+                    let mark_cache = anthropic && pos == *last && *last == self.end;
                     if kind == "function_call_output"
-                        && self.messages.result(page, conn, &row.get(2)?, false)?
+                        && self
+                            .messages
+                            .result(page, conn, &row.get(2)?, false, mark_cache)?
                     {
                         first_media.get_or_insert(pos);
                     }
                 }
                 Pass::Media { .. } => {
                     if kind == "function_call_output" {
-                        self.messages.result(page, conn, &row.get(2)?, true)?;
+                        self.messages
+                            .result(page, conn, &row.get(2)?, true, false)?;
                     }
                 }
             }

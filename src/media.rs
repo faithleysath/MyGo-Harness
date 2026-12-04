@@ -27,7 +27,7 @@ pub(crate) const MAX_ATTACHMENT_BYTES: usize = 50 * 1024 * 1024;
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/attachments", post(upload))
-        .route("/attachments/{id}", get(download))
+        .route("/attachments/{id}", get(download).delete(delete_attachment))
 }
 
 #[derive(serde::Serialize)]
@@ -421,7 +421,7 @@ impl<'a> ContentBlock<'a> {
         })
     }
 
-    fn modality(&self, conn: &Connection) -> Result<&str> {
+    fn modality(&self, conn: &Connection, protocol: crate::model::Protocol) -> Result<&str> {
         match self {
             Self::Text { .. } => Ok("text"),
             Self::Media {
@@ -435,6 +435,7 @@ impl<'a> ContentBlock<'a> {
                     .optional()?
                     .ok_or_else(|| Error::bad(format!("attachment {id} does not exist")))?;
                 check_mime(kind, *id, &mime)?;
+                parts::check_protocol_mime(protocol, &mime)?;
                 Ok(kind)
             }
         }
@@ -469,14 +470,19 @@ fn at_part(index: usize, error: Error) -> Error {
     Error(error.0, format!("content[{index}]: {error}"))
 }
 
-pub fn validate_message(conn: &Connection, content: &Value, modalities: &Value) -> Result<()> {
+pub fn validate_message(
+    conn: &Connection,
+    content: &Value,
+    protocol: crate::model::Protocol,
+    modalities: &Value,
+) -> Result<()> {
     let parts = content
         .as_array()
         .filter(|parts| !parts.is_empty())
         .ok_or_else(|| Error::bad("content must be a nonempty array"))?;
     for (index, part) in parts.iter().enumerate() {
         ContentBlock::parse(part)
-            .and_then(|block| require(modalities, block.modality(conn)?))
+            .and_then(|block| require(modalities, block.modality(conn, protocol)?))
             .map_err(|e| at_part(index, e))?;
     }
     Ok(())
@@ -484,7 +490,12 @@ pub fn validate_message(conn: &Connection, content: &Value, modalities: &Value) 
 
 // Only inspect actual content slots. A tool name, argument, citation or JSON-looking
 // result string can mention media without carrying any media to the next request.
-pub fn check_parts(conn: &Connection, content: &Value, modalities: &Value) -> Result<()> {
+pub fn check_parts(
+    conn: &Connection,
+    content: &Value,
+    protocol: crate::model::Protocol,
+    modalities: &Value,
+) -> Result<()> {
     if content.is_string() {
         return require(modalities, "text");
     }
@@ -497,16 +508,21 @@ pub fn check_parts(conn: &Connection, content: &Value, modalities: &Value) -> Re
                 require(modalities, "text")
             }
             _ => ContentBlock::parse(part)
-                .and_then(|block| require(modalities, block.modality(conn)?)),
+                .and_then(|block| require(modalities, block.modality(conn, protocol)?)),
         };
         checked.map_err(|e| at_part(index, e))?;
     }
     Ok(())
 }
 
-pub fn check_event(conn: &Connection, content: &Value, modalities: &Value) -> Result<()> {
+pub fn check_event(
+    conn: &Connection,
+    content: &Value,
+    protocol: crate::model::Protocol,
+    modalities: &Value,
+) -> Result<()> {
     require(modalities, "text")?; // The host adds a text block identifying the source.
-    check_parts(conn, content, modalities)
+    check_parts(conn, content, protocol, modalities)
 }
 
 // In-memory prefix cache for ordered active_context validation, owned by the single-writer Store.
@@ -515,24 +531,42 @@ pub fn check_event(conn: &Connection, content: &Value, modalities: &Value) -> Re
 // savepoint rollbacks.
 #[derive(Default)]
 pub struct ValidationCache {
-    entries: std::collections::HashMap<SessionId, (ModelId, String, i64)>,
+    entries: std::collections::HashMap<SessionId, (ModelId, crate::model::Protocol, String, i64)>,
 }
 
 impl ValidationCache {
-    pub fn get_prefix(&self, sid: SessionId, model: ModelId, modalities: &str, end: i64) -> i64 {
+    pub fn get_prefix(
+        &self,
+        sid: SessionId,
+        model: ModelId,
+        protocol: crate::model::Protocol,
+        modalities: &str,
+        end: i64,
+    ) -> i64 {
         match self.entries.get(&sid) {
-            Some((m, mods, pos)) if *m == model && mods == modalities && *pos <= end => *pos,
+            Some((m, p, mods, pos))
+                if *m == model && *p == protocol && mods == modalities && *pos <= end =>
+            {
+                *pos
+            }
             _ => 0,
         }
     }
 
-    pub fn record(&mut self, sid: SessionId, model: ModelId, modalities: String, end: i64) {
+    pub fn record(
+        &mut self,
+        sid: SessionId,
+        model: ModelId,
+        protocol: crate::model::Protocol,
+        modalities: String,
+        end: i64,
+    ) {
         if !self.entries.contains_key(&sid) && self.entries.len() >= 256
             && let Some(evict) = self.entries.keys().next().copied()
         {
             self.entries.remove(&evict);
         }
-        self.entries.insert(sid, (model, modalities, end));
+        self.entries.insert(sid, (model, protocol, modalities, end));
     }
 
     pub fn invalidate(&mut self, sid: SessionId) {
@@ -548,24 +582,36 @@ pub fn check_call_input(
     tx: &mut DbTx<'_>,
     sid: SessionId,
     model: ModelId,
+    protocol: crate::model::Protocol,
     modalities: &Value,
     end: i64,
 ) -> Result<()> {
     let modalities_key = modalities.to_string();
     let prefix = tx
         .validation_cache
-        .get_prefix(sid, model, &modalities_key, end);
-    check_session_after(tx, sid, modalities, prefix)?;
+        .get_prefix(sid, model, protocol, &modalities_key, end);
+    check_session_after(tx, sid, protocol, modalities, prefix)?;
     tx.validation_cache
-        .record(sid, model, modalities_key, end);
+        .record(sid, model, protocol, modalities_key, end);
     Ok(())
 }
 
-pub fn check_session(conn: &Connection, sid: SessionId, modalities: &Value) -> Result<()> {
-    check_session_after(conn, sid, modalities, 0)
+pub fn check_session(
+    conn: &Connection,
+    sid: SessionId,
+    protocol: crate::model::Protocol,
+    modalities: &Value,
+) -> Result<()> {
+    check_session_after(conn, sid, protocol, modalities, 0)
 }
 
-fn check_session_after(conn: &Connection, sid: SessionId, modalities: &Value, position: i64) -> Result<()> {
+fn check_session_after(
+    conn: &Connection,
+    sid: SessionId,
+    protocol: crate::model::Protocol,
+    modalities: &Value,
+    position: i64,
+) -> Result<()> {
     let active_head: Option<crate::id::ContextNodeId> = conn
         .prepare_cached("SELECT active_head FROM sessions WHERE id=? AND deleted=0")?
         .query_row([sid], |r| r.get(0))
@@ -608,15 +654,17 @@ fn check_session_after(conn: &Connection, sid: SessionId, modalities: &Value, po
             let kind: String = row.get(1)?;
             let payload: Value = row.get(2)?;
             let checked = match kind.as_str() {
-                "user_message" => validate_message(conn, &payload["content"], modalities),
-                "codemode_event" => check_event(conn, &payload["content"], modalities),
-                "assistant_message" => check_parts(conn, &payload["content"], modalities),
-                "function_call_output" => check_parts(conn, &payload["output"], modalities),
+                "user_message" => validate_message(conn, &payload["content"], protocol, modalities),
+                "codemode_event" => check_event(conn, &payload["content"], protocol, modalities),
+                "assistant_message" => check_parts(conn, &payload["content"], protocol, modalities),
+                "function_call_output" => {
+                    check_parts(conn, &payload["output"], protocol, modalities)
+                }
                 "reasoning" => ["summary", "content"]
                     .iter()
                     .filter_map(|key| payload.get(*key))
                     .filter(|v| !v.is_null())
-                    .try_for_each(|parts| check_parts(conn, parts, modalities)),
+                    .try_for_each(|parts| check_parts(conn, parts, protocol, modalities)),
                 _ => Ok(()),
             };
             if let Err(err) = checked {
@@ -632,49 +680,115 @@ fn check_session_after(conn: &Connection, sid: SessionId, modalities: &Value, po
     Ok(())
 }
 
+async fn delete_attachment(
+    State(app): State<App>,
+    Path(id): Path<AttachmentId>,
+) -> Result<StatusCode> {
+    app.db
+        .write(
+            move |tx| {
+                let exists: bool = tx
+                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM attachments WHERE id=?1)")?
+                    .query_row([id], |r| r.get(0))?;
+                if !exists {
+                    return Err(Error(StatusCode::NOT_FOUND, "attachment not found".into()));
+                }
+                let refs: Vec<(SessionId, crate::id::ItemId)> = {
+                    let mut stmt = tx.prepare_cached(
+                        "SELECT session_id, item_id FROM item_attachments WHERE attachment_id=?1",
+                    )?;
+                    stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                for (sid, item_id) in refs {
+                    let deleted: bool = tx
+                        .prepare_cached(
+                            "SELECT coalesce((SELECT deleted FROM sessions WHERE id=?1), 1)",
+                        )?
+                        .query_row([sid], |r| r.get(0))?;
+                    if deleted {
+                        continue;
+                    }
+                    let pending: bool = tx
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM pending_inputs WHERE session_id=?1 AND item_id=?2)",
+                        )?
+                        .query_row(rusqlite::params![sid, item_id], |r| r.get(0))?;
+                    if pending {
+                        return Err(Error::conflict(
+                            "attachment is still referenced by pending session input",
+                        ));
+                    }
+                    let node_ids: Vec<crate::id::ContextNodeId> = {
+                        let mut stmt = tx.prepare_cached(
+                            "SELECT id FROM context_nodes WHERE session_id=?1 AND item_id=?2",
+                        )?;
+                        stmt.query_map(rusqlite::params![sid, item_id], |r| r.get(0))?
+                            .collect::<rusqlite::Result<Vec<_>>>()?
+                    };
+                    if node_ids.is_empty() {
+                        let withdrawn: bool = tx
+                            .prepare_cached(
+                                "SELECT EXISTS(SELECT 1 FROM items WHERE session_id=?1 AND kind='withdrawal' AND target_id=?2)",
+                            )?
+                            .query_row(rusqlite::params![sid, item_id], |r| r.get(0))?;
+                        if !withdrawn {
+                            return Err(Error::conflict(
+                                "attachment is still referenced by an active session item",
+                            ));
+                        }
+                    } else {
+                        for node_id in node_ids {
+                            if !crate::cluster::ledger::is_node_pruned(tx, sid, node_id)? {
+                                return Err(Error::conflict(
+                                    "attachment is still referenced by active session history",
+                                ));
+                            }
+                        }
+                    }
+                }
+                tx.prepare_cached("DELETE FROM item_attachments WHERE attachment_id=?1")?
+                    .execute([id])?;
+                tx.prepare_cached("DELETE FROM attachments WHERE id=?1")?
+                    .execute([id])?;
+                tx.clear_validation_cache();
+                Ok(())
+            },
+            |s, ()| {
+                if s.presence.has_null_attachments() {
+                    let still_missing: bool = s
+                        .conn
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM attachments WHERE data IS NULL)",
+                        )?
+                        .query_row([], |r| r.get(0))?;
+                    s.presence.set_has_null_attachments(still_missing);
+                }
+                Ok(())
+            },
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub fn missing_session_context_attachments(
     conn: &Connection,
     sid: SessionId,
 ) -> Result<Vec<AttachmentId>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT i.kind,i.payload FROM items i
-         WHERE i.session_id=?1
-           AND i.kind IN ('user_message','codemode_event','function_call_output')
+        "SELECT DISTINCT ia.attachment_id
+         FROM item_attachments ia
+         JOIN attachments a ON a.id = ia.attachment_id AND a.data IS NULL
+         WHERE ia.session_id = ?1
            AND (
-             EXISTS (SELECT 1 FROM active_context c WHERE c.session_id=?1 AND c.item_id=i.id)
-             OR EXISTS (SELECT 1 FROM pending_inputs p WHERE p.session_id=?1 AND p.item_id=i.id)
+             EXISTS (SELECT 1 FROM active_context c WHERE c.session_id = ?1 AND c.item_id = ia.item_id)
+             OR EXISTS (SELECT 1 FROM pending_inputs p WHERE p.session_id = ?1 AND p.item_id = ia.item_id)
            )
-         ORDER BY i.id",
+         ORDER BY ia.attachment_id",
     )?;
-    let mut rows = stmt.query([sid])?;
-    let mut ids = std::collections::BTreeSet::new();
-    while let Some(row) = rows.next()? {
-        let kind: String = row.get(0)?;
-        let payload: Value = row.get(1)?;
-        let parts = match kind.as_str() {
-            "user_message" | "codemode_event" => payload.get("content").and_then(Value::as_array),
-            "function_call_output" => payload.get("output").and_then(Value::as_array),
-            _ => None,
-        };
-        if let Some(parts) = parts {
-            for part in parts {
-                if let Some(raw) = part.get("attachment_id").and_then(Value::as_str)
-                    && let Ok(att_id) = raw.parse::<AttachmentId>()
-                {
-                    ids.insert(att_id);
-                }
-            }
-        }
-    }
-    drop(rows);
-    drop(stmt);
-    let mut check = conn.prepare_cached("SELECT data IS NULL FROM attachments WHERE id=?")?;
-    let mut missing = Vec::new();
-    for id in ids {
-        if check.query_row([id], |r| r.get::<_, bool>(0)).optional()? == Some(true) {
-            missing.push(id);
-        }
-    }
+    let missing = stmt
+        .query_map([sid], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<AttachmentId>>>()?;
     Ok(missing)
 }
 

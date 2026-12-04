@@ -139,6 +139,14 @@ fn transport_reason(error: &McpError) -> Option<String> {
         McpError::AuthRequired => Some("HTTP authentication or scope required".into()),
         McpError::ConnectFailed => Some("endpoint connection failed".into()),
         McpError::TimedOut => Some("HTTP request timed out".into()),
+        McpError::TransportClosedWithDetail(detail) => {
+            let clean = sanitize_message(detail);
+            if clean.is_empty() {
+                None
+            } else {
+                Some(format!("transport closed; stderr: {clean}"))
+            }
+        }
         _ => None,
     }
 }
@@ -161,6 +169,14 @@ pub(super) fn handshake(error: McpError) -> String {
         }
         McpError::TransportClosed | McpError::InvalidResponse => {
             "MCP handshake failed: peer closed or returned an invalid handshake".into()
+        }
+        McpError::TransportClosedWithDetail(detail) => {
+            let clean = sanitize_message(detail);
+            if clean.is_empty() {
+                "MCP handshake failed: peer closed or returned an invalid handshake".into()
+            } else {
+                format!("MCP handshake failed: peer closed; stderr: {clean}")
+            }
         }
         other => format!(
             "MCP handshake failed: {}",

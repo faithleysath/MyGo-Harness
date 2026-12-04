@@ -65,6 +65,12 @@ pub fn routes(app: App) -> Router {
             get(get_session).patch(patch_session).delete(delete_session),
         )
         .route("/sessions/{sid}/fork", post(fork_session))
+        .route(
+            "/sessions/{sid}/watch",
+            get(get_session_watch)
+                .put(watch_session)
+                .delete(unwatch_session),
+        )
         .route("/sessions/{sid}/branches/{head_id}", delete(delete_branch))
         .route("/sessions/{sid}/messages", post(enqueue).get(messages))
         .route("/sessions/{sid}/messages/{mid}", delete(withdraw))
@@ -138,11 +144,11 @@ impl Selection {
         serde_json::from_value(data).map_err(|e| Error::bad(e.to_string()))
     }
 
-    fn validate(&self, conn: &Connection) -> Result<Value> {
+    fn validate(&self, conn: &Connection) -> Result<(Value, crate::model::Protocol)> {
         let Some(id) = self.model_id else {
             return Err(Error::bad("model_id is required"));
         };
-        let (modalities, efforts) = crate::catalog::available_capabilities(conn, id)?;
+        let (modalities, efforts, protocol) = crate::catalog::available_capabilities(conn, id)?;
         if let Some(effort) = &self.reasoning_effort
             && !efforts
                 .as_array()
@@ -152,7 +158,7 @@ impl Selection {
                 "model {id} does not support effort {effort}; available: {efforts}"
             )));
         }
-        Ok(modalities)
+        Ok((modalities, protocol))
     }
 }
 
@@ -308,13 +314,14 @@ pub(crate) async fn patch_session_local(
                 let old_id = current.model_id;
                 let next = current.apply(fields)?;
                 if has_selection {
-                    let modalities = next.validate(conn)?;
+                    let (modalities, protocol) = next.validate(conn)?;
                     if next.model_id != old_id || switched_branch {
-                        crate::media::check_session(conn, sid, &modalities)?;
+                        crate::media::check_session(conn, sid, protocol, &modalities)?;
                     }
                 } else if switched_branch {
-                    let modalities = crate::catalog::model_input_modalities(conn, cur_sess.model_id)?;
-                    crate::media::check_session(conn, sid, &modalities)?;
+                    let (modalities, protocol) =
+                        crate::catalog::model_input_modalities(conn, cur_sess.model_id)?;
+                    crate::media::check_session(conn, sid, protocol, &modalities)?;
                 }
                 let model_id = next
                     .model_id
@@ -350,6 +357,7 @@ pub(crate) async fn patch_session_local(
             },
             move |s, (updated, switched_branch)| {
                 if switched_branch {
+                    crate::codemode::stop_session(s, sid);
                     let view = s.bump_view_rev(sid);
                     s.bump_reset_gen(sid);
                     s.streams
@@ -568,36 +576,105 @@ async fn finish_delete(app: App, sid: SessionId, delete_gate: DeleteGateGuard) -
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Serialize)]
+struct SessionWatchStatus {
+    session_id: SessionId,
+    watched: bool,
+}
+
+async fn get_session_watch(
+    State(app): State<App>,
+    Path(sid): Path<SessionId>,
+) -> Result<Json<SessionWatchStatus>> {
+    app.db
+        .call(move |s| {
+            let _ = session(&s.conn, sid)?;
+            let watched = crate::cluster::ledger::is_session_watched(&s.conn, sid)?;
+            Ok(Json(SessionWatchStatus {
+                session_id: sid,
+                watched,
+            }))
+        })
+        .await
+}
+
+async fn watch_session(
+    State(app): State<App>,
+    Path(sid): Path<SessionId>,
+) -> Result<Json<SessionWatchStatus>> {
+    if app.exec.presence().known_peer_count() > 0 {
+        app.cluster.ensure_session_watched(sid).await?;
+    } else {
+        app.db
+            .call(move |s| {
+                let _ = session(&s.conn, sid)?;
+                crate::cluster::ledger::mark_session_watched(&s.conn, sid)?;
+                Ok(())
+            })
+            .await?;
+    }
+    Ok(Json(SessionWatchStatus {
+        session_id: sid,
+        watched: true,
+    }))
+}
+
+async fn unwatch_session(
+    State(app): State<App>,
+    Path(sid): Path<SessionId>,
+) -> Result<StatusCode> {
+    app.db
+        .call(move |s| {
+            let current = session(&s.conn, sid)?;
+            if s.is_local_busy(sid)
+                || matches!(current.status, SessionStatus::Running | SessionStatus::Pausing)
+                || store::has_pending(&s.conn, sid)?
+            {
+                return Err(Error::conflict(
+                    "cannot unwatch a session while it is running locally or has pending inputs",
+                ));
+            }
+            crate::cluster::ledger::unmark_session_watched(&s.conn, sid)?;
+            Ok(())
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Page {
+struct SessionListPage {
     after: Option<SessionId>,
     #[serde(default = "default_limit")]
     limit: i64,
+    watched: Option<bool>,
 }
 fn default_limit() -> i64 {
     50
 }
-impl Page {
-    fn check(&self) -> Result<()> {
-        if !(1..=200).contains(&self.limit) {
-            Err(Error::bad("expected limit 1..200"))
-        } else {
-            Ok(())
-        }
+fn check_limit(limit: i64) -> Result<()> {
+    if !(1..=200).contains(&limit) {
+        Err(Error::bad("expected limit 1..200"))
+    } else {
+        Ok(())
     }
 }
 
 async fn list_sessions(
     State(app): State<App>,
-    Query(page): Query<Page>,
+    Query(page): Query<SessionListPage>,
 ) -> Result<Json<Vec<Session>>> {
-    page.check()?;
+    check_limit(page.limit)?;
     app.db
         .call(move |s| {
+            let watch_clause = match page.watched {
+                Some(true) => " AND EXISTS(SELECT 1 FROM watched_sessions w WHERE w.session_id=sessions.id)",
+                Some(false) => " AND NOT EXISTS(SELECT 1 FROM watched_sessions w WHERE w.session_id=sessions.id)",
+                None => "",
+            };
             let sql = format!(
-                "{} WHERE deleted=0 AND id>? ORDER BY id LIMIT ?",
-                store::SESSION_SELECT
+                "{} WHERE deleted=0 AND id>?{} ORDER BY id LIMIT ?",
+                store::SESSION_SELECT, watch_clause
             );
             let mut stmt = s.conn.prepare_cached(&sql)?;
             let after = page.after.as_ref().map_or("", SessionId::as_str);
@@ -734,11 +811,7 @@ async fn messages(
     Path(sid): Path<SessionId>,
     Query(q): Query<Filter>,
 ) -> Result<Json<Vec<QueuedMessage>>> {
-    Page {
-        after: None,
-        limit: q.limit,
-    }
-    .check()?;
+    check_limit(q.limit)?;
     if !matches!(
         q.status.as_deref(),
         None | Some("queued" | "included" | "withdrawn")

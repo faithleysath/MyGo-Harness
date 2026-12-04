@@ -174,7 +174,8 @@ pub fn event(
             ));
         }
         if kind == "message" {
-            media::check_event(tx, content, &modalities(tx, sid)?)?;
+            let (modalities, protocol) = modalities_and_protocol(tx, sid)?;
+            media::check_event(tx, content, protocol, &modalities)?;
         }
         let sequence: i64 = tx
             .prepare_cached(
@@ -324,10 +325,19 @@ pub fn pending_messages(conn: &Connection, sid: SessionId) -> Result<usize> {
 
 // An archived model still has a declared input shape. Its queued output survives until
 // a user selects an available model; that selection checks the pending content again.
-fn modalities(conn: &Connection, sid: SessionId) -> Result<Value> {
-    Ok(conn.prepare_cached(
-        "SELECT m.input_modalities FROM sessions s JOIN llm_models m ON m.id=s.model_id WHERE s.id=?",
-    )?.query_row([sid], |r| r.get(0))?)
+fn modalities_and_protocol(
+    conn: &Connection,
+    sid: SessionId,
+) -> Result<(Value, crate::model::Protocol)> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT m.input_modalities, p.protocol
+             FROM sessions s
+             JOIN llm_models m ON m.id=s.model_id
+             JOIN llm_providers p ON p.id=m.provider_id
+             WHERE s.id=?",
+        )?
+        .query_row([sid], |r| Ok((r.get(0)?, r.get(1)?)))?)
 }
 
 pub fn materialize(conn: &Connection, sid: SessionId, parts_in: &[Part]) -> Result<Value> {
@@ -359,7 +369,8 @@ pub fn materialize(conn: &Connection, sid: SessionId, parts_in: &[Part]) -> Resu
             parts.push(block);
         }
         let content = Value::Array(parts);
-        media::check_parts(conn, &content, &modalities(conn, sid)?)?;
+        let (modalities, protocol) = modalities_and_protocol(conn, sid)?;
+        media::check_parts(conn, &content, protocol, &modalities)?;
         Ok(content)
     })();
     if result.is_err() {

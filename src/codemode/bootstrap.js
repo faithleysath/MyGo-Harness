@@ -164,8 +164,16 @@
         let reqBody = body;
         if (body !== undefined && body !== null && !body[Symbol.asyncIterator]
             && typeof body !== 'string' && !(body instanceof Uint8Array)) {
+            if (body instanceof URLSearchParams) {
+                reqBody = body.toString();
+                if (headers === undefined || headers === null || (typeof headers === 'object' && !Array.isArray(headers))) {
+                    const hasType = headers && Object.keys(headers).some(k => k.toLowerCase() === 'content-type');
+                    if (!hasType) reqHeaders = { ...headers, 'content-type': 'application/x-www-form-urlencoded;charset=UTF-8' };
+                }
+                return [reqHeaders, reqBody];
+            }
             if (isView(body) || body instanceof ArrayBuffer) {
-                throw new TypeError('expected string, Uint8Array, async iterable, or JSON value');
+                throw new TypeError('expected string, Uint8Array, URLSearchParams, async iterable, or JSON value');
             }
             const json = stringify(body);
             if (json === undefined) {

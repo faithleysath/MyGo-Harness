@@ -97,11 +97,15 @@ pub struct Output {
     pub final_output_index: Option<u32>,
     pub tools: bool,
     pub tasks: JoinSet<Result<()>>,
+    pub deferred_waits: Vec<(crate::codemode::Call, String)>,
     pub current_head: Option<ContextNodeId>,
 }
 pub enum Failure {
     Cancelled,
-    Transient(String),
+    Transient {
+        message: String,
+        retry_after: Option<Duration>,
+    },
     Fatal(Error),
 }
 impl From<Error> for Failure {
@@ -112,6 +116,45 @@ impl From<Error> for Failure {
 fn fatal(msg: impl Into<String>) -> Failure {
     Failure::Fatal(Error::internal(msg))
 }
+pub(super) fn transient(msg: impl Into<String>) -> Failure {
+    Failure::Transient {
+        message: msg.into(),
+        retry_after: None,
+    }
+}
+fn transient_after(msg: impl Into<String>, retry_after: Option<Duration>) -> Failure {
+    Failure::Transient {
+        message: msg.into(),
+        retry_after,
+    }
+}
+pub(super) fn is_transient_upstream_error(error: &Value) -> bool {
+    let kind = error["type"].as_str();
+    let code_str = error["code"].as_str();
+    let code_num = error["code"].as_u64();
+    matches!(
+        kind,
+        Some(
+            "overloaded_error"
+                | "rate_limit_error"
+                | "api_error"
+                | "timeout_error"
+                | "server_error"
+                | "service_unavailable"
+        )
+    ) || matches!(
+        code_str,
+        Some(
+            "server_error"
+                | "rate_limit_exceeded"
+                | "overloaded_error"
+                | "timeout"
+                | "internal_error"
+                | "service_unavailable"
+                | "insufficient_capacity"
+        )
+    ) || code_num.is_some_and(|c| matches!(c, 408 | 429 | 500..=599))
+}
 fn send_error(error: reqwest::Error) -> Failure {
     // A local history or attachment error can surface after reqwest starts the upload.
     let mut source = std::error::Error::source(&error);
@@ -121,10 +164,10 @@ fn send_error(error: reqwest::Error) -> Failure {
         }
         source = err.source();
     }
-    Failure::Transient(error.without_url().to_string())
+    transient(error.without_url().to_string())
 }
 
-fn upstream_error(kind: &str, detail: &str, key: Option<&str>, transient: bool) -> Failure {
+fn redact_detail(detail: &str, key: Option<&str>) -> String {
     let limit = crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES;
     let end = detail.floor_char_boundary(
         limit
@@ -136,14 +179,99 @@ fn upstream_error(kind: &str, detail: &str, key: Option<&str>, transient: bool) 
         Some(key) => detail.replace(key, "[redacted]"),
         None => detail.to_owned(),
     };
-    let detail =
-        crate::calls::truncate_utf8(&redacted, crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES);
-    let message = format!("{kind}: {detail}");
-    if transient {
-        Failure::Transient(message)
+    crate::calls::truncate_utf8(&redacted, limit)
+}
+
+fn upstream_error(kind: &str, detail: &str, key: Option<&str>, is_transient: bool) -> Failure {
+    upstream_error_with_retry(kind, detail, key, is_transient, None)
+}
+
+fn upstream_error_with_retry(
+    kind: &str,
+    detail: &str,
+    key: Option<&str>,
+    is_transient: bool,
+    retry_after: Option<Duration>,
+) -> Failure {
+    let detail = redact_detail(detail, key);
+    let message = if detail.is_empty() {
+        kind.to_owned()
+    } else {
+        format!("{kind}: {detail}")
+    };
+    if is_transient {
+        transient_after(message, retry_after)
     } else {
         fatal(message)
     }
+}
+
+const UPLOAD_IDLE: Duration = Duration::from_secs(30);
+const HEADER_WAIT: Duration = Duration::from_secs(120);
+const ERROR_BODY_LIMIT: usize = 8 * 1024;
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    if let Some(raw) = headers.get("retry-after-ms").and_then(|v| v.to_str().ok())
+        && let Ok(ms) = raw.trim().parse::<f64>()
+        && ms.is_finite()
+        && ms >= 0.0
+    {
+        return Some(Duration::from_millis(ms.round() as u64).min(MAX_RETRY_AFTER));
+    }
+    let raw = headers.get("retry-after")?.to_str().ok()?.trim();
+    if let Ok(secs) = raw.parse::<f64>()
+        && secs.is_finite()
+        && secs >= 0.0
+    {
+        return Some(Duration::from_secs_f64(secs.min(MAX_RETRY_AFTER.as_secs_f64())));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+        let delta = dt.timestamp_millis() - chrono::Utc::now().timestamp_millis();
+        if delta > 0 {
+            return Some(Duration::from_millis(delta as u64).min(MAX_RETRY_AFTER));
+        }
+        return Some(Duration::ZERO);
+    }
+    None
+}
+
+async fn read_error_detail(res: reqwest::Response) -> Option<String> {
+    let mut bytes = Vec::new();
+    let mut stream = res.bytes_stream();
+    let _ = timeout(Duration::from_secs(5), async {
+        while let Some(Ok(chunk)) = stream.next().await {
+            let take = ERROR_BODY_LIMIT.saturating_sub(bytes.len()).min(chunk.len());
+            bytes.extend_from_slice(&chunk[..take]);
+            if bytes.len() >= ERROR_BODY_LIMIT {
+                break;
+            }
+        }
+    })
+    .await;
+    if bytes.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && let Some(msg) = val
+            .get("error")
+            .and_then(|e| {
+                e.get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| e.as_str())
+            })
+            .or_else(|| val.get("message").and_then(Value::as_str))
+            .or_else(|| val.get("detail").and_then(Value::as_str))
+        && !msg.trim().is_empty()
+    {
+        return Some(msg.trim().to_owned());
+    }
+    Some(trimmed.to_owned())
 }
 const IDLE: Duration = Duration::from_secs(60);
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
@@ -345,6 +473,7 @@ fn extract_upstream_headers(headers: &reqwest::header::HeaderMap) -> Option<Valu
     for (out_key, h1, h2) in [
         ("reset_requests", "x-ratelimit-reset-requests", "anthropic-ratelimit-requests-reset"),
         ("reset_tokens", "x-ratelimit-reset-tokens", "anthropic-ratelimit-tokens-reset"),
+        ("retry_after", "retry-after", "retry-after-ms"),
     ] {
         let val = header_str(headers, h1).or_else(|| header_str(headers, h2));
         if let Some(s) = val {
@@ -574,15 +703,60 @@ impl App {
             request = request.bearer_auth(key);
         }
         let send_start = std::time::Instant::now();
-        let res = match timeout(Duration::from_secs(30), request.send()).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(err)) => {
-                telemetry.write_to(&mut out.report, None);
-                return Err(send_error(err));
-            }
-            Err(_) => {
-                telemetry.write_to(&mut out.report, None);
-                return Err(Failure::Transient("model response timeout".into()));
+        let res = {
+            let stats = telemetry.body_stats.clone();
+            let send = request.send();
+            tokio::pin!(send);
+            let mut last_bytes = stats.request_bytes.load(Ordering::Relaxed);
+            let mut last_progress = Instant::now();
+            let mut header_deadline: Option<Instant> = None;
+            loop {
+                let done_uploading =
+                    stats.body_done_ms.load(Ordering::Relaxed) != crate::media::RequestBodyStats::UNSET_MS;
+                let (next_wake, timeout_reason) = if done_uploading {
+                    let deadline = *header_deadline.get_or_insert_with(|| Instant::now() + HEADER_WAIT);
+                    (deadline, Some("model response header timeout"))
+                } else {
+                    let cur = stats.request_bytes.load(Ordering::Relaxed);
+                    if cur > last_bytes {
+                        last_bytes = cur;
+                        last_progress = Instant::now();
+                    }
+                    let upload_deadline = last_progress + UPLOAD_IDLE;
+                    let poll_at = Instant::now() + Duration::from_secs(1);
+                    if poll_at < upload_deadline {
+                        (poll_at, None)
+                    } else {
+                        (upload_deadline, Some("model request upload timeout"))
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    res = &mut send => match res {
+                        Ok(res) => break res,
+                        Err(err) => {
+                            telemetry.write_to(&mut out.report, None);
+                            return Err(send_error(err));
+                        }
+                    },
+                    _ = tokio::time::sleep_until(next_wake) => {
+                        if let Some(reason) = timeout_reason {
+                            // Re-check once after wakeup in case progress/upload finished concurrently.
+                            if reason == "model request upload timeout" {
+                                let cur = stats.request_bytes.load(Ordering::Relaxed);
+                                let done = stats.body_done_ms.load(Ordering::Relaxed)
+                                    != crate::media::RequestBodyStats::UNSET_MS;
+                                if done || cur > last_bytes {
+                                    last_bytes = cur;
+                                    last_progress = Instant::now();
+                                    continue;
+                                }
+                            }
+                            telemetry.write_to(&mut out.report, None);
+                            return Err(transient(reason));
+                        }
+                    }
+                }
             }
         };
         telemetry.ttfb_ms = Some(i64::try_from(send_start.elapsed().as_millis()).unwrap_or(i64::MAX));
@@ -592,15 +766,18 @@ impl App {
         let status = res.status();
         out.report.http_status = Some(status.as_u16());
         if !status.is_success() {
+            let retry_after = parse_retry_after(res.headers());
+            let detail = read_error_detail(res).await;
             telemetry.write_to(&mut out.report, None);
-            let reason = format!("model HTTP {status}");
-            return Err(
-                if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
-                    Failure::Transient(reason)
-                } else {
-                    fatal(reason)
-                },
-            );
+            let kind = format!("model HTTP {status}");
+            let is_transient = status.is_server_error() || matches!(status.as_u16(), 408 | 429);
+            return Err(upstream_error_with_retry(
+                &kind,
+                detail.as_deref().unwrap_or(""),
+                input.api_key.as_deref(),
+                is_transient,
+                if is_transient { retry_after } else { None },
+            ));
         }
         if !res
             .headers()
@@ -657,9 +834,9 @@ impl App {
                 }
                 line = timeout_at(deadline, lines.next()) => {
                     match line {
-                        Err(_) => break Err(Failure::Transient("model stream idle timeout".into())),
-                        Ok(None) => break Err(Failure::Transient("incomplete model stream".into())),
-                        Ok(Some(Err(_))) => break Err(Failure::Transient("model stream read failed".into())),
+                        Err(_) => break Err(transient("model stream idle timeout")),
+                        Ok(None) => break Err(transient("incomplete model stream")),
+                        Ok(Some(Err(_))) => break Err(transient("model stream read failed")),
                         Ok(Some(Ok(l))) => l,
                     }
                 }
@@ -727,6 +904,17 @@ impl App {
             deadline = Instant::now() + IDLE;
         };
         telemetry.write_to(&mut turn.out.report, Some(&turn.batcher.timing));
+        // Spawn deferred `codemode_wait` calls only after all sibling `function_call` items
+        // from this model response have been persisted, avoiding false "no active tasks" races.
+        if !hard.is_cancelled() {
+            for (call, args) in std::mem::take(&mut turn.out.deferred_waits) {
+                let app = self.clone();
+                let hard = hard.clone();
+                turn.out.tasks.spawn(async move {
+                    tools::execute(app, call, "codemode_wait", &args, hard).await
+                });
+            }
+        }
         result
     }
 
@@ -808,11 +996,15 @@ impl App {
             if hard.is_cancelled() {
                 return Ok(());
             }
+            let call_ctx = crate::codemode::Call { sid, id, call };
+            if name == "codemode_wait" {
+                out.deferred_waits.push((call_ctx, args));
+                return Ok(());
+            }
             let app = self.clone();
             let hard = hard.clone();
             out.tasks.spawn(async move {
-                let call = crate::codemode::Call { sid, id, call };
-                tools::execute(app, call, &name, &args, hard).await
+                tools::execute(app, call_ctx, &name, &args, hard).await
             });
             return Ok(());
         }

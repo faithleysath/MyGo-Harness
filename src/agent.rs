@@ -180,7 +180,8 @@ impl App {
                         return Ok((current, StartEffect::None));
                     }
                     let model_id = current.model_id;
-                    crate::catalog::available_capabilities(conn, model_id)?;
+                    let (modalities, _, protocol) =
+                        crate::catalog::available_capabilities(conn, model_id)?;
                     if current.status == SessionStatus::Pausing {
                         return Err(Error::conflict("session is pausing"));
                     }
@@ -201,6 +202,10 @@ impl App {
                         }
                         return Ok((current, StartEffect::None));
                     }
+                    // Validate active context + pending items against the model's protocol BEFORE
+                    // moving pending messages into append-only active_context so unsupported MIME
+                    // types never poison the active branch.
+                    crate::media::check_session(conn, sid, protocol, &modalities)?;
                     let recovered = if unfinished {
                         store::publish_tools(conn, sid, true, None, Some(current.active_head))?.0
                     } else {
@@ -475,17 +480,30 @@ impl App {
             let final_report = if streamed.is_ok() && output.final_item.is_some() {
                 Some(report)
             } else {
-                let (status, reason) = match &streamed {
+                let (status, reason): (&str, Option<String>) = match &streamed {
                     Ok(()) => ("succeeded", None),
-                    Err(Failure::Cancelled) => ("cancelled", Some("request cancelled locally")),
-                    Err(Failure::Transient(_)) => (
+                    Err(Failure::Cancelled) => {
+                        ("cancelled", Some("request cancelled locally".into()))
+                    }
+                    Err(Failure::Transient { message, .. }) => (
                         "failed",
-                        Some("upstream connection or temporary response error"),
+                        Some(calls::truncate_utf8(
+                            message,
+                            calls::MAX_STORED_ERROR_SUMMARY_BYTES,
+                        )),
                     ),
-                    Err(Failure::Fatal(_)) => ("failed", Some("model request failed")),
+                    Err(Failure::Fatal(err)) => (
+                        "failed",
+                        Some(calls::truncate_utf8(
+                            &err.1,
+                            calls::MAX_STORED_ERROR_SUMMARY_BYTES,
+                        )),
+                    ),
                 };
                 self.db
-                    .call(move |s| report.finish(&mut s.tx(), call_id, status, reason, finished_at))
+                    .call(move |s| {
+                        report.finish(&mut s.tx(), call_id, status, reason.as_deref(), finished_at)
+                    })
                     .await?;
                 None
             };
@@ -545,9 +563,26 @@ impl App {
                 return Err(Error::conflict("paused"));
             }
             match streamed {
-                Err(Failure::Transient(reason)) if retries < 3 => {
+                Err(Failure::Transient {
+                    message: reason,
+                    retry_after,
+                }) if retries < 3 => {
                     retries += 1;
-                    let backoff_ms = 250i64 << (retries - 1);
+                    let base_ms = 1000u64 << (retries - 1); // 1s, 2s, 4s
+                    let mut rand_bytes = [0u8; 4];
+                    let _ = getrandom::fill(&mut rand_bytes);
+                    let rand_val = u32::from_le_bytes(rand_bytes) as u64;
+                    let backoff_ms = match retry_after {
+                        Some(ra) => {
+                            let ra_ms = (ra.as_millis() as u64).min(60_000);
+                            let jitter = rand_val % 250;
+                            ra_ms.max(base_ms).saturating_add(jitter).min(60_000) as i64
+                        }
+                        None => {
+                            let jitter = rand_val % (base_ms / 2).max(1);
+                            base_ms.saturating_add(jitter) as i64
+                        }
+                    };
                     prior_retries.push(calls::RetryRecord {
                         attempt: retries as u32,
                         reason: calls::truncate_utf8(&reason, 256),
@@ -558,12 +593,14 @@ impl App {
                     self.streams.publish_session(
                         sid,
                         "attempt.retry",
-                        json!({"attempt":attempt,"reason":reason}),
+                        json!({"attempt":attempt,"reason":reason,"backoff_ms":backoff_ms}),
                     );
                     tokio::select! {_=control.soft.cancelled()=>return Err(Error::conflict("paused")),_=tokio::time::sleep(Duration::from_millis(backoff_ms as u64))=>()}
                     continue;
                 }
-                Err(Failure::Transient(reason)) => {
+                Err(Failure::Transient {
+                    message: reason, ..
+                }) => {
                     return Err(Error::internal(format!("retry limit reached: {reason}")));
                 }
                 Err(Failure::Cancelled) => return Err(Error::conflict("paused")),

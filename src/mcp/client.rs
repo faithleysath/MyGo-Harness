@@ -33,6 +33,7 @@ pub(super) enum McpError {
     TimedOut,
     NoCompatibleProtocolVersion,
     TransportClosed,
+    TransportClosedWithDetail(String),
     InvalidResponse,
 }
 
@@ -44,7 +45,10 @@ impl McpError {
     pub(super) fn should_retire(&self) -> bool {
         matches!(
             self,
-            Self::TransportClosed | Self::SessionExpired | Self::ConnectFailed
+            Self::TransportClosed
+                | Self::TransportClosedWithDetail(_)
+                | Self::SessionExpired
+                | Self::ConnectFailed
         )
     }
 }

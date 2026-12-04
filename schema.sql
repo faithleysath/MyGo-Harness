@@ -303,6 +303,14 @@ CREATE TABLE cluster_peers (
     last_seen_at INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE cluster_peer_states (
+    node_id TEXT PRIMARY KEY,
+    revoked_ts TEXT NOT NULL DEFAULT '',
+    admitted_ts TEXT NOT NULL DEFAULT '',
+    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0)
+);
+CREATE INDEX cluster_peer_states_by_rev ON cluster_peer_states(sync_rev, node_id);
+
 CREATE TABLE sync_vectors (
     scope TEXT NOT NULL,
     node_id TEXT NOT NULL,
@@ -320,4 +328,4 @@ CREATE TABLE watched_sessions (
     session_id TEXT PRIMARY KEY
 ) WITHOUT ROWID;
 
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;

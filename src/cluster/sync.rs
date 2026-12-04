@@ -731,29 +731,31 @@ impl SyncEngine {
                     .db
                     .call(move |s| {
                         let now = chrono::Utc::now().timestamp_millis();
-                        let local = load_local_node(&s.conn)?;
-                        if local.membership_gen != conn_gen {
-                            return Err(Error::conflict("membership changed during PEX"));
-                        }
-                        let mut tx = s.tx();
-                        let mut changed = upsert_peer_if_gen(
-                            &mut tx,
-                            &local.node_id,
-                            &self_info,
-                            now,
-                            true,
-                            conn_gen,
-                        )?;
-                        for p in peers {
-                            changed |= upsert_peer_if_gen(
-                                &mut tx,
+                        let (local, changed) = s.transaction(|tx| {
+                            let local = load_local_node(tx.conn)?;
+                            if local.membership_gen != conn_gen {
+                                return Err(Error::conflict("membership changed during PEX"));
+                            }
+                            let mut changed = upsert_peer_if_gen(
+                                tx,
                                 &local.node_id,
-                                &p,
+                                &self_info,
                                 now,
-                                false,
+                                true,
                                 conn_gen,
                             )?;
-                        }
+                            for p in peers {
+                                changed |= upsert_peer_if_gen(
+                                    tx,
+                                    &local.node_id,
+                                    &p,
+                                    now,
+                                    false,
+                                    conn_gen,
+                                )?;
+                            }
+                            Ok((local, changed))
+                        })?;
                         let my_info = self_peer_info(&local, &addr);
                         let peers = list_peers(&s.conn)?;
                         let my_peers = sample_peers_for_pex(peers, MAX_PEX_PEERS);
@@ -835,24 +837,26 @@ impl SyncEngine {
                         if deleted {
                             return Err(rusqlite::Error::QueryReturnedNoRows.into());
                         }
-                        let off_i64 = i64::try_from(offset)
+                        let start = usize::try_from(offset)
                             .map_err(|_| Error::bad("invalid item payload chunk offset"))?;
-                        let len_i64 = i64::try_from(req_len)
-                            .map_err(|_| Error::bad("invalid item payload chunk length"))?;
-                        let (total_len, chunk): (i64, Vec<u8>) = s
+                        let rowid: i64 = s
                             .conn
-                            .prepare_cached(
-                                "SELECT length(CAST(payload AS BLOB)),
-                                        substr(CAST(payload AS BLOB), ?3, ?4)
-                                 FROM items WHERE id=?1 AND session_id=?2",
-                            )?
-                            .query_row(
-                                params![item_id, session_id, off_i64 + 1, len_i64],
-                                |r| Ok((r.get(0)?, r.get(1)?)),
-                            )?;
-                        if off_i64 >= total_len || chunk.is_empty() {
+                            .prepare_cached("SELECT rowid FROM items WHERE id=?1 AND session_id=?2")?
+                            .query_row(params![item_id, session_id], |r| r.get(0))?;
+                        let blob = s.conn.blob_open(
+                            rusqlite::MAIN_DB,
+                            "items",
+                            "payload",
+                            rowid,
+                            true,
+                        )?;
+                        let total = blob.len();
+                        if start >= total {
                             return Err(Error::bad("item payload chunk out of range"));
                         }
+                        let n = req_len.min(total - start);
+                        let mut chunk = vec![0u8; n];
+                        blob.read_at_exact(&mut chunk, start)?;
                         Ok(chunk)
                     })
                     .await?;
@@ -1013,18 +1017,19 @@ impl SyncEngine {
                 .db
                 .call(move |s| {
                     let now = chrono::Utc::now().timestamp_millis();
-                    let local = load_local_node(&s.conn)?;
-                    if local.membership_gen != mgen {
-                        return Ok(false);
-                    }
-                    let mut tx = s.tx();
-                    let mut changed =
-                        upsert_peer_if_gen(&mut tx, &local.node_id, &self_info, now, true, mgen)?;
-                    for p in peers {
-                        changed |=
-                            upsert_peer_if_gen(&mut tx, &local.node_id, &p, now, false, mgen)?;
-                    }
-                    Ok(changed)
+                    s.transaction(|tx| {
+                        let local = load_local_node(tx.conn)?;
+                        if local.membership_gen != mgen {
+                            return Ok(false);
+                        }
+                        let mut changed =
+                            upsert_peer_if_gen(tx, &local.node_id, &self_info, now, true, mgen)?;
+                        for p in peers {
+                            changed |=
+                                upsert_peer_if_gen(tx, &local.node_id, &p, now, false, mgen)?;
+                        }
+                        Ok(changed)
+                    })
                 })
                 .await?;
             if discovered {
@@ -1257,6 +1262,7 @@ impl SyncEngine {
                 + delta.models.len()
                 + delta.mcp_servers.len()
                 + delta.sessions.len()
+                + delta.peer_states.len()
                 + delta.calls.len();
             let pid_w = peer_id.to_owned();
             let streams = self.streams.clone();
@@ -1264,22 +1270,28 @@ impl SyncEngine {
                 .db
                 .call(move |s| {
                     assert_membership_gen(&s.conn, expected_mgen)?;
-                    let outcome = s.tx_silent(|tx| apply_catalog_delta(tx, &delta))?;
-                    if !next_epoch.is_empty() {
-                        s.conn.prepare_cached(
-                            "INSERT INTO peer_catalog_cursors(peer_node_id, remote_db_epoch, last_remote_rev)
-                             VALUES(?1, ?2, ?3)
-                             ON CONFLICT(peer_node_id) DO UPDATE SET
-                               remote_db_epoch=excluded.remote_db_epoch,
-                               last_remote_rev=excluded.last_remote_rev",
-                        )?
-                        .execute(params![pid_w, next_epoch, next_rev])?;
-                    }
+                    let outcome = s.transaction_silent(|tx| {
+                        let outcome = apply_catalog_delta(tx, &delta)?;
+                        if !next_epoch.is_empty() {
+                            tx.prepare_cached(
+                                "INSERT INTO peer_catalog_cursors(peer_node_id, remote_db_epoch, last_remote_rev)
+                                 VALUES(?1, ?2, ?3)
+                                 ON CONFLICT(peer_node_id) DO UPDATE SET
+                                   remote_db_epoch=excluded.remote_db_epoch,
+                                   last_remote_rev=excluded.last_remote_rev",
+                            )?
+                            .execute(params![pid_w, next_epoch, next_rev])?;
+                        }
+                        Ok(outcome)
+                    })?;
                     publish_catalog_merge(s, &streams, &outcome)?;
                     Ok(outcome)
                 })
                 .await?;
 
+            for revoked in &outcome.revoked_peers {
+                self.net.disconnect_peer(revoked);
+            }
             if outcome.changed {
                 any_changed = true;
                 total_rows += row_count;
@@ -1849,6 +1861,15 @@ impl SyncEngine {
                         missing.push(att);
                     }
                 }
+                if missing.is_empty() && s.presence.has_null_attachments() {
+                    let still_missing: bool = s
+                        .conn
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM attachments WHERE data IS NULL)",
+                        )?
+                        .query_row([], |r| r.get(0))?;
+                    s.presence.set_has_null_attachments(still_missing);
+                }
                 Ok(missing)
             })
             .await?;
@@ -2123,7 +2144,7 @@ impl SyncEngine {
     }
 }
 
-fn abort_active_session_worker(s: &mut Store, streams: &Hub, sid: SessionId) {
+fn abort_active_session_worker(s: &mut Store, sid: SessionId) {
     if let Some(ctrl) = s.active.remove(&sid) {
         ctrl.soft.cancel();
         ctrl.hard.cancel();
@@ -2134,14 +2155,18 @@ fn abort_active_session_worker(s: &mut Store, streams: &Hub, sid: SessionId) {
     s.refresh_local_presence(sid);
     s.bump_run_gen(sid);
     s.bump_reset_gen(sid);
-    streams.remove_session(sid);
 }
 
 fn publish_catalog_merge(
     s: &mut Store,
-    streams: &Hub,
+    _streams: &Hub,
     outcome: &ledger::CatalogMergeOutcome,
 ) -> Result<()> {
+    if !outcome.revoked_peers.is_empty()
+        && let Ok(count) = crate::cluster::identity::count_peers(&s.conn)
+    {
+        s.presence.set_known_peer_count(count);
+    }
     for &ch in &outcome.mcp_changes {
         s.mcp.apply_sync_change(ch);
         s.publish_global("mcp.updated", json!({ "id": ch.id }));
@@ -2150,7 +2175,7 @@ fn publish_catalog_merge(
         s.publish_global("catalog.updated", json!({}));
     }
     for &sid in &outcome.deleted_sessions {
-        abort_active_session_worker(s, streams, sid);
+        abort_active_session_worker(s, sid);
         s.mcp.forget_session(sid);
         s.streams.remove_session(sid);
         s.wake_sequences.remove(&sid);
@@ -2159,7 +2184,7 @@ fn publish_catalog_merge(
     for &sid in &outcome.changed_sessions {
         s.wake_waiters(sid);
         if outcome.switched_sessions.contains(&sid) {
-            abort_active_session_worker(s, streams, sid);
+            abort_active_session_worker(s, sid);
             let view = s.bump_view_rev(sid);
             s.streams
                 .publish_session(sid, "session.reset", json!({ "view": view }));
@@ -2181,7 +2206,7 @@ fn publish_catalog_merge(
 
 fn publish_session_merge(
     s: &mut Store,
-    streams: &Hub,
+    _streams: &Hub,
     sid: SessionId,
     outcome: &ledger::SessionMergeOutcome,
 ) -> Result<()> {
@@ -2189,7 +2214,7 @@ fn publish_session_merge(
         return Ok(());
     }
     if outcome.deleted {
-        abort_active_session_worker(s, streams, sid);
+        abort_active_session_worker(s, sid);
         s.mcp.forget_session(sid);
         s.streams.remove_session(sid);
         s.wake_sequences.remove(&sid);

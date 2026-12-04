@@ -1248,9 +1248,11 @@ fn complete(
         let duration_ms = task.created.elapsed().as_millis();
         let truncated_parts;
         let mut output_notice = None;
-        let parts_slice = if err_msg.is_none() && result.output.text_bytes() > output::MAX_TEXT_BYTES
-        {
-            if background {
+        let parts_slice = if result.output.text_bytes() > output::MAX_TEXT_BYTES {
+            if err_msg.is_some() {
+                truncated_parts = result.output.with_preview_text();
+                truncated_parts.as_slice()
+            } else if background {
                 truncated_parts = result.output.with_truncated_text();
                 truncated_parts.as_slice()
             } else {
