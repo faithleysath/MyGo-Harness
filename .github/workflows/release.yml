@@ -92,8 +92,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libsqlite3-dev
 
-      - uses: dtolnay/rust-toolchain@nightly-2026-12-04
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: nightly-2026-12-04
           targets: ${{ matrix.target }}
           components: rust-src
 
