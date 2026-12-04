@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [v0.1.0] - 2026-12-05
+
+### Added
+- `GET /attachments` paginated listing endpoint with `unreferenced=true` filtering and `local_present` / `referenced` metadata, backed by content-addressed `attachment_blobs` deduplication.
+- Windows process telemetry (`rss_bytes` via `K32GetProcessMemoryInfo` and `open_fds` via `GetProcessHandleCount`) in `GET /runtime`, completing three-platform runtime observability parity.
+- Static MSVC CRT linking (`+crt-static`) for Windows release targets with an automated PE32/PE32+ import-table gate in `scripts/release.py` to ensure zero `VCRUNTIME140.dll` dependency.
+- Curated 16 Architecture Decision Records (`docs/adr/`) and an isolated, zero-dependency end-to-end black-box benchmark suite (`scripts/bench/`).
+
+### Changed
+- **Final Schema v1 reset (breaking from `rc.*`)**: Consolidated SQLite schema to `PRAGMA user_version = 1` with `WAL + synchronous=NORMAL`, content-addressed `attachment_blobs`, persistent HLC monotonic floor, `unattached_items`, and targeted hot-path indexes (existing `rc.*` databases must start fresh).
+- **Change-driven cluster sync & binary wire v3 (breaking from `rc.*`)**: Replaced manual session watching with a bounded persisted hot set (`sync_hot_sessions`, max 64) and incremental `CatalogSync` cursors; switched `mygo/cluster/1` RPC framing to `postcard` (`CLUSTER_WIRE_VERSION = 3`) with raw inline UTF-8 payloads, unified 2 MiB chunking, handshake `wire_version` enforcement, and shared per-session remote SSE relays.
+- **Full-stack performance & slim Nightly builds**: Optimized SQLite query plans and prepared-statement caching, segmented `WireMemo`, pre-framed SSE fan-out, lazy QuickJS bytecode precompilation, native `encodeInto`, unified `rustls` (ring) TLS while dropping `portmapper`, hot-codec `opt-level=3`, and Nightly `-Z build-std` with `immediate-abort` and stripped panic locations.
+- **Deterministic native archive distribution (breaking from `rc.13` self-update)**: Removed UPX across all platforms; releases now ship native binaries in `.tar.gz` (Linux), `.dmg` (macOS), and `.zip` (Windows) with `BLAKE3SUMS` and `SHA256SUMS` (upgrade from `rc.*` via `install.sh` or the new platform archive).
+
+### Removed
+- Removed `GET/PUT/DELETE /sessions/{sid}/watch` and the `watched` query filter on `GET /sessions` (superseded by change-driven sync and on-demand fetch).
+
 ## [v0.1.0-rc.13] - 2026-12-04
 
 ### Added
