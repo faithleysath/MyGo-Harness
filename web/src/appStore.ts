@@ -8,6 +8,7 @@ import {
   errorMessage,
   getToken,
   makeIdempotencyKey,
+  persistHashToken,
   setToken,
   setUnauthorizedHandler,
 } from "./api.ts";
@@ -932,12 +933,13 @@ export function initAuth(): void {
   });
   apiFetch<ClusterStatus>("/cluster", { token: getToken() })
     .then((status) => {
+      persistHashToken();
       patchState({ clusterStatus: status });
       setAuthed(true);
     })
     .catch((e) => {
       if (e instanceof ApiError && e.status === 401) {
-        discardHashToken();
+        if (!discardHashToken()) setToken("");
         setAuthed(false);
       } else {
         setBannerErr(errorMessage(e));

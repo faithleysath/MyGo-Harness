@@ -35,18 +35,28 @@ export function setToken(token: string): void {
   try {
     if (token) localStorage.setItem(TOKEN_KEY, token);
     else localStorage.removeItem(TOKEN_KEY);
-  } catch {}
+  } catch {
+    if (token) hashToken = token;
+  }
 }
 
 export function consumeHashToken(): void {
   const params = new URLSearchParams(location.hash.slice(1));
   if (!params.has("token")) return;
   hashToken = params.get("token") || "";
-  history.replaceState(null, "", location.pathname + location.search);
+  params.delete("token");
+  const rest = params.toString();
+  history.replaceState(null, "", location.pathname + location.search + (rest ? `#${rest}` : ""));
 }
 
-export function discardHashToken(): void {
-  if (hashToken !== undefined) hashToken = "";
+export function persistHashToken(): void {
+  if (hashToken) setToken(hashToken);
+}
+
+export function discardHashToken(): boolean {
+  if (hashToken === undefined) return false;
+  hashToken = "";
+  return true;
 }
 
 export function makeIdempotencyKey(): string {
