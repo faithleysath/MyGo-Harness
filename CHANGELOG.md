@@ -6,6 +6,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [v0.1.0-rc.11] - 2026-12-04
+
+### Added
+- Cluster-wide HLC peer revocation and re-admission (Schema v3 idempotent migration `cluster_peer_states`): `DELETE /cluster/peers/{node_id}` replicates `revoked_ts` via `CatalogSync` to disconnect the peer cluster-wide, reject reconnects, and block PEX resurrection, while `POST /cluster/join` advances `admitted_ts` to re-admit peers cleanly.
+- Explicit session watch management (`GET/PUT/DELETE /sessions/{sid}/watch`, `GET /sessions?watched=true|false`) and manual unreferenced/pruned attachment deletion (`DELETE /attachments/{id}`).
+- `await task.detach(value?)` inside `codemode` scripts to detach foreground tasks on demand with an immediate payload, replacing the outer `background` tool parameter.
+- Bounded 8 KiB non-blocking `stderr` ring-buffer capture (with configured `env` secret redaction) on stdio MCP servers for startup and crash diagnostics.
+- Sliding ephemeral prompt-cache breakpoint on Anthropic Messages history and `prompt_cache_key` on OpenAI Responses.
+
+### Changed
+- Opened all HTTP API routes (including `/system/*`) to `node.mygo.request` so the `codemode` sandbox shares the exact same route surface as external APIs and `/openapi.json`.
+- Slimmed system instructions to concise global invariants with single-source-of-truth tool schemas, and improved `codemode` JS ergonomics: `res.ok`, case-insensitive non-enumerable `res.headers.get(name)`, string/`URL` shorthands on `http.request`/`mygo.request`, `URLSearchParams` form encoding, `'utf8'`/`'utf-8'` shorthand on `fs.read`, default `'.'` on `fs.readDir`, strict option validation (`TypeError` instead of silent destructuring), and `~`/`~/` path expansion to target node `HOME`.
+- Changed oversized (> 256 KiB) foreground `codemode` and `trigger_code` outputs to return `status: "output_too_large"` with a 4 KiB head+tail preview instead of discarding output, with matching WebUI badge styling.
+- Replaced the fixed 30s model `request.send()` timeout with progress-aware upload idle (30s) + post-upload response-header (120s) timeouts, widened retry backoff to jittered 1s/2s/4s honoring `Retry-After` (capped at 60s), and stored redacted upstream error bodies in `llm_calls.error_summary`.
+- Synced `src/openapi.json` (48 paths / 68 operations / 107 schemas) and `how-it-work/` documentation.
+
+### Fixed
+- Fixed OpenAI Responses stateless (`store: false`) replay by requesting `include: ["reasoning.encrypted_content"]`, stripping unstored server item IDs/status on replay, and unifying transient SSE error classification across all protocols.
+- Fixed Anthropic `adaptive_thinking` detection for gateway/router prefixes and dot-separated versions (e.g. `anthropic/claude-opus-4.6`), and aligned attachment MIME validation with the target model protocol before committing pending inputs so unsupported formats cannot poison branches.
+- Fixed `codemode` runtime liveness and edge cases: exempted `task.*` and `cluster.nodes` from global `IO_SLOTS = 32`, added a 30s continuous synchronous JS watchdog, immediate deadlocked-promise detection, and unhandled promise rejection tracking; enforced 256 KiB output preview when `task.stop_error` is set; stopped local background tasks on `PATCH /sessions/{sid} { active_head }`; fixed buffered `fs.read` on `st_size == 0` virtual files (`/proc/*`, `/sys/*`); deferred parallel `codemode_wait` until all sibling `function_call` items persist.
+- Fixed remote branch switches deafening online SSE clients and resetting `view_revs`, wrapped inbound/outbound PEX and catalog cursor updates in single SQLite transactions, switched `GetItemPayloadChunk` to `sqlite3_blob`, replaced full-context JSON parsing in `missing_session_context_attachments` with an indexed `item_attachments` join, and batched `session_leaves` rebuilds on pruned sessions.
+- Hardened cluster coordination: checked `presence.remote` in 1-hop `CheckOccupancy`, moved best-effort sync before acquiring the 10s `RunClaim` while protecting `committing` claims, and stopped evicting healthy pooled QUIC `exec` connections on application-level RPC timeouts.
+
 ## [v0.1.0-rc.10] - 2026-12-03
 
 ### Changed
