@@ -155,6 +155,8 @@ pub(super) async fn body(
         input.head,
         prefix,
         protocol,
+        input.provider_id,
+        input.model.clone(),
         input.cache_ttl.clone(),
         input.prev_cache_end,
         origin,

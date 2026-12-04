@@ -657,7 +657,15 @@ fn preview_item(kind: &str, payload: &Value) -> String {
     crate::calls::truncate_utf8(&clean, 140)
 }
 
-fn reasoning_would_skip(target: Protocol, payload: &Value) -> bool {
+fn reasoning_would_skip(
+    target: Protocol,
+    provider_id: Option<crate::id::ProviderId>,
+    model_key: &str,
+    payload: &Value,
+) -> bool {
+    if let Some(pid) = provider_id {
+        return !media::reasoning_replayable(target, pid, model_key, payload);
+    }
     let src = payload.get("protocol").and_then(Value::as_str);
     match target {
         Protocol::OpenaiResponses => matches!(src, Some("openai-chat" | "anthropic-messages")),
@@ -678,15 +686,15 @@ async fn session_diagnostics(
         .db
         .call(move |s| {
             let info = session(&s.conn, sid)?;
-            let protocol: Protocol = s
+            let (protocol, provider_id, model_key): (Protocol, Option<crate::id::ProviderId>, String) = s
                 .conn
                 .prepare_cached(
-                    "SELECT p.protocol FROM llm_models m
+                    "SELECT p.protocol, m.provider_id, m.model_key FROM llm_models m
                      JOIN llm_providers p ON p.id=m.provider_id
                      WHERE m.id=?1",
                 )?
-                .query_row([info.model_id], |r| r.get(0))
-                .unwrap_or(Protocol::OpenaiResponses);
+                .query_row([info.model_id], |r| Ok((r.get(0)?, Some(r.get(1)?), r.get(2)?)))
+                .unwrap_or((Protocol::OpenaiResponses, None, String::new()));
             let needs_model = store::needs_model(&s.conn, sid)?;
             let view_token = s.view_token(sid);
 
@@ -780,7 +788,9 @@ async fn session_diagnostics(
                     });
                     entry.count += 1;
                     entry.payload_bytes = entry.payload_bytes.saturating_add(bytes);
-                    if kind == "reasoning" && reasoning_would_skip(protocol, &payload) {
+                    if kind == "reasoning"
+                        && reasoning_would_skip(protocol, provider_id, &model_key, &payload)
+                    {
                         skipped_reasoning.count += 1;
                         skipped_reasoning.payload_bytes =
                             skipped_reasoning.payload_bytes.saturating_add(bytes);

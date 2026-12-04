@@ -44,7 +44,15 @@ pub fn tool(
             return Ok(id);
         }
         let id = ItemId::new()?;
-        let payload = json!({"type":"function_call_output","call_id":call,"output":output});
+        let final_output = if !background
+            && let Some(notice) = crate::store::loop_reminder_for_pending(tx, sid, original, output)?
+        {
+            std::borrow::Cow::Owned(crate::store::attach_harness_notice(output, notice))
+        } else {
+            std::borrow::Cow::Borrowed(output)
+        };
+        let payload =
+            json!({"type":"function_call_output","call_id":call,"output":final_output.as_ref()});
         let origin_seq = next_origin_seq(tx, &session_scope(sid), tx.node_id)?;
         let inserted: ItemId = tx
             .prepare_cached(

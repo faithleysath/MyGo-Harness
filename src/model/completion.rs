@@ -92,7 +92,7 @@ impl Drafts {
 }
 
 impl Block {
-    fn into_item(self, protocol: Protocol) -> Result<Value> {
+    fn into_item(self, protocol: Protocol, index: usize, truncated: bool) -> Result<Option<Value>> {
         let mut item = match self.kind {
             Kind::Text | Kind::Refusal => {
                 let (kind, field) = if matches!(self.kind, Kind::Refusal) {
@@ -104,24 +104,50 @@ impl Block {
                     json!({"type":"message","role":"assistant","content":[{"type":kind}]});
                 item["content"][0][field] = self.content.into();
                 item["protocol"] = protocol.as_str().into();
-                return Ok(item);
+                return Ok(Some(item));
             }
             Kind::Tool { id, name } => {
-                if id.is_empty() || name.is_empty() {
+                let id = if id.is_empty() && truncated {
+                    format!("trunc_{index}")
+                } else if id.is_empty() {
                     return Err(fatal("incomplete tool call ID or name"));
-                }
-                if protocol == Protocol::AnthropicMessages
-                    && !serde_json::from_str::<&serde_json::value::RawValue>(&self.content)
-                        .is_ok_and(|raw| raw.get().starts_with('{'))
-                {
-                    return Err(fatal("Anthropic tool input must be a JSON object"));
-                }
+                } else {
+                    id
+                };
+                let name = if name.is_empty() && truncated {
+                    "codemode".to_owned()
+                } else if name.is_empty() {
+                    return Err(fatal("incomplete tool call ID or name"));
+                } else {
+                    name
+                };
+                let arguments = if truncated {
+                    let valid_obj = serde_json::from_str::<Value>(&self.content)
+                        .is_ok_and(|v| v.is_object());
+                    if valid_obj {
+                        self.content
+                    } else {
+                        super::truncated_tool_args(&self.content)
+                    }
+                } else {
+                    if protocol == Protocol::AnthropicMessages
+                        && !serde_json::from_str::<&serde_json::value::RawValue>(&self.content)
+                            .is_ok_and(|raw| raw.get().starts_with('{'))
+                    {
+                        return Err(fatal("Anthropic tool input must be a JSON object"));
+                    }
+                    self.content
+                };
                 let mut item = json!({"type":"function_call","call_id":id,"name":name});
-                item["arguments"] = self.content.into();
-                return Ok(item);
+                item["arguments"] = arguments.into();
+                return Ok(Some(item));
             }
             Kind::Thinking { signature } => {
                 if protocol == Protocol::AnthropicMessages && signature.is_empty() {
+                    if truncated {
+                        // A truncated turn can end before Anthropic delivers thinking signature.
+                        return Ok(None);
+                    }
                     return Err(fatal("missing Anthropic thinking signature"));
                 }
                 let mut item = json!({"type":"reasoning","summary":[{"type":"summary_text"}]});
@@ -138,7 +164,7 @@ impl Block {
             }
         };
         item["protocol"] = protocol.as_str().into();
-        Ok(item)
+        Ok(Some(item))
     }
 }
 
@@ -155,7 +181,22 @@ impl Decoder {
         })
     }
 
-    pub(super) fn take_items(&mut self) -> Result<Vec<(usize, Value)>> {
+    pub(super) fn take_items(&mut self) -> Result<(Vec<(usize, Value)>, bool)> {
+        let truncated = match &self.state {
+            State::Chat(chat) => chat.truncated,
+            State::Messages(messages) => messages.truncated,
+        };
+        let has_tools = self
+            .drafts
+            .blocks
+            .iter()
+            .any(|block| matches!(block.kind, Kind::Tool { .. }));
+        if truncated && !has_tools {
+            return Err(fatal(match self.state {
+                State::Chat(_) => "chat completion reached its token limit",
+                State::Messages(_) => "Anthropic response reached max_tokens limit",
+            }));
+        }
         if !self
             .drafts
             .blocks
@@ -170,20 +211,26 @@ impl Decoder {
         };
         let mut items = std::mem::take(&mut self.drafts.blocks)
             .into_iter()
-            .map(|b| b.into_item(protocol))
+            .enumerate()
+            .map(|(i, b)| b.into_item(protocol, i, truncated))
             .collect::<Result<Vec<_>>>()?;
         // A Chat choice is one assistant message. Persist reasoning, text and tools
         // in replay order even when the upstream interleaves their first deltas.
         // Keep the original draft index so the corresponding UI item is cleared.
-        Ok(match &self.state {
+        let ordered = match &self.state {
             State::Chat(chat) => [chat.thinking, chat.text, chat.refusal]
                 .into_iter()
                 .flatten()
                 .chain(chat.tools.values().copied())
-                .map(|index| (index, items[index].take()))
+                .filter_map(|index| items[index].take().map(|val| (index, val)))
                 .collect(),
-            State::Messages(_) => items.into_iter().enumerate().collect(),
-        })
+            State::Messages(_) => items
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, opt)| opt.map(|val| (i, val)))
+                .collect(),
+        };
+        Ok((ordered, truncated))
     }
 
     pub(super) fn frame(
@@ -242,6 +289,7 @@ struct Chat {
     tools: BTreeMap<u64, usize>,
     // A final usage-only chunk may follow a length or content-filter stop.
     finish: Option<std::result::Result<(), &'static str>>,
+    truncated: bool,
 }
 
 impl Chat {
@@ -337,7 +385,10 @@ impl Chat {
         }
         self.finish = choice["finish_reason"].as_str().map(|reason| match reason {
             "stop" | "tool_calls" => Ok(()),
-            "length" => Err("chat completion reached its token limit"),
+            "length" => {
+                self.truncated = true;
+                Ok(())
+            }
             "content_filter" => Err("chat completion stopped by content filter"),
             _ => Err("unsupported chat finish_reason"),
         });
@@ -350,6 +401,7 @@ struct Messages {
     started: bool,
     active: Option<usize>,
     finished: bool,
+    truncated: bool,
 }
 
 impl Messages {
@@ -470,8 +522,12 @@ impl Messages {
                     Some("end_turn" | "stop_sequence" | "tool_use" | "refusal") => {
                         self.finished = true
                     }
-                    Some("max_tokens" | "model_context_window_exceeded") => {
-                        return Err(fatal("Anthropic response reached its token limit"));
+                    Some("max_tokens") => {
+                        self.finished = true;
+                        self.truncated = true;
+                    }
+                    Some("model_context_window_exceeded") => {
+                        return Err(fatal("Anthropic model context window exceeded"));
                     }
                     Some(_) => return Err(fatal("unsupported Anthropic stop_reason")),
                 }

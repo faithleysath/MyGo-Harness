@@ -17,8 +17,8 @@ pub(super) async fn body(
 ) -> Result<reqwest::Body> {
     static STATIC_TOOLS_AND_DEV: OnceLock<Vec<u8>> = OnceLock::new();
     let tools_and_dev = STATIC_TOOLS_AND_DEV.get_or_init(|| {
-        let tools =
-            serde_json::to_string(&tools::definitions()).expect("serialize tool definitions");
+        let tools = serde_json::to_string(&tools::strict_definitions())
+            .expect("serialize strict tool definitions");
         let dev = json!({"role":"developer","content":[{"type":"input_text","text":INSTRUCTIONS}]})
             .to_string();
         format!(
@@ -47,6 +47,8 @@ pub(super) async fn body(
         input.head,
         prefix,
         Protocol::OpenaiResponses,
+        input.provider_id,
+        input.model.clone(),
         None,
         None,
         origin,
@@ -114,6 +116,30 @@ impl Turn<'_> {
             }
             "response.failed" | "response.incomplete" | "error" => {
                 self.batcher.flush();
+                let incomplete_reason = frame
+                    .response
+                    .as_ref()
+                    .and_then(|r| r.incomplete_details.as_ref())
+                    .and_then(|d| d.get("reason"))
+                    .and_then(Value::as_str);
+                if frame.kind == "response.incomplete"
+                    && incomplete_reason == Some("max_output_tokens")
+                    && (!self.in_progress_tools.is_empty() || self.out.tools)
+                {
+                    self.flush_pending_answer().await?;
+                    let pending = std::mem::take(&mut self.in_progress_tools);
+                    for (idx, (call_id, name, partial_args)) in pending {
+                        let args = super::truncated_tool_args(&partial_args);
+                        let item = json!({
+                            "type": "function_call",
+                            "call_id": call_id,
+                            "name": name,
+                            "arguments": args
+                        });
+                        self.save_truncated_tool(idx, item).await?;
+                    }
+                    return Ok(true);
+                }
                 let err_obj = frame
                     .response
                     .as_ref()
@@ -122,14 +148,7 @@ impl Turn<'_> {
                 let detail = err_obj
                     .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
                     .or(frame.message.as_deref())
-                    .or_else(|| {
-                        frame
-                            .response
-                            .as_ref()
-                            .and_then(|r| r.incomplete_details.as_ref())
-                            .and_then(|d| d.get("reason"))
-                            .and_then(Value::as_str)
-                    })
+                    .or(incomplete_reason)
                     .unwrap_or("model request unsuccessful");
                 let is_transient = frame.kind != "response.incomplete"
                     && (err_obj.is_some_and(is_transient_upstream_error)
@@ -151,6 +170,18 @@ impl Turn<'_> {
                     let kind = item["type"].as_str().unwrap_or("message").to_owned();
                     let name = item["name"].as_str().map(str::to_owned);
                     let call_id_str = item["call_id"].as_str().map(str::to_owned);
+                    if kind == "function_call" {
+                        let cid = call_id_str
+                            .clone()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| format!("trunc_{idx}"));
+                        let tool_name = name
+                            .clone()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "codemode".to_owned());
+                        self.in_progress_tools
+                            .insert(idx, (cid, tool_name, String::new()));
+                    }
                     self.app.streams.item_started(
                         self.sid,
                         self.input.call_id,
@@ -175,14 +206,21 @@ impl Turn<'_> {
             }
             "response.function_call_arguments.delta" => {
                 if let Some(delta) = frame.delta.as_deref() {
-                    self.batcher
-                        .push(frame.output_index.unwrap_or(0), "arguments", delta);
+                    let idx = frame.output_index.unwrap_or(0);
+                    if let Some((_, _, partial)) = self.in_progress_tools.get_mut(&idx)
+                        && partial.len() < 1024
+                    {
+                        let take = (1024 - partial.len()).min(delta.len());
+                        partial.push_str(&delta[..delta.floor_char_boundary(take)]);
+                    }
+                    self.batcher.push(idx, "arguments", delta);
                 }
             }
             "response.output_item.done" => {
                 self.batcher.flush();
                 self.flush_pending_answer().await?;
                 let idx = frame.output_index.unwrap_or(0);
+                self.in_progress_tools.remove(&idx);
                 let item = frame.item.ok_or_else(|| fatal("missing output item"))?;
                 if !self.out.tools && has_answer(&item) {
                     self.pending_answer = Some((idx, item));

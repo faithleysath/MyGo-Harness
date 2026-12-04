@@ -20,10 +20,42 @@ use super::{
 };
 use crate::{
     Error, Result,
-    id::{CallId, ContextNodeId, SessionId},
+    id::{CallId, ContextNodeId, ProviderId, SessionId},
     model::Protocol,
     store::Db,
 };
+
+pub(crate) fn reasoning_replayable(
+    target: Protocol,
+    provider_id: ProviderId,
+    model_key: &str,
+    payload: &Value,
+) -> bool {
+    let source_proto = payload.get("protocol").and_then(Value::as_str);
+    let proto_ok = match target {
+        Protocol::OpenaiResponses => !matches!(source_proto, Some("openai-chat" | "anthropic-messages")),
+        Protocol::OpenaiChat => source_proto == Some("openai-chat"),
+        Protocol::AnthropicMessages => source_proto == Some("anthropic-messages"),
+    };
+    if !proto_ok {
+        return false;
+    }
+    // Cryptographic thinking signatures (Anthropic) and encrypted reasoning (Responses)
+    // are scoped to the issuing provider and model; skip them after a same-protocol switch.
+    if matches!(target, Protocol::AnthropicMessages | Protocol::OpenaiResponses) {
+        if let Some(pid) = payload.get("provider_id").and_then(Value::as_str)
+            && pid != provider_id.as_str()
+        {
+            return false;
+        }
+        if let Some(mk) = payload.get("model_key").and_then(Value::as_str)
+            && mk != model_key
+        {
+            return false;
+        }
+    }
+    true
+}
 
 // Offsets refer to the JSON before inserting base64. Only real content fields
 // create an offset, so arbitrary user or model text can never act as a marker.
@@ -114,7 +146,14 @@ impl Page {
         Ok(())
     }
 
-    fn responses(&mut self, conn: &Connection, kind: &str, row: &Row<'_>) -> Result<()> {
+    fn responses(
+        &mut self,
+        conn: &Connection,
+        kind: &str,
+        row: &Row<'_>,
+        provider_id: ProviderId,
+        model_key: &str,
+    ) -> Result<()> {
         if matches!(
             kind,
             "user_message" | "function_call_output" | "codemode_event"
@@ -125,11 +164,11 @@ impl Page {
         let mut payload: Value = row.get(2)?;
         let source_proto = payload.get("protocol").and_then(Value::as_str);
         if kind == "reasoning" {
-            if matches!(source_proto, Some("openai-chat" | "anthropic-messages")) {
+            if !reasoning_replayable(Protocol::OpenaiResponses, provider_id, model_key, &payload) {
                 return Ok(());
             }
             // Stateless (`store: false`) Responses replay requires `encrypted_content` and must not
-            // resend unstored server-generated item IDs (`rs_...`).
+            // resend unstored server-generated item IDs (`rs_...`) or local identity tags.
             let has_encrypted = payload
                 .get("encrypted_content")
                 .and_then(Value::as_str)
@@ -140,6 +179,9 @@ impl Page {
             if let Some(obj) = payload.as_object_mut() {
                 obj.remove("id");
                 obj.remove("status");
+                obj.remove("provider_id");
+                obj.remove("model_key");
+                obj.remove("protocol");
             }
             self.json.push(b',');
             return self.value(&payload);
@@ -197,6 +239,8 @@ struct History {
     after: i64,
     pass: Pass,
     protocol: Protocol,
+    provider_id: ProviderId,
+    model_key: String,
     cache_ttl: Option<String>,
     prev_cache_end: Option<i64>,
     messages: Messages,
@@ -253,7 +297,7 @@ impl History {
             .as_str()
             .map_err(|e| Error::internal(e.to_string()))?;
         if matches!(self.protocol, Protocol::OpenaiResponses) {
-            page.responses(conn, kind, row)?;
+            page.responses(conn, kind, row, self.provider_id, &self.model_key)?;
         } else {
             let call: Option<CallId> = row.get(3)?;
             let anthropic = matches!(self.protocol, Protocol::AnthropicMessages);
@@ -274,8 +318,17 @@ impl History {
                         ));
                     }
                     let mark_cache = kind != "function_call" && is_cache_pos(pos);
-                    self.messages
-                        .item(page, conn, kind, &row.get(2)?, call, mark_cache, cache_ttl)?;
+                    self.messages.item(
+                        page,
+                        conn,
+                        kind,
+                        &row.get(2)?,
+                        call,
+                        mark_cache,
+                        cache_ttl,
+                        self.provider_id,
+                        &self.model_key,
+                    )?;
                 }
                 Pass::Calls {
                     id,
@@ -292,8 +345,17 @@ impl History {
                         && (first_result.is_none() || (id.is_some() && *id == call))
                     {
                         *outstanding += 1;
-                        self.messages
-                            .item(page, conn, kind, &row.get(2)?, call, false, cache_ttl)?;
+                        self.messages.item(
+                            page,
+                            conn,
+                            kind,
+                            &row.get(2)?,
+                            call,
+                            false,
+                            cache_ttl,
+                            self.provider_id,
+                            &self.model_key,
+                        )?;
                     } else {
                         self.finish_pass()?;
                         return Ok(false);
@@ -408,6 +470,8 @@ pub(crate) async fn messages_input(
     head: Option<ContextNodeId>,
     mut prefix: Vec<u8>,
     protocol: Protocol,
+    provider_id: ProviderId,
+    model_key: String,
     cache_ttl: Option<String>,
     prev_cache_end: Option<i64>,
     origin: Instant,
@@ -430,6 +494,8 @@ pub(crate) async fn messages_input(
         after: 0,
         pass: Pass::Items,
         protocol,
+        provider_id,
+        model_key,
         cache_ttl,
         prev_cache_end: prev_cache_end.filter(|&p| p > 0 && p < end),
         messages: Messages::new(protocol),

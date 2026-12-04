@@ -662,7 +662,29 @@ impl App {
                         {
                             crate::cluster::ledger::mark_turn_settled_node(conn, sid, h)?;
                         }
-                        let state = if soft.is_cancelled() {
+                        let loop_guard_reason = if tools && !soft.is_cancelled() {
+                            let streak = store::recent_tool_streak(conn, sid)?;
+                            let count = streak.repeat.max(streak.error);
+                            if count >= store::LOOP_STOP_THRESHOLD {
+                                let kind = match (
+                                    streak.repeat >= store::LOOP_STOP_THRESHOLD,
+                                    streak.error >= store::LOOP_STOP_THRESHOLD,
+                                ) {
+                                    (true, true) => "repeated and failing",
+                                    (false, true) => "failing",
+                                    (true, false) => "repeated",
+                                    (false, false) => unreachable!(),
+                                };
+                                Some(format!(
+                                    "anti-loop guard: {count} consecutive {kind} tool steps; review the trace and resume when ready"
+                                ))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let state = if soft.is_cancelled() || loop_guard_reason.is_some() {
                             "paused"
                         } else if tools || store::has_pending(conn, sid)? {
                             "running"
@@ -676,7 +698,7 @@ impl App {
                             conn.prepare_cached(
                                 "UPDATE sessions
                                  SET status=?2,
-                                     last_error=CASE WHEN ?2='paused' THEN coalesce(nullif(local_error,''), last_error) ELSE '' END,
+                                     last_error=CASE WHEN ?2='paused' THEN coalesce(nullif(?6,''), nullif(local_error,''), last_error) ELSE '' END,
                                      local_status=NULL,
                                      local_error='',
                                      updated_at=max(updated_at,?3),
@@ -684,7 +706,14 @@ impl App {
                                      sync_rev=?5
                                  WHERE id=?1",
                             )?
-                            .execute((sid, state, now, status_ts, rev))?;
+                            .execute((
+                                sid,
+                                state,
+                                now,
+                                status_ts,
+                                rev,
+                                loop_guard_reason.as_deref().unwrap_or(""),
+                            ))?;
                             conn.stage_catalog();
                         } else {
                             conn.set_session_local_status(sid, "running", "", now)?;

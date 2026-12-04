@@ -20,6 +20,7 @@ use serde_json::Value;
 pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
     let (
         model_id,
+        provider_id,
         model,
         url,
         key,
@@ -31,21 +32,22 @@ pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
         max_output_tokens,
     ) = tx
         .prepare_cached(
-            "SELECT m.id,m.model_key,p.base_url,p.api_key,s.reasoning_effort,s.cache_ttl,m.pricing,s.active_head,p.protocol,m.max_output_tokens
+            "SELECT m.id,m.provider_id,m.model_key,p.base_url,p.api_key,s.reasoning_effort,s.cache_ttl,m.pricing,s.active_head,p.protocol,m.max_output_tokens
              FROM sessions s JOIN llm_models m ON m.id=s.model_id JOIN llm_providers p ON p.id=m.provider_id WHERE s.id=? AND s.deleted=0",
         )?
         .query_row([sid], |r| {
             Ok((
                 r.get::<_, ModelId>(0)?,
-                r.get(1)?,
+                r.get::<_, crate::id::ProviderId>(1)?,
                 r.get(2)?,
                 r.get(3)?,
-                r.get::<_, Option<String>>(4)?,
+                r.get(4)?,
                 r.get::<_, Option<String>>(5)?,
-                r.get::<_, Option<Value>>(6)?,
-                r.get::<_, Option<crate::id::ContextNodeId>>(7)?,
-                r.get(8)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<Value>>(7)?,
+                r.get::<_, Option<crate::id::ContextNodeId>>(8)?,
                 r.get(9)?,
+                r.get(10)?,
             ))
         })?;
     if end > 0 {
@@ -116,6 +118,7 @@ pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
     tx.stage_catalog();
     Ok(Input {
         call_id,
+        provider_id,
         protocol,
         model,
         base_url: url,

@@ -1882,3 +1882,316 @@ pub fn fork_session_from_node(
 
     session(tx, new_sid)
 }
+
+pub const LOOP_REMINDER_3: &str = "You have hit 3 consecutive repeated or failing tool steps. Pause, inspect the actual failure or state carefully, and try a genuinely different approach instead of repeating the same step.";
+pub const LOOP_REMINDER_5: &str = "You have hit 5 consecutive repeated or failing tool steps. Stop retrying the same pattern—either diagnose the root cause with a different method or report the blocker clearly to the user. The harness will automatically pause this session after 8 consecutive repeated or failing steps.";
+pub const LOOP_STOP_THRESHOLD: usize = 8;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoopStreak {
+    pub repeat: usize,
+    pub error: usize,
+}
+
+#[derive(Debug)]
+struct ToolStepSummary {
+    sigs: Option<Vec<String>>,
+    all_failed: bool,
+}
+
+pub fn tool_output_is_failure(output: &Value) -> bool {
+    let header = output.as_str().or_else(|| {
+        output
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|part| part.get("text"))
+            .and_then(Value::as_str)
+    });
+    let Some(header) = header else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(header) else {
+        return false;
+    };
+    matches!(parsed.get("status").and_then(Value::as_str), Some("error" | "failed"))
+}
+
+pub fn call_signature(name: &str, arguments: &str) -> Option<String> {
+    match name {
+        "codemode" => {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(arguments)
+                && let Some(code) = map.get("code").and_then(Value::as_str)
+            {
+                let trimmed = code.trim();
+                if !trimmed.is_empty() {
+                    return Some(format!("codemode:{trimmed}"));
+                }
+            }
+            let trimmed = arguments.trim();
+            (!trimmed.is_empty()).then(|| format!("codemode:raw:{trimmed}"))
+        }
+        "codemode_wait" => {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(arguments) {
+                let tc = map
+                    .get("trigger_code")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                return tc.map(|code| format!("codemode_wait:{code}"));
+            }
+            let trimmed = arguments.trim();
+            (!trimmed.is_empty() && trimmed != "{}").then(|| format!("codemode_wait:raw:{trimmed}"))
+        }
+        other => Some(format!("{other}:{}", arguments.trim())),
+    }
+}
+
+fn summarize_step(calls: Vec<(Option<String>, bool)>) -> Option<ToolStepSummary> {
+    if calls.is_empty() {
+        return None;
+    }
+    let all_failed = calls.iter().all(|(_, failed)| *failed);
+    let mut sigs = Vec::with_capacity(calls.len());
+    let mut comparable = true;
+    for (sig, _) in calls {
+        match sig {
+            Some(s) => sigs.push(s),
+            None => comparable = false,
+        }
+    }
+    let sigs = if comparable && !sigs.is_empty() {
+        sigs.sort();
+        Some(sigs)
+    } else {
+        None
+    };
+    Some(ToolStepSummary { sigs, all_failed })
+}
+
+fn compute_loop_streak(steps_newest_first: &[ToolStepSummary]) -> LoopStreak {
+    let Some(first) = steps_newest_first.first() else {
+        return LoopStreak::default();
+    };
+    let error = steps_newest_first
+        .iter()
+        .take_while(|step| step.all_failed)
+        .count();
+    let repeat = match &first.sigs {
+        Some(target) => steps_newest_first
+            .iter()
+            .take_while(|step| step.sigs.as_ref() == Some(target))
+            .count(),
+        None => 0,
+    };
+    LoopStreak { repeat, error }
+}
+
+/// Returns recent contiguous tool steps (newest first) since the last user message,
+/// task event, or pure-text assistant turn on the active branch.
+fn recent_tool_steps(conn: &Connection, sid: SessionId) -> Result<Vec<ToolStepSummary>> {
+    struct RowItem {
+        id: ItemId,
+        kind: String,
+        payload: Value,
+        target_id: Option<ItemId>,
+        llm_call_id: Option<CallId>,
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT i.id, i.kind, i.payload, i.target_id, i.llm_call_id
+         FROM active_context ac
+         JOIN items i ON i.id = ac.item_id
+         WHERE ac.session_id = ?1
+         ORDER BY ac.position DESC
+         LIMIT 128",
+    )?;
+    let mut rows = stmt
+        .query_map([sid], |r| {
+            Ok(RowItem {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                payload: r.get(2)?,
+                target_id: r.get(3)?,
+                llm_call_id: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.reverse();
+
+    let mut output_failed: HashMap<ItemId, bool> = HashMap::new();
+    let mut calls_with_tools: HashSet<CallId> = HashSet::new();
+    for row in &rows {
+        match row.kind.as_str() {
+            "function_call_output" => {
+                if let Some(target) = row.target_id {
+                    output_failed.insert(target, tool_output_is_failure(&row.payload["output"]));
+                }
+            }
+            "function_call" => {
+                if let Some(cid) = row.llm_call_id {
+                    calls_with_tools.insert(cid);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut start = 0usize;
+    for (idx, row) in rows.iter().enumerate().rev() {
+        match row.kind.as_str() {
+            "user_message" | "codemode_event" => {
+                start = idx + 1;
+                break;
+            }
+            "assistant_message"
+                if row
+                    .llm_call_id
+                    .is_none_or(|cid| !calls_with_tools.contains(&cid)) =>
+            {
+                start = idx + 1;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let mut raw_steps: Vec<Vec<(Option<String>, bool)>> = Vec::new();
+    let mut in_call_run = false;
+    let mut last_cid: Option<CallId> = None;
+    for row in &rows[start..] {
+        match row.kind.as_str() {
+            "function_call" => {
+                let same_step = match (row.llm_call_id, last_cid) {
+                    (Some(cur), Some(prev)) => cur == prev,
+                    (None, None) => in_call_run,
+                    _ => false,
+                };
+                if !same_step || raw_steps.is_empty() {
+                    raw_steps.push(Vec::new());
+                }
+                let name = row.payload["name"].as_str().unwrap_or_default();
+                let args = row.payload["arguments"].as_str().unwrap_or_default();
+                let failed = output_failed.get(&row.id).copied().unwrap_or(false);
+                raw_steps
+                    .last_mut()
+                    .unwrap()
+                    .push((call_signature(name, args), failed));
+                in_call_run = true;
+                last_cid = row.llm_call_id;
+            }
+            "function_call_output" => {
+                in_call_run = false;
+            }
+            _ => {}
+        }
+    }
+
+    let mut steps: Vec<ToolStepSummary> = raw_steps
+        .into_iter()
+        .filter_map(summarize_step)
+        .collect();
+    steps.reverse();
+    Ok(steps)
+}
+
+pub fn recent_tool_streak(conn: &Connection, sid: SessionId) -> Result<LoopStreak> {
+    let steps = recent_tool_steps(conn, sid)?;
+    Ok(compute_loop_streak(&steps))
+}
+
+/// Evaluates whether the pending `function_call_output` for `original` completes a step that
+/// hits the 3-step or 5-step anti-loop reminder threshold. Returns `None` for non-final outputs
+/// of a parallel tool step so reminders are attached at most once per step with full visibility
+/// into sibling results.
+pub fn loop_reminder_for_pending(
+    conn: &Connection,
+    sid: SessionId,
+    original: ItemId,
+    output: &Value,
+) -> Result<Option<&'static str>> {
+    let row: Option<(Option<CallId>, String, String)> = conn
+        .prepare_cached(
+            "SELECT llm_call_id, coalesce(json_extract(payload,'$.name'),''), coalesce(json_extract(payload,'$.arguments'),'')
+             FROM items
+             WHERE session_id=?1 AND id=?2 AND kind='function_call'",
+        )?
+        .query_row((sid, original), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    let Some((llm_call_id, name, arguments)) = row else {
+        return Ok(None);
+    };
+    let this_failed = tool_output_is_failure(output);
+    let pending_step = if let Some(cid) = llm_call_id {
+        let mut stmt = conn.prepare_cached(
+            "SELECT c.id,
+                    coalesce(json_extract(c.payload,'$.name'),''),
+                    coalesce(json_extract(c.payload,'$.arguments'),''),
+                    (SELECT r.payload FROM items r
+                     WHERE r.session_id=c.session_id AND r.kind='function_call_output' AND r.target_id=c.id
+                     ORDER BY r.id LIMIT 1)
+             FROM items c
+             WHERE c.session_id=?1 AND c.llm_call_id=?2 AND c.kind='function_call'
+             ORDER BY c.id",
+        )?;
+        let siblings = stmt
+            .query_map((sid, cid), |r| {
+                Ok((
+                    r.get::<_, ItemId>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<Value>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut calls = Vec::with_capacity(siblings.len());
+        for (id, cname, cargs, existing_out) in siblings {
+            if id == original {
+                calls.push((call_signature(&cname, &cargs), this_failed));
+            } else {
+                let Some(out_payload) = existing_out else {
+                    // Another sibling tool in this step is still running; defer check to the last output.
+                    return Ok(None);
+                };
+                calls.push((
+                    call_signature(&cname, &cargs),
+                    tool_output_is_failure(&out_payload["output"]),
+                ));
+            }
+        }
+        summarize_step(calls)
+    } else {
+        summarize_step(vec![(call_signature(&name, &arguments), this_failed)])
+    };
+    let Some(pending_step) = pending_step else {
+        return Ok(None);
+    };
+    let mut steps = recent_tool_steps(conn, sid)?;
+    steps.insert(0, pending_step);
+    let streak = compute_loop_streak(&steps);
+    let count = streak.repeat.max(streak.error);
+    if count == 5 {
+        Ok(Some(LOOP_REMINDER_5))
+    } else if count == 3 {
+        Ok(Some(LOOP_REMINDER_3))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn attach_harness_notice(output: &Value, notice: &str) -> Value {
+    match output {
+        Value::String(s) => {
+            if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(s) {
+                map.insert("harness_notice".into(), Value::String(notice.to_owned()));
+                Value::String(Value::Object(map).to_string())
+            } else {
+                Value::String(format!("{s}\n\n[harness notice] {notice}"))
+            }
+        }
+        Value::Array(items) => {
+            let mut cloned = items.clone();
+            cloned.push(json!({"type": "text", "text": format!("[harness notice] {notice}")}));
+            Value::Array(cloned)
+        }
+        other => other.clone(),
+    }
+}

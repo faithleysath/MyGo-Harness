@@ -84,6 +84,7 @@ impl rusqlite::ToSql for Protocol {
 
 pub struct Input {
     pub protocol: Protocol,
+    pub provider_id: crate::id::ProviderId,
     pub call_id: CallId,
     pub model: String,
     pub base_url: String,
@@ -217,6 +218,48 @@ const HEADER_WAIT: Duration = Duration::from_secs(120);
 const ERROR_BODY_LIMIT: usize = 8 * 1024;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
+fn parse_go_duration(raw: &str) -> Option<Duration> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut total_secs = 0.0f64;
+    let mut matched = false;
+    while !s.is_empty() {
+        let num_end = s
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(s.len());
+        if num_end == 0 || num_end == s.len() {
+            return None;
+        }
+        let val: f64 = s[..num_end].parse().ok()?;
+        if !val.is_finite() || val < 0.0 {
+            return None;
+        }
+        s = &s[num_end..];
+        let unit_end = s
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(s.len());
+        let unit = &s[..unit_end];
+        let mult = match unit {
+            "ns" => 1e-9,
+            "us" | "µs" | "μs" => 1e-6,
+            "ms" => 1e-3,
+            "s" => 1.0,
+            "m" => 60.0,
+            "h" => 3600.0,
+            _ => return None,
+        };
+        total_secs += val * mult;
+        matched = true;
+        s = &s[unit_end..];
+    }
+    if !matched || !total_secs.is_finite() || total_secs < 0.0 {
+        return None;
+    }
+    Some(Duration::from_secs_f64(total_secs.min(86_400.0)))
+}
+
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     if let Some(raw) = headers.get("retry-after-ms").and_then(|v| v.to_str().ok())
         && let Ok(ms) = raw.trim().parse::<f64>()
@@ -225,22 +268,100 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     {
         return Some(Duration::from_millis(ms.round() as u64).min(MAX_RETRY_AFTER));
     }
-    let raw = headers.get("retry-after")?.to_str().ok()?.trim();
-    if let Ok(secs) = raw.parse::<f64>()
-        && secs.is_finite()
-        && secs >= 0.0
-    {
-        return Some(Duration::from_secs_f64(secs.min(MAX_RETRY_AFTER.as_secs_f64())));
-    }
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
-        let delta = dt.timestamp_millis() - chrono::Utc::now().timestamp_millis();
-        if delta > 0 {
-            return Some(Duration::from_millis(delta as u64).min(MAX_RETRY_AFTER));
+    if let Some(raw) = headers.get("retry-after").and_then(|v| v.to_str().ok()) {
+        let raw = raw.trim();
+        if let Ok(num) = raw.parse::<f64>()
+            && num.is_finite()
+            && num >= 0.0
+        {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            if num >= 1_000_000_000_000.0 {
+                let delta_ms = (num.round() as i64).saturating_sub(now_ms).max(0) as u64;
+                return Some(Duration::from_millis(delta_ms).min(MAX_RETRY_AFTER));
+            }
+            if num >= 1_000_000_000.0 {
+                let target_ms = (num * 1000.0).round() as i64;
+                let delta_ms = target_ms.saturating_sub(now_ms).max(0) as u64;
+                return Some(Duration::from_millis(delta_ms).min(MAX_RETRY_AFTER));
+            }
+            return Some(Duration::from_secs_f64(
+                num.min(MAX_RETRY_AFTER.as_secs_f64()),
+            ));
         }
-        return Some(Duration::ZERO);
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+            let delta = dt.timestamp_millis() - chrono::Utc::now().timestamp_millis();
+            if delta > 0 {
+                return Some(Duration::from_millis(delta as u64).min(MAX_RETRY_AFTER));
+            }
+            return Some(Duration::ZERO);
+        }
+        if let Some(d) = parse_go_duration(raw) {
+            return Some(d.min(MAX_RETRY_AFTER));
+        }
+    }
+    for name in ["x-ratelimit-reset-requests", "x-ratelimit-reset-tokens"] {
+        if let Some(raw) = headers.get(name).and_then(|v| v.to_str().ok())
+            && let Some(d) = parse_go_duration(raw)
+        {
+            return Some(d.min(MAX_RETRY_AFTER));
+        }
     }
     None
 }
+
+fn should_retry_http(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> (bool, Option<&'static str>) {
+    if let Some(raw) = headers
+        .get("x-should-retry")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        if raw.eq_ignore_ascii_case("false") {
+            return (false, None);
+        }
+        if raw.eq_ignore_ascii_case("true") {
+            return (true, None);
+        }
+    }
+    if status.as_u16() == 429 {
+        let mut saw_limit = false;
+        let mut all_zero = true;
+        for name in [
+            "x-ratelimit-limit-requests",
+            "x-ratelimit-limit-tokens",
+            "anthropic-ratelimit-requests-limit",
+            "anthropic-ratelimit-tokens-limit",
+            "anthropic-ratelimit-input-tokens-limit",
+            "anthropic-ratelimit-output-tokens-limit",
+        ] {
+            if let Some(limit) = header_i64(headers, name) {
+                saw_limit = true;
+                if limit > 0 {
+                    all_zero = false;
+                }
+            }
+        }
+        if saw_limit && all_zero {
+            return (false, Some("model quota exhausted (HTTP 429, zero rate limit)"));
+        }
+    }
+    let transient = status.is_server_error() || matches!(status.as_u16(), 408 | 429);
+    (transient, None)
+}
+
+pub(super) fn truncated_tool_args(partial: &str) -> String {
+    let preview = crate::calls::truncate_utf8(partial, 512);
+    json!({
+        "_truncated": true,
+        "partial_bytes": partial.len(),
+        "partial_preview": preview
+    })
+    .to_string()
+}
+
+const TRUNCATED_TOOL_ERROR: &str = "Tool call arguments were truncated by max_output_tokens before completion and were NOT executed. Split the script or reduce output size and retry.";
 
 async fn read_error_detail(res: reqwest::Response) -> Option<String> {
     let mut bytes = Vec::new();
@@ -610,6 +731,7 @@ struct Turn<'a> {
     run_gen: u64,
     batcher: DeltaBatcher<'a>,
     pending_answer: Option<(u32, Value)>,
+    in_progress_tools: std::collections::BTreeMap<u32, (String, String, String)>,
 }
 
 impl Turn<'_> {
@@ -630,6 +752,8 @@ impl Turn<'_> {
                 .accept(
                     self.sid,
                     self.input.call_id,
+                    self.input.provider_id,
+                    &self.input.model,
                     item,
                     self.out,
                     self.hard,
@@ -640,6 +764,22 @@ impl Turn<'_> {
                 .streams
                 .finish_item(self.sid, self.input.call_id, index);
         }
+        Ok(())
+    }
+
+    async fn save_truncated_tool(&mut self, index: u32, item: Value) -> Result<()> {
+        self.app
+            .accept_truncated_tool(
+                self.sid,
+                self.input.call_id,
+                item,
+                self.out,
+                self.run_gen,
+            )
+            .await?;
+        self.app
+            .streams
+            .finish_item(self.sid, self.input.call_id, index);
         Ok(())
     }
 }
@@ -773,17 +913,19 @@ impl App {
         let status = res.status();
         out.report.http_status = Some(status.as_u16());
         if !status.is_success() {
-            let retry_after = parse_retry_after(res.headers());
+            let (is_transient, custom_kind) = should_retry_http(status, res.headers());
+            let retry_after = is_transient.then(|| parse_retry_after(res.headers())).flatten();
             let detail = read_error_detail(res).await;
             telemetry.write_to(&mut out.report, None);
-            let kind = format!("model HTTP {status}");
-            let is_transient = status.is_server_error() || matches!(status.as_u16(), 408 | 429);
+            let kind = custom_kind
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("model HTTP {status}"));
             return Err(upstream_error_with_retry(
                 &kind,
                 detail.as_deref().unwrap_or(""),
                 input.api_key.as_deref(),
                 is_transient,
-                if is_transient { retry_after } else { None },
+                retry_after,
             ));
         }
         if !res
@@ -796,11 +938,14 @@ impl App {
                     .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/event-stream"))
             })
         {
+            let detail = read_error_detail(res).await;
             telemetry.write_to(&mut out.report, None);
-            return Err(fatal(format!(
-                "expected a {} event stream",
-                protocol.as_str()
-            )));
+            return Err(upstream_error(
+                &format!("expected a {} event stream", protocol.as_str()),
+                detail.as_deref().unwrap_or(""),
+                input.api_key.as_deref(),
+                false,
+            ));
         }
         let resp_counter = telemetry.response_bytes.clone();
         let bytes = res
@@ -825,6 +970,7 @@ impl App {
             run_gen,
             batcher: DeltaBatcher::new(&self.streams, sid, input.call_id, send_start),
             pending_answer: None,
+            in_progress_tools: std::collections::BTreeMap::new(),
         };
         let result: std::result::Result<(), Failure> = loop {
             let flush_at = turn.batcher.flush_at;
@@ -852,6 +998,20 @@ impl App {
                 deadline = Instant::now() + IDLE;
                 continue;
             }
+            if data.is_empty() {
+                let trimmed = line.trim_start();
+                if trimmed.len() >= 5
+                    && (trimmed[..5].eq_ignore_ascii_case("<html")
+                        || (trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("<!doctype")))
+                {
+                    break Err(upstream_error(
+                        "upstream returned HTML markup inside event stream",
+                        trimmed,
+                        input.api_key.as_deref(),
+                        true,
+                    ));
+                }
+            }
             if let Some(field) = line.strip_prefix("data:") {
                 if data.len() + field.len() + 1 > FRAME_LIMIT {
                     break Err(fatal("model event exceeds size limit"));
@@ -877,17 +1037,39 @@ impl App {
                 ) {
                     Ok(true) => {
                         turn.batcher.flush();
-                        let items = match decoder.take_items() {
+                        let (items, truncated) = match decoder.take_items() {
                             Ok(v) => v,
                             Err(e) => break Err(e),
                         };
+                        // Validate all tool call_ids across the batch BEFORE spawning any tool
+                        // so a duplicate call_id never leaks partial side effects.
+                        {
+                            let mut seen_call_ids = std::collections::HashSet::new();
+                            let mut dup = false;
+                            for (_, item) in &items {
+                                if item["type"] == "function_call" {
+                                    let cid = item["call_id"].as_str().unwrap_or("");
+                                    if cid.is_empty() || !seen_call_ids.insert(cid) {
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if dup {
+                                break Err(fatal(
+                                    "model emitted duplicate or empty tool call_id in the same turn",
+                                ));
+                            }
+                        }
                         let mut items = items.into_iter().peekable();
                         let mut save_err = None;
                         while let Some((index, item)) = items.next() {
-                            if let Err(e) = turn
-                                .save(index as u32, item, items.peek().is_none())
-                                .await
-                            {
+                            let res = if truncated && item["type"] == "function_call" {
+                                turn.save_truncated_tool(index as u32, item).await
+                            } else {
+                                turn.save(index as u32, item, items.peek().is_none()).await
+                            };
+                            if let Err(e) = res {
                                 save_err = Some(Failure::from(e));
                                 break;
                             }
@@ -925,11 +1107,89 @@ impl App {
         result
     }
 
-    async fn accept(
+    async fn accept_truncated_tool(
         &self,
         sid: SessionId,
         llm_call_id: CallId,
         item: Value,
+        out: &mut Output,
+        run_gen: u64,
+    ) -> Result<()> {
+        let call = item["call_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::internal("missing call_id"))?
+            .to_owned();
+        let expected_head = out.current_head;
+        let call_key = call.clone();
+        self.db
+            .write_for_run(
+                sid,
+                run_gen,
+                move |conn| {
+                    let cur_head: Option<ContextNodeId> = conn
+                        .prepare_cached(
+                            "SELECT active_head FROM sessions WHERE id=? AND deleted=0",
+                        )?
+                        .query_row([sid], |r| r.get(0))?;
+                    if cur_head != expected_head {
+                        return Err(Error::conflict("session branch changed during execution"));
+                    }
+                    let existing: Option<crate::id::ItemId> = conn
+                        .query_row(
+                            "SELECT id FROM items WHERE session_id=? AND kind='function_call'
+                             AND json_extract(payload,'$.call_id')=? LIMIT 1",
+                            (sid, &call_key),
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let (call_item_id, created_call) = if let Some(id) = existing {
+                        (id, false)
+                    } else {
+                        let id = store::add_item(
+                            conn,
+                            sid,
+                            "function_call",
+                            &item,
+                            None,
+                            Some(llm_call_id),
+                        )?;
+                        (id, true)
+                    };
+                    let err_output = Value::String(
+                        json!({"status": "error", "error": TRUNCATED_TOOL_ERROR}).to_string(),
+                    );
+                    let out_id = crate::codemode::ledger::tool(
+                        conn,
+                        sid,
+                        call_item_id,
+                        &call_key,
+                        &err_output,
+                        false,
+                    )?;
+                    Ok((created_call.then_some(call_item_id), out_id))
+                },
+                move |s, (call_item_id, out_id)| {
+                    if let Some(id) = call_item_id {
+                        s.item_saved(sid, id)?;
+                    }
+                    s.item_saved(sid, out_id)?;
+                    Ok(())
+                },
+            )
+            .await?;
+        out.tools = true;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn accept(
+        &self,
+        sid: SessionId,
+        llm_call_id: CallId,
+        provider_id: crate::id::ProviderId,
+        model_key: &str,
+        mut item: Value,
         out: &mut Output,
         hard: &CancellationToken,
         run_gen: u64,
@@ -937,7 +1197,14 @@ impl App {
         let kind = item["type"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| Error::internal("missing output item type"))?;
+            .ok_or_else(|| Error::internal("missing output item type"))?
+            .to_owned();
+        if kind == "reasoning"
+            && let Some(obj) = item.as_object_mut()
+        {
+            obj.insert("provider_id".into(), Value::String(provider_id.to_string()));
+            obj.insert("model_key".into(), Value::String(model_key.to_owned()));
+        }
         if kind == "function_call" {
             let call = item["call_id"]
                 .as_str()
@@ -1020,7 +1287,7 @@ impl App {
             "assistant_message"
         } else {
             if matches!(
-                kind,
+                kind.as_str(),
                 "user_message"
                     | "withdrawal"
                     | "assistant_message"
@@ -1029,7 +1296,7 @@ impl App {
             ) {
                 return Err(Error::internal("unexpected reserved output item type"));
             }
-            kind
+            kind.as_str()
         }
         .to_owned();
         let expected_head = out.current_head;
