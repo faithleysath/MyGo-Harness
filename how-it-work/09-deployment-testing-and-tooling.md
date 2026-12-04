@@ -80,6 +80,7 @@
   - **Linux**：UPX 5.3+ `--best` 压缩并经 `upx -t` 校验的 `mygo-<target>`；
   - **macOS**：直接把原生可执行文件打进 HFS+ ULMO（LZMA 压缩）镜像的 `mygo-<target>.dmg`（跳过 UPX，挂载即可直接合法执行）；
   - **Windows**：x86_64 经 UPX 压缩、ARM64 原生输出的 `mygo-<target>.exe`。
+- **按需端到端黑盒压测（[scripts/bench/](../scripts/bench/)）**：零三方依赖的纯 Python 标准库套件（`run_bench.py` + `compare.py` + 无侵入 SQLite 阶段观测 `sql_profile.rs`），面向编译后的成品二进制覆盖 50 项端到端延迟/吞吐、双节点 QUIC 同步与 RSS/体积采样；日常开发与常规 CI 绝不调用或维护，仅在性能优化任务或发版回归验收时按需运行，结果 JSON 强制输出至仓库外临时目录。
 
 ---
 
