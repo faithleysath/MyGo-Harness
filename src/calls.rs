@@ -638,7 +638,7 @@ async fn list(State(app): State<App>, Query(q): Query<Filter>) -> Result<Json<Ve
                 filters,
                 small,
                 "SELECT *",
-                " AND id>?5 ORDER BY id LIMIT ?6"
+                " AND id>?5 ORDER BY id LIMIT (?6+0)"
             );
             let mut stmt = s.conn.prepare_cached(sql)?;
             bind_filters(&mut stmt, &filters)?;

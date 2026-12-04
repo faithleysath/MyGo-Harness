@@ -1179,7 +1179,7 @@ impl Store {
     ) -> Result<Vec<Session>> {
         macro_rules! page {
             ($watch:literal) => {
-                session_sql!("WHERE deleted=0 AND id>? ", $watch, " ORDER BY id LIMIT ?")
+                session_sql!("WHERE deleted=0 AND id>? ", $watch, " ORDER BY id LIMIT (?+0)")
             };
         }
         let sql = match watched {
@@ -1576,14 +1576,14 @@ pub fn history_snapshot(
 ) -> Result<Vec<ItemId>> {
     let branch = has_inactive_branch(conn, sid)?;
     let mut ids: Vec<ItemId> = if tail {
-        conn.prepare_cached(history_ids_sql!(branch, "", " ORDER BY id DESC LIMIT ?2"))?
+        conn.prepare_cached(history_ids_sql!(branch, "", " ORDER BY id DESC LIMIT (?2+0)"))?
             .query_map((sid, limit), |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?
     } else if let Some(before) = before {
         conn.prepare_cached(history_ids_sql!(
             branch,
             " AND id<?2",
-            " ORDER BY id DESC LIMIT ?3"
+            " ORDER BY id DESC LIMIT (?3+0)"
         ))?
         .query_map((sid, before, limit), |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?
@@ -1591,7 +1591,7 @@ pub fn history_snapshot(
         conn.prepare_cached(history_ids_sql!(
             branch,
             " AND id>?2",
-            " ORDER BY id ASC LIMIT ?3"
+            " ORDER BY id ASC LIMIT (?3+0)"
         ))?
         .query_map(
             params![sid, after.as_ref().map_or("", ItemId::as_str), limit],
@@ -1615,19 +1615,19 @@ pub fn context_snapshot(
 ) -> Result<Vec<(i64, ItemId)>> {
     let mut rows: Vec<(i64, ItemId)> = if tail {
         conn.prepare_cached(
-            "SELECT position, item_id FROM active_context WHERE session_id=?1 ORDER BY position DESC LIMIT ?2",
+            "SELECT position, item_id FROM active_context WHERE session_id=?1 ORDER BY position DESC LIMIT (?2+0)",
         )?
         .query_map((sid, limit), |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?
     } else if let Some(before) = before {
         conn.prepare_cached(
-            "SELECT position, item_id FROM active_context WHERE session_id=?1 AND position<?2 ORDER BY position DESC LIMIT ?3",
+            "SELECT position, item_id FROM active_context WHERE session_id=?1 AND position<?2 ORDER BY position DESC LIMIT (?3+0)",
         )?
         .query_map((sid, before, limit), |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?
     } else {
         conn.prepare_cached(
-            "SELECT position, item_id FROM active_context WHERE session_id=?1 AND position>?2 ORDER BY position ASC LIMIT ?3",
+            "SELECT position, item_id FROM active_context WHERE session_id=?1 AND position>?2 ORDER BY position ASC LIMIT (?3+0)",
         )?
         .query_map((sid, after.unwrap_or(0), limit), |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?

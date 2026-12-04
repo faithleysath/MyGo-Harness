@@ -318,7 +318,7 @@ pub(crate) async fn patch_session_local(
                         )?;
                         switched_branch = matches!(
                             crate::cluster::ledger::reconcile_active_context(conn, sid)?,
-                            crate::cluster::ledger::ActiveContextChange::Switched
+                            crate::cluster::ledger::ActiveContextChange::Switched(_)
                                 | crate::cluster::ledger::ActiveContextChange::Cleared
                         );
                     }
@@ -330,19 +330,22 @@ pub(crate) async fn patch_session_local(
                 };
                 let old_id = current.model_id;
                 let next = current.apply(fields)?;
-                if has_selection {
-                    let (modalities, protocol) = next.validate(conn)?;
-                    if next.model_id != old_id || switched_branch {
-                        crate::media::check_session(conn, sid, protocol, &modalities)?;
-                    }
-                } else if switched_branch {
-                    let (modalities, protocol) =
-                        crate::catalog::model_input_modalities(conn, cur_sess.model_id)?;
-                    crate::media::check_session(conn, sid, protocol, &modalities)?;
-                }
+                let capabilities = has_selection.then(|| next.validate(conn)).transpose()?;
                 let model_id = next
                     .model_id
                     .ok_or_else(|| Error::bad("model_id is required"))?;
+                let head = active_head_req.or(cur_sess.active_head);
+                if next.model_id != old_id || head != cur_sess.active_head {
+                    if next.model_id != old_id {
+                        conn.invalidate_validation(sid);
+                    }
+                    let (modalities, protocol) = match capabilities {
+                        Some(caps) => caps,
+                        None => crate::catalog::model_input_modalities(conn, model_id)?,
+                    };
+                    let end = crate::store::max_context_position(conn, sid)?;
+                    crate::media::check_call_input(conn, sid, model_id, protocol, &modalities, end, head)?;
+                }
                 let now = chrono::Utc::now().timestamp_millis();
                 let ts = conn.tick_hlc()?;
                 let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
@@ -852,7 +855,7 @@ async fn messages(
                                AND k.kind='user_message'
                            ))
                            AND i.id>?2 AND (?3 IS NULL OR status=?3)
-                         ORDER BY i.id LIMIT ?4"
+                         ORDER BY i.id LIMIT (?4+0)"
                     ),
                     &[&sid, &after, &q.status, &q.limit],
                 )

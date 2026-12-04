@@ -314,8 +314,8 @@ pub struct BranchHead {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveContextChange {
     Unchanged,
-    Appended(usize),
-    Switched,
+    Appended(Option<i64>),
+    Switched(Option<i64>),
     Cleared,
     Incomplete,
 }
@@ -877,7 +877,11 @@ fn rebuild_leaves_from(conn: &Connection, sid: SessionId, topology: SessionTopol
     Ok(())
 }
 
-pub fn ensure_active_head_not_pruned(tx: &mut DbTx<'_>, sid: SessionId) -> Result<bool> {
+fn ensure_active_head_not_pruned(
+    tx: &mut DbTx<'_>,
+    sid: SessionId,
+    extension: Option<(ContextNodeId, ContextNodeId)>,
+) -> Result<bool> {
     if !has_pruned_context_nodes(tx, sid)? {
         return Ok(false);
     }
@@ -889,7 +893,9 @@ pub fn ensure_active_head_not_pruned(tx: &mut DbTx<'_>, sid: SessionId) -> Resul
     let Some(cur_head) = active_head else {
         return Ok(false);
     };
-    if !is_node_pruned(tx, sid, cur_head)? {
+    if extension.is_some_and(|(parent, tip)| cur_head == parent || cur_head == tip)
+        || !is_node_pruned(tx, sid, cur_head)?
+    {
         return Ok(false);
     }
     let fallback: Option<ContextNodeId> = tx
@@ -989,6 +995,7 @@ pub fn prune_session_branch(
     )?
     .execute(params![prune_root, sid, tx.node_id, origin_seq])?;
 
+    tx.invalidate_validation(sid);
     rebuild_leaves_from(conn, sid, topology)?;
     mark_session_watched(conn, sid)?;
     tx.stage_session(sid);
@@ -1138,17 +1145,19 @@ pub fn session_branch_complete(conn: &Connection, sid: SessionId) -> Result<bool
 pub fn reconcile_active_context(tx: &mut DbTx<'_>, sid: SessionId) -> Result<ActiveContextChange> {
     let mut proof = tx.validation_cache.materialized_tip;
     let change = reconcile_active_context_inner(tx.conn, sid, &mut proof)?;
-    if matches!(
-        change,
-        ActiveContextChange::Switched
-            | ActiveContextChange::Cleared
-            | ActiveContextChange::Incomplete
-    ) {
-        tx.invalidate_validation(sid);
+    match change {
+        ActiveContextChange::Switched(Some(prefix)) | ActiveContextChange::Appended(Some(prefix)) => {
+            tx.validation_cache.truncate_to(sid, prefix);
+        }
+        ActiveContextChange::Appended(None)
+        | ActiveContextChange::Switched(None)
+        | ActiveContextChange::Cleared
+        | ActiveContextChange::Incomplete => tx.invalidate_validation(sid),
+        ActiveContextChange::Unchanged => {}
     }
     if matches!(
         change,
-        ActiveContextChange::Switched | ActiveContextChange::Appended(_)
+        ActiveContextChange::Switched(_) | ActiveContextChange::Appended(_)
     ) {
         tx.validation_cache.materialized_tip = proof;
     }
@@ -1302,7 +1311,7 @@ fn reconcile_active_context_inner(
         conn.prepare_cached("DELETE FROM active_context WHERE session_id=?1 AND position>?2")?
             .execute(params![sid, prefix])?;
     }
-    let count = tail.len();
+    let retained = (prefix > 0).then_some(prefix);
     let mut ins = conn.prepare_cached(
         "INSERT INTO active_context(session_id, position, node_id, item_id) VALUES(?1, ?2, ?3, ?4)",
     )?;
@@ -1311,9 +1320,9 @@ fn reconcile_active_context_inner(
     }
     *proof = Some((sid, active_head));
     Ok(if append {
-        ActiveContextChange::Appended(count)
+        ActiveContextChange::Appended(retained)
     } else {
-        ActiveContextChange::Switched
+        ActiveContextChange::Switched(retained)
     })
 }
 
@@ -2623,7 +2632,7 @@ pub enum SessionMergeResult {
 
 fn reconcile_context_flags(tx: &mut DbTx<'_>, sid: SessionId) -> Result<(bool, bool)> {
     match reconcile_active_context(tx, sid)? {
-        ActiveContextChange::Switched | ActiveContextChange::Cleared => Ok((true, false)),
+        ActiveContextChange::Switched(_) | ActiveContextChange::Cleared => Ok((true, false)),
         ActiveContextChange::Appended(_) => Ok((false, true)),
         ActiveContextChange::Unchanged | ActiveContextChange::Incomplete => Ok((false, false)),
     }
@@ -2855,7 +2864,7 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
     ])?;
 
     let head_rewritten = if check_context && has_pruned_context_nodes(tx, w.id)? {
-        ensure_active_head_not_pruned(tx, w.id)?
+        ensure_active_head_not_pruned(tx, w.id, None)?
     } else {
         false
     };
@@ -3208,6 +3217,59 @@ pub fn merge_attachment_refs(conn: &Connection, refs: &[AttachmentRef]) -> Resul
     Ok(has_missing)
 }
 
+// All IDs in this slice were inserted by this page. The chain accounts for N-1 child
+// edges. Any additional edge was already present and can change an orphan subtree.
+fn extend_page_leaf(
+    tx: &DbTx<'_>,
+    sid: SessionId,
+    nodes: &[&ContextNodeWire],
+    had_prunes: bool,
+) -> Result<bool> {
+    let (Some(first), Some(last)) = (nodes.first(), nodes.last()) else {
+        return Ok(false);
+    };
+    if !nodes
+        .windows(2)
+        .all(|w| w[1].parent_id == Some(w[0].id) && w[1].depth - 1 == w[0].depth)
+    {
+        return Ok(false);
+    }
+    if let Some(parent) = first.parent_id {
+        let live = tx
+            .prepare_cached(
+                "SELECT 1 FROM session_leaves WHERE session_id=?1 AND head_id=?2 AND depth=?3",
+            )?
+            .exists(params![sid, parent, first.depth - 1])?;
+        if !live
+            || (had_prunes
+                && tx.validation_cache.materialized_tip != Some((sid, parent))
+                && !node_branch_complete(tx, sid, parent)?)
+        {
+            return Ok(false);
+        }
+    } else if had_prunes || first.depth != 1 {
+        return Ok(false);
+    }
+    let ids = serde_json::to_string(&nodes.iter().map(|n| n.id).collect::<Vec<_>>())
+        .map_err(|e| Error::internal(e.to_string()))?;
+    let edges: i64 = tx.prepare_cached(
+        "SELECT count(*) FROM json_each(?2) j CROSS JOIN context_nodes c WHERE c.session_id=?1 AND c.parent_id=j.value",
+    )?.query_row(params![sid, ids], |r| r.get(0))?;
+    if edges != nodes.len() as i64 - 1 || (had_prunes && tx.prepare_cached(
+        "SELECT 1 FROM json_each(?2) j WHERE EXISTS(SELECT 1 FROM pruned_context_nodes p WHERE p.session_id=?1 AND p.context_node_id=j.value)
+         OR NOT EXISTS(SELECT 1 FROM context_nodes c JOIN items i ON i.id=c.item_id AND i.session_id=c.session_id WHERE c.id=j.value) LIMIT 1",
+    )?.exists(params![sid, ids])?) {
+        return Ok(false);
+    }
+    if let Some(parent) = first.parent_id {
+        tx.prepare_cached("DELETE FROM session_leaves WHERE session_id=?1 AND head_id=?2")?
+            .execute(params![sid, parent])?;
+    }
+    tx.prepare_cached("INSERT INTO session_leaves(session_id,head_id,depth,last_item_id,origin_node_id) VALUES(?1,?2,?3,?4,?5)")?
+        .execute(params![sid, last.id, last.depth, last.item_id, last.origin_node_id])?;
+    Ok(true)
+}
+
 pub fn apply_session_delta(tx: &mut DbTx<'_>, delta: &SessionDelta) -> Result<SessionMergeOutcome> {
     let sid = delta.session_id;
     id::observe_id(sid);
@@ -3249,7 +3311,7 @@ pub fn apply_session_delta(tx: &mut DbTx<'_>, delta: &SessionDelta) -> Result<Se
 
         let scope = session_scope(sid);
         let mut content_touched = false;
-        let mut nodes_inserted = false;
+        let mut inserted_nodes = Vec::new();
         let mut pruned_inserted = false;
         let mut prev_max_visible: Option<ItemId> = None;
         let prev_active_pos: i64 = if !delta.items.is_empty() || !delta.context_nodes.is_empty() || !delta.pruned_context_nodes.is_empty() {
@@ -3324,11 +3386,16 @@ pub fn apply_session_delta(tx: &mut DbTx<'_>, delta: &SessionDelta) -> Result<Se
                 // This is the first successful insert. Excluding it gives the pre-page maximum:
                 // duplicate items and warning invalidations cannot change history visibility.
                 if out.new_items.is_empty() {
-                    prev_max_visible = conn.prepare_cached(
-                        "SELECT max(id) FROM items WHERE session_id=?1 AND id<>?2
-                         AND (EXISTS(SELECT 1 FROM active_context ac WHERE ac.session_id=?1 AND ac.item_id=items.id)
-                           OR NOT EXISTS(SELECT 1 FROM context_nodes cn WHERE cn.session_id=?1 AND cn.item_id=items.id))",
+                    let upper: Option<ItemId> = conn.prepare_cached(
+                        "SELECT max(id) FROM items WHERE session_id=?1 AND id!=?2",
                     )?.query_row(params![sid, item.id], |r| r.get(0))?;
+                    if upper.is_some_and(|max| delta.items.iter().any(|incoming| incoming.id < max)) {
+                        prev_max_visible = conn.prepare_cached(
+                            "SELECT max(id) FROM items WHERE session_id=?1 AND id<>?2
+                             AND (EXISTS(SELECT 1 FROM active_context ac WHERE ac.session_id=?1 AND ac.item_id=items.id)
+                               OR NOT EXISTS(SELECT 1 FROM context_nodes cn WHERE cn.session_id=?1 AND cn.item_id=items.id))",
+                        )?.query_row(params![sid, item.id], |r| r.get(0))?;
+                    }
                 }
                 on_item_inserted_with_keys(conn, sid, item.id, &item.kind, &payload_val, item.target_id, &mut keys)?;
                 newly_inserted_items.insert(item.id);
@@ -3339,7 +3406,6 @@ pub fn apply_session_delta(tx: &mut DbTx<'_>, delta: &SessionDelta) -> Result<Se
         }
 
         let had_pruned = has_pruned_context_nodes(conn, sid)?;
-        let mut defer_leaves = !delta.pruned_context_nodes.is_empty();
         let mut newly_branched_preexisting = HashSet::new();
         for node in &delta.context_nodes {
             id::observe_id(node.id);
@@ -3379,9 +3445,6 @@ pub fn apply_session_delta(tx: &mut DbTx<'_>, delta: &SessionDelta) -> Result<Se
                     node.origin_seq
                 ])?;
             if ins > 0 {
-                if had_pruned && !defer_leaves {
-                    defer_leaves = !extends_live_leaf(conn, sid, node.parent_id, node.depth, node.id)?;
-                }
                 on_context_node_inserted(
                     conn,
                     sid,
@@ -3390,12 +3453,12 @@ pub fn apply_session_delta(tx: &mut DbTx<'_>, delta: &SessionDelta) -> Result<Se
                     node.depth,
                     node.item_id,
                     &node.origin_node_id,
-                    defer_leaves,
+                    true,
                     &mut keys,
                 )?;
                 out.changed = true;
                 content_touched = true;
-                nodes_inserted = true;
+                inserted_nodes.push(node);
             }
         }
 
@@ -3488,12 +3551,22 @@ pub fn apply_session_delta(tx: &mut DbTx<'_>, delta: &SessionDelta) -> Result<Se
             }
         }
 
-        if pruned_inserted || (nodes_inserted && defer_leaves) {
+        let mut extension = None;
+        if pruned_inserted {
+            tx.invalidate_validation(sid);
             rebuild_session_leaves(tx, sid)?;
+        } else if let (Some(first), Some(last)) = (inserted_nodes.first(), inserted_nodes.last()) {
+            if extend_page_leaf(tx, sid, &inserted_nodes, had_pruned)? {
+                if let Some(parent) = first.parent_id && tx.validation_cache.materialized_tip == Some((sid, parent)) {
+                    extension = Some((parent, last.id));
+                }
+            } else {
+                rebuild_session_leaves(tx, sid)?;
+            }
         }
-        if (pruned_inserted || nodes_inserted)
-            && has_pruned_context_nodes(tx, sid)?
-            && ensure_active_head_not_pruned(tx, sid)?
+        if (pruned_inserted || !inserted_nodes.is_empty())
+            && (had_pruned || pruned_inserted)
+            && ensure_active_head_not_pruned(tx, sid, extension)?
         {
             out.reset_view = true;
             out.catalog_changed = true;
@@ -3503,7 +3576,7 @@ pub fn apply_session_delta(tx: &mut DbTx<'_>, delta: &SessionDelta) -> Result<Se
         if content_touched {
             let change = reconcile_active_context(tx, sid)?;
             match change {
-                ActiveContextChange::Switched | ActiveContextChange::Cleared => {
+                ActiveContextChange::Switched(_) | ActiveContextChange::Cleared => {
                     out.reset_view = true;
                 }
                 ActiveContextChange::Appended(_) => {
@@ -3742,7 +3815,7 @@ pub fn read_catalog_delta(
                     octet_length(name) + octet_length(base_url)
                     + coalesce(octet_length(api_key), 0) + length(protocol) + length(protocol_ts) + 192
              FROM llm_providers WHERE sync_rev > ?1
-             ORDER BY sync_rev ASC, id ASC LIMIT ?2"))?;
+             ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"))?;
         let list = stmt
             .query_map(params![since_rev, DELTA_PAGE_LIMIT as i64], |r| {
                 let raw_bytes: i64 = r.get(2)?;
@@ -3764,7 +3837,7 @@ pub fn read_catalog_delta(
                     + octet_length(reasoning_efforts) + octet_length(max_output_ts)
                     + coalesce(octet_length(pricing), 0) + 320
              FROM llm_models WHERE sync_rev > ?1
-             ORDER BY sync_rev ASC, id ASC LIMIT ?2"
+             ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
         ))?;
         let list = stmt
             .query_map(params![since_rev, DELTA_PAGE_LIMIT as i64], |r| {
@@ -3792,7 +3865,7 @@ pub fn read_catalog_delta(
              FROM mcp_servers m
              LEFT JOIN mcp_oauth o ON o.server_id = m.id
              WHERE m.shared = 1 AND m.sync_rev > ?1
-             ORDER BY m.sync_rev ASC, m.id ASC LIMIT ?2"
+             ORDER BY m.sync_rev ASC, m.id ASC LIMIT (?2+0)"
         ))?;
         let list = stmt
             .query_map(params![since_rev, DELTA_PAGE_LIMIT as i64], |r| {
@@ -3815,7 +3888,7 @@ pub fn read_catalog_delta(
                     + min(octet_length(last_error), ?1)
                     + coalesce(octet_length(reasoning_effort), 0) + 512
              FROM sessions WHERE sync_rev > ?2
-             ORDER BY sync_rev ASC, id ASC LIMIT ?3"
+             ORDER BY sync_rev ASC, id ASC LIMIT (?3+0)"
         ))?;
         let list = stmt
             .query_map(
@@ -3842,7 +3915,7 @@ pub fn read_catalog_delta(
             "SELECT node_id, sync_rev,
                     length(node_id) + length(revoked_ts) + length(admitted_ts) + 128
              FROM cluster_peer_states WHERE sync_rev > ?1
-             ORDER BY sync_rev ASC, node_id ASC LIMIT ?2",
+             ORDER BY sync_rev ASC, node_id ASC LIMIT (?2+0)",
         )?;
         let list = stmt
             .query_map(params![since_rev, DELTA_PAGE_LIMIT as i64], |r| {
@@ -3965,7 +4038,7 @@ pub fn read_catalog_delta(
                 + coalesce(octet_length(pricing_snapshot), 0) + 320
          FROM llm_calls
          WHERE origin_node_id = ?5 AND origin_seq > ?6
-         ORDER BY origin_seq ASC, id ASC LIMIT ?7"
+         ORDER BY origin_seq ASC, id ASC LIMIT (?7+0)"
     ))?;
 
     for (origin_node_id, local_max) in local_calls_vec {
@@ -4121,31 +4194,31 @@ pub fn read_session_delta(
         "SELECT id, origin_seq, octet_length(payload)
          FROM items
          WHERE session_id=?1 AND origin_node_id=?2 AND origin_seq>?3
-         ORDER BY origin_seq ASC, id ASC LIMIT ?4"
+         ORDER BY origin_seq ASC, id ASC LIMIT (?4+0)"
     ))?;
     let mut node_meta_stmt = conn.prepare_cached(
         "SELECT id, origin_seq
          FROM context_nodes
          WHERE session_id=?1 AND origin_node_id=?2 AND origin_seq>?3
-         ORDER BY origin_seq ASC, id ASC LIMIT ?4",
+         ORDER BY origin_seq ASC, id ASC LIMIT (?4+0)",
     )?;
     let mut settled_meta_stmt = conn.prepare_cached(
         "SELECT context_node_id, origin_seq
          FROM turn_settled
          WHERE session_id=?1 AND origin_node_id=?2 AND origin_seq>?3
-         ORDER BY origin_seq ASC, context_node_id ASC LIMIT ?4",
+         ORDER BY origin_seq ASC, context_node_id ASC LIMIT (?4+0)",
     )?;
     let mut warn_meta_stmt = conn.prepare_cached(
         "SELECT item_id, origin_seq
          FROM invalidated_warnings
          WHERE session_id=?1 AND origin_node_id=?2 AND origin_seq>?3
-         ORDER BY origin_seq ASC, item_id ASC LIMIT ?4",
+         ORDER BY origin_seq ASC, item_id ASC LIMIT (?4+0)",
     )?;
     let mut pruned_meta_stmt = conn.prepare_cached(
         "SELECT context_node_id, origin_seq
          FROM pruned_context_nodes
          WHERE session_id=?1 AND origin_node_id=?2 AND origin_seq>?3
-         ORDER BY origin_seq ASC, context_node_id ASC LIMIT ?4",
+         ORDER BY origin_seq ASC, context_node_id ASC LIMIT (?4+0)",
     )?;
 
     for (origin_node_id, local_max) in local_vec {

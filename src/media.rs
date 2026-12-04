@@ -1,5 +1,6 @@
 mod messages;
 mod parts;
+mod validation;
 mod wire;
 pub(crate) use wire::{
     BuiltBody, ReplayBody, RequestBodyStats, SlotHashes, WireRequest, messages_input,
@@ -232,7 +233,7 @@ pub fn gc_orphan_attachments(tx: &mut DbTx<'_>, cutoff_ms: i64, limit: usize) ->
                  WHERE a.created_at <= ?1
                    AND NOT EXISTS (SELECT 1 FROM item_attachments ia WHERE ia.attachment_id = a.id)
                  ORDER BY a.created_at, a.id
-                 LIMIT ?2
+                 LIMIT (?2+0)
              )",
         )?
         .execute(rusqlite::params![cutoff_ms, limit_i64])?;
@@ -328,7 +329,8 @@ pub fn save_attachment(
 }
 
 const MEDIA_FRAME: usize = 192 * 1024; // Interior blocks must be divisible by three.
-const MEDIA_READ: usize = MEDIA_FRAME * 4;
+const MEDIA_READ: usize = MEDIA_FRAME * 8;
+const ENCODED_PREFIX: usize = 1536 * 1024; // Raw bytes eligible for caching per attachment.
 const ENCODED_BUDGET: usize = 4 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -421,8 +423,7 @@ impl AttachmentBlob {
             for offset in (0..self.len).step_by(MEDIA_READ) {
                 let blob = self.clone();
                 let key = (self.hash, self.len, offset);
-                // Keep the first two batches of large attachments; a full scan must not evict its own prefix.
-                let cacheable = offset < 2 * MEDIA_READ;
+                let cacheable = offset + MEDIA_READ.min(self.len - offset) <= ENCODED_PREFIX;
                 let (bytes, encoded) = db.call(move |s| {
                     let current = s.conn.prepare_cached("SELECT 1 FROM attachments WHERE id=? AND rowid=? AND content_hash=? AND mime_type=? AND byte_len=? AND length(data)=byte_len")?
                         .exists((blob.id, blob.rowid, &blob.hash, blob.mime.as_ref(), blob.len as i64))?;
@@ -440,8 +441,8 @@ impl AttachmentBlob {
     }
 
     fn chunks(self, db: Db) -> impl Stream<Item = Result<Bytes>> {
-        // Each fresh blob handle walks the overflow chain to its offset. Read four
-        // frames per open, then release SQLite before yielding any network bytes.
+        // Each fresh blob handle walks the overflow chain to its offset. Release
+        // SQLite after each batch, before yielding its individual network frames.
         async_stream::try_stream! {
             for offset in (0..self.len).step_by(MEDIA_READ) {
                 let blob = self.clone();
@@ -663,6 +664,12 @@ impl ValidationCache {
         self.entries.insert(sid, (model, protocol, modalities, end));
     }
 
+    pub fn truncate_to(&mut self, sid: SessionId, prefix: i64) {
+        if let Some((_, _, _, end)) = self.entries.get_mut(&sid) {
+            *end = (*end).min(prefix);
+        }
+    }
+
     pub fn invalidate(&mut self, sid: SessionId) {
         self.entries.remove(&sid);
         if self.materialized_tip.is_some_and(|(id, _)| id == sid) {
@@ -742,6 +749,7 @@ fn check_session_after(
         "SELECT i.id,i.kind,i.payload FROM pending_inputs p JOIN items i ON i.id=p.item_id
          WHERE p.session_id=?1 ORDER BY p.item_id",
     ];
+    let validator = validation::Validator::new(conn, protocol, modalities);
     for (index, query) in queries.into_iter().enumerate() {
         let mut stmt = conn.prepare_cached(query)?;
         let mut rows = match index {
@@ -751,9 +759,12 @@ fn check_session_after(
         };
         while let Some(row) = rows.next()? {
             let id: crate::id::ItemId = row.get(0)?;
-            let kind: String = row.get(1)?;
+            let kind: &str = row.get_ref(1)?.as_str().map_err(|e| Error::internal(e.to_string()))?;
+            if let Ok(raw) = row.get_ref(2)?.as_bytes() && validator.accepts(kind, raw) {
+                continue;
+            }
             let payload: Value = row.get(2)?;
-            let checked = match kind.as_str() {
+            let checked = match kind {
                 "user_message" => validate_message(conn, &payload["content"], protocol, modalities),
                 "codemode_event" => check_event(conn, &payload["content"], protocol, modalities),
                 "assistant_message" => check_parts(conn, &payload["content"], protocol, modalities),

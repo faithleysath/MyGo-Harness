@@ -574,6 +574,40 @@ enum Pass {
     },
 }
 
+// Scratch for one SQLite cursor. Dropping it at a page boundary leaves Pass::Calls
+// ready to replay the group, including any interleaved siblings or media.
+#[derive(Default)]
+enum Lookahead {
+    #[default]
+    Empty,
+    Call(String),
+    Output(Value),
+}
+
+impl Lookahead {
+    fn output(self, row: &Row<'_>, available: usize) -> Self {
+        let Self::Call(id) = self else {
+            return Self::Empty;
+        };
+        let Some(raw) = row.get_ref(2).ok().and_then(|r| r.as_bytes().ok()) else {
+            return Self::Empty;
+        };
+        // JSON escaping costs at most six bytes per input byte. Leave room for
+        // message delimiters and the per-block text wrapper before advancing.
+        if raw.len() <= 64 * 1024
+            && raw.len() * 6 + 256 < available
+            && let Ok(payload) = row.get::<_, Value>(2)
+            && payload["call_id"].as_str() == Some(&id)
+            && let Ok(blocks) = parts(&payload["output"])
+            && raw.len() * 6 + blocks.len() * 64 + 256 < available
+            && blocks.iter().all(|p| super::parts::text(p).is_some())
+        {
+            return Self::Output(payload);
+        }
+        Self::Empty
+    }
+}
+
 struct History {
     sid: SessionId,
     end: i64,
@@ -684,7 +718,15 @@ impl History {
 
     // A false return means the next row belongs to a different turn. Seek back
     // for this turn's deferred results; the next turn is read again afterwards.
-    fn row(&mut self, page: &mut Page, conn: &Connection, row: &Row<'_>) -> Result<bool> {
+    fn row(
+        &mut self,
+        page: &mut Page,
+        conn: &Connection,
+        row: &Row<'_>,
+        peek: &mut Lookahead,
+        batch_end: i64,
+        byte_limit: usize,
+    ) -> Result<bool> {
         let pos: i64 = row.get(0)?;
         if pos != self.after + 1 {
             return Err(Error::conflict("missing row in saved history"));
@@ -693,6 +735,29 @@ impl History {
             .get_ref(1)?
             .as_str()
             .map_err(|e| Error::internal(e.to_string()))?;
+        if let Lookahead::Output(payload) = peek
+            && let Pass::Calls { id: Some(id), .. } = self.pass
+            && kind != "function_call_output"
+            && (kind != "function_call" || row.get::<_, Option<CallId>>(3)? != Some(id))
+        {
+            let start = page.json.len();
+            page.last_mark_suffix_len = 0;
+            let mark = self.protocol == Protocol::AnthropicMessages
+                && self.prev_cache_end == Some(self.after);
+            self.messages
+                .result(page, conn, payload, false, mark, self.cache_ttl.as_deref())?;
+            self.hash_row(page, self.after, start, page.blobs.len());
+            self.pass = Pass::Items;
+            *peek = Lookahead::Empty;
+            // Start the next pair on a fresh collected page when its witness would be outside this one.
+            if page.defer_cache_marks
+                && kind == "function_call"
+                && pos >= batch_end - 1
+                && pos < self.end
+            {
+                return Ok(false);
+            }
+        }
         let start_len = page.json.len();
         let start_blobs = page.blobs.len();
         page.last_mark_suffix_len = 0;
@@ -718,17 +783,26 @@ impl History {
                         ));
                     }
                     let mark_cache = kind != "function_call" && is_cache_pos(pos);
+                    let mut payload = row.get::<_, Value>(2)?;
                     self.messages.item(
                         page,
                         conn,
                         kind,
-                        &row.get(2)?,
+                        &payload,
                         call,
                         mark_cache,
                         cache_ttl,
                         self.provider_id,
                         &self.model_key,
                     )?;
+                    if kind == "function_call"
+                        && call.is_some()
+                        && pos < batch_end - 1
+                        && let Some(Value::String(id)) = payload.get_mut("call_id").map(Value::take)
+                        && id.len() <= 64 * 1024
+                    {
+                        *peek = Lookahead::Call(id);
+                    }
                 }
                 Pass::Calls {
                     id,
@@ -738,7 +812,9 @@ impl History {
                     // Forks clear llm_call_id. Once results start, only calls sharing a non-null
                     // llm_call_id belong to the same interleaved turn; any other function_call
                     // starts a new sequential turn.
+                    let previous = std::mem::take(peek);
                     if kind == "function_call_output" {
+                        *peek = previous.output(row, byte_limit.saturating_sub(start_len));
                         first_result.get_or_insert(pos);
                         *outstanding -= 1;
                     } else if kind == "function_call"
@@ -786,6 +862,12 @@ impl History {
                 }
             }
         }
+        self.hash_row(page, pos, start_len, start_blobs);
+        self.after = pos;
+        Ok(true)
+    }
+
+    fn hash_row(&mut self, page: &Page, pos: i64, start_len: usize, start_blobs: usize) {
         if let Some(slot) = usize::try_from(pos - 1 - (self.end - self.pos_hashes.len() as i64))
             .ok()
             .and_then(|idx| self.pos_hashes.get_mut(idx))
@@ -804,8 +886,6 @@ impl History {
                 *slot = fnv1a_extend(*slot, &blob.len.to_le_bytes());
             }
         }
-        self.after = pos;
-        Ok(true)
     }
 
     fn verify_head(&self, conn: &Connection) -> Result<()> {
@@ -854,7 +934,7 @@ impl History {
         let mut page = Page::new(Vec::new(), true);
         let mut stmt = conn.prepare_cached(
             "SELECT c.position,i.kind,i.payload,i.llm_call_id FROM active_context c JOIN items i ON i.id=c.item_id
-             WHERE c.session_id=? AND c.position>? AND c.position<=? ORDER BY c.position LIMIT ?",
+             WHERE c.session_id=? AND c.position>? AND c.position<=? ORDER BY c.position LIMIT (?+0)",
         )?;
         loop {
             if !page.blobs.is_empty() || base_len + page.json.len() >= MAX_MEMO_SESSION_BYTES {
@@ -903,12 +983,14 @@ impl History {
                 }
                 continue;
             }
+            let batch_end = self.after.saturating_add(256);
+            let mut peek = Lookahead::Empty;
             let mut rows = stmt.query((self.sid, self.after, self.limit(), 256i64))?;
             let mut row = rows
                 .next()?
                 .ok_or_else(|| Error::internal("missing row in saved history"))?;
             loop {
-                if !self.row(&mut page, conn, row)?
+                if !self.row(&mut page, conn, row, &mut peek, batch_end, MAX_MEMO_SESSION_BYTES - base_len)?
                     || !page.blobs.is_empty()
                     || base_len + page.json.len() >= MAX_MEMO_SESSION_BYTES
                 {
@@ -933,7 +1015,7 @@ impl History {
         let mut remaining = 256;
         let mut stmt = conn.prepare_cached(
             "SELECT c.position,i.kind,i.payload,i.llm_call_id FROM active_context c JOIN items i ON i.id=c.item_id
-             WHERE c.session_id=? AND c.position>? AND c.position<=? ORDER BY c.position LIMIT ?",
+             WHERE c.session_id=? AND c.position>? AND c.position<=? ORDER BY c.position LIMIT (?+0)",
         )?;
         loop {
             if self.after == self.limit() {
@@ -952,13 +1034,15 @@ impl History {
                 self.attachments = std::mem::take(&mut page.attachments);
                 return Ok((page, Some(self), None));
             }
+            let batch_end = self.after.saturating_add(remaining);
+            let mut peek = Lookahead::Empty;
             let mut rows = stmt.query((self.sid, self.after, self.limit(), remaining))?;
             let mut row = rows
                 .next()?
                 .ok_or_else(|| Error::internal("missing row in saved history"))?;
             loop {
                 remaining -= 1;
-                if !self.row(&mut page, conn, row)?
+                if !self.row(&mut page, conn, row, &mut peek, batch_end, 64 * 1024)?
                     || page.json.len() >= 64 * 1024
                     || !page.blobs.is_empty()
                 {
