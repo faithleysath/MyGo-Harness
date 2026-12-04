@@ -7,6 +7,7 @@ mod codemode;
 mod daemon;
 mod docs;
 mod events;
+mod exec_cli;
 mod heap;
 mod id;
 
@@ -138,6 +139,10 @@ fn help() {
         );
     }
     s.row(
+        "exec",
+        "Run a prompt against the daemon or attach to an existing session",
+    );
+    s.row(
         "daemon",
         "Start the agent daemon with WebUI, HTTP/SSE API and P2P clustering",
     );
@@ -220,6 +225,7 @@ struct DaemonOptions {
 
 enum Cli {
     Run(DaemonOptions),
+    Exec(exec_cli::Options),
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     Manage(install::Scope, service::Action),
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -353,6 +359,7 @@ fn parse() -> std::result::Result<Cli, String> {
                 _ => { return Err("webui is not supported on this platform".into()); }
             }
         }
+        Some("exec") => return exec_cli::parse(args),
         Some("daemon") => return DaemonOptions::parse(args),
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         Some("update") => return update::parse(args),
@@ -518,6 +525,7 @@ fn main() -> ExitCode {
     }
     let options = match command {
         Ok(Cli::Run(options)) => options,
+        Ok(Cli::Exec(options)) => return options.run(),
         Ok(Cli::Exit(code)) => return code,
         #[cfg(windows)]
         Ok(Cli::Launcher) => return launcher::run().map_or_else(cli_error, |()| ExitCode::SUCCESS),
