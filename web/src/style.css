@@ -1008,7 +1008,7 @@ button:disabled { opacity: 0.42; cursor: not-allowed; }
 
 .timeline-wrap { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; }
 .timeline { flex: 1; overflow-y: auto; padding: 20px 28px 28px; }
-.timeline-inner { max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+.timeline-inner { width: 100%; max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .load-more { text-align: center; }
 
 /* Turn Rail (accessible hit area + hover tooltip) */
@@ -1092,10 +1092,11 @@ button:disabled { opacity: 0.42; cursor: not-allowed; }
   justify-content: center;
 }
 
-.msg-row { display: flex; flex-direction: column; }
+.msg-row { display: flex; flex-direction: column; min-width: 0; max-width: 100%; }
 .msg-user { align-items: flex-end; }
 .user-bubble {
   max-width: 82%;
+  min-width: 0;
   background: var(--user-bg);
   border: 1px solid var(--user-border);
   border-radius: var(--r-lg) var(--r-lg) 4px var(--r-lg);
@@ -1103,6 +1104,7 @@ button:disabled { opacity: 0.42; cursor: not-allowed; }
   font-size: var(--text-md);
   line-height: 1.6;
 }
+.blocks { min-width: 0; max-width: 100%; }
 .user-bubble .blocks { max-height: 360px; overflow-y: auto; }
 .msg-user.withdrawn .user-bubble { opacity: 0.55; text-decoration: line-through; }
 .msg-foot {
@@ -1120,6 +1122,13 @@ button:disabled { opacity: 0.42; cursor: not-allowed; }
 .msg-copy-wrap { opacity: 0; transition: opacity 0.14s; display: inline-flex; align-items: center; gap: 2px; }
 .msg-user:hover .msg-copy-wrap, .msg-user:focus-within .msg-copy-wrap { opacity: 1; }
 .msg-assistant { align-items: flex-start; padding: 2px 2px; font-size: var(--text-md); line-height: 1.7; }
+.msg-assistant > .blocks,
+.msg-assistant > .md,
+.msg-assistant > .msg-call-panel {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
 .msg-footer-meta {
   display: flex;
   align-items: center;
@@ -1170,6 +1179,8 @@ button:disabled { opacity: 0.42; cursor: not-allowed; }
   border: 1px solid var(--border);
   border-radius: var(--r-md);
   overflow: hidden;
+  min-width: 0;
+  max-width: 100%;
 }
 .card-head {
   padding: 8px 12px;
@@ -1190,8 +1201,8 @@ button:disabled { opacity: 0.42; cursor: not-allowed; }
 .card-head .truncate { min-width: 0; flex: 1 1 120px; }
 .card-spacer { flex: 1; min-width: 6px; }
 .tool-name { font-weight: 600; }
-.card-body { padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--border); max-height: 65vh; overflow-y: auto; }
-.card-body > * { flex-shrink: 0; }
+.card-body { padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--border); max-height: 65vh; overflow-y: auto; min-width: 0; }
+.card-body > * { flex-shrink: 0; min-width: 0; max-width: 100%; }
 .card-body .plain-text { max-height: 320px; overflow: auto; }
 .section-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .section-label { font-size: var(--text-sm); font-weight: 600; color: var(--muted); }
@@ -1204,6 +1215,8 @@ details[open] > summary .chev, .chev.open { transform: rotate(90deg); }
   padding: 2px 0 2px 12px;
   color: var(--muted);
   font-size: var(--text-base);
+  min-width: 0;
+  max-width: 100%;
 }
 .thought summary {
   cursor: pointer;
@@ -1216,7 +1229,7 @@ details[open] > summary .chev, .chev.open { transform: rotate(90deg); }
 }
 .thought summary::-webkit-details-marker { display: none; }
 .thought-meta { font-size: var(--text-xs); opacity: 0.75; }
-.thought-body { margin-top: 8px; font-size: var(--text-sm); line-height: 1.6; max-height: 360px; overflow-y: auto; padding-right: 4px; }
+.thought-body { margin-top: 8px; font-size: var(--text-sm); line-height: 1.6; max-height: 360px; overflow-y: auto; padding-right: 4px; min-width: 0; max-width: 100%; }
 
 .step-group { min-width: 0; }
 .step-group-head {
@@ -1267,6 +1280,7 @@ details[open] > summary .chev, .chev.open { transform: rotate(90deg); }
   margin-left: 11px;
   padding: 4px 4px 4px 14px;
   border-left: 1px solid var(--border-strong);
+  min-width: 0;
 }
 .step-group-body .thought {
   border-left: none;
@@ -1349,6 +1363,7 @@ details[open] > summary .chev, .chev.open { transform: rotate(90deg); }
 .plain-text { white-space: pre-wrap; word-break: break-word; }
 .plain-pre, .code-box {
   margin: 0;
+  max-width: 100%;
   font-family: var(--mono);
   font-size: var(--text-sm);
   line-height: 1.5;
@@ -1454,7 +1469,7 @@ details[open] > summary .chev, .chev.open { transform: rotate(90deg); }
 .lightbox-close:hover { background: rgba(255, 255, 255, 0.24); }
 
 /* Markdown */
-.md { width: 100%; }
+.md { width: 100%; max-width: 100%; min-width: 0; overflow-wrap: break-word; }
 .md > *:first-child { margin-top: 0; }
 .md > *:last-child { margin-bottom: 0; }
 .md p { margin: 0 0 11px; }
@@ -1466,6 +1481,7 @@ details[open] > summary .chev, .chev.open { transform: rotate(90deg); }
 .md li { margin: 4px 0; }
 .md-task-list { list-style: none; padding-left: 2px; }
 .md-task-item { display: flex; align-items: flex-start; gap: 8px; }
+.md-task-item > span:last-child { min-width: 0; overflow-wrap: anywhere; }
 .md-checkbox {
   width: 15px;
   height: 15px;
@@ -1487,9 +1503,12 @@ details[open] > summary .chev, .chev.open { transform: rotate(90deg); }
   border: 1px solid var(--border);
   padding: 1px 5px;
   border-radius: 4px;
+  overflow-wrap: anywhere;
 }
 .md-code-wrap {
   margin: 10px 0 14px;
+  max-width: 100%;
+  min-width: 0;
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: var(--r-md);
@@ -1508,6 +1527,7 @@ details[open] > summary .chev, .chev.open { transform: rotate(90deg); }
 .md-pre {
   margin: 0;
   padding: 10px 14px;
+  max-width: 100%;
   font-family: var(--mono);
   font-size: var(--text-sm);
   line-height: 1.55;
@@ -1517,6 +1537,7 @@ details[open] > summary .chev, .chev.open { transform: rotate(90deg); }
 }
 .md-pre.wrap { white-space: pre-wrap; word-break: break-word; }
 .md-table-wrap {
+  max-width: 100%;
   overflow: auto;
   max-height: 420px;
   margin-bottom: 12px;
@@ -2381,6 +2402,7 @@ dialog.ui-dialog[open]:not([data-closing])::backdrop {
   border-radius: var(--r-md);
   background: var(--surface);
   overflow: hidden;
+  min-width: 0;
 }
 .changelog-entry-head {
   padding: 10px 14px;
