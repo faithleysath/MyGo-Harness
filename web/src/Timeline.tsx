@@ -1,3 +1,4 @@
+import { Fragment, type VNode } from "preact";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   acquireMediaUrl,
@@ -12,13 +13,14 @@ import {
 } from "./api.ts";
 import { CallTelemetryDetail } from "./CallTelemetry.tsx";
 import { HighlightedCode } from "./highlight.tsx";
-import { formatShortTimeLoc, statusText, useI18n } from "./i18n.ts";
+import { formatShortTimeLoc, type Locale, statusText, useI18n } from "./i18n.ts";
 import { BrandMark, Icon } from "./Icons.tsx";
 import { Lightbox } from "./Inspector.tsx";
 import { Markdown } from "./markdown.tsx";
 import type {
   ActiveDraft,
   ContentBlock,
+  DraftItem,
   HistoryItem,
   HistoryPayload,
   LlmCallInfo,
@@ -277,6 +279,78 @@ function SummaryBody({
   );
 }
 
+interface ToolCallMeta {
+  name: string;
+  label: string;
+  args: Record<string, unknown> | null;
+  summary: Record<string, unknown> | null;
+  extraBlocks: ContentBlock[] | null;
+  rawOut: unknown;
+  status: string;
+  durationMs: number | null;
+}
+
+function inspectToolCall(callItem: HistoryItem, outputItem?: HistoryItem): ToolCallMeta {
+  const payload = callItem.payload || {};
+  const args = tryJson(payload.arguments);
+  const name = payload.name || "tool";
+  const label =
+    typeof args?.label === "string"
+      ? args.label
+      : args?.id != null
+        ? String(args.id)
+        : "";
+  const rawOut = outputItem?.payload?.output;
+  let summary: Record<string, unknown> | null = null;
+  let extraBlocks: ContentBlock[] | null = null;
+  if (typeof rawOut === "string") {
+    summary = tryJson(rawOut);
+  } else if (Array.isArray(rawOut) && rawOut.length > 0) {
+    if (rawOut[0]?.type === "text") summary = tryJson(rawOut[0].text);
+    extraBlocks = summary ? rawOut.slice(1) : rawOut;
+  }
+  let status = outputItem ? "done" : "running";
+  if (typeof summary?.status === "string") status = summary.status;
+  else if (summary?.delivery === "background") status = "background";
+  const durationMs = typeof summary?.duration_ms === "number" ? summary.duration_ms : null;
+  return { name, label, args, summary, extraBlocks, rawOut, status, durationMs };
+}
+
+interface EventItemMeta {
+  evSummary: Record<string, unknown> | null;
+  evExtraBlocks: ContentBlock[] | null;
+  evPreview: string;
+  evStatus: string;
+  evDurationMs: number | null;
+}
+
+function inspectEventItem(item: HistoryItem): EventItemMeta {
+  const p = item.payload || {};
+  const content = p.content;
+  let summary: Record<string, unknown> | null = null;
+  let extra: ContentBlock[] | null = null;
+  if (p.event === "completed" && Array.isArray(content) && content.length > 0 && content[0]?.type === "text") {
+    summary = tryJson(content[0].text);
+    extra = summary ? content.slice(1) : content;
+  }
+  let preview = "";
+  if (!summary) {
+    if (typeof content === "string") {
+      preview = content.replace(/\s+/g, " ").trim();
+    } else if (Array.isArray(content)) {
+      for (const b of content) {
+        if (b && typeof b === "object" && typeof b.text === "string" && b.text.trim()) {
+          preview = b.text.replace(/\s+/g, " ").trim();
+          break;
+        }
+      }
+    }
+  }
+  const evStatus = typeof summary?.status === "string" ? summary.status : "";
+  const evDurationMs = typeof summary?.duration_ms === "number" ? summary.duration_ms : null;
+  return { evSummary: summary, evExtraBlocks: extra, evPreview: preview, evStatus, evDurationMs };
+}
+
 function ToolCard({
   callItem,
   outputItem,
@@ -289,31 +363,10 @@ function ToolCard({
   const { locale, t } = useI18n();
   const [open, setOpen] = useState(false);
   const payload = callItem.payload || {};
-  const args = useMemo(() => tryJson(payload.arguments), [payload.arguments]);
-  const name = payload.name || "tool";
-  const label =
-    typeof args?.label === "string"
-      ? args.label
-      : args?.id != null
-        ? String(args.id)
-        : "";
-
-  const rawOut = outputItem?.payload?.output;
-  const { summary, extraBlocks } = useMemo(() => {
-    let parsed: Record<string, unknown> | null = null;
-    let extra: ContentBlock[] | null = null;
-    if (typeof rawOut === "string") {
-      parsed = tryJson(rawOut);
-    } else if (Array.isArray(rawOut) && rawOut.length > 0) {
-      if (rawOut[0]?.type === "text") parsed = tryJson(rawOut[0].text);
-      extra = parsed ? rawOut.slice(1) : rawOut;
-    }
-    return { summary: parsed, extraBlocks: extra };
-  }, [rawOut]);
-
-  let status = outputItem ? "done" : "running";
-  if (typeof summary?.status === "string") status = summary.status;
-  else if (summary?.delivery === "background") status = "background";
+  const { name, label, args, summary, extraBlocks, rawOut, status, durationMs } = useMemo(
+    () => inspectToolCall(callItem, outputItem),
+    [callItem, outputItem]
+  );
 
   const code =
     typeof args?.code === "string"
@@ -328,7 +381,7 @@ function ToolCard({
     return typeof payload.arguments === "string" ? payload.arguments : "";
   }, [open, code, args, payload.arguments]);
   const hasArgs = Boolean(args ? Object.keys(args).length > 0 : formattedArgs.trim());
-  const dur = typeof summary?.duration_ms === "number" ? formatDuration(summary.duration_ms) : "";
+  const dur = durationMs != null ? formatDuration(durationMs) : "";
 
   return (
     <details class="card tool-card" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
@@ -383,6 +436,28 @@ function ToolCard({
         </div>
       )}
     </details>
+  );
+}
+
+function StreamingToolCard({ item }: { item: DraftItem }) {
+  const { t } = useI18n();
+  return (
+    <div class="card tool-card streaming">
+      <div class="card-head">
+        <Icon n="terminal" s={13} />
+        <span class="mono tool-name">{item.name || "tool"}</span>
+        <span class="card-spacer" />
+        <span class="pill pill-running">
+          <span class="pulse-dot" />
+          {t("streaming")}
+        </span>
+      </div>
+      {item.arguments && (
+        <div class="card-body">
+          <pre class="code-box">{item.arguments}</pre>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -451,30 +526,11 @@ function EventCard({
   const [open, setOpen] = useState(false);
   const p = item.payload || {};
   const content = p.content;
-  const { evSummary, evExtraBlocks, evPreview } = useMemo(() => {
-    let summary: Record<string, unknown> | null = null;
-    let extra: ContentBlock[] | null = null;
-    if (p.event === "completed" && Array.isArray(content) && content.length > 0 && content[0]?.type === "text") {
-      summary = tryJson(content[0].text);
-      extra = summary ? content.slice(1) : content;
-    }
-    let preview = "";
-    if (!summary) {
-      if (typeof content === "string") {
-        preview = content.replace(/\s+/g, " ").trim();
-      } else if (Array.isArray(content)) {
-        for (const b of content) {
-          if (b && typeof b === "object" && typeof b.text === "string" && b.text.trim()) {
-            preview = b.text.replace(/\s+/g, " ").trim();
-            break;
-          }
-        }
-      }
-    }
-    return { evSummary: summary, evExtraBlocks: extra, evPreview: preview };
-  }, [p.event, content]);
-  const evStatus = typeof evSummary?.status === "string" ? evSummary.status : "";
-  const evDur = typeof evSummary?.duration_ms === "number" ? formatDuration(evSummary.duration_ms) : "";
+  const { evSummary, evExtraBlocks, evPreview, evStatus, evDurationMs } = useMemo(
+    () => inspectEventItem(item),
+    [item]
+  );
+  const evDur = evDurationMs != null ? formatDuration(evDurationMs) : "";
 
   return (
     <details class="card event-card" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
@@ -500,6 +556,243 @@ function EventCard({
             />
           ) : (
             <ContentBlocks blocks={content} onPreviewImage={onPreviewImage} />
+          )}
+        </div>
+      )}
+    </details>
+  );
+}
+
+type ProcessHistoryEntry =
+  | { kind: "reasoning"; item: HistoryItem }
+  | { kind: "function_call"; item: HistoryItem; outputItem?: HistoryItem }
+  | { kind: "codemode_event"; item: HistoryItem };
+
+type TimelineSegment =
+  | { kind: "item"; item: HistoryItem }
+  | { kind: "process"; key: string; entries: ProcessHistoryEntry[] };
+
+const FAILED_STATUSES = new Set(["failed", "error", "cancelled", "expired"]);
+const WARN_STATUSES = new Set(["output_too_large", "interrupted", "background"]);
+
+function formatStepCounts(
+  reasoningCount: number,
+  toolCount: number,
+  eventCount: number,
+  locale: Locale
+): string[] {
+  const parts: string[] = [];
+  if (locale === "zh") {
+    if (reasoningCount > 0) parts.push(`${reasoningCount} 次思考`);
+    if (toolCount > 0) parts.push(`${toolCount} 次工具调用`);
+    if (eventCount > 0) parts.push(`${eventCount} 条任务事件`);
+  } else {
+    if (reasoningCount > 0) parts.push(`${reasoningCount} ${reasoningCount === 1 ? "thought" : "thoughts"}`);
+    if (toolCount > 0) parts.push(`${toolCount} ${toolCount === 1 ? "tool call" : "tool calls"}`);
+    if (eventCount > 0) parts.push(`${eventCount} ${eventCount === 1 ? "event" : "events"}`);
+  }
+  return parts;
+}
+
+function renderProcessHistoryEntry(
+  entry: ProcessHistoryEntry,
+  onPreviewImage?: (attachmentId: string) => void
+): VNode {
+  if (entry.kind === "reasoning") {
+    return <ReasoningBlock key={entry.item.id} item={entry.item} />;
+  }
+  if (entry.kind === "function_call") {
+    return (
+      <ToolCard
+        key={entry.item.id}
+        callItem={entry.item}
+        outputItem={entry.outputItem}
+        onPreviewImage={onPreviewImage}
+      />
+    );
+  }
+  return <EventCard key={entry.item.id} item={entry.item} onPreviewImage={onPreviewImage} />;
+}
+
+function ProcessGroup({
+  entries,
+  draftSteps,
+  isLive,
+  onPreviewImage,
+}: {
+  entries: ProcessHistoryEntry[];
+  draftSteps?: DraftItem[];
+  isLive: boolean;
+  onPreviewImage?: (attachmentId: string) => void;
+}) {
+  const { locale, t } = useI18n();
+  const [open, setOpen] = useState(isLive);
+  const [everOpened, setEverOpened] = useState(isLive);
+  const expectedOpenRef = useRef(isLive);
+  const userToggledRef = useRef(false);
+  const userPinnedRef = useRef(false);
+  const prevLiveRef = useRef(isLive);
+
+  useEffect(() => {
+    const wasLive = prevLiveRef.current;
+    prevLiveRef.current = isLive;
+    if (wasLive === isLive) return;
+    if (isLive) {
+      if (!userToggledRef.current) {
+        expectedOpenRef.current = true;
+        setOpen(true);
+        setEverOpened(true);
+      }
+    } else if (!userToggledRef.current && !userPinnedRef.current) {
+      expectedOpenRef.current = false;
+      setOpen(false);
+    }
+  }, [isLive]);
+
+  const onToggle = (e: Event) => {
+    const el = e.currentTarget as HTMLDetailsElement | null;
+    if (!el || e.target !== el) return;
+    const next = el.open;
+    if (next !== expectedOpenRef.current) {
+      userToggledRef.current = true;
+      expectedOpenRef.current = next;
+    }
+    setOpen(next);
+    if (next) setEverOpened(true);
+  };
+
+  const onBodyClick = (e: MouseEvent) => {
+    if (!isLive) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("summary, button")) {
+      userPinnedRef.current = true;
+    }
+  };
+
+  const stats = useMemo(() => {
+    let reasoningCount = 0;
+    let toolCount = 0;
+    let eventCount = 0;
+    let totalDurationMs = 0;
+    let failedCount = 0;
+    let warnStatus = "";
+    let hasStreamingReasoning = false;
+    let hasActiveTool = false;
+    const labels: string[] = [];
+    const seenLabels = new Set<string>();
+
+    const pushLabel = (raw: string) => {
+      const cleaned = raw.trim();
+      if (!cleaned || seenLabels.has(cleaned)) return;
+      seenLabels.add(cleaned);
+      labels.push(cleaned);
+    };
+
+    for (const entry of entries) {
+      if (entry.kind === "reasoning") {
+        reasoningCount += 1;
+      } else if (entry.kind === "function_call") {
+        toolCount += 1;
+        const meta = inspectToolCall(entry.item, entry.outputItem);
+        if (meta.label) pushLabel(meta.label);
+        if (meta.durationMs != null && meta.durationMs > 0) totalDurationMs += meta.durationMs;
+        if (meta.status === "running") hasActiveTool = true;
+        else if (FAILED_STATUSES.has(meta.status)) failedCount += 1;
+        else if (!warnStatus && WARN_STATUSES.has(meta.status)) warnStatus = meta.status;
+      } else {
+        eventCount += 1;
+        const meta = inspectEventItem(entry.item);
+        if (meta.evDurationMs != null && meta.evDurationMs > 0) totalDurationMs += meta.evDurationMs;
+        if (FAILED_STATUSES.has(meta.evStatus)) failedCount += 1;
+        else if (!warnStatus && WARN_STATUSES.has(meta.evStatus)) warnStatus = meta.evStatus;
+      }
+    }
+
+    if (draftSteps) {
+      for (const d of draftSteps) {
+        if (d.kind === "reasoning") {
+          reasoningCount += 1;
+          hasStreamingReasoning = true;
+        } else if (d.kind === "function_call") {
+          toolCount += 1;
+          hasActiveTool = true;
+          const draftArgs = tryJson(d.arguments);
+          if (typeof draftArgs?.label === "string") pushLabel(draftArgs.label);
+        }
+      }
+    }
+
+    let preview = "";
+    if (labels.length > 0) {
+      preview = labels.slice(0, 3).join(", ");
+      if (labels.length > 3) preview += ` +${labels.length - 3}`;
+    }
+
+    return {
+      reasoningCount,
+      toolCount,
+      eventCount,
+      totalDurationMs,
+      failedCount,
+      warnStatus,
+      hasStreamingReasoning,
+      hasActiveTool,
+      preview,
+    };
+  }, [entries, draftSteps]);
+
+  const summaryParts = formatStepCounts(
+    stats.reasoningCount,
+    stats.toolCount,
+    stats.eventCount,
+    locale
+  );
+  const dur = stats.totalDurationMs > 0 ? formatDuration(stats.totalDurationMs) : "";
+
+  return (
+    <details class="step-group" open={open} onToggle={onToggle}>
+      <summary class="step-group-head">
+        <Icon n="chevron" s={13} cls="chev" />
+        <Icon n="layers" s={13} cls="step-group-icon" />
+        <span class="step-group-stats">
+          {summaryParts.map((part, idx) => (
+            <Fragment key={idx}>
+              {idx > 0 && <span class="meta-div" aria-hidden="true" />}
+              <span>{part}</span>
+            </Fragment>
+          ))}
+        </span>
+        {!open && stats.preview && (
+          <span class="step-group-preview muted truncate">{stats.preview}</span>
+        )}
+        <span class="card-spacer" />
+        {dur && <span class="muted xs mono">{dur}</span>}
+        {isLive ? (
+          <span class="pill pill-running">
+            <span class="pulse-dot" />
+            {stats.hasStreamingReasoning && !stats.hasActiveTool
+              ? t("Thinking…")
+              : statusText("running", locale)}
+          </span>
+        ) : stats.failedCount > 0 ? (
+          <span class="pill pill-failed">
+            {stats.failedCount} {statusText("failed", locale)}
+          </span>
+        ) : stats.warnStatus ? (
+          <span class={`pill pill-${stats.warnStatus}`}>
+            {statusText(stats.warnStatus, locale)}
+          </span>
+        ) : null}
+      </summary>
+      {everOpened && (
+        <div class="step-group-body" onClick={onBodyClick}>
+          {entries.map((entry) => renderProcessHistoryEntry(entry, onPreviewImage))}
+          {draftSteps?.map((d) =>
+            d.kind === "reasoning" ? (
+              <ReasoningBlock key={`d-${d.output_index}`} streaming text={d.reasoning} />
+            ) : (
+              <StreamingToolCard key={`d-${d.output_index}`} item={d} />
+            )
           )}
         </div>
       )}
@@ -762,13 +1055,75 @@ export function Timeline({
     };
   }, [items]);
 
-  const historyNodes = useMemo(
+  const { prefixSegments, trailingProcessSegment } = useMemo(() => {
+    const segments: TimelineSegment[] = [];
+    let currentProcess: ProcessHistoryEntry[] = [];
+    const flushProcess = () => {
+      if (currentProcess.length > 0) {
+        segments.push({
+          kind: "process",
+          key: currentProcess[0].item.id,
+          entries: currentProcess,
+        });
+        currentProcess = [];
+      }
+    };
+
+    for (const item of items) {
+      if (item.kind === "withdrawal") continue;
+      if (item.kind === "function_call_output" && item.target_id && callsSet.has(item.target_id)) {
+        continue;
+      }
+      if (item.kind === "reasoning") {
+        if (!extractReasoningText(item.payload || {})) continue;
+        currentProcess.push({ kind: "reasoning", item });
+        continue;
+      }
+      if (item.kind === "function_call") {
+        currentProcess.push({
+          kind: "function_call",
+          item,
+          outputItem: outputsByTarget.get(item.id),
+        });
+        continue;
+      }
+      if (item.kind === "codemode_event") {
+        currentProcess.push({ kind: "codemode_event", item });
+        continue;
+      }
+      flushProcess();
+      segments.push({ kind: "item", item });
+    }
+    flushProcess();
+
+    const last = segments[segments.length - 1];
+    if (last && last.kind === "process") {
+      return {
+        prefixSegments: segments.slice(0, -1),
+        trailingProcessSegment: last,
+      };
+    }
+    return { prefixSegments: segments, trailingProcessSegment: null };
+  }, [items, callsSet, outputsByTarget]);
+
+  const prefixNodes = useMemo(
     () =>
-      items.map((item) => {
-        if (item.kind === "withdrawal") return null;
-        if (item.kind === "function_call_output" && item.target_id && callsSet.has(item.target_id)) {
-          return null;
+      prefixSegments.map((seg): VNode => {
+        if (seg.kind === "process") {
+          if (seg.entries.length === 1) {
+            return renderProcessHistoryEntry(seg.entries[0], setLightboxId);
+          }
+          return (
+            <ProcessGroup
+              key={`grp-${seg.key}`}
+              entries={seg.entries}
+              isLive={false}
+              onPreviewImage={setLightboxId}
+            />
+          );
         }
+
+        const item = seg.item;
         const tIdx = turnIdxByItemId.get(item.id);
 
         if (item.kind === "user_message") {
@@ -789,42 +1144,42 @@ export function Timeline({
             >
               <div class="user-bubble">
                 <ContentBlocks blocks={item.payload?.content} onPreviewImage={setLightboxId} />
-                {(isWithdrawn || isQueued || msgText || canFork || userTime || originLabel) && (
-                  <div class="msg-foot">
-                    {(msgText || canFork) && (
-                      <span class="msg-copy-wrap">
-                        {msgText && <CopyBtn text={msgText} />}
-                        {canFork && (
-                          <button
-                            type="button"
-                            class="copy-btn msg-action-btn"
-                            title={t("Fork from here")}
-                            aria-label={t("Fork from here")}
-                            onClick={() => onForkFromItem?.(item.id)}
-                          >
-                            <Icon n="gitBranch" s={12} />
-                          </button>
-                        )}
-                      </span>
-                    )}
-                    {originLabel && <span class="meta-time mono">@{originLabel}</span>}
-                    {userTime && (
-                      <span class="meta-time" title={formatAbsTime(item.created_at)}>
-                        {userTime}
-                      </span>
-                    )}
-                    {isWithdrawn && <span class="pill">{t("withdrawn")}</span>}
-                    {isQueued && (
-                      <>
-                        <span class="pill pill-queued">{t("queued")}</span>
-                        <button type="button" class="btn-ghost btn-xs" onClick={() => onWithdraw(item.id)}>
-                          {t("Withdraw")}
-                        </button>
-                      </>
-                    )}
-                  </div>
-                )}
               </div>
+              {(isWithdrawn || isQueued || msgText || canFork || userTime || originLabel) && (
+                <div class="msg-foot">
+                  {(msgText || canFork) && (
+                    <span class="msg-copy-wrap">
+                      {msgText && <CopyBtn text={msgText} />}
+                      {canFork && (
+                        <button
+                          type="button"
+                          class="copy-btn msg-action-btn"
+                          title={t("Fork from here")}
+                          aria-label={t("Fork from here")}
+                          onClick={() => onForkFromItem?.(item.id)}
+                        >
+                          <Icon n="gitBranch" s={12} />
+                        </button>
+                      )}
+                    </span>
+                  )}
+                  {originLabel && <span class="meta-time mono">@{originLabel}</span>}
+                  {userTime && (
+                    <span class="meta-time" title={formatAbsTime(item.created_at)}>
+                      {userTime}
+                    </span>
+                  )}
+                  {isWithdrawn && <span class="pill">{t("withdrawn")}</span>}
+                  {isQueued && (
+                    <>
+                      <span class="pill pill-queued">{t("queued")}</span>
+                      <button type="button" class="btn-ghost btn-xs" onClick={() => onWithdraw(item.id)}>
+                        {t("Withdraw")}
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
             </div>
           );
         }
@@ -849,20 +1204,6 @@ export function Timeline({
           );
         }
 
-        if (item.kind === "reasoning") return <ReasoningBlock key={item.id} item={item} />;
-        if (item.kind === "function_call") {
-          return (
-            <ToolCard
-              key={item.id}
-              callItem={item}
-              outputItem={outputsByTarget.get(item.id)}
-              onPreviewImage={setLightboxId}
-            />
-          );
-        }
-        if (item.kind === "codemode_event") {
-          return <EventCard key={item.id} item={item} onPreviewImage={setLightboxId} />;
-        }
         return (
           <details key={item.id} class="card">
             <summary class="card-head">
@@ -876,11 +1217,73 @@ export function Timeline({
           </details>
         );
       }),
-    [items, withdrawn, callsSet, outputsByTarget, turnIdxByItemId, queuedIds, callsById, nodeNameById, multiNode, locale, t, onWithdraw, onForkFromItem]
+    [prefixSegments, withdrawn, turnIdxByItemId, queuedIds, callsById, nodeNameById, multiNode, locale, t, onWithdraw, onForkFromItem]
   );
 
   const isRunning = session?.status === "running" || session?.status === "pausing";
   const showWorking = isRunning && (!draft || draft.items.length === 0) && !retryNotice;
+
+  const tailNodes: VNode[] = [];
+  const draftItems = draft?.items ?? [];
+  let firstNonStepIdx = draftItems.length;
+  for (let i = 0; i < draftItems.length; i += 1) {
+    const kind = draftItems[i].kind;
+    if (kind !== "reasoning" && kind !== "function_call") {
+      firstNonStepIdx = i;
+      break;
+    }
+  }
+  const draftLeadingSteps = firstNonStepIdx > 0 ? draftItems.slice(0, firstNonStepIdx) : [];
+  const draftAfter = firstNonStepIdx < draftItems.length ? draftItems.slice(firstNonStepIdx) : [];
+  const tailHistoryEntries = trailingProcessSegment?.entries ?? [];
+  const totalTailSteps = tailHistoryEntries.length + draftLeadingSteps.length;
+  const hasRunningTool = tailHistoryEntries.some(
+    (entry) => entry.kind === "function_call" && !entry.outputItem
+  );
+  const isTailLive =
+    draftAfter.length === 0 && (isRunning || hasRunningTool || draftLeadingSteps.length > 0);
+
+  if (totalTailSteps >= 2) {
+    const groupKey = trailingProcessSegment
+      ? `grp-${trailingProcessSegment.key}`
+      : `grp-d-${draft?.llm_call_id ?? "draft"}-${draftLeadingSteps[0].output_index}`;
+    tailNodes.push(
+      <ProcessGroup
+        key={groupKey}
+        entries={tailHistoryEntries}
+        draftSteps={draftLeadingSteps.length > 0 ? draftLeadingSteps : undefined}
+        isLive={isTailLive}
+        onPreviewImage={setLightboxId}
+      />
+    );
+  } else if (tailHistoryEntries.length === 1) {
+    tailNodes.push(renderProcessHistoryEntry(tailHistoryEntries[0], setLightboxId));
+  } else if (draftLeadingSteps.length === 1) {
+    const d = draftLeadingSteps[0];
+    tailNodes.push(
+      d.kind === "reasoning" ? (
+        <ReasoningBlock key={`d-${d.output_index}`} streaming text={d.reasoning} />
+      ) : (
+        <StreamingToolCard key={`d-${d.output_index}`} item={d} />
+      )
+    );
+  }
+
+  for (const d of draftAfter) {
+    if (d.kind === "reasoning") {
+      tailNodes.push(<ReasoningBlock key={`d-${d.output_index}`} streaming text={d.reasoning} />);
+    } else if (d.kind === "function_call") {
+      tailNodes.push(<StreamingToolCard key={`d-${d.output_index}`} item={d} />);
+    } else {
+      tailNodes.push(
+        <div key={`d-${d.output_index}`} class="msg-row msg-assistant streaming">
+          {d.text ? <Markdown text={d.text} /> : <span class="cursor" />}
+        </div>
+      );
+    }
+  }
+
+  const timelineNodes = tailNodes.length > 0 ? [...prefixNodes, ...tailNodes] : prefixNodes;
 
   return (
     <div class="timeline-wrap">
@@ -939,38 +1342,7 @@ export function Timeline({
             </div>
           )}
 
-          {historyNodes}
-
-          {draft?.items?.map((d) => {
-            if (d.kind === "reasoning") {
-              return <ReasoningBlock key={`d-${d.output_index}`} streaming text={d.reasoning} />;
-            }
-            if (d.kind === "function_call") {
-              return (
-                <div key={`d-${d.output_index}`} class="card tool-card streaming">
-                  <div class="card-head">
-                    <Icon n="terminal" s={13} />
-                    <span class="mono tool-name">{d.name || "tool"}</span>
-                    <span class="card-spacer" />
-                    <span class="pill pill-running">
-                      <span class="pulse-dot" />
-                      {t("streaming")}
-                    </span>
-                  </div>
-                  {d.arguments && (
-                    <div class="card-body">
-                      <pre class="code-box">{d.arguments}</pre>
-                    </div>
-                  )}
-                </div>
-              );
-            }
-            return (
-              <div key={`d-${d.output_index}`} class="msg-row msg-assistant streaming">
-                {d.text ? <Markdown text={d.text} /> : <span class="cursor" />}
-              </div>
-            );
-          })}
+          {timelineNodes}
 
           {showWorking && (
             <div class="thinking-row">
