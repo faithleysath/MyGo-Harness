@@ -40,15 +40,15 @@
 
 ## HTTP API 全景、三条路由面与内置 OpenAPI 文档
 
-整套系统共暴露 **47 条路径、64 个操作**，完整 OpenAPI `3.1.0` 契约包含 **106 个 Schema**（含开放式多态 `ItemPayload`、9 阶段调用遥测、双端 NAT/传输路径、`RuntimeSnapshot`、`SessionDiagnostics` 与任务实时内存/I/O 快照）与 **19 组复用错误响应（`#/components/responses`）**（单行压缩 JSON 约 **118.5 KiB / 121,358 字节**），在编译期嵌进 [src/openapi.json](../src/openapi.json)。会话对象携带 `runner_node_id`、`active_head` 与 `branches`（`BranchHead[]`）；`/history`、`/context` 与 `/events` 统一通过 `X-History-View` 与 `?view=` 校验视图连续性（失配即返 `409 Conflict`）。
+整套系统共暴露 **48 条路径、68 个操作**，完整 OpenAPI `3.1.0` 契约包含 **107 个 Schema**（含开放式多态 `ItemPayload`、9 阶段调用遥测、双端 NAT/传输路径、`RuntimeSnapshot`、`SessionDiagnostics`、`SessionWatchStatus` 与任务实时内存/I/O 快照）与 **19 组复用错误响应（`#/components/responses`）**（单行压缩 JSON 约 **122.2 KiB / 125,149 字节**），在编译期嵌进 [src/openapi.json](../src/openapi.json)。会话对象携带 `runner_node_id`、`active_head` 与 `branches`（`BranchHead[]`）；`/history`、`/context` 与 `/events` 统一通过 `X-History-View` 与 `?view=` 校验视图连续性（失配即返 `409 Conflict`）。
 
 | 模块 | 路由一览 | 核心职责 |
 | :--- | :--- | :--- |
 | **供应商、模型与目录**（14） | `GET/POST /providers`，`GET/PATCH/DELETE /providers/{id}`，`POST .../restore`，`GET .../remote-models`<br>`GET/POST /models`，`GET/PATCH/DELETE /models/{id}`，`POST .../restore`，`GET /catalog/presets` | 维护多上游地址/密钥（脱敏）、远端模型发现、`models.dev` 预设目录、模态/档位/价目表及软归档恢复 |
-| **会话与账本**（10） | `GET/POST /sessions`，`GET/PATCH/DELETE /sessions/{sid}`<br>`POST /sessions/{sid}/fork`，`DELETE /sessions/{sid}/branches/{head_id}`<br>`GET /sessions/{sid}/history`，`GET /sessions/{sid}/context`，`GET /sessions/{sid}/diagnostics` | 管理会话生命周期、免切换直接 Fork、剪除冲突分支、DAG 分支切换、带 `created_at`/`origin_node_id` 与 `view` 的流式分页，以及只读深度诊断（上下文构成、跨协议跳过推理、缓存失效点、Top-10 重条目、分支 LCA/ahead/behind 与同步向量） |
+| **会话与账本**（13） | `GET/POST /sessions`（支持 `?watched=true\|false`），`GET/PATCH/DELETE /sessions/{sid}`<br>`GET/PUT/DELETE /sessions/{sid}/watch`<br>`POST /sessions/{sid}/fork`，`DELETE /sessions/{sid}/branches/{head_id}`<br>`GET /sessions/{sid}/history`，`GET /sessions/{sid}/context`，`GET /sessions/{sid}/diagnostics` | 管理会话生命周期、显式开关本机持续同步监听、免切换直接 Fork、剪除冲突分支、DAG 分支切换（本地切 `active_head` 时即停旧分支后台 `codemode` 任务）、带 `created_at`/`origin_node_id` 与 `view` 的流式分页，以及只读深度诊断（上下文构成、跨协议跳过推理、缓存失效点、Top-10 重条目、分支 LCA/ahead/behind 与同步向量） |
 | **排队消息**（3） | `GET/POST /sessions/{sid}/messages`，`DELETE /sessions/{sid}/messages/{mid}` | 投信（`Idempotency-Key` 幂等）、查排队、撤回未进上下文输入 |
 | **运行、流与任务**（7） | `GET /events`，`GET /sessions/{sid}/events`<br>`PUT/DELETE /sessions/{sid}/run`<br>`GET .../tasks`，`GET/DELETE .../tasks/{tid}` | 点火（可传 `{ "node" }` 指定直连同伴，离线返 `503`、群内已占用返 `409`、完全断网本机直接跑）/软硬暂停（`?mode=soft\|hard`）、订阅实时 SSE、查活跃任务列表（默认轻量摘要，`?include_output=true` 附带实时尾部、QuickJS 内存采样、I/O 槽位与宿主机原语调用统计）及查停单个任务 |
-| **媒体附件**（2） | `POST /attachments`，`GET /attachments/{id}` | 上传不超过 50 MiB 多模态原文件（限流返 `429`）与跨节点分块流式下载 |
+| **媒体附件**（3） | `POST /attachments`，`GET/DELETE /attachments/{id}` | 上传不超过 50 MiB 多模态原文件（限流返 `429`）、跨节点分块流式下载，以及手动删除不再被存活分支或待处理输入引用的附件 |
 | **调用与计费**（3） | `GET /calls`（支持 `?ids=...` 最多 200 条批量查与 `since`/`until` 筛选），`GET /calls/summary`，`GET /calls/{id}` | 查询每轮上游调用明细与汇总：含 9 阶段耗时分解、TTFB/TTFT、TPS、上/下行体积与网速、流式抖动（ITL）、Prompt Cache 节省额、白名单上游头、重试历史与 `cost_nano_usd` |
 | **MCP 与 OAuth**（10） | `GET/POST /mcp/servers`，`GET/PATCH/DELETE /mcp/servers/{id}`，`POST .../test`<br>`GET/DELETE .../oauth`，`POST .../oauth/login`，`POST .../oauth/callback` | 注册传输与 `shared` 开关、并发 4 体检探测、启动/手动/撤销 OAuth 2.1 |
 | **集群与同步**（7） | `GET /cluster`，`PATCH /cluster/self`，`POST /cluster/invite`，`POST /cluster/join`<br>`POST /cluster/leave`，`DELETE /cluster/peers/{node_id}`，`POST /cluster/sync` | 查集群（含本机/对端双端 NAT、`iroh` 路径与指标、HLC 偏移、节点负载与同步统计）、改节点名片、经 `mygo/join/1` 准入加入、原地轮换密钥退群、删同伴与触发同步 |

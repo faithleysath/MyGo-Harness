@@ -37,13 +37,13 @@ MyGo Harness 把会话引擎拆得非常干净：**先把账目和排队分开�
 流水账 items（按发生顺序只增不删）        context_nodes (DAG)              active_context（投影喂模型）
   #1  user_message（老问题）        ───▶  ctx_1 (parent=NULL)     ───▶   pos 1 -> #1
   #2  assistant_message             ───▶  ctx_2 (parent=ctx_1)    ───▶   pos 2 -> #2
-  #3  function_call (A)                   （等整批工具返回后按调用序成对归档）
+  #3  function_call (A)                   （等整批工具返回后按调用序先存调用、再存结果）
   #4  function_call (B)
   #5  function_call_output (B先完)  ───┐
   #6  user_message（排队的插话）          （门外 pending_inputs 排队，本步不收）
   #7  user_message（误发）                （被 #8 撤回，移出 pending_inputs，永不进上下文）
   #8  withdrawal -> target_id=#7
-  #9  function_call_output (A后完)  ───┴─▶ ctx_3(#3)->ctx_4(#9)->ctx_5(#4)->ctx_6(#5)  ──▶ pos 3..6（先A后B）
+  #9  function_call_output (A后完)  ───┴─▶ ctx_3(#3)->ctx_4(#4)->ctx_5(#9)->ctx_6(#5)  ──▶ pos 3..6（先调用后结果）
                                                    ▲ active_head
 ```
 
@@ -55,18 +55,18 @@ MyGo Harness 把会话引擎拆得非常干净：**先把账目和排队分开�
 
 **在 MyGo Harness 里，“投信”和“点火”是两件事。** 会话停在 `idle` 或 `paused` 时，调 `POST /sessions/{sid}/messages` 只是把信投进门外信箱（`items` + `pending_inputs`）；必须再调一次 `PUT /sessions/{sid}/run` 才真正点火开工。
 
-多节点下怎么决定谁来跑、怎么防撞车？规则可以压成三句话（完整的路径向量 Gossip 与多跳互斥协议见 [第 8 篇](08-cluster-sync-and-execution.md)）：
+多节点下怎么决定谁来跑、怎么防撞车？规则可以压成三句话（完整的 1-hop 直连白板与门口探测协议见 [第 8 篇](08-cluster-sync-and-execution.md)）：
 - **纯单机或断网孤岛**：纯单机（`known_peer_count == 0` 且无在线邻居）走零锁零 RPC 快路径直接开跑；即便已经入群，只要此刻一台在线邻居也没有（成为孤岛），仍直接在本地验完分支与附件后自由开跑，等连上网再由上下文 DAG 自动保留并合流分支。
-- **连通图内防撞车**：开跑前可选传 `{ "node": "..." }` 指定直连在线节点执行；当存在在线同伴时，先由 [src/cluster/exec.rs](../src/cluster/exec.rs) 的 `acquire_connected_gate` 借助 `sync_session_best_effort` 从可达节点拉齐更新与缺失附件，再沿着连通图发最多 4 跳的 `CheckOccupancy` 核实占有情况（结合路径向量 Gossip 实时视图）与最新进度，配合 5 秒内存临时声明 `RunClaim` 按 `node_id` 决胜并发抢跑，确认空闲即可本地落盘点火。
+- **连通图内防撞车**：开跑前可选传 `{ "node": "..." }` 指定直连在线节点执行；当存在在线同伴时，先由 [src/cluster/exec.rs](../src/cluster/exec.rs) 的 `acquire_connected_gate` 借助 `sync_session_best_effort` 从可达同伴预拉更新，再在内存立一块 **10 秒**临时声明 `RunClaim`（进入提交态后由 RAII 守卫保活），并向所有直连在线同伴并发 1-hop `CheckOccupancy` 核实本地及白板远端占有（`presence.remote`）与最新进度，按 `node_id` 决胜并发抢跑，确认空闲即可本地落盘点火。
 - **控制转发与安全删会话**：会话被直连在线的远端 Runner 占着时，发信、撤回、改标题、暂停与查停任务自动单跳转发过去处理；`DELETE /sessions/{sid}` 复用同一套门禁 `acquire_delete_gate`，确认连通图里无人占用、无人领先后再写墓碑。
 
 一旦点火成功（本机进入 `running`），Worker 会一轮接一轮跑下去，直到活干完为止。每一趟的具体动作如下：
 
-1. **收信并开单**：Worker 通过 `write_for_run` 组提交事务把门外有效的排队消息接上 `active_head`，并在 `llm_calls` 经 [src/calls.rs](../src/calls.rs) 开出一张 `in_flight` 调用单，同时**钉死本轮的上下文终点与分支头 `input_head`**（若运行中途远端同步切走了分支，[src/cluster/sync.rs](../src/cluster/sync.rs) 里的 `abort_active_session_worker` 会立刻拦停旧 Worker）。
-2. **流式问模型**：拿着截至 `input_end_position` 的 `active_context` 和 2 个内置工具定义（`codemode` 与 `codemode_wait`），向 `{base_url}/responses` 发流式请求（`stream: true, store: false`）。
-3. **边读流边派工具**：响应 SSE 飞回来时，一边推实时打字机流，一边盯着完整输出项——一旦收齐 `function_call`，不等整段话说完、也不等别的工具完，立刻写入流水账并异步 `spawn` 出去跑。
-4. **无工具顺手合写优化**：如果这一轮没派任何工具，收到最后一条回答时若缓冲里已经躺着 `response.completed`，就把写回复、登记 `turn_settled`、结清 `llm_calls` 账单和切回 `idle`（或暂停）合并进同一次 SQLite 提交，白省一趟刷盘。
-5. **工具收尾归档**：模型流和本批所有工具都交卷后，记账员严格按发起调用时的顺序，把 `(function_call, function_call_output)` 成对追加进 `context_nodes` 与 `active_context`。
+1. **收信并开单**：Worker 通过 `write_for_run` 组提交事务把门外有效的排队消息接上 `active_head`，并在 `llm_calls` 经 [src/calls.rs](../src/calls.rs) 开出一张 `in_flight` 调用单，同时**钉死本轮的上下文终点与分支头 `input_head`**（若运行中途远端同步切走了分支，[src/cluster/sync.rs](../src/cluster/sync.rs) 里的 `abort_active_session_worker` 会立刻拦停旧 Worker，且保留在线 SSE 通道继续投递 `session.reset`）。
+2. **流式问模型**：拿着截至 `input_end_position` 的 `active_context` 和 2 个内置工具定义（`codemode` 与 `codemode_wait`），按供应商协议分别向 OpenAI Responses（`stream: true, store: false, include: ["reasoning.encrypted_content"], prompt_cache_key`）、OpenAI Chat 或 Anthropic Messages（静态 `system` + 末尾消息块滑动 `cache_control: {"type":"ephemeral"}`）发流式请求。
+3. **边读流边派工具**：响应 SSE 飞回来时，一边推实时打字机流，一边盯着完整输出项——一旦收齐 `codemode` 调用，不等整段话说完、也不等别的工具完，立刻写入流水账并异步 `spawn` 出去跑；若同回合并行出现 `codemode_wait`，则延后到本轮模型流把全部 `function_call` 落完库后再启动，避免它抢跑在同批 `codemode` 落库前误报“无活跃任务”。
+4. **无工具顺手合写优化**：如果这一轮没派任何工具，收到最后一条回答时若缓冲里已经躺着完成事件，就把写回复、登记 `turn_settled`、结清 `llm_calls` 账单和切回 `idle`（或暂停）合并进同一次 SQLite 提交，白省一趟刷盘。
+5. **工具收尾归档**：模型流和本批所有工具都交卷后，记账员严格按发起调用时的顺序，先追加全部 `function_call`、再按同样顺序追加对应 `function_call_output` 进 `context_nodes` 与 `active_context`。
 
 **从发出这一次模型请求，到这次响应流和这批工具全部归档，就叫一个 `step`。**
 
@@ -83,7 +83,7 @@ MyGo Harness 把会话引擎拆得非常干净：**先把账目和排队分开�
 
 如果拿“门外游标”和“是否欠模型布尔列”这类可以原地覆写的书签追踪断点，在并发投信与多节点乱序同步下极易互相覆盖漏账。MyGo Harness 直接从两张防覆盖集合底层推导出状态：
 
-1. **门外信箱 `pending_inputs`（与 `pending` 视图，[schema.sql](../schema.sql)）**：
+1. **门外信箱 `pending_inputs`（[schema.sql](../schema.sql)）**：
    - **它只管一件事**：此刻门外还躺着哪些既没撤回、没作废、也没进过 `context_nodes` 的有效输入（`user_message` 和 `notify = true` 的 `codemode_event`）。
    - **省掉它用单调游标会漏什么？** 离线时节点 A 10:01 写一封、B 10:02 写一封；B 的包先到并把游标推到 10:02，迟到的 A 消息（10:01）就会被游标跳过永远卡死在门外。改成事件驱动维护的物化集合后，乱序到达也绝不漏收。
 2. **只增回合结账集 `turn_settled`（[src/store.rs](../src/store.rs) `needs_model`）**：
@@ -100,7 +100,7 @@ MyGo Harness 把会话引擎拆得非常干净：**先把账目和排队分开�
 - **共享持久态（`sessions.status` + `last_error` + `status_ts`）**：只存 `'idle'` 或 `'paused'` 两个稳态，带 HLC 时间戳全群同步；
 - **仅本机叠加态（`sessions.local_status` + `local_error`）**：可为 `NULL`、`'running'`、`'pausing'` 或 `'paused'`，**永远不上网**。
 
-读取会话视图时 SQL 优先叠上本机状态：正常停稳写回共享 `idle`/`paused` 时把 `local_status` 清回 `NULL`，避免高频推进状态触发全群同步刷屏，也让崩溃未清的运行态止步于本机而不污染他机。非执行节点则把路径向量 Gossip 同步过来的内存占有表 `PresenceState` 实时叠到 `runner_node_id` 上。
+读取会话视图时 SQL 优先叠上本机状态：正常停稳写回共享 `idle`/`paused` 时把 `local_status` 清回 `NULL`，避免高频推进状态触发全群同步刷屏，也让崩溃未清的运行态止步于本机而不污染他机。非执行节点则把 1-hop `PresenceSync` 白板同步过来的内存占有表 `PresenceState` 实时叠到 `runner_node_id` 上。
 
 ```mermaid
 stateDiagram-v2
@@ -138,8 +138,8 @@ stateDiagram-v2
 
 ### 1. 自动重试（`src/agent.rs` + `src/model.rs`）
 
-- **瞬时错误（自动重试）**：30 秒建连/首响超时、`408`/`429`/`5xx`、流静默 60 秒（心跳注释可续命）、半路 EOF、只收到 `[DONE]` 却缺 `response.completed`。等本步已派工具跑完归档后，推送一条 `attempt.retry`，按 **`250ms` -> `500ms` -> `1000ms`** 退避重试 **最多 3 次**（退避期收到软暂停立刻停；中间只要成功一次计数清零；第 4 次仍败报 `"retry limit reached: ..."` 停进 `paused`）。
-- **致命错误（不重试）**：非 `408`/`429` 的 4xx、非 `text/event-stream`、单帧超 16 MiB、JSON 解析失败、或上游显式回 `response.failed`/`incomplete`/`error`，直接停进 `paused`。
+- **瞬时错误（自动重试）**：流式上传静默 **30 秒**超时、上传完成后等待首包响应头 **120 秒**超时、`408`/`429`/`5xx`（读前 8 KiB 非 2xx 响应体脱敏并解析 `Retry-After`/`retry-after-ms`，上限 60 秒）、流静默 60 秒（心跳注释可续命）、半路 EOF、缺完成事件，以及三协议 SSE 里的瞬时错误码（如 `server_error`、`rate_limit_exceeded`、`overloaded_error`、`api_error`、`timeout_error`、5xx/429）。等本步已派工具跑完归档后，推送一条 `attempt.retry`，按 **`1s` -> `2s` -> `4s` + 随机抖动**（若上游返回 `Retry-After` 则取较大值、上限 60 秒）退避重试 **最多 3 次**，并把脱敏后的真实原因记入 `llm_calls.error_summary`（退避期收到软暂停立刻停；中间只要成功一次计数清零；第 4 次仍败报 `"retry limit reached: ..."` 停进 `paused`）。
+- **致命错误（不重试）**：非 `408`/`429` 的 4xx（同样读前 8 KiB 错误正文脱敏后记入 `error_summary` 与 `sessions.last_error`）、非 `text/event-stream`、单帧超 16 MiB、JSON 解析失败、或上游回非瞬时错误 / `response.incomplete`，直接停进 `paused`。
 
 ### 2. 优雅退出（[src/agent.rs](../src/agent.rs) + [src/main.rs](../src/main.rs)）
 
@@ -147,10 +147,10 @@ stateDiagram-v2
 1. 先把记账员 `closing` 置为 `true`（拒接新点火返 `503`），停掉所有后台 `codemode` 任务，给全部活动会话发软暂停并等最多 **5 秒**收尾；
 2. 超时还没退完就把剩余任务和会话全部切硬暂停掐断再等 **5 秒**，最后关光 MCP 与 `iroh` QUIC 连接（外层 HTTP 还有 6 秒排空宽限，退出前另等 1 秒兜底）。
 
-### 3. 崩溃恢复与 Schema `v1` 守门（[src/store.rs](../src/store.rs)）
+### 3. 崩溃恢复与 Schema `v3` 守门（[src/store.rs](../src/store.rs)）
 
 硬暂停还来得及自己结账，`SIGKILL` 或断电则根本没给机会。进程重启打开 `Db::open` 时，只信 WAL 最后一笔已提交事务，在一个启动事务里做三件事：
-1. **验库与对齐单调水位**：核对 `PRAGMA user_version == 1`（版本不匹配直接报错拒绝启动）；接着对齐 `id::seed_from_db`、带 `MAX_HLC_WALL_MS` 守卫的 [`seed_hlc_from_db`](../src/cluster/ledger.rs) 和持久化在 `local_node.catalog_rev` 里的目录水位（[`next_catalog_rev`](../src/cluster/ledger.rs)），加载本机身份与已登记同伴数量。
+1. **验库与向前迁移、对齐单调水位**：核对 `PRAGMA user_version`（当前为 **`3`**；老版本 `v1`/`v2` 自动按序运行内嵌于 `src/store.rs` 的幂等向前迁移 `migrations/0002_call_observability.sql`、`migrations/0003_peer_revocations.sql`，未知版本直接拒启）；接着对齐 `id::seed_from_db`、带 `MAX_HLC_WALL_MS` 守卫的 [`seed_hlc_from_db`](../src/cluster/ledger.rs) 和持久化在 `local_node.catalog_rev` 里的目录水位（[`next_catalog_rev`](../src/cluster/ledger.rs)），加载本机身份与已登记同伴数量。
 2. **原地按来源恢复本机残局**：只按 `origin_node_id == local_node_id` 过滤，把本机仍挂着 `'in_flight'` 的 `llm_calls` 标成 `'interrupted'`（`"daemon restarted"`）；把停在 `local_status IN ('running', 'pausing')` 的会话收成持久 `'paused'` 并清掉叠加态；并就地跑一遍 `codemode::ledger::recover` 处理本机中断任务与作废提醒。绝不误伤群里别的机器还在跑的会话。
 3. **等人工重开才按 `input_head` 补工具残局**：重启时**绝不自动重跑未回结果的普通工具**（因为没落盘结果不等于没执行过副作用）。空缺先留着，等你下次手动点 `/run` 时，由 [`publish_tools`](../src/store.rs) 严格核对 `llm_calls.input_head` 分支归属后只补齐属于当前分支的未果调用（`"Execution interrupted; result unknown."`——绝不把另一条分叉上死掉的工具错拉过来），然后再查 `needs_model` 与 `pending_inputs` 决定接着跑还是回 `idle`。
 

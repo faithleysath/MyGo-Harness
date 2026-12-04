@@ -62,8 +62,8 @@ flowchart TB
 | 第 4 篇 | [Codemode 上篇：最小完备原语、独立车间与宿主能力](04-codemode-sandbox.md) | 怎么让模型写 JS 安全干重活，既不冻住主线程也不留孤儿进程 | JS 工人池与 QuickJS 隔离、`cluster`/`session`/`task` 冻结命名空间、Web 标准全局（`TextEncoder`/`TextDecoder`、`URL`/`URLSearchParams`、`atob`/`btoa`）、跨节点流句柄与背压、`fs`（字节切片与 `realpath`）/`http`（可选重定向）/`proc.exec`（进程笼与 1 MiB 首尾保留）、`node.mygo.request`、256 KiB 文本 / 52 MiB 媒体双预算与 `savepoint` 落盘 |
 | 第 5 篇 | [Codemode 下篇：前后台分流、原地等信、实时透视与租期恢复](05-codemode-lifecycle.md) | 脚本跑久了怎么办、没跑完怎么不轮询等信、怎么查进度和防死循环 | 两把外层工具与沙箱内 `task.*`、前后台双轨配额与前台应急预留、90 秒后台欠条、`codemode_event` 与 `wake`、门外双信箱分叉、`codemode_wait` 唤醒弦与 `trigger_code` 探针、`LiveState` 指纹去重、2 小时租期与 `invalidated_warnings`、3 秒等遗言 |
 | 第 6 篇 | [外部工具扩展：MCP 协议、双传输与 OAuth 2.1](06-mcp-and-oauth.md) | 脚本怎么连外部工具，怎么防泄密、防 SSRF、并发和跨节点刷新不丢令牌 | 按会话懒连接池、标准 `initialize` 握手与按通知能力缓存、Stdio 两槽预占、`BinaryData` 打包、结构化错误脱敏与未知结果语义、诊断体检、OAuth 2.1 全链路（含受 SSRF 保护的 RFC 7009 撤销）、`EpochLwwAction` 纪元时间戳、`shared` 开关与跨节点刷新协调 |
-| 第 7 篇 | [实时流、HTTP API、内置文档与 WebUI](07-realtime-api-and-webui.md) | 打字机实时流怎么不错不漏、前端怎么同步状态、接口怎么暴露 | 统一 `Hub` 单通道 SSE（容量 256）与取消安全 `lag_recovery`、`ALPN mygo/exec/1` 跨节点中继、40 路径 / 57 操作接口全景（含 `GET /calls?ids=...` 批量查）、三条路由面、Scalar 文档、编译期 ETag 内嵌 Preact WebUI（`appStore.ts` + 拆分页签 + 引用计数媒体缓存） |
-| 第 8 篇 | [私有集群：无冲突同步与 1-hop 直连协作](08-cluster-sync-and-execution.md) | 多台设备组群后，数据怎么自动合流不打架，直连网内怎么防撞车、断网孤岛又如何自由运行 | 单机按需绑定 QUIC、`mygo/join/1` 入群与 `leave` 退群、PEX 采样与地址变更监听、半格律 CRDT（HLC LWW + 因果向量 + `pruned_context_nodes` 确定性收敛 + 256 KiB 分块）、三档 21 张表、直接 Fork 与分支剪除、1-hop 直连白板占有、并发 `CheckOccupancy` 门口探测 |
+| 第 7 篇 | [实时流、HTTP API、内置文档与 WebUI](07-realtime-api-and-webui.md) | 打字机实时流怎么不错不漏、前端怎么同步状态、接口怎么暴露 | 统一 `Hub` 单通道 SSE（容量 256）与取消安全 `lag_recovery`、`ALPN mygo/exec/1` 跨节点中继、48 路径 / 68 操作接口全景（含 `GET /calls?ids=...` 批量查与 `/sessions/{sid}/watch`、`DELETE /attachments/{id}`）、三条路由面、Scalar 文档、编译期 ETag 内嵌 Preact WebUI（`appStore.ts` + 拆分页签 + 引用计数媒体缓存） |
+| 第 8 篇 | [私有集群：无冲突同步与 1-hop 直连协作](08-cluster-sync-and-execution.md) | 多台设备组群后，数据怎么自动合流不打架，直连网内怎么防撞车、断网孤岛又如何自由运行 | 单机按需绑定 QUIC、`mygo/join/1` 入群与 `leave` 退群、全群同步撤权（`cluster_peer_states`）、PEX 单事务采样与地址变更监听、半格律 CRDT（HLC LWW + 因果向量 + `pruned_context_nodes` 确定性收敛 + 256 KiB 分块）、三档 22 张表、直接 Fork 与分支剪除、1-hop 直连白板占有、并发 `CheckOccupancy` 门口探测 |
 | 第 9 篇 | [部署运维与瘦身发布](09-deployment-testing-and-tooling.md) | 怎么跨平台安装、自更新、托管服务与自动发版 | 启动握手管道、Token 保密、三平台 CLI 与 `mygo update`（`BLAKE3SUMS`）、Windows 一体化托盘启动器、`install.sh`、GitHub Actions 多平台 UPX/DMG 瘦身发布 |
 
 ---
@@ -81,7 +81,7 @@ flowchart TB
 | **半格律合并（HLC LWW + 因果向量）** | 所有跨节点同步合并满足交换律、结合律与幂等律——目录按 HLC 时间戳 `*_ts` 取新并借持久化 `catalog_rev` 游标增量拉取，正文与账单按 `(origin_node_id, origin_seq)` 因果向量补齐 | [第 8 篇](08-cluster-sync-and-execution.md) |
 | **Watch 懒同步与单调墓碑** | 会话列表全群同步，正文仅对记进 `watched_sessions` 的会话持续追更；删除写下只增不减的 `0 -> 1` `deleted` 墓碑防复活 | [第 8 篇](08-cluster-sync-and-execution.md) |
 | **控制面 / 执行面** | 集群里任意节点都可接 HTTP 控制与中继 SSE（控制面），真正跑大模型与后台脚本的节点通过 `mygo/exec/1` 独立承接（执行面） | [第 8 篇](08-cluster-sync-and-execution.md) |
-| **1-hop 直连占有与门口探测** | 全群节点完全对等：直连同伴间用 `PresenceSync` 交换占有白板，开跑/删会话向在线同伴并发 1-hop `CheckOccupancy` 验冲突与拉齐进度，配 5 秒短声明决胜；完全断网的孤岛直接开跑，重连后靠 DAG 自动保留双分支 | [第 8 篇](08-cluster-sync-and-execution.md) |
+| **1-hop 直连占有与门口探测** | 全群节点完全对等：直连同伴间用 `PresenceSync` 交换占有白板，开跑/删会话向在线同伴并发 1-hop `CheckOccupancy` 验冲突与拉齐进度，配 10 秒短声明决胜；完全断网的孤岛直接开跑，重连后靠 DAG 自动保留双分支 | [第 8 篇](08-cluster-sync-and-execution.md) |
 | **价格快照与 `cost_nano_usd`** | 开跑时把当前生效的时段阶梯价冻在 `llm_calls` 里，收尾用纯整数按十亿分之一美元精确结算 | [第 3 篇](03-catalog-media-and-billing.md) |
 | **受管命令（进程笼）** | `proc.exec` 和 MCP `stdio` 把子进程关进 Unix 进程组或 Windows `JobObject`，退出/超时时连根清场 | [第 4 篇](04-codemode-sandbox.md) |
 | **后台欠条与 `codemode_event`** | 超过 90 秒或显式后台运行的脚本先交回带 `codemode_call_item_id` 戳的收据，后续消息/提醒/完工信另起事件进队 | [第 5 篇](05-codemode-lifecycle.md) |

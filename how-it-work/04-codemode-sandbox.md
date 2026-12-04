@@ -26,7 +26,8 @@ MyGo Harness 死守一条**最小完备原语原则**：外层只递给模型 `c
 1. **负载均衡派工**：调度器从轮转起点出发，在没关闭的 JS 工人里挑当前手头在跑虚拟机数量（`active`）最少的那位（[src/codemode/vm.rs](../src/codemode/vm.rs)）。同一条线程上的多个车间靠 `LocalSet` 多路复用。
 2. **现开一间干净小车间**：每个任务现场新建一套干净的 QuickJS `AsyncRuntime` 和上下文——**内存封顶 96 MiB、调用栈封顶 256 KiB**。
 3. **挂紧箍咒与公平调度**：
-   - 虚拟机挂着一个**中断钩子**（`set_interrupt_handler`），每次检测到任务取消或进程退出就返回中断信号，哪怕脚本里写死了纯同步 `while (true) {}` 也能被立刻抢占停掉；
+   - 虚拟机挂着一个**中断钩子**（`set_interrupt_handler`），不仅在任务取消或进程退出时立即抢占，还对单次不归还事件循环的**连续同步 JS 执行设定 30 秒熔断上限（`SYNC_CPU_LIMIT_MS`）**，防止纯同步 `while (true) {}` 长时间冻死整条工人线程并倒吸新任务；
+   - **死锁即时检出与未捕获 Rejection 追踪**：因为沙箱内所有宿主唤醒源都挂在 `scope.jobs` 上，一旦微任务队列和 `scope.jobs` 同时为空而顶层 `Promise` 仍未结算（如 `await new Promise(() => {})`），驱动循环立刻返回明确死锁报错，绝不白占 90 秒转后台再白等 2 小时；同时注册了 QuickJS `set_host_promise_rejection_tracker`，脚本结束时仍未处理的浮动 Promise Rejection（如漏写 `await`）会自动追加 `warn: Unhandled promise rejection: ...` 到控制台输出；
    - 脚本被包进 `(async () => {code\n})()` 里执行（注意末尾特意加了一行换行 `\n`，防止用户代码最后一行写了个 `//` 行注释把后面的 `}})()` 吞掉），天然支持顶层 `await` 和 `return`；
    - 驱动循环每次最多连续跑 **64 个** QuickJS 微任务就主动 `yield_now()` 让出控制权，免得同一条 JS 线程上的一个忙碌微任务循环把邻近车间饿死；
    - 挂给 JS 对象的原生回调只抓 `Weak<Resolvers>` 弱引用，彻底打断 Rust `Rc` 和 QuickJS 垃圾回收器之间的循环引用内存泄漏；
@@ -49,7 +50,7 @@ MyGo Harness 死守一条**最小完备原语原则**：外层只递给模型 `c
 
 为了防单个失控脚本把宿主进程拖垮，车间门口站着两道流量闸门：
 - **单车间闸门（`HOST_CALLS`）**：一个虚拟机同时最多挂 **16 个**在途宿主调用（或打开的流句柄），并且刻意在**调用入口**和**读完 JS 参数之后**连检两次，堵死参数 `getter` 重入偷塞调用的漏洞。
-- **全进程闸门（`IO_SLOTS`）**：除可取消延时 `sleep` 和独立计量的 `session.emit`、`task.detach` 之外，所有异步宿主操作在进程级共享 **32 个**并发槽位。拿到的槽位许可（Permit）会跟着 `HostResult` 一直陪着直到 JS 线程真正唤醒 `Promise` 才释放——专门防止脚本发了一堆请求却卡住不读结果、把已完成的大响应体全憋在内存里。
+- **全进程闸门（`IO_SLOTS`）**：除可取消延时 `sleep`、纯内存管控原语（`task.list`、`task.status`、`task.kill`、`task.renew`、`cluster.nodes`）以及独立计量的 `session.emit`、`task.detach` 之外，所有异步宿主操作在进程级共享 **32 个**并发槽位——即使 32 槽被后台慢 I/O 占满，前台应急脚本依然能随时调用 `task.list` / `task.kill` 救火。拿到的槽位许可（Permit）会跟着 `HostResult` 一直陪着直到 JS 线程真正唤醒 `Promise` 才释放——专门防止脚本发了一堆请求却卡住不读结果、把已完成的大响应体全憋在内存里。
 - **参数与缓冲上限**：单次传进宿主的参数 JSON 信封上限 **256 KiB**；所有缓冲型文本或二进制输入/输出一律上限 **8 MiB**；文件系统与操作系统出错时，JS 异常对象上会自动贴好 POSIX 风格 `error.code`（如 `ENOENT`、`EACCES`、`EFBIG`、`EXDEV`、`ENOTSUP` 等）。
 
 ### 1. 统一流句柄与跨节点流适配器（`src/codemode/streams.rs`）
@@ -63,7 +64,7 @@ MyGo Harness 死守一条**最小完备原语原则**：外层只递给模型 `c
 ### 2. 文件系统 `node.fs.*`（`src/codemode/files.rs`）
 
 直接以目标节点服务进程权限操作该节点本地文件（相对路径以及裸 `~`、`~/`（Windows 含 `~\`，且自动折叠重复斜杠防止路径逃逸）统一解析到目标节点服务用户的 `HOME` 目录），即使跑在没装 Unix Shell 工具链的精简容器或 Windows 上也能照常工作：
-- `node.fs.read(path, 'utf8' | { encoding?, stream?, offset?, length? })`：支持三种形态——整块或按字节切片（`offset`、`length` 只用于缓冲模式，单次最多 **8 MiB**）读出 `Uint8Array`、传 `'utf8'`/`'utf-8'` 字符串简写或 `{ encoding: 'utf8' }` 直接拿解码后的字符串（与 `stream: true` 互斥），或传 `{ stream: true }` 拿到 **64 KiB** 块的异步字节流（流式读取不限 8 MiB 体积，与 `offset`/`length` 互斥）；
+- `node.fs.read(path, 'utf8' | { encoding?, stream?, offset?, length? })`：支持三种形态——整块或按字节切片（`offset`、`length` 只用于缓冲模式，单次最多 **8 MiB**；且不对 `st_size == 0` 的 Linux `/proc/*`、`/sys/*` 虚拟普通文件做空串短路，直接按上限读到 EOF）读出 `Uint8Array`、传 `'utf8'`/`'utf-8'` 字符串简写或 `{ encoding: 'utf8' }` 直接拿解码后的字符串（与 `stream: true` 互斥），或传 `{ stream: true }` 拿到 **64 KiB** 块的异步字节流（流式读取不限 8 MiB 体积，与 `offset`/`length` 互斥）；
 - `node.fs.write(path, textOrBytesOrStream, { append? })`：支持字符串、`Uint8Array` 或异步字节流（流式写入不限体积，可直接对接另一节点的读流），返回实际写入字节数；
 - `node.fs.readDir(path?)`（省略路径默认读 `'.'` 即 `HOME`）、`node.fs.stat(path, { followSymlinks? })`（返回 `{ type, size, mtimeMs }`，支持 1970 年前负时间戳）、`node.fs.realpath(path)`（规范化解析符号链接与相对/`~/` 路径，返回绝对规范路径）、`node.fs.mkdir(path, { recursive? })`、`node.fs.rename(from, to)`、`node.fs.remove(path, { recursive? })`（专门规范化路径去掉末尾 `/` 或 `/.`，保证删除指向目录的符号链接本身而不顺着删进目标目录）。
 
@@ -75,7 +76,7 @@ MyGo Harness 死守一条**最小完备原语原则**：外层只递给模型 `c
 ### 3. 网络请求 `node.http.request`（`src/codemode/io.rs`）
 
 - 底层用目标节点专用的 `reqwest::Client`（独立连接池，30 秒连接超时，**不自动重试、默认不跟重定向**），与模型流请求隔离，请求真实从目标节点所在网络发出。
-- 同时接受 `(url, opts?)` 简写与 `{ url, method, headers, body, timeoutMs, stream, followRedirects }` 单对象形式（`url` 可为字符串或 `URL` 实例，只允许 `http:` / `https:`）。通过与 `node.mygo.request` 共用的 `prepareRequest` 预处理请求体：除字符串、`Uint8Array` 与异步流外，传入普通 JS JSON 对象或数组会自动序列化为 JSON，并在未显式指定 `content-type` 时补上 `content-type: application/json`。
+- 同时接受 `(url, opts?)` 简写与 `{ url, method, headers, body, timeoutMs, stream, followRedirects }` 单对象形式（`url` 可为字符串或 `URL` 实例，只允许 `http:` / `https:`）。通过与 `node.mygo.request` 共用的 `prepareRequest` 预处理请求体：除字符串、`Uint8Array` 与异步流外，传入 `URLSearchParams` 会自动按 `toString()` 序列化并默认补 `content-type: application/x-www-form-urlencoded;charset=UTF-8`，传入普通 JS JSON 对象或数组则自动序列化为 JSON 并默认补 `content-type: application/json`。
 - **显式可选的重定向开关**：`followRedirects` 默认 `false`（防止静默跳转触发内网 SSRF 或带错凭据）。设为 `true` 时手工跟随最多 **10 跳** `301`/`302`/`303`/`307`/`308` HTTP(S) 重定向（不支持与流式上传请求体同时使用）；一旦**跨 origin 跳转立刻剥离 `authorization`、`proxy-authorization` 与 `cookie` 请求头**，遇到 `303` 或 `POST` 跳转 `301`/`302` 自动降成 `GET` 并清空请求体与 `content-type`/`content-length`。
 - 返回 `{ status, ok, headers, body, text(), json() }`：`ok` 遵循 Fetch 惯例（`200 <= status < 300`）；`headers` 为普通小写键值对象，同时在不可枚举原型上挂有大小写不敏感的 `headers.get(name)`（多值逗号拼接，且不污染 `Object.keys` / `for..in` / `JSON.stringify`）；缓冲模式下 `body` 是 `Uint8Array`（最多 8 MiB），并在响应对象本身提供同步 `res.text()` 和 `res.json()`；传 `stream: true` 则一拿到响应头就立刻返回，让脚本自己拿 `res.body` 边拉边解码或直接流式转存到任意节点的 `fs.write`。
 

@@ -59,7 +59,7 @@ Exa 返回的第一条就是 SQLite 官方发布说明，模型据此答出 2025
 
 | 维度 | `streamable-http`（[src/mcp/client.rs](../src/mcp/client.rs)） | `stdio`（[src/mcp/stdio.rs](../src/mcp/stdio.rs)） |
 | :--- | :--- | :--- |
-| **建连与环境隔离** | 独立 `reqwest` POST，不跟重定向、不自动重试 | `spawn_blocking` 启动子进程（未指定 `cwd` 时统一以目标节点服务用户的 **`HOME`** 为工作目录）；Windows **拒 `.cmd`/`.bat`**；先 `env_clear()` 只继承最少必要系统变量（如 `PATH`/`HOME` 等），`stderr` 直接接**空设备**防日志泄密和写满管道死锁 |
+| **建连与环境隔离** | 独立 `reqwest` POST，不跟重定向、不自动重试 | `spawn_blocking` 启动子进程（未指定 `cwd` 时统一以目标节点服务用户的 **`HOME`** 为工作目录）；Windows **拒 `.cmd`/`.bat`**；先 `env_clear()` 只继承最少必要系统变量（如 `PATH`/`HOME` 等）；`stderr` 由独立协程持续排空进 **8 KiB 有界环形缓冲**（防写满管道死锁并自动脱敏已配置的 `env` 密钥），握手失败或子进程异常退出时把尾部诊断日志带回报错 |
 | **协议握手协商** | 标准 **`initialize` + `notifications/initialized`** 握手，支持 `2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05` 四个版本，遇不兼容版本直接拒绝 | 同左：标准 **`initialize` + `notifications/initialized`** 握手并校验协议版本 |
 | **会话与协议头** | 跟踪服务端返回的 `Mcp-Session-Id`（遇 `404` 判会话过期立刻淘汰连接）与协商后的 `MCP-Protocol-Version`；退场发 HTTP `DELETE`（`Drop` 最多等 5 秒，`close` 等 1 秒） | 无 HTTP 头；通过 **Unix 进程组（`process_group(0)` + `waitid(NOWAIT)`）** 或复用 [src/codemode/windows.rs](../src/codemode/windows.rs) 的 **Windows `JobObject`（`spawn_stdio_in_job`，`CREATE_SUSPENDED` 挂起绑作业再恢复线程防孙子逃逸）** 关进笼子 |
 | **消息收发与背压** | 每个 `POST` 可回普通 `application/json` 或 **`text/event-stream` SSE**（16 MiB 线限额）；流里自动答复服务端 `ping`，收到 `list_changed` 通知刷新缓存纪元；不建单独 `GET` 监听流 | 换行分隔 JSON-RPC（16 MiB 单行上限）；单写协程配 **128 容量通道**。发请求前原子**预占 2 个槽位**：1 槽写请求、1 槽留给 **`PendingGuard`**——就算 stdin 被堵满，超时或取消时析构函数也能立刻把 `notifications/cancelled` 稳稳排在原请求后面发出去！ |

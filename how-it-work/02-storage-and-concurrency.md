@@ -13,7 +13,7 @@
 主进程启动后，干活的核心其实只有两条线：
 
 - **网络与调度线**：Tokio 单线程异步运行时（`Builder::new_current_thread()`），接 HTTP、推 SSE、连大模型、做异步 I/O。
-- **独占记账线**：一条名叫 `sqlite` 的专用操作系统线程，手里攥着**全进程唯一一条 SQLite 连接**打开当前工作目录的 `mygo.sqlite3`（Unix 下文件权限 `0600`）。外部所有读写都要排进一条容量 **64** 的 `mpsc` 通道（`Db`），由这一个人串行接单。开库时按 `PRAGMA user_version`（当前为 **`2`**）自动运行内嵌于 [src/store.rs](../src/store.rs) 的幂等向前迁移（如 [migrations/0002_call_observability.sql](../migrations/0002_call_observability.sql) 为 `llm_calls` 补齐耗时/流量遥测列与 `calls_by_started` 索引），老库升级免删库重建。
+- **独占记账线**：一条名叫 `sqlite` 的专用操作系统线程，手里攥着**全进程唯一一条 SQLite 连接**打开当前工作目录的 `mygo.sqlite3`（Unix 下文件权限 `0600`）。外部所有读写都要排进一条容量 **64** 的 `mpsc` 通道（`Db`），由这一个人串行接单。开库时按 `PRAGMA user_version`（当前为 **`3`**）自动运行内嵌于 [src/store.rs](../src/store.rs) 的幂等向前迁移（如 [migrations/0002_call_observability.sql](../migrations/0002_call_observability.sql) 为 `llm_calls` 补齐遥测列，[migrations/0003_peer_revocations.sql](../migrations/0003_peer_revocations.sql) 新增集群撤权表 `cluster_peer_states`），老库升级免删库重建。
 
 连接参数故意开了 `PRAGMA journal_mode=WAL`，却又锁死 `PRAGMA locking_mode=EXCLUSIVE`——压根**不搞多读单写连接池**。好处非常实在：
 1. **消灭并发读写锁撕裂**：查改库和内存状态表（`active`、`tasks`、`mcp`、`wake_sequences`）同在一条线程上按序完成，绝不会出现“库里写完了但内存还没记上”的窗口；

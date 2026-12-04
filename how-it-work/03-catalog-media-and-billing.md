@@ -37,7 +37,7 @@ MyGo Harness 用“目录四道铁门 + 附件分表实时展开 + 开跑冻快�
 | :--- | :--- | :--- |
 | **1. 跑过一次就锁死身份** | `PATCH /models/{id}`<br>（`Model::check_update`） | 只要 `llm_calls` 里已经记过哪怕一笔调用，该模型的 `provider_id` 和 `model_key` 就永久锁死不可改（返 `409`）。省掉它，改一下 `model_key` 就会把昨天跑旧模型的花费算到新模型头上。 |
 | **2. 缩减能力先扫所有相关会话** | `PATCH /models/{id}`<br>（`Model::check_update`） | 想从模型里删掉某个 `reasoning_effort` 或某项 `input_modality`？先扫描所有正在使用该模型的未删除会话：检查 `reasoning_effort` 是否正在使用；若缩减了 `input_modalities`（[src/catalog.rs](../src/catalog.rs)），则先确认该会话活跃分支历史已在本地完整收敛（`session_branch_complete`，不完整直接返 `409` 提示先同步再改模态），再跑 `media::check_session` 逐项验光全部已入账与门外媒体。 |
-| **3. 换会话模型先查历史媒体** | `PATCH /sessions/{sid}` | 每场会话必须绑定明确模型（`sessions.model_id NOT NULL`），切换时不允许传 `model_id: null`（直接返 `400`）。更换前会先调 `ensure_session_watched(sid)` 拉齐正文，再跑 `media::check_session` 仅凭 `attachments` 元数据里的 `mime_type` 验光全部现有媒体是否受新模型支持，无需预先下载远端附件原文件。 |
+| **3. 换会话模型与发信前协议级 MIME 验光** | `POST /sessions/{sid}/messages`<br>`PATCH /sessions/{sid}`<br>`PUT /sessions/{sid}/run` | 每场会话必须绑定明确模型（`sessions.model_id NOT NULL`），切换时不允许传 `model_id: null`（直接返 `400`）。入队、换模型/换供应商协议以及点火执行（严格在 `take_pending` 把排队消息并进只增 `active_context` 之前）都会按目标 `Protocol` 统一走 [src/media/parts.rs](../src/media/parts.rs) 的 `check_protocol_mime` 精确校对具体 MIME 类型（例如 Anthropic 仅放行 `jpeg`/`png`/`gif`/`webp`，OpenAI Chat 额外放行 `mp3`/`wav`，防止 `image/avif`、`audio/flac` 等不支持的格式落进 `active_context` 毒死整条分支）；换模型时仅凭 `attachments` 元数据验光，无需预先下载远端原文件。 |
 | **4. 归档供应商拒绝挂新模型** | `POST /models` / `PATCH /models/{id}` | 不能往已归档的供应商下面添新模型或把模型挪过去（返 `409`）。同时针对单个会话的 `Selection` 配置，没选模型时一律不准单填 `reasoning_effort`。 |
 
 ---
@@ -63,8 +63,9 @@ MyGo Harness 用“目录四道铁门 + 附件分表实时展开 + 开跑冻快�
 4. **精准验光与 `temp.checked_input` 增量前缀缓存**：
    - 点火开跑（`calls::begin`）与换模型时的 `media::check_session` / `media::check_call_input` 只检查真正进模型槽位的三处数据：① 已入 `active_context` 的消息/推理/图像生成结果；② 尚未归档的 `function_call_output`；③ 门外有效 `pending_inputs` 队列——绝不误查工具参数或普通日志字符串；
    - 为避免几千条消息的长对话每轮从头扫库，独占连接上建了连接级临时表 **`temp.checked_input`**（最多缓存 256 个会话，挂了 7 个 `active_context` / `items` / `attachments` 变更触发器，随事务/`savepoint` 同步回滚失效），记住已验过的 `active_context.position` 前缀，后续回合只增量检查新增行与门外队列。
-5. **本地引用追踪与孤儿附件定时回收（`item_attachments`、`reap_orphan_attachments`）**：
-   - `attachments` 记录上传或登记时间戳 `created_at`；所有消息写入路径统一经 `on_item_inserted` 维护本机专用引用索引表 **`item_attachments(session_id, item_id, attachment_id)`**，删会话时一并清掉该会话的引用行（Fork 出新会话时会共享原 `AttachmentId` 并为新会话登记引用行，零字节拷贝）；
+5. **本地引用追踪、手动删除与孤儿附件定时回收（`item_attachments`、`DELETE /attachments/{id}`、`reap_orphan_attachments`）**：
+   - `attachments` 记录上传或登记时间戳 `created_at`；所有消息写入路径统一经 `on_item_inserted` 维护本机专用引用索引表 **`item_attachments(session_id, item_id, attachment_id)`**，删会话时一并清掉该会话的引用行（Fork 出新会话时会共享原 `AttachmentId` 并为新会话登记引用行，零字节拷贝）；同时在启动前检测缺失附件时，`missing_session_context_attachments` 直接用 `item_attachments` 与 `attachments_missing` 局部索引做 SQL `JOIN`，彻底免去全量上下文 JSON 反序列化；
+   - 提供显式手动删除接口 **`DELETE /attachments/{id}`**：若附件已不再被任何未删会话的存活分支或 `pending_inputs` 引用（包括未发送的孤立附件、已撤回消息或仅存在于已剪枝分支上的大附件），可当场解绑并删除返回 `204`；仍被存活上下文或待处理输入引用则返回 `409 Conflict`；
    - 后台任务 [`media::reap_orphan_attachments`](../src/media.rs)（挂在 `app.workers`）每小时以低优先级分批（每批最多 `ATTACHMENT_GC_BATCH = 64` 条，每轮最多 16 批）扫描并清理超过 **24 小时宽限期（`ATTACHMENT_GC_GRACE_MS`）**且在 `item_attachments` 中已无任何引用的孤儿附件，兼顾上传至发送窗口期安全与长期磁盘空间有界。
 
 ---
