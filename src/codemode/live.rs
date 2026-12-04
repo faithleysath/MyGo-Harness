@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, VecDeque},
-    sync::Mutex,
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use chrono::{DateTime, Utc};
@@ -12,10 +12,22 @@ use tokio::{sync::Notify, time::Instant};
 pub(super) struct ByteRing<const LIMIT: usize> {
     bytes: VecDeque<u8>,
     dropped: u64,
+    preview: OnceLock<String>,
+}
+
+impl<const LIMIT: usize> Clone for ByteRing<LIMIT> {
+    fn clone(&self) -> Self {
+        Self {
+            bytes: self.bytes.clone(),
+            dropped: self.dropped,
+            preview: OnceLock::new(),
+        }
+    }
 }
 
 impl<const LIMIT: usize> ByteRing<LIMIT> {
     pub fn push(&mut self, chunk: &[u8]) {
+        self.preview.take();
         if chunk.len() >= LIMIT {
             let excess = chunk.len() - LIMIT;
             self.dropped = self
@@ -61,6 +73,7 @@ impl<const LIMIT: usize> ByteRing<LIMIT> {
     }
 
     pub fn take(&mut self) -> (u64, Vec<u8>) {
+        self.preview.take();
         let dropped = std::mem::take(&mut self.dropped);
         let bytes = self.bytes.drain(..).collect();
         (dropped, bytes)
@@ -74,17 +87,23 @@ impl<const LIMIT: usize> ByteRing<LIMIT> {
         self.bytes.into()
     }
 
-    pub fn text(&mut self) -> String {
-        let truncated = self.truncated();
-        let bytes = self.bytes.make_contiguous();
-        // A tail can start in the middle of a UTF-8 character. Keep raw pipe
-        // chunks together until this point, including characters split across reads.
-        let skip = if truncated {
-            leading_utf8_continuations(bytes)
-        } else {
-            0
-        };
-        String::from_utf8_lossy(&bytes[skip..]).into_owned()
+    pub fn text(&self) -> &str {
+        self.preview.get_or_init(|| {
+            let (a, b) = self.bytes.as_slices();
+            let joined;
+            let bytes = if b.is_empty() {
+                a
+            } else {
+                joined = [a, b].concat();
+                &joined
+            };
+            let skip = if self.truncated() {
+                leading_utf8_continuations(bytes)
+            } else {
+                0
+            };
+            String::from_utf8_lossy(&bytes[skip..]).into_owned()
+        })
     }
 }
 
@@ -156,12 +175,12 @@ pub(crate) struct HostCallCounts {
 #[derive(Default)]
 pub(crate) struct LiveState {
     console_epoch: u64,
-    console: ByteRing<{ 256 * 1024 }>,
+    console: Arc<ByteRing<{ 256 * 1024 }>>,
     has_line: bool,
-    commands: BTreeMap<u64, Command>,
+    commands: BTreeMap<u64, Arc<Command>>,
     next_command: u64,
     completed_commands: u64,
-    mcp_calls: BTreeMap<u64, McpCall>,
+    mcp_calls: BTreeMap<u64, Arc<McpCall>>,
     next_mcp_call: u64,
     pub(crate) js_memory: Option<JsMemorySnapshot>,
     pub(crate) io_slots_used: usize,
@@ -171,19 +190,20 @@ pub(crate) struct LiveState {
 impl LiveState {
     pub fn log(&mut self, line: Option<&[u8]>) {
         if let Some(line) = line {
+            let console = Arc::make_mut(&mut self.console);
             if self.has_line {
-                self.console.push(b"\n");
+                console.push(b"\n");
             }
-            self.console.push(line);
+            console.push(line);
             self.has_line = true;
         } else {
             self.console_epoch += u64::from(self.has_line);
-            self.console = ByteRing::default();
+            self.console = Arc::default();
             self.has_line = false;
         }
     }
 
-    pub fn console_output(&mut self, include_whitespace: bool) -> Option<String> {
+    pub fn console_output(&self, include_whitespace: bool) -> Option<String> {
         let text = self.console.text();
         if text.is_empty() || (!include_whitespace && text.trim().is_empty()) {
             return None;
@@ -191,7 +211,7 @@ impl LiveState {
         Some(if self.console.truncated() {
             format!("[console truncated to latest 256 KiB]\n{text}")
         } else {
-            text
+            text.to_owned()
         })
     }
 
@@ -222,7 +242,54 @@ impl LiveState {
         }
     }
 
-    pub fn snapshot(&mut self, info: &mut Value, include_output: bool) {
+    pub(super) fn snapshot(&self) -> LiveSnapshot {
+        LiveSnapshot {
+            console: self.console.clone(),
+            commands: self
+                .commands
+                .iter()
+                .map(|(id, c)| (*id, c.clone()))
+                .collect(),
+            mcp_calls: self
+                .mcp_calls
+                .iter()
+                .map(|(id, c)| (*id, c.clone()))
+                .collect(),
+            completed_commands: self.completed_commands,
+            io_slots_used: self.io_slots_used,
+            host_calls: self.host_calls,
+            js_memory: self.js_memory,
+        }
+    }
+
+    pub(crate) fn record_host_call(&mut self, op: &str, bytes: u64) {
+        if op.starts_with("fs.") {
+            self.host_calls.fs = self.host_calls.fs.saturating_add(1);
+        } else if op.starts_with("http.") {
+            self.host_calls.http = self.host_calls.http.saturating_add(1);
+        } else if op.starts_with("proc.") {
+            self.host_calls.proc = self.host_calls.proc.saturating_add(1);
+        } else if op.starts_with("mcp.") {
+            self.host_calls.mcp = self.host_calls.mcp.saturating_add(1);
+        } else if op.starts_with("mygo.") {
+            self.host_calls.mygo = self.host_calls.mygo.saturating_add(1);
+        }
+        self.host_calls.io_bytes = self.host_calls.io_bytes.saturating_add(bytes);
+    }
+}
+
+pub(super) struct LiveSnapshot {
+    console: Arc<ByteRing<{ 256 * 1024 }>>,
+    commands: Vec<(u64, Arc<Command>)>,
+    mcp_calls: Vec<(u64, Arc<McpCall>)>,
+    completed_commands: u64,
+    io_slots_used: usize,
+    host_calls: HostCallCounts,
+    js_memory: Option<JsMemorySnapshot>,
+}
+
+impl LiveSnapshot {
+    pub(super) fn write(&self, info: &mut Value, include_output: bool) {
         info["console"] = json!({
             "total_bytes": self.console.total(),
             "truncated": self.console.truncated(),
@@ -235,7 +302,7 @@ impl LiveState {
             "phase": call.phase, "elapsed_ms": call.started.elapsed().as_millis(),
         })).collect());
         info["completed_commands"] = json!(self.completed_commands);
-        info["running_commands"] = Value::Array(self.commands.iter_mut().map(|(id, c)| {
+        info["running_commands"] = Value::Array(self.commands.iter().map(|(id, c)| {
             let mut command = json!({
                 "id": id, "node": c.node, "program": c.program, "cwd": c.cwd,
                 "started_at": c.started_at.to_rfc3339(), "elapsed_ms": c.started.elapsed().as_millis(),
@@ -269,23 +336,9 @@ impl LiveState {
             });
         }
     }
-
-    pub(crate) fn record_host_call(&mut self, op: &str, bytes: u64) {
-        if op.starts_with("fs.") {
-            self.host_calls.fs = self.host_calls.fs.saturating_add(1);
-        } else if op.starts_with("http.") {
-            self.host_calls.http = self.host_calls.http.saturating_add(1);
-        } else if op.starts_with("proc.") {
-            self.host_calls.proc = self.host_calls.proc.saturating_add(1);
-        } else if op.starts_with("mcp.") {
-            self.host_calls.mcp = self.host_calls.mcp.saturating_add(1);
-        } else if op.starts_with("mygo.") {
-            self.host_calls.mygo = self.host_calls.mygo.saturating_add(1);
-        }
-        self.host_calls.io_bytes = self.host_calls.io_bytes.saturating_add(bytes);
-    }
 }
 
+#[derive(Clone)]
 struct McpCall {
     node: String,
     server: Option<String>,
@@ -327,17 +380,17 @@ impl<'a> McpGuard<'a> {
         let mut state = live.lock().unwrap();
         state.next_mcp_call += 1;
         let id = state.next_mcp_call;
-        state.mcp_calls.insert(id, call);
+        state.mcp_calls.insert(id, Arc::new(call));
         Self { live, id }
     }
 
     pub fn set_phase(&self, phase: impl Into<Cow<'static, str>>) {
         let mut state = self.live.lock().unwrap();
-        state
+        let call = state
             .mcp_calls
             .get_mut(&self.id)
-            .expect("registered MCP call")
-            .phase = phase.into();
+            .expect("registered MCP call");
+        Arc::make_mut(call).phase = phase.into();
     }
 }
 
@@ -347,14 +400,15 @@ impl Drop for McpGuard<'_> {
     }
 }
 
+#[derive(Clone)]
 struct Command {
     node: String,
     program: String,
     cwd: Option<String>,
     started: Instant,
     started_at: DateTime<Utc>,
-    stdout: ByteRing<{ 64 * 1024 }>,
-    stderr: ByteRing<{ 64 * 1024 }>,
+    stdout: Arc<ByteRing<{ 64 * 1024 }>>,
+    stderr: Arc<ByteRing<{ 64 * 1024 }>>,
 }
 
 pub(crate) enum Stream {
@@ -380,20 +434,20 @@ impl<'a> CommandGuard<'a> {
             cwd: cwd.map(str::to_owned),
             started: Instant::now(),
             started_at: Utc::now(),
-            stdout: ByteRing::default(),
-            stderr: ByteRing::default(),
+            stdout: Arc::default(),
+            stderr: Arc::default(),
         };
         let mut state = live.lock().unwrap();
         state.next_command += 1;
         let id = state.next_command;
-        state.commands.insert(id, command);
+        state.commands.insert(id, Arc::new(command));
         Self { live, id }
     }
 
     pub fn set_cwd(&self, cwd: String) {
         let mut live = self.live.lock().unwrap();
         if let Some(command) = live.commands.get_mut(&self.id) {
-            command.cwd = Some(cwd);
+            Arc::make_mut(command).cwd = Some(cwd);
         }
     }
 
@@ -404,10 +458,12 @@ impl<'a> CommandGuard<'a> {
     pub fn append_with_dropped(&self, stream: &Stream, dropped: u64, chunk: &[u8]) {
         let mut live = self.live.lock().unwrap();
         let command = live.commands.get_mut(&self.id).expect("registered command");
-        match stream {
-            Stream::Stdout => command.stdout.push_with_dropped(dropped, chunk),
-            Stream::Stderr => command.stderr.push_with_dropped(dropped, chunk),
-        }
+        let command = Arc::make_mut(command);
+        let ring = match stream {
+            Stream::Stdout => &mut command.stdout,
+            Stream::Stderr => &mut command.stderr,
+        };
+        Arc::make_mut(ring).push_with_dropped(dropped, chunk);
     }
 }
 

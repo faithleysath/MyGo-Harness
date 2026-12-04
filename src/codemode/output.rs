@@ -13,7 +13,6 @@ const PREVIEW_TAIL_BYTES: usize = 2 * 1024;
 const GLOBAL_BYTES: usize = 192 * MIB;
 static OUTPUT_BUDGET: Semaphore = Semaphore::const_new(GLOBAL_BYTES);
 
-#[derive(Clone)]
 pub enum Part {
     Text(String),
     Attachment {
@@ -24,12 +23,31 @@ pub enum Part {
         kind: String,
         mime: String,
         data: Vec<u8>,
+        hash: blake3::Hash,
     },
+}
+
+pub struct Parts<'a> {
+    parts: &'a [Part],
+    preview: Option<Part>,
+}
+
+impl Parts<'_> {
+    pub fn iter(&self) -> impl Iterator<Item = &Part> {
+        let mut replacement = self.preview.as_ref();
+        self.parts.iter().filter_map(move |part| {
+            if self.preview.is_some() && matches!(part, Part::Text(_)) {
+                replacement.take()
+            } else {
+                Some(part)
+            }
+        })
+    }
 }
 
 #[derive(Default)]
 pub struct Blocks {
-    pub parts: Vec<Part>,
+    parts: Vec<Part>,
     reserved: usize,
     text_bytes: usize,
 }
@@ -41,6 +59,10 @@ impl Drop for Blocks {
 }
 
 impl Blocks {
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+
     pub fn text_bytes(&self) -> usize {
         self.text_bytes
     }
@@ -90,54 +112,65 @@ impl Blocks {
         self.parts.push(Part::Text(text));
         Ok(())
     }
-    /// Clone parts with combined text truncated to head+tail if it exceeds `MAX_TEXT_BYTES`.
-    pub fn with_truncated_text(&self) -> Vec<Part> {
-        if self.text_bytes <= MAX_TEXT_BYTES {
-            return self.parts.clone();
+    pub fn view(&self) -> Parts<'_> {
+        Parts {
+            parts: &self.parts,
+            preview: None,
         }
-        self.clip_text(BG_HEAD_BYTES, BG_TAIL_RESERVE_BYTES, "text output truncated")
     }
-    /// Clone parts with combined text replaced by a 4 KiB head+tail preview.
-    pub fn with_preview_text(&self) -> Vec<Part> {
+
+    pub fn with_truncated_text(&self) -> Parts<'_> {
+        if self.text_bytes <= MAX_TEXT_BYTES {
+            return self.view();
+        }
+        self.clip_text(
+            BG_HEAD_BYTES,
+            BG_TAIL_RESERVE_BYTES,
+            "text output truncated",
+        )
+    }
+
+    pub fn with_preview_text(&self) -> Parts<'_> {
         self.clip_text(PREVIEW_HEAD_BYTES, PREVIEW_TAIL_BYTES, "output preview only")
     }
-    fn clip_text(&self, head_bytes: usize, tail_bytes: usize, label: &str) -> Vec<Part> {
-        let mut combined = String::with_capacity(self.text_bytes);
-        let mut out = Vec::with_capacity(self.parts.len());
-        let mut text_slot = None;
-        for part in &self.parts {
-            match part {
-                Part::Text(t) => {
-                    if text_slot.is_none() {
-                        text_slot = Some(out.len());
-                        out.push(Part::Text(String::new()));
-                    } else {
-                        combined.push('\n');
+
+    fn clip_text(&self, head_bytes: usize, tail_bytes: usize, label: &str) -> Parts<'_> {
+        use std::fmt::Write;
+        let texts = self.parts.iter().filter_map(|p| match p {
+            Part::Text(text) => Some(text.as_str()),
+            _ => None,
+        });
+        let count = texts.clone().count();
+        if count == 0 {
+            return self.view();
+        }
+        let total = self.text_bytes + count - 1;
+        let tail_start = total.saturating_sub(tail_bytes);
+        let mut preview = String::with_capacity(total.min(head_bytes + tail_bytes + 96));
+        let mut reached_tail = false;
+        let mut at = 0;
+        for (i, text) in texts.enumerate() {
+            for piece in [if i == 0 { "" } else { "\n" }, text] {
+                let end = piece.floor_char_boundary(head_bytes.saturating_sub(at));
+                preview.push_str(&piece[..end]);
+                let start = piece
+                    .ceil_char_boundary(tail_start.saturating_sub(at))
+                    .max(end);
+                if !reached_tail && (start < piece.len() || at + piece.len() == total) {
+                    reached_tail = true;
+                    let omitted = at + start - preview.len();
+                    if omitted > 0 {
+                        write!(preview, "\n... [{label}: omitted {omitted} bytes of {total} total] ...\n").unwrap();
                     }
-                    combined.push_str(t);
                 }
-                other => out.push(other.clone()),
+                preview.push_str(&piece[start..]);
+                at += piece.len();
             }
         }
-        if let Some(slot) = text_slot {
-            let total = combined.len();
-            let head_end = combined.floor_char_boundary(head_bytes);
-            let tail_start = combined
-                .ceil_char_boundary(total.saturating_sub(tail_bytes))
-                .max(head_end);
-            let omitted = tail_start - head_end;
-            let truncated = if omitted > 0 {
-                format!(
-                    "{}\n... [{label}: omitted {omitted} bytes of {total} total] ...\n{}",
-                    &combined[..head_end],
-                    &combined[tail_start..]
-                )
-            } else {
-                combined
-            };
-            out[slot] = Part::Text(truncated);
+        Parts {
+            parts: &self.parts,
+            preview: Some(Part::Text(preview)),
         }
-        out
     }
     pub fn push_attachment(&mut self, kind: String, id: AttachmentId) -> Result<(), String> {
         if !matches!(kind.as_str(), "image" | "audio" | "video") {
@@ -160,10 +193,13 @@ impl Blocks {
             );
         }
         self.reserve(bytes.len() + kind.len() + mime.len())?;
+        let data = bytes.to_vec();
+        let hash = blake3::hash(&data);
         self.parts.push(Part::Bytes {
             kind,
             mime,
-            data: bytes.to_vec(),
+            data,
+            hash,
         });
         Ok(())
     }

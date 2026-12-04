@@ -87,7 +87,7 @@ pub(crate) async fn execute_local(
                 }
                 Ok(Reply {
                     value: Value::Null,
-                    data: Some(read_buffered(file, offset, length, &cancel)?),
+                    data: Some(read_buffered(file, offset, length, &cancel)?.into()),
                 })
             })
             .await
@@ -512,31 +512,39 @@ fn read_buffered(
     if start > 0 {
         file.seek(SeekFrom::Start(start))?;
     }
-    let mut data = Vec::with_capacity((available.min(limit as u64)) as usize);
-    let mut chunk = [0; CHUNK];
-    loop {
+    let mut data = vec![0; available.min(limit as u64) as usize];
+    let mut used = 0;
+    while length.is_none() || used < limit {
         check_cancel(cancel)?;
-        let to_read = if length.is_some() {
-            let left = limit - data.len();
-            if left == 0 {
-                return Ok(data);
-            }
-            chunk.len().min(left)
+        // Probe EOF at the reported size before growing the final buffer. Some
+        // virtual files report zero, and an ordinary file can grow or shrink.
+        let mut probe = [0];
+        let end = data.len().min(used + CHUNK);
+        let dest = if used == end {
+            &mut probe[..]
         } else {
-            chunk.len()
+            &mut data[used..end]
         };
-        let n = match file.read(&mut chunk[..to_read]) {
+        let n = match file.read(dest) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             n => n?,
         };
         if n == 0 {
-            return Ok(data);
+            break;
         }
-        if n > limit - data.len() {
-            return Err(too_large());
+        if used == end {
+            if used == limit {
+                return Err(too_large());
+            }
+            let new_len = limit.min(CHUNK.max(used * 2));
+            data.reserve_exact(new_len - used);
+            data.resize(new_len, 0);
+            data[used] = probe[0];
         }
-        data.extend_from_slice(&chunk[..n]);
+        used += n;
     }
+    data.truncate(used);
+    Ok(data)
 }
 
 #[cfg(windows)]

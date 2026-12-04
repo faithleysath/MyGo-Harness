@@ -4,6 +4,7 @@ use base64::prelude::{BASE64_STANDARD, Engine as _};
 use rquickjs::{
     Array, AsyncContext, AsyncRuntime, Ctx, Error, Exception, Function, Object, Persistent,
     Promise, Result as JsResult, String as JsString, TypedArray, Value, context::EvalOptions,
+    object::Property, qjs,
 };
 use std::{
     borrow::Cow,
@@ -13,7 +14,7 @@ use std::{
     io,
     rc::{Rc, Weak},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::Poll,
@@ -61,6 +62,94 @@ impl Drop for SyncTurnGuard<'_> {
 
 pub(crate) fn io_slots_stats() -> (usize, usize) {
     (32usize.saturating_sub(IO_SLOTS.available_permits()), 32)
+}
+
+struct Scripts {
+    decoder: Box<[u8]>,
+    webapi: Box<[u8]>,
+    bootstrap: Box<[u8]>,
+}
+
+impl Scripts {
+    fn get() -> io::Result<&'static Self> {
+        static CACHE: OnceLock<Result<Scripts, String>> = OnceLock::new();
+        CACHE
+            .get_or_init(|| {
+                let rt = rquickjs::Runtime::new().map_err(|e| e.to_string())?;
+                let context = rquickjs::Context::full(&rt).map_err(|e| e.to_string())?;
+                context.with(|ctx| {
+                    let compile =
+                        |source: &str| compile_factory(&ctx, source).map_err(|e| describe(&ctx, e));
+                    Ok(Self {
+                        decoder: compile(include_str!(concat!(env!("OUT_DIR"), "/decoder.js")))?,
+                        webapi: compile(include_str!(concat!(env!("OUT_DIR"), "/webapi.js")))?,
+                        bootstrap: compile(include_str!(concat!(
+                            env!("OUT_DIR"),
+                            "/bootstrap.js"
+                        )))?,
+                    })
+                })
+            })
+            .as_ref()
+            .map_err(|e| io::Error::other(e.as_str()))
+    }
+}
+
+fn compile_factory(ctx: &Ctx<'_>, source: &str) -> JsResult<Box<[u8]>> {
+    let source = std::ffi::CString::new(source)?;
+    let flags =
+        qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_STRICT | qjs::JS_EVAL_FLAG_COMPILE_ONLY;
+    // SAFETY: Eval requires a NUL terminator. The compiled value is owned by this
+    // context. JS_WriteObject borrows it and returns a separately owned buffer.
+    unsafe {
+        let raw = ctx.as_raw().as_ptr();
+        let compiled = qjs::JS_Eval(
+            raw,
+            source.as_ptr(),
+            source.as_bytes().len() as _,
+            c"eval_script".as_ptr(),
+            flags as _,
+        );
+        if qjs::JS_IsException(compiled) {
+            return Err(Error::Exception);
+        }
+        let compiled = Value::from_raw(ctx.clone(), compiled);
+        let mut len = 0;
+        let bytes = qjs::JS_WriteObject(
+            raw,
+            &mut len,
+            compiled.as_raw(),
+            qjs::JS_WRITE_OBJ_BYTECODE as _,
+        );
+        if bytes.is_null() {
+            return Err(Error::Exception);
+        }
+        let saved = Box::from(std::slice::from_raw_parts(bytes, len as usize));
+        qjs::js_free(raw, bytes.cast());
+        Ok(saved)
+    }
+}
+
+fn load_factory<'js>(ctx: &Ctx<'js>, bytes: &'static [u8]) -> JsResult<Function<'js>> {
+    // SAFETY: the only callers pass immutable bytecode compiled in this process.
+    // EvalFunction consumes the ReadObject reference even when execution throws.
+    unsafe {
+        let raw = ctx.as_raw().as_ptr();
+        let compiled = qjs::JS_ReadObject(
+            raw,
+            bytes.as_ptr(),
+            bytes.len() as _,
+            qjs::JS_READ_OBJ_BYTECODE as _,
+        );
+        if qjs::JS_IsException(compiled) {
+            return Err(Error::Exception);
+        }
+        let value = qjs::JS_EvalFunction(raw, compiled);
+        if qjs::JS_IsException(value) {
+            return Err(Error::Exception);
+        }
+        Function::from_value(Value::from_raw(ctx.clone(), value))
+    }
 }
 
 struct Worker {
@@ -144,10 +233,11 @@ impl Drop for Pool {
 type HostResult = (Result<Reply, HostError>, Option<SemaphorePermit<'static>>);
 type Completed = Result<(Id, HostResult), JoinError>;
 type Callback = Persistent<Function<'static>>;
-type Resolvers = RefCell<HashMap<Id, (Callback, Callback)>>;
+type Resolvers = RefCell<HashMap<Id, (Callback, Callback, Option<Callback>)>>;
 type UnhandledRejections = Rc<RefCell<Vec<(Persistent<Value<'static>>, String)>>>;
 
 struct Scope {
+    scripts: &'static Scripts,
     host: Host,
     cancel: CancellationToken,
     stop: CancellationToken,
@@ -179,6 +269,7 @@ impl Scope {
         ctx: &Ctx<'js>,
         resolvers: &Weak<Resolvers>,
         permit: Option<SemaphorePermit<'static>>,
+        text_delivery: Option<Function<'js>>,
         future: impl Future<Output = Result<Reply, HostError>> + Send + 'static,
     ) -> JsResult<Promise<'js>> {
         // Reading JavaScript arguments may have reentered another host binding.
@@ -193,14 +284,29 @@ impl Scope {
             .spawn_on(async move { (future.await, permit) }, &self.host.executor);
         resolvers.borrow_mut().insert(
             task.id(),
-            (Persistent::save(ctx, yes), Persistent::save(ctx, no)),
+            (
+                Persistent::save(ctx, yes),
+                Persistent::save(ctx, no),
+                text_delivery.map(|f| Persistent::save(ctx, f)),
+            ),
         );
         Ok(promise)
     }
 }
 
 async fn run(job: Job, stop: CancellationToken) {
+    let scripts = match Scripts::get() {
+        Ok(scripts) => scripts,
+        Err(err) => {
+            let _ = job.done.send(Outcome {
+                error: Some(err.to_string()),
+                output: Blocks::default(),
+            });
+            return;
+        }
+    };
     let scope = Rc::new(Scope {
+        scripts,
         host: job.host,
         cancel: job.cancel,
         stop,
@@ -509,12 +615,12 @@ fn settle<'js>(ctx: &Ctx<'js>, resolvers: &Resolvers, done: Completed) -> JsResu
         Ok(done) => done,
         Err(e) => (e.id(), (Err(format!("host task failed: {e}").into()), None)),
     };
-    let (yes, no) = resolvers
+    let (yes, no, text_delivery) = resolvers
         .borrow_mut()
         .remove(&id)
         .ok_or_else(|| Exception::throw_message(ctx, "unknown host completion"))?;
     let value = match reply {
-        Ok(reply) => reply_value(ctx, reply),
+        Ok(reply) => reply_value(ctx, reply, text_delivery),
         Err(e) => {
             let error = Exception::from_message(ctx.clone(), e.message())?;
             if let Some(code) = e.code() {
@@ -532,8 +638,57 @@ fn settle<'js>(ctx: &Ctx<'js>, resolvers: &Resolvers, done: Completed) -> JsResu
     }
 }
 
-fn reply_value<'js>(ctx: &Ctx<'js>, reply: Reply) -> JsResult<Value<'js>> {
-    let value = ctx.json_parse(reply.value.to_string())?;
+fn json_value<'js>(ctx: &Ctx<'js>, json: &serde_json::Value, depth: u8) -> JsResult<Value<'js>> {
+    use serde_json::Value as Json;
+    Ok(match json {
+        Json::Null => Value::new_null(ctx.clone()),
+        Json::Bool(b) => Value::new_bool(ctx.clone(), *b),
+        Json::String(s) => JsString::from_str(ctx.clone(), s)?.into_value(),
+        Json::Number(n) if n.is_f64() => Value::new_float(ctx.clone(), n.as_f64().unwrap()),
+        Json::Number(n) if let Some(i) = n.as_i64().and_then(|i| i32::try_from(i).ok()) => {
+            Value::new_int(ctx.clone(), i)
+        }
+        Json::Object(map) if depth < 2 && map.len() <= 16 => {
+            let obj = Object::new(ctx.clone())?;
+            for (key, value) in map {
+                own_property(&obj, key, json_value(ctx, value, depth + 1)?)?;
+            }
+            obj.into_value()
+        }
+        _ => ctx.json_parse(json.to_string())?,
+    })
+}
+
+fn reply_value<'js>(
+    ctx: &Ctx<'js>,
+    reply: Reply,
+    text_delivery: Option<Callback>,
+) -> JsResult<Value<'js>> {
+    if let Some(check) = text_delivery
+        && reply.value.is_null()
+        && let Some(data) = &reply.data
+        && data.len() <= IO_BYTES
+        && check.restore(ctx)?.call::<_, bool>(())?
+    {
+        // Charge the same transient view and backing store as a binary reply.
+        // The bytes stay on the host: only the decoded string is delivered.
+        let mut len = Value::new_int(ctx.clone(), data.len() as i32).as_raw();
+        // SAFETY: one immediate integer argument creates a VM-allocated Uint8Array.
+        let _charge = unsafe {
+            let v = qjs::JS_NewTypedArray(
+                ctx.as_raw().as_ptr(),
+                1,
+                &mut len,
+                qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8,
+            );
+            if qjs::JS_IsException(v) {
+                return Err(Error::Exception);
+            }
+            Value::from_raw(ctx.clone(), v)
+        };
+        return Ok(JsString::from_str(ctx.clone(), &String::from_utf8_lossy(data))?.into_value());
+    }
+    let value = json_value(ctx, &reply.value, 0)?;
     let Some(data) = reply.data else {
         return Ok(value);
     };
@@ -552,7 +707,11 @@ fn install<'js>(ctx: &Ctx<'js>, scope: &Rc<Scope>, resolvers: &Rc<Resolvers>) ->
         let resolvers = Rc::downgrade(resolvers);
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, op: String, meta: JsString<'js>, data: Value<'js>| {
+            move |ctx: Ctx<'js>,
+                  op: String,
+                  meta: JsString<'js>,
+                  data: Value<'js>,
+                  text_delivery: Option<Function<'js>>| {
                 scope.admit(&ctx)?;
                 let permit = if exempt_from_io_slots(&op) {
                     None
@@ -574,8 +733,7 @@ fn install<'js>(ctx: &Ctx<'js>, scope: &Rc<Scope>, resolvers: &Rc<Resolvers>) ->
                 let data = input_bytes(&ctx, data)?;
                 let in_bytes = data.as_ref().map_or(0u64, |b| b.len() as u64);
                 let host = scope.host.clone();
-                let op_name = op.clone();
-                scope.dispatch(&ctx, &resolvers, permit, async move {
+                scope.dispatch(&ctx, &resolvers, permit, text_delivery, async move {
                     struct IoSlotGuard {
                         live: Arc<std::sync::Mutex<super::live::LiveState>>,
                         counted: bool,
@@ -593,7 +751,7 @@ fn install<'js>(ctx: &Ctx<'js>, scope: &Rc<Scope>, resolvers: &Rc<Resolvers>) ->
                         if counts_io_slot {
                             live.io_slots_used = live.io_slots_used.saturating_add(1);
                         }
-                        live.record_host_call(&op_name, in_bytes);
+                        live.record_host_call(&op, in_bytes);
                     }
                     let _guard = IoSlotGuard {
                         live: host.live.clone(),
@@ -619,7 +777,7 @@ fn install<'js>(ctx: &Ctx<'js>, scope: &Rc<Scope>, resolvers: &Rc<Resolvers>) ->
             scope.admit(&ctx)?;
             let blocks = blocks(&ctx, value, false)?;
             let host = scope.host.clone();
-            scope.dispatch(&ctx, &resolvers, None, async move {
+            scope.dispatch(&ctx, &resolvers, None, None, async move {
                 let id = host.emit(blocks).await?;
                 Ok(Reply {
                     value: serde_json::json!({"event_id":id}),
@@ -639,7 +797,7 @@ fn install<'js>(ctx: &Ctx<'js>, scope: &Rc<Scope>, resolvers: &Rc<Resolvers>) ->
                 blocks(&ctx, value, true)?
             };
             let host = scope.host.clone();
-            scope.dispatch(&ctx, &resolvers, None, async move {
+            scope.dispatch(&ctx, &resolvers, None, None, async move {
                 let value = host.detach(blocks).await?;
                 Ok(Reply { value, data: None })
             })
@@ -699,11 +857,14 @@ fn install<'js>(ctx: &Ctx<'js>, scope: &Rc<Scope>, resolvers: &Rc<Resolvers>) ->
         wtf8_to_utf8(&mut owned);
         TypedArray::<u8>::new_copy(ctx, &owned)
     })?;
-    let decoder: Function = ctx.eval(include_str!(concat!(env!("OUT_DIR"), "/decoder.js")))?;
-    decoder.call::<_, ()>((decode.clone(), encode))?;
-    install_web_apis(ctx)?;
+    load_factory(ctx, &scope.scripts.decoder)?.call::<_, ()>((
+        decode.clone(),
+        encode,
+        Function::new(ctx.clone(), encode_into)?,
+    ))?;
+    install_web_apis(ctx, &scope.scripts.webapi)?;
     let task_id = (!scope.host.trigger).then(|| scope.host.origin.task_id());
-    let init: Function = ctx.eval(include_str!(concat!(env!("OUT_DIR"), "/bootstrap.js")))?;
+    let init = load_factory(ctx, &scope.scripts.bootstrap)?;
     let bridge = Object::new(ctx.clone())?;
     bridge.set("io", io)?;
     bridge.set("emit", emit)?;
@@ -714,6 +875,93 @@ fn install<'js>(ctx: &Ctx<'js>, scope: &Rc<Scope>, resolvers: &Rc<Resolvers>) ->
     bridge.set("sessionId", scope.host.sid.as_str())?;
     bridge.set("taskId", task_id)?;
     init.call((bridge,))
+}
+
+fn own_property<'js>(
+    obj: &Object<'js>,
+    key: &str,
+    value: impl rquickjs::IntoJs<'js>,
+) -> JsResult<()> {
+    obj.prop(
+        key,
+        Property::from(value).writable().enumerable().configurable(),
+    )
+}
+
+fn encode_into<'js>(
+    ctx: Ctx<'js>,
+    text: JsString<'js>,
+    dest: TypedArray<'js, u8>,
+    expected: f64,
+) -> JsResult<Value<'js>> {
+    // Use the interpreter's indexed stores for shared or immutable backing stores.
+    // SAFETY: the view owns the returned buffer; both stay live for the class checks.
+    let writable = unsafe {
+        let raw = qjs::JS_GetTypedArrayBuffer(
+            ctx.as_raw().as_ptr(),
+            dest.as_value().as_raw(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        if qjs::JS_IsException(raw) {
+            return Err(Error::Exception);
+        }
+        let buf = Value::from_raw(ctx.clone(), raw);
+        qjs::JS_IsArrayBuffer(buf.as_raw()) && qjs::JS_IsImmutableArrayBuffer(buf.as_raw()) == 0
+    };
+    if !writable {
+        return Ok(Value::new_undefined(ctx));
+    }
+    // The JS caller bounds the source in UTF-16 units before native conversion.
+    let Ok(raw) = text.to_cstring() else {
+        // A wide string can need temporary WTF-8 storage near the heap limit.
+        // The original code-unit loop still works without this allocation.
+        ctx.catch();
+        return Ok(Value::new_undefined(ctx));
+    };
+    let bytes = string_bytes(&raw);
+    let Some(mut ptr) = dest.as_raw() else {
+        return Ok(Value::new_undefined(ctx));
+    };
+    if ptr.len() as f64 != expected {
+        return Ok(Value::new_undefined(ctx));
+    }
+    // SAFETY: this is the checked, offset-adjusted Uint8Array view. No JS calls
+    // or engine allocations occur while the exclusive byte slice is live.
+    let out = unsafe { ptr.as_mut() };
+    let n = bytes.len().min(out.len());
+    let (mut read, mut written) = (0, 0);
+    if bytes[..n].is_ascii() {
+        out[..n].copy_from_slice(&bytes[..n]);
+        (read, written) = (n, n);
+    } else {
+        while written < n {
+            let b = bytes[written];
+            let width = match b {
+                0..=0x7f => 1,
+                0xc0..=0xdf => 2,
+                0xe0..=0xef => 3,
+                _ => 4,
+            };
+            let end = written + width;
+            if end > n {
+                break;
+            }
+            let src = if b == 0xed && bytes[written + 1] >= 0xa0 {
+                "�".as_bytes()
+            } else {
+                &bytes[written..end]
+            };
+            out[written..end].copy_from_slice(src);
+            read += if width == 4 { 2 } else { 1 };
+            written = end;
+        }
+    }
+    let result = Object::new(ctx)?;
+    own_property(&result, "read", read)?;
+    own_property(&result, "written", written)?;
+    Ok(result.into_value())
 }
 
 fn url_state_value<'js>(ctx: &Ctx<'js>, u: &reqwest::Url) -> JsResult<Value<'js>> {
@@ -766,7 +1014,7 @@ fn split_host_port(value: &str) -> (&str, Option<&str>) {
     (value, None)
 }
 
-fn install_web_apis<'js>(ctx: &Ctx<'js>) -> JsResult<()> {
+fn install_web_apis<'js>(ctx: &Ctx<'js>, bytecode: &'static [u8]) -> JsResult<()> {
     let parse_url = Function::new(
         ctx.clone(),
         |ctx: Ctx<'js>, input: String, base: Option<String>| {
@@ -874,41 +1122,21 @@ fn install_web_apis<'js>(ctx: &Ctx<'js>) -> JsResult<()> {
     let atob = Function::new(ctx.clone(), |ctx: Ctx<'js>, text: JsString<'js>| {
         let raw = text.to_cstring()?;
         let bytes = string_bytes(&raw);
-        let mut clean = Vec::with_capacity(bytes.len());
-        for &b in bytes {
-            if !matches!(b, b'\t' | b'\n' | 0x0c | b'\r' | b' ') {
-                clean.push(b);
-            }
-        }
+        let space = |b: &u8| matches!(b, b'\t' | b'\n' | 0x0c | b'\r' | b' ');
+        let clean: Cow<'_, [u8]> = if bytes.iter().any(space) {
+            Cow::Owned(bytes.iter().copied().filter(|b| !space(b)).collect())
+        } else {
+            Cow::Borrowed(bytes)
+        };
         if clean.len() > base64::encoded_len(IO_BYTES, true).unwrap_or(usize::MAX) {
             return Err(Exception::throw_range(&ctx, "atob input exceeds 8 MiB"));
         }
-        let eq_count = clean.iter().rev().take_while(|&&b| b == b'=').count();
-        if eq_count > 2 {
-            return Err(Exception::throw_type(
-                &ctx,
-                "The string to be decoded is not correctly encoded.",
-            ));
-        }
-        if eq_count == 0 {
-            match clean.len() % 4 {
-                1 => {
-                    return Err(Exception::throw_type(
-                        &ctx,
-                        "The string to be decoded is not correctly encoded.",
-                    ));
-                }
-                2 => clean.extend_from_slice(b"=="),
-                3 => clean.push(b'='),
-                _ => {}
-            }
-        } else if clean.len() % 4 != 0 {
-            return Err(Exception::throw_type(
-                &ctx,
-                "The string to be decoded is not correctly encoded.",
-            ));
-        }
-        let decoded = BASE64_STANDARD.decode(&clean).map_err(|_| {
+        let engine = if clean.ends_with(b"=") {
+            BASE64_STANDARD
+        } else {
+            base64::prelude::BASE64_STANDARD_NO_PAD
+        };
+        let decoded = engine.decode(clean.as_ref()).map_err(|_| {
             Exception::throw_type(&ctx, "The string to be decoded is not correctly encoded.")
         })?;
         if decoded.len() > IO_BYTES {
@@ -926,6 +1154,12 @@ fn install_web_apis<'js>(ctx: &Ctx<'js>) -> JsResult<()> {
                 "The string to be encoded contains characters outside of the Latin1 range.",
             )
         })?;
+        if s.is_ascii() {
+            if s.len() > IO_BYTES {
+                return Err(Exception::throw_range(&ctx, "btoa input exceeds 8 MiB"));
+            }
+            return Ok(BASE64_STANDARD.encode(bytes));
+        }
         let mut out = Vec::with_capacity(s.len());
         for ch in s.chars() {
             let code = ch as u32;
@@ -942,14 +1176,23 @@ fn install_web_apis<'js>(ctx: &Ctx<'js>) -> JsResult<()> {
         }
         Ok(BASE64_STANDARD.encode(&out))
     })?;
-    let webapi: Function = ctx.eval(include_str!(concat!(env!("OUT_DIR"), "/webapi.js")))?;
-    webapi.call((
+    let can_parse = Function::new(
+        ctx.clone(),
+        |input: String, base: Option<String>| match base {
+            Some(base) => reqwest::Url::parse(&base)
+                .and_then(|base| base.join(&input))
+                .is_ok(),
+            None => reqwest::Url::parse(&input).is_ok(),
+        },
+    )?;
+    load_factory(ctx, bytecode)?.call((
         parse_url,
         update_url,
         parse_params,
         format_params,
         atob,
         btoa,
+        can_parse,
     ))
 }
 

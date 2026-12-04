@@ -111,6 +111,7 @@ impl IntoResponse for Error {
 
 #[derive(Clone)]
 struct App {
+    internal_router: std::sync::Weak<axum::Router>,
     db: Db,
     cluster: Arc<cluster::Cluster>,
     exec: Arc<cluster::exec::ExecPlane>,
@@ -697,7 +698,8 @@ async fn serve(
             workers.clone(),
         );
         cluster.net.attach_exec_plane(Arc::downgrade(&exec));
-        let app = App {
+        let mut app = App {
+            internal_router: std::sync::Weak::new(),
             codemode: Arc::new(codemode::Engine::new(threads, make_client()?)?),
             mcp_probes: Arc::new(tokio::sync::Semaphore::new(4)),
             discovery: Arc::default(),
@@ -710,6 +712,7 @@ async fn serve(
             stopping,
             workers,
         };
+        let (routes, internal_router) = api::bind_routes(&mut app);
         exec.spawn_loops();
         let cap_server = Arc::new(cluster::cap::CapServer::new(app.clone()));
         app.cluster.net.attach_cap_handler(Arc::downgrade(&cap_server));
@@ -717,16 +720,15 @@ async fn serve(
         app.cluster
             .net
             .attach_exec_handler(Arc::downgrade(&exec_server));
-        (app, cap_server, exec_server)
+        (app, routes, internal_router, cap_server, exec_server)
     };
-    let (app, _cap_server, _exec_server) = app;
+    let (app, routes, _internal_router, _cap_server, _exec_server) = app;
     app.workers
         .spawn(mcp::reap_idle(app.db.clone(), app.stopping.clone()));
     app.workers.spawn(media::reap_orphan_attachments(
         app.db.clone(),
         app.stopping.clone(),
     ));
-    let routes = api::routes(app.clone());
     let web = webui::routes();
     let docs = listen.ip().is_loopback().then(docs::routes);
     #[cfg(not(windows))]

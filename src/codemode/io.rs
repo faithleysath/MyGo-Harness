@@ -16,7 +16,7 @@ use futures_util::{StreamExt, TryStreamExt, stream::BoxStream};
 use reqwest::{Method, Url};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio_util::{io::StreamReader, sync::CancellationToken};
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 use super::{
@@ -38,6 +38,7 @@ pub(crate) type BoxUploadStream = BoxStream<'static, io::Result<Vec<u8>>>;
 
 pub(crate) struct PreparedHttpResponse {
     pub status: u16,
+    content_length: Option<u64>,
     pub headers: Map<String, Value>,
     pub stream: BoxBodyStream,
     pub stream_deadline: Option<(tokio::time::Instant, &'static str)>,
@@ -51,14 +52,14 @@ pub(crate) fn command_output(
     stderr: String,
     truncated: bool,
 ) -> Value {
-    json!({
-        "exit_code": exit_code,
-        "signal": signal,
-        "timed_out": timed_out,
-        "stdout": stdout,
-        "stderr": stderr,
-        "truncated": truncated,
-    })
+    Value::Object(Map::from_iter([
+        ("exit_code".into(), exit_code.into()),
+        ("signal".into(), signal.into()),
+        ("timed_out".into(), timed_out.into()),
+        ("stdout".into(), stdout.into()),
+        ("stderr".into(), stderr.into()),
+        ("truncated".into(), truncated.into()),
+    ]))
 }
 
 pub async fn execute(
@@ -348,11 +349,12 @@ async fn deliver_prepared_http(
     slot: Option<Reservation<'_>>,
 ) -> Result<Reply, HostError> {
     if let Some(slot) = slot {
-        let reader = StreamReader::new(prep.stream.map_err(io::Error::other));
-        let id = slot.insert_with_deadline(
-            Resource::Reader(streams::async_reader(reader)),
-            prep.stream_deadline,
-        );
+        let reader = streams::HttpReader {
+            stream: prep.stream,
+            pending: Bytes::new(),
+        };
+        let id =
+            slot.insert_with_deadline(Resource::Reader(Box::new(reader)), prep.stream_deadline);
         return Ok(Reply::value(json!({
             "status": prep.status,
             "headers": prep.headers,
@@ -474,15 +476,15 @@ pub(crate) async fn execute_http_prepared(
         break resp;
     };
     let status = response.status().as_u16();
-    let headers_map = response.headers().clone();
     let content_length = response.content_length();
     if !stream_mode && content_length.is_some_and(|n| n > BODY_LIMIT as u64) {
         return Err(format!("http.request: response exceeds {BODY_LIMIT} bytes").into());
     }
-    let headers = collect_headers(&headers_map);
+    let headers = collect_headers(response.headers());
     let stream = Box::pin(response.bytes_stream().map_err(network_error));
     Ok(PreparedHttpResponse {
         status,
+        content_length,
         headers,
         stream,
         stream_deadline,
@@ -527,7 +529,10 @@ pub(crate) async fn execute_mygo_prepared(
     let request = builder
         .body(body)
         .map_err(|e| format!("invalid mygo.request: {e}"))?;
-    let router = crate::api::internal_routes(app.clone());
+    let router = app
+        .internal_router
+        .upgrade()
+        .ok_or("internal router stopped")?;
     let closed = async {
         match upload_closed {
             Some(closed) => closed.cancelled().await,
@@ -538,6 +543,8 @@ pub(crate) async fn execute_mygo_prepared(
     let dispatch = async {
         Ok::<_, HostError>(
             router
+                .as_ref()
+                .clone()
                 .oneshot(request)
                 .await
                 .unwrap_or_else(|e| match e {}),
@@ -585,6 +592,7 @@ pub(crate) async fn execute_mygo_prepared(
     );
     Ok(PreparedHttpResponse {
         status,
+        content_length,
         headers,
         stream,
         stream_deadline,
@@ -596,7 +604,8 @@ pub(crate) async fn collect_http_body(
     mut prep: PreparedHttpResponse,
 ) -> Result<Reply, HostError> {
     let too_large = || format!("{op}: response exceeds {BODY_LIMIT} bytes");
-    let mut data = Vec::new();
+    let hint = prep.content_length.unwrap_or(0).min(BODY_LIMIT as u64) as usize;
+    let mut data = Vec::with_capacity(hint);
     loop {
         let next = tokio::select! {
             biased;
@@ -618,7 +627,7 @@ pub(crate) async fn collect_http_body(
     }
     Ok(Reply {
         value: json!({"status": prep.status, "headers": prep.headers}),
-        data: Some(data),
+        data: Some(data.into()),
     })
 }
 
@@ -765,7 +774,9 @@ pub(super) async fn drain(
     let mut dropped = tail.dropped();
     if dropped == 0 {
         head.extend(tail.into_vec());
-        return Ok((String::from_utf8_lossy(&head).into_owned(), timed_out_drain));
+        let text = String::from_utf8(head)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        return Ok((text, timed_out_drain));
     }
     let tail_bytes = tail.make_contiguous();
     let skip_tail = leading_utf8_continuations(tail_bytes);

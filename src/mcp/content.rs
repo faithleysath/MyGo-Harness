@@ -14,7 +14,7 @@ impl BinaryData {
     fn reply(self, value: Value) -> Reply {
         Reply {
             value,
-            data: self.0,
+            data: self.0.map(Into::into),
         }
     }
 

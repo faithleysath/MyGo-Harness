@@ -1,7 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use super::Part;
+use super::output::{Part, Parts};
 use crate::{
     Error, Result,
     cluster::ledger::{next_origin_seq, on_item_inserted, session_scope},
@@ -39,8 +39,28 @@ pub fn tool(
     output: &Value,
     background: bool,
 ) -> Result<ItemId> {
+    let delivery = if background { Delivery::Background } else { Delivery::Foreground };
+    write_tool(tx, sid, original, call, output, delivery)
+}
+
+enum Delivery {
+    Foreground,
+    Background,
+    PendingForeground,
+}
+
+pub(super) fn finish_pending(tx: &mut DbTx<'_>, call: &super::Call, output: &Value) -> Result<ItemId> {
+    write_tool(tx, call.sid, call.id, &call.call, output, Delivery::PendingForeground)
+}
+
+fn write_tool(tx: &mut DbTx<'_>, sid: SessionId, original: ItemId, call: &str, output: &Value, delivery: Delivery) -> Result<ItemId> {
+    let background = matches!(delivery, Delivery::Background);
     tx.savepoint("codemode_tool", |tx| {
-        if let Some(id) = tool_id(tx, sid, original)? {
+        if matches!(delivery, Delivery::PendingForeground) {
+            // Completion has checked tool_id. Preserve the tombstone's origin
+            // sequence before the result, including for cluster replay.
+            invalidate_only(tx, sid, original)?;
+        } else if let Some(id) = tool_id(tx, sid, original)? {
             return Ok(id);
         }
         let id = ItemId::new()?;
@@ -82,7 +102,7 @@ pub fn tool(
             &payload,
             Some(original),
         )?;
-        if !background {
+        if matches!(delivery, Delivery::Foreground) {
             invalidate_only(tx, sid, original)?;
         }
         tx.stage_session(sid);
@@ -148,21 +168,42 @@ pub fn invalidate(tx: &mut DbTx<'_>, sid: SessionId, origin: ItemId) -> Result<(
     })
 }
 
-pub fn event(
+pub(super) enum Event<'a> {
+    Message(&'a Value),
+    LeaseWarning,
+    Completed,
+}
+
+pub(super) fn message(
     tx: &mut DbTx<'_>,
     sid: SessionId,
     origin: ItemId,
-    kind: &str,
+    parts: Parts<'_>,
+) -> Result<ItemId> {
+    let (content, modalities) = materialize_checked(tx, sid, parts)?;
+    event(tx, sid, origin, Event::Message(&modalities), &content, true)
+}
+
+pub(super) fn event(
+    tx: &mut DbTx<'_>,
+    sid: SessionId,
+    origin: ItemId,
+    event: Event<'_>,
     content: &Value,
     notify: bool,
 ) -> Result<ItemId> {
-    if !matches!(kind, "message" | "lease_warning" | "completed")
-        || (!notify && kind != "completed")
-        || !content.is_array()
-    {
+    let kind = match event {
+        Event::Message(_) => "message",
+        Event::LeaseWarning => "lease_warning",
+        Event::Completed => "completed",
+    };
+    if (!notify && kind != "completed") || !content.is_array() {
         return Err(Error::internal("invalid codemode event"));
     }
     tx.savepoint("codemode_event", |tx| {
+        if matches!(event, Event::Completed) {
+            invalidate_only(tx, sid, origin)?;
+        }
         if let Some(id) = completed_id(tx, sid, origin)? {
             if kind != "completed" {
                 return Err(Error::conflict("codemode task already completed"));
@@ -181,9 +222,9 @@ pub fn event(
                 "codemode event conflicts with tool delivery",
             ));
         }
-        if kind == "message" {
-            let (modalities, protocol) = modalities_and_protocol(tx, sid)?;
-            media::check_event(tx, content, protocol, &modalities)?;
+        if let Event::Message(modalities) = event {
+            // The event envelope adds a text block to the already checked content.
+            media::require(modalities, "text")?;
         }
         let sequence: i64 = tx
             .prepare_cached(
@@ -206,9 +247,6 @@ pub fn event(
                 |r| r.get(0),
             )?;
         on_item_inserted(tx, sid, inserted, "codemode_event", &payload, None)?;
-        if kind == "completed" {
-            invalidate_only(tx, sid, origin)?;
-        }
         tx.stage_session(sid);
         Ok(inserted)
     })
@@ -395,7 +433,15 @@ fn modalities_and_protocol(
         .query_row([sid], |r| Ok((r.get(0)?, r.get(1)?)))?)
 }
 
-pub fn materialize(conn: &Connection, sid: SessionId, parts_in: &[Part]) -> Result<Value> {
+pub(super) fn materialize(conn: &Connection, sid: SessionId, parts: Parts<'_>) -> Result<Value> {
+    Ok(materialize_checked(conn, sid, parts)?.0)
+}
+
+fn materialize_checked(
+    conn: &Connection,
+    sid: SessionId,
+    parts_in: Parts<'_>,
+) -> Result<(Value, Value)> {
     if conn.is_autocommit() {
         return Err(Error::internal(
             "codemode output requires a delivery transaction",
@@ -405,19 +451,25 @@ pub fn materialize(conn: &Connection, sid: SessionId, parts_in: &[Part]) -> Resu
     // outer transaction. Roll back any attachments created before that error.
     conn.execute_batch("SAVEPOINT codemode_blocks")?;
     let result = (|| {
-        let mut parts = Vec::with_capacity(parts_in.len());
-        for part in parts_in {
+        let iter = parts_in.iter();
+        let mut parts = Vec::with_capacity(iter.size_hint().1.unwrap_or(0));
+        for part in iter {
             let block = match part {
                 Part::Text(text) => json!({"type":"text","text":text}),
                 Part::Attachment { kind, id } => json!({"type":kind,"attachment_id":id}),
-                Part::Bytes { kind, mime, data } => {
+                Part::Bytes {
+                    kind,
+                    mime,
+                    data,
+                    hash,
+                } => {
                     let mime = media::attachment_mime(mime)?;
                     if mime.type_().as_str() != kind {
                         return Err(Error::bad(format!(
                             "{kind} block cannot contain MIME {mime}"
                         )));
                     }
-                    let id = media::save_attachment(conn, &mime, data)?;
+                    let id = media::save_attachment(conn, &mime, data, hash)?;
                     json!({"type":kind,"attachment_id":id})
                 }
             };
@@ -426,7 +478,7 @@ pub fn materialize(conn: &Connection, sid: SessionId, parts_in: &[Part]) -> Resu
         let content = Value::Array(parts);
         let (modalities, protocol) = modalities_and_protocol(conn, sid)?;
         media::check_parts(conn, &content, protocol, &modalities)?;
-        Ok(content)
+        Ok((content, modalities))
     })();
     if result.is_err() {
         conn.execute_batch("ROLLBACK TO codemode_blocks")?;
@@ -484,7 +536,7 @@ pub fn recover(tx: &mut DbTx<'_>) -> Result<()> {
         tx.savepoint("recover_receipt", |tx| {
             let status = json!({"id":origin.task_id(),"status":"interrupted","error":"Daemon restarted; result unknown."});
             let content = json!([{"type":"text","text":status.to_string()}]);
-            event(tx, sid, origin, "completed", &content, true)?;
+            event(tx, sid, origin, Event::Completed, &content, true)?;
             let now = chrono::Utc::now().timestamp_millis();
             tx.set_session_durable_status(sid, "paused", "daemon restarted", now)?;
             Ok(())

@@ -1,4 +1,5 @@
 use super::{HostError, Reply};
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
@@ -14,7 +15,10 @@ use tokio::{
     sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, SemaphorePermit, mpsc},
     time::Instant,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{
+    bytes::{BufMut, Bytes, BytesMut},
+    sync::CancellationToken,
+};
 
 pub(crate) const CHUNK: usize = 64 * 1024;
 const PER_TASK: usize = 16;
@@ -23,7 +27,7 @@ static HANDLES: Semaphore = Semaphore::const_new(128);
 pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub(crate) trait ByteReader: Send {
-    fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Vec<u8>>, HostError>>;
+    fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, HostError>>;
 }
 
 pub(crate) trait ByteWriter: Send {
@@ -37,24 +41,52 @@ pub(crate) trait DirReader: Send {
     ) -> BoxFuture<'_, Result<Option<(String, Cow<'static, str>)>, HostError>>;
 }
 
-struct AsyncByteReader(Pin<Box<dyn AsyncRead + Send>>);
+struct AsyncByteReader {
+    reader: Pin<Box<dyn AsyncRead + Send>>,
+    buffer: BytesMut,
+}
 
 impl ByteReader for AsyncByteReader {
-    fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Vec<u8>>, HostError>> {
+    fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, HostError>> {
         Box::pin(async move {
-            let mut chunk = vec![0; CHUNK];
-            let n = self.0.read(&mut chunk).await?;
-            if n == 0 {
-                return Ok(None);
+            // After the VM's charged copy, split_to's allocation is unique again.
+            // Idle readers retain at most one CHUNK each, bounded by HANDLES.
+            if !self.buffer.try_reclaim(CHUNK) {
+                self.buffer = BytesMut::with_capacity(CHUNK);
             }
-            chunk.truncate(n);
-            Ok(Some(chunk))
+            let n = self
+                .reader
+                .read_buf(&mut (&mut self.buffer).limit(CHUNK))
+                .await?;
+            Ok((n != 0).then(|| self.buffer.split_to(n).freeze()))
         })
     }
 }
 
 pub(crate) fn async_reader(reader: impl AsyncRead + Send + 'static) -> Box<dyn ByteReader> {
-    Box::new(AsyncByteReader(Box::pin(reader)))
+    Box::new(AsyncByteReader {
+        reader: Box::pin(reader),
+        buffer: BytesMut::new(),
+    })
+}
+
+pub(super) struct HttpReader {
+    pub stream: super::io::BoxBodyStream,
+    pub pending: Bytes,
+}
+
+impl ByteReader for HttpReader {
+    fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, HostError>> {
+        Box::pin(async move {
+            while self.pending.is_empty() {
+                let Some(bytes) = self.stream.next().await else {
+                    return Ok(None);
+                };
+                self.pending = bytes.map_err(io::Error::other)?;
+            }
+            Ok(Some(self.pending.split_to(CHUNK.min(self.pending.len()))))
+        })
+    }
 }
 
 impl ByteWriter for File {

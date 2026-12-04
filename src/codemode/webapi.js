@@ -1,4 +1,7 @@
-((parseUrlNative, updateUrlNative, parseParamsNative, formatParamsNative, atobNative, btoaNative) => {
+((parseUrlNative, updateUrlNative, parseParamsNative, formatParamsNative, atobNative, btoaNative, canParseNative) => {
+    const objectProto = Object.prototype;
+    const hasOwn = Object.hasOwn;
+    const fields = ['href', 'origin', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'];
     const resets = new WeakMap();
     const callbacks = new WeakMap();
 
@@ -173,8 +176,15 @@
         static canParse(url, base = undefined) {
             if (arguments.length < 1) return false;
             try {
-                parseUrlNative(String(url), base === undefined ? undefined : String(base));
-                return true;
+                const input = String(url);
+                const relativeTo = base === undefined ? undefined : String(base);
+                for (let i = 0; i < fields.length; i++) {
+                    if (hasOwn(objectProto, fields[i])) {
+                        parseUrlNative(input, relativeTo);
+                        return true;
+                    }
+                }
+                return canParseNative(input, relativeTo);
             } catch {
                 return false;
             }

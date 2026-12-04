@@ -40,8 +40,7 @@ use crate::{
 use chrono::{DateTime, Utc};
 use live::{LiveState, ProgressFingerprint};
 pub(crate) use live::{CommandGuard, CommandPreview, McpGuard, RemoteCommandProgress, Stream};
-pub(crate) use output::TASK_BYTES;
-pub use output::{Blocks, Part};
+pub(crate) use output::{Blocks, TASK_BYTES};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
@@ -179,7 +178,7 @@ impl From<std::io::Error> for HostError {
 
 pub struct Reply {
     pub value: Value,
-    pub data: Option<Vec<u8>>,
+    pub data: Option<axum::body::Bytes>,
 }
 impl Reply {
     pub(crate) fn value(value: Value) -> Self {
@@ -312,7 +311,7 @@ impl Host {
                 if task_superseded(&s.conn, s.reset_gen(sid), task)? {
                     return Err(Error::conflict("session superseded or conflicted"));
                 }
-                if blocks.parts.is_empty() {
+                if blocks.is_empty() {
                     return Err(Error::bad("empty event"));
                 }
                 let now = Instant::now();
@@ -326,10 +325,7 @@ impl Host {
                         "backpressure: event rate or session queue limit reached",
                     ));
                 }
-                let id = s.transaction(|tx| {
-                    let content = ledger::materialize(tx, sid, &blocks.parts)?;
-                    ledger::event(tx, sid, origin, "message", &content, true)
-                })?;
+                let id = s.transaction(|tx| ledger::message(tx, sid, origin, blocks.view()))?;
                 let task = s.tasks.get_mut(&origin).expect("task checked above");
                 task.tokens = tokens - 1.0;
                 task.refilled = now;
@@ -368,7 +364,7 @@ impl Host {
                     return Err(Error::conflict("session superseded or conflicted"));
                 }
                 if task.background {
-                    if blocks.parts.is_empty() {
+                    if blocks.is_empty() {
                         return Ok(json!({
                             "id": origin.task_id(),
                             "status": "background",
@@ -386,10 +382,8 @@ impl Host {
                             "backpressure: event rate or session queue limit reached",
                         ));
                     }
-                    let event_id = s.transaction(|tx| {
-                        let content = ledger::materialize(tx, sid, &blocks.parts)?;
-                        ledger::event(tx, sid, origin, "message", &content, true)
-                    })?;
+                    let event_id =
+                        s.transaction(|tx| ledger::message(tx, sid, origin, blocks.view()))?;
                     let task = s.tasks.get_mut(&origin).expect("task checked above");
                     task.tokens = tokens - 1.0;
                     task.refilled = now;
@@ -416,10 +410,10 @@ impl Host {
                     if ledger::tool_id(tx, sid, origin)?.is_some() {
                         return Err(Error::conflict("task call already settled"));
                     }
-                    let output = if blocks.parts.is_empty() {
+                    let output = if blocks.is_empty() {
                         Value::String(receipt_summary.to_string())
                     } else {
-                        let materialized = ledger::materialize(tx, sid, &blocks.parts)?;
+                        let materialized = ledger::materialize(tx, sid, blocks.view())?;
                         let Value::Array(parts) = materialized else {
                             return Err(Error::internal("expected codemode result blocks"));
                         };
@@ -586,7 +580,8 @@ pub fn session_tasks_snapshot(s: &Store, sid: SessionId, include_output: bool) -
             .map(|t| {
                 let mut info = t.info();
                 if include_output {
-                    t.live.lock().unwrap().snapshot(&mut info, true);
+                    let snapshot = t.live.lock().unwrap().snapshot();
+                    snapshot.write(&mut info, true);
                 }
                 info
             })
@@ -634,7 +629,8 @@ fn task_list(s: &Store, sid: SessionId) -> Value {
 fn full_status(s: &Store, sid: SessionId, id: ItemId) -> Result<Value> {
     if let Some(task) = owned(s, sid, id) {
         let mut info = task.info();
-        task.live.lock().unwrap().snapshot(&mut info, true);
+        let snapshot = task.live.lock().unwrap().snapshot();
+        snapshot.write(&mut info, true);
         Ok(info)
     } else {
         ledger::task_status(&s.conn, sid, id, false)
@@ -661,15 +657,16 @@ pub(super) async fn status_from_host(
                 return ledger::task_status(&s.conn, sid, id, true);
             };
             let mut info = task.info();
-            let mut live = task.live.lock().unwrap();
+            let live = task.live.lock().unwrap();
             let fingerprint = live.fingerprint(
                 task.reason.is_some(),
                 task.background,
                 *task.deadline.borrow(),
             );
             let unchanged = task.last_status_fingerprint.as_ref() == Some(&fingerprint);
-            live.snapshot(&mut info, !unchanged);
+            let snapshot = live.snapshot();
             drop(live);
+            snapshot.write(&mut info, !unchanged);
             if unchanged {
                 info["unchanged_since_last_status"] = json!(true);
                 info["message"] = json!(
@@ -769,12 +766,10 @@ impl Wait {
         let id = s.transaction(|tx| {
             let too_large =
                 outcome.error.is_none() && outcome.output.text_bytes() > output::MAX_TEXT_BYTES;
-            let preview_parts;
             let parts_in = if too_large {
-                preview_parts = outcome.output.with_preview_text();
-                preview_parts.as_slice()
+                outcome.output.with_preview_text()
             } else {
-                outcome.output.parts.as_slice()
+                outcome.output.view()
             };
             let (parts, error) = match ledger::materialize(tx, sid, parts_in) {
                 Ok(Value::Array(parts)) => (parts, outcome.error),
@@ -1146,7 +1141,14 @@ fn tick(s: &mut Store, app: &App, id: ItemId) -> Result<Option<Instant>> {
         );
         info["threshold_seconds"] = json!(WARNINGS[task.warning + crossed - 1].as_secs());
         let content = json!([{"type":"text","text":info.to_string()}]);
-        let saved = ledger::event(&mut s.tx(), sid, id, "lease_warning", &content, true)?;
+        let saved = ledger::event(
+            &mut s.tx(),
+            sid,
+            id,
+            ledger::Event::LeaseWarning,
+            &content,
+            true,
+        )?;
         s.tasks.get_mut(&id).unwrap().warning += crossed;
         event_saved(s, app, sid, saved, true);
     }
@@ -1269,15 +1271,12 @@ fn complete(
             }
         });
         let duration_ms = task.created.elapsed().as_millis();
-        let truncated_parts;
         let mut output_notice = None;
-        let parts_slice = if result.output.text_bytes() > output::MAX_TEXT_BYTES {
+        let parts = if result.output.text_bytes() > output::MAX_TEXT_BYTES {
             if err_msg.is_some() {
-                truncated_parts = result.output.with_preview_text();
-                truncated_parts.as_slice()
+                result.output.with_preview_text()
             } else if background {
-                truncated_parts = result.output.with_truncated_text();
-                truncated_parts.as_slice()
+                result.output.with_truncated_text()
             } else {
                 if task.reason.is_none() {
                     status = "output_too_large";
@@ -1286,11 +1285,10 @@ fn complete(
                     "Script succeeded, but text output ({} bytes) exceeded the 256 KiB limit; showing a 4 KiB head+tail preview only. Do not repeat side effects—filter, slice, or summarize inside codemode if you need more of the output.",
                     result.output.text_bytes()
                 ));
-                truncated_parts = result.output.with_preview_text();
-                truncated_parts.as_slice()
+                result.output.with_preview_text()
             }
         } else {
-            result.output.parts.as_slice()
+            result.output.view()
         };
         s.transaction(|tx| {
             // A hard pause can settle the original call while the VM is still being reclaimed.
@@ -1306,10 +1304,10 @@ fn complete(
             if let Some(msg) = &output_notice {
                 summary["message"] = json!(msg);
             }
-            let materialized = if !parts_slice.is_empty()
+            let materialized = if !result.output.is_empty()
                 && (background || original_pending || has_kill)
             {
-                ledger::materialize(tx, sid, parts_slice)
+                ledger::materialize(tx, sid, parts)
             } else {
                 Ok(Value::Array(Vec::new()))
             };
@@ -1337,13 +1335,14 @@ fn complete(
                 has_kill.then(|| ledger::completed_status_view(id, &summary, &parts));
             let mut saved = Vec::with_capacity(2);
             let content = pack_output(summary, parts);
-            ledger::invalidate(tx, sid, id)?;
             if background {
                 let notify = !has_kill;
-                let completed = ledger::event(tx, sid, id, "completed", &content, notify)?;
+                let completed = ledger::event(tx, sid, id, ledger::Event::Completed, &content, notify)?;
                 saved.push((completed, notify));
             } else if original_pending {
-                saved.push((origin.save(tx, &content, false)?, false));
+                saved.push((ledger::finish_pending(tx, &origin, &content)?, false));
+            } else {
+                ledger::invalidate(tx, sid, id)?;
             }
             Ok((kill_reply, saved))
         })?

@@ -299,11 +299,15 @@ pub fn attachment_mime(value: &str) -> Result<mime::Mime> {
         .ok_or_else(|| Error::bad("expected a concrete image, audio or video Content-Type"))
 }
 
-pub fn save_attachment(conn: &Connection, mime: &mime::Mime, data: &[u8]) -> Result<AttachmentId> {
+pub fn save_attachment(
+    conn: &Connection,
+    mime: &mime::Mime,
+    data: &[u8],
+    hash: &blake3::Hash,
+) -> Result<AttachmentId> {
     if data.is_empty() || data.len() > MAX_ATTACHMENT_BYTES {
         return Err(Error::bad("expected 1 byte to 50 MiB of attachment data"));
     }
-    let hash = blake3::hash(data);
     let byte_len = i64::try_from(data.len()).map_err(|_| Error::bad("attachment too large"))?;
     let created_at = chrono::Utc::now().timestamp_millis();
     let id = AttachmentId::new()?;
@@ -458,7 +462,7 @@ fn check_mime(kind: &str, id: AttachmentId, mime: &str) -> Result<()> {
     }
 }
 
-fn require(modalities: &Value, kind: &str) -> Result<()> {
+pub(crate) fn require(modalities: &Value, kind: &str) -> Result<()> {
     if modalities
         .as_array()
         .is_some_and(|allowed| allowed.iter().any(|v| v == kind))

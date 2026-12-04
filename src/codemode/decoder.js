@@ -1,4 +1,10 @@
-((decode, encode) => {
+((decode, encode, encodeIntoNative) => {
+    const Uint8 = Uint8Array;
+    const stringProto = String.prototype;
+    const charCodeAt = stringProto.charCodeAt;
+    const descriptor = Object.getOwnPropertyDescriptor;
+    const hasOwn = Object.hasOwn;
+    const slice = Function.prototype.call.bind(stringProto.slice);
     const empty = new Uint8Array(0);
     const chunkSize = 64 * 1024;
     const labels = new Set(["utf-8", "utf8", "unicode-1-1-utf-8", "unicode11utf8", "unicode20utf8", "x-unicode20utf8"]);
@@ -18,6 +24,32 @@
     const typedProto = Object.getPrototypeOf(Uint8Array.prototype);
     const typedTag = getter(typedProto, Symbol.toStringTag);
     const typed = viewGetters(typedProto);
+    // Custom constructors, species and methods can observe the number and size of chunks.
+    const protoOf = Object.getPrototypeOf;
+    const byteProto = Uint8.prototype;
+    const arrayProto = Array.prototype;
+    const typedCtor = protoOf(Uint8);
+    const chunkHooks = [
+        [globalThis, "Uint8Array"], [globalThis, "Math"], [Math, "min"],
+        [arrayProto, "push"], [arrayProto, "join"], [byteProto, "constructor"],
+        [typedCtor, Symbol.species], [Uint8, Symbol.species],
+        ...["subarray", "set", "slice", "length"].flatMap(key => [[byteProto, key], [typedProto, key]]),
+    ].map(([obj, key]) => [obj, key, descriptor(obj, key)]);
+    function standardChunkHooks() {
+        if (protoOf(byteProto) !== typedProto || protoOf(Uint8) !== typedCtor) return false;
+        for (let i = 0; i < chunkHooks.length; i++) {
+            const hook = chunkHooks[i];
+            const current = descriptor(hook[0], hook[1]);
+            const saved = hook[2];
+            if (!current || !saved) {
+                if (current !== saved) return false;
+            } else {
+                const key = hasOwn(saved, "value") ? "value" : "get";
+                if (!hasOwn(current, key) || current[key] !== saved[key]) return false;
+            }
+        }
+        return true;
+    }
     const dataView = viewGetters(DataView.prototype);
     const bufferLength = getter(ArrayBuffer.prototype, "byteLength");
     const sharedLength = typeof SharedArrayBuffer === "function" && getter(SharedArrayBuffer.prototype, "byteLength");
@@ -89,7 +121,13 @@
             let offset = 0;
             try {
                 do {
-                    const end = Math.min(offset + chunkSize - pending.length, bytes.length);
+                    let take = chunkSize - pending.length;
+                    if (pending.length) {
+                        const width = pending[0] < 0xe0 ? 2 : pending[0] < 0xf0 ? 3 : 4;
+                        const prefix = width - pending.length;
+                        if (bytes.length - offset > prefix && standardChunkHooks()) take = prefix;
+                    }
+                    const end = Math.min(offset + take, bytes.length);
                     let chunk = bytes.subarray(offset, end);
                     if (pending.length) {
                         const joined = new Uint8Array(pending.length + chunk.length);
@@ -138,7 +176,15 @@
                 return { read: 0, written: 0 };
             }
             if (!destLen || !text.length) return { read: 0, written: 0 };
-            const out = new Uint8Array(typed.buffer.call(destination), typed.offset.call(destination), destLen);
+            const ArrayType = Uint8Array;
+            const out = new ArrayType(typed.buffer.call(destination), typed.offset.call(destination), destLen);
+            const method = descriptor(stringProto, "charCodeAt");
+            if (ArrayType === Uint8 && typeof destLen === "number" && method && hasOwn(method, "value") && method.value === charCodeAt) {
+                // One more UTF-16 unit suffices for a pair across the destination limit.
+                const prefix = text.length > destLen + 1 ? slice(text, 0, destLen + 1) : text;
+                const result = encodeIntoNative(prefix, out, destLen);
+                if (result !== undefined) return result;
+            }
             let read = 0;
             let written = 0;
             while (read < text.length && written < destLen) {

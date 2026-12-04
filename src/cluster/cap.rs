@@ -265,11 +265,11 @@ impl RemoteByteReader {
 }
 
 impl ByteReader for RemoteByteReader {
-    fn next_chunk(&mut self) -> BoxFuture<'_, std::result::Result<Option<Vec<u8>>, HostError>> {
+    fn next_chunk(&mut self) -> BoxFuture<'_, std::result::Result<Option<Bytes>, HostError>> {
         Box::pin(async move {
             match next_stream_frame(&mut self.guard, &self.byte_budget).await? {
                 None => Ok(None),
-                Some((CapServerMsg::Chunk, data)) => Ok(Some(data.into_vec())),
+                Some((CapServerMsg::Chunk, data)) => Ok(Some(data.into_vec().into())),
                 Some(_) => Err("unexpected remote stream chunk frame".into()),
             }
         })
@@ -617,10 +617,7 @@ impl CapServer {
                     value: reply.value,
                     has_data: reply.data.is_some(),
                 };
-                if write_cap_frame(&mut send, &msg, reply.data.map(Bytes::from))
-                    .await
-                    .is_ok()
-                {
+                if write_cap_frame(&mut send, &msg, reply.data).await.is_ok() {
                     let _ = send.finish();
                 }
             }
@@ -1128,10 +1125,7 @@ impl CapServer {
                         value: reply.value,
                         has_data: reply.data.is_some(),
                     };
-                    if write_cap_frame(&mut send, &msg, reply.data.map(Bytes::from))
-                        .await
-                        .is_ok()
-                    {
+                    if write_cap_frame(&mut send, &msg, reply.data).await.is_ok() {
                         let _ = send.finish();
                     }
                 }
@@ -1401,7 +1395,7 @@ async fn execute_remote_simple_call(
                 }
                 Ok(Reply {
                     value,
-                    data: has_data.then(|| body.into_vec()),
+                    data: has_data.then(|| body.into_vec().into()),
                 })
             }
             Ok((CapServerMsg::Err(e), _)) => {
@@ -1469,7 +1463,7 @@ async fn execute_remote_mcp(
                 }
                 return Ok(Reply {
                     value,
-                    data: has_data.then(|| body.into_vec()),
+                    data: has_data.then(|| body.into_vec().into()),
                 });
             }
             Ok((CapServerMsg::Err(e), _)) => {
@@ -1650,7 +1644,7 @@ async fn execute_remote_proc(
                         }
                         return Ok(Reply {
                             value,
-                            data: has_data.then(|| body.into_vec()),
+                            data: has_data.then(|| body.into_vec().into()),
                         });
                     }
                     Ok((CapServerMsg::Err(e), _)) => {
@@ -1931,7 +1925,7 @@ fn decode_remote_http_reply(
             }
             Ok(Reply {
                 value,
-                data: has_data.then(|| body.into_vec()),
+                data: has_data.then(|| body.into_vec().into()),
             })
         }
         Ok((CapServerMsg::Err(e), _)) => {

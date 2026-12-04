@@ -91,8 +91,15 @@ pub fn routes(app: App) -> Router {
         .merge(system)
 }
 
-pub fn internal_routes(app: App) -> Router {
-    routes(app).merge(crate::docs::openapi_route())
+// The service owns this router until shutdown. Handler state only points back weakly.
+pub fn bind_routes(app: &mut App) -> (Router, Arc<Router>) {
+    let mut public = Router::new();
+    let internal = Arc::new_cyclic(|weak| {
+        app.internal_router = weak.clone();
+        public = routes(app.clone());
+        public.clone().merge(crate::docs::openapi_route())
+    });
+    (public, internal)
 }
 
 async fn get_release_settings(State(app): State<App>) -> Result<Json<ReleaseSettings>> {

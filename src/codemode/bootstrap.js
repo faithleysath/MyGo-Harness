@@ -3,7 +3,15 @@
     const parse = JSON.parse;
     const objectTag = Object.prototype.toString;
     const isView = ArrayBuffer.isView;
-    const call = (op, args, data) => io(op, stringify(args), data);
+    const call = (op, args, data, textDelivery) => io(op, stringify(args), data, textDelivery);
+    const getProto = Object.getPrototypeOf;
+    const hasOwn = Object.hasOwn;
+    const byteProto = Uint8Array.prototype;
+    const typedProto = getProto(byteProto);
+    const objectProto = Object.prototype;
+    // A thenable Uint8Array must still pass through normal promise resolution.
+    const plainBytes = () => getProto(byteProto) === typedProto && getProto(typedProto) === objectProto
+        && !hasOwn(byteProto, 'then') && !hasOwn(typedProto, 'then') && !hasOwn(objectProto, 'then');
     const chunkSize = 64 * 1024;
     const headerProto = Object.defineProperty(Object.create(null), 'get', {
         value(name) {
@@ -214,9 +222,11 @@
                     if (stream && (offset !== undefined || length !== undefined)) {
                         throw new TypeError('offset and length require a buffered read');
                     }
-                    const value = await call('fs.read', { node, path, encoding, stream, offset, length });
+                    let decoded = false;
+                    const textDelivery = encoding === 'utf8' && !stream ? () => (decoded = plainBytes()) : undefined;
+                    const value = await call('fs.read', { node, path, encoding, stream, offset, length }, undefined, textDelivery);
                     if (stream) return reader(value);
-                    return encoding === 'utf8' ? decode(value, false) : value;
+                    return encoding === 'utf8' && !decoded ? decode(value, false) : value;
                 },
                 async write(path, data, opts) {
                     const { append } = expectOpts(opts, 'fs.write');
