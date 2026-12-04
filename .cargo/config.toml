@@ -1,0 +1,4 @@
+[target.'cfg(all(target_os = "windows", target_env = "msvc"))']
+# Statically link the MSVC C runtime so mygo.exe runs on clean Windows systems
+# without requiring the Visual C++ Redistributable (VCRUNTIME140.dll).
+rustflags = ["-C", "target-feature=+crt-static"]
