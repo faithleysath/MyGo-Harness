@@ -40,6 +40,8 @@ pub const CLUSTER_ALPN: &[u8] = b"mygo/cluster/1";
 pub const CAP_ALPN: &[u8] = b"mygo/cap/1";
 pub const EXEC_ALPN: &[u8] = b"mygo/exec/1";
 const JOIN_ALPN: &[u8] = b"mygo/join/1";
+pub const CLUSTER_WIRE_VERSION: u16 = 2;
+const INCOMPATIBLE_WIRE: &str = "incompatible wire version; upgrade all nodes";
 const MAX_CAP_CONNS_PER_PEER: usize = 4;
 const MAX_EXEC_CONNS_PER_PEER: usize = 2;
 const HANDSHAKE_MAX_BYTES: usize = 64 * 1024;
@@ -61,10 +63,14 @@ pub const RPC_WRITE_DEADLINE: Duration = Duration::from_secs(20);
 #[serde(tag = "type", rename_all = "snake_case")]
 enum AuthMsg {
     Init {
+        #[serde(default)] // A missing version decodes as zero and fails the handshake guard.
+        wire_version: u16,
         nonce: [u8; 32],
         peer: PeerInfo,
     },
     Challenge {
+        #[serde(default)] // A missing version decodes as zero and fails the handshake guard.
+        wire_version: u16,
         nonce: [u8; 32],
         mac: [u8; 32],
         peer: PeerInfo,
@@ -74,6 +80,8 @@ enum AuthMsg {
     },
     Ok,
     Admission {
+        #[serde(default)] // A missing version decodes as zero and fails the handshake guard.
+        wire_version: u16,
         ok: bool,
         #[serde(default)]
         reason: Option<String>,
@@ -336,6 +344,7 @@ pub struct ClusterNet {
 
 fn auth_mac(
     cluster_secret: &[u8; 32],
+    wire_version: u16,
     label: &[u8],
     first_id: &str,
     second_id: &str,
@@ -344,6 +353,7 @@ fn auth_mac(
 ) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new_keyed(cluster_secret);
     hasher.update(label);
+    hasher.update(&wire_version.to_be_bytes());
     hasher.update(first_id.as_bytes());
     hasher.update(b"\0");
     hasher.update(second_id.as_bytes());
@@ -569,7 +579,27 @@ async fn read_auth(recv: &mut RecvStream) -> Result<AuthMsg> {
     recv.read_exact(&mut buf)
         .await
         .map_err(|e| Error::internal(format!("auth body read failed: {e}")))?;
-    serde_json::from_slice(&buf).map_err(|_| Error::bad("invalid auth message"))
+    let msg = serde_json::from_slice(&buf).map_err(|_| Error::bad("invalid auth message"))?;
+    match &msg {
+        AuthMsg::Init { wire_version, .. }
+        | AuthMsg::Challenge { wire_version, .. }
+        | AuthMsg::Admission { wire_version, .. }
+            if *wire_version != CLUSTER_WIRE_VERSION =>
+        {
+            Err(Error::bad(INCOMPATIBLE_WIRE))
+        }
+        _ => Ok(msg),
+    }
+}
+
+fn close_auth_failure(conn: &Connection, err: &Error) {
+    let reason = if err.1 == INCOMPATIBLE_WIRE {
+        tracing::warn!(peer = %conn.remote_id(), alpn = %String::from_utf8_lossy(conn.alpn()), "{INCOMPATIBLE_WIRE}");
+        INCOMPATIBLE_WIRE.as_bytes()
+    } else {
+        b"auth failed"
+    };
+    conn.close(1u32.into(), reason);
 }
 
 struct DialGuard {
@@ -1199,7 +1229,7 @@ impl ClusterNet {
         let remote_peer = match res {
             Ok(Ok(info)) => info,
             Ok(Err(e)) => {
-                conn.close(1u32.into(), b"auth failed");
+                close_auth_failure(&conn, &e);
                 return Err(e);
             }
             Err(_) => {
@@ -1257,7 +1287,7 @@ impl ClusterNet {
         let (_peer, _send, mut recv) = match auth {
             Ok(Ok(ok)) => ok,
             Ok(Err(e)) => {
-                conn.close(1u32.into(), b"auth failed");
+                close_auth_failure(&conn, &e);
                 return Err(if e.0 == axum::http::StatusCode::BAD_REQUEST {
                     Error::conflict(e.1)
                 } else {
@@ -1273,7 +1303,11 @@ impl ClusterNet {
             }
         };
         let reply = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_auth(&mut recv)).await;
-        conn.close(0u32.into(), b"admission complete");
+        if let Ok(Err(e)) = &reply {
+            close_auth_failure(&conn, e);
+        } else {
+            conn.close(0u32.into(), b"admission complete");
+        }
         match reply {
             Ok(Ok(AuthMsg::Admission { ok: true, .. })) => Ok(()),
             Ok(Ok(AuthMsg::Admission { reason, .. })) => Err(Error::conflict(
@@ -1333,8 +1367,12 @@ impl ClusterNet {
         };
         let remote_peer = match res {
             Ok(Ok(info)) => info,
-            _ => {
-                conn.close(1u32.into(), b"unauthorized");
+            Ok(Err(e)) => {
+                close_auth_failure(&conn, &e);
+                return;
+            }
+            Err(_) => {
+                conn.close(1u32.into(), b"auth timeout");
                 return;
             }
         };
@@ -1382,22 +1420,30 @@ impl ClusterNet {
         write_auth(
             &mut send,
             &AuthMsg::Init {
+                wire_version: CLUSTER_WIRE_VERSION,
                 nonce: client_nonce,
                 peer: self_info,
             },
         )
         .await?;
 
-        let (server_nonce, server_mac, remote_peer) = match read_auth(&mut recv).await? {
-            AuthMsg::Challenge { nonce, mac, peer } => (nonce, mac, peer),
-            _ => return Err(Error::bad("unexpected auth challenge")),
-        };
+        let (wire_version, server_nonce, server_mac, remote_peer) =
+            match read_auth(&mut recv).await? {
+                AuthMsg::Challenge {
+                    wire_version,
+                    nonce,
+                    mac,
+                    peer,
+                } => (wire_version, nonce, mac, peer),
+                _ => return Err(Error::bad("unexpected auth challenge")),
+            };
         let remote_id = conn.remote_id().to_string();
         if remote_peer.node_id != remote_id {
             return Err(Error::bad("remote peer identity mismatch"));
         }
         let expected_server_mac = auth_mac(
             cluster_secret,
+            wire_version,
             srv_label,
             &remote_id,
             &local.node_id,
@@ -1409,6 +1455,7 @@ impl ClusterNet {
         }
         let client_mac = auth_mac(
             cluster_secret,
+            wire_version,
             cli_label,
             &local.node_id,
             &remote_id,
@@ -1450,8 +1497,12 @@ impl ClusterNet {
             .accept_bi()
             .await
             .map_err(|e| Error::internal(format!("auth accept failed: {e}")))?;
-        let (client_nonce, remote_peer) = match read_auth(&mut recv).await? {
-            AuthMsg::Init { nonce, peer } => (nonce, peer),
+        let (wire_version, client_nonce, remote_peer) = match read_auth(&mut recv).await? {
+            AuthMsg::Init {
+                wire_version,
+                nonce,
+                peer,
+            } => (wire_version, nonce, peer),
             _ => return Err(Error::bad("expected auth init")),
         };
         if remote_peer.node_id != remote_id {
@@ -1461,6 +1512,7 @@ impl ClusterNet {
         getrandom::fill(&mut server_nonce).map_err(|_| Error::internal("entropy unavailable"))?;
         let server_mac = auth_mac(
             cluster_secret,
+            wire_version,
             srv_label,
             &local.node_id,
             &remote_id,
@@ -1471,6 +1523,7 @@ impl ClusterNet {
         write_auth(
             &mut send,
             &AuthMsg::Challenge {
+                wire_version,
                 nonce: server_nonce,
                 mac: server_mac,
                 peer: self_info,
@@ -1483,6 +1536,7 @@ impl ClusterNet {
         };
         let expected_client_mac = auth_mac(
             cluster_secret,
+            wire_version,
             cli_label,
             &remote_id,
             &local.node_id,
@@ -1515,8 +1569,12 @@ impl ClusterNet {
         };
         let (remote_peer, mut send, _recv) = match res {
             Ok(Ok(ok)) => ok,
-            _ => {
-                conn.close(1u32.into(), b"unauthorized");
+            Ok(Err(e)) => {
+                close_auth_failure(&conn, &e);
+                return;
+            }
+            Err(_) => {
+                conn.close(1u32.into(), b"auth timeout");
                 return;
             }
         };
@@ -1546,10 +1604,12 @@ impl ClusterNet {
             .await;
         let msg = match admission {
             Ok(()) => AuthMsg::Admission {
+                wire_version: CLUSTER_WIRE_VERSION,
                 ok: true,
                 reason: None,
             },
             Err(err) => AuthMsg::Admission {
+                wire_version: CLUSTER_WIRE_VERSION,
                 ok: false,
                 reason: Some(if err.0 == axum::http::StatusCode::CONFLICT {
                     err.1
@@ -1735,7 +1795,7 @@ impl ClusterNet {
         match auth {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
-                conn.close(1u32.into(), b"auth failed");
+                close_auth_failure(&conn, &e);
                 return Err(e.to_string());
             }
             Err(_) => {

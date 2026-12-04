@@ -443,7 +443,10 @@ pub struct ItemWire {
     pub id: ItemId,
     pub session_id: SessionId,
     pub kind: String,
+    #[serde(skip)]
     pub payload: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_payload_len: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload_len: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4102,7 +4105,7 @@ pub fn read_catalog_delta(
 }
 
 enum SessionEventKey {
-    Item { id: ItemId, oversized: bool },
+    Item(ItemId),
     ContextNode(ContextNodeId),
     TurnSettled(ContextNodeId),
     InvalidatedWarning(ItemId),
@@ -4111,7 +4114,6 @@ enum SessionEventKey {
 
 struct SessionEventMeta {
     origin_seq: i64,
-    est_bytes: usize,
     unpacked_bytes: usize,
     key: SessionEventKey,
 }
@@ -4182,7 +4184,7 @@ pub fn read_session_delta(
     {
         return Ok(delta);
     }
-    let mut unpacked_total = 0usize;
+    let mut inline_bytes = 0usize;
     let mut referenced_attachments = HashSet::new();
 
     let mut item_meta_stmt = conn.prepare_cached(size_sql!(
@@ -4222,7 +4224,7 @@ pub fn read_session_delta(
         if local_max <= remote_seq {
             continue;
         }
-        if total_bytes >= MAX_DELTA_BYTES || unpacked_total >= MAX_DELTA_BYTES {
+        if total_bytes >= MAX_DELTA_BYTES {
             delta.has_more = true;
             break;
         }
@@ -4236,20 +4238,10 @@ pub fn read_session_delta(
                     params![sid, &origin_node_id, remote_seq, DELTA_PAGE_LIMIT as i64],
                     |r| {
                         let raw_len = usize::try_from(r.get::<_, i64>(2)?).unwrap_or(0);
-                        let oversized = raw_len > MAX_INLINE_ITEM_PAYLOAD_BYTES;
-                        let est_bytes = if oversized {
-                            512
-                        } else {
-                            raw_len.saturating_mul(2).saturating_add(512)
-                        };
                         Ok(SessionEventMeta {
                             origin_seq: r.get(1)?,
-                            est_bytes,
                             unpacked_bytes: raw_len.saturating_add(512),
-                            key: SessionEventKey::Item {
-                                id: r.get(0)?,
-                                oversized,
-                            },
+                            key: SessionEventKey::Item(r.get(0)?),
                         })
                     },
                 )?
@@ -4264,7 +4256,6 @@ pub fn read_session_delta(
                     |r| {
                         Ok(SessionEventMeta {
                             origin_seq: r.get(1)?,
-                            est_bytes: 256,
                             unpacked_bytes: 256,
                             key: SessionEventKey::ContextNode(r.get(0)?),
                         })
@@ -4281,7 +4272,6 @@ pub fn read_session_delta(
                     |r| {
                         Ok(SessionEventMeta {
                             origin_seq: r.get(1)?,
-                            est_bytes: 192,
                             unpacked_bytes: 192,
                             key: SessionEventKey::TurnSettled(r.get(0)?),
                         })
@@ -4298,7 +4288,6 @@ pub fn read_session_delta(
                     |r| {
                         Ok(SessionEventMeta {
                             origin_seq: r.get(1)?,
-                            est_bytes: 192,
                             unpacked_bytes: 192,
                             key: SessionEventKey::InvalidatedWarning(r.get(0)?),
                         })
@@ -4315,7 +4304,6 @@ pub fn read_session_delta(
                     |r| {
                         Ok(SessionEventMeta {
                             origin_seq: r.get(1)?,
-                            est_bytes: 192,
                             unpacked_bytes: 192,
                             key: SessionEventKey::PrunedContextNode(r.get(0)?),
                         })
@@ -4332,31 +4320,21 @@ pub fn read_session_delta(
         let mut broke_early = false;
         let mut selected = Vec::new();
         for ev in events {
-            if total_bytes > 0
-                && (total_bytes.saturating_add(ev.est_bytes) > MAX_DELTA_BYTES
-                    || unpacked_total.saturating_add(ev.unpacked_bytes) > MAX_DELTA_BYTES)
-            {
+            if total_bytes > 0 && total_bytes.saturating_add(ev.unpacked_bytes) > MAX_DELTA_BYTES {
                 delta.has_more = true;
                 broke_early = true;
                 break;
             }
-            total_bytes += ev.est_bytes;
-            unpacked_total += ev.unpacked_bytes;
+            total_bytes += ev.unpacked_bytes;
             last_seq = last_seq.max(ev.origin_seq);
             selected.push((ev.key, ev.origin_seq));
         }
 
         let mut item_ids = Vec::new();
-        let mut oversized_ids = HashSet::new();
         let mut nodes = Vec::new();
         for (key, origin_seq) in selected {
             match key {
-                SessionEventKey::Item { id, oversized } => {
-                    item_ids.push(id);
-                    if oversized {
-                        oversized_ids.insert(id);
-                    }
-                }
+                SessionEventKey::Item(id) => item_ids.push(id),
                 SessionEventKey::ContextNode(id) => nodes.push(id),
                 // These three immutable facts are fully covered by the selection query.
                 SessionEventKey::TurnSettled(context_node_id) => {
@@ -4397,6 +4375,7 @@ pub fn read_session_delta(
                     session_id: r.get(1)?,
                     kind: r.get(2)?,
                     payload: r.get(3)?,
+                    inline_payload_len: None,
                     payload_len: None,
                     payload_hash: None,
                     target_id: r.get(4)?,
@@ -4415,13 +4394,17 @@ pub fn read_session_delta(
             ) {
                 collect_attachment_refs_from_item(&item.payload, &mut referenced_attachments);
             }
-            if oversized_ids.contains(&item.id)
-                || item.payload.len() > MAX_INLINE_ITEM_PAYLOAD_BYTES
-            {
+            if item.payload.len() > MAX_INLINE_ITEM_PAYLOAD_BYTES {
                 let bytes = item.payload.as_bytes();
                 item.payload_len = Some(bytes.len() as u64);
                 item.payload_hash = Some(*blake3::hash(bytes).as_bytes());
                 item.payload = String::new();
+            } else {
+                inline_bytes += item.payload.len();
+                if inline_bytes > super::net::RPC_BODY_MAX {
+                    return Err(Error::bad("SessionDelta inline body exceeds limit"));
+                }
+                item.inline_payload_len = Some(item.payload.len() as u32);
             }
             delta.items.push(item);
         }

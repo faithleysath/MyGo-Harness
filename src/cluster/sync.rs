@@ -29,8 +29,8 @@ use crate::{
             session_branch_complete, session_scope, touch_hot_session,
         },
         net::{
-            ClusterNet, RPC_BODY_MAX, RPC_READ_DEADLINE, RPC_REQ_HEADER_MAX, RPC_RESP_HEADER_MAX,
-            RPC_WRITE_DEADLINE, read_frame_bounded, write_frame_timed,
+            ClusterNet, RPC_BODY_MAX, RPC_BYTE_UNIT, RPC_READ_DEADLINE, RPC_REQ_HEADER_MAX,
+            RPC_RESP_HEADER_MAX, RPC_WRITE_DEADLINE, read_frame_bounded, write_frame_timed,
         },
     },
     events::Hub,
@@ -38,12 +38,10 @@ use crate::{
     store::{Db, Store, session},
 };
 
-const ATT_CHUNK_SIZE: usize = 256 * 1024;
 const MAX_ITEM_PAYLOAD_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_CHUNK_CONCURRENCY: usize = 4;
-const ITEM_CHUNK_WINDOW: usize = 8;
 const SESSION_SYNC_WINDOW: usize = 6;
-const MAX_ATT_BYTE_PERMITS: usize = 512; // 128 MiB across temporary files (256 KiB units)
+const MAX_ATT_BYTE_PERMITS: usize = 128 * 1024 * 1024 / RPC_BYTE_UNIT;
 const ATTACHMENT_HASH_BATCH: usize = 64;
 const MAX_ATTACHMENT_PROBES: usize = 8;
 const MAX_INBOUND_QUEUE: usize = 4096;
@@ -186,36 +184,24 @@ struct MissingAttachment {
     len: i64,
 }
 
-// Start independent offsets concurrently. Fill a short reply to its range boundary
-// before yielding any data from the next offset. The window bounds queued bodies.
+// Each in-flight response owns exactly one disjoint range, in offset order.
 fn ordered_chunks<F: Future<Output = Result<Vec<u8>>>>(
     total: usize,
-    size: usize,
-    window: usize,
     fetch: impl Fn(usize, usize) -> F,
 ) -> impl Stream<Item = Result<Vec<u8>>> {
-    async_stream::try_stream! {
-        let checked = async |offset: usize, len: usize| {
-            let bytes = fetch(offset, len).await?;
-            if bytes.is_empty() || bytes.len() > len { return Err(Error::bad("invalid chunk size")); }
-            Ok(bytes)
-        };
-        let mut first = stream::iter((0..total).step_by(size)).map(|start| {
-            let end = (start + size).min(total);
-            let request = checked(start, end - start);
-            async move { (start, end, request.await) }
-        }).buffered(window);
-        while let Some((mut offset, end, first_chunk)) = first.next().await {
-            let mut chunk = first_chunk?;
-            loop {
-                let len = chunk.len();
-                offset += len;
-                yield chunk;
-                if offset == end { break; }
-                chunk = checked(offset, len.min(end - offset)).await?;
+    stream::iter((0..total).step_by(RPC_BODY_MAX))
+        .map(move |offset| {
+            let len = RPC_BODY_MAX.min(total - offset);
+            let request = fetch(offset, len);
+            async move {
+                let bytes = request.await?;
+                if bytes.len() != len {
+                    return Err(Error::bad("chunk length does not match requested range"));
+                }
+                Ok(bytes)
             }
-        }
-    }
+        })
+        .buffered(MAX_CHUNK_CONCURRENCY)
 }
 
 fn missing_attachment(
@@ -379,9 +365,20 @@ impl SyncEngine {
                     > 24
             }
             RpcResp::SessionDelta(d) => {
-                d.items.len() + d.context_nodes.len() > 24
-                    || d.items.iter().map(|i| i.payload.len()).sum::<usize>()
-                        > OFFLOAD_BYTES_THRESHOLD
+                // Fixed metadata alone can exceed 64 KiB on dense pages. Payloads travel in the body.
+                let rows = d.items.len()
+                    + d.context_nodes.len()
+                    + d.turn_settled.len()
+                    + d.invalidated_warnings.len()
+                    + d.pruned_context_nodes.len()
+                    + d.attachments.len();
+                rows * 128
+                    + d.items
+                        .iter()
+                        .filter_map(|i| i.idempotency_key.as_ref())
+                        .map(String::len)
+                        .sum::<usize>()
+                    > OFFLOAD_BYTES_THRESHOLD
             }
             RpcResp::OAuthRefreshResult { server: Some(s), .. } => {
                 s.config_json.len()
@@ -889,14 +886,19 @@ impl SyncEngine {
                 Ok((RpcResp::CatalogDelta(delta), None))
             }
             RpcReq::SessionSync { session_id, vector } => {
-                let delta = self
+                let mut delta = self
                     .db
                     .call(move |s| {
                         assert_membership_gen(&s.conn, conn_gen)?;
                         read_session_delta(&s.conn, s.has_octet_length, session_id, &vector)
                     })
                     .await?;
-                Ok((RpcResp::SessionDelta(delta), None))
+                let len = delta.items.iter().map(|i| i.payload.len()).sum();
+                let mut body = Vec::with_capacity(len);
+                for item in &mut delta.items {
+                    body.extend_from_slice(std::mem::take(&mut item.payload).as_bytes());
+                }
+                Ok((RpcResp::SessionDelta(delta), Some(body)))
             }
             RpcReq::GetItemPayloadChunk {
                 session_id,
@@ -905,7 +907,7 @@ impl SyncEngine {
                 len,
             } => {
                 let req_len = usize::try_from(len).unwrap_or(0);
-                if req_len == 0 || req_len > ATT_CHUNK_SIZE || offset > MAX_ITEM_PAYLOAD_BYTES {
+                if req_len == 0 || req_len > RPC_BODY_MAX || offset > MAX_ITEM_PAYLOAD_BYTES {
                     return Err(Error::bad("invalid item payload chunk request"));
                 }
                 let chunk = self
@@ -1202,50 +1204,51 @@ impl SyncEngine {
             .await;
     }
 
-    pub(crate) fn validate_session_delta_budget(delta: &SessionDelta) -> Result<u32> {
-        let mut total_unpacked_bytes: u64 = 0;
-        let mut total_oversized_units: u32 = 0;
-        let mut oversized_items: usize = 0;
-        let mut window_units = 0;
-        for item in &delta.items {
-            match (item.payload_len, item.payload_hash) {
-                (Some(expected_len), Some(_)) => {
-                    if expected_len == 0 || expected_len > MAX_ITEM_PAYLOAD_BYTES {
-                        return Err(Error::bad("invalid oversized item payload length"));
-                    }
-                    if item.payload.is_empty() {
-                        oversized_items += 1;
-                    }
-                    total_unpacked_bytes = total_unpacked_bytes.saturating_add(expected_len);
-                    let units = u32::try_from(expected_len.div_ceil(ATT_CHUNK_SIZE as u64))
-                        .map_err(|_| Error::bad("item payload budget overflow"))?
-                        .max(1);
-                    total_oversized_units = total_oversized_units.saturating_add(units);
-                    if item.payload.is_empty() {
-                        window_units = window_units.max(units.min(ITEM_CHUNK_WINDOW as u32));
-                    }
+    fn unpack_session_delta(delta: &mut SessionDelta, mut body: &[u8]) -> Result<u32> {
+        if body.len() > RPC_BODY_MAX {
+            return Err(Error::bad("SessionDelta body exceeds limit"));
+        }
+        let mut staged = body.len() as u64;
+        let mut window = 0;
+        for item in &mut delta.items {
+            match (item.inline_payload_len, item.payload_len, item.payload_hash) {
+                (Some(len), None, None)
+                    if len as usize <= ledger::MAX_INLINE_ITEM_PAYLOAD_BYTES =>
+                {
+                    let (raw, rest) = body
+                        .split_at_checked(len as usize)
+                        .ok_or_else(|| Error::bad("truncated SessionDelta inline payload"))?;
+                    item.payload = std::str::from_utf8(raw)
+                        .map_err(|_| Error::bad("SessionDelta inline payload is not UTF-8"))?
+                        .to_owned();
+                    body = rest;
                 }
-                (Some(_), None) | (None, Some(_)) => {
-                    return Err(Error::bad("incomplete item payload metadata"));
+                (None, Some(len), Some(_)) if len > 0 && len <= MAX_ITEM_PAYLOAD_BYTES => {
+                    staged += len;
+                    window = window.max(len.min((RPC_BODY_MAX * MAX_CHUNK_CONCURRENCY) as u64));
                 }
-                (None, None) => {
-                    total_unpacked_bytes =
-                        total_unpacked_bytes.saturating_add(item.payload.len() as u64);
-                }
+                _ => return Err(Error::bad("invalid SessionDelta item payload metadata")),
             }
         }
-        let within_delta = total_unpacked_bytes <= ledger::MAX_DELTA_BYTES as u64;
-        let single_oversized = oversized_items == 1
+        if !body.is_empty() {
+            return Err(Error::bad("trailing bytes in SessionDelta body"));
+        }
+        let single_oversized = window > 0
             && delta.items.len() == 1
             && delta.context_nodes.is_empty()
             && delta.turn_settled.is_empty()
             && delta.invalidated_warnings.is_empty()
-            && delta.pruned_context_nodes.is_empty()
-            && total_unpacked_bytes <= MAX_ITEM_PAYLOAD_BYTES;
-        if !within_delta && !single_oversized {
-            return Err(Error::bad("SessionDelta unpacked payload exceeds page budget"));
+            && delta.pruned_context_nodes.is_empty();
+        if staged > ledger::MAX_DELTA_BYTES as u64 && !single_oversized {
+            return Err(Error::bad(
+                "SessionDelta unpacked payload exceeds page budget",
+            ));
         }
-        Ok(total_oversized_units.saturating_add(window_units))
+        Ok(if window == 0 {
+            0
+        } else {
+            (staged + window).div_ceil(RPC_BYTE_UNIT as u64) as u32
+        })
     }
 
     async fn fetch_item_payload(
@@ -1263,38 +1266,41 @@ impl SyncEngine {
         let total_len = usize::try_from(expected_len)
             .map_err(|_| Error::bad("oversized item payload length overflow"))?;
 
-        let chunks = ordered_chunks(
-            total_len,
-            ATT_CHUNK_SIZE,
-            ITEM_CHUNK_WINDOW,
-            |offset, len| async move {
-                if self.net.membership_gen() != expected_mgen {
-                    return Err(Error::conflict(
-                        "cluster membership changed during payload fetch",
-                    ));
-                }
-                let (resp, chunk) = self
-                    .rpc(
-                        peer_id,
-                        expected_mgen,
-                        &RpcReq::GetItemPayloadChunk {
-                            session_id: sid,
-                            item_id,
-                            offset: offset as u64,
-                            len: len as u32,
-                        },
-                        RPC_TIMEOUT_DATA,
-                    )
-                    .await?;
-                if !matches!(resp, RpcResp::ItemPayloadChunk) {
-                    return Err(Error::bad("unexpected GetItemPayloadChunk response"));
-                }
-                Ok(chunk)
-            },
-        );
+        let chunks = ordered_chunks(total_len, |offset, len| async move {
+            if self.net.membership_gen() != expected_mgen {
+                return Err(Error::conflict(
+                    "cluster membership changed during payload fetch",
+                ));
+            }
+            let (resp, chunk) = self
+                .rpc(
+                    peer_id,
+                    expected_mgen,
+                    &RpcReq::GetItemPayloadChunk {
+                        session_id: sid,
+                        item_id,
+                        offset: offset as u64,
+                        len: len as u32,
+                    },
+                    RPC_TIMEOUT_DATA,
+                )
+                .await?;
+            if !matches!(resp, RpcResp::ItemPayloadChunk) {
+                return Err(Error::bad("unexpected GetItemPayloadChunk response"));
+            }
+            Ok(chunk)
+        });
         tokio::pin!(chunks);
-        let mut buf = Vec::with_capacity(total_len);
+        let mut buf = if total_len <= RPC_BODY_MAX {
+            chunks
+                .try_next()
+                .await?
+                .ok_or_else(|| Error::bad("missing item payload chunk"))?
+        } else {
+            Vec::with_capacity(total_len)
+        };
         let mut hasher = blake3::Hasher::new();
+        hasher.update(&buf);
         while let Some(chunk) = chunks.try_next().await? {
             hasher.update(&chunk);
             buf.extend_from_slice(&chunk);
@@ -1491,7 +1497,7 @@ impl SyncEngine {
                 caught_up = true;
                 break;
             };
-            let (resp, _) = self
+            let (resp, body) = self
                 .rpc(
                     peer_id,
                     expected_mgen,
@@ -1511,7 +1517,8 @@ impl SyncEngine {
             if self.net.membership_gen() != expected_mgen {
                 break;
             }
-            let total_oversized_units = Self::validate_session_delta_budget(&delta)?;
+            let total_oversized_units = Self::unpack_session_delta(&mut delta, &body)?;
+            drop(body);
             let page_budget = if total_oversized_units > 0 {
                 Some(
                     tokio::time::timeout(
@@ -1528,34 +1535,11 @@ impl SyncEngine {
                 None
             };
             for item in &mut delta.items {
-                match (item.payload_len, item.payload_hash) {
-                    (Some(expected_len), Some(expected_hash)) => {
-                        if item.payload.is_empty() {
-                            item.payload = self
-                                .fetch_item_payload(
-                                    peer_id,
-                                    sid,
-                                    item.id,
-                                    expected_len,
-                                    expected_hash,
-                                    expected_mgen,
-                                )
-                                .await?;
-                        } else {
-                            let bytes = item.payload.as_bytes();
-                            if bytes.len() as u64 != expected_len
-                                || blake3::hash(bytes).as_bytes() != &expected_hash
-                            {
-                                return Err(Error::bad("inline item payload checksum mismatch"));
-                            }
-                        }
-                        item.payload_len = None;
-                        item.payload_hash = None;
-                    }
-                    (Some(_), None) | (None, Some(_)) => {
-                        return Err(Error::bad("incomplete item payload metadata"));
-                    }
-                    (None, None) => {}
+                if let (Some(len), Some(hash)) = (item.payload_len.take(), item.payload_hash.take())
+                {
+                    item.payload = self
+                        .fetch_item_payload(peer_id, sid, item.id, len, hash, expected_mgen)
+                        .await?;
                 }
             }
             let has_more = delta.has_more;
@@ -2111,7 +2095,7 @@ impl SyncEngine {
     ) -> Result<()> {
         let total_len = att.len as usize;
         let buffered = total_len.min(RPC_BODY_MAX * MAX_CHUNK_CONCURRENCY);
-        let units = (total_len + buffered).div_ceil(ATT_CHUNK_SIZE);
+        let units = (total_len + buffered).div_ceil(RPC_BYTE_UNIT);
         let budget = tokio::time::timeout(
             RPC_TIMEOUT_DATA,
             self.att_byte_budget
@@ -2121,52 +2105,39 @@ impl SyncEngine {
         .await
         .map_err(|_| Error::conflict("attachment staging budget saturated"))?
         .map_err(|_| Error::internal("attachment budget closed"))?;
-        let chunks = ordered_chunks(
-            total_len,
-            RPC_BODY_MAX,
-            MAX_CHUNK_CONCURRENCY,
-            |offset, len| {
-                let mut sources = holders.clone();
-                async move {
-                    let mut tried = 0;
-                    loop {
-                        let peer = sources.borrow_and_update().get(tried).cloned();
-                        if let Some(peer) = peer {
-                            let mut want = len;
-                            loop {
-                                if self.net.membership_gen() != mgen {
-                                    return Err(Error::conflict(
-                                        "cluster membership changed during attachment fetch",
-                                    ));
-                                }
-                                let req = RpcReq::GetAttachmentChunk {
-                                    content_hash: att.hash,
-                                    offset: offset as u64,
-                                    len: want as u32,
-                                };
-                                if let Ok((RpcResp::AttachmentChunk, bytes)) =
-                                    self.rpc(&peer, mgen, &req, RPC_TIMEOUT_DATA).await
-                                    && !bytes.is_empty()
-                                    && bytes.len() <= want
-                                {
-                                    return Ok(bytes);
-                                }
-                                if want <= ATT_CHUNK_SIZE {
-                                    break;
-                                }
-                                want = ATT_CHUNK_SIZE;
-                            }
-                            tried += 1;
-                        } else if sources.changed().await.is_err() {
-                            return Err(Error::conflict(format!(
-                                "failed to download attachment {} at offset {offset}",
-                                att.id
-                            )));
+        let chunks = ordered_chunks(total_len, |offset, len| {
+            let mut sources = holders.clone();
+            async move {
+                let mut tried = 0;
+                loop {
+                    let peer = sources.borrow_and_update().get(tried).cloned();
+                    if let Some(peer) = peer {
+                        if self.net.membership_gen() != mgen {
+                            return Err(Error::conflict(
+                                "cluster membership changed during attachment fetch",
+                            ));
                         }
+                        let req = RpcReq::GetAttachmentChunk {
+                            content_hash: att.hash,
+                            offset: offset as u64,
+                            len: len as u32,
+                        };
+                        if let Ok((RpcResp::AttachmentChunk, bytes)) =
+                            self.rpc(&peer, mgen, &req, RPC_TIMEOUT_DATA).await
+                            && bytes.len() == len
+                        {
+                            return Ok(bytes);
+                        }
+                        tried += 1;
+                    } else if sources.changed().await.is_err() {
+                        return Err(Error::conflict(format!(
+                            "failed to download attachment {} at offset {offset}",
+                            att.id
+                        )));
                     }
                 }
-            },
-        );
+            }
+        });
         tokio::pin!(chunks);
         let mut staged = (
             self.run_blocking(tempfile::tempfile).await??,

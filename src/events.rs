@@ -1,6 +1,5 @@
 use crate::{
     App, Error, Result,
-    cluster::exec::RelayedEvent,
     id::{CallId, ItemId, SessionId},
     store::session,
 };
@@ -29,13 +28,16 @@ use tokio::sync::broadcast::{
 use tokio_util::sync::CancellationToken;
 
 const MAX_DRAFT_FIELD_BYTES: usize = 256 * 1024;
+const MAX_RELAY_DRAFT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RELAY_DRAFT_ITEMS: usize = 4096;
 const GLOBAL_CHANNEL_CAPACITY: usize = 256;
 const SESSION_CHANNEL_CAPACITY: usize = 256;
 
 #[derive(Clone)]
 pub struct Notice {
     seq: u64,
-    name: &'static str,
+    name_len: usize,
+    remote: bool,
     item_id: Option<ItemId>,
     frame: Bytes,
 }
@@ -55,19 +57,25 @@ impl Notice {
         frame.extend_from_slice(b"\n\n");
         Ok(Self {
             seq,
-            name,
+            name_len: name.len(),
+            remote: false,
             item_id,
             frame: frame.into(),
         })
     }
 
-    pub fn name(&self) -> &'static str {
-        self.name
+    pub fn name(&self) -> &str {
+        let start = b"event: ".len();
+        std::str::from_utf8(&self.frame[start..start + self.name_len]).expect("SSE event name")
+    }
+
+    pub fn item_id(&self) -> Option<ItemId> {
+        self.item_id
     }
 
     // Only compact JSON produced by json() enters a Notice.
     pub fn data(&self) -> &str {
-        let start = b"event: ".len() + self.name.len() + b"\ndata: ".len();
+        let start = b"event: ".len() + self.name_len + b"\ndata: ".len();
         std::str::from_utf8(&self.frame[start..self.frame.len() - 2]).expect("serialized JSON")
     }
 }
@@ -117,7 +125,7 @@ fn sse_response(stream: impl Stream<Item = Bytes> + Send + 'static) -> Response 
         .into_response()
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct DraftItem {
     // The former Value snapshot sorted these keys lexicographically.
     arguments: String,
@@ -134,6 +142,12 @@ struct DraftItem {
 impl DraftItem {
     fn bytes(&self) -> usize {
         self.arguments.len() + self.text.len() + self.reasoning.len()
+    }
+
+    fn metadata_bytes(&self) -> usize {
+        self.kind.len()
+            + self.name.as_ref().map_or(0, String::len)
+            + self.call_id.as_ref().map_or(0, String::len)
     }
 
     fn new(output_index: u32, kind: String, name: Option<String>, call_id: Option<String>) -> Self {
@@ -153,6 +167,7 @@ struct ActiveDraft {
     llm_call_id: CallId,
     items: BTreeMap<u32, DraftItem>,
     bytes: usize,
+    metadata_bytes: usize,
 }
 impl ActiveDraft {
     fn new(llm_call_id: CallId) -> Self {
@@ -160,22 +175,19 @@ impl ActiveDraft {
             llm_call_id,
             items: BTreeMap::new(),
             bytes: 0,
+            metadata_bytes: 0,
         }
     }
 }
 
 #[derive(Default)]
-struct SessionStream {
-    tx: Option<broadcast::WeakSender<Notice>>,
+struct DraftState {
     draft: Option<ActiveDraft>,
     last_cleared: Option<CallId>,
-    next_seq: u64,
-    view_changes: u64,
-    // Discarded on every draft mutation, even when no receiver advances next_seq.
     snapshot: Option<Notice>,
 }
 
-impl SessionStream {
+impl DraftState {
     fn draft_for(&mut self, call: CallId) -> &mut ActiveDraft {
         self.snapshot = None;
         if self.draft.as_ref().is_none_or(|d| d.llm_call_id != call) {
@@ -188,21 +200,61 @@ impl SessionStream {
         self.draft.as_ref().map_or(0, |d| d.bytes)
     }
 
-    fn subscribers(&self) -> usize {
-        self.tx
-            .as_ref()
-            .and_then(|w| w.upgrade())
-            .map_or(0, |tx| tx.receiver_count())
+    fn insert(&mut self, call: CallId, item: DraftItem) {
+        let draft = self.draft_for(call);
+        draft.bytes += item.bytes();
+        draft.metadata_bytes += item.metadata_bytes();
+        if let Some(old) = draft.items.insert(item.output_index, item) {
+            draft.bytes -= old.bytes();
+            draft.metadata_bytes -= old.metadata_bytes();
+        }
     }
 
-    fn send(&mut self, name: &'static str, item_id: Option<ItemId>, data: &impl Serialize) {
-        if let Some(tx) = self.tx.as_ref().and_then(|w| w.upgrade())
-            && tx.receiver_count() > 0
-            && let Ok(notice) = Notice::json(self.next_seq, name, item_id, data)
-        {
-            self.next_seq = self.next_seq.wrapping_add(1);
-            let _ = tx.send(notice);
+    fn append(&mut self, llm_call_id: CallId, output_index: u32, field: &str, delta: &str) {
+        let draft = self.draft_for(llm_call_id);
+        let item = draft.items.entry(output_index).or_insert_with(|| {
+            let kind = match field {
+                "arguments" => "function_call",
+                "reasoning" => "reasoning",
+                _ => "message",
+            };
+            draft.metadata_bytes += kind.len();
+            DraftItem::new(output_index, kind.to_owned(), None, None)
+        });
+        let target = match field {
+            "reasoning" => &mut item.reasoning,
+            "arguments" => &mut item.arguments,
+            _ => &mut item.text,
+        };
+        if target.len() < MAX_DRAFT_FIELD_BYTES {
+            let keep = delta.floor_char_boundary(MAX_DRAFT_FIELD_BYTES - target.len());
+            target.push_str(&delta[..keep]);
+            draft.bytes += keep;
         }
+    }
+
+    fn finish(&mut self, call: CallId, index: u32) -> bool {
+        if let Some(draft) = &mut self.draft
+            && draft.llm_call_id == call
+            && let Some(item) = draft.items.remove(&index)
+        {
+            draft.bytes -= item.bytes();
+            draft.metadata_bytes -= item.metadata_bytes();
+            self.snapshot = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear(&mut self, call: CallId) -> Option<bool> {
+        if self.draft.as_ref()?.llm_call_id != call {
+            return None;
+        }
+        let draft = self.draft.take()?;
+        self.snapshot = None;
+        self.last_cleared = Some(call);
+        Some(!draft.items.is_empty())
     }
 
     fn snapshot(&mut self) -> Option<Notice> {
@@ -239,6 +291,245 @@ impl SessionStream {
             };
         }
         self.snapshot.clone()
+    }
+}
+
+#[derive(Deserialize)]
+struct DraftPosition {
+    llm_call_id: CallId,
+    output_index: u32,
+}
+
+enum RelayUpdate {
+    Snapshot {
+        call: CallId,
+        items: Vec<DraftItem>,
+    },
+    Start {
+        call: CallId,
+        item: DraftItem,
+    },
+    Delta {
+        pos: DraftPosition,
+        field: String,
+        delta: String,
+    },
+    Finish(DraftPosition),
+    Clear(CallId),
+    Reset,
+    None,
+}
+
+impl RelayUpdate {
+    fn parse(event: &str, data: &str) -> serde_json::Result<Self> {
+        #[derive(Deserialize)]
+        struct Snapshot {
+            llm_call_id: CallId,
+            items: Vec<DraftItem>,
+        }
+        #[derive(Deserialize)]
+        struct Start {
+            #[serde(flatten)]
+            pos: DraftPosition,
+            kind: String,
+            name: Option<String>,
+            call_id: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Delta {
+            #[serde(flatten)]
+            pos: DraftPosition,
+            field: String,
+            delta: String,
+        }
+        #[derive(Deserialize)]
+        struct Clear {
+            llm_call_id: CallId,
+        }
+        Ok(match event {
+            "stream.snapshot" => {
+                let Snapshot { llm_call_id, items } = serde_json::from_str(data)?;
+                Self::Snapshot {
+                    call: llm_call_id,
+                    items,
+                }
+            }
+            "item.started" => {
+                let Start {
+                    pos,
+                    kind,
+                    name,
+                    call_id,
+                } = serde_json::from_str(data)?;
+                let item = DraftItem::new(pos.output_index, kind, name, call_id);
+                Self::Start {
+                    call: pos.llm_call_id,
+                    item,
+                }
+            }
+            "item.delta" => {
+                let Delta { pos, field, delta } = serde_json::from_str(data)?;
+                Self::Delta { pos, field, delta }
+            }
+            "draft.finished" => Self::Finish(serde_json::from_str(data)?),
+            "stream.clear" | "draft.cleared" => {
+                Self::Clear(serde_json::from_str::<Clear>(data)?.llm_call_id)
+            }
+            "attempt.retry" => Self::Reset,
+            _ => Self::None,
+        })
+    }
+
+    fn apply(self, state: &mut DraftState) -> Result<()> {
+        match self {
+            Self::Snapshot { call, items } => {
+                *state = DraftState::default();
+                state.draft_for(call);
+                for item in items {
+                    if [&item.text, &item.arguments, &item.reasoning]
+                        .iter()
+                        .any(|s| s.len() > MAX_DRAFT_FIELD_BYTES)
+                    {
+                        return Err(Error::bad("remote draft field exceeds limit"));
+                    }
+                    state.insert(call, item);
+                }
+            }
+            Self::Start { call, item } => state.insert(call, item),
+            Self::Delta { pos, field, delta } => {
+                state.append(pos.llm_call_id, pos.output_index, &field, &delta)
+            }
+            Self::Finish(pos) => {
+                state.finish(pos.llm_call_id, pos.output_index);
+            }
+            Self::Clear(call) => {
+                if state.draft.is_none() {
+                    state.last_cleared = Some(call);
+                    state.snapshot = None;
+                } else {
+                    state.clear(call);
+                }
+            }
+            Self::Reset => {
+                if let Some(draft) = &state.draft {
+                    state.clear(draft.llm_call_id);
+                }
+            }
+            Self::None => return Ok(()),
+        }
+        if state.draft.as_ref().is_some_and(|d| {
+            d.items.len() > MAX_RELAY_DRAFT_ITEMS
+                || d.bytes + d.metadata_bytes > MAX_RELAY_DRAFT_BYTES
+        }) {
+            return Err(Error::bad("remote draft exceeds snapshot limit"));
+        }
+        Ok(())
+    }
+}
+
+struct SessionRelay {
+    browsers: usize,
+    cancel: CancellationToken,
+    peer: Option<String>,
+    shadow: DraftState,
+}
+
+impl Drop for SessionRelay {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+#[derive(Default)]
+struct SessionStream {
+    tx: Option<broadcast::WeakSender<Notice>>,
+    local: DraftState,
+    relay: Option<SessionRelay>,
+    upstreams: usize,
+    next_seq: u64,
+    view_changes: u64,
+}
+
+impl SessionStream {
+    fn subscribers(&self) -> usize {
+        self.tx
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .map_or(0, |tx| tx.receiver_count())
+    }
+
+    fn send(&mut self, name: &'static str, item_id: Option<ItemId>, data: &impl Serialize) {
+        if let Some(tx) = self.tx.as_ref().and_then(|w| w.upgrade())
+            && tx.receiver_count() > 0
+            && let Ok(notice) = Notice::json(self.next_seq, name, item_id, data)
+        {
+            self.next_seq = self.next_seq.wrapping_add(1);
+            let _ = tx.send(notice);
+        }
+    }
+
+    fn broadcast_remote(&mut self, mut notice: Notice) {
+        if let Some(tx) = self.tx.as_ref().and_then(|w| w.upgrade()) {
+            notice.seq = self.next_seq;
+            notice.remote = true;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            let _ = tx.send(notice);
+        }
+    }
+
+    fn resync_relay(&mut self, view: String) {
+        let Some(relay) = &mut self.relay else {
+            return;
+        };
+        // A transport gap can resume the same call. A stream.clear would permanently close it in browsers.
+        if let Some(draft) = &mut relay.shadow.draft {
+            *draft = ActiveDraft::new(draft.llm_call_id);
+            relay.shadow.snapshot = None;
+        }
+        let fallback = relay.shadow.snapshot();
+        let snapshot = if relay.peer.is_none() {
+            self.local.snapshot().or(fallback)
+        } else {
+            fallback
+        };
+        self.broadcast_remote(Notice::json(0, "resync", None, &json!({"view": view})).unwrap());
+        if let Some(n) = snapshot {
+            self.broadcast_remote(n);
+        }
+    }
+
+    fn join_relay(&mut self, app: &App, sid: SessionId) -> CancellationToken {
+        let relay = self.relay.get_or_insert_with(|| {
+            let mut runner = app.exec.presence().watch_remote_runner(sid);
+            let peer = runner.borrow_and_update().clone();
+            let cancel = app.stopping.child_token();
+            let exec = app.exec.clone();
+            let hub = app.streams.clone();
+            let initial = peer.clone();
+            let token = cancel.clone();
+            app.workers.spawn(async move {
+                exec.run_event_relay(hub, sid, runner, initial, token).await;
+            });
+            SessionRelay {
+                browsers: 0,
+                cancel,
+                peer,
+                shadow: DraftState::default(),
+            }
+        });
+        relay.browsers += 1;
+        relay.cancel.clone()
+    }
+
+    fn current_draft(&mut self, browser: bool) -> &mut DraftState {
+        if browser
+            && let Some(relay) = &mut self.relay
+            && relay.peer.is_some()
+        {
+            &mut relay.shadow
+        } else {
+            &mut self.local
+        }
     }
 }
 
@@ -294,10 +585,12 @@ impl Hub {
         };
         let mut state = stream.lock().unwrap();
         let result = f(&mut state);
-        let idle = state.draft.is_none() && state.tx.as_ref().is_none_or(|w| w.strong_count() == 0);
+        let idle = state.local.draft.is_none()
+            && state.relay.is_none()
+            && state.tx.as_ref().is_none_or(|w| w.strong_count() == 0);
         if idle {
-            state.last_cleared = None;
-            state.snapshot = None;
+            state.local.last_cleared = None;
+            state.local.snapshot = None;
         }
         let retire = idle && state.view_changes == 0;
         drop(state);
@@ -308,7 +601,8 @@ impl Hub {
                 && sessions.get(&sid).is_some_and(|s| Arc::ptr_eq(s, &stream))
             {
                 let s = stream.lock().unwrap();
-                if s.draft.is_none()
+                if s.local.draft.is_none()
+                    && s.relay.is_none()
                     && s.view_changes == 0
                     && s.tx.as_ref().is_none_or(|w| w.strong_count() == 0)
                 {
@@ -333,15 +627,15 @@ impl Hub {
         for sid in ids {
             self.with_session(sid, false, |s| {
                 stats.session_subscribers += s.subscribers();
-                stats.active_drafts += usize::from(s.draft.is_some());
-                stats.active_draft_bytes += s.draft_bytes();
+                stats.active_drafts += usize::from(s.local.draft.is_some());
+                stats.active_draft_bytes += s.local.draft_bytes();
             });
         }
         stats
     }
 
     pub fn session_stats(&self, sid: SessionId) -> (usize, usize) {
-        self.with_session(sid, false, |s| (s.subscribers(), s.draft_bytes()))
+        self.with_session(sid, false, |s| (s.subscribers(), s.local.draft_bytes()))
             .unwrap_or_default()
     }
 
@@ -387,7 +681,7 @@ impl Hub {
     pub fn bump_view_rev(&self, sid: SessionId) -> String {
         self.with_session(sid, true, |s| {
             s.view_changes += 1;
-            s.snapshot = None;
+            s.local.snapshot = None;
             self.view(s.view_changes)
         })
         .unwrap()
@@ -425,12 +719,15 @@ impl Hub {
     fn subscribe_session(
         &self,
         sid: SessionId,
+        upstream: bool,
+        shared: Option<&App>,
     ) -> (
         broadcast::Sender<Notice>,
         broadcast::Receiver<Notice>,
         Option<Notice>,
         String,
         u64,
+        Option<CancellationToken>,
     ) {
         self.with_session(sid, true, |entry| {
             let tx = entry
@@ -443,33 +740,108 @@ impl Hub {
                     tx
                 });
             let rx = tx.subscribe();
-            let snapshot = if entry.draft.as_ref().is_some_and(|d| !d.items.is_empty()) {
-                entry.snapshot()
-            } else {
-                None
-            };
+            entry.upstreams += usize::from(upstream);
+            let relay = shared.map(|app| entry.join_relay(app, sid));
+            let snapshot =
+                if relay.is_some() && entry.relay.as_ref().is_some_and(|r| r.peer.is_some()) {
+                    entry.current_draft(true).snapshot()
+                } else if entry
+                    .local
+                    .draft
+                    .as_ref()
+                    .is_some_and(|d| !d.items.is_empty())
+                {
+                    entry.local.snapshot()
+                } else {
+                    None
+                };
             (
                 tx,
                 rx,
                 snapshot,
                 self.view(entry.view_changes),
                 entry.next_seq,
+                relay,
             )
         })
         .unwrap()
     }
 
-    fn lag_recovery(&self, sid: SessionId) -> (String, Option<Notice>, u64) {
+    pub(crate) fn relay_event(
+        &self,
+        sid: SessionId,
+        cancel: &CancellationToken,
+        name: &str,
+        data: &str,
+        item_id: Option<ItemId>,
+    ) -> Result<()> {
+        if name.is_empty() || name.contains(['\r', '\n']) {
+            return Err(Error::bad("invalid remote SSE event name"));
+        }
+        let update =
+            RelayUpdate::parse(name, data).map_err(|_| Error::bad("invalid remote draft event"))?;
+        let notice =
+            (!matches!(name, "draft.finished" | "draft.cleared" | "resync")).then(|| Notice {
+                seq: 0,
+                name_len: name.len(),
+                remote: true,
+                item_id,
+                frame: text_frame(name, data),
+            });
         self.with_session(sid, false, |s| {
-            (self.view(s.view_changes), s.snapshot(), s.next_seq)
+            let Some(relay) = &mut s.relay else {
+                return Ok(());
+            };
+            if &relay.cancel != cancel || cancel.is_cancelled() {
+                return Ok(());
+            }
+            if let Err(e) = update.apply(&mut relay.shadow) {
+                relay.shadow = DraftState::default();
+                return Err(e);
+            }
+            if let Some(n) = notice {
+                s.broadcast_remote(n);
+            } else if name == "resync" {
+                s.resync_relay(self.view(s.view_changes));
+            }
+            Ok(())
+        })
+        .unwrap_or(Ok(()))
+    }
+
+    pub(crate) fn reset_relay(
+        &self,
+        sid: SessionId,
+        cancel: &CancellationToken,
+        peer: Option<String>,
+    ) {
+        self.with_session(sid, false, |s| {
+            let Some(relay) = &mut s.relay else {
+                return;
+            };
+            if &relay.cancel != cancel || cancel.is_cancelled() {
+                return;
+            }
+            relay.peer = peer;
+            s.resync_relay(self.view(s.view_changes));
+        });
+    }
+
+    fn lag_recovery(&self, sid: SessionId, browser: bool) -> (String, Option<Notice>, u64) {
+        self.with_session(sid, false, |s| {
+            (
+                self.view(s.view_changes),
+                s.current_draft(browser).snapshot(),
+                s.next_seq,
+            )
         })
         .unwrap_or_else(|| (self.view(0), None, 0))
     }
 
     pub fn start_call(&self, sid: SessionId, llm_call_id: CallId) {
         self.with_session(sid, true, |entry| {
-            entry.snapshot = None;
-            entry.draft = Some(ActiveDraft::new(llm_call_id));
+            entry.local.snapshot = None;
+            entry.local.draft = Some(ActiveDraft::new(llm_call_id));
         });
     }
 
@@ -504,13 +876,10 @@ impl Hub {
                     },
                 );
             }
-            let draft = entry.draft_for(llm_call_id);
-            if let Some(old) = draft.items.insert(
-                output_index,
+            entry.local.insert(
+                llm_call_id,
                 DraftItem::new(output_index, kind, name, call_id),
-            ) {
-                draft.bytes -= old.bytes();
-            }
+            );
         });
     }
 
@@ -526,25 +895,7 @@ impl Hub {
             return;
         }
         self.with_session(sid, true, |entry| {
-            let draft = entry.draft_for(llm_call_id);
-            let item = draft.items.entry(output_index).or_insert_with(|| {
-                let kind = match field {
-                    "arguments" => "function_call",
-                    "reasoning" => "reasoning",
-                    _ => "message",
-                };
-                DraftItem::new(output_index, kind.to_owned(), None, None)
-            });
-            let target = match field {
-                "reasoning" => &mut item.reasoning,
-                "arguments" => &mut item.arguments,
-                _ => &mut item.text,
-            };
-            if target.len() < MAX_DRAFT_FIELD_BYTES {
-                let keep = delta.floor_char_boundary(MAX_DRAFT_FIELD_BYTES - target.len());
-                target.push_str(&delta[..keep]);
-                draft.bytes += keep;
-            }
+            entry.local.append(llm_call_id, output_index, field, delta);
             #[derive(Serialize)]
             struct Delta<'a> {
                 delta: &'a str,
@@ -567,29 +918,24 @@ impl Hub {
 
     pub fn finish_item(&self, sid: SessionId, llm_call_id: CallId, output_index: u32) {
         self.with_session(sid, false, |entry| {
-            if let Some(draft) = &mut entry.draft
-                && draft.llm_call_id == llm_call_id
-            {
-                if let Some(old) = draft.items.remove(&output_index) {
-                    draft.bytes -= old.bytes();
-                }
-                entry.snapshot = None;
+            if entry.local.finish(llm_call_id, output_index) && entry.upstreams > 0 {
+                // Saved history has no output index. Mirror the runner's exact removal on QUIC.
+                entry.send(
+                    "draft.finished",
+                    None,
+                    &json!({"llm_call_id":llm_call_id,"output_index":output_index}),
+                );
             }
         });
     }
 
     pub fn clear_call(&self, sid: SessionId, llm_call_id: CallId, emit_clear: bool) {
         self.with_session(sid, false, |entry| {
-            if entry
-                .draft
-                .as_ref()
-                .is_some_and(|d| d.llm_call_id == llm_call_id)
-            {
-                let old = entry.draft.take().unwrap();
-                entry.snapshot = None;
-                entry.last_cleared = Some(llm_call_id);
-                if emit_clear && !old.items.is_empty() && entry.subscribers() > 0 {
+            if let Some(had_items) = entry.local.clear(llm_call_id) {
+                if had_items && emit_clear {
                     entry.send("stream.clear", None, &json!({"llm_call_id":llm_call_id}));
+                } else if entry.upstreams > 0 {
+                    entry.send("draft.cleared", None, &json!({"llm_call_id":llm_call_id}));
                 }
             }
         });
@@ -638,19 +984,45 @@ pub struct SessionEventStream {
     initial_view: String,
     initial_snapshot: Option<Notice>,
     min_seq: u64,
+    min_remote_seq: u64,
+    relay: Option<CancellationToken>,
+    upstream: bool,
     queued: VecDeque<NextSessionNotice>,
 }
 
 impl Drop for SessionEventStream {
     fn drop(&mut self) {
-        drop(self.sender.take());
-        self.hub.with_session(self.sid, false, |_| ());
+        let sender = self.sender.take();
+        self.hub.with_session(self.sid, false, |s| {
+            if self.upstream
+                && let Some(tx) = s.tx.as_ref().and_then(|w| w.upgrade())
+                && sender.as_ref().is_some_and(|ours| tx.same_channel(ours))
+            {
+                s.upstreams -= 1;
+            }
+            if let (Some(ours), Some(relay)) = (&self.relay, &mut s.relay)
+                && ours == &relay.cancel
+            {
+                relay.browsers -= 1;
+                if relay.browsers == 0 {
+                    s.relay = None;
+                }
+            }
+            drop(sender);
+        });
     }
 }
 
 impl SessionEventStream {
-    fn listen(hub: &Hub, sid: SessionId, initial_payload: String) -> Self {
-        let (sender, rx, initial_snapshot, initial_view, min_seq) = hub.subscribe_session(sid);
+    fn listen(
+        hub: &Hub,
+        sid: SessionId,
+        initial_payload: String,
+        upstream: bool,
+        shared: Option<&App>,
+    ) -> Self {
+        let (sender, rx, initial_snapshot, initial_view, min_seq, relay) =
+            hub.subscribe_session(sid, upstream, shared);
         Self {
             sid,
             hub: hub.clone(),
@@ -660,11 +1032,15 @@ impl SessionEventStream {
             initial_view,
             initial_snapshot,
             min_seq,
+            min_remote_seq: min_seq,
+            relay,
+            upstream,
             queued: VecDeque::new(),
         }
     }
 
-    pub async fn open(app: &App, sid: SessionId) -> Result<Option<Self>> {
+    pub async fn open(app: &App, sid: SessionId, upstream: bool) -> Result<Option<Self>> {
+        let shared = (!upstream && app.exec.presence().known_peer_count() > 0).then(|| app.clone());
         app.db
             .call(move |s| {
                 let info = match session(&s.conn, sid) {
@@ -674,9 +1050,31 @@ impl SessionEventStream {
                 };
                 let payload = serde_json::to_string(&s.session_view(info))
                     .map_err(|e| Error::internal(e.to_string()))?;
-                Ok(Some(Self::listen(&s.streams, sid, payload)))
+                Ok(Some(Self::listen(
+                    &s.streams,
+                    sid,
+                    payload,
+                    upstream,
+                    shared.as_ref(),
+                )))
             })
             .await
+    }
+
+    fn enable_relay(&mut self, app: &App) {
+        self.hub.with_session(self.sid, true, |s| {
+            self.relay = Some(s.join_relay(app, self.sid));
+            self.min_remote_seq = s.next_seq;
+            if s.relay.as_ref().is_some_and(|r| r.peer.is_some()) {
+                self.initial_snapshot = s.current_draft(true).snapshot();
+            }
+        });
+    }
+
+    fn accepts(&self, n: &Notice) -> bool {
+        n.seq >= self.min_seq
+            && (!n.remote || (self.relay.is_some() && n.seq >= self.min_remote_seq))
+            && (self.upstream || !matches!(n.name(), "draft.finished" | "draft.cleared"))
     }
 
     pub fn initial_payload(&self) -> &str {
@@ -741,14 +1139,15 @@ impl SessionEventStream {
                     }
                 }
                 Incoming::Msg(Ok(notice)) => {
-                    if notice.seq < self.min_seq {
+                    if !self.accepts(&notice) {
                         continue;
                     }
                     return NextSessionNotice::Event(notice);
                 }
                 Incoming::Msg(Err(RecvError::Lagged(_))) => {
                     self.hub.record_lagged();
-                    let (view, recovery, draft_seq) = self.hub.lag_recovery(self.sid);
+                    let (view, recovery, draft_seq) =
+                        self.hub.lag_recovery(self.sid, self.relay.is_some());
                     self.min_seq = self.min_seq.max(draft_seq);
                     self.queued.clear();
                     if let Some(notice) = recovery {
@@ -758,7 +1157,7 @@ impl SessionEventStream {
                     // so the ring buffer regains full headroom before returning resync.
                     for _ in 0..SESSION_CHANNEL_CAPACITY {
                         match self.rx.try_recv() {
-                            Ok(n) if n.seq < self.min_seq => continue,
+                            Ok(n) if !self.accepts(&n) => continue,
                             Ok(n) => {
                                 self.queued.push_back(NextSessionNotice::Event(n));
                                 break;
@@ -808,69 +1207,8 @@ impl SeenSavedItems {
         true
     }
 
-    fn accept_local(&mut self, event: &str, item_id: Option<ItemId>) -> bool {
-        if event != "item.saved" {
-            return true;
-        }
-        let Some(id) = item_id else {
-            return true;
-        };
-        self.insert(id)
-    }
-
-    fn accept_relayed(&mut self, event: &str, data: &str) -> bool {
-        if event != "item.saved" {
-            return true;
-        }
-        #[derive(Deserialize)]
-        #[serde(field_identifier, rename_all = "snake_case")]
-        enum Field {
-            Id,
-            #[serde(other)]
-            Other,
-        }
-        struct SavedId;
-        impl<'de> serde::de::Visitor<'de> for SavedId {
-            type Value = Option<ItemId>;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("saved item")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                let mut id = None;
-                while let Some(field) = map.next_key::<Field>()? {
-                    match field {
-                        Field::Id => {
-                            let raw = map.next_value::<&serde_json::value::RawValue>()?;
-                            id = serde_json::from_str(raw.get()).ok();
-                        }
-                        Field::Other => {
-                            map.next_value::<serde::de::IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(id)
-            }
-        }
-        let mut parser = serde_json::Deserializer::from_str(data);
-        let id = serde::Deserializer::deserialize_map(&mut parser, SavedId)
-            .ok()
-            .flatten();
-        parser.end().is_err() || id.is_none_or(|id| self.insert(id))
-    }
-}
-
-struct ActiveRelay {
-    peer_id: String,
-    cancel: CancellationToken,
-    rx: tokio::sync::mpsc::Receiver<RelayedEvent>,
-}
-
-impl Drop for ActiveRelay {
-    fn drop(&mut self) {
-        self.cancel.cancel();
+    fn accept(&mut self, n: &Notice) -> bool {
+        n.name() != "item.saved" || n.item_id().is_none_or(|id| self.insert(id))
     }
 }
 
@@ -880,14 +1218,22 @@ pub async fn subscribe(State(app): State<App>, Path(sid): Path<SessionId>) -> Re
     let initial_subscription = if multi_node {
         let subscription = app
             .db
-            .call(move |s| Ok(SessionEventStream::listen(&s.streams, sid, String::new())))
+            .call(move |s| {
+                Ok(SessionEventStream::listen(
+                    &s.streams,
+                    sid,
+                    String::new(),
+                    false,
+                    None,
+                ))
+            })
             .await?;
         app.cluster.sync_session_on_demand(sid).await?;
         Some(subscription)
     } else {
         None
     };
-    let mut local = SessionEventStream::open(&app, sid)
+    let mut local = SessionEventStream::open(&app, sid, false)
         .await?
         .ok_or_else(|| Error::from(rusqlite::Error::QueryReturnedNoRows))?;
     drop(initial_subscription);
@@ -895,12 +1241,10 @@ pub async fn subscribe(State(app): State<App>, Path(sid): Path<SessionId>) -> Re
     let mut cluster_rx = app.exec.presence().subscribe_cluster_active();
     let stream = async_stream::stream! {
         yield text_frame("ready", local.initial_payload());
-        let mut snapshot_sent = false;
-        if !multi_node && !*cluster_rx.borrow_and_update() {
+        if local.relay.is_none() && !multi_node && !*cluster_rx.borrow_and_update() {
             if let Some(snap) = local.take_initial_snapshot() {
                 yield snap.frame;
             }
-            snapshot_sent = true;
             loop {
                 match local.next_or_cluster(&app.stopping, &mut cluster_rx).await {
                     NextSessionNotice::Event(notice) => {
@@ -915,136 +1259,12 @@ pub async fn subscribe(State(app): State<App>, Path(sid): Path<SessionId>) -> Re
         if !multi_node {
             let _ = app.cluster.sync_session_on_demand(sid).await;
         }
-        let mut runner_rx = app.exec.presence().watch_remote_runner(sid);
-        let mut relay: Option<ActiveRelay> = None;
-        let mut seen: Option<SeenSavedItems> = None;
-        if let Some(peer_id) = runner_rx
-            .borrow()
-            .clone()
-            .filter(|id| app.cluster.net.is_peer_online(id))
-        {
-            let cancel = app.stopping.child_token();
-            let rx = app.exec.spawn_event_relay(peer_id.clone(), sid, cancel.clone());
-            relay = Some(ActiveRelay { peer_id, cancel, rx });
-            seen = Some(SeenSavedItems::new());
-            local.take_initial_snapshot();
-        } else if !snapshot_sent && let Some(snap) = local.take_initial_snapshot() {
-            yield snap.frame;
-        } else {
-            local.take_initial_snapshot();
-        }
-        let mut retry_attempts: u32 = 0;
-        let mut retry_at: Option<tokio::time::Instant> = None;
-        loop {
-            enum SseTurn {
-                Local(NextSessionNotice),
-                RunnerChanged(std::result::Result<(), tokio::sync::watch::error::RecvError>),
-                Relayed(Option<RelayedEvent>),
-                RetryTimer,
-            }
-            let turn = match (relay.as_mut(), retry_at) {
-                (Some(active), _) => tokio::select! {
-                    biased;
-                    _ = app.stopping.cancelled() => break,
-                    ch = runner_rx.changed() => SseTurn::RunnerChanged(ch),
-                    ev = active.rx.recv() => SseTurn::Relayed(ev),
-                    ev = local.next(&app) => SseTurn::Local(ev),
-                },
-                (None, Some(deadline)) => tokio::select! {
-                    biased;
-                    _ = app.stopping.cancelled() => break,
-                    ch = runner_rx.changed() => SseTurn::RunnerChanged(ch),
-                    _ = tokio::time::sleep_until(deadline) => SseTurn::RetryTimer,
-                    ev = local.next(&app) => SseTurn::Local(ev),
-                },
-                (None, None) => tokio::select! {
-                    biased;
-                    _ = app.stopping.cancelled() => break,
-                    ch = runner_rx.changed() => SseTurn::RunnerChanged(ch),
-                    ev = local.next(&app) => SseTurn::Local(ev),
-                },
-            };
-            match turn {
-                SseTurn::RunnerChanged(Ok(())) => {
-                    let next_peer = runner_rx
-                        .borrow()
-                        .clone()
-                        .filter(|id| app.cluster.net.is_peer_online(id));
-                    if relay.as_ref().map(|r| &r.peer_id) != next_peer.as_ref() {
-                        if let Some(old) = relay.take() {
-                            old.cancel.cancel();
-                        }
-                        retry_at = None;
-                        retry_attempts = 0;
-                        if let Some(peer_id) = next_peer {
-                            let cancel = app.stopping.child_token();
-                            let rx = app.exec.spawn_event_relay(peer_id.clone(), sid, cancel.clone());
-                            relay = Some(ActiveRelay { peer_id, cancel, rx });
-                            if seen.is_none() {
-                                seen = Some(SeenSavedItems::new());
-                            }
-                        }
-                    }
-                }
-                SseTurn::RunnerChanged(Err(_)) => break,
-                SseTurn::RetryTimer => {
-                    retry_at = None;
-                    if relay.is_none()
-                        && let Some(peer_id) = runner_rx
-                            .borrow()
-                            .clone()
-                            .filter(|id| app.cluster.net.is_peer_online(id))
-                    {
-                        let cancel = app.stopping.child_token();
-                        let rx = app.exec.spawn_event_relay(peer_id.clone(), sid, cancel.clone());
-                        relay = Some(ActiveRelay { peer_id, cancel, rx });
-                        if seen.is_none() {
-                            seen = Some(SeenSavedItems::new());
-                        }
-                    }
-                }
-                SseTurn::Relayed(Some(RelayedEvent::Event { event, data })) => {
-                    retry_attempts = 0;
-                    let accept = seen
-                        .as_mut()
-                        .is_none_or(|s| s.accept_relayed(&event, &data));
-                    if accept {
-                        yield text_frame(&event, &data);
-                    } else {
-                        app.streams.record_relayed_dedup();
-                    }
-                }
-                SseTurn::Relayed(Some(RelayedEvent::Disconnected)) | SseTurn::Relayed(None) => {
-                    if let Some(old) = relay.take() {
-                        old.cancel.cancel();
-                    }
-                    let view = app.streams.view_token(sid);
-                    let payload = json!({ "view": view }).to_string();
-                    yield text_frame("resync", &payload);
-                    if runner_rx.borrow().is_some() {
-                        let shift = retry_attempts.min(3);
-                        let delay_ms = 250u64 << shift;
-                        retry_attempts = retry_attempts.saturating_add(1);
-                        retry_at = Some(tokio::time::Instant::now() + Duration::from_millis(delay_ms));
-                    } else {
-                        retry_at = None;
-                        retry_attempts = 0;
-                    }
-                }
-                SseTurn::Local(NextSessionNotice::Event(notice)) => {
-                    let accept = seen
-                        .as_mut()
-                        .is_none_or(|s| s.accept_local(notice.name, notice.item_id));
-                    if accept {
-                        yield notice.frame;
-                    }
-                }
-                SseTurn::Local(NextSessionNotice::ClusterActive) => continue,
-                SseTurn::Local(NextSessionNotice::Closed) => break,
-            }
-        }
-        if let Some(old) = relay.take() {
-            old.cancel.cancel();
+        if local.relay.is_none() { local.enable_relay(&app); }
+        if let Some(snap) = local.take_initial_snapshot() { yield snap.frame; }
+        let mut seen = SeenSavedItems::new();
+        while let NextSessionNotice::Event(notice) = local.next(&app).await {
+            if seen.accept(&notice) { yield notice.frame; }
+            else if notice.remote { app.streams.record_relayed_dedup(); }
         }
     };
     let mut res = sse_response(stream);

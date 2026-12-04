@@ -15,7 +15,7 @@ use iroh::{
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
-use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, Semaphore, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
@@ -31,7 +31,7 @@ use crate::{
         sync::SyncEngine,
     },
     codemode,
-    events::{NextSessionNotice, SessionEventStream},
+    events::{Hub, NextSessionNotice, SessionEventStream},
     id::{AttachmentId, ItemId, McpServerId, SessionId},
     media,
     store::{self, Db, Session, SessionStatus, session},
@@ -685,6 +685,8 @@ enum ExecResp {
     SseEvent {
         event: String,
         data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<ItemId>,
     },
     SseEnd,
     Error {
@@ -697,11 +699,6 @@ enum ExecResp {
 pub enum WriterTarget {
     Local,
     Remote(String),
-}
-
-pub enum RelayedEvent {
-    Event { event: String, data: String },
-    Disconnected,
 }
 
 async fn write_exec_frame(
@@ -770,6 +767,7 @@ pub struct ExecPlane {
     stopping: CancellationToken,
     workers: TaskTracker,
     byte_budget: Arc<Semaphore>,
+    outbound_sse: Semaphore,
     start_locks: WeakMap<SessionId, AsyncMutex<()>>,
     pending_peer_sync: Mutex<HashSet<String>>,
     acked_seq: Mutex<HashMap<String, u64>>,
@@ -798,6 +796,7 @@ impl ExecPlane {
             stopping,
             workers,
             byte_budget: Arc::new(Semaphore::new(MAX_EXEC_BYTE_PERMITS)),
+            outbound_sse: Semaphore::new(MAX_REMOTE_SSE_SUBS),
             start_locks: WeakMap::default(),
             pending_peer_sync: Mutex::default(),
             acked_seq: Mutex::default(),
@@ -2020,88 +2019,101 @@ impl ExecPlane {
             .await
     }
 
-    pub fn spawn_event_relay(
+    pub(crate) async fn run_event_relay(
         &self,
-        peer_id: String,
+        hub: Hub,
         sid: SessionId,
+        mut runner: watch::Receiver<Option<String>>,
+        mut peer: Option<String>,
         cancel: CancellationToken,
-    ) -> mpsc::Receiver<RelayedEvent> {
-        let (tx, rx) = mpsc::channel(128);
-        let plane = self.self_weak.get().and_then(Weak::upgrade);
-        self.workers.spawn(async move {
-            let Some(plane) = plane else {
-                let _ = tx.send(RelayedEvent::Disconnected).await;
-                return;
-            };
-            let stream = tokio::select! {
+    ) {
+        let mut failures = 0u32;
+        loop {
+            tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return,
-                r = plane.open_exec_stream(&peer_id, &cancel) => r,
-            };
-            let (conn, mut send, mut recv) = match stream {
-                Ok(parts) => parts,
-                Err(_) => {
-                    let _ = tx.send(RelayedEvent::Disconnected).await;
-                    return;
+                _ = cancel.cancelled() => break,
+                changed = runner.changed() => {
+                    if changed.is_err() { break; }
+                    peer = runner.borrow_and_update().clone();
+                    failures = 0;
                 }
-            };
-            let write_res = write_exec_frame(
-                &mut send,
-                &ExecReq::SubscribeSessionEvents { session_id: sid },
-            )
-            .await;
-            let _ = send.finish();
-            if write_res.is_err() {
-                plane.net.evict_exec_conn(&peer_id, &conn);
-                let _ = tx.send(RelayedEvent::Disconnected).await;
-                return;
-            }
-            loop {
-                let frame = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        let _ = recv.stop(0u32.into());
-                        break;
-                    }
-                    f = read_exec_frame::<ExecResp>(
-                        &mut recv,
-                        EXEC_RESP_HEADER_MAX,
-                        EXEC_RESP_BODY_MAX,
-                        &plane.byte_budget,
-                    ) => f,
-                };
-                match frame {
-                    Ok(ExecResp::SseEvent { event, data }) => {
-                        match tx.try_send(RelayedEvent::Event { event, data }) {
-                            Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                let _ = recv.stop(0u32.into());
-                                let _ = tx.send(RelayedEvent::Disconnected).await;
-                                break;
-                            }
-                            Err(mpsc::error::TrySendError::Closed(_)) => {
-                                let _ = recv.stop(0u32.into());
-                                break;
-                            }
+                _ = async {
+                    if let Some(id) = &peer {
+                        if failures > 0 {
+                            tokio::time::sleep(Duration::from_millis(250 << (failures - 1).min(3))).await;
                         }
+                        let Ok(_slot) = self.outbound_sse.acquire().await else { return; };
+                        self.relay_events(&hub, sid, id, &cancel, &mut failures).await;
                     }
-                    Ok(ExecResp::SseEnd) => {
-                        let _ = tx.send(RelayedEvent::Disconnected).await;
-                        break;
-                    }
-                    Ok(ExecResp::Error { .. }) | Ok(_) | Err(ReadExecErr::Protocol(_)) => {
-                        let _ = tx.send(RelayedEvent::Disconnected).await;
-                        break;
-                    }
-                    Err(ReadExecErr::Transport(_)) => {
-                        plane.net.evict_exec_conn(&peer_id, &conn);
-                        let _ = tx.send(RelayedEvent::Disconnected).await;
-                        break;
-                    }
-                }
+                }, if peer.is_some() => { failures = failures.saturating_add(1); }
             }
-        });
-        rx
+            // Dropping relay_events stops its QUIC receive stream, including while idle.
+            hub.reset_relay(sid, &cancel, peer.clone());
+        }
+        drop(runner);
+        let mut presence = self.presence.inner.lock().unwrap();
+        if presence
+            .session_watchers
+            .get(&sid)
+            .is_some_and(|tx| tx.receiver_count() == 0)
+        {
+            presence.session_watchers.remove(&sid);
+        }
+    }
+
+    async fn relay_events(
+        &self,
+        hub: &Hub,
+        sid: SessionId,
+        peer: &str,
+        cancel: &CancellationToken,
+        failures: &mut u32,
+    ) {
+        let Ok((conn, mut send, mut recv)) = self.open_exec_stream(peer, cancel).await else {
+            return;
+        };
+        if write_exec_frame(
+            &mut send,
+            &ExecReq::SubscribeSessionEvents { session_id: sid },
+        )
+        .await
+        .is_err()
+        {
+            self.net.evict_exec_conn(peer, &conn);
+            return;
+        }
+        let _ = send.finish();
+        loop {
+            match read_exec_frame(
+                &mut recv,
+                EXEC_RESP_HEADER_MAX,
+                EXEC_RESP_BODY_MAX,
+                &self.byte_budget,
+            )
+            .await
+            {
+                Ok(ExecResp::SseEvent {
+                    event,
+                    data,
+                    item_id,
+                }) => {
+                    if hub
+                        .relay_event(sid, cancel, &event, &data, item_id)
+                        .is_err()
+                    {
+                        break;
+                    }
+                    *failures = 0;
+                }
+                Err(ReadExecErr::Transport(_)) => {
+                    if conn.close_reason().is_some() {
+                        self.net.evict_exec_conn(peer, &conn);
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
     }
 }
 
@@ -2720,7 +2732,7 @@ impl ExecServer {
         mut send: SendStream,
         peer_cancel: CancellationToken,
     ) {
-        let mut stream = match SessionEventStream::open(&self.app, sid).await {
+        let mut stream = match SessionEventStream::open(&self.app, sid, true).await {
             Ok(Some(s)) => s,
             Ok(None) => {
                 Self::send_reply(
@@ -2742,8 +2754,9 @@ impl ExecServer {
             && write_exec_frame(
                 &mut send,
                 &ExecResp::SseEvent {
-                    event: "stream.snapshot".into(),
+                    event: snap.name().into(),
                     data: snap.data().to_owned(),
+                    item_id: snap.item_id(),
                 },
             )
             .await
@@ -2766,6 +2779,7 @@ impl ExecServer {
                         &ExecResp::SseEvent {
                             event: notice.name().into(),
                             data: notice.data().to_owned(),
+                            item_id: notice.item_id(),
                         },
                     )
                     .await
