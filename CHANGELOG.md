@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [v0.1.0-rc.12] - 2026-12-04
+
+### Added
+- Collapsible process groups in WebUI Timeline for consecutive reasoning, tool calls, and background `codemode` task events (auto-expanding while live and collapsing once the assistant answer starts, with counts, tool-label previews, total duration, and failure/warning badges).
+
+### Changed
+- Moved user message hover action buttons (copy, fork), timestamp, node origin, and queued/withdrawn controls outside and below the message bubble so short bubbles stay compact and withdrawn strikethrough only affects message text.
+
+### Fixed
+- Fixed wide Markdown code blocks and tables stretching Flex containers and causing horizontal scrolling across the entire chat timeline; wide blocks now stay within the timeline width and scroll horizontally inside their own containers.
+
 ## [v0.1.0-rc.11] - 2026-12-04
 
 ### Added
