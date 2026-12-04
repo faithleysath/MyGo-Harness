@@ -100,7 +100,7 @@
 
 - **热路径渲染优化**：`useI18n()` 按 `locale` 复用静态函数引用（流式吐字不再触发全树 `useMemo` 失效）；`Markdown`、`HighlightedCode` 与 `Timeline` 历史条目列表按引用缓存，流式阶段只 diff 尾部草稿；`ToolCard`、`EventCard`、`ReasoningBlock` 与 `InspectorRow` 折叠态延迟挂载内容与语法高亮（字节大小按对象 `WeakMap` 缓存）。
 - **侧边栏（`Sidebar.tsx`）**：按 `updated_at` 倒序排列并带实时状态圆点；运行中、暂停中或带有 `runner_node_id` 占用的会话禁止删除（删除需 3 秒二次确认）；窄屏自动收起，底部常驻 `Models` / `MCP` / `Cluster` / `Usage` 导航。
-- **时间线（`Timeline.tsx`、`CallTelemetry.tsx`、`markdown.tsx`）**：每条已入上下文的用户消息与助手回复旁均可一键「从此处 Fork 为新会话」，并按 L1/L2/L3 渐进式披露观测信息——L1 仅克制展示时间戳、多节点 `@node` 与 `TTFT · TPS`，点击助手元信息片即展开 L2 9 阶段耗时条/流量速率/缓存省钱/重试/上游头，再深一层可看 L3 原始遥测 JSON；撤回消息自动折叠并给原消息画删除线；成对工具卡片语法高亮 `codemode` 脚本并展示返回媒体；自研零依赖 JSX Markdown 解析器（**无 `dangerouslySetInnerHTML`**，单趟线性扫描配对括号与 `new URL` 校验放行 `http/https/mailto`，屏蔽外链图片防跟踪像素）。
+- **时间线（`Timeline.tsx`、`CallTelemetry.tsx`、`markdown.tsx`）**：每条已入上下文的用户消息与助手回复旁均可一键「从此处 Fork 为新会话」，并按 L1/L2/L3 渐进式披露观测信息——L1 仅克制展示时间戳、多节点 `@node` 与 `TTFT · TPS`，点击助手元信息片即展开 L2 9 阶段耗时条/流量速率/缓存省钱/重试/上游头，再深一层可看 L3 原始遥测 JSON；撤回消息自动折叠并给原消息画删除线；连续的推理、工具调用与后台任务事件会自动归并为可折叠过程组（执行中自动展开、正文输出时收起）；成对工具卡片语法高亮 `codemode` 脚本并展示返回媒体；自研零依赖 JSX Markdown 解析器（**无 `dangerouslySetInnerHTML`**，单趟线性扫描配对括号与 `new URL` 校验放行 `http/https/mailto`，屏蔽外链图片防跟踪像素）。
 - **输入栏与顶栏（`Composer.tsx`、`main.tsx`）**：
   - 按会话保存文本草稿与粘贴/拖拽附件；发送锁定快照并生成 `Idempotency-Key`（4xx 重置、5xx/网络报错保留防重投，且仅在发送期间没继续打字才清空框）；
   - 多节点时右下角出现**执行节点选择器**（可指定在线节点跑下一轮）；
