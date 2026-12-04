@@ -238,6 +238,140 @@ fn extract_dmg_binary(dmg: &Path, dir: &Path) -> io::Result<tempfile::NamedTempF
     Ok(dst)
 }
 
+#[cfg(target_os = "linux")]
+fn extract_tar_gz_binary(archive: &Path, dir: &Path) -> io::Result<tempfile::NamedTempFile> {
+    let archive_name = archive
+        .file_name()
+        .ok_or_else(|| io::Error::other("downloaded archive has no file name"))?;
+    let extract = tempfile::Builder::new()
+        .prefix(".mygo-tar-")
+        .tempdir_in(dir)?;
+    let extract_name = extract
+        .path()
+        .file_name()
+        .ok_or_else(|| io::Error::other("extract directory has no file name"))?;
+    let status = Command::new("tar")
+        .current_dir(dir)
+        .args(["-xzf"])
+        .arg(archive_name)
+        .arg("-C")
+        .arg(extract_name)
+        .arg("mygo")
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "failed to extract Linux release archive ({status})"
+        )));
+    }
+    let path = extract.path().join("mygo");
+    if !fs::symlink_metadata(&path)?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "release archive did not contain a regular mygo binary",
+        ));
+    }
+    let mut src = fs::File::open(&path)?;
+    let mut dst = tempfile::Builder::new()
+        .prefix(".mygo-update-")
+        .tempfile_in(dir)?;
+    io::copy(&mut src, dst.as_file_mut())?;
+    Ok(dst)
+}
+
+#[cfg(windows)]
+fn extract_zip_binary(archive: &Path, dir: &Path) -> io::Result<tempfile::NamedTempFile> {
+    use std::os::windows::process::CommandExt;
+    let archive_name = archive
+        .file_name()
+        .ok_or_else(|| io::Error::other("downloaded archive has no file name"))?;
+    let sys_root = env::var_os("SystemRoot")
+        .or_else(|| env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let tar = sys_root.join("System32").join("tar.exe");
+    let extract = tempfile::Builder::new()
+        .prefix(".mygo-zip-")
+        .tempdir_in(dir)?;
+    let extract_name = extract
+        .path()
+        .file_name()
+        .ok_or_else(|| io::Error::other("extract directory has no file name"))?;
+    let mut command = Command::new(&tar);
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    let status = command
+        .current_dir(dir)
+        .args(["-xf"])
+        .arg(archive_name)
+        .arg("-C")
+        .arg(extract_name)
+        .arg("mygo.exe")
+        .status()
+        .map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                io::Error::other(
+                    "Windows System32\\tar.exe is required to extract release .zip archives",
+                )
+            } else {
+                err
+            }
+        })?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "failed to extract Windows release archive ({status})"
+        )));
+    }
+    let path = extract.path().join("mygo.exe");
+    if !fs::symlink_metadata(&path)?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "release archive did not contain a regular mygo.exe binary",
+        ));
+    }
+    let mut src = fs::File::open(&path)?;
+    let mut dst = tempfile::Builder::new()
+        .prefix(".mygo-update-")
+        .tempfile_in(dir)?;
+    io::copy(&mut src, dst.as_file_mut())?;
+    Ok(dst)
+}
+
+fn install_extracted_binary(
+    dest: &Path,
+    dir: &Path,
+    file: tempfile::NamedTempFile,
+) -> io::Result<()> {
+    let archive = file.into_temp_path();
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let extracted = extract_dmg_binary(&archive, dir)?;
+        extracted
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o755))?;
+        extracted.as_file().sync_all()?;
+        extracted.persist(dest).map_err(|e| e.error)?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let extracted = extract_tar_gz_binary(&archive, dir)?;
+        extracted
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o755))?;
+        extracted.as_file().sync_all()?;
+        extracted.persist(dest).map_err(|e| e.error)?;
+    }
+    #[cfg(windows)]
+    {
+        let extracted = extract_zip_binary(&archive, dir)?;
+        extracted.as_file().sync_all()?;
+        let temp = extracted.into_temp_path();
+        crate::install::replace_binary(&temp, dest)?;
+        crate::launcher::notify_updated();
+    }
+    Ok(())
+}
+
 pub(crate) fn platform_asset() -> io::Result<String> {
     let target = env!("MYGO_TARGET");
     if !matches!(
@@ -256,8 +390,10 @@ pub(crate) fn platform_asset() -> io::Result<String> {
     }
     if cfg!(target_os = "macos") {
         Ok(format!("mygo-{target}.dmg"))
+    } else if cfg!(target_os = "linux") {
+        Ok(format!("mygo-{target}.tar.gz"))
     } else {
-        Ok(format!("mygo-{target}{}", env::consts::EXE_SUFFIX))
+        Ok(format!("mygo-{target}.zip"))
     }
 }
 
@@ -321,31 +457,7 @@ pub(crate) fn install_downloaded_binary(
             "installed version changed during download; retry update",
         ));
     }
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let extracted = extract_dmg_binary(file.path(), dir)?;
-        extracted
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o755))?;
-        extracted.as_file().sync_all()?;
-        extracted.persist(dest).map_err(|e| e.error)?;
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o755))?;
-        file.as_file().sync_all()?;
-        file.persist(dest).map_err(|e| e.error)?;
-    }
-    #[cfg(windows)]
-    {
-        file.as_file().sync_all()?;
-        let temp = file.into_temp_path();
-        crate::install::replace_binary(&temp, dest)?;
-        crate::launcher::notify_updated();
-    }
+    install_extracted_binary(dest, dir, file)?;
     Ok(())
 }
 
@@ -397,31 +509,7 @@ pub fn run(scope: Scope, channel: Option<String>, source: Option<String>) -> io:
         ));
     }
     let restart = service::is_installed(scope)? && service::is_running(scope)?;
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let extracted = extract_dmg_binary(file.path(), dir)?;
-        extracted
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o755))?;
-        extracted.as_file().sync_all()?;
-        extracted.persist(&dest).map_err(|e| e.error)?;
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o755))?;
-        file.as_file().sync_all()?;
-        file.persist(&dest).map_err(|e| e.error)?;
-    }
-    #[cfg(windows)]
-    {
-        file.as_file().sync_all()?;
-        let temp = file.into_temp_path();
-        crate::install::replace_binary(&temp, &dest)?;
-        crate::launcher::notify_updated();
-    }
+    install_extracted_binary(&dest, dir, file)?;
     println!("{} mygo {current} to {version} at {}", crate::Style::stdout().good("updated"), dest.display());
     if restart {
         service::run(scope, service::Action::Restart)

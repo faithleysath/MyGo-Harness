@@ -1,13 +1,16 @@
-"""Build MyGo Harness and pack release artifacts for the requested Rust target."""
+"""Build MyGo Harness and pack release archives for the requested Rust target."""
 
 import argparse
+import gzip
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import zipfile
 
 
 def append_rustflags(env, target, flags):
@@ -72,58 +75,98 @@ def build(target, build_std=None):
     raise SystemExit("Cargo did not report the mygo executable")
 
 
-def release(target, host, use_upx=True, build_std=None):
+def pack_tar_gz(executable: Path, archive: Path, verify_dir: Path) -> Path:
+    """Create a deterministic .tar.gz containing the native `mygo` binary."""
+    with archive.open("wb") as raw:
+        with gzip.GzipFile(filename="", mode="wb", compresslevel=9, mtime=0, fileobj=raw) as gz:
+            with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+                info = tf.gettarinfo(executable, arcname="mygo")
+                info.uid = 0
+                info.gid = 0
+                info.uname = ""
+                info.gname = ""
+                info.mtime = 0
+                info.mode = 0o755
+                with executable.open("rb") as src:
+                    tf.addfile(info, src)
+    with tarfile.open(archive, "r:gz") as tf:
+        members = tf.getmembers()
+        if [m.name for m in members] != ["mygo"] or not members[0].isreg():
+            raise SystemExit(f"Invalid Linux release archive layout: {[m.name for m in members]}")
+        extracted = verify_dir / "mygo"
+        with tf.extractfile(members[0]) as src, extracted.open("wb") as dst:
+            shutil.copyfileobj(src, dst)
+        extracted.chmod(0o755)
+    return extracted
+
+
+def pack_zip(executable: Path, archive: Path, verify_dir: Path) -> Path:
+    """Create a deterministic .zip containing the native `mygo.exe` binary."""
+    data = executable.read_bytes()
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        info = zipfile.ZipInfo("mygo.exe", date_time=(1980, 1, 1, 0, 0, 0))
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.external_attr = 0o755 << 16
+        zf.writestr(info, data)
+    with zipfile.ZipFile(archive, "r") as zf:
+        bad = zf.testzip()
+        if bad is not None:
+            raise SystemExit(f"Corrupt Windows release archive entry: {bad}")
+        names = zf.namelist()
+        if names != ["mygo.exe"]:
+            raise SystemExit(f"Invalid Windows release archive layout: {names}")
+        extracted = verify_dir / "mygo.exe"
+        extracted.write_bytes(zf.read("mygo.exe"))
+    return extracted
+
+
+def release(target, host, build_std=None):
     mac = target.endswith("-apple-darwin")
-    if not (mac or "-linux-" in target or "-windows-" in target):
+    linux = "-linux-" in target
+    windows = "-windows-" in target
+    if not (mac or linux or windows):
         raise SystemExit(f"Unsupported release target: {target}")
     if mac and sys.platform != "darwin":
         raise SystemExit("Build macOS disk images on a Mac with hdiutil")
-    if not mac and use_upx and not shutil.which("upx"):
-        raise SystemExit("Install UPX 5.3 or later on PATH to package a release (or pass --no-upx)")
 
     executable = build(target, build_std=build_std)
     dist = executable.parent / "dist"
     dist.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".pack-", dir=dist) as tmp:
         stage = Path(tmp)
+        verify_dir = stage / "verify"
+        verify_dir.mkdir()
         name = f"mygo-{target}"
-        raw_name = name + executable.suffix
         if mac:
-            # macOS ships as an ULMO (LZMA-compressed) DMG directly without UPX.
+            # macOS ships as an ULMO (LZMA-compressed) DMG wrapping the native binary.
             volume = stage / "volume"
             volume.mkdir()
             runnable = volume / "mygo"
             shutil.copy2(executable, runnable)
-            image = stage / (name + ".dmg")
+            artifact = stage / f"{name}.dmg"
             subprocess.run([
                 "hdiutil", "create", "-quiet", "-fs", "HFS+", "-format", "ULMO",
-                "-volname", "MyGo Harness", "-srcfolder", volume, image,
+                "-volname", "MyGo Harness", "-srcfolder", volume, artifact,
             ], check=True)
-            artifacts = [image]
-        elif use_upx:
-            packed = stage / raw_name
-            subprocess.run(["upx", "--best", "-o", packed, executable], check=True)
-            subprocess.run(["upx", "-t", packed], check=True)
-            runnable = packed
-            artifacts = [packed]
+        elif linux:
+            # Linux ships a deterministic .tar.gz wrapping the native binary (no UPX).
+            artifact = stage / f"{name}.tar.gz"
+            runnable = pack_tar_gz(executable, artifact, verify_dir)
         else:
-            bare = stage / raw_name
-            shutil.copy2(executable, bare)
-            runnable = bare
-            artifacts = [bare]
+            # Windows ships a deterministic .zip wrapping the native mygo.exe (no UPX).
+            artifact = stage / f"{name}.zip"
+            runnable = pack_zip(executable, artifact, verify_dir)
 
         if target == host:
             subprocess.run([runnable, "--version"], check=True, timeout=15)
-        for artifact in artifacts:
-            destination = dist / artifact.name
-            artifact.replace(destination)
-            print(f"{destination} ({destination.stat().st_size:,} bytes)")
+        destination = dist / artifact.name
+        artifact.replace(destination)
+        print(f"{destination} ({destination.stat().st_size:,} bytes)")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", help="Rust target triple (defaults to CARGO_BUILD_TARGET or the host)")
-    parser.add_argument("--no-upx", action="store_true", help="Skip UPX compression (Linux/Windows)")
     std_group = parser.add_mutually_exclusive_group()
     std_group.add_argument(
         "--build-std",
@@ -144,6 +187,5 @@ if __name__ == "__main__":
     release(
         args.target or os.environ.get("CARGO_BUILD_TARGET") or host,
         host,
-        use_upx=not args.no_upx,
         build_std=args.build_std,
     )

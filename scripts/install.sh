@@ -48,7 +48,7 @@ detect_target() {
             esac
             ;;
         *)
-            err "unsupported operating system: $os (Windows users should download the .exe directly)"
+            err "unsupported operating system: $os (Windows users should download the .zip from GitHub Releases)"
             ;;
     esac
 }
@@ -237,7 +237,7 @@ main() {
     target="$(detect_target)"
     case "$target" in
         *-apple-darwin) asset_name="mygo-$target.dmg" ;;
-        *)              asset_name="mygo-$target" ;;
+        *)              asset_name="mygo-$target.tar.gz" ;;
     esac
 
     tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/mygo-install.XXXXXX")"
@@ -297,6 +297,14 @@ main() {
             cp "$mount_dir/mygo" "$bin_file"
             hdiutil detach -quiet -force "$mount_dir" >/dev/null 2>&1 || true
             mount_dir=""
+            ;;
+        *.tar.gz)
+            need_cmd tar
+            extract_dir="$tmpdir/extract"
+            mkdir -p "$extract_dir"
+            tar -xzf "$downloaded_file" -C "$extract_dir" mygo
+            bin_file="$extract_dir/mygo"
+            [ -f "$bin_file" ] && [ ! -L "$bin_file" ] || err "release archive did not contain a regular mygo binary"
             ;;
         *)
             bin_file="$downloaded_file"

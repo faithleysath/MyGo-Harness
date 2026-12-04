@@ -16,7 +16,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  UPX_VERSION: "5.3.0"
 
 jobs:
   web:
@@ -59,28 +58,16 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            upx_arch: amd64_linux
-            no_upx: false
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            upx_arch: arm64_linux
-            no_upx: false
           - os: macos-15
             target: aarch64-apple-darwin
-            upx_arch: ""
-            no_upx: true
           - os: macos-15
             target: x86_64-apple-darwin
-            upx_arch: ""
-            no_upx: true
           - os: windows-2022
             target: x86_64-pc-windows-msvc
-            upx_arch: win64
-            no_upx: false
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
-            upx_arch: ""
-            no_upx: true
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -97,27 +84,13 @@ jobs:
           name: codemode-assets
           path: .prebuilt/codemode
 
-      - name: Install Linux dependencies and UPX
+      - name: Install Linux system libraries
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libsqlite3-dev xz-utils curl
-          curl -fsSL "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/upx-${UPX_VERSION}-${{ matrix.upx_arch }}.tar.xz" -o /tmp/upx.tar.xz
-          tar -xf /tmp/upx.tar.xz -C /tmp
-          sudo install -m 755 "/tmp/upx-${UPX_VERSION}-${{ matrix.upx_arch }}/upx" /usr/local/bin/upx
-          upx --version
-
-      - name: Install Windows UPX
-        if: runner.os == 'Windows' && !matrix.no_upx
-        shell: pwsh
-        run: |
-          $url = "https://github.com/upx/upx/releases/download/v$env:UPX_VERSION/upx-$env:UPX_VERSION-${{ matrix.upx_arch }}.zip"
-          Invoke-WebRequest -Uri $url -OutFile "$env:TEMP\upx.zip"
-          Expand-Archive -Path "$env:TEMP\upx.zip" -DestinationPath "$env:TEMP\upx" -Force
-          $upxDir = Join-Path "$env:TEMP\upx" "upx-$env:UPX_VERSION-${{ matrix.upx_arch }}"
-          Add-Content -Path $env:GITHUB_PATH -Value $upxDir
+          sudo apt-get install -y --no-install-recommends pkg-config libsqlite3-dev
 
       - uses: dtolnay/rust-toolchain@nightly-2026-12-04
         with:
@@ -148,17 +121,12 @@ jobs:
           MYGO_RELEASE_VERSION: ${{ steps.ver.outputs.tag }}
           MYGO_WEBUI_PREBUILT: "1"
           MYGO_CODEMODE_DIR: ${{ github.workspace }}/.prebuilt/codemode
-          NO_UPX: ${{ matrix.no_upx }}
         run: |
           set -euo pipefail
           if [ -z "${MYGO_RELEASE_VERSION}" ]; then
             unset MYGO_RELEASE_VERSION
           fi
-          if [ "${NO_UPX}" = "true" ]; then
-            python3 scripts/release.py --target "${{ matrix.target }}" --no-upx --build-std
-          else
-            python3 scripts/release.py --target "${{ matrix.target }}" --build-std
-          fi
+          python3 scripts/release.py --target "${{ matrix.target }}" --build-std
 
       - uses: actions/upload-artifact@v4
         with:
@@ -192,12 +160,12 @@ jobs:
 
           root = Path("release-artifacts")
           required = [
-              "mygo-x86_64-unknown-linux-gnu",
-              "mygo-aarch64-unknown-linux-gnu",
+              "mygo-x86_64-unknown-linux-gnu.tar.gz",
+              "mygo-aarch64-unknown-linux-gnu.tar.gz",
               "mygo-aarch64-apple-darwin.dmg",
               "mygo-x86_64-apple-darwin.dmg",
-              "mygo-x86_64-pc-windows-msvc.exe",
-              "mygo-aarch64-pc-windows-msvc.exe",
+              "mygo-x86_64-pc-windows-msvc.zip",
+              "mygo-aarch64-pc-windows-msvc.zip",
           ]
           missing = [name for name in required if not (root / name).is_file()]
           if missing:
