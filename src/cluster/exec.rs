@@ -1752,7 +1752,7 @@ impl ExecPlane {
         if self.presence.known_peer_count() == 0 {
             return app.pause_local(sid, hard).await;
         }
-        self.sync.ensure_session_watched(sid).await?;
+        self.sync.sync_session_on_demand(sid).await?;
         if self.presence.local_owner(sid).is_some() {
             return app.pause_local(sid, hard).await;
         }
@@ -1814,7 +1814,7 @@ impl ExecPlane {
             }
             self.sync.sync_session_best_effort(sid).await?;
         } else {
-            self.sync.ensure_session_watched(sid).await?;
+            self.sync.sync_session_on_demand(sid).await?;
         }
         Ok(WriterTarget::Local)
     }
@@ -2674,7 +2674,7 @@ impl ExecServer {
 
     async fn handle_pause_local(&self, sid: SessionId, hard: bool) -> Result<Session> {
         self.ensure_local_writer_allowed(sid).await?;
-        self.app.cluster.ensure_session_watched(sid).await?;
+        self.app.cluster.sync_session_on_demand(sid).await?;
         self.app.pause_local(sid, hard).await
     }
 
@@ -2686,7 +2686,7 @@ impl ExecServer {
         attachments: Vec<AttachmentRef>,
     ) -> Result<(bool, ItemId)> {
         self.ensure_local_writer_allowed(sid).await?;
-        self.app.cluster.ensure_session_watched(sid).await?;
+        self.app.cluster.sync_session_on_demand(sid).await?;
         match self
             .app
             .db
@@ -2700,7 +2700,7 @@ impl ExecServer {
 
     async fn handle_withdraw_local(&self, sid: SessionId, mid: ItemId) -> Result<()> {
         self.ensure_local_writer_allowed(sid).await?;
-        self.app.cluster.ensure_session_watched(sid).await?;
+        self.app.cluster.sync_session_on_demand(sid).await?;
         crate::api::withdraw_local(&self.app, sid, mid).await
     }
 
@@ -2710,7 +2710,7 @@ impl ExecServer {
         fields: Map<String, Value>,
     ) -> Result<Session> {
         self.ensure_local_writer_allowed(sid).await?;
-        self.app.cluster.ensure_session_watched(sid).await?;
+        self.app.cluster.sync_session_on_demand(sid).await?;
         crate::api::patch_session_local(&self.app, sid, fields).await
     }
 

@@ -65,12 +65,6 @@ pub fn routes(app: App) -> Router {
             get(get_session).patch(patch_session).delete(delete_session),
         )
         .route("/sessions/{sid}/fork", post(fork_session))
-        .route(
-            "/sessions/{sid}/watch",
-            get(get_session_watch)
-                .put(watch_session)
-                .delete(unwatch_session),
-        )
         .route("/sessions/{sid}/branches/{head_id}", delete(delete_branch))
         .route("/sessions/{sid}/messages", post(enqueue).get(messages))
         .route("/sessions/{sid}/messages/{mid}", delete(withdraw))
@@ -223,7 +217,7 @@ async fn create_session(
                      VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                     params![id, title, ts, now, now, ts, model_id, next.reasoning_effort, next.cache_ttl, ts, rev],
                 )?;
-                crate::cluster::ledger::mark_session_watched(conn, id)?;
+                crate::cluster::ledger::touch_hot_session(conn, id, now)?;
                 conn.stage_catalog();
                 session(conn, id)
             },
@@ -240,7 +234,7 @@ async fn create_session(
 
 async fn get_session(State(app): State<App>, Path(sid): Path<SessionId>) -> Result<Json<Session>> {
     if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.ensure_session_watched(sid).await?;
+        app.cluster.sync_session_on_demand(sid).await?;
     }
     app.db
         .call(move |s| Ok(Json(s.session_view(session(&s.conn, sid)?))))
@@ -441,7 +435,7 @@ async fn fork_session(
     }
 
     if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.ensure_session_watched(sid).await?;
+        app.cluster.sync_session_on_demand(sid).await?;
         let need_sync = app
             .db
             .call(move |s| {
@@ -513,7 +507,7 @@ async fn delete_branch(
     Path((sid, head_id)): Path<(SessionId, ContextNodeId)>,
 ) -> Result<Json<Session>> {
     if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.ensure_session_watched(sid).await?;
+        app.cluster.sync_session_on_demand(sid).await?;
     }
     let delete_gate = app.exec.acquire_delete_gate(sid).await?;
     app.workers
@@ -560,7 +554,7 @@ async fn delete_session(
     Path(sid): Path<SessionId>,
 ) -> Result<StatusCode> {
     if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.ensure_session_watched(sid).await?;
+        app.cluster.sync_session_on_demand(sid).await?;
     }
     let delete_gate = app.exec.acquire_delete_gate(sid).await?;
     // The SQLite job can outlive its HTTP caller. Keep its grant through commit or rollback.
@@ -600,83 +594,17 @@ async fn finish_delete(app: App, sid: SessionId, delete_gate: DeleteGateGuard) -
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Serialize)]
-struct SessionWatchStatus {
-    session_id: SessionId,
-    watched: bool,
-}
-
-async fn get_session_watch(
-    State(app): State<App>,
-    Path(sid): Path<SessionId>,
-) -> Result<Json<SessionWatchStatus>> {
-    app.db
-        .call(move |s| {
-            let _ = session(&s.conn, sid)?;
-            let watched = crate::cluster::ledger::is_session_watched(&s.conn, sid)?;
-            Ok(Json(SessionWatchStatus {
-                session_id: sid,
-                watched,
-            }))
-        })
-        .await
-}
-
-async fn watch_session(
-    State(app): State<App>,
-    Path(sid): Path<SessionId>,
-) -> Result<Json<SessionWatchStatus>> {
-    if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.ensure_session_watched(sid).await?;
-    } else {
-        app.db
-            .call(move |s| {
-                let _ = session(&s.conn, sid)?;
-                crate::cluster::ledger::mark_session_watched(&s.conn, sid)?;
-                Ok(())
-            })
-            .await?;
-    }
-    Ok(Json(SessionWatchStatus {
-        session_id: sid,
-        watched: true,
-    }))
-}
-
-async fn unwatch_session(
-    State(app): State<App>,
-    Path(sid): Path<SessionId>,
-) -> Result<StatusCode> {
-    app.db
-        .call(move |s| {
-            let current = session(&s.conn, sid)?;
-            if s.is_local_busy(sid)
-                || matches!(current.status, SessionStatus::Running | SessionStatus::Pausing)
-                || store::has_pending(&s.conn, sid)?
-            {
-                return Err(Error::conflict(
-                    "cannot unwatch a session while it is running locally or has pending inputs",
-                ));
-            }
-            crate::cluster::ledger::unmark_session_watched(&s.conn, sid)?;
-            Ok(())
-        })
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SessionListPage {
     after: Option<SessionId>,
     #[serde(default = "default_limit")]
     limit: i64,
-    watched: Option<bool>,
 }
-fn default_limit() -> i64 {
+pub(crate) fn default_limit() -> i64 {
     50
 }
-fn check_limit(limit: i64) -> Result<()> {
+pub(crate) fn check_limit(limit: i64) -> Result<()> {
     if !(1..=200).contains(&limit) {
         Err(Error::bad("expected limit 1..200"))
     } else {
@@ -692,7 +620,7 @@ async fn list_sessions(
     app.db
         .call(move |s| {
             let after = page.after.as_ref().map_or("", SessionId::as_str);
-            let rows = s.session_page(after, page.limit, page.watched)?;
+            let rows = s.session_page(after, page.limit)?;
             Ok(Json(rows))
         })
         .await
@@ -830,7 +758,7 @@ async fn messages(
         return Err(Error::bad("unknown message status"));
     }
     if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.ensure_session_watched(sid).await?;
+        app.cluster.sync_session_on_demand(sid).await?;
     }
     app.db
         .call(move |s| {
@@ -976,7 +904,7 @@ async fn history(
         page.limit,
     )?;
     if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.ensure_session_watched(sid).await?;
+        app.cluster.sync_session_on_demand(sid).await?;
     }
     let expected_view = page.view.clone();
     let db = app.db.clone();
@@ -1021,7 +949,7 @@ async fn context(
         ));
     }
     if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.ensure_session_watched(sid).await?;
+        app.cluster.sync_session_on_demand(sid).await?;
     }
     let expected_view = page.view.clone();
     let db = app.db.clone();
@@ -1062,7 +990,7 @@ async fn list_tasks(
     Query(q): Query<ListTasksQuery>,
 ) -> Result<Json<Value>> {
     if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.ensure_session_watched(sid).await?;
+        app.cluster.sync_session_on_demand(sid).await?;
     }
     app.exec.list_tasks(sid, q.include_output).await.map(Json)
 }
@@ -1072,7 +1000,7 @@ async fn get_task(
     Path((sid, tid)): Path<(SessionId, String)>,
 ) -> Result<Json<Value>> {
     if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.ensure_session_watched(sid).await?;
+        app.cluster.sync_session_on_demand(sid).await?;
     }
     app.exec.get_task(sid, tid).await.map(Json)
 }
@@ -1082,7 +1010,7 @@ async fn kill_task(
     Path((sid, tid)): Path<(SessionId, String)>,
 ) -> Result<Json<Value>> {
     if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.ensure_session_watched(sid).await?;
+        app.cluster.sync_session_on_demand(sid).await?;
     }
     app.exec.kill_task(sid, tid).await.map(Json)
 }

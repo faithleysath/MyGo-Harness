@@ -10,10 +10,10 @@ pub(crate) use wire::{
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::get,
 };
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use futures_util::{Stream, StreamExt};
@@ -35,7 +35,7 @@ pub(crate) const MAX_ATTACHMENT_BYTES: usize = 50 * 1024 * 1024;
 
 pub fn routes() -> Router<App> {
     Router::new()
-        .route("/attachments", post(upload))
+        .route("/attachments", get(list_attachments).post(upload))
         .route("/attachments/{id}", get(download).delete(delete_attachment))
 }
 
@@ -868,6 +868,119 @@ fn check_session_after(
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListAttachmentsQuery {
+    after: Option<AttachmentId>,
+    #[serde(default = "crate::api::default_limit")]
+    limit: i64,
+    unreferenced: Option<bool>,
+}
+
+#[derive(serde::Serialize)]
+struct ListedAttachment {
+    id: AttachmentId,
+    mime_type: String,
+    byte_len: i64,
+    content_hash: String,
+    created_at: i64,
+    referenced: bool,
+    local_present: bool,
+}
+
+async fn list_attachments(
+    State(app): State<App>,
+    Query(query): Query<ListAttachmentsQuery>,
+) -> Result<Json<Vec<ListedAttachment>>> {
+    crate::api::check_limit(query.limit)?;
+    const SCAN_BATCH: i64 = 64;
+    let limit = query.limit as usize;
+    let referenced_filter = query.unreferenced.map(|unreferenced| !unreferenced);
+    let mut after = query.after;
+    let mut page = Vec::with_capacity(limit);
+    loop {
+        let remaining = limit - page.len();
+        // Yield the store thread between batches even when the filter matches very few rows.
+        let (matches, next) = app
+            .db
+            .call(move |s| {
+                let mut stmt = s.conn.prepare_cached(
+                    "SELECT id,mime_type,byte_len,lower(hex(content_hash)),created_at,local_present
+                 FROM attachments WHERE id>?1 ORDER BY id LIMIT ?2",
+                )?;
+                let mut rows =
+                    stmt.query((after.as_ref().map_or("", AttachmentId::as_str), SCAN_BATCH))?;
+                let mut matches = Vec::new();
+                for _ in 0..SCAN_BATCH {
+                    let Some(row) = rows.next()? else {
+                        return Ok((matches, None));
+                    };
+                    let id = row.get(0)?;
+                    after = Some(id);
+                    let referenced = attachment_reference_reason(&s.conn, id)?.is_some();
+                    if referenced_filter.is_some_and(|want| want != referenced) {
+                        continue;
+                    }
+                    matches.push(ListedAttachment {
+                        id,
+                        mime_type: row.get(1)?,
+                        byte_len: row.get(2)?,
+                        content_hash: row.get(3)?,
+                        created_at: row.get(4)?,
+                        referenced,
+                        local_present: row.get(5)?,
+                    });
+                    if matches.len() == remaining {
+                        return Ok((matches, None));
+                    }
+                }
+                Ok((matches, after))
+            })
+            .await?;
+        page.extend(matches);
+        if next.is_none() {
+            break;
+        }
+        after = next;
+    }
+    Ok(Json(page))
+}
+
+fn attachment_reference_reason(
+    conn: &Connection,
+    id: AttachmentId,
+) -> Result<Option<&'static str>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT a.session_id, c.id,
+                EXISTS(SELECT 1 FROM pending_inputs p WHERE p.session_id=a.session_id AND p.item_id=a.item_id),
+                c.id IS NULL AND NOT EXISTS(SELECT 1 FROM items w WHERE w.session_id=a.session_id
+                                                     AND w.kind='withdrawal' AND w.target_id=a.item_id)
+         FROM item_attachments a JOIN sessions s ON s.id=a.session_id AND s.deleted=0
+         LEFT JOIN context_nodes c ON c.session_id=a.session_id AND c.item_id=a.item_id
+         WHERE a.attachment_id=?1",
+    )?;
+    let mut rows = stmt.query([id])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, bool>(2)? {
+            return Ok(Some(
+                "attachment is still referenced by pending session input",
+            ));
+        }
+        if let Some(node) = row.get(1)? {
+            if !crate::cluster::ledger::is_node_pruned(conn, row.get(0)?, node)? {
+                return Ok(Some(
+                    "attachment is still referenced by active session history",
+                ));
+            }
+        } else if row.get::<_, bool>(3)? {
+            return Ok(Some(
+                "attachment is still referenced by an active session item",
+            ));
+        }
+    }
+    Ok(None)
+}
+
 async fn delete_attachment(
     State(app): State<App>,
     Path(id): Path<AttachmentId>,
@@ -881,59 +994,8 @@ async fn delete_attachment(
                 if !exists {
                     return Err(Error(StatusCode::NOT_FOUND, "attachment not found".into()));
                 }
-                let refs: Vec<(SessionId, crate::id::ItemId)> = {
-                    let mut stmt = tx.prepare_cached(
-                        "SELECT session_id, item_id FROM item_attachments WHERE attachment_id=?1",
-                    )?;
-                    stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
-                        .collect::<rusqlite::Result<Vec<_>>>()?
-                };
-                for (sid, item_id) in refs {
-                    let deleted: bool = tx
-                        .prepare_cached(
-                            "SELECT coalesce((SELECT deleted FROM sessions WHERE id=?1), 1)",
-                        )?
-                        .query_row([sid], |r| r.get(0))?;
-                    if deleted {
-                        continue;
-                    }
-                    let pending: bool = tx
-                        .prepare_cached(
-                            "SELECT EXISTS(SELECT 1 FROM pending_inputs WHERE session_id=?1 AND item_id=?2)",
-                        )?
-                        .query_row(rusqlite::params![sid, item_id], |r| r.get(0))?;
-                    if pending {
-                        return Err(Error::conflict(
-                            "attachment is still referenced by pending session input",
-                        ));
-                    }
-                    let node_ids: Vec<crate::id::ContextNodeId> = {
-                        let mut stmt = tx.prepare_cached(
-                            "SELECT id FROM context_nodes WHERE session_id=?1 AND item_id=?2",
-                        )?;
-                        stmt.query_map(rusqlite::params![sid, item_id], |r| r.get(0))?
-                            .collect::<rusqlite::Result<Vec<_>>>()?
-                    };
-                    if node_ids.is_empty() {
-                        let withdrawn: bool = tx
-                            .prepare_cached(
-                                "SELECT EXISTS(SELECT 1 FROM items WHERE session_id=?1 AND kind='withdrawal' AND target_id=?2)",
-                            )?
-                            .query_row(rusqlite::params![sid, item_id], |r| r.get(0))?;
-                        if !withdrawn {
-                            return Err(Error::conflict(
-                                "attachment is still referenced by an active session item",
-                            ));
-                        }
-                    } else {
-                        for node_id in node_ids {
-                            if !crate::cluster::ledger::is_node_pruned(tx, sid, node_id)? {
-                                return Err(Error::conflict(
-                                    "attachment is still referenced by active session history",
-                                ));
-                            }
-                        }
-                    }
+                if let Some(reason) = attachment_reference_reason(tx, id)? {
+                    return Err(Error::conflict(reason));
                 }
                 tx.prepare_cached("DELETE FROM item_attachments WHERE attachment_id=?1")?
                     .execute([id])?;

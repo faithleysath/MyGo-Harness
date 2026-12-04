@@ -353,8 +353,12 @@ CREATE TABLE peer_catalog_cursors (
     last_remote_rev INTEGER NOT NULL CHECK (last_remote_rev >= 0)
 ) WITHOUT ROWID;
 
-CREATE TABLE watched_sessions (
-    session_id TEXT PRIMARY KEY
+CREATE TABLE sync_hot_sessions (
+    session_id TEXT PRIMARY KEY,
+    last_active_at INTEGER NOT NULL DEFAULT 0,
+    dirty INTEGER NOT NULL DEFAULT 0 CHECK (dirty IN (0, 1))
 ) WITHOUT ROWID;
+CREATE INDEX sync_hot_by_active ON sync_hot_sessions(last_active_at, session_id);
+CREATE INDEX sync_hot_dirty ON sync_hot_sessions(session_id) WHERE dirty = 1;
 
 PRAGMA user_version = 1;

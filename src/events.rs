@@ -398,6 +398,16 @@ impl Hub {
             .unwrap_or(false)
     }
 
+    pub fn subscribed_sessions(&self) -> Vec<SessionId> {
+        self.0
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(&sid, state)| (state.lock().unwrap().subscribers() > 0).then_some(sid))
+            .collect()
+    }
+
     pub fn publish_session(&self, sid: SessionId, name: &'static str, data: Value) {
         self.publish_session_serializable(sid, name, None, &data);
     }
@@ -639,44 +649,34 @@ impl Drop for SessionEventStream {
 }
 
 impl SessionEventStream {
-    pub async fn open(app: &App, sid: SessionId) -> Result<Option<Self>> {
-        let opened = app
-            .db
-            .call(move |s| {
-                let info = match session(&s.conn, sid) {
-                    Ok(v) => v,
-                    Err(e) if e.0 == axum::http::StatusCode::NOT_FOUND => return Ok(None),
-                    Err(e) => return Err(e),
-                };
-                let initial = s.session_view(info);
-                let payload =
-                    serde_json::to_string(&initial).map_err(|e| Error::internal(e.to_string()))?;
-                let (sender, rx, snapshot, initial_view, draft_seq) =
-                    s.streams.subscribe_session(sid);
-                Ok(Some((
-                    sender,
-                    rx,
-                    payload,
-                    initial_view,
-                    snapshot,
-                    draft_seq,
-                )))
-            })
-            .await?;
-        let Some((sender, rx, initial_payload, initial_view, snapshot, draft_seq)) = opened else {
-            return Ok(None);
-        };
-        Ok(Some(Self {
+    fn listen(hub: &Hub, sid: SessionId, initial_payload: String) -> Self {
+        let (sender, rx, initial_snapshot, initial_view, min_seq) = hub.subscribe_session(sid);
+        Self {
             sid,
-            hub: app.streams.clone(),
+            hub: hub.clone(),
             sender: Some(sender),
             rx,
             initial_payload,
             initial_view,
-            initial_snapshot: snapshot,
-            min_seq: draft_seq,
+            initial_snapshot,
+            min_seq,
             queued: VecDeque::new(),
-        }))
+        }
+    }
+
+    pub async fn open(app: &App, sid: SessionId) -> Result<Option<Self>> {
+        app.db
+            .call(move |s| {
+                let info = match session(&s.conn, sid) {
+                    Ok(info) => info,
+                    Err(e) if e.0 == axum::http::StatusCode::NOT_FOUND => return Ok(None),
+                    Err(e) => return Err(e),
+                };
+                let payload = serde_json::to_string(&s.session_view(info))
+                    .map_err(|e| Error::internal(e.to_string()))?;
+                Ok(Some(Self::listen(&s.streams, sid, payload)))
+            })
+            .await
     }
 
     pub fn initial_payload(&self) -> &str {
@@ -876,12 +876,21 @@ impl Drop for ActiveRelay {
 
 pub async fn subscribe(State(app): State<App>, Path(sid): Path<SessionId>) -> Result<Response> {
     let multi_node = app.exec.presence().known_peer_count() > 0;
-    if multi_node {
-        app.cluster.ensure_session_watched(sid).await?;
-    }
+    // Keep interest registered across the initial pull and installation of the live snapshot.
+    let initial_subscription = if multi_node {
+        let subscription = app
+            .db
+            .call(move |s| Ok(SessionEventStream::listen(&s.streams, sid, String::new())))
+            .await?;
+        app.cluster.sync_session_on_demand(sid).await?;
+        Some(subscription)
+    } else {
+        None
+    };
     let mut local = SessionEventStream::open(&app, sid)
         .await?
         .ok_or_else(|| Error::from(rusqlite::Error::QueryReturnedNoRows))?;
+    drop(initial_subscription);
     let initial_view = local.initial_view().to_owned();
     let mut cluster_rx = app.exec.presence().subscribe_cluster_active();
     let stream = async_stream::stream! {
@@ -904,7 +913,7 @@ pub async fn subscribe(State(app): State<App>, Path(sid): Path<SessionId>) -> Re
         }
         drop(cluster_rx);
         if !multi_node {
-            let _ = app.cluster.ensure_session_watched(sid).await;
+            let _ = app.cluster.sync_session_on_demand(sid).await;
         }
         let mut runner_rx = app.exec.presence().watch_remote_runner(sid);
         let mut relay: Option<ActiveRelay> = None;

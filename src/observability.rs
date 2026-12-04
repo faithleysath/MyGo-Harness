@@ -192,6 +192,7 @@ struct StorageRowCounts {
     items: i64,
     llm_calls: i64,
     attachments: i64,
+    hot_sync_sessions: i64,
 }
 
 #[derive(Serialize)]
@@ -253,7 +254,7 @@ struct ClusterRpcPool {
     inbound_cap_limit: usize,
     inbound_exec_used: usize,
     inbound_exec_limit: usize,
-    watched_sessions: i64,
+    hot_sync_sessions: i64,
 }
 
 #[derive(Serialize)]
@@ -303,7 +304,6 @@ pub(crate) struct LogicalCounts {
     rows: StorageRowCounts,
     attachment_bytes: i64,
     missing_attachments: i64,
-    watched_sessions: i64,
     mcp_configured: i64,
     mcp_enabled: i64,
 }
@@ -328,7 +328,7 @@ fn logical_counts(s: &mut store::Store) -> Result<LogicalCounts> {
                 (SELECT count(*) FROM llm_calls), (SELECT count(*) FROM attachments),
                 (SELECT coalesce(sum(byte_len),0) FROM attachment_blobs),
                 (SELECT count(*) FROM attachments WHERE local_present=0),
-                (SELECT count(*) FROM watched_sessions), count(*), coalesce(sum(enabled=1),0)
+                (SELECT count(*) FROM sync_hot_sessions), count(*), coalesce(sum(enabled=1),0)
          FROM mcp_servers WHERE deleted=0",
         )?
         .query_row([], |r| {
@@ -338,10 +338,10 @@ fn logical_counts(s: &mut store::Store) -> Result<LogicalCounts> {
                     items: r.get(1)?,
                     llm_calls: r.get(2)?,
                     attachments: r.get(3)?,
+                    hot_sync_sessions: r.get(6)?,
                 },
                 attachment_bytes: r.get(4)?,
                 missing_attachments: r.get(5)?,
-                watched_sessions: r.get(6)?,
                 mcp_configured: r.get(7)?,
                 mcp_enabled: r.get(8)?,
             })
@@ -417,7 +417,7 @@ async fn runtime_snapshot(State(app): State<App>) -> Result<Json<RuntimeSnapshot
                 counts.rows,
                 counts.attachment_bytes,
                 counts.missing_attachments,
-                counts.watched_sessions,
+                counts.rows.hot_sync_sessions,
                 counts.mcp_configured,
                 counts.mcp_enabled,
                 active_clients,
@@ -438,7 +438,7 @@ async fn runtime_snapshot(State(app): State<App>) -> Result<Json<RuntimeSnapshot
         rows,
         attachment_bytes,
         missing_attachments,
-        watched_sessions,
+        hot_sync_sessions,
         mcp_configured,
         mcp_enabled,
         active_clients,
@@ -512,7 +512,7 @@ async fn runtime_snapshot(State(app): State<App>) -> Result<Json<RuntimeSnapshot
                 inbound_cap_limit: CapServer::MAX_INBOUND,
                 inbound_exec_used,
                 inbound_exec_limit: ExecServer::MAX_INBOUND,
-                watched_sessions,
+                hot_sync_sessions,
             },
         },
         mcp: McpRuntimeStats {
@@ -724,7 +724,7 @@ async fn session_diagnostics(
     AxumPath(sid): AxumPath<SessionId>,
 ) -> Result<Json<SessionDiagnostics>> {
     if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.ensure_session_watched(sid).await?;
+        app.cluster.sync_session_on_demand(sid).await?;
     }
     let (active_subscribers, active_draft_bytes) = app.streams.session_stats(sid);
     let diag = app

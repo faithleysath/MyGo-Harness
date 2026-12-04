@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use super::output::{Part, Parts};
 use crate::{
     Error, Result,
-    cluster::ledger::{next_origin_seq, on_item_inserted, session_scope},
+    cluster::ledger::{next_origin_seq, on_item_inserted, session_scope, touch_session_body},
     id::{ItemId, SessionId},
     media,
     store::DbTx,
@@ -105,6 +105,7 @@ fn write_tool(tx: &mut DbTx<'_>, sid: SessionId, original: ItemId, call: &str, o
         if matches!(delivery, Delivery::Foreground) {
             invalidate_only(tx, sid, original)?;
         }
+        touch_session_body(tx, sid)?;
         tx.stage_session(sid);
         Ok(inserted)
     })
@@ -141,6 +142,7 @@ fn invalidate_warning_ids(tx: &mut DbTx<'_>, items: &[(SessionId, ItemId)]) -> R
     }
     drop((exists_stmt, ins_stmt, del_stmt));
     for sid in touched {
+        touch_session_body(tx, sid)?;
         tx.stage_session(sid);
     }
     Ok(inserted)
@@ -247,6 +249,7 @@ pub(super) fn event(
                 |r| r.get(0),
             )?;
         on_item_inserted(tx, sid, inserted, "codemode_event", &payload, None)?;
+        touch_session_body(tx, sid)?;
         tx.stage_session(sid);
         Ok(inserted)
     })

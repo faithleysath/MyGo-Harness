@@ -185,6 +185,7 @@ impl App {
                     }
                     let unfinished = store::needs_model(conn, sid)?;
                     let now = chrono::Utc::now().timestamp_millis();
+                    crate::cluster::ledger::touch_hot_session(conn, sid, now)?;
                     if !unfinished && !store::has_pending(conn, sid)? {
                         if current.status == SessionStatus::Paused {
                             conn.set_session_durable_status(sid, "idle", "", now)?;

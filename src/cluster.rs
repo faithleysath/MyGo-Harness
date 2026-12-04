@@ -325,8 +325,8 @@ impl Cluster {
             .map_err(|e| Error::internal(format!("leave task aborted: {e}")))?
     }
 
-    pub async fn ensure_session_watched(&self, sid: SessionId) -> Result<()> {
-        self.sync.ensure_session_watched(sid).await
+    pub async fn sync_session_on_demand(&self, sid: SessionId) -> Result<()> {
+        self.sync.sync_session_on_demand(sid).await
     }
 
     pub async fn ensure_attachment_data(&self, id: AttachmentId) -> Result<()> {

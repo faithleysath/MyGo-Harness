@@ -12,7 +12,7 @@ use crate::{
         SessionId,
     },
     model::Protocol,
-    store::{DbTx, SessionStatus, session},
+    store::{DbTx, SessionStatus, Store, session},
 };
 
 pub const CALLS_SCOPE: &str = "calls";
@@ -28,6 +28,7 @@ pub struct StagedSignals {
     pub sessions: HashSet<SessionId>,
     pub peers_changed: bool,
     pub attachment_presence_changed: bool,
+    pub hot_sessions_touched: bool,
 }
 
 impl StagedSignals {
@@ -47,6 +48,7 @@ impl StagedSignals {
         self.catalog |= other.catalog;
         self.peers_changed |= other.peers_changed;
         self.attachment_presence_changed |= other.attachment_presence_changed;
+        self.hot_sessions_touched |= other.hot_sessions_touched;
         self.sessions.extend(other.sessions);
     }
 
@@ -59,6 +61,7 @@ impl StagedSignals {
         self.sessions.clear();
         self.peers_changed = false;
         self.attachment_presence_changed = false;
+        self.hot_sessions_touched = false;
     }
 }
 
@@ -549,6 +552,7 @@ pub struct CatalogMergeOutcome {
     pub catalog_changed: bool,
     pub notify_catalog: bool,
     pub mcp_changes: Vec<McpChange>,
+    pub touched_sessions: Vec<SessionId>,
     pub changed_sessions: BTreeSet<SessionId>,
     pub resync_sessions: BTreeSet<SessionId>,
     pub switched_sessions: BTreeSet<SessionId>,
@@ -620,37 +624,98 @@ fn sanitize_cache_ttl(v: Option<&str>) -> Option<String> {
     v.filter(|s| matches!(*s, "5m" | "1h")).map(str::to_owned)
 }
 
-pub fn mark_session_watched(conn: &Connection, sid: SessionId) -> Result<bool> {
-    let changed = conn
-        .prepare_cached("INSERT OR IGNORE INTO watched_sessions(session_id) VALUES(?)")?
-        .execute([sid])?;
-    Ok(changed > 0)
+pub fn touch_hot_session(tx: &mut DbTx<'_>, sid: SessionId, now: i64) -> Result<()> {
+    tx.prepare_cached(
+        "INSERT INTO sync_hot_sessions(session_id,last_active_at) VALUES(?1,?2)
+         ON CONFLICT(session_id) DO UPDATE SET last_active_at=max(last_active_at,excluded.last_active_at)",
+    )?.execute(params![sid, now])?;
+    tx.staged.hot_sessions_touched = true;
+    Ok(())
 }
 
-pub fn unmark_session_watched(conn: &Connection, sid: SessionId) -> Result<bool> {
-    let changed = conn
-        .prepare_cached("DELETE FROM watched_sessions WHERE session_id=?")?
+pub fn mark_hot_session_dirty(conn: &Connection, sid: SessionId) -> Result<()> {
+    conn.prepare_cached("UPDATE sync_hot_sessions SET dirty=1 WHERE session_id=?1")?
         .execute([sid])?;
-    Ok(changed > 0)
+    Ok(())
 }
 
-pub fn is_session_watched(conn: &Connection, sid: SessionId) -> Result<bool> {
+pub fn clear_hot_session_dirty(conn: &Connection, sid: SessionId) -> Result<()> {
+    conn.prepare_cached("UPDATE sync_hot_sessions SET dirty=0 WHERE session_id=?1 AND dirty=1")?
+        .execute([sid])?;
+    Ok(())
+}
+
+pub fn is_hot_session(conn: &Connection, sid: SessionId) -> Result<bool> {
     Ok(conn
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM watched_sessions WHERE session_id=?)")?
-        .query_row([sid], |r| r.get(0))?)
+        .prepare_cached("SELECT 1 FROM sync_hot_sessions WHERE session_id=?1")?
+        .exists([sid])?)
 }
 
-pub fn list_watched_sessions(conn: &Connection) -> Result<Vec<SessionId>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT w.session_id FROM watched_sessions w
-         JOIN sessions s ON s.id = w.session_id
-         WHERE s.deleted = 0
-         ORDER BY w.session_id",
-    )?;
-    let rows = stmt
+pub fn is_hot_session_clean(conn: &Connection, sid: SessionId) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM sync_hot_sessions WHERE session_id=?1 AND dirty=0")?
+        .exists([sid])?)
+}
+
+pub fn list_dirty_hot_sessions(conn: &Connection) -> Result<Vec<SessionId>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT h.session_id FROM sync_hot_sessions h JOIN sessions s ON s.id=h.session_id
+         WHERE s.deleted=0 AND h.dirty=1 ORDER BY h.session_id",
+        )?
         .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<SessionId>>>()?;
-    Ok(rows)
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn list_hot_sessions(conn: &Connection) -> Result<Vec<SessionId>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT h.session_id FROM sync_hot_sessions h JOIN sessions s ON s.id=h.session_id
+         WHERE s.deleted=0 ORDER BY h.last_active_at DESC, h.session_id",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+const MAX_HOT_SYNC_SESSIONS: usize = 64;
+
+pub fn evict_cold_sync_sessions(s: &Store) -> Result<()> {
+    let count = s
+        .conn
+        .prepare_cached("SELECT count(*) FROM sync_hot_sessions")?
+        .query_row([], |r| r.get::<_, i64>(0))? as usize;
+    if count <= MAX_HOT_SYNC_SESSIONS {
+        return Ok(());
+    }
+    let mut stmt = s.conn.prepare_cached(
+        "SELECT h.session_id FROM sync_hot_sessions h
+         WHERE NOT EXISTS(SELECT 1 FROM sessions s WHERE s.id=h.session_id AND s.local_status IN ('running','pausing'))
+           AND NOT EXISTS(SELECT 1 FROM pending_inputs p WHERE p.session_id=h.session_id)
+         ORDER BY h.last_active_at, h.session_id",
+    )?;
+    let mut evicted = Vec::new();
+    for row in stmt.query_map([], |r| r.get(0))? {
+        let sid = row?;
+        if !s.is_local_busy(sid) && !s.streams.has_session_subscribers(sid) {
+            evicted.push(sid);
+            if evicted.len() == count - MAX_HOT_SYNC_SESSIONS {
+                break;
+            }
+        }
+    }
+    if !evicted.is_empty() {
+        s.conn.prepare_cached("DELETE FROM sync_hot_sessions WHERE session_id IN (SELECT value FROM json_each(?1))")?
+            .execute([json!(evicted)])?;
+    }
+    Ok(())
+}
+
+pub fn touch_session_body(tx: &mut DbTx<'_>, sid: SessionId) -> Result<()> {
+    let rev = next_catalog_rev(tx)?;
+    tx.prepare_cached("UPDATE sessions SET sync_rev=?2 WHERE id=?1 AND deleted=0")?
+        .execute(params![sid, rev])?;
+    tx.stage_catalog();
+    Ok(())
 }
 
 pub(crate) fn branch_head_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BranchHead> {
@@ -931,7 +996,7 @@ pub fn prune_session_branch(
 
     tx.invalidate_validation(sid);
     rebuild_leaves_from(conn, sid, topology)?;
-    mark_session_watched(conn, sid)?;
+    touch_session_body(tx, sid)?;
     tx.stage_session(sid);
     Ok(prune_root)
 }
@@ -1577,7 +1642,11 @@ pub fn append_context_items_at(
         )?
         .execute(params![sid, last_head, ts, rev])?;
     }
-    mark_session_watched(tx, sid)?;
+    touch_hot_session(
+        tx,
+        sid,
+        touch_updated_at.unwrap_or_else(|| chrono::Utc::now().timestamp_millis()),
+    )?;
     tx.stage_session(sid);
     tx.stage_catalog();
     Ok(created)
@@ -1611,6 +1680,7 @@ pub fn mark_turn_settled_node(
         )?
         .execute(params![expected_head, sid, tx.node_id, origin_seq])?;
     if changed > 0 {
+        touch_session_body(tx, sid)?;
         tx.stage_session(sid);
     }
     Ok(changed > 0)
@@ -1672,7 +1742,7 @@ fn cleanup_deleted_session_data(tx: &mut DbTx<'_>, sid: SessionId) -> Result<()>
         .execute([sid])?;
     conn.prepare_cached("DELETE FROM item_attachments WHERE session_id=?")?
         .execute([sid])?;
-    conn.prepare_cached("DELETE FROM watched_sessions WHERE session_id=?")?
+    conn.prepare_cached("DELETE FROM sync_hot_sessions WHERE session_id=?")?
         .execute([sid])?;
     conn.prepare_cached("DELETE FROM sync_vectors WHERE scope=?")?
         .execute([session_scope(sid)])?;
@@ -3059,6 +3129,10 @@ pub fn apply_catalog_delta(tx: &mut DbTx<'_>, delta: &CatalogDelta) -> Result<Ca
             }
         }
         for sess in &delta.sessions {
+            if !sess.deleted {
+                mark_hot_session_dirty(tx, sess.id)?;
+                out.touched_sessions.push(sess.id);
+            }
             match merge_session_wire(tx, sess)? {
                 SessionMergeResult::Unchanged => {}
                 SessionMergeResult::Updated {
@@ -3218,6 +3292,7 @@ pub fn apply_session_delta(tx: &mut DbTx<'_>, delta: &SessionDelta) -> Result<Se
                 cleanup_deleted_session_data(tx, sid)?;
             }
             out.changed = true;
+            out.catalog_changed = true;
             out.deleted = true;
             return Ok(out);
         }
@@ -3547,6 +3622,10 @@ pub fn apply_session_delta(tx: &mut DbTx<'_>, delta: &SessionDelta) -> Result<Se
             out.new_items = visible;
         } else if out.reset_view {
             out.new_items.clear();
+        }
+        if out.changed {
+            touch_session_body(tx, sid)?;
+            out.catalog_changed = true;
         }
         Ok(out)
     })

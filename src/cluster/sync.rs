@@ -23,9 +23,10 @@ use crate::{
         },
         ledger::{
             self, CALLS_SCOPE, CatalogDelta, McpServerWire, SessionDelta, apply_catalog_delta,
-            apply_session_delta, is_session_watched, list_watched_sessions, mark_session_watched,
+            apply_session_delta, clear_hot_session_dirty, is_hot_session, is_hot_session_clean,
+            list_dirty_hot_sessions, list_hot_sessions, mark_hot_session_dirty,
             merge_mcp_server_wire, read_catalog_delta, read_session_delta, read_vector,
-            session_branch_complete, session_scope,
+            session_branch_complete, session_scope, touch_hot_session,
         },
         net::{
             ClusterNet, RPC_BODY_MAX, RPC_READ_DEADLINE, RPC_REQ_HEADER_MAX, RPC_RESP_HEADER_MAX,
@@ -455,6 +456,10 @@ impl SyncEngine {
                         }).await;
                         if now >= next_anti_entropy {
                             next_anti_entropy = now + ANTI_ENTROPY_INTERVAL;
+                            // Workers or subscribers can release an over-capacity set without another touch.
+                            if let Err(err) = out_eng.db.call(|s| ledger::evict_cold_sync_sessions(s)).await {
+                                tracing::warn!(%err, "hot session eviction failed");
+                            }
                             if !out_eng.net.online_peer_ids().is_empty() {
                                 let _ = out_eng.sync_with_peers(None, None).await;
                             }
@@ -603,8 +608,8 @@ impl SyncEngine {
                 if mgen != cur_mgen {
                     return;
                 }
-                if let Ok((changed, _, _)) = self.pull_catalog_from_peer(&peer_id, mgen).await
-                    && changed
+                if let Ok(summary) = self.sync_with_peers(Some(&peer_id), None).await
+                    && summary.catalog_rows_updated > 0
                     && self.net.membership_gen() == cur_mgen
                 {
                     self.broadcast_dirty(true, Vec::new(), Some(&peer_id)).await;
@@ -614,17 +619,24 @@ impl SyncEngine {
                 if mgen != cur_mgen {
                     return;
                 }
-                let watched = self
+                let interested = self
                     .db
-                    .call(move |s| is_session_watched(&s.conn, sid))
+                    .call(move |s| {
+                        let hot = is_hot_session(&s.conn, sid)?;
+                        if hot {
+                            mark_hot_session_dirty(&s.conn, sid)?;
+                        }
+                        Ok(s.note_session_sync_hint(sid) || hot)
+                    })
                     .await
                     .unwrap_or(false);
-                if !watched {
+                if !interested {
                     return;
                 }
-                if let Ok((true, _)) = self.pull_session_from_peer(sid, &peer_id, mgen).await
-                    && self.net.membership_gen() == cur_mgen
-                {
+                let (_, changed, _) = self
+                    .pull_session_peers(sid, std::slice::from_ref(&peer_id), mgen)
+                    .await;
+                if changed && self.net.membership_gen() == cur_mgen {
                     self.broadcast_dirty(false, vec![sid], Some(&peer_id)).await;
                 }
             }
@@ -1299,9 +1311,12 @@ impl SyncEngine {
         &self,
         peer_id: &str,
         expected_mgen: i64,
-    ) -> Result<(bool, usize, bool)> {
+        queue_subscribers: bool,
+    ) -> Result<(usize, bool, Vec<SessionId>)> {
         let started = std::time::Instant::now();
-        let res = self.pull_catalog_from_peer_inner(peer_id, expected_mgen).await;
+        let res = self
+            .pull_catalog_from_peer_inner(peer_id, expected_mgen, queue_subscribers)
+            .await;
         let dur_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
         match &res {
             Ok(_) => self.record_peer_sync(peer_id, dur_ms, None),
@@ -1314,13 +1329,14 @@ impl SyncEngine {
         &self,
         peer_id: &str,
         expected_mgen: i64,
-    ) -> Result<(bool, usize, bool)> {
+        queue_subscribers: bool,
+    ) -> Result<(usize, bool, Vec<SessionId>)> {
         let lock = self
             .catalog_locks
             .get_or_insert_with(peer_id, || AsyncMutex::new(()));
         let _guard = lock.lock().await;
-        let mut any_changed = false;
         let mut total_rows = 0usize;
+        let mut touched_sessions = Vec::new();
         let mut caught_up = false;
         let mut prev_cursor: Option<(String, i64)> = None;
         let mut cursor = None;
@@ -1401,11 +1417,27 @@ impl SyncEngine {
                 .await?;
 
             cursor = next_cursor;
+            if queue_subscribers {
+                let subscribed: Vec<_> = outcome
+                    .touched_sessions
+                    .into_iter()
+                    .filter(|&sid| self.streams.has_session_subscribers(sid))
+                    .collect();
+                if !subscribed.is_empty() {
+                    self.enqueue_inbound_dirty(
+                        expected_mgen,
+                        peer_id.to_owned(),
+                        false,
+                        subscribed,
+                    );
+                }
+            } else {
+                touched_sessions.extend(outcome.touched_sessions);
+            }
             for revoked in &outcome.revoked_peers {
                 self.net.disconnect_peer(revoked);
             }
             if outcome.changed {
-                any_changed = true;
                 total_rows += row_count;
             }
             if outcome.notify_catalog {
@@ -1422,7 +1454,7 @@ impl SyncEngine {
             prev_cursor = Some(cur_key);
         }
 
-        Ok((any_changed, total_rows, caught_up))
+        Ok((total_rows, caught_up, touched_sessions))
     }
 
     async fn pull_session_from_peer(
@@ -1571,12 +1603,7 @@ impl SyncEngine {
 
     async fn is_session_deleted_local(&self, sid: SessionId) -> Result<bool> {
         self.db
-            .call(move |s| {
-                s.conn
-                    .prepare_cached("SELECT coalesce((SELECT deleted FROM sessions WHERE id=?), 0)")?
-                    .query_row([sid], |r| r.get::<_, bool>(0))
-                    .map_err(Into::into)
-            })
+            .call(move |s| Ok(session_deleted(&s.conn, sid)? == Some(true)))
             .await
     }
 
@@ -1584,46 +1611,45 @@ impl SyncEngine {
         &self,
         peers: &[String],
         mgen: i64,
-    ) -> (usize, usize, Option<Error>) {
-        let mut ok_count = 0usize;
-        let mut rows_updated = 0usize;
-        let mut first_err: Option<Error> = None;
-        let mut futs = stream::iter(peers.iter().cloned())
-            .map(|peer_id| async move {
-                if self.net.membership_gen() != mgen {
-                    return Err(Error::conflict("membership generation changed"));
-                }
-                self.pull_catalog_from_peer(&peer_id, mgen).await.map_err(|err| {
-                    Error(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        format!("catalog sync with peer {peer_id} failed: {}", err.1),
-                    )
-                })
+        queue_subscribers: bool,
+    ) -> (usize, usize, Option<Error>, HashSet<SessionId>) {
+        let mut ok_count = 0;
+        let mut rows_updated = 0;
+        let mut first_err = None;
+        let mut touched_sessions = HashSet::new();
+        let mut pulls = stream::iter(peers.iter().cloned())
+            .map(|peer| async move {
+                self.pull_catalog_from_peer(&peer, mgen, queue_subscribers)
+                    .await
+                    .map_err(|err| {
+                        Error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            format!("catalog sync with peer {peer} failed: {}", err.1),
+                        )
+                    })
             })
             .buffer_unordered(4);
-        while let Some(res) = futs.next().await {
-            match res {
-                Ok((_, rows, true)) => {
-                    ok_count += 1;
+        while let Some(result) = pulls.next().await {
+            match result {
+                Ok((rows, caught_up, touched)) => {
                     rows_updated += rows;
-                }
-                Ok((_, rows, false)) => {
-                    rows_updated += rows;
-                    if first_err.is_none() {
-                        first_err = Some(Error(
-                            StatusCode::GATEWAY_TIMEOUT,
-                            "catalog sync truncated before catching up".into(),
-                        ));
+                    touched_sessions.extend(touched);
+                    ok_count += usize::from(caught_up);
+                    if !caught_up {
+                        first_err.get_or_insert_with(|| {
+                            Error(
+                                StatusCode::GATEWAY_TIMEOUT,
+                                "catalog sync truncated before catching up".into(),
+                            )
+                        });
                     }
                 }
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
+                Err(err) => {
+                    first_err.get_or_insert(err);
                 }
             }
         }
-        (ok_count, rows_updated, first_err)
+        (ok_count, rows_updated, first_err, touched_sessions)
     }
 
     async fn pull_session_peers(
@@ -1634,6 +1660,27 @@ impl SyncEngine {
     ) -> (usize, bool, Option<Error>) {
         let mut ok_count = 0usize;
         let mut any_changed = false;
+        // The token lives only for this pull. A later catalog merge retires it on the store thread.
+        let (hot_dirty, proof) = match self
+            .db
+            .call(move |s| {
+                let dirty = s
+                    .conn
+                    .prepare_cached(
+                        "SELECT 1 FROM sync_hot_sessions WHERE session_id=?1 AND dirty=1",
+                    )?
+                    .exists([sid])?;
+                let pending = dirty || s.pending_stream_sync.contains(&sid);
+                Ok((
+                    dirty,
+                    pending.then(|| s.hot_sync_pulls.get_or_insert_with(&sid, || ())),
+                ))
+            })
+            .await
+        {
+            Ok(proof) => proof,
+            Err(err) => return (0, false, Some(err)),
+        };
         let mut first_err: Option<Error> = None;
         let mut futs = stream::iter(peers.iter().cloned())
             .map(|peer_id| async move {
@@ -1672,6 +1719,32 @@ impl SyncEngine {
                 }
             }
         }
+        if ok_count == peers.len()
+            && first_err.is_none()
+            && !peers.is_empty()
+            && let Some(proof) = proof
+            && self.net.membership_gen() == mgen
+            && self
+                .net
+                .online_peer_ids()
+                .iter()
+                .all(|peer| peers.contains(peer))
+        {
+            first_err = self
+                .db
+                .call(move |s| {
+                    assert_membership_gen(&s.conn, mgen)?;
+                    if Arc::ptr_eq(&proof, &s.hot_sync_pulls.get_or_insert_with(&sid, || ())) {
+                        if hot_dirty {
+                            clear_hot_session_dirty(&s.conn, sid)?;
+                        }
+                        s.pending_stream_sync.remove(&sid);
+                    }
+                    Ok(())
+                })
+                .await
+                .err();
+        }
         (ok_count, any_changed, first_err)
     }
 
@@ -1679,6 +1752,16 @@ impl SyncEngine {
         &self,
         specific_peer: Option<&str>,
         target_session: Option<SessionId>,
+    ) -> Result<SyncSummary> {
+        self.sync_selected_peers(specific_peer, target_session, false)
+            .await
+    }
+
+    async fn sync_selected_peers(
+        &self,
+        specific_peer: Option<&str>,
+        target_session: Option<SessionId>,
+        include_clean_hot: bool,
     ) -> Result<SyncSummary> {
         let mgen = self.net.membership_gen();
         let peers = match specific_peer {
@@ -1694,15 +1777,37 @@ impl SyncEngine {
             });
         }
 
-        let (_, catalog_rows_updated, _) = self.pull_catalog_peers(&peers, mgen).await;
-
-        let sessions: Vec<SessionId> = match target_session {
+        let (_, catalog_rows_updated, _, touched) = self
+            .pull_catalog_peers(&peers, mgen, target_session.is_some())
+            .await;
+        let sessions = match target_session {
             Some(sid) => vec![sid],
-            None => self
-                .db
-                .call(|s| list_watched_sessions(&s.conn))
-                .await
-                .unwrap_or_default(),
+            None => {
+                self.db
+                    .call(move |s| {
+                        let mut sessions = if include_clean_hot {
+                            list_hot_sessions(&s.conn)?
+                        } else {
+                            list_dirty_hot_sessions(&s.conn)?
+                        };
+                        // A catalog cursor can advance even if its subsequent SSE body pull fails or is cancelled.
+                        if !touched.is_empty() || !s.pending_stream_sync.is_empty() {
+                            s.pending_stream_sync = s
+                                .streams
+                                .subscribed_sessions()
+                                .into_iter()
+                                .filter(|sid| {
+                                    touched.contains(sid) || s.pending_stream_sync.contains(sid)
+                                })
+                                .collect();
+                            sessions.extend(&s.pending_stream_sync);
+                            sessions.sort_unstable();
+                            sessions.dedup();
+                        }
+                        Ok(sessions)
+                    })
+                    .await?
+            }
         };
 
         let mut pulls = stream::iter(sessions)
@@ -1743,83 +1848,23 @@ impl SyncEngine {
         }
         let mgen = self.net.membership_gen();
         if !peers.is_empty() {
-            let results: Vec<Result<()>> = stream::iter(peers.iter().cloned())
-                .map(|peer_id| async move {
-                    if self.net.membership_gen() != mgen {
-                        return Err(Error::conflict("membership generation changed"));
-                    }
-                    match self.pull_catalog_from_peer(&peer_id, mgen).await {
-                        Ok((_, _, cat_caught_up)) => {
-                            if self.net.membership_gen() != mgen {
-                                return Err(Error::conflict("membership generation changed"));
-                            }
-                            if strict && !cat_caught_up {
-                                return Err(Error(
-                                    StatusCode::GATEWAY_TIMEOUT,
-                                    format!(
-                                        "catalog sync with peer {peer_id} truncated before catching up"
-                                    ),
-                                ));
-                            }
-                        }
-                        Err(err) => {
-                            if self.net.membership_gen() != mgen {
-                                return Err(Error::conflict("membership generation changed"));
-                            }
-                            if strict {
-                                return Err(Error(
-                                    StatusCode::SERVICE_UNAVAILABLE,
-                                    format!("catalog sync with peer {peer_id} failed: {}", err.1),
-                                ));
-                            }
-                            tracing::debug!(%sid, %peer_id, error = %err, "best-effort catalog pull skipped unreachable peer");
-                            return Ok(());
-                        }
-                    }
-                    match self.pull_session_from_peer(sid, &peer_id, mgen).await {
-                        Ok((_, sess_caught_up)) => {
-                            if strict && !sess_caught_up {
-                                return Err(Error(
-                                    StatusCode::GATEWAY_TIMEOUT,
-                                    format!(
-                                        "session sync with peer {peer_id} truncated before catching up"
-                                    ),
-                                ));
-                            }
-                        }
-                        Err(err) => {
-                            if self.net.membership_gen() != mgen {
-                                return Err(Error::conflict("membership generation changed"));
-                            }
-                            if strict {
-                                return Err(Error(
-                                    StatusCode::SERVICE_UNAVAILABLE,
-                                    format!("session sync with peer {peer_id} failed: {}", err.1),
-                                ));
-                            }
-                            tracing::debug!(%sid, %peer_id, error = %err, "best-effort session pull skipped unreachable peer");
-                        }
-                    }
-                    Ok(())
-                })
-                .buffer_unordered(4)
-                .collect()
-                .await;
-            for res in results {
-                res?;
+            let (_, _, catalog_err, _) = self.pull_catalog_peers(peers, mgen, true).await;
+            if strict && let Some(err) = catalog_err {
+                return Err(err);
+            }
+            let (_, _, session_err) = self.pull_session_peers(sid, peers, mgen).await;
+            if strict && let Some(err) = session_err {
+                return Err(err);
+            }
+            if self.net.membership_gen() != mgen {
+                return Err(Error::conflict("membership generation changed"));
             }
         }
         self.db
             .call(move |s| {
-                let row: Option<bool> = s
-                    .conn
-                    .prepare_cached("SELECT deleted FROM sessions WHERE id=?")?
-                    .query_row([sid], |r| r.get(0))
-                    .optional()?;
-                if row != Some(false) {
+                if session_deleted(&s.conn, sid)? != Some(false) {
                     return Err(rusqlite::Error::QueryReturnedNoRows.into());
                 }
-                mark_session_watched(&s.conn, sid)?;
                 Ok(())
             })
             .await
@@ -1828,7 +1873,7 @@ impl SyncEngine {
     pub async fn sync_now(&self, session_id: Option<SessionId>) -> Result<SyncSummary> {
         let Some(sid) = session_id else {
             let _exclusive = self.sync_now_gate.write().await;
-            return self.sync_with_peers(None, None).await;
+            return self.sync_selected_peers(None, None, true).await;
         };
         let lock = self
             .manual_session_locks
@@ -1841,22 +1886,22 @@ impl SyncEngine {
 
         let mgen = self.net.membership_gen();
         let peers = self.net.online_peer_ids();
-        let (catalog_ok, catalog_rows_updated, first_cat_err) = if peers.is_empty() {
-            (0, 0, None)
-        } else {
-            self.pull_catalog_peers(&peers, mgen).await
-        };
-
-        let state_after_cat: Option<bool> = self
+        let (catalog_ok, catalog_rows_updated, first_cat_err, _) =
+            self.pull_catalog_peers(&peers, mgen, true).await;
+        let online = !peers.is_empty();
+        let state_after_cat = self
             .db
             .call(move |s| {
-                let row: Option<bool> = s
-                    .conn
-                    .prepare_cached("SELECT deleted FROM sessions WHERE id=?")?
-                    .query_row([sid], |r| r.get(0))
-                    .optional()?;
+                let row = session_deleted(&s.conn, sid)?;
                 if row == Some(false) {
-                    mark_session_watched(&s.conn, sid)?;
+                    s.transaction(|tx| {
+                        touch_hot_session(tx, sid, chrono::Utc::now().timestamp_millis())?;
+                        if online {
+                            mark_hot_session_dirty(tx, sid)?;
+                        }
+                        Ok(())
+                    })?;
+                    s.hot_sync_pulls.remove(&sid);
                 }
                 Ok(row)
             })
@@ -1891,18 +1936,7 @@ impl SyncEngine {
                     )
                 }));
             }
-            let exists_active: bool = self
-                .db
-                .call(move |s| {
-                    let row: Option<bool> = s
-                        .conn
-                        .prepare_cached("SELECT deleted FROM sessions WHERE id=?")?
-                        .query_row([sid], |r| r.get(0))
-                        .optional()?;
-                    Ok(row == Some(false))
-                })
-                .await?;
-            if !exists_active {
+            if self.is_session_deleted_local(sid).await? {
                 return Err(rusqlite::Error::QueryReturnedNoRows.into());
             }
         }
@@ -1915,54 +1949,33 @@ impl SyncEngine {
         })
     }
 
-    pub async fn ensure_session_watched(&self, sid: SessionId) -> Result<()> {
-        let (deleted, fast_ok) = self
+    pub async fn sync_session_on_demand(&self, sid: SessionId) -> Result<()> {
+        let mgen = self.net.membership_gen();
+        let peers = self.net.online_peer_ids();
+        let offline = peers.is_empty();
+        let (known, ready) = self
             .db
             .call(move |s| {
-                let deleted: Option<bool> = s
-                    .conn
-                    .prepare_cached("SELECT deleted FROM sessions WHERE id=?")?
-                    .query_row([sid], |r| r.get(0))
-                    .optional()?;
-                if deleted == Some(true) {
-                    return Ok((true, false));
+                let state = session_deleted(&s.conn, sid)?;
+                if state == Some(true) {
+                    return Err(rusqlite::Error::QueryReturnedNoRows.into());
                 }
-                if deleted == Some(false) {
-                    let already_watched = is_session_watched(&s.conn, sid)?;
-                    mark_session_watched(&s.conn, sid)?;
-                    let complete = already_watched && session_branch_complete(&s.conn, sid)?;
-                    return Ok((false, complete));
-                }
-                Ok((false, false))
+                let known = state.is_some();
+                let ready = offline
+                    || (known
+                        && is_hot_session_clean(&s.conn, sid)?
+                        && session_branch_complete(&s.conn, sid)?);
+                Ok((known, ready))
             })
             .await?;
-        if deleted {
-            return Err(rusqlite::Error::QueryReturnedNoRows.into());
-        }
-        if fast_ok {
+        if ready {
             return Ok(());
         }
-        if !self.net.online_peer_ids().is_empty() {
-            let _ = self.sync_with_peers(None, Some(sid)).await;
+        if !known {
+            self.pull_catalog_peers(&peers, mgen, true).await;
         }
-        let now_deleted = self
-            .db
-            .call(move |s| {
-                let row: Option<bool> = s
-                    .conn
-                    .prepare_cached("SELECT deleted FROM sessions WHERE id=?")?
-                    .query_row([sid], |r| r.get(0))
-                    .optional()?;
-                if row == Some(true) {
-                    return Ok(true);
-                }
-                if row == Some(false) {
-                    mark_session_watched(&s.conn, sid)?;
-                }
-                Ok(false)
-            })
-            .await?;
-        if now_deleted {
+        self.pull_session_peers(sid, &peers, mgen).await;
+        if self.is_session_deleted_local(sid).await? {
             return Err(rusqlite::Error::QueryReturnedNoRows.into());
         }
         Ok(())
@@ -2325,10 +2338,10 @@ impl SyncEngine {
         if let Some(peer) = priority_peer
             && self.net.is_peer_online(peer)
         {
-            let _ = self.pull_catalog_from_peer(peer, mgen).await;
+            let _ = self.pull_catalog_from_peer(peer, mgen, true).await;
         }
         let peers = self.net.online_peer_ids();
-        let _ = self.pull_catalog_peers(&peers, mgen).await;
+        let _ = self.pull_catalog_peers(&peers, mgen, true).await;
     }
 }
 
@@ -2341,14 +2354,18 @@ fn catalog_cursor(
     Ok((epoch, rev, read_vector(conn, CALLS_SCOPE)?))
 }
 
+fn session_deleted(conn: &rusqlite::Connection, sid: SessionId) -> Result<Option<bool>> {
+    Ok(conn
+        .prepare_cached("SELECT deleted FROM sessions WHERE id=?1")?
+        .query_row([sid], |r| r.get(0))
+        .optional()?)
+}
+
 fn session_cursor(
     conn: &rusqlite::Connection,
     sid: SessionId,
 ) -> Result<Option<BTreeMap<String, i64>>> {
-    let deleted: bool = conn
-        .prepare_cached("SELECT coalesce((SELECT deleted FROM sessions WHERE id=?), 0)")?
-        .query_row([sid], |r| r.get(0))?;
-    (!deleted)
+    (session_deleted(conn, sid)? != Some(true))
         .then(|| read_vector(conn, &session_scope(sid)))
         .transpose()
 }
@@ -2371,6 +2388,10 @@ fn publish_catalog_merge(
     _streams: &Hub,
     outcome: &ledger::CatalogMergeOutcome,
 ) -> Result<()> {
+    // Every catalog touch invalidates older in-flight proofs, even for identical cover fields.
+    for sid in &outcome.touched_sessions {
+        s.note_session_sync_hint(*sid);
+    }
     if !outcome.revoked_peers.is_empty()
         && let Ok(count) = crate::cluster::identity::count_peers(&s.conn)
     {
@@ -2384,6 +2405,7 @@ fn publish_catalog_merge(
         s.publish_global("catalog.updated", json!({}));
     }
     for &sid in &outcome.deleted_sessions {
+        s.pending_stream_sync.remove(&sid);
         abort_active_session_worker(s, sid);
         s.mcp.forget_session(sid);
         s.streams.remove_session(sid);

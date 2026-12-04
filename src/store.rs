@@ -21,13 +21,14 @@ use crate::{
     Error, Result,
     agent::Control,
     cluster::{
-        ClusterSignal,
+        ClusterSignal, WeakMap,
         exec::{PresenceState, SessionOccupancy},
         ledger::{
             AttachmentRef, CALLS_SCOPE, HlcClock, StagedSignals, append_context_items,
-            append_context_items_at, list_session_leaves, mark_session_watched,
+            append_context_items_at, evict_cold_sync_sessions, list_session_leaves,
             mark_turn_settled_node, merge_attachment_refs, next_catalog_rev, next_origin_seq,
-            node_branch_complete, on_item_inserted, session_scope,
+            node_branch_complete, on_item_inserted, session_scope, touch_hot_session,
+            touch_session_body,
         },
     },
     events::Hub,
@@ -287,6 +288,8 @@ pub struct PendingWake {
 pub struct Store {
     pub conn: Connection,
     pub local_node_id: String,
+    pub(crate) hot_sync_pulls: WeakMap<SessionId, ()>,
+    pub(crate) pending_stream_sync: HashSet<SessionId>,
     pub hlc: HlcClock,
     pub staged: StagedSignals,
     pub validation_cache: ValidationCache,
@@ -416,6 +419,8 @@ impl Db {
                 let mut store = Store {
                     conn,
                     local_node_id,
+                    hot_sync_pulls: WeakMap::default(),
+                    pending_stream_sync: HashSet::new(),
                     hlc,
                     staged: StagedSignals::default(),
                     validation_cache,
@@ -436,6 +441,9 @@ impl Db {
                     sync_tx,
                     closing: false,
                 };
+                if let Err(err) = evict_cold_sync_sessions(&store) {
+                    tracing::warn!(%err, "hot session eviction failed on startup");
+                }
                 let mut next = None;
                 let mut batch = Vec::new();
                 while let Some(command) = next.take().or_else(|| receiver.blocking_recv()) {
@@ -650,7 +658,7 @@ impl Enqueue {
             "UPDATE sessions SET updated_at=max(updated_at,?2), sync_rev=?3 WHERE id=?1",
         )?
         .execute(params![self.sid, now, rev])?;
-        mark_session_watched(tx, self.sid)?;
+        touch_hot_session(tx, self.sid, now)?;
         tx.stage_session(self.sid);
         tx.stage_catalog();
         Ok(Enqueued::Created(id))
@@ -723,6 +731,15 @@ impl Store {
             })
     }
 
+    pub(crate) fn note_session_sync_hint(&mut self, sid: SessionId) -> bool {
+        self.hot_sync_pulls.remove(&sid);
+        let subscribed = self.streams.has_session_subscribers(sid);
+        if subscribed {
+            self.pending_stream_sync.insert(sid);
+        }
+        subscribed
+    }
+
     pub fn is_local_busy(&self, sid: SessionId) -> bool {
         self.active.contains_key(&sid)
             || self.pending_wakes.contains_key(&sid)
@@ -730,6 +747,11 @@ impl Store {
     }
 
     pub fn notify_staged(&self, staged: StagedSignals) {
+        if staged.hot_sessions_touched
+            && let Err(err) = evict_cold_sync_sessions(self)
+        {
+            tracing::warn!(%err, "hot session eviction failed");
+        }
         if staged.attachment_presence_changed {
             self.presence.set_has_null_attachments(
                 crate::media::has_missing_attachments(&self.conn).unwrap_or(true),
@@ -1150,29 +1172,12 @@ pub fn session(conn: &Connection, sid: SessionId) -> Result<Session> {
 }
 
 impl Store {
-    pub fn session_page(
-        &self,
-        after: &str,
-        limit: i64,
-        watched: Option<bool>,
-    ) -> Result<Vec<Session>> {
-        macro_rules! page {
-            ($watch:literal) => {
-                session_sql!("WHERE deleted=0 AND id>? ", $watch, " ORDER BY id LIMIT (?+0)")
-            };
-        }
-        let sql = match watched {
-            Some(true) => {
-                page!("AND EXISTS(SELECT 1 FROM watched_sessions w WHERE w.session_id=sessions.id)")
-            }
-            Some(false) => page!(
-                "AND NOT EXISTS(SELECT 1 FROM watched_sessions w WHERE w.session_id=sessions.id)"
-            ),
-            None => page!(""),
-        };
+    pub fn session_page(&self, after: &str, limit: i64) -> Result<Vec<Session>> {
         let mut sessions = self
             .conn
-            .prepare_cached(sql)?
+            .prepare_cached(session_sql!(
+                "WHERE deleted=0 AND id>? ORDER BY id LIMIT (?+0)"
+            ))?
             .query_map((after, limit), session_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if sessions.is_empty() {
@@ -1351,6 +1356,7 @@ pub fn add_item(
     )?
     .execute(params![id, sid, kind, payload, target, llm_call_id, tx.node_id, seq])?;
     on_item_inserted(tx, sid, id, kind, payload, target)?;
+    touch_session_body(tx, sid)?;
     tx.stage_session(sid);
     Ok(id)
 }
@@ -1889,7 +1895,7 @@ pub fn fork_session_from_node(
     )?;
 
     if chain.is_empty() {
-        mark_session_watched(tx, new_sid)?;
+        touch_hot_session(tx, new_sid, now)?;
         tx.stage_catalog();
     } else {
         let scope = session_scope(new_sid);
