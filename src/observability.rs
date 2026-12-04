@@ -106,7 +106,38 @@ fn os_process_stats() -> (Option<u64>, Option<usize>) {
     (rss, open_fds)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+fn os_process_stats() -> (Option<u64>, Option<usize>) {
+    use windows_sys::Win32::System::{
+        ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Threading::{GetCurrentProcess, GetProcessHandleCount},
+    };
+
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle that never needs closing.
+    let process = unsafe { GetCurrentProcess() };
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `counters` is a valid, properly sized `PROCESS_MEMORY_COUNTERS` buffer.
+    let rss = if unsafe { K32GetProcessMemoryInfo(process, &mut counters, counters.cb) } != 0 {
+        u64::try_from(counters.WorkingSetSize).ok()
+    } else {
+        None
+    };
+
+    let mut handles: u32 = 0;
+    // SAFETY: `handles` is a valid writable `u32` pointer for the current process handle count.
+    let open_fds = if unsafe { GetProcessHandleCount(process, &mut handles) } != 0 {
+        usize::try_from(handles).ok()
+    } else {
+        None
+    };
+
+    (rss, open_fds)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn os_process_stats() -> (Option<u64>, Option<usize>) {
     (None, None)
 }
