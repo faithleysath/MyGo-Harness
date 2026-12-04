@@ -587,7 +587,6 @@ const ZH = {
   "queue": "排队",
   "lagged": "慢客户端重同步",
   "dedups": "中继去重",
-  "watched": "已订阅会话",
   "freelist": "空闲页",
   "pruned": "已裁剪根",
   "sessions": "会话",

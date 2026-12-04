@@ -24,11 +24,11 @@
 - `/history`、`/context` 与 `/events` 的响应头均携带当前 **`X-History-View`**（`<instance_id>:<view_rev>`），`/events` 首包 `ready` 和掉队 `resync` 也会携带 `view`。
 - 用户切叶节点 `active_head`、或远端同步引发分支切换 / 乱序插旧项（`out_of_order_view`）时，后端递增 `view_rev` 并广播 `session.reset`（若远端 `CatalogSync` 切走了本机正在跑的分支，立刻由 `abort_active_session_worker` 停掉旧 Worker）；翻页接口带上 `?view=<token>` 一旦对不上当场返 **`409 Conflict`**。
 
-### 3. 跨节点实时流中继（`ALPN b"mygo/exec/1"`）
+### 3. 跨节点共享实时流中继（`ALPN b"mygo/exec/1"`）
 
-- 单会话流核心封装在可复用的 `SessionEventStream`（同时服务本地 HTTP SSE 和远端 `ExecServer::handle_subscribe_events`，关闭时顺手 `remove_idle_stream` 回收空闲槽位）。
-- 浏览器连上**非执行节点**的 `GET /sessions/{sid}/events` 时，协程接上 `PresenceState::watch_remote_runner(sid)` 自动走 `SubscribeSessionEvents` 中继（最多 **64 路**并发许可；连纯单机未组群前提前打开的连接，也会监听 `subscribe_cluster_active()` 在入群后无缝切入中继而不重复吐快照）。
-- 出口处维护容量 **256 条**的 **`SeenSavedItems`** 去重窗口（防同条记录既走中继又走同步落库被吐两遍）；远端断开时自动补发携带当前 `view` 的 `resync`，标签页关闭则由 `ActiveRelay::drop` 级联释放远端流。
+- 单会话流核心封装在可复用的 `SessionEventStream`（同时服务本地 HTTP SSE 和远端 `ExecServer::handle_subscribe_events`，关闭时顺手 `remove_idle_stream` 回收空闲槽位）；浏览器开着页面期间，`Hub` 的内存活跃订阅表也会让集群同步引擎自动跟进该会话的 `NotifyDirty`，关页即释放，不污染持久化热集。
+- 浏览器连上**非执行节点**的 `GET /sessions/{sid}/events` 时，接入节点按 `session_id` 在 `Hub` 里共享**同一条**上游 `SubscribeSessionEvents` QUIC 中继（同一远端会话开十几个标签页也只占远端 1 条流，全局上限 **64 路**；纯单机未组群前提前打开的连接也会监听 `subscribe_cluster_active()` 无缝切入中继而不重复吐快照）。
+- 远端帧头直接携带 `item_id`，接入端免去对每条 `item.saved` 重解析 JSON；共享中继将收到的事件一次性预组帧为共享 `Bytes` 扇出给所有本机读者，同时维护有界影子草稿（每字段封顶 256 KiB），确保半路新连入的浏览器立刻拿到精确的 `stream.snapshot` 并无缝衔接后续增量；出口处保留容量 **256 条**的 **`SeenSavedItems`** 去重窗口（防同条记录既走中继又走同步落库被吐两遍），远端断线或切换 Runner 时自动补发 `resync` 并重连，最后一个标签页关闭时自动释放上游流。
 
 ### 4. 单通道顺序保证与取消安全的掉队补救
 
@@ -40,15 +40,15 @@
 
 ## HTTP API 全景、三条路由面与内置 OpenAPI 文档
 
-整套系统共暴露 **48 条路径、68 个操作**，完整 OpenAPI `3.1.0` 契约包含 **107 个 Schema**（含开放式多态 `ItemPayload`、9 阶段调用遥测、双端 NAT/传输路径、`RuntimeSnapshot`、`SessionDiagnostics`、`SessionWatchStatus` 与任务实时内存/I/O 快照）与 **19 组复用错误响应（`#/components/responses`）**（单行压缩 JSON 约 **122.2 KiB / 125,149 字节**），在编译期嵌进 [src/openapi.json](../src/openapi.json)。会话对象携带 `runner_node_id`、`active_head` 与 `branches`（`BranchHead[]`）；`/history`、`/context` 与 `/events` 统一通过 `X-History-View` 与 `?view=` 校验视图连续性（失配即返 `409 Conflict`）。
+整套系统共暴露 **47 条路径、66 个操作**，完整 OpenAPI `3.1.0` 契约包含 **107 个 Schema**（含开放式多态 `ItemPayload`、9 阶段调用遥测、双端 NAT/传输路径、`RuntimeSnapshot`、`SessionDiagnostics`、`ListedAttachment` 与任务实时内存/I/O 快照）与 **19 组复用错误响应（`#/components/responses`）**（单行压缩 JSON 约 **123.6 KiB / 126,523 字节**），在编译期嵌进 [src/openapi.json](../src/openapi.json)。会话对象携带 `runner_node_id`、`active_head` 与 `branches`（`BranchHead[]`）；`/history`、`/context` 与 `/events` 统一通过 `X-History-View` 与 `?view=` 校验视图连续性（失配即返 `409 Conflict`）。
 
 | 模块 | 路由一览 | 核心职责 |
 | :--- | :--- | :--- |
 | **供应商、模型与目录**（14） | `GET/POST /providers`，`GET/PATCH/DELETE /providers/{id}`，`POST .../restore`，`GET .../remote-models`<br>`GET/POST /models`，`GET/PATCH/DELETE /models/{id}`，`POST .../restore`，`GET /catalog/presets` | 维护多上游地址/密钥（脱敏）、远端模型发现、`models.dev` 预设目录、模态/档位/价目表及软归档恢复 |
-| **会话与账本**（13） | `GET/POST /sessions`（支持 `?watched=true\|false`），`GET/PATCH/DELETE /sessions/{sid}`<br>`GET/PUT/DELETE /sessions/{sid}/watch`<br>`POST /sessions/{sid}/fork`，`DELETE /sessions/{sid}/branches/{head_id}`<br>`GET /sessions/{sid}/history`，`GET /sessions/{sid}/context`，`GET /sessions/{sid}/diagnostics` | 管理会话生命周期、显式开关本机持续同步监听、免切换直接 Fork、剪除冲突分支、DAG 分支切换（本地切 `active_head` 时即停旧分支后台 `codemode` 任务）、带 `created_at`/`origin_node_id` 与 `view` 的流式分页，以及只读深度诊断（上下文构成、跨协议/跨模型跳过推理、缓存失效点及其 `cache_diff` 归因、Top-10 重条目、分支 LCA/ahead/behind 与同步向量） |
+| **会话与账本**（10） | `GET/POST /sessions`，`GET/PATCH/DELETE /sessions/{sid}`<br>`POST /sessions/{sid}/fork`，`DELETE /sessions/{sid}/branches/{head_id}`<br>`GET /sessions/{sid}/history`，`GET /sessions/{sid}/context`，`GET /sessions/{sid}/diagnostics` | 管理会话生命周期、免切换直接 Fork、剪除冲突分支、DAG 分支切换（本地切 `active_head` 时即停旧分支后台 `codemode` 任务）、带 `created_at`/`origin_node_id` 与 `view` 的流式分页，以及只读深度诊断（上下文构成、跨协议/跨模型跳过推理、缓存失效点及其 `cache_diff` 归因、Top-10 重条目、分支 LCA/ahead/behind 与同步向量） |
 | **排队消息**（3） | `GET/POST /sessions/{sid}/messages`，`DELETE /sessions/{sid}/messages/{mid}` | 投信（`Idempotency-Key` 幂等）、查排队、撤回未进上下文输入 |
 | **运行、流与任务**（7） | `GET /events`，`GET /sessions/{sid}/events`<br>`PUT/DELETE /sessions/{sid}/run`<br>`GET .../tasks`，`GET/DELETE .../tasks/{tid}` | 点火（可传 `{ "node" }` 指定直连同伴，离线返 `503`、群内已占用返 `409`、完全断网本机直接跑）/软硬暂停（`?mode=soft\|hard`）、订阅实时 SSE、查活跃任务列表（默认轻量摘要，`?include_output=true` 附带实时尾部、QuickJS 内存采样、I/O 槽位与宿主机原语调用统计）及查停单个任务 |
-| **媒体附件**（3） | `POST /attachments`，`GET/DELETE /attachments/{id}` | 上传不超过 50 MiB 多模态原文件（限流返 `429`）、跨节点分块流式下载，以及手动删除不再被存活分支或待处理输入引用的附件 |
+| **媒体附件**（4） | `GET/POST /attachments`，`GET/DELETE /attachments/{id}` | 分页查询附件元数据与引用状态（支持 `?unreferenced=true\|false`）、上传不超过 50 MiB 多模态原文件（按内容哈希物理去重，限流返 `429`）、跨节点 2 MiB 分块流式下载，以及手动删除不再被引用的附件 |
 | **调用与计费**（3） | `GET /calls`（支持 `?ids=...` 最多 200 条批量查与 `since`/`until` 筛选），`GET /calls/summary`，`GET /calls/{id}` | 查询每轮上游调用明细与汇总：含 9 阶段耗时分解、TTFB/TTFT、TPS、上/下行体积与网速、流式抖动（ITL）、Prompt Cache 节省额、白名单上游头、重试历史与 `cost_nano_usd` |
 | **MCP 与 OAuth**（10） | `GET/POST /mcp/servers`，`GET/PATCH/DELETE /mcp/servers/{id}`，`POST .../test`<br>`GET/DELETE .../oauth`，`POST .../oauth/login`，`POST .../oauth/callback` | 注册传输与 `shared` 开关、并发 4 体检探测、启动/手动/撤销 OAuth 2.1 |
 | **集群与同步**（7） | `GET /cluster`，`PATCH /cluster/self`，`POST /cluster/invite`，`POST /cluster/join`<br>`POST /cluster/leave`，`DELETE /cluster/peers/{node_id}`，`POST /cluster/sync` | 查集群（含本机/对端双端 NAT、`iroh` 路径与指标、HLC 偏移、节点负载与同步统计）、改节点名片、经 `mygo/join/1` 准入加入、原地轮换密钥退群、删同伴与触发同步 |
@@ -74,7 +74,7 @@
 ### 1. 构建、压缩与强 ETag 嵌入（`web/build.mjs` & `src/webui.rs`）
 
 执行 `bun run build` 先跑 `tsc --noEmit` 全量类型检查，随后输出三份静态资源编译期通过 `include_bytes!` 焊进二进制（`src/webui/` 为构建产物不纳入 Git）：
-- `bun` 打包 + 确定性 `gzip -9` → **`src/webui/app.js.gz`（约 81.8 KiB / 83,715 字节）**；
+- `bun` 打包 + 确定性 `gzip -9` → **`src/webui/app.js.gz`（约 81.7 KiB / 83,685 字节）**；
 - 状态机压缩 CSS + gzip → **`src/webui/app.css.gz`（约 12.0 KiB / 12,327 字节）**；
 - 内联无闪屏主题探测脚本 → **`src/webui/index.html`（1,034 字节）**。
 

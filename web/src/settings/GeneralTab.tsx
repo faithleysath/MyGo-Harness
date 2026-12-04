@@ -515,7 +515,6 @@ function RuntimePanel() {
                   <span>{t("SSE streams")}: global {rt.pools.sse.global_subscribers} · sess {rt.pools.sse.session_subscribers} · drafts {rt.pools.sse.active_drafts} ({formatBytesCompact(rt.pools.sse.active_draft_bytes)})</span>
                   <span>{t("lagged")}: {rt.pools.sse.lagged_resyncs}</span>
                   <span>{t("dedups")}: {rt.pools.sse.relayed_dedups}</span>
-                  <span>{t("watched")}: {rt.pools.cluster_rpc.watched_sessions}</span>
                 </div>
               </div>
 

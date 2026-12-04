@@ -66,7 +66,6 @@ use crate::install::{self, Key, Scope, wide};
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "MyGo Harness";
 const SERVICE_ENV: &str = "MYGO_SERVICE_CHILD";
-const LEGACY_SCRIPT: &str = "service-start.vbs";
 const LOG: &str = "mygo.log";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const DETACHED_PROCESS: u32 = 0x00000008;
@@ -583,9 +582,6 @@ pub fn data_dir(scope: Scope) -> io::Result<PathBuf> {
     install::local_data()
 }
 
-fn legacy_script_path(scope: Scope) -> io::Result<PathBuf> {
-    Ok(data_dir(scope)?.join(LEGACY_SCRIPT))
-}
 fn run_command(scope: Scope) -> io::Result<OsString> {
     let binary = scope.binary()?;
     let mut command = OsString::from("\"");
@@ -625,7 +621,6 @@ fn register(scope: Scope) -> io::Result<()> {
         ));
     }
     fs::create_dir_all(data_dir(scope)?)?;
-    let _ = fs::remove_file(legacy_script_path(scope)?);
     if !already_installed {
         Key::open(RUN_KEY, true, true)?.unwrap().set_string(
             RUN_VALUE,
@@ -749,11 +744,6 @@ fn unregister(scope: Scope) -> io::Result<()> {
         if let Some(key) = Key::open(RUN_KEY, true, false)? {
             key.delete(RUN_VALUE)?;
         }
-    }
-    match fs::remove_file(legacy_script_path(scope)?) {
-        Ok(()) => (),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e),
     }
     println!("uninstalled service");
     Ok(())

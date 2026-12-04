@@ -637,7 +637,7 @@ export interface RuntimeSnapshot {
       inbound_cap_limit: number;
       inbound_exec_used: number;
       inbound_exec_limit: number;
-      watched_sessions: number;
+      hot_sync_sessions: number;
     };
   };
   mcp: {

@@ -33,7 +33,7 @@ flowchart TB
     end
 
     ApiLayer <-->|"集群控制 / 远端执行与 SSE 中继"| Cluster["iroh QUIC 私有集群（按需绑定：mygo/cluster/1 同步、mygo/cap/1 能力转发、mygo/exec/1 1-hop 占有白板、门口探测与 SSE 中继、mygo/join/1 入群准入）"]
-    Cluster <-->|"NotifyDirty / CatalogSync & SessionSync 与 256 KiB / 2 MiB 分块"| Sqlite
+    Cluster <-->|"NotifyDirty / CatalogSync 变更驱动 & SessionSync 原始体直传 / 2 MiB 分块"| Sqlite
 
     Agent -->|"2 个工具（codemode / codemode_wait）"| Pool["JS 工人线程池（默认 min(核数, 4)）"]
 
@@ -57,13 +57,13 @@ flowchart TB
 | 篇目 | 文档 | 它解决什么问题 | 核心机制与涉及模块 |
 | :--- | :--- | :--- | :--- |
 | 第 1 篇 | [核心抽象与 Agent 循环](01-agent-loop.md) | 对话怎么存、怎么推着走、怎么安全停、防死循环和崩后收残局 | `items`、`context_nodes` DAG 与 `active_context` 投影、投信与点火分离、`step`、`steer`、`pending_inputs` 与 `turn_settled`、双轨状态拆分、叶节点分支切换、软/硬暂停、截断工具自恢复、历史派生防死循环护栏、重试、优雅退出、按 `input_head` 归属恢复 |
-| 第 2 篇 | [底层底座：单记账员、合批落盘、流式读写与防重](02-storage-and-concurrency.md) | 只有一个记账员，为什么多人并发投信、翻账、删会话不堵不乱且常驻内存可控 | 单线程运行时 + 独占 `sqlite` 线程（Schema `v5` 精准索引）、容量 64 通道、32 笔顺手拼车与显式 `DbTx`/`savepoint`、运行世代核验、`JsonRows` 不可变快照分页 + `X-History-View`、重试请求体复用与分段增量 `WireMemo`、`Idempotency-Key` 规范等价类、无跨表外键防重、规范墓碑删会话、macOS `Direct` 分配器与 Linux `malloc_trim` |
+| 第 2 篇 | [底层底座：单记账员、合批落盘、流式读写与防重](02-storage-and-concurrency.md) | 只有一个记账员，为什么多人并发投信、翻账、删会话不堵不乱且常驻内存可控 | 单线程运行时 + 独占 `sqlite` 线程（终态 Schema `v1`、`unattached_items` 与持久 HLC）、容量 64 通道、32 笔顺手拼车与显式 `DbTx`/`savepoint`、运行世代核验、`JsonRows` 不可变快照分页 + `X-History-View`、重试请求体复用与分段增量 `WireMemo`、`Idempotency-Key` 规范等价类、无跨表外键防重、规范墓碑删会话、macOS `Direct` 分配器与 Linux `malloc_trim` |
 | 第 3 篇 | [模型目录、多模态附件与精确计费](03-catalog-media-and-billing.md) | 怎么管多家模型、按需同步大文件媒体、不差一厘钱地算账并定位缓存失效 | 三协议供应商与 `models.dev` 一次性线程拉取解析、独立 `protocol_ts`/`max_output_ts`/`cache_ttls_ts`、思考块跨模型身份隔离、Responses `strict: true` 工具 schema、Anthropic `5m`/`1h` 三断点缓存与 `cache_diff` 失配归因、四道校验铁门、50 MiB 有界流式附件、`cache_write_1h` 与 `cost_nano_usd` 结算 |
 | 第 4 篇 | [Codemode 上篇：最小完备原语、独立车间与宿主能力](04-codemode-sandbox.md) | 怎么让模型写 JS 安全干重活，既不冻住主线程也不留孤儿进程 | JS 工人池与 QuickJS 隔离、`cluster`/`session`/`task` 冻结命名空间、Web 标准全局（`TextEncoder`/`TextDecoder`、`URL`/`URLSearchParams`、`atob`/`btoa`）、跨节点流句柄与背压、`fs`（字节切片与 `realpath`）/`http`（可选重定向）/`proc.exec`（进程笼、Unix POSIX 管道崩溃生命线、非交互环境净化与 1 MiB 首尾保留）、`node.mygo.request`、256 KiB 文本 / 52 MiB 媒体双预算与 `savepoint` 落盘 |
 | 第 5 篇 | [Codemode 下篇：前后台分流、原地等信、实时透视与租期恢复](05-codemode-lifecycle.md) | 脚本跑久了怎么办、没跑完怎么不轮询等信、怎么查进度和防死循环 | 两把外层工具与沙箱内 `task.*`、前后台双轨配额与前台应急预留、90 秒后台欠条、`codemode_event` 与 `wake`、门外双信箱分叉、`codemode_wait` 唤醒弦与 `trigger_code` 探针、`LiveState` 指纹去重、2 小时租期与 `invalidated_warnings`、3 秒等遗言 |
 | 第 6 篇 | [外部工具扩展：MCP 协议、双传输与 OAuth 2.1](06-mcp-and-oauth.md) | 脚本怎么连外部工具，怎么防泄密、防 SSRF、并发和跨节点刷新不丢令牌 | 按会话懒连接池、标准 `initialize` 握手与按通知能力缓存、Stdio 两槽预占、`BinaryData` 打包、结构化错误脱敏与未知结果语义、诊断体检、OAuth 2.1 全链路（含受 SSRF 保护的 RFC 7009 撤销）、`EpochLwwAction` 纪元时间戳、`shared` 开关与跨节点刷新协调 |
-| 第 7 篇 | [实时流、HTTP API、内置文档与 WebUI](07-realtime-api-and-webui.md) | 打字机实时流怎么不错不漏、前端怎么同步状态、接口怎么暴露 | 统一 `Hub` 单通道预组帧 SSE（共享 `Bytes`、容量 256）与取消安全 `lag_recovery`、`ALPN mygo/exec/1` 跨节点中继、48 路径 / 68 操作接口全景（含 `GET /calls?ids=...` 批量查与 `/sessions/{sid}/watch`、`DELETE /attachments/{id}`）、三条路由面、Scalar 文档、编译期 ETag 内嵌 Preact WebUI（`appStore.ts` + 拆分页签 + 引用计数媒体缓存） |
-| 第 8 篇 | [私有集群：无冲突同步与 1-hop 直连协作](08-cluster-sync-and-execution.md) | 多台设备组群后，数据怎么自动合流不打架，直连网内怎么防撞车、断网孤岛又如何自由运行 | 单机按需绑定 QUIC、`mygo/join/1` 入群与 `leave` 退群、全群同步撤权（`cluster_peer_states`）、PEX 单事务采样与地址变更监听、半格律 CRDT（HLC LWW + 因果向量 + `pruned_context_nodes` 确定性收敛 + 256 KiB / 2 MiB 分块）、三档 22 张表、直接 Fork 与分支剪除、1-hop 直连白板占有、并发 `CheckOccupancy` 门口探测 |
+| 第 7 篇 | [实时流、HTTP API、内置文档与 WebUI](07-realtime-api-and-webui.md) | 打字机实时流怎么不错不漏、前端怎么同步状态、接口怎么暴露 | 统一 `Hub` 单通道预组帧 SSE（共享 `Bytes`、容量 256）与取消安全 `lag_recovery`、`ALPN mygo/exec/1` 按会话共享跨节点中继、47 路径 / 66 操作接口全景（含 `GET /calls?ids=...` 批量查与 `GET/DELETE /attachments`）、三条路由面、Scalar 文档、编译期 ETag 内嵌 Preact WebUI（`appStore.ts` + 拆分页签 + 引用计数媒体缓存） |
+| 第 8 篇 | [私有集群：无冲突同步与 1-hop 直连协作](08-cluster-sync-and-execution.md) | 多台设备组群后，数据怎么自动合流不打架，直连网内怎么防撞车、断网孤岛又如何自由运行 | 单机按需绑定 QUIC、`mygo/join/1` 入群与握手 `wire_version` 防呆、`leave` 退群与全群撤权（`cluster_peer_states`）、PEX 单事务采样与地址变更监听、半格律 CRDT（HLC LWW + 因果向量 + `CatalogSync` 变更驱动与有界热集 `sync_hot_sessions` + 原始体直传与 2 MiB 分块）、三档 24 张表、直接 Fork 与分支剪除、1-hop 直连白板占有、并发 `CheckOccupancy` 门口探测 |
 | 第 9 篇 | [部署运维与瘦身发布](09-deployment-testing-and-tooling.md) | 怎么跨平台安装、终端直跑、自更新、托管服务与自动发版 | 启动握手管道、Token 保密、`mygo exec` 薄 CLI 客户端、三平台 CLI 与 `mygo update`（`BLAKE3SUMS`）、Windows 一体化托盘启动器、`install.sh`、GitHub Actions 多平台 UPX/DMG 瘦身发布 |
 
 ---
@@ -79,7 +79,7 @@ flowchart TB
 | **软暂停 / 硬暂停** | 软暂停让本 `step` 收完尾再停；硬暂停当场掐断，认 `item` 边界保存，未果工具补“结果未知” | [第 1 篇](01-agent-loop.md) |
 | **顺手拼车与 `savepoint`** | 记账员把通道口排队的最多 32 笔兼容写单拢进一次刷盘，每人套独立反悔点互不连坐 | [第 2 篇](02-storage-and-concurrency.md) |
 | **半格律合并（HLC LWW + 因果向量）** | 所有跨节点同步合并满足交换律、结合律与幂等律——目录按 HLC 时间戳 `*_ts` 取新并借持久化 `catalog_rev` 游标增量拉取，正文与账单按 `(origin_node_id, origin_seq)` 因果向量补齐 | [第 8 篇](08-cluster-sync-and-execution.md) |
-| **Watch 懒同步与单调墓碑** | 会话列表全群同步，正文仅对记进 `watched_sessions` 的会话持续追更；删除写下只增不减的 `0 -> 1` `deleted` 墓碑防复活 | [第 8 篇](08-cluster-sync-and-execution.md) |
+| **变更驱动热同步与单调墓碑** | 会话列表全群同步，正文仅靠 `CatalogSync` 变更驱动同步内部有界热集（`sync_hot_sessions`，上限 64）与在看 SSE 会话，冷会话访问时一次性按需拉齐；删除写下只增不减的 `0 -> 1` `deleted` 墓碑防复活 | [第 8 篇](08-cluster-sync-and-execution.md) |
 | **控制面 / 执行面** | 集群里任意节点都可接 HTTP 控制与中继 SSE（控制面），真正跑大模型与后台脚本的节点通过 `mygo/exec/1` 独立承接（执行面） | [第 8 篇](08-cluster-sync-and-execution.md) |
 | **1-hop 直连占有与门口探测** | 全群节点完全对等：直连同伴间用 `PresenceSync` 交换占有白板，开跑/删会话向在线同伴并发 1-hop `CheckOccupancy` 验冲突与拉齐进度，配 10 秒短声明决胜；完全断网的孤岛直接开跑，重连后靠 DAG 自动保留双分支 | [第 8 篇](08-cluster-sync-and-execution.md) |
 | **价格快照与 `cost_nano_usd`** | 开跑时把当前生效的时段阶梯价冻在 `llm_calls` 里，收尾用纯整数按十亿分之一美元精确结算 | [第 3 篇](03-catalog-media-and-billing.md) |

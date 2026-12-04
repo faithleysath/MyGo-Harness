@@ -44,16 +44,16 @@ MyGo Harness 用“目录四道铁门 + 附件分表实时展开 + 开跑冻快�
 
 ## 多模态附件：内容寻址存门牌、按需分块拉字节、发上游才现包 Base64
 
-图片、音频、视频动辄几兆甚至几十兆，MyGo Harness 坚决不把原始二进制直接塞进 `items` 表的 JSON 里，也不在集群同步会话时盲目把整包大文件到处预先拷贝，而是用 `attachments` 表单独托管（[src/media.rs](../src/media.rs)、[src/cluster/sync.rs](../src/cluster/sync.rs)）：
+图片、音频、视频动辄几兆甚至几十兆，MyGo Harness 坚决不把原始二进制直接塞进 `items` 表的 JSON 里，也不在集群同步会话时盲目把整包大文件到处预先拷贝，而是拆成 **`attachment_blobs`（按 32 字节 `content_hash` 内容寻址物理去重存储原始字节）** 与 **`attachments`（记录独立 `att_<26位后缀>` 门牌、`mime_type`、`content_hash`、`byte_len` 与 `local_present` 本地就绪标记）** 两张表托管（[src/media.rs](../src/media.rs)、[src/cluster/sync.rs](../src/cluster/sync.rs)）：
 
 1. **上传存门牌（`POST /attachments`）**：
    - Body 直接传原始二进制，单文件上限 **50 MiB**，请求头必须带单个具体、无 `*` 通配符的 `image/*`、`audio/*` 或 `video/*` `Content-Type`；
    - 入口由 `UPLOAD_SLOTS`（最多 **8 路**并发）和 `UPLOAD_BYTES`（全局 **100 MiB** = `2 × 50 MiB` 字节预算，满额返 `429 Too Many Requests`）护住内存。字节许可绑定到 `64 KiB` 分块缓冲区，直到数据库线程写完才释放（客户端中途断连也同步回收）；
-   - 接收时流式算出 32 字节 BLAKE3 **`content_hash`** 与 **`byte_len`**，落库先插 `ZeroBlob` 再经 SQLite `blob_open` 分块写入，拿到 `att_<26位后缀>` 主键（[src/media.rs](../src/media.rs)）。
-2. **同步元数据，用时按需分块拉字节**：
-   - 集群同步会话正文时，`attachments` 只传轻量元数据行（`id`、`mime_type`、`content_hash`、`byte_len`），**`data` 列保持 `NULL`**——没点开、没重跑的大文件一字节都不浪费带宽；
-   - 等浏览器调 **`GET /attachments/{id}`**（触发 `ensure_attachment_data`）或某节点点火准备喂模型（触发 `ensure_session_attachments`）发现 `data IS NULL` 时：先顺着 `attachments_by_hash` 索引在本机找同哈希副本直接复用；本机没有，再像 BT 下载一样预占全局 **128 MiB** 临时文件预算（`MAX_ATT_BYTE_PERMITS = 512 × 256 KiB`），向所有在线持有节点发起最多 **4 路**并发的分块拉取（`GetAttachmentChunk`，单块最高 **2 MiB**，遇只回短块的旧版同伴自动降回 256 KiB 兼容）；
-   - 发送方通过 SQLite **`blob_open` 增量读取**只抠出请求的字节区间，收方按序写入 `tempfile` 时顺手流式累算整包 BLAKE3（免二次重读磁盘），校验通过后再流式写进 SQLite BLOB。
+   - 接收时流式算出 32 字节 BLAKE3 **`content_hash`** 与 **`byte_len`**：若 `attachment_blobs` 已存在同哈希物理块且长度一致则直接复用（零重复落盘），否则先插 `ZeroBlob` 再经 SQLite `blob_open` 分块写进 `attachment_blobs`，并写入 `local_present = 1` 的 `attachments` 门牌（同时把同哈希的未就绪别名一并置为 `local_present = 1`），拿到 `att_<26位后缀>` 主键（[src/media.rs](../src/media.rs)）。
+2. **同步元数据，用时按需 2 MiB 分块拉字节**：
+   - 集群同步会话正文时，`attachments` 只传轻量元数据行（`id`、`mime_type`、`content_hash`、`byte_len`）：若本机 `attachment_blobs` 已有同哈希内容则当场标为 `local_present = 1` 直接复用，否则记为 **`local_present = 0`**——没点开、没重跑的大文件一字节都不浪费带宽；
+   - 等浏览器调 **`GET /attachments/{id}`**（触发 `ensure_attachment_data`）或某节点点火准备喂模型（触发 `ensure_session_attachments`）发现本地无对应 `attachment_blobs` 时，预占全局 **128 MiB** 临时文件预算，向所有在线持有节点发起最多 **4 路**并发的 **2 MiB 分块（`GetAttachmentChunk`）** 接力拉取；
+   - 发送方直接按 `content_hash` 主键从 `attachment_blobs` 通过 SQLite **`blob_open` 增量读取**抠出请求区间，收方按序写入 `tempfile` 时顺手流式累算整包 BLAKE3（免二次重读磁盘），校验通过后单次写入 `attachment_blobs` 并将所有同哈希别名统一翻为 `local_present = 1`。
 3. **下载与喂模型时现包 Base64**：
    - 对外下载 `GET /attachments/{id}` 通过 `AttachmentBlob::chunks` 增量读取 BLOB：每次开 `blob_open` 连续读取最多 **8 帧 × 192 KiB（1.5 MiB）**便立刻松开数据库锁、再按 192 KiB 网络帧吐给客户端，原样附带 `mime_type`，并强制加 `Content-Disposition: attachment` 与 `X-Content-Type-Options: nosniff`，防浏览器把文件当同源脚本执行；
    - 账本里的 `user_message`、`function_call_output` 或 `codemode_event` 只记小指针 `{"type":"image","attachment_id":"att_<26位后缀>"}`。只有准备发上游模型时，`media::wire::model_input`（[src/media/wire.rs](../src/media/wire.rs)）才按本轮钉死的 **`pinned_head`** 逐页拼接 JSON 骨架，在每次回库翻页前重新核对 `active_head == pinned_head`（防分块读期间被并发切分支导致前后半截拼岔），随后放锁按 **192 KiB** 帧（3 的倍数，适合无填充增量 Base64 编码；单附件前 **1.5 MiB** 的已编码块还会进入受 **4 MiB** 预算保护的 `EncodedBlocks` LRU 缓存避免连轮重复编码）现读现编：
@@ -63,10 +63,10 @@ MyGo Harness 用“目录四道铁门 + 附件分表实时展开 + 开跑冻快�
 4. **精准验光、`ValidationCache` 前缀缓存与零 DOM 流式校验**：
    - 点火开跑（`calls::begin`）与换模型时的 `media::check_session` / `media::check_call_input` 只检查真正进模型槽位的三处数据：① 已入 `active_context` 的消息/推理/图像生成结果；② 尚未归档的 `function_call_output`（借助局部索引 `calls_by_input_head` 先物化候选 `llm_calls`，避免扫描整张历史调用表）；③ 门外有效 `pending_inputs` 队列——绝不误查工具参数或普通日志字符串；
    - 为避免几千条消息的长对话每轮从头扫库，独占记账员 `Store` 内部维护了有界的内存 **`ValidationCache`**（最多缓存 256 个会话；分支切换时按最近公共祖先 LCA 深度截断保留公共前缀，上下文重写、删会话、附件回收或 `savepoint` 回滚时精准失效），记住已验过的 `active_context.position` 水位，后续回合只增量检查新增行与门外队列；扫描载荷时优先走 [src/media/validation.rs](../src/media/validation.rs) 的**零 DOM 流式 `serde::de::Visitor` 校验器**，不把大段纯文本 JSON 拆成整棵 `serde_json::Value` 树，仅遇异常条目才回退慢路径生成精确报错。
-5. **本地引用追踪、手动删除与孤儿附件定时回收（`item_attachments`、`DELETE /attachments/{id}`、`reap_orphan_attachments`）**：
-   - `attachments` 记录上传或登记时间戳 `created_at`；所有消息写入路径统一经 `on_item_inserted` 维护本机专用引用索引表 **`item_attachments(session_id, item_id, attachment_id)`**（配覆盖索引 `item_attachments_by_session_item`），删会话时一并清掉该会话的引用行（Fork 出新会话时会共享原 `AttachmentId` 并为新会话登记引用行，零字节拷贝）；同时在启动前检测缺失附件时，`missing_session_context_attachments` 直接用 `item_attachments` 与 `attachments_missing` 局部索引做 SQL `JOIN`，彻底免去全量上下文 JSON 反序列化；
-   - 提供显式手动删除接口 **`DELETE /attachments/{id}`**：若附件已不再被任何未删会话的存活分支或 `pending_inputs` 引用（包括未发送的孤立附件、已撤回消息或仅存在于已剪枝分支上的大附件），可当场解绑并删除返回 `204`；仍被存活上下文或待处理输入引用则返回 `409 Conflict`；
-   - 后台任务 [`media::reap_orphan_attachments`](../src/media.rs)（挂在 `app.workers`）每小时以低优先级分批（每批最多 `ATTACHMENT_GC_BATCH = 64` 条，每轮最多 16 批）扫描并清理超过 **24 小时宽限期（`ATTACHMENT_GC_GRACE_MS`）**且在 `item_attachments` 中已无任何引用的孤儿附件，兼顾上传至发送窗口期安全与长期磁盘空间有界。
+5. **本地引用追踪、列表查询、手动删除与孤儿附件定时回收（`item_attachments`、`GET/DELETE /attachments`、`reap_orphan_attachments`）**：
+   - `attachments` 记录上传或登记时间戳 `created_at`；所有消息写入路径统一经 `on_item_inserted` 维护本机专用引用索引表 **`item_attachments(session_id, item_id, attachment_id)`**（配覆盖索引 `item_attachments_by_session_item`），删会话时一并清掉该会话的引用行（Fork 出新会话时会共享原 `AttachmentId` 并为新会话登记引用行，零字节拷贝）；同时在启动前检测缺失附件时，`missing_session_context_attachments` 直接用 `item_attachments` 与 `attachments_missing`（`WHERE local_present = 0`）局部索引做 SQL `JOIN`，彻底免去全量上下文 JSON 反序列化；
+   - 提供分页列表接口 **`GET /attachments`**（支持 `after`、`limit` 1..=200 与 `?unreferenced=true|false` 筛选，与删除接口共用同一份 `attachment_reference_reason` 判定函数，返回 `id`、`mime_type`、`byte_len`、`content_hash`、`created_at`、`referenced` 与 `local_present`）及显式手动删除接口 **`DELETE /attachments/{id}`**：若附件已不再被任何未删会话的存活分支、待处理输入或未撤回条目引用（包括未发送的孤立附件、已撤回消息或仅存在于已剪枝分支上的大附件），可当场解绑并删除返回 `204`；仍被引用则返回 `409 Conflict`。删除 `attachments` 行时由 `attachments_delete_blob` 触发器精确检查：仅当最后一个同哈希别名被删除时才同步回收 `attachment_blobs` 里的物理字节；
+   - 后台任务 [`media::reap_orphan_attachments`](../src/media.rs)（挂在 `app.workers`）每小时以低优先级分批（每批最多 `ATTACHMENT_GC_BATCH = 64` 条，每轮最多 16 批）扫描并清理超过 **24 小时宽限期（`ATTACHMENT_GC_GRACE_MS`）**且在 `item_attachments` 中已无任何引用的孤儿附件（同样在最后别名删光时自动回收物理 BLOB），兼顾上传至发送窗口期安全与长期磁盘空间有界。
 
 ---
 

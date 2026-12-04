@@ -13,7 +13,7 @@
 主进程启动后，干活的核心其实只有两条线：
 
 - **网络与调度线**：Tokio 单线程异步运行时（`Builder::new_current_thread()`），接 HTTP、推 SSE、连大模型、做异步 I/O。
-- **独占记账线**：一条名叫 `sqlite` 的专用操作系统线程，手里攥着**全进程唯一一条 SQLite 连接**打开当前工作目录的 `mygo.sqlite3`（Unix 下文件权限 `0600`，预处理语句缓存容量设为 **64**，且热点分页查询统一用 `LIMIT (?+0)` 规避 SQLite 重绑定裸参数触发重复重编译）。外部所有读写都要排进一条容量 **64** 的 `mpsc` 通道（`Db`），由这一个人串行接单。开库时按 `PRAGMA user_version`（当前为 **`5`**）自动运行内嵌于 [src/store.rs](../src/store.rs) 的幂等向前迁移（[migrations/0002_call_observability.sql](../migrations/0002_call_observability.sql) 补齐 `llm_calls` 遥测列，[migrations/0003_peer_revocations.sql](../migrations/0003_peer_revocations.sql) 新增集群撤权表 `cluster_peer_states`，[migrations/0004_anthropic_cache_ttl.sql](../migrations/0004_anthropic_cache_ttl.sql) 增加 Anthropic 1h 缓存 TTL 与 1h 计费列，[migrations/0005_perf_indexes.sql](../migrations/0005_perf_indexes.sql) 增补 `calls_by_input_head`、`codemode_messages`、`item_attachments_by_session_item`、`sessions_local_active`、`pending_inputs_by_kind`、`session_leaves_by_depth` 六条精准局部/覆盖索引），老库升级免删库重建。
+- **独占记账线**：一条名叫 `sqlite` 的专用操作系统线程，手里攥着**全进程唯一一条 SQLite 连接**打开当前工作目录的 `mygo.sqlite3`（Unix 下文件权限 `0600`，预处理语句缓存容量设为 **64**，且热点分页查询统一用 `LIMIT (?+0)` 规避 SQLite 重绑定裸参数触发重复重编译）。外部所有读写都要排进一条容量 **64** 的 `mpsc` 通道（`Db`），由这一个人串行接单。开库时校验终态 `PRAGMA user_version = 1`（[schema.sql](../schema.sql) 直接内建全部覆盖/局部索引、`attachment_blobs` 内容去重表、`unattached_items` 派生表、持久化 `local_node.hlc_high_water` 高水位与 `sync_hot_sessions` 有界同步热集，无历史迁移包袱）。
 
 连接参数故意开了 `PRAGMA journal_mode=WAL`，却又锁死 `PRAGMA locking_mode=EXCLUSIVE`——压根**不搞多读单写连接池**。好处非常实在：
 1. **消灭并发读写锁撕裂**：查改库和内存状态表（`active`、`tasks`、`mcp`、`wake_sequences`）同在一条线程上按序完成，绝不会出现“库里写完了但内存还没记上”的窗口；
@@ -65,7 +65,7 @@
 当长会话攒了几千条记录或大媒体附件，若一口气查全表拼几十兆 JSON，既爆内存又堵死记账员窗口。程序在分页与喂模型两条路上用同一招解法——**先把主键抓进内存，再一小瓢一小瓢往外舀**（[src/store.rs](../src/store.rs)、[src/media/wire.rs](../src/media/wire.rs)）：
 
 1. **三选一分页与两类游标**：`limit` 统一为 `1..=200`（默认 50）。只有 `/sessions/{sid}/history`（`itm_...`）和 `/sessions/{sid}/context`（`active_context` 从 1 递增的整型 `position`）完整支持 `after`、`before`、`tail=true` 三种互斥游标；其余列表接口仅支持 `after`。
-2. **先拍主键快照、再校验 `X-History-View`**：`JsonRows` 在开读瞬间调 `history_snapshot` 或 `context_snapshot`，先把这页命中的最多 200 条主键清单连同 **`X-History-View`**（`<instance_id>:<view_rev>`）抓在手里。单分支会话走 `has_inactive_branch` 零开销快路径；存在并行分支时则只过滤保留当前活跃分支与未入枝的排队/撤回项。调用方传回 `?view=<token>` 时，只要服务重启、切换分支或乱序同步推进了视图号，就直接返 **`409 Conflict`** 催前端整页重拉，防死混页。
+2. **先拍主键快照、再校验 `X-History-View`**：`JsonRows` 在开读瞬间调 `history_snapshot` 或 `context_snapshot`，先把这页命中的最多 200 条主键清单连同 **`X-History-View`**（`<instance_id>:<view_rev>`）抓在手里。单分支会话走 `has_inactive_branch` 零开销快路径；存在并行分支时则直接从 `active_context` 与 **`unattached_items`**（专门维护“已入流水账但尚未挂入任何 `context_nodes`”的轻量派生表）各取至多一页有序归并，彻底避免扫描数万条非活动分支历史。调用方传回 `?view=<token>` 时，只要服务重启、切换分支或乱序同步推进了视图号，就直接返 **`409 Conflict`** 催前端整页重拉，防死混页。
 3. **分瓢接力释放库锁与增量 `WireMemo` / 重试体复用**：拿到主键清单后，每次捞取最多 **256 行 / 64 KiB**（单条本身超 64 KiB 也完整放行）就立刻松开 SQLite 窗口，通过 `async_stream` 边吐结果边排下一瓢（顺手从 UUIDv7 主键高 48 位零开销解码出 `created_at` 并附带 `origin_node_id`，无需多存时间列）。喂模型时（[src/media/wire.rs](../src/media/wire.rs)）：
    - **增量分段 `WireMemo`（纯文本长循环零拷贝续编）**：多步工具循环里前 98% 的历史其实纹丝不动。`WireMemo` 按 `(sid, protocol, provider_id, model_key)` 维护一个严格有界的内存 LRU（上限 **64 个会话 / 16 MiB 总预算 / 单会话 2 MiB**，连同已在途发送或重试的淘汰块也一并计入信号量额度），把已编好的“未贴 `cache_control` 的纯前缀”存成不可变分段 `Vec<Bytes>` 与分页共享的槽位哈希 `SharedPage`，连同 `Messages` 状态机快照一并留存；Anthropic 连续工具调用配对额外带一步有界前瞻，免得为每对调用重开 SQLite 游标。下一轮只核对 `active_context` 在缓存终点处的 `node_id` 没变，就只向 SQLite 查新增的末尾几行、仅补尾段再把 Anthropic 的 1–2 处 `cache_control` 断点按偏移零拷贝切片拼入，输出与冷编码**逐字节一致**；一旦切分支、出现大媒体附件或单会话超 2 MiB，就自动回退到原有的 `async_stream` 分页流式路径（`AttachmentBlob::chunks` / `encoded_chunks` 每批最多读 **8 帧 × 192 KiB = 1.5 MiB** 后立刻放锁，再按 192 KiB 帧逐帧交付网络，并对单附件前 1.5 MiB 附带全局 **4 MiB** Base64 块缓存），绝不在内存里憋大缓冲区。
    - **重试体零查库复用**：非流式请求体还会以 `Bytes` 挂在当前 `step` 的 `CachedBody` 上（按上下文终点、分支头、模型、推理档位和缓存 TTL 校验键）；遇瞬时错误退避重试时直接 `Bytes::clone()` 原样重发，省去再次查库与序列化。
@@ -101,7 +101,7 @@
 - **查排队信件 `GET /sessions/{sid}/messages`**：按同一套 `idempotency_key` 规范等价类规则聚合（每键只展示最小 `id`），结合是否曾进入任何分支 `context_nodes` 或挂上 `withdrawal` 实时算出 `queued` / `included` / `withdrawn` 状态，支持过滤和游标分页。
 - **撤回消息 `DELETE /sessions/{sid}/messages/{mid}`**：若正被远端 Runner 占有会先单跳转发；本机事务按等价类核对还没进过任何上下文即可写撤回单（已进上下文返 `409 Conflict`；已撤回过直接幂等返回 `204 No Content`）。
 - **彻底删除会话 `DELETE /sessions/{sid}`**：
-  1. 若存在集群同伴，先 `ensure_session_watched` 拉齐正文，再经 [src/cluster/exec.rs](../src/cluster/exec.rs) 的 `acquire_delete_gate` 向当前直连在线同伴做 1-hop 排查占位（他机已删返 `404`、有节点占用返 `409`、发现对方进度领先则先拉齐再复核），拿着临时声明护栏 `DeleteGateGuard` 进最终事务再次验活后释放；
+  1. 若存在集群同伴，先 `sync_session_on_demand` 按需拉齐正文，再经 [src/cluster/exec.rs](../src/cluster/exec.rs) 的 `acquire_delete_gate` 向当前直连在线同伴做 1-hop 排查占位（他机已删返 `404`、有节点占用返 `409`、发现对方进度领先则先拉齐再复核），拿着临时声明护栏 `DeleteGateGuard` 进最终事务再次验活后释放；
   2. 将 `sessions` 行推向单调不可逆的 **`deleted = 1` 规范墓碑**（标题、时间、状态、配置与 `active_head` 等全部洗净归零并递增 `sync_rev`），随后清空会话正文与本地派生表，绝不让离线同伴连回来把旧会话复活；
   3. **保留花费账单**：把关联 `llm_calls.session_id` 设为 `NULL` 后继续留存；
   4. **摘掉内存残余**：立即清除该会话的 MCP 连接、SSE 槽位、唤醒弦并广播 `session.deleted`。
