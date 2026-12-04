@@ -739,7 +739,7 @@ async fn session_diagnostics(
                 "SELECT i.id, i.payload FROM pending_inputs p
                  JOIN items i ON i.id=p.item_id
                  WHERE p.session_id=?1 AND p.kind='codemode_event'
-                 ORDER BY i.id LIMIT 128",
+                 ORDER BY p.item_id LIMIT 128",
             )?;
             let pending_codemode_events: Vec<PendingCodemodeEventView> = ev_stmt
                 .query_map([sid], |r| {

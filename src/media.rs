@@ -730,22 +730,30 @@ fn check_session_after(
         "SELECT i.id,i.kind,i.payload FROM active_context c JOIN items i ON i.id=c.item_id
          WHERE c.session_id=?1 AND c.position>?2 AND i.kind IN ('user_message','codemode_event','assistant_message','reasoning','function_call_output')
          ORDER BY c.position",
-        "SELECT r.id,r.kind,r.payload FROM items c JOIN items r ON r.session_id=c.session_id AND r.target_id=c.id AND r.kind='function_call_output'
-         WHERE c.session_id=?1 AND c.kind='function_call'
-           AND NOT EXISTS (SELECT 1 FROM context_nodes n WHERE n.session_id=?1 AND n.item_id=c.id)
-           AND EXISTS(
-             SELECT 1 FROM llm_calls lc
-             WHERE lc.id = c.llm_call_id
-               AND (
-                 lc.input_head IS ?2
-                 OR (?2 IS NOT NULL AND EXISTS(
-                     SELECT 1 FROM active_context ac
-                     JOIN items ai ON ai.id = ac.item_id
-                     WHERE ac.session_id = ?1 AND ac.node_id = ?2 AND ai.llm_call_id = lc.id
-                 ))
-               )
-           )
-         ORDER BY c.id",
+        if active_head.is_some() {
+            // Retries can share an input head. The call that produced the head is eligible too.
+            "WITH eligible(id) AS MATERIALIZED (
+                 SELECT id FROM llm_calls WHERE input_head=?2
+                 UNION
+                 SELECT lc.id FROM active_context ac INDEXED BY active_context_by_node
+                 CROSS JOIN items ai ON ai.id=ac.item_id
+                 CROSS JOIN llm_calls lc ON lc.id=ai.llm_call_id
+                 WHERE ac.session_id=?1 AND ac.node_id=?2
+             )
+             SELECT r.id,r.kind,r.payload FROM eligible e
+             CROSS JOIN items c INDEXED BY items_by_llm_call ON c.llm_call_id=e.id
+             CROSS JOIN items r INDEXED BY items_by_target ON r.target_id=c.id
+             WHERE c.session_id=?1 AND c.kind='function_call'
+               AND r.session_id=c.session_id AND r.kind='function_call_output'
+               AND NOT EXISTS (SELECT 1 FROM context_nodes n WHERE n.session_id=?1 AND n.item_id=c.id)
+             ORDER BY c.id"
+        } else {
+            "SELECT r.id,r.kind,r.payload FROM items c JOIN items r ON r.session_id=c.session_id AND r.target_id=c.id AND r.kind='function_call_output'
+             WHERE c.session_id=?1 AND c.kind='function_call'
+               AND NOT EXISTS (SELECT 1 FROM context_nodes n WHERE n.session_id=?1 AND n.item_id=c.id)
+               AND EXISTS (SELECT 1 FROM llm_calls lc WHERE lc.id=c.llm_call_id AND lc.input_head IS ?2)
+             ORDER BY c.id"
+        },
         "SELECT i.id,i.kind,i.payload FROM pending_inputs p JOIN items i ON i.id=p.item_id
          WHERE p.session_id=?1 ORDER BY p.item_id",
     ];
@@ -887,15 +895,15 @@ pub fn missing_session_context_attachments(
     sid: SessionId,
 ) -> Result<Vec<AttachmentId>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT DISTINCT ia.attachment_id
+        "SELECT DISTINCT a.id
          FROM item_attachments ia
-         JOIN attachments a ON a.id = ia.attachment_id AND a.data IS NULL
+         JOIN attachments a INDEXED BY attachments_missing ON a.id = ia.attachment_id AND a.data IS NULL
          WHERE ia.session_id = ?1
            AND (
              EXISTS (SELECT 1 FROM active_context c WHERE c.session_id = ?1 AND c.item_id = ia.item_id)
              OR EXISTS (SELECT 1 FROM pending_inputs p WHERE p.session_id = ?1 AND p.item_id = ia.item_id)
            )
-         ORDER BY ia.attachment_id",
+         ORDER BY a.id",
     )?;
     let missing = stmt
         .query_map([sid], |r| r.get(0))?

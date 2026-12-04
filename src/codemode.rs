@@ -318,9 +318,7 @@ impl Host {
                 // Burst of eight events; regain one token every second.
                 let tokens =
                     (task.tokens + now.duration_since(task.refilled).as_secs_f64()).min(8.0);
-                if tokens < 1.0
-                    || ledger::pending_messages(&s.conn, sid, &mut s.pending_message_cache)? >= 128
-                {
+                if tokens < 1.0 || ledger::pending_messages(&s.conn, sid)? >= 128 {
                     return Err(Error::conflict(
                         "backpressure: event rate or session queue limit reached",
                     ));
@@ -374,10 +372,7 @@ impl Host {
                     let now = Instant::now();
                     let tokens =
                         (task.tokens + now.duration_since(task.refilled).as_secs_f64()).min(8.0);
-                    if tokens < 1.0
-                        || ledger::pending_messages(&s.conn, sid, &mut s.pending_message_cache)?
-                            >= 128
-                    {
+                    if tokens < 1.0 || ledger::pending_messages(&s.conn, sid)? >= 128 {
                         return Err(Error::conflict(
                             "backpressure: event rate or session queue limit reached",
                         ));

@@ -295,7 +295,6 @@ pub struct Store {
     pub pending_wakes: HashMap<SessionId, PendingWake>,
     pub active: HashMap<SessionId, Control>,
     pub tasks: HashMap<ItemId, crate::codemode::Task>,
-    pub pending_message_cache: crate::codemode::ledger::PendingMessageCache,
     pub task_counts: HashMap<SessionId, usize>,
     pub mcp: crate::mcp::Connections,
     pub wake_sequences: BTreeMap<SessionId, watch::Sender<u64>>,
@@ -359,7 +358,6 @@ impl Db {
             |r| r.get(0),
         )?;
         presence.set_has_null_attachments(has_null_att);
-        let pending_message_cache = crate::codemode::ledger::PendingMessageCache::open(&tx)?;
         let mut startup_staged = StagedSignals::default();
         let mut validation_cache = ValidationCache::default();
         {
@@ -394,17 +392,27 @@ impl Db {
             }
             let running_sids = {
                 let mut stmt = db_tx.prepare(
-                    "SELECT id FROM sessions WHERE deleted=0 AND local_status IN ('running','pausing')",
+                    "SELECT id FROM sessions INDEXED BY sessions_local_active
+                     WHERE deleted=0 AND local_status IN ('running','pausing') LIMIT 2",
                 )?;
-                stmt.query_map([], |r| r.get::<_, SessionId>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
+                let mut rows = stmt.query([])?;
+                let first = rows.next()?.map(|r| r.get::<_, SessionId>(0));
+                if rows.next()?.is_some() {
+                    // Multiple recoveries allocate sync_rev in scan order. Keep the v4 scan
+                    // by hiding the partial-index predicate from the planner on this path.
+                    db_tx.prepare("SELECT id FROM sessions WHERE deleted=0 AND coalesce(local_status,'') IN ('running','pausing')")?
+                        .query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?
+                } else {
+                    first.transpose()?.into_iter().collect()
+                }
             };
             let now = chrono::Utc::now().timestamp_millis();
             for sid in running_sids {
                 db_tx.set_session_durable_status(sid, "paused", "daemon restarted", now)?;
             }
             db_tx.execute(
-                "UPDATE sessions SET local_status=NULL, local_error='' WHERE local_status='paused'",
+                "UPDATE sessions INDEXED BY sessions_local_active SET local_status=NULL, local_error=''
+                 WHERE local_status='paused'",
                 [],
             )?;
             crate::codemode::ledger::recover(&mut db_tx)?;
@@ -429,7 +437,6 @@ impl Db {
                     pending_wakes: HashMap::new(),
                     active: HashMap::new(),
                     tasks: HashMap::new(),
-                    pending_message_cache,
                     task_counts: HashMap::new(),
                     mcp: Default::default(),
                     wake_sequences: BTreeMap::new(),
@@ -1201,9 +1208,10 @@ impl Store {
         }
         let ids: Vec<_> = sessions.iter().map(|s| s.id).collect();
         let mut load = || -> rusqlite::Result<()> {
+            // Sort full leaf rows together, as in list_session_leaves.
             let mut stmt = self.conn.prepare_cached(
                 "SELECT head_id,depth,last_item_id,origin_node_id,session_id FROM session_leaves
-                 WHERE session_id IN (SELECT value FROM json_each(?1)) ORDER BY session_id,depth DESC,head_id DESC",
+                 WHERE session_id IN (SELECT value FROM json_each(?1)) ORDER BY session_id,+depth DESC,head_id DESC",
             )?;
             let mut leaves = stmt.query([json!(ids)])?;
             let mut page = sessions.iter_mut().peekable();
@@ -1484,7 +1492,7 @@ pub fn publish_tools(
 }
 
 const BATCH_BYTES: usize = 64 * 1024;
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
@@ -1532,6 +1540,9 @@ fn migrate_schema(conn: &Connection, version: i64) -> Result<()> {
     }
     if version < 4 {
         apply_idempotent_sql(conn, include_str!("../migrations/0004_anthropic_cache_ttl.sql"))?;
+    }
+    if version < 5 {
+        apply_idempotent_sql(conn, include_str!("../migrations/0005_perf_indexes.sql"))?;
     }
     let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if current != SCHEMA_VERSION {

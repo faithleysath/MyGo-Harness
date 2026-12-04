@@ -153,7 +153,7 @@ fn invalidate_only(tx: &mut DbTx<'_>, sid: SessionId, origin: ItemId) -> Result<
              JOIN items i ON i.id=p.item_id
              WHERE p.session_id=?1 AND p.kind='codemode_event'
                AND i.codemode_call_item_id=?2 AND json_extract(i.payload,'$.event')='lease_warning'
-             ORDER BY i.id",
+             ORDER BY p.item_id",
         )?;
         stmt.query_map(params![sid, origin], |r| Ok((sid, r.get::<_, ItemId>(0)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?
@@ -357,63 +357,19 @@ pub fn task_status(conn: &Connection, sid: SessionId, origin: ItemId, fold_queue
     Ok(completed_status_view(origin, &summary, parts.get(1..).unwrap_or_default()))
 }
 
-// Pre-existing records can come from older importers. Only remember positive proofs:
-// a reused rowid is either a checked new message or is excluded by the partial indexes.
-#[derive(Default)]
-pub struct PendingMessageCache {
-    legacy_end: i64,
-    verified: std::collections::HashSet<i64>,
-}
-
-impl PendingMessageCache {
-    pub fn open(conn: &Connection) -> Result<Self> {
-        Ok(Self {
-            legacy_end: conn
-                .query_row("SELECT coalesce(max(rowid),0) FROM items", [], |r| r.get(0))?,
-            verified: Default::default(),
-        })
-    }
-}
-
-pub fn pending_messages(
-    conn: &Connection,
-    sid: SessionId,
-    cache: &mut PendingMessageCache,
-) -> Result<usize> {
-    let mut stmt = conn
+pub fn pending_messages(conn: &Connection, sid: SessionId) -> Result<i64> {
+    // Older imports can label a queue row as an event even when its item has another kind.
+    Ok(conn
         .prepare_cached(
-            "SELECT i.rowid FROM pending_inputs p
-             JOIN items i ON i.id=p.item_id
-             WHERE p.session_id=?1 AND p.kind='codemode_event'
-               AND CASE WHEN i.kind='codemode_event' AND i.codemode_call_item_id IS NOT NULL
-                             AND i.session_id=p.session_id AND i.target_id IS NULL THEN
-                   NOT EXISTS (SELECT 1 FROM items e INDEXED BY codemode_completed
-                               WHERE e.kind='codemode_event' AND json_extract(e.payload,'$.event')='completed'
-                                 AND e.codemode_call_item_id=i.codemode_call_item_id AND e.rowid=i.rowid)
-                   AND NOT EXISTS (SELECT 1 FROM items w INDEXED BY codemode_warnings
-                                   WHERE w.kind='codemode_event' AND json_extract(w.payload,'$.event')='lease_warning'
-                                     AND w.codemode_call_item_id=i.codemode_call_item_id AND w.id=i.id)
-                 ELSE json_extract(i.payload,'$.event')='message' END",
-        )?;
-    let mut rows = stmt.query([sid])?;
-    let mut count = 0;
-    let mut check = conn.prepare_cached(
-        "SELECT json_extract(payload,'$.event') IS 'message' FROM items WHERE rowid=?",
-    )?;
-    while let Some(row) = rows.next()? {
-        let id = row.get(0)?;
-        if id <= cache.legacy_end && !cache.verified.contains(&id) {
-            if !check.query_row([id], |r| r.get::<_, bool>(0))? {
-                continue;
-            }
-            if cache.verified.len() == 2048 {
-                cache.verified.clear();
-            }
-            cache.verified.insert(id);
-        }
-        count += 1;
-    }
-    Ok(count)
+            "SELECT count(*) FROM pending_inputs p
+             WHERE p.session_id=?1 AND p.kind='codemode_event' AND (
+                 EXISTS (SELECT 1 FROM items i INDEXED BY codemode_messages WHERE i.id=p.item_id
+                         AND i.kind='codemode_event' AND json_extract(i.payload,'$.event')='message')
+                 OR EXISTS (SELECT 1 FROM items i WHERE i.id=p.item_id AND i.kind!='codemode_event'
+                            AND json_extract(i.payload,'$.event')='message')
+             )",
+        )?
+        .query_row([sid], |r| r.get(0))?)
 }
 
 // An archived model still has a declared input shape. Its queued output survives until

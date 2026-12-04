@@ -730,11 +730,12 @@ pub(crate) fn branch_head_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BranchH
 }
 
 pub fn list_session_leaves(conn: &Connection, sid: SessionId) -> Result<Vec<BranchHead>> {
+    // Sort full rows from the primary key to avoid fetching each leaf again by head_id.
     let mut stmt = conn.prepare_cached(
         "SELECT head_id, depth, last_item_id, origin_node_id
          FROM session_leaves
          WHERE session_id = ?1
-         ORDER BY depth DESC, head_id DESC",
+         ORDER BY +depth DESC, head_id DESC",
     )?;
     let rows = stmt
         .query_map([sid], branch_head_row)?

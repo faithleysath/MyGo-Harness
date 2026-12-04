@@ -119,6 +119,7 @@ CREATE TABLE sessions (
 );
 CREATE INDEX sessions_active ON sessions(id) WHERE deleted = 0;
 CREATE INDEX sessions_by_rev ON sessions(sync_rev, id);
+CREATE INDEX sessions_local_active ON sessions(id) WHERE local_status IS NOT NULL;
 
 CREATE TABLE llm_calls (
     id TEXT PRIMARY KEY,
@@ -157,6 +158,7 @@ CREATE INDEX calls_by_model ON llm_calls(model_id, id);
 CREATE INDEX calls_by_origin ON llm_calls(origin_node_id, origin_seq, id);
 CREATE INDEX calls_by_started ON llm_calls(started_at, id);
 CREATE INDEX calls_in_flight ON llm_calls(id) WHERE status = 'in_flight';
+CREATE INDEX calls_by_input_head ON llm_calls(input_head) WHERE input_head IS NOT NULL;
 
 CREATE TABLE attachments (
     id TEXT PRIMARY KEY,
@@ -176,7 +178,7 @@ CREATE TABLE item_attachments (
     attachment_id TEXT NOT NULL,
     PRIMARY KEY (attachment_id, session_id, item_id)
 ) WITHOUT ROWID;
-CREATE INDEX item_attachments_by_session ON item_attachments(session_id);
+CREATE INDEX item_attachments_by_session_item ON item_attachments(session_id, item_id, attachment_id);
 
 CREATE TABLE items (
     id TEXT PRIMARY KEY,
@@ -212,6 +214,8 @@ CREATE INDEX codemode_event_sequence ON items(codemode_call_item_id, json_extrac
     WHERE kind='codemode_event';
 CREATE INDEX codemode_completed ON items(codemode_call_item_id)
     WHERE kind='codemode_event' AND json_extract(payload,'$.event')='completed';
+CREATE INDEX codemode_messages ON items(id)
+    WHERE kind='codemode_event' AND json_extract(payload,'$.event')='message';
 CREATE INDEX codemode_warnings ON items(codemode_call_item_id, id)
     WHERE kind='codemode_event' AND json_extract(payload,'$.event')='lease_warning';
 
@@ -272,6 +276,7 @@ CREATE TABLE pending_inputs (
     kind TEXT NOT NULL CHECK (kind IN ('user_message','codemode_event')),
     PRIMARY KEY (session_id, item_id)
 ) WITHOUT ROWID;
+CREATE INDEX pending_inputs_by_kind ON pending_inputs(session_id, kind, item_id);
 
 CREATE TABLE session_leaves (
     session_id TEXT NOT NULL,
@@ -281,6 +286,7 @@ CREATE TABLE session_leaves (
     origin_node_id TEXT NOT NULL,
     PRIMARY KEY (session_id, head_id)
 ) WITHOUT ROWID;
+CREATE INDEX session_leaves_by_depth ON session_leaves(session_id, depth DESC, head_id DESC);
 
 CREATE TABLE local_node (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -334,4 +340,4 @@ CREATE TABLE watched_sessions (
     session_id TEXT PRIMARY KEY
 ) WITHOUT ROWID;
 
-PRAGMA user_version = 4;
+PRAGMA user_version = 5;
