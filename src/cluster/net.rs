@@ -352,7 +352,7 @@ fn auth_mac(
     *hasher.finalize().as_bytes()
 }
 
-async fn write_framed_chunks(
+pub(super) async fn write_framed_chunks(
     send: &mut SendStream,
     header: Bytes,
     body: Bytes,
@@ -429,12 +429,12 @@ pub struct FramePermits {
 pub async fn write_json_frame(
     send: &mut SendStream,
     header: &impl Serialize,
-    body: Option<&[u8]>,
+    body: Option<Bytes>,
     label: &str,
 ) -> std::result::Result<(), String> {
     let hdr_bytes =
         serde_json::to_vec(header).map_err(|e| format!("{label} encode failed: {e}"))?;
-    let body_bytes = body.map(Bytes::copy_from_slice).unwrap_or_default();
+    let body_bytes = body.unwrap_or_default();
     write_framed_chunks(send, Bytes::from(hdr_bytes), body_bytes, label).await
 }
 
@@ -1013,9 +1013,11 @@ impl ClusterNet {
             .is_some_and(|e| e.membership_gen == current_gen && e.conn.close_reason().is_none())
     }
 
-    pub fn get_connection(&self, node_id: &str) -> Option<Connection> {
-        let current_gen = self.membership_gen();
+    pub fn get_connection(&self, node_id: &str, current_gen: i64) -> Option<Connection> {
         let peers = self.peers.lock().unwrap();
+        if self.membership_gen() != current_gen {
+            return None;
+        }
         peers
             .get(node_id)
             .filter(|e| e.membership_gen == current_gen && e.conn.close_reason().is_none())

@@ -6,7 +6,7 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     sync::{Semaphore, mpsc},
 };
 use tokio_util::sync::CancellationToken;
@@ -53,7 +53,7 @@ fn client_byte_budget() -> Arc<Semaphore> {
 async fn write_cap_frame(
     send: &mut SendStream,
     header: &impl Serialize,
-    body: Option<&[u8]>,
+    body: Option<Bytes>,
 ) -> std::result::Result<(), String> {
     write_json_frame(send, header, body, "cap").await
 }
@@ -345,7 +345,12 @@ impl ByteWriter for RemoteByteWriter {
             }
             let res = {
                 let send = self.guard.send.as_mut().expect("send present");
-                write_cap_frame(send, &CapClientMsg::Chunk, Some(bytes)).await
+                write_cap_frame(
+                    send,
+                    &CapClientMsg::Chunk,
+                    Some(Bytes::copy_from_slice(bytes)),
+                )
+                .await
             };
             if let Err(e) = res {
                 return Err(self.read_error_or_unreach(e).await);
@@ -612,7 +617,7 @@ impl CapServer {
                     value: reply.value,
                     has_data: reply.data.is_some(),
                 };
-                if write_cap_frame(&mut send, &msg, reply.data.as_deref())
+                if write_cap_frame(&mut send, &msg, reply.data.map(Bytes::from))
                     .await
                     .is_ok()
                 {
@@ -703,7 +708,7 @@ impl CapServer {
                                 stream: "stdout".into(),
                                 dropped: out_d,
                             },
-                            Some(&out_b),
+                            Some(Bytes::from(out_b)),
                         )
                         .await;
                     }
@@ -714,7 +719,7 @@ impl CapServer {
                                 stream: "stderr".into(),
                                 dropped: err_d,
                             },
-                            Some(&err_b),
+                            Some(Bytes::from(err_b)),
                         )
                         .await;
                     }
@@ -757,7 +762,10 @@ impl CapServer {
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
                 };
-                if write_cap_frame(&mut send, &msg, Some(&body)).await.is_ok() {
+                if write_cap_frame(&mut send, &msg, Some(body.into()))
+                    .await
+                    .is_ok()
+                {
                     let _ = send.finish();
                 }
             }
@@ -816,7 +824,7 @@ impl CapServer {
         mut send: SendStream,
         call_cancel: CancellationToken,
     ) {
-        let mut file = match files::open_stream_read(&self.app, &path, &call_cancel).await {
+        let file = match files::open_stream_read(&self.app, &path, &call_cancel).await {
             Ok(f) => f,
             Err(e) => {
                 Self::send_err(&mut send, e).await;
@@ -829,27 +837,29 @@ impl CapServer {
         {
             return;
         }
-        let mut buf = vec![0u8; CAP_CHUNK_MAX];
+        let mut chunks = tokio_util::io::ReaderStream::with_capacity(file, CAP_CHUNK_MAX);
         loop {
-            let n = tokio::select! {
+            let bytes = tokio::select! {
                 biased;
                 _ = call_cancel.cancelled() => return,
-                r = file.read(&mut buf) => match r {
-                    Ok(n) => n,
-                    Err(e) => {
+                next = chunks.next() => match next {
+                    Some(Ok(bytes)) => bytes,
+                    Some(Err(e)) => {
                         Self::send_err(&mut send, HostError::from(e).context(format!("fs.read {path}"))).await;
                         return;
                     }
+                    None => break,
                 }
             };
-            if n == 0 {
-                break;
-            }
-            if write_cap_frame(&mut send, &CapServerMsg::Chunk, Some(&buf[..n]))
-                .await
-                .is_err()
-            {
-                return;
+            let mut bytes = bytes;
+            while !bytes.is_empty() {
+                let piece = bytes.split_to(bytes.len().min(CAP_CHUNK_MAX));
+                if write_cap_frame(&mut send, &CapServerMsg::Chunk, Some(piece))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
             }
         }
         if write_cap_frame(&mut send, &CapServerMsg::End, None)
@@ -1118,7 +1128,7 @@ impl CapServer {
                         value: reply.value,
                         has_data: reply.data.is_some(),
                     };
-                    if write_cap_frame(&mut send, &msg, reply.data.as_deref())
+                    if write_cap_frame(&mut send, &msg, reply.data.map(Bytes::from))
                         .await
                         .is_ok()
                     {
@@ -1165,10 +1175,9 @@ impl CapServer {
                     return;
                 }
             };
-            for piece in bytes.chunks(CAP_CHUNK_MAX) {
-                if piece.is_empty() {
-                    continue;
-                }
+            let mut bytes = bytes;
+            while !bytes.is_empty() {
+                let piece = bytes.split_to(bytes.len().min(CAP_CHUNK_MAX));
                 if write_cap_frame(&mut send, &CapServerMsg::Chunk, Some(piece))
                     .await
                     .is_err()
@@ -1359,7 +1368,7 @@ async fn execute_remote_simple_call(
         sid: None,
         origin: None,
     };
-    if let Err(e) = write_cap_frame(&mut send, &req, data.as_deref()).await {
+    if let Err(e) = write_cap_frame(&mut send, &req, data.map(Bytes::from)).await {
         let _ = send.reset(1u32.into());
         let _ = recv.stop(1u32.into());
         return Err(HostError::coded("ENODEUNREACH", e));
@@ -1522,7 +1531,7 @@ async fn execute_remote_proc(
         sid: None,
         origin: None,
     };
-    if let Err(e) = write_cap_frame(&mut send, &req, stdin.as_deref()).await {
+    if let Err(e) = write_cap_frame(&mut send, &req, stdin.map(Bytes::from)).await {
         let _ = send.reset(1u32.into());
         let _ = recv.stop(1u32.into());
         return Err(HostError::coded("ENODEUNREACH", e));
@@ -1734,7 +1743,7 @@ async fn execute_remote_http_stream(
         has_upload,
         stream_response,
     };
-    if let Err(e) = write_cap_frame(&mut send, &req, inline.as_deref()).await {
+    if let Err(e) = write_cap_frame(&mut send, &req, inline.map(Bytes::from)).await {
         let _ = send.reset(1u32.into());
         let _ = recv.stop(1u32.into());
         return Err(HostError::coded("ENODEUNREACH", e));
@@ -1780,7 +1789,9 @@ async fn execute_remote_http_stream(
             };
             match next {
                 Some(Ok(bytes)) => {
-                    for chunk in bytes.chunks(CAP_CHUNK_MAX) {
+                    let mut bytes = Bytes::from(bytes);
+                    while !bytes.is_empty() {
+                        let chunk = bytes.split_to(bytes.len().min(CAP_CHUNK_MAX));
                         write_cap_frame(&mut send, &CapClientMsg::Chunk, Some(chunk)).await?;
                     }
                 }

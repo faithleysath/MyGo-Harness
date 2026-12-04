@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use axum::body::Bytes;
 use iroh::{
     EndpointId,
     endpoint::{Connection, RecvStream, SendStream},
@@ -23,7 +24,10 @@ use crate::{
         WeakMap,
         identity::{ResolvedNode, get_peer, resolve_node_target},
         ledger::{AttachmentRef, read_vector, session_branch_complete, session_scope},
-        net::{ClusterNet, FrameReadErr as ReadExecErr, read_json_frame, write_json_frame},
+        net::{
+            ClusterNet, FrameReadErr as ReadExecErr, read_json_frame, write_framed_chunks,
+            write_json_frame,
+        },
         sync::SyncEngine,
     },
     codemode,
@@ -198,36 +202,36 @@ impl PresenceState {
     fn remote_owner_locked(
         inner: &PresenceInner,
         sid: SessionId,
-    ) -> Option<(String, SessionOccupancy)> {
-        let mut best: Option<(String, SessionOccupancy)> = None;
-        for (peer_id, np) in &inner.remote {
-            if let Some(occ) = np.sessions.iter().find(|s| s.session_id == sid)
-                && best
-                    .as_ref()
-                    .is_none_or(|(best_id, _)| peer_id.as_str() < best_id.as_str())
-            {
-                best = Some((peer_id.clone(), occ.clone()));
-            }
-        }
-        best
+    ) -> Option<(&String, &SessionOccupancy)> {
+        inner
+            .remote
+            .iter()
+            .filter_map(|(id, p)| {
+                let i = p
+                    .sessions
+                    .binary_search_by_key(&sid, |s| s.session_id)
+                    .ok()?;
+                Some((id, &p.sessions[i]))
+            })
+            .min_by_key(|(id, _)| *id)
     }
 
     fn notify_watcher_locked(inner: &mut PresenceInner, sid: SessionId) {
-        let next = Self::remote_owner_locked(inner, sid).map(|(id, _)| id);
-        if let Some(tx) = inner.session_watchers.get(&sid) {
-            if tx.receiver_count() == 0 {
-                inner.session_watchers.remove(&sid);
-            } else {
-                tx.send_if_modified(|cur| {
-                    if *cur != next {
-                        *cur = next;
-                        true
-                    } else {
-                        false
-                    }
-                });
-            }
+        let Some(tx) = inner.session_watchers.get(&sid) else {
+            return;
+        };
+        if tx.receiver_count() == 0 {
+            inner.session_watchers.remove(&sid);
+            return;
         }
+        let next = Self::remote_owner_locked(inner, sid).map(|(id, _)| id.clone());
+        tx.send_if_modified(|cur| {
+            if *cur == next {
+                return false;
+            }
+            *cur = next;
+            true
+        });
     }
 
     fn prune_expired_claims_locked(inner: &mut PresenceInner, now: Instant) {
@@ -270,7 +274,7 @@ impl PresenceState {
 
     pub fn remote_owner(&self, sid: SessionId) -> Option<(String, SessionOccupancy)> {
         let inner = self.inner.lock().unwrap();
-        Self::remote_owner_locked(&inner, sid)
+        Self::remote_owner_locked(&inner, sid).map(|(id, occ)| (id.clone(), occ.clone()))
     }
 
     pub fn active_claim_holder_excluding(
@@ -383,28 +387,33 @@ impl PresenceState {
             }
         }
 
-        let old_sessions: HashMap<SessionId, SessionOccupancy> = inner
+        let old = inner
             .remote
             .get(from_peer)
-            .map(|p| p.sessions.iter().map(|o| (o.session_id, o.clone())).collect())
-            .unwrap_or_default();
-        let new_sessions: HashMap<SessionId, SessionOccupancy> = incoming
-            .sessions
-            .iter()
-            .map(|o| (o.session_id, o.clone()))
-            .collect();
-
+            .map_or(&[][..], |p| p.sessions.as_slice());
+        let mut prev = old.iter().peekable();
+        let mut next = incoming.sessions.iter().peekable();
         let mut changed = Vec::new();
-        for (sid, old) in &old_sessions {
-            if new_sessions.get(sid) != Some(old) {
-                changed.push(*sid);
+        while let (Some(a), Some(b)) = (prev.peek(), next.peek()) {
+            match a.session_id.cmp(&b.session_id) {
+                std::cmp::Ordering::Less => {
+                    changed.push(a.session_id);
+                    prev.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    changed.push(b.session_id);
+                    next.next();
+                }
+                std::cmp::Ordering::Equal => {
+                    if a != b {
+                        changed.push(a.session_id);
+                    }
+                    prev.next();
+                    next.next();
+                }
             }
         }
-        for (sid, next) in &new_sessions {
-            if !old_sessions.contains_key(sid) && Some(next) != old_sessions.get(sid) {
-                changed.push(*sid);
-            }
-        }
+        changed.extend(prev.chain(next).map(|s| s.session_id));
         inner.remote.insert(from_peer.to_owned(), incoming);
         for &sid in &changed {
             Self::notify_watcher_locked(&mut inner, sid);
@@ -566,7 +575,7 @@ impl PresenceState {
             rx.borrow_and_update();
             return rx;
         }
-        let initial = Self::remote_owner_locked(&inner, sid).map(|(id, _)| id);
+        let initial = Self::remote_owner_locked(&inner, sid).map(|(id, _)| id.clone());
         let (tx, mut rx) = watch::channel(initial);
         rx.borrow_and_update();
         inner.session_watchers.insert(sid, tx);
@@ -838,14 +847,47 @@ impl ExecPlane {
         self.publish_presence_changes(changed);
     }
 
-    async fn push_presence(&self, peer_id: &str, want_reply: bool, timeout: Duration) -> bool {
+    async fn push_presence_round(
+        &self,
+        targets: Vec<(String, bool)>,
+        timeout: Duration,
+    ) -> Vec<(String, bool)> {
         let snapshot = self.presence.local_snapshot();
-        let sent_seq = snapshot.seq;
-        let req = ExecReq::PresenceSync {
+        let seq = snapshot.seq;
+        let mut req = ExecReq::PresenceSync {
             presence: snapshot,
-            want_reply,
+            want_reply: false,
         };
-        match self.exec_rpc(peer_id, &req, timeout).await {
+        let mut frames = [None, None];
+        for reply in [false, true] {
+            if targets.iter().any(|(_, wanted)| *wanted == reply) {
+                if let ExecReq::PresenceSync { want_reply, .. } = &mut req {
+                    *want_reply = reply;
+                }
+                frames[usize::from(reply)] = serde_json::to_vec(&req).ok().map(Bytes::from);
+            }
+        }
+        futures_util::future::join_all(targets.into_iter().map(|(peer, reply)| {
+            let bytes = frames[usize::from(reply)].clone();
+            async move {
+                let ok = match bytes {
+                    Some(bytes) => self.push_presence(&peer, bytes, seq, timeout).await,
+                    None => false,
+                };
+                (peer, ok)
+            }
+        }))
+        .await
+    }
+
+    async fn push_presence(
+        &self,
+        peer_id: &str,
+        bytes: Bytes,
+        sent_seq: u64,
+        timeout: Duration,
+    ) -> bool {
+        match self.exec_rpc_encoded(peer_id, bytes, timeout).await {
             Ok(ExecResp::Presence { presence }) => {
                 if self.net.is_peer_online(peer_id) {
                     let mut acked = self.acked_seq.lock().unwrap();
@@ -948,16 +990,7 @@ impl ExecPlane {
             }
 
             if !due.is_empty() {
-                let results =
-                    futures_util::future::join_all(due.into_iter().map(|(peer_id, want_reply)| {
-                        async move {
-                            let ok = self
-                                .push_presence(&peer_id, want_reply, EXEC_SHORT_TIMEOUT)
-                                .await;
-                            (peer_id, ok)
-                        }
-                    }))
-                    .await;
+                let results = self.push_presence_round(due, EXEC_SHORT_TIMEOUT).await;
                 let retry_base = Instant::now();
                 for (peer_id, ok) in results {
                     if ok {
@@ -997,21 +1030,15 @@ impl ExecPlane {
     }
 
     async fn broadcast_presence_to(&self, peers: &[String]) {
-        let mut targets = Vec::new();
-        for peer_id in peers {
-            if self.net.is_peer_online(peer_id) && !targets.contains(peer_id) {
-                targets.push(peer_id.clone());
-            }
+        let mut seen = HashSet::new();
+        let targets: Vec<_> = peers
+            .iter()
+            .filter(|p| self.net.is_peer_online(p) && seen.insert(*p))
+            .map(|p| (p.clone(), false))
+            .collect();
+        if !targets.is_empty() {
+            self.push_presence_round(targets, EXEC_PROBE_TIMEOUT).await;
         }
-        if targets.is_empty() {
-            return;
-        }
-        futures_util::future::join_all(
-            targets
-                .iter()
-                .map(|peer_id| self.push_presence(peer_id, false, EXEC_PROBE_TIMEOUT)),
-        )
-        .await;
     }
 
     pub async fn forward_oauth_callback(
@@ -1081,13 +1108,30 @@ impl ExecPlane {
         Ok((conn, send, recv))
     }
 
-    async fn exec_rpc(&self, peer_id: &str, req: &ExecReq, timeout_dur: Duration) -> Result<ExecResp> {
+    async fn exec_rpc(
+        &self,
+        peer_id: &str,
+        req: &ExecReq,
+        timeout_dur: Duration,
+    ) -> Result<ExecResp> {
+        let bytes = serde_json::to_vec(req)
+            .map_err(|e| Error::internal(format!("exec encode failed: {e}")))?;
+        self.exec_rpc_encoded(peer_id, bytes.into(), timeout_dur)
+            .await
+    }
+
+    async fn exec_rpc_encoded(
+        &self,
+        peer_id: &str,
+        bytes: Bytes,
+        timeout_dur: Duration,
+    ) -> Result<ExecResp> {
         let cancel = self.stopping.child_token();
         let active_conn: Mutex<Option<Connection>> = Mutex::new(None);
         let res = tokio::time::timeout(timeout_dur, async {
             let (conn, mut send, mut recv) = self.open_exec_stream(peer_id, &cancel).await?;
             *active_conn.lock().unwrap() = Some(conn.clone());
-            if let Err(e) = write_exec_frame(&mut send, req).await {
+            if let Err(e) = write_framed_chunks(&mut send, bytes, Bytes::new(), "exec").await {
                 self.net.evict_exec_conn(peer_id, &conn);
                 return Err(Error(axum::http::StatusCode::SERVICE_UNAVAILABLE, e));
             }

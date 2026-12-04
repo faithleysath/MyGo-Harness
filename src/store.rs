@@ -99,10 +99,13 @@ impl DbTx<'_> {
                 validation_cache: self.validation_cache,
             };
             f(&mut child)
-        };
+        }
+        .and_then(|val| {
+            self.conn.execute_batch(&format!("RELEASE {name}"))?;
+            Ok(val)
+        });
         match res {
             Ok(val) => {
-                self.conn.execute_batch(&format!("RELEASE {name}"))?;
                 self.staged.merge(child_staged);
                 Ok(val)
             }
@@ -682,7 +685,7 @@ impl Store {
         };
         match res {
             Ok(val) => {
-                tx.commit()?;
+                tx.commit().inspect_err(|_| self.validation_cache.clear())?;
                 self.staged.merge(child_staged);
                 Ok(val)
             }
@@ -727,7 +730,7 @@ impl Store {
         };
         match res {
             Ok(val) => {
-                tx.commit()?;
+                tx.commit().inspect_err(|_| self.validation_cache.clear())?;
                 Ok(val)
             }
             Err(err) => {

@@ -534,6 +534,8 @@ pub fn check_event(
 // savepoint rollbacks.
 #[derive(Default)]
 pub struct ValidationCache {
+    // Last contiguous, item-verified materialization on this connection. Prunes are checked live.
+    pub(crate) materialized_tip: Option<(SessionId, crate::id::ContextNodeId)>,
     entries: std::collections::HashMap<SessionId, (ModelId, crate::model::Protocol, String, i64)>,
 }
 
@@ -574,10 +576,14 @@ impl ValidationCache {
 
     pub fn invalidate(&mut self, sid: SessionId) {
         self.entries.remove(&sid);
+        if self.materialized_tip.is_some_and(|(id, _)| id == sid) {
+            self.materialized_tip = None;
+        }
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.materialized_tip = None;
     }
 }
 

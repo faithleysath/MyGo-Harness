@@ -82,7 +82,7 @@ async fn sync_and_evaluate_oauth(
     priority_peer: Option<&str>,
     clear_if_same_and_valid: bool,
 ) -> Result<ReconciledOAuth> {
-    sync.sync_catalog_for_oauth(priority_peer).await;
+    sync.sync_catalog_for_oauth(mgen, priority_peer).await;
     sync.db()
         .call(move |s| {
             evaluate_oauth_after_sync(

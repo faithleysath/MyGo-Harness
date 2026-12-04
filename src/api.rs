@@ -298,12 +298,7 @@ pub(crate) async fn patch_session_local(
                 }
                 let mut switched_branch = false;
                 if let Some(target_head) = active_head_req {
-                    let is_leaf: bool = conn
-                        .prepare_cached(
-                            "SELECT EXISTS(SELECT 1 FROM session_leaves WHERE session_id=?1 AND head_id=?2)",
-                        )?
-                        .query_row(params![sid, target_head], |r| r.get(0))?;
-                    if !is_leaf || !crate::cluster::ledger::node_branch_complete(conn, sid, target_head)? {
+                    if !crate::cluster::ledger::complete_branch_leaf(conn, sid, target_head)? {
                         return Err(Error::conflict(
                             "target active_head must be a complete branch leaf node",
                         ));

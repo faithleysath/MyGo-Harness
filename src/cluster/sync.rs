@@ -1,19 +1,16 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    io::Seek,
+    io::{Seek, Write},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use axum::{body::Bytes, http::StatusCode};
-use futures_util::{StreamExt, stream};
+use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
-use tokio::{
-    io::AsyncWriteExt,
-    sync::{Mutex as AsyncMutex, Notify, Semaphore},
-};
+use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock, Semaphore, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
@@ -43,6 +40,8 @@ use crate::{
 const ATT_CHUNK_SIZE: usize = 256 * 1024;
 const MAX_ITEM_PAYLOAD_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_CHUNK_CONCURRENCY: usize = 4;
+const ITEM_CHUNK_WINDOW: usize = 8;
+const SESSION_SYNC_WINDOW: usize = 6;
 const MAX_ATT_BYTE_PERMITS: usize = 512; // 128 MiB across temporary files (256 KiB units)
 const ATTACHMENT_HASH_BATCH: usize = 64;
 const MAX_ATTACHMENT_PROBES: usize = 8;
@@ -186,6 +185,38 @@ struct MissingAttachment {
     len: i64,
 }
 
+// Start independent offsets concurrently. Fill a short reply to its range boundary
+// before yielding any data from the next offset. The window bounds queued bodies.
+fn ordered_chunks<F: Future<Output = Result<Vec<u8>>>>(
+    total: usize,
+    size: usize,
+    window: usize,
+    fetch: impl Fn(usize, usize) -> F,
+) -> impl Stream<Item = Result<Vec<u8>>> {
+    async_stream::try_stream! {
+        let checked = async |offset: usize, len: usize| {
+            let bytes = fetch(offset, len).await?;
+            if bytes.is_empty() || bytes.len() > len { return Err(Error::bad("invalid chunk size")); }
+            Ok(bytes)
+        };
+        let mut first = stream::iter((0..total).step_by(size)).map(|start| {
+            let end = (start + size).min(total);
+            let request = checked(start, end - start);
+            async move { (start, end, request.await) }
+        }).buffered(window);
+        while let Some((mut offset, end, first_chunk)) = first.next().await {
+            let mut chunk = first_chunk?;
+            loop {
+                let len = chunk.len();
+                offset += len;
+                yield chunk;
+                if offset == end { break; }
+                chunk = checked(offset, len.min(end - offset)).await?;
+            }
+        }
+    }
+}
+
 fn fill_attachment_aliases(
     conn: &rusqlite::Connection,
     att: &MissingAttachment,
@@ -245,12 +276,16 @@ pub struct SyncEngine {
     mcp_locks: WeakMap<McpServerId, AsyncMutex<()>>,
     att_locks: WeakMap<[u8; 32], AsyncMutex<()>>,
     att_byte_budget: Arc<Semaphore>,
+    data_slots: Semaphore,
+    peer_data_slots: WeakMap<String, Semaphore>,
     attachment_probes: Semaphore,
     blocking_sem: Arc<Semaphore>,
     inbound: Mutex<InboundState>,
     inbound_notify: Notify,
-    outbound_retries: Mutex<RetryState>,
-    sync_now_gate: AsyncMutex<()>,
+    outbound_retries: Mutex<HashMap<(i64, String), RetryState>>,
+    retry_changed: Notify,
+    sync_now_gate: RwLock<()>,
+    manual_session_locks: WeakMap<SessionId, AsyncMutex<()>>,
     peer_sync: Mutex<HashMap<String, PeerSyncStats>>,
 }
 
@@ -271,12 +306,16 @@ impl SyncEngine {
             mcp_locks: WeakMap::default(),
             att_locks: WeakMap::default(),
             att_byte_budget: Arc::new(Semaphore::new(MAX_ATT_BYTE_PERMITS)),
+            data_slots: Semaphore::new(32),
+            peer_data_slots: WeakMap::default(),
             attachment_probes: Semaphore::new(MAX_ATTACHMENT_PROBES),
             blocking_sem: Arc::new(Semaphore::new(MAX_BLOCKING_CODEC)),
             inbound: Mutex::default(),
             inbound_notify: Notify::new(),
             outbound_retries: Mutex::default(),
-            sync_now_gate: AsyncMutex::new(()),
+            retry_changed: Notify::new(),
+            sync_now_gate: RwLock::with_max_readers((), SESSION_SYNC_WINDOW as u32),
+            manual_session_locks: WeakMap::default(),
             peer_sync: Mutex::default(),
         })
     }
@@ -326,7 +365,7 @@ impl SyncEngine {
         st.session_fifo.clear();
         st.total_session_entries = 0;
         drop(st);
-        *self.outbound_retries.lock().unwrap() = RetryState::default();
+        self.outbound_retries.lock().unwrap().clear();
     }
 
     async fn run_blocking<F, R>(&self, f: F) -> Result<R>
@@ -412,6 +451,7 @@ impl SyncEngine {
                             out_eng.broadcast_dirty(batch.catalog, batch.sessions, None).await;
                         }
                     }
+                    _ = out_eng.retry_changed.notified() => {}
                     _ = out_eng.net.wait_peer_connected() => {
                         let peers = out_eng.net.take_connected_peers();
                         for peer_id in peers {
@@ -425,9 +465,10 @@ impl SyncEngine {
                     }
                     _ = tokio::time::sleep_until(sleep_until.into()) => {
                         let now = Instant::now();
-                        if let Some((cat, sids)) = out_eng.pop_due_retry(now) {
-                            out_eng.broadcast_dirty(cat, sids, None).await;
-                        }
+                        let due = out_eng.take_due_retries(now);
+                        stream::iter(due).for_each_concurrent(8, |((gen_id, peer), state)| {
+                            out_eng.send_dirty(gen_id, vec![peer], state.catalog_dirty, state.sessions.into_iter().collect(), state.attempts)
+                        }).await;
                         if now >= next_anti_entropy {
                             next_anti_entropy = now + ANTI_ENTROPY_INTERVAL;
                             if !out_eng.net.online_peer_ids().is_empty() {
@@ -461,36 +502,47 @@ impl SyncEngine {
     }
 
     fn next_retry_deadline(&self) -> Option<Instant> {
-        self.outbound_retries.lock().unwrap().due
+        self.outbound_retries
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|s| s.due)
+            .min()
     }
 
-    fn pop_due_retry(&self, now: Instant) -> Option<(bool, Vec<SessionId>)> {
-        let mut st = self.outbound_retries.lock().unwrap();
-        let due = st.due?;
-        if due > now {
-            return None;
-        }
-        st.due = None;
-        let cat = std::mem::take(&mut st.catalog_dirty);
-        let sids: Vec<SessionId> = st.sessions.drain().collect();
-        if !cat && sids.is_empty() {
-            return None;
-        }
-        Some((cat, sids))
+    fn take_due_retries(&self, now: Instant) -> Vec<((i64, String), RetryState)> {
+        self.outbound_retries
+            .lock()
+            .unwrap()
+            .extract_if(|_, s| s.due.is_some_and(|due| due <= now))
+            .collect()
     }
 
-    fn schedule_retry_dirty(&self, catalog: bool, sessions: &[SessionId]) {
-        if !catalog && sessions.is_empty() {
+    fn schedule_retry_dirty(
+        &self,
+        mgen: i64,
+        peer: String,
+        catalog: bool,
+        sessions: &[SessionId],
+        attempts: u32,
+    ) {
+        let mut retries = self.outbound_retries.lock().unwrap();
+        if self.net.membership_gen() != mgen || !self.net.is_peer_online(&peer) {
             return;
         }
-        let mut st = self.outbound_retries.lock().unwrap();
+        if retries.len() >= super::identity::MAX_CLUSTER_PEERS {
+            retries
+                .retain(|(generation, id), _| *generation == mgen && self.net.is_peer_online(id));
+        }
+        let st = retries.entry((mgen, peer)).or_default();
         st.catalog_dirty |= catalog;
         for &sid in sessions {
-            if st.sessions.len() < MAX_INBOUND_QUEUE {
-                st.sessions.insert(sid);
+            if st.sessions.len() >= MAX_INBOUND_QUEUE {
+                break;
             }
+            st.sessions.insert(sid);
         }
-        st.attempts = st.attempts.saturating_add(1).min(5);
+        st.attempts = st.attempts.max(attempts + 1).min(5);
         let delay = match st.attempts {
             1 => 1,
             2 => 2,
@@ -499,6 +551,8 @@ impl SyncEngine {
         };
         let due = Instant::now() + Duration::from_secs(delay);
         st.due = Some(st.due.map_or(due, |prev| prev.min(due)));
+        drop(retries);
+        self.retry_changed.notify_one();
     }
 
     fn enqueue_inbound_dirty(
@@ -520,7 +574,7 @@ impl SyncEngine {
         }
         for sid in sessions {
             let key = (mgen, sid);
-            if st.total_session_entries >= MAX_INBOUND_QUEUE && !st.sessions.contains_key(&key) {
+            if st.total_session_entries >= MAX_INBOUND_QUEUE {
                 continue;
             }
             let is_new = !st.sessions.contains_key(&key);
@@ -593,18 +647,47 @@ impl SyncEngine {
         }
     }
 
-    async fn rpc(&self, peer_id: &str, req: &RpcReq, timeout: Duration) -> Result<(RpcResp, Vec<u8>)> {
+    async fn rpc(
+        &self,
+        peer_id: &str,
+        mgen: i64,
+        req: &RpcReq,
+        timeout: Duration,
+    ) -> Result<(RpcResp, Vec<u8>)> {
+        let _slots = if matches!(
+            req,
+            RpcReq::SessionSync { .. }
+                | RpcReq::GetItemPayloadChunk { .. }
+                | RpcReq::GetAttachmentChunk { .. }
+        ) {
+            let per_peer = self
+                .peer_data_slots
+                .get_or_insert_with(peer_id, || Semaphore::new(8));
+            let peer_slot = per_peer
+                .acquire_owned()
+                .await
+                .map_err(|_| Error::internal("peer data scheduler closed"))?;
+            let slot = self
+                .data_slots
+                .acquire()
+                .await
+                .map_err(|_| Error::internal("data scheduler closed"))?;
+            Some((peer_slot, slot))
+        } else {
+            None
+        };
         let bytes = serde_json::to_vec(req).map_err(|e| Error::internal(e.to_string()))?;
-        self.rpc_encoded(peer_id, bytes.into(), timeout).await
+        self.rpc_encoded(peer_id, mgen, bytes.into(), timeout).await
     }
 
     async fn rpc_encoded(
         &self,
         peer_id: &str,
+        mgen: i64,
         req_bytes: Bytes,
         timeout: Duration,
     ) -> Result<(RpcResp, Vec<u8>)> {
-        let Some(conn) = self.net.get_connection(peer_id) else {
+        let Some(conn) = self.net.get_connection(peer_id, mgen) else {
             return Err(Error::conflict(format!("peer {peer_id} is offline")));
         };
         if req_bytes.len() > RPC_REQ_HEADER_MAX {
@@ -799,7 +882,12 @@ impl SyncEngine {
                         } else {
                             0
                         };
-                        read_catalog_delta(&s.conn, effective_rev, &calls_vector)
+                        read_catalog_delta(
+                            &s.conn,
+                            s.has_octet_length,
+                            effective_rev,
+                            &calls_vector,
+                        )
                     })
                     .await?;
                 Ok((RpcResp::CatalogDelta(delta), None))
@@ -809,7 +897,7 @@ impl SyncEngine {
                     .db
                     .call(move |s| {
                         assert_membership_gen(&s.conn, conn_gen)?;
-                        read_session_delta(&s.conn, session_id, &vector)
+                        read_session_delta(&s.conn, s.has_octet_length, session_id, &vector)
                     })
                     .await?;
                 Ok((RpcResp::SessionDelta(delta), None))
@@ -998,6 +1086,7 @@ impl SyncEngine {
         let (resp, _) = self
             .rpc(
                 peer_id,
+                mgen,
                 &RpcReq::ExchangePeers { self_info, peers },
                 RPC_TIMEOUT_SHORT,
             )
@@ -1049,51 +1138,79 @@ impl SyncEngine {
     pub async fn broadcast_dirty(
         &self,
         catalog: bool,
-        mut sessions: Vec<SessionId>,
+        sessions: Vec<SessionId>,
         exclude_peer: Option<&str>,
     ) {
-        if !catalog && sessions.is_empty() {
-            return;
-        }
-        let online = self.net.online_peer_ids();
-        let targets: Vec<String> = online
+        let mgen = self.net.membership_gen();
+        let targets = self
+            .net
+            .online_peer_ids()
             .into_iter()
-            .filter(|peer_id| exclude_peer != Some(peer_id.as_str()))
+            .filter(|id| exclude_peer != Some(id.as_str()))
             .collect();
-        if targets.is_empty() {
+        self.send_dirty(mgen, targets, catalog, sessions, 0).await;
+    }
+
+    async fn send_dirty(
+        &self,
+        mgen: i64,
+        targets: Vec<String>,
+        catalog: bool,
+        mut sessions: Vec<SessionId>,
+        attempts: u32,
+    ) {
+        if targets.is_empty() || (!catalog && sessions.is_empty()) {
             return;
         }
-        sessions.sort();
+        sessions.sort_unstable();
         sessions.dedup();
-        let req = RpcReq::NotifyDirty {
-            catalog,
-            sessions: sessions.clone(),
-        };
-        let Ok(bytes) = serde_json::to_vec(&req) else {
-            self.schedule_retry_dirty(catalog, &sessions);
-            return;
-        };
-        let bytes = Bytes::from(bytes);
-        let results = futures_util::future::join_all(
-            targets
-                .iter()
-                .map(|peer_id| self.rpc_encoded(peer_id, bytes.clone(), RPC_TIMEOUT_SHORT)),
-        )
-        .await;
-        if results.iter().any(Result::is_err) {
-            self.schedule_retry_dirty(catalog, &sessions);
-        } else if !self.net.online_peer_ids().is_empty() {
-            let mut st = self.outbound_retries.lock().unwrap();
-            if st.sessions.is_empty() && !st.catalog_dirty {
-                st.attempts = 0;
-            }
-        }
+        // /1 receivers consume at most 256 session IDs. A catalog-only hint still needs one frame.
+        let frames: Vec<_> = (0..sessions.len().max(1))
+            .step_by(256)
+            .map(|start| {
+                let end = (start + 256).min(sessions.len());
+                serde_json::to_vec(&RpcReq::NotifyDirty {
+                    catalog: catalog && start == 0,
+                    sessions: sessions[start..end].to_vec(),
+                })
+                .ok()
+                .map(Bytes::from)
+            })
+            .collect();
+        let frames = &frames;
+        let sessions = &sessions;
+        stream::iter(targets)
+            .for_each_concurrent(8, |peer| async move {
+                for (idx, frame) in frames.iter().enumerate() {
+                    if self.net.membership_gen() != mgen || !self.net.is_peer_online(&peer) {
+                        break;
+                    }
+                    if let Some(bytes) = frame
+                        && self
+                            .rpc_encoded(&peer, mgen, bytes.clone(), RPC_TIMEOUT_SHORT)
+                            .await
+                            .is_ok()
+                    {
+                        continue;
+                    }
+                    self.schedule_retry_dirty(
+                        mgen,
+                        peer,
+                        catalog && idx == 0,
+                        &sessions[idx * 256..],
+                        attempts,
+                    );
+                    break;
+                }
+            })
+            .await;
     }
 
     pub(crate) fn validate_session_delta_budget(delta: &SessionDelta) -> Result<u32> {
         let mut total_unpacked_bytes: u64 = 0;
         let mut total_oversized_units: u32 = 0;
         let mut oversized_items: usize = 0;
+        let mut window_units = 0;
         for item in &delta.items {
             match (item.payload_len, item.payload_hash) {
                 (Some(expected_len), Some(_)) => {
@@ -1108,6 +1225,9 @@ impl SyncEngine {
                         .map_err(|_| Error::bad("item payload budget overflow"))?
                         .max(1);
                     total_oversized_units = total_oversized_units.saturating_add(units);
+                    if item.payload.is_empty() {
+                        window_units = window_units.max(units.min(ITEM_CHUNK_WINDOW as u32));
+                    }
                 }
                 (Some(_), None) | (None, Some(_)) => {
                     return Err(Error::bad("incomplete item payload metadata"));
@@ -1129,7 +1249,7 @@ impl SyncEngine {
         if !within_delta && !single_oversized {
             return Err(Error::bad("SessionDelta unpacked payload exceeds page budget"));
         }
-        Ok(total_oversized_units)
+        Ok(total_oversized_units.saturating_add(window_units))
     }
 
     async fn fetch_item_payload(
@@ -1147,34 +1267,39 @@ impl SyncEngine {
         let total_len = usize::try_from(expected_len)
             .map_err(|_| Error::bad("oversized item payload length overflow"))?;
 
+        let chunks = ordered_chunks(
+            total_len,
+            ATT_CHUNK_SIZE,
+            ITEM_CHUNK_WINDOW,
+            |offset, len| async move {
+                if self.net.membership_gen() != expected_mgen {
+                    return Err(Error::conflict(
+                        "cluster membership changed during payload fetch",
+                    ));
+                }
+                let (resp, chunk) = self
+                    .rpc(
+                        peer_id,
+                        expected_mgen,
+                        &RpcReq::GetItemPayloadChunk {
+                            session_id: sid,
+                            item_id,
+                            offset: offset as u64,
+                            len: len as u32,
+                        },
+                        RPC_TIMEOUT_DATA,
+                    )
+                    .await?;
+                if !matches!(resp, RpcResp::ItemPayloadChunk) {
+                    return Err(Error::bad("unexpected GetItemPayloadChunk response"));
+                }
+                Ok(chunk)
+            },
+        );
+        tokio::pin!(chunks);
         let mut buf = Vec::with_capacity(total_len);
         let mut hasher = blake3::Hasher::new();
-        while buf.len() < total_len {
-            if self.net.membership_gen() != expected_mgen {
-                return Err(Error::conflict(
-                    "cluster membership changed during payload fetch",
-                ));
-            }
-            let offset = buf.len() as u64;
-            let want = (total_len - buf.len()).min(ATT_CHUNK_SIZE);
-            let (resp, chunk) = self
-                .rpc(
-                    peer_id,
-                    &RpcReq::GetItemPayloadChunk {
-                        session_id: sid,
-                        item_id,
-                        offset,
-                        len: want as u32,
-                    },
-                    RPC_TIMEOUT_DATA,
-                )
-                .await?;
-            let RpcResp::ItemPayloadChunk = resp else {
-                return Err(Error::bad("unexpected GetItemPayloadChunk response"));
-            };
-            if chunk.is_empty() || chunk.len() > want {
-                return Err(Error::bad("invalid item payload chunk size"));
-            }
+        while let Some(chunk) = chunks.try_next().await? {
             hasher.update(&chunk);
             buf.extend_from_slice(&chunk);
         }
@@ -1214,39 +1339,31 @@ impl SyncEngine {
         let mut total_rows = 0usize;
         let mut caught_up = false;
         let mut prev_cursor: Option<(String, i64)> = None;
+        let mut cursor = None;
 
         for _ in 0..1024 {
             if self.net.membership_gen() != expected_mgen {
                 break;
             }
-            let pid = peer_id.to_owned();
-            let (stored_epoch, since_rev, calls_vector) = self
-                .db
-                .call(move |s| {
-                    assert_membership_gen(&s.conn, expected_mgen)?;
-                    let cur: Option<(String, i64)> = s
-                        .conn
-                        .prepare_cached(
-                            "SELECT remote_db_epoch, last_remote_rev FROM peer_catalog_cursors WHERE peer_node_id=?",
-                        )?
-                        .query_row([&pid], |r| Ok((r.get(0)?, r.get(1)?)))
-                        .optional()?;
-                    let (epoch, rev) = cur.unwrap_or_default();
-                    let cv = read_vector(&s.conn, CALLS_SCOPE)?;
-                    Ok((epoch, rev, cv))
-                })
-                .await?;
-
+            let (stored_epoch, since_rev, calls_vector) = match cursor.take() {
+                Some(cursor) => cursor,
+                None => {
+                    let pid = peer_id.to_owned();
+                    self.db
+                        .call(move |s| {
+                            assert_membership_gen(&s.conn, expected_mgen)?;
+                            catalog_cursor(&s.conn, &pid)
+                        })
+                        .await?
+                }
+            };
+            let req = RpcReq::CatalogSync {
+                peer_db_epoch: stored_epoch.clone(),
+                since_rev,
+                calls_vector,
+            };
             let (resp, _) = self
-                .rpc(
-                    peer_id,
-                    &RpcReq::CatalogSync {
-                        peer_db_epoch: stored_epoch,
-                        since_rev,
-                        calls_vector,
-                    },
-                    RPC_TIMEOUT_DATA,
-                )
+                .rpc(peer_id, expected_mgen, &req, RPC_TIMEOUT_DATA)
                 .await?;
             let RpcResp::CatalogDelta(delta) = resp else {
                 return Err(Error::bad("unexpected CatalogSync response"));
@@ -1256,7 +1373,6 @@ impl SyncEngine {
             }
             let has_more = delta.has_more;
             let cur_epoch = delta.db_epoch.clone();
-            let next_epoch = delta.db_epoch.clone();
             let next_rev = delta.next_rev;
             let row_count = delta.providers.len()
                 + delta.models.len()
@@ -1264,15 +1380,26 @@ impl SyncEngine {
                 + delta.sessions.len()
                 + delta.peer_states.len()
                 + delta.calls.len();
+            let same_cursor = row_count == 0 && cur_epoch == stored_epoch && next_rev == since_rev;
             let pid_w = peer_id.to_owned();
             let streams = self.streams.clone();
-            let outcome = self
+            let (outcome, next_cursor) = self
                 .db
                 .call(move |s| {
                     assert_membership_gen(&s.conn, expected_mgen)?;
+                    if same_cursor {
+                        let up_to_date = if delta.calls_vector.is_empty() { true } else {
+                            let committed = read_vector(&s.conn, CALLS_SCOPE)?;
+                            delta.calls_vector.iter().all(|(id, seq)| *seq <= committed.get(id).copied().unwrap_or(0))
+                        };
+                        if up_to_date {
+                            let next = has_more.then(|| catalog_cursor(&s.conn, &pid_w)).transpose()?;
+                            return Ok((ledger::CatalogMergeOutcome::default(), next));
+                        }
+                    }
                     let outcome = s.transaction_silent(|tx| {
                         let outcome = apply_catalog_delta(tx, &delta)?;
-                        if !next_epoch.is_empty() {
+                        if !delta.db_epoch.is_empty() {
                             tx.prepare_cached(
                                 "INSERT INTO peer_catalog_cursors(peer_node_id, remote_db_epoch, last_remote_rev)
                                  VALUES(?1, ?2, ?3)
@@ -1280,15 +1407,16 @@ impl SyncEngine {
                                    remote_db_epoch=excluded.remote_db_epoch,
                                    last_remote_rev=excluded.last_remote_rev",
                             )?
-                            .execute(params![pid_w, next_epoch, next_rev])?;
+                            .execute(params![pid_w, delta.db_epoch, next_rev])?;
                         }
                         Ok(outcome)
                     })?;
                     publish_catalog_merge(s, &streams, &outcome)?;
-                    Ok(outcome)
+                    Ok((outcome, has_more.then(|| catalog_cursor(&s.conn, &pid_w)).transpose()?))
                 })
                 .await?;
 
+            cursor = next_cursor;
             for revoked in &outcome.revoked_peers {
                 self.net.disconnect_peer(revoked);
             }
@@ -1325,33 +1453,32 @@ impl SyncEngine {
         let _guard = lock.lock().await;
         let mut any_changed = false;
         let mut caught_up = false;
-        let mut prev_vec: Option<BTreeMap<String, i64>> = None;
+        let mut prev_empty = false;
+        let mut cursor = None;
 
         for _ in 0..1024 {
             if self.net.membership_gen() != expected_mgen {
                 break;
             }
-            let (deleted_local, vector) = self
-                .db
-                .call(move |s| {
-                    assert_membership_gen(&s.conn, expected_mgen)?;
-                    let deleted: bool = s
-                        .conn
-                        .prepare_cached("SELECT coalesce((SELECT deleted FROM sessions WHERE id=?), 0)")?
-                        .query_row([sid], |r| r.get(0))?;
-                    if deleted {
-                        return Ok((true, BTreeMap::new()));
-                    }
-                    Ok((false, read_vector(&s.conn, &session_scope(sid))?))
-                })
-                .await?;
-            if deleted_local {
+            let next = match cursor.take() {
+                Some(next) => next,
+                None => {
+                    self.db
+                        .call(move |s| {
+                            assert_membership_gen(&s.conn, expected_mgen)?;
+                            session_cursor(&s.conn, sid)
+                        })
+                        .await?
+                }
+            };
+            let Some(vector) = next else {
                 caught_up = true;
                 break;
-            }
+            };
             let (resp, _) = self
                 .rpc(
                     peer_id,
+                    expected_mgen,
                     &RpcReq::SessionSync {
                         session_id: sid,
                         vector,
@@ -1417,21 +1544,26 @@ impl SyncEngine {
             }
             let has_more = delta.has_more;
             let deleted = delta.deleted;
-            let next_vec = delta.advanced_vector.clone();
+            let empty = delta.advanced_vector.is_empty();
             let streams = self.streams.clone();
-            let outcome = self
+            let (outcome, next_cursor) = self
                 .db
                 .call(move |s| {
                     assert_membership_gen(&s.conn, expected_mgen)?;
+                    let _budget = page_budget;
                     let outcome = s.tx_silent(|tx| apply_session_delta(tx, &delta))?;
                     if outcome.has_null_attachments {
                         s.presence.set_has_null_attachments(true);
                     }
                     publish_session_merge(s, &streams, sid, &outcome)?;
-                    Ok(outcome)
+                    Ok((
+                        outcome,
+                        (has_more && !deleted)
+                            .then(|| session_cursor(&s.conn, sid))
+                            .transpose()?,
+                    ))
                 })
                 .await?;
-            drop(page_budget);
 
             if outcome.changed {
                 any_changed = true;
@@ -1443,10 +1575,11 @@ impl SyncEngine {
                 caught_up = true;
                 break;
             }
-            if prev_vec.as_ref() == Some(&next_vec) && next_vec.is_empty() {
+            if prev_empty && empty {
                 break;
             }
-            prev_vec = Some(next_vec);
+            prev_empty = empty;
+            cursor = next_cursor;
         }
 
         Ok((any_changed, caught_up))
@@ -1588,14 +1721,14 @@ impl SyncEngine {
                 .unwrap_or_default(),
         };
 
+        let mut pulls = stream::iter(sessions)
+            .map(|sid| self.pull_session_peers(sid, &peers, mgen))
+            .buffer_unordered(SESSION_SYNC_WINDOW);
         let mut sessions_updated = 0usize;
-        for sid in sessions {
+        while let Some((_, updated, _)) = pulls.next().await {
+            sessions_updated += usize::from(updated);
             if self.net.membership_gen() != mgen {
                 break;
-            }
-            let (_, updated, _) = self.pull_session_peers(sid, &peers, mgen).await;
-            if updated {
-                sessions_updated += 1;
             }
         }
 
@@ -1709,10 +1842,15 @@ impl SyncEngine {
     }
 
     pub async fn sync_now(&self, session_id: Option<SessionId>) -> Result<SyncSummary> {
-        let _gate = self.sync_now_gate.lock().await;
         let Some(sid) = session_id else {
+            let _exclusive = self.sync_now_gate.write().await;
             return self.sync_with_peers(None, None).await;
         };
+        let lock = self
+            .manual_session_locks
+            .get_or_insert_with(&sid, || AsyncMutex::new(()));
+        let _session = lock.lock().await;
+        let _gate = self.sync_now_gate.read().await;
         if self.is_session_deleted_local(sid).await? {
             return Err(rusqlite::Error::QueryReturnedNoRows.into());
         }
@@ -1884,121 +2022,189 @@ impl SyncEngine {
         })
         .map_err(|e| Error::internal(e.to_string()))?;
         let req = Bytes::from(req);
-        let mut probes = stream::iter(self.net.online_peer_ids())
-            .map(|peer| {
-                let req = req.clone();
-                async move {
-                    let _permit = self.attachment_probes.acquire().await.ok()?;
-                    match self.rpc_encoded(&peer, req, RPC_TIMEOUT_SHORT).await {
-                        Ok((RpcResp::AttachmentsAvailable { hashes }, _)) => Some((peer, hashes)),
-                        _ => None,
+        let mgen = self.net.membership_gen();
+        let sources: HashMap<_, _> = hashes
+            .into_iter()
+            .map(|h| (h, watch::channel(Vec::<String>::new()).0))
+            .collect();
+        let jobs = missing
+            .into_iter()
+            .map(|att| (att, sources[&att.hash].subscribe()))
+            .collect::<Vec<_>>();
+        let discover = async move {
+            let mut probes = stream::iter(self.net.online_peer_ids())
+                .map(|peer| {
+                    let req = req.clone();
+                    async move {
+                        let _slot = self.attachment_probes.acquire().await.ok()?;
+                        if self.net.membership_gen() != mgen {
+                            return None;
+                        }
+                        match self.rpc_encoded(&peer, mgen, req, RPC_TIMEOUT_SHORT).await {
+                            Ok((RpcResp::AttachmentsAvailable { hashes }, _)) => {
+                                Some((peer, hashes))
+                            }
+                            _ => None,
+                        }
+                    }
+                })
+                .buffer_unordered(MAX_ATTACHMENT_PROBES);
+            while let Some(reply) = probes.next().await {
+                if let Some((peer, available)) = reply {
+                    for hash in available.into_iter().take(ATTACHMENT_HASH_BATCH) {
+                        if let Some(tx) = sources.get(&hash) {
+                            tx.send_if_modified(|peers| {
+                                if peers.contains(&peer) {
+                                    return false;
+                                }
+                                peers.push(peer.clone());
+                                true
+                            });
+                        }
                     }
                 }
+            }
+            // Closing the senders tells a range that all alternative holders have replied.
+        };
+        let download_slots = Semaphore::new(2);
+        let download_slots = &download_slots;
+        let downloads = stream::iter(jobs)
+            .map(|(att, mut holders)| async move {
+                let lock = self
+                    .att_locks
+                    .get_or_insert_with(&att.hash, || AsyncMutex::new(()));
+                let _guard = lock.lock().await;
+                let Some(current) = self
+                    .db
+                    .call(move |s| missing_attachment(&s.conn, att.id))
+                    .await?
+                else {
+                    return Ok(());
+                };
+                if current != att {
+                    return Err(Error::conflict(
+                        "attachment metadata changed during download",
+                    ));
+                }
+                holders
+                    .wait_for(|peers| !peers.is_empty())
+                    .await
+                    .map_err(|_| {
+                        Error::conflict(format!(
+                            "attachment {} bytes are unavailable on online peers",
+                            att.id
+                        ))
+                    })?;
+                let _slot = download_slots
+                    .acquire()
+                    .await
+                    .map_err(|_| Error::internal("attachment scheduler closed"))?;
+                self.download_attachment(att, holders, mgen).await
             })
-            .buffer_unordered(MAX_ATTACHMENT_PROBES);
-        let mut holders = HashMap::<[u8; 32], Vec<String>>::new();
-        while let Some(reply) = probes.next().await {
-            if let Some((peer, mut available)) = reply {
-                available.truncate(ATTACHMENT_HASH_BATCH);
-                for hash in &hashes {
-                    if available.contains(hash) {
-                        holders.entry(*hash).or_default().push(peer.clone());
-                    }
-                }
-            }
-        }
-        for att in missing {
-            let lock = self
-                .att_locks
-                .get_or_insert_with(&att.hash, || AsyncMutex::new(()));
-            let _guard = lock.lock().await;
-            let Some(current) = self
-                .db
-                .call(move |s| missing_attachment(&s.conn, att.id))
-                .await?
-            else {
-                continue;
-            };
-            if current != att {
-                return Err(Error::conflict(
-                    "attachment metadata changed during download",
-                ));
-            }
-            let Some(peers) = holders.get(&att.hash) else {
-                return Err(Error::conflict(format!(
-                    "attachment {} bytes are unavailable on online peers",
-                    att.id
-                )));
-            };
-            self.download_attachment(att, peers).await?;
-        }
+            .buffer_unordered(ATTACHMENT_HASH_BATCH)
+            .try_collect::<Vec<()>>();
+        tokio::pin!(downloads);
+        tokio::select! {
+            res = &mut downloads => res?,
+            () = discover => downloads.await?,
+        };
         Ok(())
     }
 
-    async fn download_attachment(&self, att: MissingAttachment, holders: &[String]) -> Result<()> {
+    async fn download_attachment(
+        &self,
+        att: MissingAttachment,
+        holders: watch::Receiver<Vec<String>>,
+        mgen: i64,
+    ) -> Result<()> {
         let total_len = att.len as usize;
-        let num_chunks = total_len.div_ceil(ATT_CHUNK_SIZE);
+        let buffered = total_len.min(RPC_BODY_MAX * MAX_CHUNK_CONCURRENCY);
+        let units = (total_len + buffered).div_ceil(ATT_CHUNK_SIZE);
         let budget = tokio::time::timeout(
             RPC_TIMEOUT_DATA,
             self.att_byte_budget
                 .clone()
-                .acquire_many_owned(num_chunks as u32),
+                .acquire_many_owned(units as u32),
         )
         .await
         .map_err(|_| Error::conflict("attachment staging budget saturated"))?
         .map_err(|_| Error::internal("attachment budget closed"))?;
-        let file = self.run_blocking(tempfile::tempfile).await??;
-        let mut file = tokio::fs::File::from_std(file);
-        let mut chunks = stream::iter(0..num_chunks)
-            .map(|idx| async move {
-                let offset = idx * ATT_CHUNK_SIZE;
-                let len = (total_len - offset).min(ATT_CHUNK_SIZE);
-                let req = RpcReq::GetAttachmentChunk {
-                    content_hash: att.hash,
-                    offset: offset as u64,
-                    len: len as u32,
-                };
-                for attempt in 0..holders.len() {
-                    let peer = &holders[(idx + attempt) % holders.len()];
-                    if let Ok((RpcResp::AttachmentChunk, bytes)) =
-                        self.rpc(peer, &req, RPC_TIMEOUT_DATA).await
-                        && bytes.len() == len
-                    {
-                        return Ok(bytes);
+        let chunks = ordered_chunks(
+            total_len,
+            RPC_BODY_MAX,
+            MAX_CHUNK_CONCURRENCY,
+            |offset, len| {
+                let mut sources = holders.clone();
+                async move {
+                    let mut tried = 0;
+                    loop {
+                        let peer = sources.borrow_and_update().get(tried).cloned();
+                        if let Some(peer) = peer {
+                            let mut want = len;
+                            loop {
+                                if self.net.membership_gen() != mgen {
+                                    return Err(Error::conflict(
+                                        "cluster membership changed during attachment fetch",
+                                    ));
+                                }
+                                let req = RpcReq::GetAttachmentChunk {
+                                    content_hash: att.hash,
+                                    offset: offset as u64,
+                                    len: want as u32,
+                                };
+                                if let Ok((RpcResp::AttachmentChunk, bytes)) =
+                                    self.rpc(&peer, mgen, &req, RPC_TIMEOUT_DATA).await
+                                    && !bytes.is_empty()
+                                    && bytes.len() <= want
+                                {
+                                    return Ok(bytes);
+                                }
+                                if want <= ATT_CHUNK_SIZE {
+                                    break;
+                                }
+                                want = ATT_CHUNK_SIZE;
+                            }
+                            tried += 1;
+                        } else if sources.changed().await.is_err() {
+                            return Err(Error::conflict(format!(
+                                "failed to download attachment {} at offset {offset}",
+                                att.id
+                            )));
+                        }
                     }
                 }
-                Err(Error::conflict(format!(
-                    "failed to download chunk {idx} of attachment {}",
-                    att.id
-                )))
-            })
-            .buffered(MAX_CHUNK_CONCURRENCY);
-        while let Some(chunk) = chunks.next().await {
-            file.write_all(&chunk?).await?;
+            },
+        );
+        tokio::pin!(chunks);
+        let mut staged = (
+            self.run_blocking(tempfile::tempfile).await??,
+            blake3::Hasher::new(),
+            budget,
+        );
+        while let Some(chunk) = chunks.try_next().await? {
+            staged = self
+                .run_blocking(move || -> Result<_> {
+                    staged.0.write_all(&chunk)?;
+                    staged.1.update(&chunk);
+                    Ok(staged)
+                })
+                .await??;
         }
-        file.flush().await?;
-        let mut file = file.into_std().await;
-        let (mut file, budget) = self
-            .run_blocking(move || -> Result<_> {
-                file.rewind()?;
-                let mut hash = blake3::Hasher::new();
-                hash.update_reader(&mut file)?;
-                if hash.count() != att.len as u64 || hash.finalize().as_bytes() != &att.hash {
-                    return Err(Error::bad(format!(
-                        "attachment {} failed BLAKE3 integrity verification",
-                        att.id
-                    )));
-                }
-                file.rewind()?;
-                Ok((file, budget))
-            })
-            .await??;
+        let (mut file, hash, budget) = staged;
+        if hash.count() != total_len as u64 || hash.finalize().as_bytes() != &att.hash {
+            return Err(Error::bad(format!(
+                "attachment {} failed BLAKE3 integrity verification",
+                att.id
+            )));
+        }
 
         let cancelled = CancellationToken::new();
         let _guard = cancelled.clone().drop_guard();
         self.db
             .call(move |s| {
                 let _budget = budget;
+                assert_membership_gen(&s.conn, mgen)?;
+                file.rewind()?;
                 let tx = s.conn.transaction()?;
                 if cancelled.is_cancelled() {
                     return Err(Error::conflict("attachment download cancelled"));
@@ -2056,7 +2262,13 @@ impl SyncEngine {
             async move {
                 (
                     peer_id.clone(),
-                    self.rpc(peer_id, req_ref, RPC_TIMEOUT_SHORT).await,
+                    self.rpc(
+                        peer_id,
+                        self.net.membership_gen(),
+                        req_ref,
+                        RPC_TIMEOUT_SHORT,
+                    )
+                    .await,
                 )
             }
         }))
@@ -2082,6 +2294,7 @@ impl SyncEngine {
         match self
             .rpc(
                 peer_id,
+                self.net.membership_gen(),
                 &RpcReq::OAuthRefresh {
                     server_id,
                     generation,
@@ -2136,12 +2349,36 @@ impl SyncEngine {
         Ok(changed)
     }
 
-    pub(crate) async fn sync_catalog_for_oauth(&self, priority_peer: Option<&str>) {
-        if let Some(peer) = priority_peer {
-            let _ = self.sync_with_peers(Some(peer), None).await;
+    pub(crate) async fn sync_catalog_for_oauth(&self, mgen: i64, priority_peer: Option<&str>) {
+        if let Some(peer) = priority_peer
+            && self.net.is_peer_online(peer)
+        {
+            let _ = self.pull_catalog_from_peer(peer, mgen).await;
         }
-        let _ = self.sync_with_peers(None, None).await;
+        let peers = self.net.online_peer_ids();
+        let _ = self.pull_catalog_peers(&peers, mgen).await;
     }
+}
+
+fn catalog_cursor(
+    conn: &rusqlite::Connection,
+    peer: &str,
+) -> Result<(String, i64, BTreeMap<String, i64>)> {
+    let (epoch, rev) = conn.prepare_cached("SELECT remote_db_epoch, last_remote_rev FROM peer_catalog_cursors WHERE peer_node_id=?")?
+        .query_row([peer], |r| Ok((r.get(0)?, r.get(1)?))).optional()?.unwrap_or_default();
+    Ok((epoch, rev, read_vector(conn, CALLS_SCOPE)?))
+}
+
+fn session_cursor(
+    conn: &rusqlite::Connection,
+    sid: SessionId,
+) -> Result<Option<BTreeMap<String, i64>>> {
+    let deleted: bool = conn
+        .prepare_cached("SELECT coalesce((SELECT deleted FROM sessions WHERE id=?), 0)")?
+        .query_row([sid], |r| r.get(0))?;
+    (!deleted)
+        .then(|| read_vector(conn, &session_scope(sid)))
+        .transpose()
 }
 
 fn abort_active_session_worker(s: &mut Store, sid: SessionId) {

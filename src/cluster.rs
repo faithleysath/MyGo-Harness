@@ -8,9 +8,9 @@ pub mod sync;
 
 use std::{
     borrow::Borrow,
-    collections::{HashMap, HashSet},
-    hash::Hash,
+    collections::{BTreeMap, HashSet},
     net::SocketAddr,
+    ops::Bound::{Excluded, Unbounded},
     sync::{Arc, Mutex, Weak},
 };
 
@@ -26,40 +26,74 @@ use crate::{
 
 const MAX_STAGED_SESSIONS: usize = 4096;
 
-pub(crate) struct WeakMap<K, V>(Mutex<HashMap<K, Weak<V>>>);
+struct WeakEntries<K, V> {
+    values: BTreeMap<K, Weak<V>>,
+    after: Option<K>,
+    accesses: u8,
+}
+
+pub(crate) struct WeakMap<K, V>(Mutex<WeakEntries<K, V>>);
 
 impl<K, V> Default for WeakMap<K, V> {
     fn default() -> Self {
-        Self(Mutex::default())
+        Self(Mutex::new(WeakEntries {
+            values: BTreeMap::new(),
+            after: None,
+            accesses: 0,
+        }))
     }
 }
 
-impl<K: Eq + Hash, V> WeakMap<K, V> {
+impl<K: Ord + Clone, V> WeakMap<K, V> {
     pub(crate) fn get_or_insert_with<Q>(&self, key: &Q, init: impl FnOnce() -> V) -> Arc<V>
     where
         K: Borrow<Q>,
-        Q: Hash + Eq + ToOwned<Owned = K> + ?Sized,
+        Q: Ord + ToOwned<Owned = K> + ?Sized,
     {
         let mut map = self.0.lock().unwrap();
-        map.retain(|_, w| w.strong_count() > 0);
-        if let Some(val) = map.get(key).and_then(Weak::upgrade) {
-            return val;
+        let value = map
+            .values
+            .get(key)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                let value = Arc::new(init());
+                map.values.insert(key.to_owned(), Arc::downgrade(&value));
+                value
+            });
+        map.accesses += 1;
+        if map.accesses == 8 {
+            map.accesses = 0;
+            let start = map.after.as_ref().map_or(Unbounded, Excluded);
+            let mut scanned = 0;
+            let mut last = None;
+            let mut expired = Vec::new();
+            for (key, weak) in map.values.range::<K, _>((start, Unbounded)).take(16) {
+                scanned += 1;
+                last = Some(key);
+                if weak.strong_count() == 0 {
+                    expired.push(key.clone());
+                }
+            }
+            map.after = if scanned == 16 { last.cloned() } else { None };
+            for key in expired {
+                map.values.remove::<K>(&key);
+            }
         }
-        let val = Arc::new(init());
-        map.insert(key.to_owned(), Arc::downgrade(&val));
-        val
+        value
     }
 
     pub(crate) fn remove<Q>(&self, key: &Q)
     where
         K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
+        Q: Ord + ?Sized,
     {
-        self.0.lock().unwrap().remove(key);
+        self.0.lock().unwrap().values.remove(key);
     }
 
     pub(crate) fn clear(&self) {
-        self.0.lock().unwrap().clear();
+        let mut map = self.0.lock().unwrap();
+        map.values.clear();
+        map.after = None;
     }
 }
 
@@ -98,8 +132,9 @@ impl ClusterSignal {
         }
     }
 
-    pub fn notify_changes(&self, catalog: bool, sessions: Vec<SessionId>) {
-        if !catalog && sessions.is_empty() {
+    pub fn notify_changes(&self, catalog: bool, sessions: impl IntoIterator<Item = SessionId>) {
+        let mut sessions = sessions.into_iter().peekable();
+        if !catalog && sessions.peek().is_none() {
             return;
         }
         {
@@ -107,12 +142,14 @@ impl ClusterSignal {
             if catalog {
                 st.catalog = true;
             }
-            if !st.full_sync && !sessions.is_empty() {
-                if st.sessions.len().saturating_add(sessions.len()) > MAX_STAGED_SESSIONS {
-                    st.sessions.clear();
-                    st.full_sync = true;
-                } else {
-                    st.sessions.extend(sessions);
+            if !st.full_sync {
+                for sid in sessions {
+                    st.sessions.insert(sid);
+                    if st.sessions.len() > MAX_STAGED_SESSIONS {
+                        st.sessions.clear();
+                        st.full_sync = true;
+                        break;
+                    }
                 }
             }
         }

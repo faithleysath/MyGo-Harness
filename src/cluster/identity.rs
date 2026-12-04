@@ -574,37 +574,44 @@ pub fn resolve_node_target(
     conn: &Connection,
     target: &str,
 ) -> std::result::Result<ResolvedNode, (&'static str, String)> {
-    let local = match load_local_node(conn) {
-        Ok(n) => n,
-        Err(e) => return Err(("EIO", e.to_string())),
-    };
-    let peers = match list_peers(conn) {
-        Ok(p) => p,
-        Err(e) => return Err(("EIO", e.to_string())),
-    };
-    if local.node_id == target {
-        return Ok(ResolvedNode::Local { name: local.name });
+    let (local_id, local_name): (String, String) = conn
+        .prepare_cached("SELECT node_id, name FROM local_node WHERE id=1")
+        .and_then(|mut stmt| stmt.query_row([], |r| Ok((r.get(0)?, r.get(1)?))))
+        .map_err(|e| ("EIO", e.to_string()))?;
+    if target == local_id {
+        return Ok(ResolvedNode::Local { name: local_name });
     }
-    if let Some(peer) = peers.iter().find(|p| p.node_id == target) {
-        return Ok(ResolvedNode::Remote(peer.clone()));
+    let by_id = |id: &str| get_peer(conn, id).map_err(|e| ("EIO", e.to_string()));
+    if let Some(peer) = by_id(target)? {
+        return Ok(ResolvedNode::Remote(peer));
     }
-    let mut matches = Vec::new();
-    if local.name == target {
-        matches.push(ResolvedNode::Local { name: local.name });
-    }
-    for peer in peers {
-        if peer.name == target {
-            matches.push(ResolvedNode::Remote(peer));
+    let mut stmt = conn
+        .prepare_cached("SELECT node_id FROM cluster_peers WHERE name=?1 LIMIT 2")
+        .map_err(|e| ("EIO", e.to_string()))?;
+    let mut ids = stmt
+        .query_map([target], |r| r.get::<_, String>(0))
+        .map_err(|e| ("EIO", e.to_string()))?;
+    let first = ids.next().transpose().map_err(|e| ("EIO", e.to_string()))?;
+    if let Some(id) = first {
+        if target == local_name
+            || ids
+                .next()
+                .transpose()
+                .map_err(|e| ("EIO", e.to_string()))?
+                .is_some()
+        {
+            return Err((
+                "ENODEAMBIGUOUS",
+                format!("ambiguous node name '{target}'; specify node id"),
+            ));
         }
+        if let Some(peer) = by_id(&id)? {
+            return Ok(ResolvedNode::Remote(peer));
+        }
+    } else if target == local_name {
+        return Ok(ResolvedNode::Local { name: local_name });
     }
-    match matches.len() {
-        0 => Err(("ENODENOTFOUND", format!("node not found: {target}"))),
-        1 => Ok(matches.pop().unwrap()),
-        _ => Err((
-            "ENODEAMBIGUOUS",
-            format!("ambiguous node name '{target}'; specify node id"),
-        )),
-    }
+    Err(("ENODENOTFOUND", format!("node not found: {target}")))
 }
 
 pub fn list_cluster_nodes(
