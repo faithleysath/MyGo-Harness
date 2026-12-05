@@ -33,7 +33,13 @@ pub(crate) const BODY_LIMIT: usize = 8 * 1024 * 1024;
 const OUTPUT_LIMIT: usize = 1024 * 1024;
 const DRAIN_GRACE: Duration = Duration::from_millis(250);
 
-pub(crate) type BoxBodyStream = Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, String>> + Send>>;
+const BODY_LIMIT_HINT: &str = "use stream: true for larger responses";
+const MAX_HTTP_ERROR_BYTES: usize = 384;
+const MAX_HTTP_TARGET_BYTES: usize = 160;
+const MAX_HTTP_CAUSE_DEPTH: usize = 4;
+
+pub(crate) type BoxBodyStream =
+    Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, HostError>> + Send>>;
 pub(crate) type BoxUploadStream = BoxStream<'static, io::Result<Vec<u8>>>;
 
 pub(crate) struct PreparedHttpResponse {
@@ -41,7 +47,8 @@ pub(crate) struct PreparedHttpResponse {
     content_length: Option<u64>,
     pub headers: Map<String, Value>,
     pub stream: BoxBodyStream,
-    pub stream_deadline: Option<(tokio::time::Instant, &'static str)>,
+    pub target: String,
+    pub stream_deadline: Option<(tokio::time::Instant, String)>,
 }
 
 pub(crate) fn command_output(
@@ -281,21 +288,28 @@ pub(crate) fn timeout(args: &Value) -> Result<Option<Duration>, String> {
         .transpose()
 }
 
-fn parse_method(args: &Value) -> Result<Method, HostError> {
+fn parse_method(op: &str, target: Option<&str>, args: &Value) -> Result<Method, HostError> {
     match args.get("method") {
-        Some(v) => Method::from_bytes(v.as_str().ok_or("method must be a string")?.as_bytes())
-            .map_err(|e| format!("invalid HTTP method: {e}").into()),
+        Some(v) => Method::from_bytes(
+            v.as_str()
+                .ok_or_else(|| http_err("EINVAL", op, "validate", target, "method must be a string", None))?
+                .as_bytes(),
+        )
+        .map_err(|e| http_err("EINVAL", op, "validate", target, &format!("invalid HTTP method: {e}"), None)),
         None => Ok(Method::GET),
     }
 }
 
 fn parse_stream_slot<'a>(
     host: &'a Host,
+    op: &str,
     args: &Value,
 ) -> Result<(bool, Option<Reservation<'a>>), HostError> {
     let stream = match args.get("stream") {
         None => false,
-        Some(v) => v.as_bool().ok_or("stream must be a boolean")?,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| http_err("EINVAL", op, "validate", None, "stream must be a boolean", None))?,
     };
     let slot = stream.then(|| host.streams.reserve()).transpose()?;
     Ok((stream, slot))
@@ -325,10 +339,17 @@ async fn local_request(
     args: &Value,
     data: Option<Vec<u8>>,
 ) -> Result<Reply, HostError> {
-    let (stream_mode, slot) = parse_stream_slot(host, args)?;
+    let (stream_mode, slot) = parse_stream_slot(host, op, args)?;
     let upload = if let Some(id) = args.get("upload").filter(|v| !v.is_null()) {
         if data.is_some() {
-            return Err(format!("{op} cannot pass both upload and body").into());
+            return Err(http_err(
+                "EINVAL",
+                op,
+                "validate",
+                None,
+                "cannot pass both upload and body",
+                None,
+            ));
         }
         let (stream, closed) = host.streams.upload_stream(id, host.cancel.clone()).await?;
         Some((Box::pin(stream) as BoxUploadStream, Some(closed)))
@@ -371,45 +392,130 @@ pub(crate) async fn execute_http_prepared(
     data: Option<Vec<u8>>,
     stream_mode: bool,
 ) -> Result<PreparedHttpResponse, HostError> {
-    let url = Url::parse(string(args, "url")?).map_err(|e| format!("invalid URL: {e}"))?;
+    let raw_url = string(args, "url")
+        .map_err(|e| http_err("EINVAL", "http.request", "validate", None, &e, None))?;
+    let url = Url::parse(raw_url).map_err(|e| {
+        http_err(
+            "EINVAL",
+            "http.request",
+            "validate",
+            None,
+            &format!("invalid URL: {e}"),
+            None,
+        )
+    })?;
     if !matches!(url.scheme(), "http" | "https") {
-        return Err("http.request requires an HTTP(S) URL".into());
+        return Err(http_err(
+            "EINVAL",
+            "http.request",
+            "validate",
+            None,
+            "requires an HTTP(S) URL",
+            None,
+        ));
     }
+    let initial_target = sanitize_http_url(&url);
     let follow_redirects = match args.get("followRedirects") {
         None => false,
-        Some(v) => v.as_bool().ok_or("followRedirects must be a boolean")?,
+        Some(v) => v.as_bool().ok_or_else(|| {
+            http_err(
+                "EINVAL",
+                "http.request",
+                "validate",
+                Some(&initial_target),
+                "followRedirects must be a boolean",
+                None,
+            )
+        })?,
     };
     if follow_redirects && upload.is_some() {
-        return Err("followRedirects is not supported with streaming request bodies".into());
+        return Err(http_err(
+            "EINVAL",
+            "http.request",
+            "validate",
+            Some(&initial_target),
+            "followRedirects is not supported with streaming request bodies",
+            None,
+        ));
     }
     let mut req_headers = Vec::new();
     if let Some(headers) = args.get("headers") {
-        for (name, value) in headers.as_object().ok_or("headers must be an object")? {
-            let hname = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|e| format!("invalid header name: {e}"))?;
-            let hval = HeaderValue::from_str(
-                value.as_str().ok_or("header values must be strings")?,
+        for (name, value) in headers.as_object().ok_or_else(|| {
+            http_err(
+                "EINVAL",
+                "http.request",
+                "validate",
+                Some(&initial_target),
+                "headers must be an object",
+                None,
             )
-            .map_err(|e| format!("invalid header value: {e}"))?;
+        })? {
+            let hname = HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
+                http_err(
+                    "EINVAL",
+                    "http.request",
+                    "validate",
+                    Some(&initial_target),
+                    &format!("invalid header name: {e}"),
+                    None,
+                )
+            })?;
+            let raw_val = value.as_str().ok_or_else(|| {
+                http_err(
+                    "EINVAL",
+                    "http.request",
+                    "validate",
+                    Some(&initial_target),
+                    "header values must be strings",
+                    None,
+                )
+            })?;
+            let hval = HeaderValue::from_str(raw_val).map_err(|e| {
+                http_err(
+                    "EINVAL",
+                    "http.request",
+                    "validate",
+                    Some(&initial_target),
+                    &format!("invalid header value: {e}"),
+                    None,
+                )
+            })?;
             req_headers.push((hname, hval));
         }
     }
-    let duration = timeout(args)?;
-    let stream_deadline = duration.map(|d| (tokio::time::Instant::now() + d, "timeout: http.request"));
+    let duration = timeout(args).map_err(|e| {
+        http_err(
+            "EINVAL",
+            "http.request",
+            "validate",
+            Some(&initial_target),
+            &e,
+            None,
+        )
+    })?;
+    let deadline = duration.map(|d| tokio::time::Instant::now() + d);
     let mut current_url = url;
-    let mut current_method = parse_method(args)?;
+    let mut current_method = parse_method("http.request", Some(&initial_target), args)?;
     let mut current_body = data.map(Bytes::from);
     let mut redirects = 0u8;
     const MAX_REDIRECTS: u8 = 10;
     let response = loop {
+        let hop_target = sanitize_http_url(&current_url);
         let mut request = client.request(current_method.clone(), current_url.clone());
         for (name, value) in &req_headers {
             request = request.header(name, value);
         }
-        if let Some((at, label)) = stream_deadline {
+        if let Some(at) = deadline {
             let remaining = at.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return Err(label.into());
+                return Err(http_err(
+                    "ETIMEDOUT",
+                    "http.request",
+                    "send",
+                    Some(&hop_target),
+                    "timed out",
+                    None,
+                ));
             }
             request = request.timeout(remaining);
         }
@@ -433,25 +539,53 @@ pub(crate) async fn execute_http_prepared(
         let resp = tokio::select! {
             biased;
             _ = closed => return Err("upload stopped".into()),
-            reply = request.send() => reply.map_err(network_error)?,
+            reply = request.send() => reply.map_err(|e| classify_reqwest_error(e, &hop_target, false))?,
         };
         let status = resp.status();
         if follow_redirects && matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
             let Some(location) = resp.headers().get(header::LOCATION) else {
                 break resp;
             };
-            let location = location
-                .to_str()
-                .map_err(|_| "http.request: invalid redirect Location header")?;
+            let location = location.to_str().map_err(|_| {
+                http_err(
+                    "EREDIRECT",
+                    "http.request",
+                    "redirect",
+                    Some(&hop_target),
+                    "invalid redirect Location header",
+                    None,
+                )
+            })?;
             if redirects >= MAX_REDIRECTS {
-                return Err("http.request: too many redirects".into());
+                return Err(http_err(
+                    "EREDIRECT",
+                    "http.request",
+                    "redirect",
+                    Some(&hop_target),
+                    &format!("too many redirects (max {MAX_REDIRECTS})"),
+                    None,
+                ));
             }
             redirects += 1;
-            let next_url = current_url
-                .join(location)
-                .map_err(|e| format!("http.request: invalid redirect URL: {e}"))?;
+            let next_url = current_url.join(location).map_err(|e| {
+                http_err(
+                    "EREDIRECT",
+                    "http.request",
+                    "redirect",
+                    Some(&hop_target),
+                    &format!("invalid redirect URL: {e}"),
+                    None,
+                )
+            })?;
             if !matches!(next_url.scheme(), "http" | "https") {
-                return Err("http.request: redirect target must be HTTP(S)".into());
+                return Err(http_err(
+                    "EREDIRECT",
+                    "http.request",
+                    "redirect",
+                    Some(&hop_target),
+                    "redirect target must be HTTP(S)",
+                    None,
+                ));
             }
             if next_url.origin() != current_url.origin() {
                 req_headers.retain(|(name, _)| {
@@ -475,18 +609,31 @@ pub(crate) async fn execute_http_prepared(
         }
         break resp;
     };
+    let final_target = sanitize_http_url(&current_url);
     let status = response.status().as_u16();
     let content_length = response.content_length();
     if !stream_mode && content_length.is_some_and(|n| n > BODY_LIMIT as u64) {
-        return Err(format!("http.request: response exceeds {BODY_LIMIT} bytes").into());
+        return Err(http_too_large("http.request", &final_target));
     }
     let headers = collect_headers(response.headers());
-    let stream = Box::pin(response.bytes_stream().map_err(network_error));
+    let stream_target = final_target.clone();
+    let stream = Box::pin(
+        response
+            .bytes_stream()
+            .map_err(move |e| classify_reqwest_error(e, &stream_target, true)),
+    );
+    let stream_deadline = deadline.map(|at| {
+        (
+            at,
+            format_http_message("http.request", "body", Some(&final_target), "timed out", None),
+        )
+    });
     Ok(PreparedHttpResponse {
         status,
         content_length,
         headers,
         stream,
+        target: final_target,
         stream_deadline,
     })
 }
@@ -498,25 +645,72 @@ pub(crate) async fn execute_mygo_prepared(
     data: Option<Vec<u8>>,
     stream_mode: bool,
 ) -> Result<PreparedHttpResponse, HostError> {
-    let path = string(args, "path")?;
+    let path = string(args, "path")
+        .map_err(|e| http_err("EINVAL", "mygo.request", "validate", None, &e, None))?;
     if !path.starts_with('/')
         || path.starts_with("//")
         || path.bytes().any(|b| b.is_ascii_control() || b == b' ')
     {
-        return Err("mygo.request requires a relative path starting with '/'".into());
+        return Err(http_err(
+            "EINVAL",
+            "mygo.request",
+            "validate",
+            None,
+            "requires a relative path starting with '/'",
+            None,
+        ));
     }
-    let uri: Uri = path.parse().map_err(|e| format!("invalid path: {e}"))?;
+    let uri: Uri = path.parse().map_err(|e| {
+        http_err(
+            "EINVAL",
+            "mygo.request",
+            "validate",
+            None,
+            &format!("invalid path: {e}"),
+            None,
+        )
+    })?;
     if uri.scheme().is_some() || uri.authority().is_some() {
-        return Err("mygo.request requires a relative path starting with '/'".into());
+        return Err(http_err(
+            "EINVAL",
+            "mygo.request",
+            "validate",
+            None,
+            "requires a relative path starting with '/'",
+            None,
+        ));
     }
-    let mut builder = Request::builder().method(parse_method(args)?).uri(uri);
+    let target = sanitize_mygo_path(path);
+    let mut builder = Request::builder()
+        .method(parse_method("mygo.request", Some(&target), args)?)
+        .uri(uri);
     if let Some(headers) = args.get("headers") {
-        for (name, value) in headers.as_object().ok_or("headers must be an object")? {
-            let value = value.as_str().ok_or("header values must be strings")?;
+        for (name, value) in headers.as_object().ok_or_else(|| {
+            http_err(
+                "EINVAL",
+                "mygo.request",
+                "validate",
+                Some(&target),
+                "headers must be an object",
+                None,
+            )
+        })? {
+            let value = value.as_str().ok_or_else(|| {
+                http_err(
+                    "EINVAL",
+                    "mygo.request",
+                    "validate",
+                    Some(&target),
+                    "header values must be strings",
+                    None,
+                )
+            })?;
             builder = builder.header(name.as_str(), value);
         }
     }
-    let deadline = timeout(args)?.map(|d| tokio::time::Instant::now() + d);
+    let deadline = timeout(args)
+        .map_err(|e| http_err("EINVAL", "mygo.request", "validate", Some(&target), &e, None))?
+        .map(|d| tokio::time::Instant::now() + d);
     let mut upload_closed = None;
     let body = if let Some((stream, closed)) = upload {
         upload_closed = closed;
@@ -526,9 +720,16 @@ pub(crate) async fn execute_mygo_prepared(
     } else {
         Body::empty()
     };
-    let request = builder
-        .body(body)
-        .map_err(|e| format!("invalid mygo.request: {e}"))?;
+    let request = builder.body(body).map_err(|e| {
+        http_err(
+            "EINVAL",
+            "mygo.request",
+            "validate",
+            Some(&target),
+            &format!("invalid request: {e}"),
+            None,
+        )
+    })?;
     let router = app
         .internal_router
         .upgrade()
@@ -539,7 +740,12 @@ pub(crate) async fn execute_mygo_prepared(
             None => std::future::pending().await,
         }
     };
-    let stream_deadline = deadline.map(|at| (at, "timeout: mygo.request"));
+    let stream_deadline = deadline.map(|at| {
+        (
+            at,
+            format_http_message("mygo.request", "body", Some(&target), "timed out", None),
+        )
+    });
     let dispatch = async {
         Ok::<_, HostError>(
             router
@@ -557,7 +763,7 @@ pub(crate) async fn execute_mygo_prepared(
             match deadline {
                 Some(at) => tokio::time::timeout_at(at, dispatch)
                     .await
-                    .map_err(|_| HostError::from("timeout: mygo.request"))?,
+                    .map_err(|_| http_err("ETIMEDOUT", "mygo.request", "send", Some(&target), "timed out", None))?,
                 None => dispatch.await,
             }
         } => reply?,
@@ -572,7 +778,14 @@ pub(crate) async fn execute_mygo_prepared(
                 .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/event-stream"))
         });
     if !stream_mode && is_sse {
-        return Err("mygo.request: text/event-stream responses require stream: true".into());
+        return Err(http_err(
+            "EINVAL",
+            "mygo.request",
+            "body",
+            Some(&target),
+            "text/event-stream responses require stream: true",
+            None,
+        ));
     }
     let content_length = response
         .headers()
@@ -580,21 +793,27 @@ pub(crate) async fn execute_mygo_prepared(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok());
     if !stream_mode && content_length.is_some_and(|n| n > BODY_LIMIT as u64) {
-        return Err(format!("mygo.request: response exceeds {BODY_LIMIT} bytes").into());
+        return Err(http_too_large("mygo.request", &target));
     }
     let status = response.status().as_u16();
     let headers = collect_headers(response.headers());
-    let stream = Box::pin(
-        response
-            .into_body()
-            .into_data_stream()
-            .map_err(|e| format!("mygo.request: {e}")),
-    );
+    let stream_target = target.clone();
+    let stream = Box::pin(response.into_body().into_data_stream().map_err(move |e| {
+        http_err(
+            "EHTTP",
+            "mygo.request",
+            "body",
+            Some(&stream_target),
+            &e.to_string(),
+            None,
+        )
+    }));
     Ok(PreparedHttpResponse {
         status,
         content_length,
         headers,
         stream,
+        target,
         stream_deadline,
     })
 }
@@ -603,25 +822,30 @@ pub(crate) async fn collect_http_body(
     op: &str,
     mut prep: PreparedHttpResponse,
 ) -> Result<Reply, HostError> {
-    let too_large = || format!("{op}: response exceeds {BODY_LIMIT} bytes");
     let hint = prep.content_length.unwrap_or(0).min(BODY_LIMIT as u64) as usize;
     let mut data = Vec::with_capacity(hint);
     loop {
         let next = tokio::select! {
             biased;
             _ = async {
-                match prep.stream_deadline {
-                    Some((at, _)) => tokio::time::sleep_until(at).await,
+                match &prep.stream_deadline {
+                    Some((at, _)) => tokio::time::sleep_until(*at).await,
                     None => std::future::pending().await,
                 }
-            } => return Err(HostError::from(prep.stream_deadline.map_or("timeout", |(_, m)| m))),
+            } => {
+                let msg = prep.stream_deadline.map_or_else(
+                    || format_http_message(op, "body", Some(&prep.target), "timed out", None),
+                    |(_, m)| m,
+                );
+                return Err(HostError::coded("ETIMEDOUT", msg));
+            }
             item = prep.stream.next() => item,
         };
         let Some(chunk) = next.transpose()? else {
             break;
         };
         if chunk.len() > BODY_LIMIT - data.len() {
-            return Err(too_large().into());
+            return Err(http_too_large(op, &prep.target));
         }
         data.extend_from_slice(&chunk);
     }
@@ -631,12 +855,241 @@ pub(crate) async fn collect_http_body(
     })
 }
 
-fn network_error(e: reqwest::Error) -> String {
-    if e.is_timeout() {
-        "timeout: http.request".into()
-    } else {
-        format!("http.request: {e}")
+fn truncate_utf8_ellipsis(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
     }
+    let cut = s.floor_char_boundary(max_bytes.saturating_sub(3));
+    let mut out = String::with_capacity(cut + 3);
+    out.push_str(&s[..cut]);
+    out.push('…');
+    out
+}
+
+fn bound_target(raw: String) -> String {
+    if raw.len() <= MAX_HTTP_TARGET_BYTES {
+        return raw;
+    }
+    if let Some(base) = raw.strip_suffix("?[redacted]") {
+        let keep = MAX_HTTP_TARGET_BYTES.saturating_sub("…?[redacted]".len());
+        let cut = base.floor_char_boundary(keep);
+        return format!("{}…?[redacted]", &base[..cut]);
+    }
+    truncate_utf8_ellipsis(&raw, MAX_HTTP_TARGET_BYTES)
+}
+
+fn sanitize_http_url(url: &Url) -> String {
+    bound_target(crate::mcp::errors::sanitize_url(url))
+}
+
+fn sanitize_mygo_path(path: &str) -> String {
+    let without_frag = path.split('#').next().unwrap_or(path);
+    match without_frag.split_once('?') {
+        Some((base, _)) => bound_target(format!("{base}?[redacted]")),
+        None => bound_target(without_frag.to_owned()),
+    }
+}
+
+pub(crate) fn http_timeout_message(op: &str, stage: &str, args: &Value) -> String {
+    let target = if op == "http.request" {
+        args.get("url")
+            .and_then(Value::as_str)
+            .and_then(|s| Url::parse(s).ok())
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map(|u| sanitize_http_url(&u))
+    } else if op == "mygo.request" {
+        args.get("path")
+            .and_then(Value::as_str)
+            .filter(|p| p.starts_with('/') && !p.starts_with("//") && !p.bytes().any(|b| b.is_ascii_control() || b == b' '))
+            .map(sanitize_mygo_path)
+    } else {
+        None
+    };
+    format_http_message(op, stage, target.as_deref(), "timed out", None)
+}
+
+pub(crate) fn http_validate_error(op: &str, detail: &str) -> HostError {
+    http_err("EINVAL", op, "validate", None, detail, None)
+}
+
+fn format_http_message(
+    op: &str,
+    stage: &str,
+    target: Option<&str>,
+    detail: &str,
+    hint: Option<&str>,
+) -> String {
+    let prefix = match target.filter(|t| !t.is_empty()) {
+        Some(target) => format!("{op} [{stage}] {target}: "),
+        None => format!("{op} [{stage}]: "),
+    };
+    let suffix = match hint {
+        Some(hint) => format!(" ({hint})"),
+        None => String::new(),
+    };
+    let detail_budget = MAX_HTTP_ERROR_BYTES
+        .saturating_sub(prefix.len() + suffix.len())
+        .max(32);
+    let clean = crate::mcp::errors::sanitize_text(detail, detail_budget);
+    let clean = truncate_utf8_ellipsis(&clean, detail_budget);
+    format!("{prefix}{clean}{suffix}")
+}
+
+fn http_err(
+    code: &'static str,
+    op: &str,
+    stage: &str,
+    target: Option<&str>,
+    detail: &str,
+    hint: Option<&str>,
+) -> HostError {
+    HostError::coded(code, format_http_message(op, stage, target, detail, hint))
+}
+
+fn http_too_large(op: &str, target: &str) -> HostError {
+    http_err(
+        "EMSGSIZE",
+        op,
+        "body",
+        Some(target),
+        &format!("response exceeds {BODY_LIMIT} bytes"),
+        Some(BODY_LIMIT_HINT),
+    )
+}
+
+fn is_generic_wrapper(s: &str) -> bool {
+    matches!(
+        s,
+        "client error (Connect)"
+            | "client error (SendRequest)"
+            | "error trying to connect"
+            | "tcp connect error"
+            | "dns error"
+    )
+}
+
+fn push_dedup_segment(segments: &mut Vec<String>, clean: String) {
+    let clean_lower = clean.to_ascii_lowercase();
+    if let Some(last) = segments.last_mut() {
+        let last_lower = last.to_ascii_lowercase();
+        if last_lower.contains(&clean_lower) {
+            return;
+        }
+        if clean_lower.contains(&last_lower) {
+            *last = clean;
+            return;
+        }
+    }
+    if segments.len() < MAX_HTTP_CAUSE_DEPTH {
+        segments.push(clean);
+    }
+}
+
+fn inspect_io_error(io_err: &io::Error, is_tls: &mut bool, io_kind: &mut Option<io::ErrorKind>) {
+    if io_err.kind() != io::ErrorKind::Other || io_kind.is_none() {
+        *io_kind = Some(io_err.kind());
+    }
+    if let Some(inner) = io_err.get_ref() {
+        if inner.is::<rustls::Error>() {
+            *is_tls = true;
+        }
+        if let Some(inner_io) = inner.downcast_ref::<io::Error>() {
+            inspect_io_error(inner_io, is_tls, io_kind);
+        }
+    }
+}
+
+fn classify_reqwest_error(e: reqwest::Error, target: &str, reading_body: bool) -> HostError {
+    let mut is_tls = false;
+    let mut io_kind = None;
+    let mut segments = Vec::new();
+    let mut cur = std::error::Error::source(&e);
+    while let Some(err) = cur {
+        let next = err.source();
+        if err.is::<rustls::Error>() {
+            is_tls = true;
+        }
+        if let Some(io_err) = err.downcast_ref::<io::Error>() {
+            inspect_io_error(io_err, &mut is_tls, &mut io_kind);
+        }
+        let clean = crate::mcp::errors::sanitize_text(&err.to_string(), MAX_HTTP_ERROR_BYTES);
+        if !clean.is_empty() && !(next.is_some() && is_generic_wrapper(&clean)) {
+            push_dedup_segment(&mut segments, clean);
+        }
+        cur = next;
+    }
+
+    let (code, stage) = if e.is_timeout() {
+        let stage = if reading_body {
+            "body"
+        } else if e.is_dns() {
+            "dns"
+        } else if is_tls {
+            "tls"
+        } else if e.is_connect() {
+            "connect"
+        } else {
+            "send"
+        };
+        ("ETIMEDOUT", stage)
+    } else if e.is_dns() {
+        ("EDNS", "dns")
+    } else if is_tls {
+        ("ETLS", "tls")
+    } else if let Some(kind) = io_kind {
+        match kind {
+            io::ErrorKind::ConnectionRefused => (
+                "ECONNREFUSED",
+                if reading_body { "body" } else { "connect" },
+            ),
+            io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof => (
+                "ECONNRESET",
+                if reading_body {
+                    "body"
+                } else if e.is_connect() {
+                    "connect"
+                } else {
+                    "send"
+                },
+            ),
+            io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::AddrNotAvailable => (
+                "ENETUNREACH",
+                if reading_body { "body" } else { "connect" },
+            ),
+            _ if e.is_connect() => ("ENETUNREACH", "connect"),
+            _ if e.is_redirect() => ("EREDIRECT", "redirect"),
+            _ if e.is_body() || e.is_decode() || reading_body => (
+                "EHTTP",
+                if reading_body { "body" } else { "send" },
+            ),
+            _ if e.is_builder() => ("EINVAL", "validate"),
+            _ => ("EHTTP", "send"),
+        }
+    } else if e.is_connect() {
+        ("ENETUNREACH", "connect")
+    } else if e.is_redirect() {
+        ("EREDIRECT", "redirect")
+    } else if e.is_body() || e.is_decode() || reading_body {
+        ("EHTTP", if reading_body { "body" } else { "send" })
+    } else if e.is_builder() {
+        ("EINVAL", "validate")
+    } else {
+        ("EHTTP", "send")
+    };
+
+    let detail = if !segments.is_empty() {
+        segments.join(": ")
+    } else if e.is_timeout() {
+        "timed out".to_owned()
+    } else {
+        e.without_url().to_string()
+    };
+    http_err(code, "http.request", stage, Some(target), &detail, None)
 }
 
 pub(crate) fn validate_command(

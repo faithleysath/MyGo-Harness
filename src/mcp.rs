@@ -3,7 +3,7 @@ mod client;
 mod config;
 mod content;
 pub(crate) mod diagnostics;
-mod errors;
+pub(crate) mod errors;
 pub(crate) mod oauth;
 mod stdio;
 pub use config::routes;

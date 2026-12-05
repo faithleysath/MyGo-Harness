@@ -82,7 +82,7 @@ impl ByteReader for HttpReader {
                 let Some(bytes) = self.stream.next().await else {
                     return Ok(None);
                 };
-                self.pending = bytes.map_err(io::Error::other)?;
+                self.pending = bytes?;
             }
             Ok(Some(self.pending.split_to(CHUNK.min(self.pending.len()))))
         })
@@ -130,7 +130,7 @@ pub(crate) enum Resource {
 struct Entry {
     resource: AsyncMutex<Resource>,
     closed: CancellationToken,
-    deadline: Option<(Instant, &'static str)>,
+    deadline: Option<(Instant, String)>,
     _permits: (OwnedSemaphorePermit, SemaphorePermit<'static>),
 }
 
@@ -175,7 +175,7 @@ impl Reservation<'_> {
     pub fn insert_with_deadline(
         self,
         resource: Resource,
-        deadline: Option<(Instant, &'static str)>,
+        deadline: Option<(Instant, String)>,
     ) -> u64 {
         let entry = Arc::new(Entry {
             resource: AsyncMutex::new(resource),
@@ -204,6 +204,7 @@ impl Streams {
                 .filter_map(|(&id, entry)| {
                     entry
                         .deadline
+                        .as_ref()
                         .filter(|(at, _)| now >= *at)
                         .map(|_| id)
                 })
@@ -284,11 +285,11 @@ impl Streams {
             return Ok(Reply::value(json!(id)));
         }
         let (stream_id, entry) = self.get(id)?;
-        if let Some((at, message)) = entry.deadline
-            && Instant::now() >= at
+        if let Some((at, message)) = &entry.deadline
+            && Instant::now() >= *at
         {
             self.close(stream_id);
-            return Err(message.into());
+            return Err(HostError::coded("ETIMEDOUT", message.clone()));
         }
         let operation = async {
             let mut resource = entry.resource.lock().await;
@@ -331,8 +332,8 @@ impl Streams {
             Ok(Reply::value(value))
         };
         let deadline = async {
-            match entry.deadline {
-                Some((at, _)) => tokio::time::sleep_until(at).await,
+            match &entry.deadline {
+                Some((at, _)) => tokio::time::sleep_until(*at).await,
                 None => std::future::pending().await,
             }
         };
@@ -340,7 +341,10 @@ impl Streams {
             biased;
             _ = deadline => {
                 self.close(stream_id);
-                Err(entry.deadline.unwrap().1.into())
+                Err(HostError::coded(
+                    "ETIMEDOUT",
+                    entry.deadline.as_ref().unwrap().1.clone(),
+                ))
             }
             _ = entry.closed.cancelled() => Err("stream closed".into()),
             result = operation => result,

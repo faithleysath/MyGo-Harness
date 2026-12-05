@@ -1144,17 +1144,19 @@ impl CapServer {
             return;
         }
         loop {
-            let next: Option<std::result::Result<Bytes, String>> = tokio::select! {
+            let next: Option<std::result::Result<Bytes, HostError>> = tokio::select! {
                 biased;
                 _ = call_cancel.cancelled() => return,
                 _ = async {
-                    match prep.stream_deadline {
-                        Some((at, _)) => tokio::time::sleep_until(at).await,
+                    match &prep.stream_deadline {
+                        Some((at, _)) => tokio::time::sleep_until(*at).await,
                         None => std::future::pending().await,
                     }
                 } => {
-                    let msg = prep.stream_deadline.map_or("timeout", |(_, m)| m);
-                    Self::send_err(&mut send, HostError::from(msg)).await;
+                    let msg = prep
+                        .stream_deadline
+                        .map_or_else(|| "timeout".to_owned(), |(_, m)| m);
+                    Self::send_err(&mut send, HostError::coded("ETIMEDOUT", msg)).await;
                     return;
                 }
                 chunk = prep.stream.next() => chunk,
@@ -1165,7 +1167,7 @@ impl CapServer {
             let bytes = match chunk_res {
                 Ok(b) => b,
                 Err(e) => {
-                    Self::send_err(&mut send, HostError::from(e)).await;
+                    Self::send_err(&mut send, e).await;
                     return;
                 }
             };
@@ -1347,10 +1349,14 @@ async fn execute_remote_simple_call(
         return Err("host data exceeds 8 MiB".into());
     }
     let http_deadline = match op {
-        "http.request" => cm_io::timeout(&args)?
-            .map(|d| (tokio::time::Instant::now() + d, "timeout: http.request")),
-        "mygo.request" => cm_io::timeout(&args)?
-            .map(|d| (tokio::time::Instant::now() + d, "timeout: mygo.request")),
+        "http.request" | "mygo.request" => cm_io::timeout(&args)
+            .map_err(|e| cm_io::http_validate_error(op, &e))?
+            .map(|d| {
+                (
+                    tokio::time::Instant::now() + d,
+                    cm_io::http_timeout_message(op, "send", &args),
+                )
+            }),
         _ => None,
     };
     let (_conn, peer_cancel, mut send, mut recv) =
@@ -1377,11 +1383,14 @@ async fn execute_remote_simple_call(
             format!("node {} disconnected during {op}", peer.name),
         )),
         _ = async {
-            match http_deadline {
-                Some((at, _)) => tokio::time::sleep_until(at).await,
+            match &http_deadline {
+                Some((at, _)) => tokio::time::sleep_until(*at).await,
                 None => std::future::pending().await,
             }
-        } => Err(HostError::from(http_deadline.map_or("timeout", |(_, m)| m))),
+        } => Err(HostError::coded(
+            "ETIMEDOUT",
+            http_deadline.map_or_else(|| "timeout".to_owned(), |(_, m)| m),
+        )),
         frame = read_cap_frame::<CapServerMsg>(
             guard.recv.as_mut().unwrap(),
             CAP_RESP_HEADER_MAX,
@@ -1695,15 +1704,14 @@ async fn execute_remote_http_stream(
 ) -> std::result::Result<Reply, HostError> {
     let stream_response = match args.get("stream") {
         None => false,
-        Some(v) => v.as_bool().ok_or("stream must be a boolean")?,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| cm_io::http_validate_error(op, "stream must be a boolean"))?,
     };
-    let duration = cm_io::timeout(args)?;
-    let timeout_label = if op == "http.request" {
-        "timeout: http.request"
-    } else {
-        "timeout: mygo.request"
-    };
-    let stream_deadline = duration.map(|d| (tokio::time::Instant::now() + d, timeout_label));
+    let duration = cm_io::timeout(args).map_err(|e| cm_io::http_validate_error(op, &e))?;
+    let deadline_at = duration.map(|d| tokio::time::Instant::now() + d);
+    let wait_deadline = deadline_at.map(|at| (at, cm_io::http_timeout_message(op, "send", args)));
+    let body_deadline = deadline_at.map(|at| (at, cm_io::http_timeout_message(op, "body", args)));
 
     let upload_id = args
         .as_object_mut()
@@ -1711,7 +1719,7 @@ async fn execute_remote_http_stream(
         .filter(|v| !v.is_null());
     let has_upload = upload_id.is_some();
     if has_upload && data.is_some() {
-        return Err(format!("{op} cannot pass both upload and body").into());
+        return Err(cm_io::http_validate_error(op, "cannot pass both upload and body"));
     }
     if data.as_ref().is_some_and(|b| b.len() > CAP_REQ_BODY_MAX) {
         return Err("host data exceeds 8 MiB".into());
@@ -1757,7 +1765,8 @@ async fn execute_remote_http_stream(
             peer,
             op,
             slot,
-            stream_deadline,
+            wait_deadline,
+            body_deadline,
             &peer_cancel,
             &mut guard,
             &budget,
@@ -1824,14 +1833,17 @@ async fn execute_remote_http_stream(
                 ));
             }
             _ = async {
-                match stream_deadline {
-                    Some((at, _)) => tokio::time::sleep_until(at).await,
+                match &wait_deadline {
+                    Some((at, _)) => tokio::time::sleep_until(*at).await,
                     None => std::future::pending().await,
                 }
             } => {
                 abort_upload.notify_one();
                 upload_task.abort();
-                break Err(HostError::from(stream_deadline.map_or("timeout", |(_, m)| m)));
+                break Err(HostError::coded(
+                    "ETIMEDOUT",
+                    wait_deadline.map_or_else(|| "timeout".to_owned(), |(_, m)| m),
+                ));
             }
             res = &mut upload_task, if !upload_done => {
                 upload_done = true;
@@ -1874,7 +1886,7 @@ async fn execute_remote_http_stream(
                     reclaimed_send,
                     recv,
                     slot,
-                    stream_deadline,
+                    body_deadline,
                     &budget,
                     op,
                     &peer.name,
@@ -1897,7 +1909,7 @@ fn decode_remote_http_reply(
     maybe_send: Option<SendStream>,
     mut recv: RecvStream,
     slot: Option<crate::codemode::StreamReservation<'_>>,
-    stream_deadline: Option<(tokio::time::Instant, &'static str)>,
+    stream_deadline: Option<(tokio::time::Instant, String)>,
     budget: &Arc<Semaphore>,
     op: &str,
     peer_name: &str,
@@ -1966,7 +1978,8 @@ async fn finish_remote_http_wait(
     peer: &PeerInfo,
     op: &str,
     slot: Option<crate::codemode::StreamReservation<'_>>,
-    stream_deadline: Option<(tokio::time::Instant, &'static str)>,
+    wait_deadline: Option<(tokio::time::Instant, String)>,
+    body_deadline: Option<(tokio::time::Instant, String)>,
     peer_cancel: &CancellationToken,
     guard: &mut CapStreamGuard,
     budget: &Arc<Semaphore>,
@@ -1980,11 +1993,14 @@ async fn finish_remote_http_wait(
             format!("node {} disconnected during {op}", peer.name),
         )),
         _ = async {
-            match stream_deadline {
-                Some((at, _)) => tokio::time::sleep_until(at).await,
+            match &wait_deadline {
+                Some((at, _)) => tokio::time::sleep_until(*at).await,
                 None => std::future::pending().await,
             }
-        } => Err(HostError::from(stream_deadline.map_or("timeout", |(_, m)| m))),
+        } => Err(HostError::coded(
+            "ETIMEDOUT",
+            wait_deadline.map_or_else(|| "timeout".to_owned(), |(_, m)| m),
+        )),
         frame = read_cap_frame::<CapServerMsg>(
             guard.recv.as_mut().unwrap(),
             CAP_RESP_HEADER_MAX,
@@ -1997,7 +2013,7 @@ async fn finish_remote_http_wait(
                 send,
                 recv,
                 slot,
-                stream_deadline,
+                body_deadline,
                 budget,
                 op,
                 &peer.name,
