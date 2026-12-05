@@ -14,7 +14,7 @@
 
 ### 1. 全局流与单会话统一通道
 
-- **全局流 `GET /events`（容量 256）**：连上先发 `ready`（`{}`），之后广播 `session.created` / `updated` / `status` / `deleted`、同步落库触发的 `catalog.updated` / `mcp.updated` 以及在线更新进度 `system.update` 供侧边栏和设置页刷新；掉队者收到 `resync`。
+- **全局流 `GET /events`（容量 256）**：连上先发 `ready`（`{}`），之后广播 `session.created` / `updated` / `status` / `deleted`、同步落库触发的 `catalog.updated` / `mcp.updated` / `cluster.updated` 以及在线更新进度 `system.update` 供侧边栏和设置页刷新；掉队者收到 `resync`。
 - **单会话流 `GET /sessions/{sid}/events`（容量 256，统一收进 `Hub`）**：每个活跃会话只维护**一条统一广播通道**和单调递增的会话内序号 `next_seq`（空闲且无草稿时由 `remove_idle_stream` 立刻回收槽位）：
   - **成品事件**：记账员只在事务 `COMMIT` 真正落盘之后，经 `Hub` 推入同一条通道（`item.saved`、`session.status`、`session.updated`、`session.reset`、`attempt.retry`），零订阅者直接短路连 JSON 都不拼；有订阅者时一次性把完整 `event: ...\ndata: ...\n\n` SSE 帧预编进共享 `Bytes`，几十个本地订阅者零拷贝直接吐给网络，不再逐连接重复组帧；
   - **临时草稿事件**：上游吐字经过 `DeltaBatcher`（满 **30 毫秒** 或 **256 字节**打包一次，内部复用缓冲免重复分配）同进这条通道发出 `item.started`、`item.delta`、`stream.clear`。内存里另留一份每字段封顶 **256 KiB** 的 `ActiveDraft` 影子草稿（按草稿版本号懒缓存已编码的 `stream.snapshot` 共享帧，避免并发连入时反复序列化）——刷新页面或半路点进来时，紧跟着 `ready` 就收到 **`stream.snapshot`** 立刻把半截话续上。
@@ -40,7 +40,7 @@
 
 ## HTTP API 全景、三条路由面与内置 OpenAPI 文档
 
-整套系统共暴露 **47 条路径、66 个操作**，完整 OpenAPI `3.1.0` 契约包含 **107 个 Schema**（含开放式多态 `ItemPayload`、9 阶段调用遥测、双端 NAT/传输路径、`RuntimeSnapshot`、`SessionDiagnostics`、`ListedAttachment` 与任务实时内存/I/O 快照）与 **19 组复用错误响应（`#/components/responses`）**（单行压缩 JSON 约 **123.6 KiB / 126,523 字节**），在编译期嵌进 [src/openapi.json](../src/openapi.json)。会话对象携带 `runner_node_id`、`active_head` 与 `branches`（`BranchHead[]`）；`/history`、`/context` 与 `/events` 统一通过 `X-History-View` 与 `?view=` 校验视图连续性（失配即返 `409 Conflict`）。
+整套系统共暴露 **59 条路径、78 个操作**，完整 OpenAPI `3.1.0` 契约包含 **143 个 Schema**（含开放式多态 `ItemPayload`、9 阶段调用遥测、双端 NAT/传输路径、后量子治理与 `NodeAcl`、`RuntimeSnapshot`、`SessionDiagnostics`、`ListedAttachment` 与任务实时内存/I/O 快照）与 **20 组复用错误响应（`#/components/responses`，含面向口令/ACL 拒访的 `Error403`）**（单行压缩 JSON 约 **149.0 KiB / 152,622 字节**），在编译期嵌进 [src/openapi.json](../src/openapi.json)。会话对象携带 `runner_node_id`、`active_head` 与 `branches`（`BranchHead[]`）；`/history`、`/context` 与 `/events` 统一通过 `X-History-View` 与 `?view=` 校验视图连续性（失配即返 `409 Conflict`）。
 
 | 模块 | 路由一览 | 核心职责 |
 | :--- | :--- | :--- |
@@ -51,7 +51,7 @@
 | **媒体附件**（4） | `GET/POST /attachments`，`GET/DELETE /attachments/{id}` | 分页查询附件元数据与引用状态（支持 `?unreferenced=true\|false`）、上传不超过 50 MiB 多模态原文件（按内容哈希物理去重，限流返 `429`）、跨节点 2 MiB 分块流式下载，以及手动删除不再被引用的附件 |
 | **调用与计费**（3） | `GET /calls`（支持 `?ids=...` 最多 200 条批量查与 `since`/`until` 筛选），`GET /calls/summary`，`GET /calls/{id}` | 查询每轮上游调用明细与汇总：含 9 阶段耗时分解、TTFB/TTFT、TPS、上/下行体积与网速、流式抖动（ITL）、Prompt Cache 节省额、白名单上游头、重试历史与 `cost_nano_usd` |
 | **MCP 与 OAuth**（10） | `GET/POST /mcp/servers`，`GET/PATCH/DELETE /mcp/servers/{id}`，`POST .../test`<br>`GET/DELETE .../oauth`，`POST .../oauth/login`，`POST .../oauth/callback` | 注册传输与 `shared` 开关、并发 4 体检探测、启动/手动/撤销 OAuth 2.1 |
-| **集群与同步**（7） | `GET /cluster`，`PATCH /cluster/self`，`POST /cluster/invite`，`POST /cluster/join`<br>`POST /cluster/leave`，`DELETE /cluster/peers/{node_id}`，`POST /cluster/sync` | 查集群（含本机/对端双端 NAT、`iroh` 路径与指标、HLC 偏移、节点负载与同步统计）、改节点名片、经 `mygo/join/1` 准入加入、原地轮换密钥退群、删同伴与触发同步 |
+| **集群与治理**（15） | `GET /cluster`，`PATCH /cluster/self`，`GET /cluster/identity`，`POST /cluster/init`<br>`POST /cluster/tickets`，`POST /cluster/grants`，`POST /cluster/join`，`POST /cluster/leave`<br>`PATCH /cluster/nodes/{node_id}/acl`，`DELETE /cluster/nodes/{node_id}`<br>`POST /cluster/admin/prepare`，`POST /cluster/root/{grant-admin,revoke-admin,override-node}`，`POST /cluster/sync` | 查集群/治理与双端 NAT/路径指标、改节点名片、导出公开身份串、创建后量子集群（返回一次性 24 词 Root 助记词）、口令签发一次性入群券或离线工牌、入群/退群恢复单机态、动态改权与硬吊销普通节点、准备新 Admin 副章、Root 助记词审批/吊销 Admin 与应急覆盖节点，以及手动触发同步（凡返回助记词、票据、工牌与副章请求的响应均强制附带 `Cache-Control: no-store`，口令或权限校验失败统一返 `403` 防误踢 WebUI 登录态） |
 | **本机更新设置**（2） | `GET/PUT /settings/release` | 读写本节点发布通道（`stable` / `prerelease`）与更新源（不上网同步） |
 | **系统、运行时与自更新**（6） | `GET /runtime`<br>`GET /system/info`，`GET /system/updates`，`GET /system/changelog`，`POST /system/update`，`POST /system/restart` | `GET /runtime` 只读暴露进程 RSS/FD、Tokio 调度、SQLite WAL/写批处理、全部并发池水位、活跃 MCP 与脱敏代理环境；`/system/*` 管理版本与自更新重启——两者均并入统一业务路由，与外部 API 及 `codemode` 沙箱严格同源 |
 
@@ -74,8 +74,8 @@
 ### 1. 构建、压缩与强 ETag 嵌入（`web/build.mjs` & `src/webui.rs`）
 
 执行 `bun run build` 先跑 `tsc --noEmit` 全量类型检查，随后输出三份静态资源编译期通过 `include_bytes!` 焊进二进制（`src/webui/` 为构建产物不纳入 Git）：
-- `bun` 打包 + 确定性 `gzip -9` → **`src/webui/app.js.gz`（约 81.7 KiB / 83,685 字节）**；
-- 状态机压缩 CSS + gzip → **`src/webui/app.css.gz`（约 12.0 KiB / 12,327 字节）**；
+- `bun` 打包 + 确定性 `gzip -9` → **`src/webui/app.js.gz`（约 93.1 KiB / 95,303 字节）**；
+- 状态机压缩 CSS + gzip → **`src/webui/app.css.gz`（约 12.1 KiB / 12,408 字节）**；
 - 内联无闪屏主题探测脚本 → **`src/webui/index.html`（1,034 字节）**。
 
 服务端在编译期用 `const fn fnv1a_64` 计算资源摘要并通过 `OnceLock` 缓存强 ETag（命中 `If-None-Match` 直接回 `304`），`.js` / `.css` 直接附带 `Content-Encoding: gzip` 输出。
@@ -103,11 +103,11 @@
 - **时间线（`Timeline.tsx`、`CallTelemetry.tsx`、`markdown.tsx`）**：每条已入上下文的用户消息与助手回复旁均可一键「从此处 Fork 为新会话」，并按 L1/L2/L3 渐进式披露观测信息——L1 仅克制展示时间戳、多节点 `@node` 与 `TTFT · TPS`，点击助手元信息片即展开 L2 9 阶段耗时条/流量速率/缓存省钱/重试/上游头，再深一层可看 L3 原始遥测 JSON；撤回消息自动折叠并给原消息画删除线；连续的推理、工具调用与后台任务事件会自动归并为可折叠过程组（执行中自动展开、正文输出时收起）；成对工具卡片语法高亮 `codemode` 脚本并展示返回媒体；自研零依赖 JSX Markdown 解析器（**无 `dangerouslySetInnerHTML`**，单趟线性扫描配对括号与 `new URL` 校验放行 `http/https/mailto`，屏蔽外链图片防跟踪像素）。
 - **输入栏与顶栏（`Composer.tsx`、`main.tsx`）**：
   - 按会话保存文本草稿与粘贴/拖拽附件；发送锁定快照并生成 `Idempotency-Key`（4xx 重置、5xx/网络报错保留防重投，且仅在发送期间没继续打字才清空框）；
-  - 多节点时右下角出现**执行节点选择器**（可指定在线节点跑下一轮）；
+  - 多节点时右下角出现**执行节点选择器**（自动过滤仅展示未吊销且具备 `exec.run` 权限的成员节点，屏蔽无运行权的 `Worker`/`Observer`）；
   - 运行中支持 **`Pause`**（软暂停） / **`Stop`**（硬暂停）、上方折叠任务栏默认每 2 秒仅拉取轻量任务摘要（`?include_output=false`），展开 `Inspect` 查看详情时按需请求 `?include_output=true` 展示实时终端尾部、QuickJS 堆内存/I/O 槽位与宿主机调用统计并支持 `Kill`；
   - 顶栏集成 `Chat` / `Trace` / `Context` 三视图（`Trace`/`Context` 同时显示记录时间与来源节点）、多分支 **`Branches` 管理浮层**（展开时按需拉取 `/diagnostics` 展示各分支相对当前分支的 `+ahead/-behind` 与分叉深度，直接支持切换、免切换 Fork 与删除非激活冲突分支）、右上角一键整会话 Fork 按钮、`@runner` 徽标、标题编辑与模型/推理档位/Anthropic 缓存 TTL（`5m`/`1h`）切换；底部遥测条保留用量跳转，点击右侧上下文占比环按需弹出**上下文诊断浮层**（类型占比条、跨协议/跨模型跳过推理、缓存失效与 `cache_diff` 归因警告及 Top-10 重条目）。
-- **设置弹窗（`Settings.tsx` + `web/src/settings/*`）**：轻量弹窗壳稳定监听 `Escape`，按页签拆分为 5 个独立模块——`ModelsTab`（供应商/模型管理、远端与 `models.dev` 导入、轻量结构校验的 `PricingEditor`，权威校验交由 `src/pricing.rs`）、`McpTab`（内聚 MCP 表单逻辑、全集群 `shared` 开关、全部 4 种 OAuth 状态译文与 `Promise.allSettled` 容错、弹窗登录与跨机手动粘贴 `Submit Callback`）、`ClusterTab`（节点名片、本机 NAT/HLC 偏移与 `iroh` 指标、对端直连/中继延迟徽章与展开后的双端 NAT/候选路径/同步状态、邀请码/加入/换群/退群与成员管理）、`UsageTab`（时间区间快选、缓存省钱与速率/流量汇总、逐条调用 L2/L3 9 阶段遥测展开）与 `GeneralTab`（本机更新通道/源设置、语言与明暗主题、`/docs`、登出，以及底部可展开的 `Runtime & Diagnostics` 进程/SQLite/并发池/活跃 MCP/脱敏代理面板）。
+- **设置弹窗（`Settings.tsx` + `web/src/settings/*`）**：轻量弹窗壳稳定监听 `Escape`，按页签拆分为 5 个独立模块——`ModelsTab`（供应商/模型管理、远端与 `models.dev` 导入、轻量结构校验的 `PricingEditor`，权威校验交由 `src/pricing.rs`）、`McpTab`（内聚 MCP 表单逻辑、全集群 `shared` 开关、全部 4 种 OAuth 状态译文与 `Promise.allSettled` 容错、弹窗登录与跨机手动粘贴 `Submit Callback`）、`ClusterTab`（单机建群与一次性 24 词 Root 助记词备份提示、节点公开身份导出、本机角色/ACL/Admin 锁盒/Worker 天花板徽章与双端 NAT/`iroh` 路径指标、Admin 口令签发一次性入群券或离线工牌、节点 ACL 在线升降权与硬吊销、退群恢复单机态，以及折叠收纳的 `Admins & Root Governance` 多管理员准备与 Root 审批/应急面板）、`UsageTab`（时间区间快选、缓存省钱与速率/流量汇总、逐条调用 L2/L3 9 阶段遥测展开）与 `GeneralTab`（本机更新通道/源设置、语言与明暗主题、`/docs`、登出，以及底部可展开的 `Runtime & Diagnostics` 进程/SQLite/并发池/活跃 MCP/脱敏代理面板）。
 
 ---
 
-**上一篇**：[06 · 外部工具扩展：MCP 协议、双传输与 OAuth 2.1](06-mcp-and-oauth.md) · **返回目录**：[总览](README.md) · **下一篇**：[08 · 私有集群：无冲突同步与 1-hop 直连协作](08-cluster-sync-and-execution.md)
+**上一篇**：[06 · 外部工具扩展：MCP 协议、双传输与 OAuth 2.1](06-mcp-and-oauth.md) · **返回目录**：[总览](README.md) · **下一篇**：[08 · 私有集群：后量子主权治理、无冲突同步与 1-hop 协作](08-cluster-sync-and-execution.md)

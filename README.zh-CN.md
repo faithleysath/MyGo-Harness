@@ -21,7 +21,7 @@
 
 ---
 
-**MyGo Harness** 是一个零外部运行时依赖（无需 Node、Python 或 Docker）的单二进制 Rust 常驻 Agent 框架，开箱自带内嵌 Preact WebUI、交互式 OpenAPI 文档（`/docs`）、单记账员 SQLite 账本、QuickJS `codemode` 代码车间与零配置 `iroh` QUIC 私有集群。用邀请码把 Mac、NAS、云端 VPS 连成一个群，在网页里一句话跨机器跑任务，关掉浏览器它仍在后台持续运转。
+**MyGo Harness** 是一个零外部运行时依赖（无需 Node、Python 或 Docker）的单二进制 Rust 常驻 Agent 框架，开箱自带内嵌 Preact WebUI、交互式 OpenAPI 文档（`/docs`）、单记账员 SQLite 账本、QuickJS `codemode` 代码车间与全栈后量子 `iroh` QUIC 私有集群。用 24 词 Root 助记词掌控主权、配独立口令的多 Admin 副章按角色发放一次性入群券或离线工牌，把 Mac、NAS、云端 VPS 乃至零数据泄露的临时 Worker 算力机安全连成一网，关掉浏览器它仍在后台持续运转。
 
 ### 快速上手
 
@@ -53,9 +53,9 @@ mygo daemon --foreground  # 前台运行，日志输出到 stderr
 
 ### 核心亮点
 
-- **单二进制与极致轻量**：纯 Rust（`1.100.0`，edition 2024）构建，内嵌约 65 KB gzip 的 Preact 前端与 Scalar OpenAPI 文档，底层采用只增 SQLite 账本、顺手拼车合批落盘与可分叉上下文 DAG。
+- **单二进制与极致轻量**：纯 Rust（`1.100.0`，edition 2024）构建，内嵌约 106 KB gzip 的 Preact 前端与 Scalar OpenAPI 文档，底层采用只增 SQLite 账本、顺手拼车合批落盘与可分叉上下文 DAG。
 - **极简 2-Tool `codemode` 车间**：外层只给模型 `codemode` 与 `codemode_wait` 两把工具；在 QuickJS（`rquickjs`）沙箱内自由编排跨节点 `fs`、`http`、`proc.exec`、`mcp` 与 `mygo.request`（含跨节点流式读写），只返回提炼结果，省下大量多轮 Token。
-- **零配置 P2P 私有集群**：节点凭邀请码经双栈 `iroh` QUIC（单机按需延迟绑定、默认 `UDP 26947`，`mygo/{cluster,exec,cap,join}/1`）直连组群，入群自动为后来者的重名节点、模型供应商与 MCP 添加后缀防歧义；支持动态公网域名（先查 `_mygo._udp.<domain>` SRV 再查 `A/AAAA`）、公网地址四层自愈与对等 1 跳同伴信令打洞/私有中继兜底（不依赖第三方中继亦可自给自足），基于半格律 CRDT 无冲突合流，无主从、无选民，天然实现控制面与执行面分离。
+- **后量子私有 P2P 集群与细粒度 ACL**：默认单机态零端口监听，建群或入群后按需双栈绑定 `UDP 26947` 并以 `aws-lc-rs` 统一启用 TLS 1.3 后量子混合密钥交换（`X25519MLKEM768`）；采用 24 词 BIP-39 助记词派生的 `SLH-DSA-SHA2-128s` Root 主印（永不落盘）+ 任意数量独立口令锁盒（`Argon2id + ChaCha20-Poly1305`）的 `ML-DSA-65` Admin 副章 + 纯后量子节点身份（`nod_...`），支持一次性入群券、离线工牌、只增签名治理日志（`gov_events`）硬吊销与原语级 ACL 档位（`Admin` / `Member` / `Worker` / `Observer` 叠加本机 `--cap-deny` / `--worker-mode` 硬上限）——受限 `Worker` 仅提供远端 `fs`/`proc`/`http`/`mcp` 能力，不同步会话与 API 密钥、禁止反打且掉线不阻塞主节点；并保留动态域名 SRV/`A`/`AAAA`、公网地址自愈、1 跳同伴信令打洞/私有中继与半格律 CRDT 无冲突合流。
 - **三大主流协议与可视化定价**：原生支持 **OpenAI Responses**（启用 `strict: true` 严格工具 schema）、**OpenAI Chat Completions** 与 **Anthropic Messages**（支持 `5m`/`1h` 提示词缓存 TTL、三断点滑动缓存与 `cache_write_1h` 独立计费）；在线对接 [`models.dev`](https://models.dev/) 供应商预设与定价、一键拉取远端模型列表、可视化价格表编辑与整数纳美元精确计费。
 - **完整 MCP 与 OAuth 2.1**：支持 `stdio`（带 Unix 崩溃生命线 / Windows `JobObject` 进程树托管）与 `streamable-http` 双传输及 OAuth 2.1，支持节点私有或全群共享。
 - **三平台统一 CLI**：macOS、Linux、Windows 提供一致的 `exec`、`webui`、`daemon`、`install`、`uninstall`、`service`、`update` 体验（Linux/macOS 支持 `--system`，三平台统一支持 `--channel stable|prerelease`、`--source`）；macOS 额外提供最小 `MyGo Harness.app` 封装、本机自签防升级掉权与 CLI/WebUI 一键权限向导（`mygo permissions`）。

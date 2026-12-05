@@ -1,11 +1,11 @@
 # How MyGo Harness Works
 
-MyGo Harness 是一个用 Rust（`1.100.0`，edition 2024）编写的极简常驻 Agent 运行框架。单机开机即自成 1 节点私有集群（按需绑定 `iroh` QUIC），连上同伴后基于半格律 CRDT 与上下文 DAG 无冲突同步数据，并支持跨节点能力调度与控制/执行面分离。
+MyGo Harness 是一个用 Rust（`1.100.0`，edition 2024）编写的极简常驻 Agent 运行框架。开机默认处于单机态（零 UDP 监听），建群或凭入群券/离线工牌入群后按需绑定全栈后量子 `iroh` QUIC（`X25519MLKEM768` + `ML-DSA-65` + `SLH-DSA-SHA2-128s`），在签名治理日志与细粒度 ACL 的约束下基于半格律 CRDT 与上下文 DAG 无冲突同步数据，并支持跨节点能力调度与控制/执行面分离。
 
 剥到骨子里，整套架构只靠三根柱子撑住全部复杂度：
 
 1. **可停可续、可分叉的 DAG 两本账循环**：流水账 `items` 只增不删，排好序的历史写成上下文 DAG `context_nodes` 并按当前分支头 `active_head` 投影到 `active_context`；配合门外信箱 `pending_inputs`、只增结账集 `turn_settled`（推导出 `needs_model`），以及分享稳态 `status` 与本机叠加态 `local_status` 的拆分，把软硬暂停、重试、退出与分支切换统一起来。
-2. **单网络线配独占记账员 + 私人集群**：整个进程一条单线程 Tokio 事件循环接网，一条独占 `sqlite` 线程握着 `mygo.sqlite3`，绝不跨网络 I/O 持锁，靠“顺手拼车”与“不可变快照切片”扛住高并发；组网后全群对等，拆成互不打架的 CRDT 数据同步与“1-hop 直连白板占有 + 门口探测互斥”两条协奏轨道。
+2. **单网络线配独占记账员 + 后量子主权私有集群**：整个进程一条单线程 Tokio 事件循环接网，一条独占 `sqlite` 线程握着 `mygo.sqlite3`，绝不跨网络 I/O 持锁，靠“顺手拼车”与“不可变快照切片”扛住高并发；组网后由 24 词 Root 主印、多独立 Admin 副章与只增签名治理日志 `gov_events` 管住成员资格与四平面 ACL，数据走按权限裁剪的半格律 CRDT，会话执行走面向 `exec.run` 节点的“1-hop 直连白板占有 + 门口探测互斥”。
 3. **最小完备原语的云化 `codemode` 沙箱**：模型手头只有 `codemode` 与原地等信的 `codemode_wait` 两把外层工具；会话事件与任务管控收归沙箱内的 `session` 与 `task` 命名空间，所有对文件、命令、HTTP、MCP 和节点自身 API 的操作全部收进 `cluster.node(target)`，跑在受监管的 QuickJS 工人线程池里并按需经 `mygo/cap/1` 跨节点执行。
 
 ---
@@ -32,8 +32,8 @@ flowchart TB
         Agent -->|"流式 SSE（Responses / Chat / Messages）"| Upstream["上游大模型（OpenAI Responses / Chat Completions / Anthropic Messages）"]
     end
 
-    ApiLayer <-->|"集群控制 / 远端执行与 SSE 中继"| Cluster["iroh QUIC 私有集群（按需绑定：mygo/cluster/1 同步、mygo/cap/1 能力转发、mygo/exec/1 1-hop 占有白板、门口探测与 SSE 中继、mygo/join/1 入群准入）"]
-    Cluster <-->|"NotifyDirty / CatalogSync 变更驱动 & SessionSync 原始体直传 / 2 MiB 分块"| Sqlite
+    ApiLayer <-->|"集群控制 / 远端执行与 SSE 中继"| Cluster["后量子 iroh QUIC 集群（按需绑定，aws-lc-rs X25519MLKEM768 + ML-DSA-65 握手：mygo/cluster/1 治理与数据同步、mygo/cap/1 能力转发、mygo/exec/1 1-hop 占有白板/探测/中继、mygo/join/1 入群准入）"]
+    Cluster <-->|"GovSync / NotifyDirty / 按 ACL 裁剪的 CatalogSync & SessionSync（2 MiB 分块）"| Sqlite
 
     Agent -->|"2 个工具（codemode / codemode_wait）"| Pool["JS 工人线程池（默认 min(核数, 4)）"]
 
@@ -62,9 +62,9 @@ flowchart TB
 | 第 4 篇 | [Codemode 上篇：最小完备原语、独立车间与宿主能力](04-codemode-sandbox.md) | 怎么让模型写 JS 安全干重活，既不冻住主线程也不留孤儿进程 | JS 工人池与 QuickJS 隔离、`cluster`/`session`/`task` 冻结命名空间、Web 标准全局（`TextEncoder`/`TextDecoder`、`URL`/`URLSearchParams`、`atob`/`btoa`）、跨节点流句柄与背压、`fs`（字节切片与 `realpath`）/`http`（可选重定向）/`proc.exec`（进程笼、Unix POSIX 管道崩溃生命线、非交互环境净化与 1 MiB 首尾保留）、`node.mygo.request`、256 KiB 文本 / 52 MiB 媒体双预算与 `savepoint` 落盘 |
 | 第 5 篇 | [Codemode 下篇：前后台分流、原地等信、实时透视与租期恢复](05-codemode-lifecycle.md) | 脚本跑久了怎么办、没跑完怎么不轮询等信、怎么查进度和防死循环 | 两把外层工具与沙箱内 `task.*`、前后台双轨配额与前台应急预留、90 秒后台欠条、`codemode_event` 与 `wake`、门外双信箱分叉、`codemode_wait` 唤醒弦与 `trigger_code` 探针、`LiveState` 指纹去重、2 小时租期与 `invalidated_warnings`、3 秒等遗言 |
 | 第 6 篇 | [外部工具扩展：MCP 协议、双传输与 OAuth 2.1](06-mcp-and-oauth.md) | 脚本怎么连外部工具，怎么防泄密、防 SSRF、并发和跨节点刷新不丢令牌 | 按会话懒连接池、标准 `initialize` 握手与按通知能力缓存、Stdio 两槽预占、`BinaryData` 打包、结构化错误脱敏与未知结果语义、诊断体检、OAuth 2.1 全链路（含受 SSRF 保护的 RFC 7009 撤销）、`EpochLwwAction` 纪元时间戳、`shared` 开关与跨节点刷新协调 |
-| 第 7 篇 | [实时流、HTTP API、内置文档与 WebUI](07-realtime-api-and-webui.md) | 打字机实时流怎么不错不漏、前端怎么同步状态、接口怎么暴露 | 统一 `Hub` 单通道预组帧 SSE（共享 `Bytes`、容量 256）与取消安全 `lag_recovery`、`ALPN mygo/exec/1` 按会话共享跨节点中继、47 路径 / 66 操作接口全景（含 `GET /calls?ids=...` 批量查与 `GET/DELETE /attachments`）、三条路由面、Scalar 文档、编译期 ETag 内嵌 Preact WebUI（`appStore.ts` + 拆分页签 + 引用计数媒体缓存） |
-| 第 8 篇 | [私有集群：无冲突同步与 1-hop 直连协作](08-cluster-sync-and-execution.md) | 多台设备组群后，数据怎么自动合流不打架，直连网内怎么防撞车、断网孤岛又如何自由运行 | 单机按需绑定 QUIC、`mygo/join/1` 入群与握手 `wire_version` 防呆、`leave` 退群与全群撤权（`cluster_peer_states`）、PEX 单事务采样与地址变更监听、半格律 CRDT（HLC LWW + 因果向量 + `CatalogSync` 变更驱动与有界热集 `sync_hot_sessions` + 原始体直传与 2 MiB 分块）、三档 24 张表、直接 Fork 与分支剪除、1-hop 直连白板占有、并发 `CheckOccupancy` 门口探测 |
-| 第 9 篇 | [部署运维与瘦身发布](09-deployment-testing-and-tooling.md) | 怎么跨平台安装、终端直跑、自更新、托管服务与自动发版 | 启动握手管道、Token 保密、`mygo exec` 薄 CLI 客户端、三平台 CLI 与 `mygo update`（`BLAKE3SUMS`）、Windows 一体化托盘启动器、`install.sh`、GitHub Actions 多平台原生压缩包发布（`.tar.gz`/`.zip`/`.dmg`）与按需压测 |
+| 第 7 篇 | [实时流、HTTP API、内置文档与 WebUI](07-realtime-api-and-webui.md) | 打字机实时流怎么不错不漏、前端怎么同步状态、接口怎么暴露 | 统一 `Hub` 单通道预组帧 SSE（共享 `Bytes`、容量 256）与取消安全 `lag_recovery`、`ALPN mygo/exec/1` 按会话共享跨节点中继、59 路径 / 78 操作接口全景（含完整 `/cluster/*` 治理接口、`GET /calls?ids=...` 与 `GET/DELETE /attachments`）、三条路由面、Scalar 文档、编译期 ETag 内嵌 Preact WebUI（`appStore.ts` + 集群治理页 + 引用计数媒体缓存） |
+| 第 8 篇 | [私有集群：后量子主权治理、无冲突同步与 1-hop 协作](08-cluster-sync-and-execution.md) | 谁有资格拉人踢人、怎么安全接入零数据泄露的 Worker 算力机、多机数据怎么自动合流与防撞车 | 双层后量子主权（24 词 `SLH-DSA` Root + 多独立 `Argon2id` 锁盒 `ML-DSA-65` Admin 副章）、纯后量子 `nod_...` 身份、`wire v5` 握手与一次性入群券/离线工牌、只增签名治理日志 `gov_events` 与两阶段重放、四平面原语级 ACL + 本地天花板、按权限裁剪的半格律 CRDT（29 张表）、1-hop 直连白板占有与面向 `exec.run` 节点的 `CheckOccupancy` 探测 |
+| 第 9 篇 | [部署运维与瘦身发布](09-deployment-testing-and-tooling.md) | 怎么跨平台安装、终端直跑、自更新、托管服务与自动发版 | 启动握手管道、Token 保密、`--cap-deny`/`--worker-mode` 本地天花板、`mygo exec` 薄 CLI 客户端、三平台 CLI 与 `mygo update`（`BLAKE3SUMS`）、Windows 托盘启动器、统一 `aws-lc-rs` 后量子 TLS 与多平台原生压缩包发布（`.tar.gz`/`.zip`/`.dmg`） |
 
 ---
 
@@ -81,7 +81,9 @@ flowchart TB
 | **半格律合并（HLC LWW + 因果向量）** | 所有跨节点同步合并满足交换律、结合律与幂等律——目录按 HLC 时间戳 `*_ts` 取新并借持久化 `catalog_rev` 游标增量拉取，正文与账单按 `(origin_node_id, origin_seq)` 因果向量补齐 | [第 8 篇](08-cluster-sync-and-execution.md) |
 | **变更驱动热同步与单调墓碑** | 会话列表全群同步，正文仅靠 `CatalogSync` 变更驱动同步内部有界热集（`sync_hot_sessions`，上限 64）与在看 SSE 会话，冷会话访问时一次性按需拉齐；删除写下只增不减的 `0 -> 1` `deleted` 墓碑防复活 | [第 8 篇](08-cluster-sync-and-execution.md) |
 | **控制面 / 执行面** | 集群里任意节点都可接 HTTP 控制与中继 SSE（控制面），真正跑大模型与后台脚本的节点通过 `mygo/exec/1` 独立承接（执行面） | [第 8 篇](08-cluster-sync-and-execution.md) |
-| **1-hop 直连占有与门口探测** | 全群节点完全对等：直连同伴间用 `PresenceSync` 交换占有白板，开跑/删会话向在线同伴并发 1-hop `CheckOccupancy` 验冲突与拉齐进度，配 10 秒短声明决胜；完全断网的孤岛直接开跑，重连后靠 DAG 自动保留双分支 | [第 8 篇](08-cluster-sync-and-execution.md) |
+| **双层后量子主权与 `gov_events`** | 24 词助记词派生的 `SLH-DSA` Root 主印只管授/撤 Admin 与终极兜底（永不落盘），每台 Admin 各自在本地用口令锁着独立的 `ML-DSA-65` 副章；一切入群、改权、吊销都写成带签名的 `gov_events` 全群同步并确定性两阶段重放 | [第 8 篇](08-cluster-sync-and-execution.md) |
+| **四平面 ACL 与本地天花板** | 节点分 `Admin` / `Member` / `Worker` / `Observer` 等权限档位，分别门控数据同步、会话执行、远端原语调用与同伴中继，并与目标机启动参数 `--cap-deny`/`--worker-mode` 取交集，让临时 `Worker` 零数据泄露、禁反打 | [第 8 篇](08-cluster-sync-and-execution.md) |
+| **1-hop 直连占有与门口探测** | 仅在具备 `exec.run` 权限的成员节点间靠 `PresenceSync` 交换占有白板、开跑/删会话并发 1-hop `CheckOccupancy` 验冲突与拉齐进度，离线 `Worker` 绝不阻塞主节点；完全断网的孤岛直接开跑，重连后靠 DAG 自动保留双分支 | [第 8 篇](08-cluster-sync-and-execution.md) |
 | **价格快照与 `cost_nano_usd`** | 开跑时把当前生效的时段阶梯价冻在 `llm_calls` 里，收尾用纯整数按十亿分之一美元精确结算 | [第 3 篇](03-catalog-media-and-billing.md) |
 | **受管命令（进程笼）** | `proc.exec` 和 MCP `stdio` 把子进程关进 Unix 进程组或 Windows `JobObject`，退出/超时时连根清场 | [第 4 篇](04-codemode-sandbox.md) |
 | **后台欠条与 `codemode_event`** | 超过 90 秒或显式后台运行的脚本先交回带 `codemode_call_item_id` 戳的收据，后续消息/提醒/完工信另起事件进队 | [第 5 篇](05-codemode-lifecycle.md) |
