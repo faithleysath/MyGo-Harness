@@ -55,7 +55,7 @@ mygo daemon --foreground  # 前台运行，日志输出到 stderr
 
 - **单二进制与极致轻量**：纯 Rust（`1.100.0`，edition 2024）构建，内嵌约 65 KB gzip 的 Preact 前端与 Scalar OpenAPI 文档，底层采用只增 SQLite 账本、顺手拼车合批落盘与可分叉上下文 DAG。
 - **极简 2-Tool `codemode` 车间**：外层只给模型 `codemode` 与 `codemode_wait` 两把工具；在 QuickJS（`rquickjs`）沙箱内自由编排跨节点 `fs`、`http`、`proc.exec`、`mcp` 与 `mygo.request`（含跨节点流式读写），只返回提炼结果，省下大量多轮 Token。
-- **零配置 P2P 私有集群**：节点凭邀请码经 `iroh` QUIC（`mygo/{cluster,exec,cap,join}/1`）直连组群，基于半格律 CRDT 无冲突合流，无主从、无选民，天然实现控制面与执行面分离。
+- **零配置 P2P 私有集群**：节点凭邀请码经 `iroh` QUIC（`mygo/{cluster,exec,cap,join}/1`）直连组群，入群时自动为后来者的重名节点、模型供应商与 MCP 添加后缀防歧义，基于半格律 CRDT 无冲突合流，无主从、无选民，天然实现控制面与执行面分离。
 - **三大主流协议与可视化定价**：原生支持 **OpenAI Responses**（启用 `strict: true` 严格工具 schema）、**OpenAI Chat Completions** 与 **Anthropic Messages**（支持 `5m`/`1h` 提示词缓存 TTL、三断点滑动缓存与 `cache_write_1h` 独立计费）；在线对接 [`models.dev`](https://models.dev/) 供应商预设与定价、一键拉取远端模型列表、可视化价格表编辑与整数纳美元精确计费。
 - **完整 MCP 与 OAuth 2.1**：支持 `stdio`（带 Unix 崩溃生命线 / Windows `JobObject` 进程树托管）与 `streamable-http` 双传输及 OAuth 2.1，支持节点私有或全群共享。
 - **三平台统一 CLI**：macOS、Linux、Windows 提供一致的 `exec`、`webui`、`daemon`、`install`、`uninstall`、`service`、`update` 体验（Linux/macOS 支持 `--system`，三平台统一支持 `--channel stable|prerelease`、`--source`）；macOS 额外提供最小 `MyGo Harness.app` 封装、本机自签防升级掉权与 CLI/WebUI 一键权限向导（`mygo permissions`）。

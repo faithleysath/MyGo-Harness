@@ -117,13 +117,36 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
     setNotice("");
     setBusyJoin(true);
     try {
-      const res = await apiFetch<{ joined: boolean; peer: { name: string; node_id: string } }>("/cluster/join", {
+      const res = await apiFetch<{
+        joined: boolean;
+        peer: { name: string; node_id: string };
+        renamed?: {
+          node: { from: string; to: string } | null;
+          providers: Array<{ id: string; from: string; to: string }>;
+          mcp_servers: Array<{ id: string; from: string; to: string }>;
+        };
+      }>("/cluster/join", {
         method: "POST",
         body: force ? { invite: inv, force: true } : { invite: inv },
       });
       setJoinInvite("");
       setPendingForceInvite("");
-      setNotice(`${t("Joined cluster via")} ${res.peer.name || res.peer.node_id}`);
+      const renamedParts: string[] = [];
+      if (res.renamed?.node) {
+        renamedParts.push(`${t("Node")} ${res.renamed.node.from} → ${res.renamed.node.to}`);
+      }
+      for (const p of res.renamed?.providers ?? []) {
+        renamedParts.push(`${t("Provider")} ${p.from} → ${p.to}`);
+      }
+      for (const m of res.renamed?.mcp_servers ?? []) {
+        renamedParts.push(`${t("MCP")} ${m.from} → ${m.to}`);
+      }
+      const baseNotice = `${t("Joined cluster via")} ${res.peer.name || res.peer.node_id}`;
+      setNotice(
+        renamedParts.length > 0
+          ? `${baseNotice} · ${t("Auto-renamed due to name conflicts:")} ${renamedParts.join(", ")}`
+          : baseNotice,
+      );
       await load();
       onClusterChanged();
     } catch (ex) {

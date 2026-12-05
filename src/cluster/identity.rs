@@ -1,4 +1,8 @@
-use std::{collections::HashSet, fs, net::SocketAddr};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    net::SocketAddr,
+};
 
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
@@ -11,6 +15,49 @@ const INVITE_PREFIX: &str = "mygo-cluster-v1:";
 pub const MAX_CLUSTER_PEERS: usize = 256;
 pub const MAX_PEX_PEERS: usize = 64;
 const MAX_ADDRS_PER_PEER: usize = 16;
+const MAX_ENTITY_NAME_BYTES: usize = 128;
+const MAX_NODE_TAG_BYTES: usize = 48;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct NamedEntry {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct OccupiedNames {
+    #[serde(default)]
+    pub nodes: Vec<String>,
+    #[serde(default)]
+    pub providers: Vec<NamedEntry>,
+    #[serde(default)]
+    pub mcp_servers: Vec<NamedEntry>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NameRename {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct EntryRename {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct JoinRenames {
+    pub node: Option<NameRename>,
+    pub providers: Vec<EntryRename>,
+    pub mcp_servers: Vec<EntryRename>,
+}
+
+pub struct JoinOutcome {
+    pub peer: PeerInfo,
+    pub renamed: JoinRenames,
+}
 
 #[derive(Clone)]
 pub struct LocalNode {
@@ -319,15 +366,249 @@ pub fn decode_invite(invite: &str) -> Result<([u8; 32], PeerInfo)> {
     Ok((secret, payload.node))
 }
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].trim_end()
+}
+
+fn format_suffixed_name(base: &str, suffix: &str, max_bytes: usize) -> String {
+    let budget = max_bytes.saturating_sub(suffix.len());
+    let prefix = truncate_utf8_bytes(base, budget);
+    if prefix.is_empty() {
+        suffix.trim_start().to_owned()
+    } else {
+        format!("{prefix}{suffix}")
+    }
+}
+
+fn unique_node_name(base: &str, occupied: &HashSet<&str>) -> String {
+    let mut n = 2usize;
+    loop {
+        let suffix = format!("-{n}");
+        let candidate = format_suffixed_name(base, &suffix, MAX_ENTITY_NAME_BYTES);
+        if !occupied.contains(candidate.as_str()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn unique_scoped_name(base: &str, node_name: &str, taken: &HashSet<String>) -> String {
+    let tag = truncate_utf8_bytes(node_name, MAX_NODE_TAG_BYTES);
+    let first_suffix = format!(" ({tag})");
+    let first = format_suffixed_name(base, &first_suffix, MAX_ENTITY_NAME_BYTES);
+    if !taken.contains(&first) {
+        return first;
+    }
+    let mut n = 2usize;
+    loop {
+        let suffix = format!(" ({tag})-{n}");
+        let candidate = format_suffixed_name(base, &suffix, MAX_ENTITY_NAME_BYTES);
+        if !taken.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+pub fn collect_occupied_names(conn: &Connection, exclude_node_id: &str) -> Result<OccupiedNames> {
+    let local = load_local_node(conn)?;
+    let mut nodes = vec![local.name];
+    {
+        let mut stmt = conn.prepare_cached("SELECT name FROM cluster_peers WHERE node_id != ?1")?;
+        let rows = stmt.query_map([exclude_node_id], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            nodes.push(row?);
+        }
+    }
+    let mut providers = Vec::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, name FROM llm_providers WHERE archived_at IS NULL ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(NamedEntry {
+                id: r.get(0)?,
+                name: r.get(1)?,
+            })
+        })?;
+        for row in rows {
+            providers.push(row?);
+        }
+    }
+    let mut mcp_servers = Vec::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, name FROM mcp_servers WHERE shared = 1 AND deleted = 0 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(NamedEntry {
+                id: r.get(0)?,
+                name: r.get(1)?,
+            })
+        })?;
+        for row in rows {
+            mcp_servers.push(row?);
+        }
+    }
+    Ok(OccupiedNames {
+        nodes,
+        providers,
+        mcp_servers,
+    })
+}
+
+fn resolve_join_collisions(
+    tx: &mut DbTx<'_>,
+    local: &mut LocalNode,
+    occupied: &OccupiedNames,
+) -> Result<JoinRenames> {
+    let mut renamed = JoinRenames::default();
+
+    // 1. Disambiguate newcomer node name first so catalog/MCP suffixes carry the final node name.
+    let occupied_nodes: HashSet<&str> = occupied.nodes.iter().map(String::as_str).collect();
+    if occupied_nodes.contains(local.name.as_str()) {
+        let new_name = unique_node_name(&local.name, &occupied_nodes);
+        let next_meta_seq = local.meta_seq + 1;
+        tx.conn.execute(
+            "UPDATE local_node SET name=?1, meta_seq=?2 WHERE id=1",
+            params![new_name, next_meta_seq],
+        )?;
+        renamed.node = Some(NameRename {
+            from: local.name.clone(),
+            to: new_name.clone(),
+        });
+        local.name = new_name;
+        local.meta_seq = next_meta_seq;
+    }
+
+    // 2. Disambiguate active LLM providers whose name collides with a different remote provider ID.
+    let local_providers: Vec<(String, String)> = {
+        let mut stmt = tx.conn.prepare_cached(
+            "SELECT id, name FROM llm_providers WHERE archived_at IS NULL ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+    if !local_providers.is_empty() && !occupied.providers.is_empty() {
+        let mut remote_by_name: HashMap<&str, HashSet<&str>> = HashMap::new();
+        let mut taken: HashSet<String> = HashSet::new();
+        for entry in &occupied.providers {
+            remote_by_name
+                .entry(entry.name.as_str())
+                .or_default()
+                .insert(entry.id.as_str());
+            taken.insert(entry.name.clone());
+        }
+        for (_, name) in &local_providers {
+            taken.insert(name.clone());
+        }
+        for (id, name) in local_providers {
+            let collides = remote_by_name
+                .get(name.as_str())
+                .is_some_and(|ids| ids.iter().any(|rid| *rid != id.as_str()));
+            if !collides {
+                continue;
+            }
+            let new_name = unique_scoped_name(&name, &local.name, &taken);
+            taken.insert(new_name.clone());
+            let ts = tx.tick_hlc()?;
+            let rev = crate::cluster::ledger::next_catalog_rev(tx.conn)?;
+            tx.conn.execute(
+                "UPDATE llm_providers SET name=?2, name_ts=?3, sync_rev=?4 WHERE id=?1",
+                params![id, new_name, ts, rev],
+            )?;
+            tx.stage_catalog();
+            renamed.providers.push(EntryRename {
+                id,
+                from: name,
+                to: new_name,
+            });
+        }
+    }
+
+    // 3. Disambiguate non-deleted MCP servers (both shared and local-only) against incoming shared MCPs.
+    let local_mcps: Vec<(String, String, bool)> = {
+        let mut stmt = tx
+            .conn
+            .prepare_cached("SELECT id, name, shared FROM mcp_servers WHERE deleted = 0 ORDER BY id")?;
+        let rows = stmt.query_map([], |r| {
+            let shared: i64 = r.get(2)?;
+            Ok((r.get(0)?, r.get(1)?, shared != 0))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+    if !local_mcps.is_empty() && !occupied.mcp_servers.is_empty() {
+        let mut remote_by_name: HashMap<&str, HashSet<&str>> = HashMap::new();
+        let mut taken: HashSet<String> = HashSet::new();
+        for entry in &occupied.mcp_servers {
+            remote_by_name
+                .entry(entry.name.as_str())
+                .or_default()
+                .insert(entry.id.as_str());
+            taken.insert(entry.name.clone());
+        }
+        for (_, name, _) in &local_mcps {
+            taken.insert(name.clone());
+        }
+        for (id, name, shared) in local_mcps {
+            let collides = remote_by_name
+                .get(name.as_str())
+                .is_some_and(|ids| ids.iter().any(|rid| *rid != id.as_str()));
+            if !collides {
+                continue;
+            }
+            let new_name = unique_scoped_name(&name, &local.name, &taken);
+            taken.insert(new_name.clone());
+            let ts = tx.tick_hlc()?;
+            if shared {
+                let rev = crate::cluster::ledger::next_catalog_rev(tx.conn)?;
+                tx.conn.execute(
+                    "UPDATE mcp_servers SET name=?2, name_ts=?3, revision=revision+1, sync_rev=?4 WHERE id=?1",
+                    params![id, new_name, ts, rev],
+                )?;
+                tx.stage_catalog();
+            } else {
+                tx.conn.execute(
+                    "UPDATE mcp_servers SET name=?2, name_ts=?3, revision=revision+1 WHERE id=?1",
+                    params![id, new_name, ts],
+                )?;
+            }
+            renamed.mcp_servers.push(EntryRename {
+                id,
+                from: name,
+                to: new_name,
+            });
+        }
+    }
+
+    Ok(renamed)
+}
+
 pub fn apply_join(
     tx: &mut DbTx<'_>,
     new_secret: [u8; 32],
     peer: PeerInfo,
+    occupied: &OccupiedNames,
     force: bool,
-) -> Result<(bool, i64, [u8; 32], PeerInfo)> {
-    let local = load_local_node(tx.conn)?;
+) -> Result<(bool, i64, [u8; 32], JoinOutcome)> {
+    let mut local = load_local_node(tx.conn)?;
     let secret_changed = local.cluster_secret != new_secret;
-    let next_gen = if secret_changed {
+    let (next_gen, renamed) = if secret_changed {
         let has_peers: bool = tx.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM cluster_peers)",
             [],
@@ -347,17 +628,18 @@ pub fn apply_join(
         tx.conn.execute("DELETE FROM cluster_peer_states", [])?;
         tx.conn.execute("DELETE FROM peer_catalog_cursors", [])?;
         crate::mcp::oauth::clear_all_pending_refreshes(tx.conn)?;
+        let renamed = resolve_join_collisions(tx, &mut local, occupied)?;
         tx.stage_peers_changed();
-        next_gen
+        (next_gen, renamed)
     } else {
-        local.membership_gen
+        (local.membership_gen, JoinRenames::default())
     };
     if is_peer_revoked(tx.conn, &peer.node_id)? {
         admit_peer_state(tx, &peer.node_id)?;
     }
     let now = chrono::Utc::now().timestamp_millis();
     upsert_peer(tx, &local.node_id, &peer, now, true)?;
-    Ok((secret_changed, next_gen, new_secret, peer))
+    Ok((secret_changed, next_gen, new_secret, JoinOutcome { peer, renamed }))
 }
 
 pub fn apply_leave(tx: &mut DbTx<'_>) -> Result<(i64, [u8; 32], LocalNode)> {

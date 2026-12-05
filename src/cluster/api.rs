@@ -216,16 +216,17 @@ struct JoinBody {
 }
 
 async fn join(State(app): State<App>, Json(body): Json<JoinBody>) -> Result<Json<Value>> {
-    let peer = app.cluster.join_cluster(body.invite, body.force).await?;
+    let outcome = app.cluster.join_cluster(body.invite, body.force).await?;
     Ok(Json(json!({
         "joined": true,
         "peer": {
-            "node_id": peer.node_id,
-            "name": peer.name,
-            "description": peer.description,
-            "os": peer.os,
-            "arch": peer.arch,
-        }
+            "node_id": outcome.peer.node_id,
+            "name": outcome.peer.name,
+            "description": outcome.peer.description,
+            "os": outcome.peer.os,
+            "arch": outcome.peer.arch,
+        },
+        "renamed": outcome.renamed,
     })))
 }
 

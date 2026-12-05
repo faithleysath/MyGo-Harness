@@ -241,7 +241,7 @@ impl Cluster {
         self.net.shutdown().await;
     }
 
-    pub async fn join_cluster(&self, invite: String, force: bool) -> Result<identity::PeerInfo> {
+    pub async fn join_cluster(&self, invite: String, force: bool) -> Result<identity::JoinOutcome> {
         let (secret, peer) = identity::decode_invite(&invite)?;
         if self.net.is_local_only() && !identity::has_direct_ip(&peer.addrs) {
             return Err(Error::bad(
@@ -275,15 +275,21 @@ impl Cluster {
                     Ok(())
                 })
                 .await?;
-                net.request_admission(&secret, &peer).await?;
-                let (secret_changed, new_gen, new_secret, peer) = db
+                let occupied = net.request_admission(&secret, &peer).await?;
+                let (secret_changed, new_gen, new_secret, outcome) = db
                     .write(
-                        move |tx| identity::apply_join(tx, secret, peer, force),
-                        move |_, (changed, next_gen, secret, peer)| {
+                        move |tx| identity::apply_join(tx, secret, peer, &occupied, force),
+                        move |s, (changed, next_gen, secret, outcome)| {
                             if changed {
                                 presence.clear_all_remote();
                             }
-                            Ok((changed, next_gen, secret, peer))
+                            if !outcome.renamed.providers.is_empty() {
+                                s.publish_global("catalog.updated", serde_json::json!({}));
+                            }
+                            for r in &outcome.renamed.mcp_servers {
+                                s.publish_global("mcp.updated", serde_json::json!({ "id": r.id }));
+                            }
+                            Ok((changed, next_gen, secret, outcome))
                         },
                     )
                     .await?;
@@ -293,7 +299,7 @@ impl Cluster {
                 } else {
                     net.wake_dialer();
                 }
-                Ok(peer)
+                Ok(outcome)
             })
             .await
             .map_err(|e| Error::internal(format!("join task aborted: {e}")))?

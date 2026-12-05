@@ -338,6 +338,8 @@ const ZH = {
   "catalog updated": "条目录已更新",
   "sessions updated": "个会话已更新",
   "Joined cluster via": "已通过节点加入集群：",
+  "Auto-renamed due to name conflicts:": "因重名已自动加后缀：",
+  "Node": "节点",
   "No available models": "无可用模型",
   "This node already has cluster peers. Switching cluster keeps local data and replaces peer membership.": "当前节点已加入其他集群。切换集群会保留本地数据并替换对等节点成员关系。",
   "Force Switch Cluster": "强制切换集群",

@@ -28,8 +28,9 @@ use crate::{
         cap::CapServer,
         exec::{ExecPlane, ExecServer, PeerNetSummary, PresenceState},
         identity::{
-            LocalNode, PeerInfo, decode_endpoint_addr, encode_endpoint_addrs, list_peers,
-            load_local_node, sanitize_addrs, self_peer_info, upsert_peer_if_gen,
+            LocalNode, OccupiedNames, PeerInfo, collect_occupied_names, decode_endpoint_addr,
+            encode_endpoint_addrs, list_peers, load_local_node, sanitize_addrs, self_peer_info,
+            upsert_peer_if_gen,
         },
         sync::SyncEngine,
     },
@@ -40,11 +41,12 @@ pub const CLUSTER_ALPN: &[u8] = b"mygo/cluster/1";
 pub const CAP_ALPN: &[u8] = b"mygo/cap/1";
 pub const EXEC_ALPN: &[u8] = b"mygo/exec/1";
 const JOIN_ALPN: &[u8] = b"mygo/join/1";
-pub const CLUSTER_WIRE_VERSION: u16 = 3;
+pub const CLUSTER_WIRE_VERSION: u16 = 4;
 const INCOMPATIBLE_WIRE: &str = "incompatible wire version; upgrade all nodes";
 const MAX_CAP_CONNS_PER_PEER: usize = 4;
 const MAX_EXEC_CONNS_PER_PEER: usize = 2;
 const HANDSHAKE_MAX_BYTES: usize = 64 * 1024;
+const ADMISSION_MAX_BYTES: usize = 1024 * 1024;
 pub const RPC_REQ_HEADER_MAX: usize = 2 * 1024 * 1024;
 pub const RPC_RESP_HEADER_MAX: usize = 12 * 1024 * 1024;
 pub const RPC_BODY_MAX: usize = 2 * 1024 * 1024;
@@ -85,6 +87,8 @@ enum AuthMsg {
         ok: bool,
         #[serde(default)]
         reason: Option<String>,
+        #[serde(default)]
+        occupied: Option<OccupiedNames>,
     },
 }
 
@@ -567,12 +571,16 @@ async fn write_auth(send: &mut SendStream, msg: &AuthMsg) -> Result<()> {
 }
 
 async fn read_auth(recv: &mut RecvStream) -> Result<AuthMsg> {
+    read_auth_limit(recv, HANDSHAKE_MAX_BYTES).await
+}
+
+async fn read_auth_limit(recv: &mut RecvStream, max_bytes: usize) -> Result<AuthMsg> {
     let mut len_buf = [0u8; 4];
     recv.read_exact(&mut len_buf)
         .await
         .map_err(|e| Error::internal(format!("auth read failed: {e}")))?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len > HANDSHAKE_MAX_BYTES {
+    if len > max_bytes {
         return Err(Error::bad("auth frame exceeds limit"));
     }
     let mut buf = vec![0u8; len];
@@ -1246,7 +1254,7 @@ impl ClusterNet {
         self: &Arc<Self>,
         secret: &[u8; 32],
         peer: &PeerInfo,
-    ) -> Result<()> {
+    ) -> Result<OccupiedNames> {
         let endpoint = self.ensure_endpoint().await?;
         let addr = decode_endpoint_addr(&peer.node_id, &peer.addrs)?;
         let conn = match tokio::time::timeout(
@@ -1302,14 +1310,20 @@ impl ClusterNet {
                 ));
             }
         };
-        let reply = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_auth(&mut recv)).await;
+        let reply = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            read_auth_limit(&mut recv, ADMISSION_MAX_BYTES),
+        )
+        .await;
         if let Ok(Err(e)) = &reply {
             close_auth_failure(&conn, e);
         } else {
             conn.close(0u32.into(), b"admission complete");
         }
         match reply {
-            Ok(Ok(AuthMsg::Admission { ok: true, .. })) => Ok(()),
+            Ok(Ok(AuthMsg::Admission {
+                ok: true, occupied, ..
+            })) => Ok(occupied.unwrap_or_default()),
             Ok(Ok(AuthMsg::Admission { reason, .. })) => Err(Error::conflict(
                 reason.unwrap_or_else(|| "invite peer cannot accept cluster joins".into()),
             )),
@@ -1592,21 +1606,23 @@ impl ClusterNet {
                         return Err(Error::conflict("membership changed during admission"));
                     }
                     let now = chrono::Utc::now().timestamp_millis();
+                    let occupied = collect_occupied_names(tx.conn, &remote_peer.node_id)?;
                     crate::cluster::identity::admit_peer_state(tx, &remote_peer.node_id)?;
                     upsert_peer_if_gen(tx, &local.node_id, &remote_peer, now, true, mgen)?;
                     if crate::cluster::identity::get_peer(tx.conn, &remote_peer.node_id)?.is_none()
                     {
                         return Err(Error::bad("invalid joining peer"));
                     }
-                    Ok(())
+                    Ok(occupied)
                 })
             })
             .await;
         let msg = match admission {
-            Ok(()) => AuthMsg::Admission {
+            Ok(occupied) => AuthMsg::Admission {
                 wire_version: CLUSTER_WIRE_VERSION,
                 ok: true,
                 reason: None,
+                occupied: Some(occupied),
             },
             Err(err) => AuthMsg::Admission {
                 wire_version: CLUSTER_WIRE_VERSION,
@@ -1616,6 +1632,7 @@ impl ClusterNet {
                 } else {
                     "invite source could not admit this peer".into()
                 }),
+                occupied: None,
             },
         };
         if write_auth(&mut send, &msg).await.is_ok() {
