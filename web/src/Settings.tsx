@@ -7,7 +7,7 @@ import { GeneralTab } from "./settings/GeneralTab.tsx";
 import { McpTab } from "./settings/McpTab.tsx";
 import { ModelsTab } from "./settings/ModelsTab.tsx";
 import { UsageTab } from "./settings/UsageTab.tsx";
-import type { ModelInfo, ProviderInfo, SessionInfo, SystemInfo, ThemePref, UpdateCheck } from "./types.ts";
+import type { ClusterStatus, ModelInfo, ProviderInfo, SessionInfo, SystemInfo, ThemePref, UpdateCheck } from "./types.ts";
 import { ModalDialog } from "./ui.tsx";
 import type { ToastItem } from "./ui.tsx";
 
@@ -20,6 +20,7 @@ export interface SettingsProps {
   providers: ProviderInfo[];
   models: ModelInfo[];
   sessions: SessionInfo[];
+  hostClusterStatus?: ClusterStatus | null;
   nodeNameById?: Map<string, string>;
   mcpRefreshNonce: number;
   themePref: ThemePref;
@@ -45,6 +46,7 @@ export function Settings({
   providers,
   models,
   sessions,
+  hostClusterStatus,
   nodeNameById,
   mcpRefreshNonce,
   themePref,
@@ -139,7 +141,13 @@ export function Settings({
               onEditingChange={handleEditingChange}
             />
           )}
-          {tab === "cluster" && <ClusterTab onClusterChanged={onClusterChanged} onToast={onToast} />}
+          {tab === "cluster" && (
+            <ClusterTab
+              hostClusterStatus={hostClusterStatus}
+              onClusterChanged={onClusterChanged}
+              onToast={onToast}
+            />
+          )}
           {tab === "usage" && (
             <UsageTab
               models={models}

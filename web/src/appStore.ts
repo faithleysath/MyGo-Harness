@@ -1,6 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import {
   ApiError,
+  PROXIED_NODE_ID,
   apiFetch,
   apiFetchWithHeaders,
   connectSse,
@@ -9,6 +10,8 @@ import {
   getToken,
   makeIdempotencyKey,
   persistHashToken,
+  resolveApiPath,
+  scopedStorageKey,
   setToken,
   setUnauthorizedHandler,
 } from "./api.ts";
@@ -66,6 +69,7 @@ export interface AppState {
   sessions: SessionInfo[];
   activeId: string | null;
   clusterStatus: ClusterStatus | null;
+  hostClusterStatus: ClusterStatus | null;
   runNodeBySid: Record<string, string>;
   mcpRefreshNonce: number;
   itemsState: { sid: string | null; list: HistoryItem[] };
@@ -102,6 +106,7 @@ function initialState(): AppState {
     sessions: [],
     activeId: null,
     clusterStatus: null,
+    hostClusterStatus: null,
     runNodeBySid: {},
     mcpRefreshNonce: 0,
     itemsState: { sid: null, list: EMPTY_ITEMS },
@@ -269,10 +274,21 @@ function syncTaskPolling(): void {
 }
 
 export async function refreshClusterBadge(): Promise<void> {
-  try {
-    const status = await apiFetch<ClusterStatus>("/cluster");
-    patchState({ clusterStatus: status });
-  } catch {}
+  if (!PROXIED_NODE_ID) {
+    try {
+      const status = await apiFetch<ClusterStatus>("/cluster");
+      patchState({ clusterStatus: status, hostClusterStatus: status });
+    } catch {}
+    return;
+  }
+  const [viewRes, hostRes] = await Promise.allSettled([
+    apiFetch<ClusterStatus>("/cluster"),
+    apiFetch<ClusterStatus>("/cluster", { scope: "host" }),
+  ]);
+  const delta: Partial<AppState> = {};
+  if (viewRes.status === "fulfilled") delta.clusterStatus = viewRes.value;
+  if (hostRes.status === "fulfilled") delta.hostClusterStatus = hostRes.value;
+  if (delta.clusterStatus || delta.hostClusterStatus) patchState(delta);
 }
 
 let restartPollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -288,7 +304,7 @@ function stopRestartPolling(): void {
 
 export function dismissRestartOverlay(): void {
   stopRestartPolling();
-  const needReauth = state.restartState === "reauth";
+  const needReauth = state.restartState === "reauth" && !PROXIED_NODE_ID;
   patchState({ restartState: "idle", restartTargetVersion: null });
   if (needReauth) {
     setToken("");
@@ -311,7 +327,7 @@ function beginRestartRecovery(targetVersion: string | null): void {
     try {
       const headers = new Headers();
       if (authToken) headers.set("Authorization", `Bearer ${authToken}`);
-      const res = await fetch("/system/info", { headers, cache: "no-store" });
+      const res = await fetch(resolveApiPath("/system/info", "view"), { headers, cache: "no-store" });
       if (restartPollToken !== myToken) return;
       if (res.status === 401) {
         stopRestartPolling();
@@ -763,7 +779,7 @@ function startActiveSession(sid: string | null): void {
 export function selectSession(sid: string | null): void {
   if (sid) {
     try {
-      localStorage.setItem("mygo_sid", String(sid));
+      localStorage.setItem(scopedStorageKey("mygo_sid"), String(sid));
     } catch {}
   }
   if (state.activeId === sid) return;
@@ -816,7 +832,7 @@ function startGlobal(): void {
         } else {
           let saved: string | null = null;
           try {
-            saved = localStorage.getItem("mygo_sid");
+            saved = localStorage.getItem(scopedStorageKey("mygo_sid"));
           } catch {}
           const chosen =
             merged.find((s) => s.id === saved) ||
@@ -937,10 +953,28 @@ export function initAuth(): void {
     }
     setAuthed(false);
   });
-  apiFetch<ClusterStatus>("/cluster", { token: getToken() })
+  const token = getToken();
+  if (PROXIED_NODE_ID) {
+    void apiFetch<ClusterStatus>("/cluster", { token, scope: "host" })
+      .then((hostStatus) => patchState({ hostClusterStatus: hostStatus }))
+      .catch(() => {});
+  }
+  apiFetch<ClusterStatus>("/cluster", { token })
     .then((status) => {
       persistHashToken();
-      patchState({ clusterStatus: status });
+      if (!PROXIED_NODE_ID) {
+        try {
+          const ret = sessionStorage.getItem("mygo_return_to");
+          if (ret && ret.startsWith("/nodes/")) {
+            sessionStorage.removeItem("mygo_return_to");
+            location.replace(ret);
+            return;
+          }
+        } catch {}
+        patchState({ clusterStatus: status, hostClusterStatus: status });
+      } else {
+        patchState({ clusterStatus: status });
+      }
       setAuthed(true);
     })
     .catch((e) => {
@@ -949,6 +983,7 @@ export function initAuth(): void {
         setAuthed(false);
       } else {
         setBannerErr(errorMessage(e));
+        if (PROXIED_NODE_ID) setAuthed(true);
       }
     });
 }
@@ -988,9 +1023,9 @@ export async function createSession(): Promise<"ok" | "no_models" | "error"> {
     let savedEffort: string | null = null;
     let savedCacheTtl: string | null = null;
     try {
-      savedModelId = localStorage.getItem("mygo_last_model_id");
-      savedEffort = localStorage.getItem("mygo_last_reasoning_effort");
-      savedCacheTtl = localStorage.getItem("mygo_last_cache_ttl");
+      savedModelId = localStorage.getItem(scopedStorageKey("mygo_last_model_id"));
+      savedEffort = localStorage.getItem(scopedStorageKey("mygo_last_reasoning_effort"));
+      savedCacheTtl = localStorage.getItem(scopedStorageKey("mygo_last_cache_ttl"));
     } catch {}
     const selected =
       (savedModelId ? available.find((x) => x.id === savedModelId) : undefined) || available[0];
@@ -1003,9 +1038,9 @@ export async function createSession(): Promise<"ok" | "no_models" | "error"> {
     }
     const s = await apiFetch<SessionInfo>("/sessions", { method: "POST", body });
     try {
-      localStorage.setItem("mygo_last_model_id", s.model_id);
-      if (s.reasoning_effort) localStorage.setItem("mygo_last_reasoning_effort", s.reasoning_effort);
-      if (s.cache_ttl) localStorage.setItem("mygo_last_cache_ttl", s.cache_ttl);
+      localStorage.setItem(scopedStorageKey("mygo_last_model_id"), s.model_id);
+      if (s.reasoning_effort) localStorage.setItem(scopedStorageKey("mygo_last_reasoning_effort"), s.reasoning_effort);
+      if (s.cache_ttl) localStorage.setItem(scopedStorageKey("mygo_last_cache_ttl"), s.cache_ttl);
     } catch {}
     const added = globalSync
       ? globalSync.onLocalCreated(s)
@@ -1044,16 +1079,16 @@ export async function patchSession(
     const updated = await apiFetch<SessionInfo>(`/sessions/${sid}`, { method: "PATCH", body: patch });
     if (patch.model_id !== undefined || patch.reasoning_effort !== undefined || patch.cache_ttl !== undefined) {
       try {
-        localStorage.setItem("mygo_last_model_id", updated.model_id);
+        localStorage.setItem(scopedStorageKey("mygo_last_model_id"), updated.model_id);
         if (updated.reasoning_effort) {
-          localStorage.setItem("mygo_last_reasoning_effort", updated.reasoning_effort);
+          localStorage.setItem(scopedStorageKey("mygo_last_reasoning_effort"), updated.reasoning_effort);
         } else {
-          localStorage.removeItem("mygo_last_reasoning_effort");
+          localStorage.removeItem(scopedStorageKey("mygo_last_reasoning_effort"));
         }
         if (updated.cache_ttl) {
-          localStorage.setItem("mygo_last_cache_ttl", updated.cache_ttl);
+          localStorage.setItem(scopedStorageKey("mygo_last_cache_ttl"), updated.cache_ttl);
         } else {
-          localStorage.removeItem("mygo_last_cache_ttl");
+          localStorage.removeItem(scopedStorageKey("mygo_last_cache_ttl"));
         }
       } catch {}
     }

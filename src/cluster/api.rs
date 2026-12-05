@@ -2,13 +2,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
-    http::{StatusCode, header},
+    extract::{Path, Request, State},
+    http::{HeaderName, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{delete, get, patch, post},
+    routing::{any, delete, get, patch, post},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -108,6 +108,7 @@ struct ClusterPeerView {
     revoked: bool,
     expired: bool,
     is_admin: bool,
+    can_proxy_api: bool,
     net: Option<PeerNetSummary>,
     connection: Option<PeerConnectionInfo>,
     workload: PeerWorkload,
@@ -339,6 +340,17 @@ async fn load_cluster_status(app: &App) -> Result<ClusterStatus> {
             ),
         };
         let is_admin = active_admin_nodes.contains(p.node_id.as_str());
+        let can_proxy_api = !revoked
+            && !expired
+            && !self_gov_summary.revoked
+            && gov::effective_remote_capabilities(
+                &self_gov_summary.acl,
+                &acl,
+                &self_id,
+                &p.node_id,
+                &LocalCapCeiling::default(),
+            )
+            .mygo_api;
         peer_map.insert(
             p.node_id.clone(),
             ClusterPeerView {
@@ -359,6 +371,7 @@ async fn load_cluster_status(app: &App) -> Result<ClusterStatus> {
                 revoked,
                 expired,
                 is_admin,
+                can_proxy_api,
                 net,
                 connection,
                 workload,
@@ -374,6 +387,17 @@ async fn load_cluster_status(app: &App) -> Result<ClusterStatus> {
         }
         let expired = g.expires_at.is_some_and(|exp| now_ms >= exp);
         let is_admin = active_admin_nodes.contains(nid.as_str());
+        let can_proxy_api = !g.revoked
+            && !expired
+            && !self_gov_summary.revoked
+            && gov::effective_remote_capabilities(
+                &self_gov_summary.acl,
+                &g.acl,
+                &self_id,
+                &nid,
+                &LocalCapCeiling::default(),
+            )
+            .mygo_api;
         let short_name = if nid.len() > 12 {
             format!("{}…", &nid[..12])
         } else {
@@ -399,6 +423,7 @@ async fn load_cluster_status(app: &App) -> Result<ClusterStatus> {
                 revoked: g.revoked,
                 expired,
                 is_admin,
+                can_proxy_api,
                 net: None,
                 connection: None,
                 workload: PeerWorkload::default(),
@@ -798,4 +823,197 @@ async fn sync_now(
     let sid = body.and_then(|b| b.0.session_id);
     let summary = app.cluster.sync.sync_now(sid).await?;
     Ok(Json(summary))
+}
+
+/// Single-hop remote node HTTP/SSE reverse proxy.
+/// Mounted ONLY on the outer authenticated router (never on `internal_router`),
+/// structurally preventing A -> B -> C multi-hop chaining.
+pub fn proxy_routes(app: App) -> Router {
+    Router::new()
+        .route("/nodes/{node_id}/api/{*rest}", any(proxy_node_api))
+        .with_state(app)
+}
+
+fn is_hop_or_sensitive_req_header(name: &str) -> bool {
+    matches!(
+        name,
+        "authorization"
+            | "cookie"
+            | "host"
+            | "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+            | "content-length"
+            | "origin"
+            | "referer"
+    ) || name.starts_with("x-forwarded-")
+}
+
+fn is_hop_or_unsafe_resp_header(name: &str) -> bool {
+    matches!(
+        name,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+            | "set-cookie"
+            | "content-length"
+    )
+}
+
+async fn proxy_node_api(
+    State(app): State<App>,
+    Path((node_id, rest)): Path<(String, String)>,
+    request: Request,
+) -> Result<Response> {
+    if !super::is_valid_node_id(&node_id) {
+        return Err(Error::bad("invalid node_id"));
+    }
+    let clean_rest = rest.trim_start_matches('/');
+    if clean_rest.is_empty()
+        || clean_rest.bytes().any(|b| b.is_ascii_control() || b == b' ')
+        || clean_rest.split('/').any(|seg| seg == "..")
+    {
+        return Err(Error::bad("invalid proxied API path"));
+    }
+    if clean_rest == "nodes" || clean_rest.starts_with("nodes/") {
+        return Err(Error::forbidden("nested node proxying is not allowed"));
+    }
+    if clean_rest == "_runtime" || clean_rest.starts_with("_runtime/") {
+        return Err(Error::forbidden("local runtime endpoint cannot be proxied"));
+    }
+    if clean_rest == "cluster/root" || clean_rest.starts_with("cluster/root/") {
+        return Err(Error::forbidden(
+            "Root recovery operations cannot be proxied; switch back to your local node",
+        ));
+    }
+
+    let query = request.uri().query();
+    let target_path = match query {
+        Some(q) if !q.is_empty() => format!("/{clean_rest}?{q}"),
+        _ => format!("/{clean_rest}"),
+    };
+
+    let ceiling = app.cluster.net.local_cap_ceiling().clone();
+    let target_id = node_id.clone();
+    let peer = app
+        .db
+        .call(move |s| {
+            let local = load_local_node(&s.conn)?;
+            if !local.is_clustered() {
+                return Err(Error::bad("this node is not in a cluster"));
+            }
+            if local.node_id == target_id {
+                return Err(Error::bad(
+                    "cannot proxy to the local node itself; call the local API directly",
+                ));
+            }
+            let Some(peer) = list_peers(&s.conn)?
+                .into_iter()
+                .find(|p| p.node_id == target_id)
+            else {
+                return Err(Error(StatusCode::NOT_FOUND, "node not found".into()));
+            };
+            let Some(target_gov) = gov::load_gov_node(&s.conn, &target_id)? else {
+                return Err(Error::forbidden("target node is not admitted in cluster governance"));
+            };
+            if !target_gov.is_active() {
+                return Err(Error::forbidden("target node is revoked or expired"));
+            }
+            let self_acl = gov::self_effective_acl(&s.conn, &ceiling)?;
+            let eff = gov::effective_remote_capabilities(
+                &self_acl,
+                &target_gov.acl,
+                &local.node_id,
+                &target_id,
+                &LocalCapCeiling::default(),
+            );
+            if !eff.mygo_api {
+                return Err(Error::forbidden(
+                    "remote API ('mygo_api') is not permitted for this node by cluster ACL",
+                ));
+            }
+            Ok(peer)
+        })
+        .await?;
+
+    let (parts, body) = request.into_parts();
+    let mut forwarded_headers = Map::new();
+    for (name, val) in &parts.headers {
+        let lower = name.as_str().to_ascii_lowercase();
+        if is_hop_or_sensitive_req_header(&lower) {
+            continue;
+        }
+        if let Ok(text) = val.to_str() {
+            forwarded_headers.insert(lower, Value::String(text.to_owned()));
+        }
+    }
+
+    let proxied = crate::cluster::cap::proxy_remote_http(
+        &app,
+        &peer,
+        parts.method.as_str(),
+        &target_path,
+        forwarded_headers,
+        body,
+    )
+    .await
+    .map_err(|err| {
+        let status = match err.code() {
+            Some("EACCES") => StatusCode::FORBIDDEN,
+            Some("ENODEUNREACH") => StatusCode::SERVICE_UNAVAILABLE,
+            Some("EINVAL") => StatusCode::BAD_REQUEST,
+            Some("ETIMEDOUT") => StatusCode::GATEWAY_TIMEOUT,
+            _ => StatusCode::BAD_GATEWAY,
+        };
+        Error(status, err.message().to_owned())
+    })?;
+
+    // Never allow a remote node to forge HTTP 401 and wipe the host browser session.
+    let status = if proxied.status == StatusCode::UNAUTHORIZED.as_u16() {
+        StatusCode::BAD_GATEWAY
+    } else {
+        StatusCode::from_u16(proxied.status).unwrap_or(StatusCode::BAD_GATEWAY)
+    };
+    let mut builder = Response::builder().status(status);
+    for (k, v) in proxied.headers {
+        let lower = k.to_ascii_lowercase();
+        if is_hop_or_unsafe_resp_header(&lower) {
+            continue;
+        }
+        let Ok(hname) = HeaderName::from_bytes(lower.as_bytes()) else {
+            continue;
+        };
+        match v {
+            Value::String(s) => {
+                if let Ok(hv) = HeaderValue::from_str(&s) {
+                    builder = builder.header(hname, hv);
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    if let Some(s) = item.as_str()
+                        && let Ok(hv) = HeaderValue::from_str(s)
+                    {
+                        builder = builder.header(hname.clone(), hv);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    builder
+        .body(proxied.body)
+        .map_err(|e| Error::internal(format!("build proxy response: {e}")))
 }

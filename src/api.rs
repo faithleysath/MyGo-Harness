@@ -91,8 +91,13 @@ pub fn bind_routes(app: &mut App) -> (Router, Arc<Router>) {
     let internal = Arc::new_cyclic(|weak| {
         app.internal_router = weak.clone();
         public = routes(app.clone());
-        public.clone().merge(crate::docs::openapi_route())
+        public
+            .clone()
+            .merge(crate::docs::openapi_route())
+            .merge(crate::webui::asset_routes())
     });
+    // Single-hop node proxy lives ONLY on the outer authenticated router, never on internal_router.
+    let public = public.merge(crate::cluster::api::proxy_routes(app.clone()));
     (public, internal)
 }
 

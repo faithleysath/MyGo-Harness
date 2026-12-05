@@ -1,6 +1,15 @@
 import type { TargetedSubmitEvent } from "preact";
 import { useEffect, useState } from "preact/hooks";
-import { ApiError, apiFetch, errorMessage, formatBytesCompact, formatDuration, formatRate } from "../api.ts";
+import {
+  ApiError,
+  PROXIED_NODE_ID,
+  apiFetch,
+  errorMessage,
+  formatBytesCompact,
+  formatDuration,
+  formatRate,
+  nodeWebuiUrl,
+} from "../api.ts";
 import { formatRelTimeLoc, formatShortTimeLoc, useI18n } from "../i18n.ts";
 import type { Msg } from "../i18n.ts";
 import { Icon } from "../Icons.tsx";
@@ -397,7 +406,15 @@ function AclPermissionGroups({
   );
 }
 
-export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: () => void; onToast?: ToastFn }) {
+export function ClusterTab({
+  hostClusterStatus,
+  onClusterChanged,
+  onToast,
+}: {
+  hostClusterStatus?: ClusterStatus | null;
+  onClusterChanged: () => void;
+  onToast?: ToastFn;
+}) {
   const { locale, t } = useI18n();
   const [status, setStatus] = useState<ClusterStatus | null>(null);
 
@@ -1376,6 +1393,11 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                   )}
                 </div>
 
+                {PROXIED_NODE_ID && (
+                  <div class="remote-hint xs">
+                    {t("In remote view, this password is encrypted and forwarded through the host node.")}
+                  </div>
+                )}
                 <div class="row gap-1">
                   <input
                     type="password"
@@ -1490,6 +1512,15 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                   !p.acl.data.catalog_read && !p.acl.data.secrets_read && !p.acl.data.sessions_read;
                 const canAdminManage = status.self.is_active_admin && !p.is_admin;
                 const hasDetail = Boolean(conn || p.net || p.sync?.last_sync_at || p.sync?.last_sync_error);
+                const isHostPeer = Boolean(PROXIED_NODE_ID && hostClusterStatus?.self.node_id === p.node_id);
+                const canOpenWebui = !PROXIED_NODE_ID
+                  ? p.online && !p.expired && Boolean(p.can_proxy_api)
+                  : !isHostPeer &&
+                    Boolean(
+                      hostClusterStatus?.peers.some(
+                        (hp) => hp.node_id === p.node_id && hp.online && !hp.expired && hp.can_proxy_api
+                      )
+                    );
 
                 return (
                   <div key={p.node_id} class="peer-row-wrap">
@@ -1525,29 +1556,50 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                           )}
                         </div>
                       </div>
-                      {canAdminManage && (
+                      {(isHostPeer || canOpenWebui || canAdminManage) && (
                         <div class="row gap-1">
-                          <button
-                            type="button"
-                            class="btn-ghost btn-xs"
-                            onClick={() =>
-                              editingPeerId === p.node_id ? setEditingPeerId(null) : startEditPeer(p)
-                            }
-                          >
-                            {t("Permissions")}
-                          </button>
-                          <button
-                            type="button"
-                            class="btn-danger-muted btn-xs"
-                            onClick={() => {
-                              setEditingPeerId(null);
-                              setRevokingPeerId(revokingPeerId === p.node_id ? null : p.node_id);
-                              setRevokePassphrase("");
-                              setRevokeReason("");
-                            }}
-                          >
-                            {t("Remove")}
-                          </button>
+                          {isHostPeer && (
+                            <a class="btn-ghost btn-xs" href={nodeWebuiUrl(null)}>
+                              {t("Back to local")}
+                            </a>
+                          )}
+                          {canOpenWebui && (
+                            <a
+                              class="btn-ghost btn-xs"
+                              href={nodeWebuiUrl(p.node_id)}
+                              target="_blank"
+                              rel="noopener"
+                              title={t("Open in new tab")}
+                            >
+                              <span>{t("Open WebUI")}</span>
+                              <Icon n="external" s={11} />
+                            </a>
+                          )}
+                          {canAdminManage && (
+                            <>
+                              <button
+                                type="button"
+                                class="btn-ghost btn-xs"
+                                onClick={() =>
+                                  editingPeerId === p.node_id ? setEditingPeerId(null) : startEditPeer(p)
+                                }
+                              >
+                                {t("Permissions")}
+                              </button>
+                              <button
+                                type="button"
+                                class="btn-danger-muted btn-xs"
+                                onClick={() => {
+                                  setEditingPeerId(null);
+                                  setRevokingPeerId(revokingPeerId === p.node_id ? null : p.node_id);
+                                  setRevokePassphrase("");
+                                  setRevokeReason("");
+                                }}
+                              >
+                                {t("Remove")}
+                              </button>
+                            </>
+                          )}
                         </div>
                       )}
                     </div>
@@ -1588,6 +1640,11 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                           acl={editAcl}
                           onChange={setEditAcl}
                         />
+                        {PROXIED_NODE_ID && (
+                          <div class="remote-hint xs">
+                            {t("In remote view, this password is encrypted and forwarded through the host node.")}
+                          </div>
+                        )}
                         <div class="row gap-1">
                           <input
                             type="password"
@@ -1613,6 +1670,11 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                         style="margin:6px 0"
                         onSubmit={(e) => void submitRevokePeer(e, p.node_id)}
                       >
+                        {PROXIED_NODE_ID && (
+                          <div class="remote-hint xs">
+                            {t("In remote view, this password is encrypted and forwarded through the host node.")}
+                          </div>
+                        )}
                         <div class="grid-2">
                           <input
                             type="password"
@@ -1797,6 +1859,11 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                       <strong>{t("Make this device an admin")}</strong>
                       <HelpTip text={t("Gives this device its own password-locked admin key, then outputs a request code to approve with your 24-word recovery phrase.")} />
                     </div>
+                    {PROXIED_NODE_ID && (
+                      <div class="remote-hint xs">
+                        {t("In remote view, this password is encrypted and forwarded through the host node.")}
+                      </div>
+                    )}
                     <div class="grid-2">
                       <label class="field">
                         <span>{t("Admin password")}</span>
@@ -1838,7 +1905,20 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                   </form>
                 )}
 
-                {govAction === "approve" && (
+                {PROXIED_NODE_ID && (govAction === "approve" || govAction === "disable" || govAction === "override") && (
+                  <div class="form-box">
+                    <div class="small muted">
+                      {t("Root recovery operations are disabled in remote view. Switch back to your local node to run Root actions.")}
+                    </div>
+                    <div class="row gap-1">
+                      <a class="btn-primary btn-xs" href={nodeWebuiUrl(null)}>
+                        {t("Back to local")}
+                      </a>
+                    </div>
+                  </div>
+                )}
+
+                {!PROXIED_NODE_ID && govAction === "approve" && (
                   <form class="form-box" onSubmit={handleRootGrantAdmin}>
                     <div class="row gap-1 small">
                       <strong>{t("Approve new admin")}</strong>
@@ -1877,7 +1957,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                   </form>
                 )}
 
-                {govAction === "disable" && activeAdmins.length > 0 && (
+                {!PROXIED_NODE_ID && govAction === "disable" && activeAdmins.length > 0 && (
                   <form class="form-box" onSubmit={handleRootRevokeAdmin}>
                     <div class="grid-2">
                       <label class="field">
@@ -1942,7 +2022,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                   </form>
                 )}
 
-                {govAction === "override" && status.peers.length > 0 && (
+                {!PROXIED_NODE_ID && govAction === "override" && status.peers.length > 0 && (
                   <form class="form-box" onSubmit={handleRootOverride}>
                     <div class="row gap-1 small">
                       <strong>{t("Emergency override")}</strong>

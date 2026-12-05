@@ -240,6 +240,7 @@ export interface ClusterPeerView {
   revoked: boolean;
   expired: boolean;
   is_admin: boolean;
+  can_proxy_api?: boolean;
   net?: PeerNetSummary | null;
   connection?: PeerConnectionInfo | null;
   workload?: PeerWorkload;

@@ -1,6 +1,6 @@
 import type { RefObject } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { formatAbsTime } from "./api.ts";
+import { PROXIED_NODE_ID, formatAbsTime, nodeWebuiUrl } from "./api.ts";
 import { dateGroupLabelLoc, formatRelTimeLoc, statusText, useI18n } from "./i18n.ts";
 import { BrandMark, Icon } from "./Icons.tsx";
 import type { SettingsTabId } from "./Settings.tsx";
@@ -23,6 +23,7 @@ export interface SidebarProps {
   width: number;
   searchOpen: boolean;
   clusterStatus: ClusterStatus | null;
+  hostClusterStatus: ClusterStatus | null;
   globalSseStatus: SseStatus;
   updateCheck: UpdateCheck | null;
   nodeNameById?: Map<string, string>;
@@ -47,6 +48,7 @@ export function Sidebar({
   width,
   searchOpen,
   clusterStatus,
+  hostClusterStatus,
   globalSseStatus,
   updateCheck,
   nodeNameById,
@@ -66,8 +68,28 @@ export function Sidebar({
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [resizing, setResizing] = useState(false);
+  const [viewMenuOpen, setViewMenuOpen] = useState(false);
   const asideRef = useRef<HTMLElement>(null);
+  const viewSwitcherRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
+
+  useEffect(() => {
+    if (!viewMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (viewSwitcherRef.current && !viewSwitcherRef.current.contains(e.target as Node)) {
+        setViewMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setViewMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [viewMenuOpen]);
 
   useEffect(() => {
     const el = asideRef.current;
@@ -125,6 +147,18 @@ export function Sidebar({
   const onlineNodes = clusterStatus
     ? 1 + activePeers.filter((p) => p.online).length
     : 0;
+  const hostStatus = hostClusterStatus || clusterStatus;
+  const hostActivePeers = hostStatus
+    ? hostStatus.peers.filter((p) => !p.revoked && !p.expired)
+    : [];
+  const showNodeSwitcher = Boolean(
+    PROXIED_NODE_ID || (hostStatus && hostStatus.mode === "cluster" && hostActivePeers.length > 0)
+  );
+  const currentViewName =
+    clusterStatus?.self.name ||
+    (PROXIED_NODE_ID
+      ? hostActivePeers.find((p) => p.node_id === PROXIED_NODE_ID)?.name || PROXIED_NODE_ID.slice(0, 12)
+      : hostStatus?.self.name || "MyGo");
   const isReconnecting = globalSseStatus === "reconnecting";
   const hasUpdate = Boolean(updateCheck?.update_available && updateCheck.latest);
 
@@ -205,6 +239,111 @@ export function Sidebar({
           </div>
 
           <div class="sidebar-top">
+            {showNodeSwitcher && hostStatus && (
+              <div class="node-switcher" ref={viewSwitcherRef}>
+                <button
+                  type="button"
+                  class={`node-switcher-btn${PROXIED_NODE_ID ? " is-remote" : ""}`}
+                  title={t("Switch node view")}
+                  aria-expanded={viewMenuOpen}
+                  onClick={() => setViewMenuOpen((v) => !v)}
+                >
+                  <span class="row gap-1 truncate" style="min-width:0;flex:1">
+                    <span
+                      class={`status-dot ${PROXIED_NODE_ID ? "dot-remote" : "dot-online"}`}
+                      aria-hidden="true"
+                    />
+                    <span class="truncate">{currentViewName}</span>
+                    {PROXIED_NODE_ID && <span class="node-switcher-tag">{t("Remote view")}</span>}
+                  </span>
+                  <Icon n="chevronDown" s={13} cls={`node-switcher-chev${viewMenuOpen ? " open" : ""}`} />
+                </button>
+                {viewMenuOpen && (
+                  <div class="node-switcher-menu" role="menu">
+                    <div class={`node-switcher-row${!PROXIED_NODE_ID ? " is-current" : ""}`}>
+                      <a
+                        class="node-switcher-link"
+                        href={nodeWebuiUrl(null)}
+                        onClick={() => setViewMenuOpen(false)}
+                      >
+                        <span class="status-dot dot-online" aria-hidden="true" />
+                        <span class="node-switcher-info">
+                          <span class="truncate">{hostStatus.self.name || hostStatus.self.node_id.slice(0, 12)}</span>
+                          <span class="node-switcher-sub">{t("Host node")}</span>
+                        </span>
+                        {!PROXIED_NODE_ID && <Icon n="check" s={13} cls="node-switcher-check" />}
+                      </a>
+                      {PROXIED_NODE_ID && (
+                        <a
+                          class="node-switcher-ext"
+                          href={nodeWebuiUrl(null)}
+                          target="_blank"
+                          rel="noopener"
+                          title={t("Open in new tab")}
+                          aria-label={t("Open in new tab")}
+                        >
+                          <Icon n="external" s={12} />
+                        </a>
+                      )}
+                    </div>
+                    {hostActivePeers.map((p) => {
+                      const isCurrent = PROXIED_NODE_ID === p.node_id;
+                      const canOpen = p.online && Boolean(p.can_proxy_api);
+                      const sub = !p.online
+                        ? t("Offline")
+                        : !p.can_proxy_api
+                          ? t("API permission disabled")
+                          : p.connection?.rtt_ms != null
+                            ? `${Math.round(p.connection.rtt_ms)} ms`
+                            : t("Online");
+                      const href = nodeWebuiUrl(p.node_id);
+                      if (!canOpen && !isCurrent) {
+                        return (
+                          <div key={p.node_id} class="node-switcher-row is-disabled" title={sub}>
+                            <div class="node-switcher-link">
+                              <span class={`status-dot ${p.online ? "dot-online" : ""}`} aria-hidden="true" />
+                              <span class="node-switcher-info">
+                                <span class="truncate">{p.name || p.node_id.slice(0, 12)}</span>
+                                <span class="node-switcher-sub">{sub}</span>
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      }
+                      return (
+                        <div key={p.node_id} class={`node-switcher-row${isCurrent ? " is-current" : ""}`}>
+                          <a
+                            class="node-switcher-link"
+                            href={href}
+                            onClick={() => setViewMenuOpen(false)}
+                          >
+                            <span
+                              class={`status-dot ${isCurrent ? "dot-remote" : p.online ? "dot-online" : ""}`}
+                              aria-hidden="true"
+                            />
+                            <span class="node-switcher-info">
+                              <span class="truncate">{p.name || p.node_id.slice(0, 12)}</span>
+                              <span class="node-switcher-sub">{sub}</span>
+                            </span>
+                            {isCurrent && <Icon n="check" s={13} cls="node-switcher-check" />}
+                          </a>
+                          <a
+                            class="node-switcher-ext"
+                            href={href}
+                            target="_blank"
+                            rel="noopener"
+                            title={t("Open in new tab")}
+                            aria-label={t("Open in new tab")}
+                          >
+                            <Icon n="external" s={12} />
+                          </a>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
             <button
               type="button"
               class="new-session-btn"

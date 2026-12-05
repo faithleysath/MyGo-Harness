@@ -1,6 +1,7 @@
 import type { TargetedClipboardEvent, TargetedDragEvent, TargetedKeyboardEvent } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
+  PROXIED_NODE_ID,
   errorMessage,
   formatBytesCompact,
   formatCost,
@@ -52,6 +53,7 @@ export interface ComposerProps {
   queuedCount: number;
   summary: CallsSummary | null;
   clusterNodes?: ClusterNodeOption[];
+  hostNodeId?: string;
   nodeNameById?: Map<string, string>;
   runNode?: string;
   onChangeRunNode?: (sid: string, node: string) => void;
@@ -84,6 +86,7 @@ export function Composer({
   queuedCount,
   summary,
   clusterNodes = [],
+  hostNodeId,
   nodeNameById,
   runNode = "",
   onChangeRunNode,
@@ -207,12 +210,18 @@ export function Composer({
     () =>
       clusterNodes.map((n) => ({
         value: n.isSelf ? "" : n.id,
-        label: n.isSelf ? `${t("This node")} (${n.name})` : n.name,
-        sublabel: !n.online ? t("Offline") : undefined,
+        label: n.isSelf
+          ? `${PROXIED_NODE_ID ? t("Current view") : t("This node")} (${n.name})`
+          : n.name,
+        sublabel: !n.online
+          ? t("Offline")
+          : PROXIED_NODE_ID && hostNodeId && n.id === hostNodeId
+            ? t("Browser host")
+            : undefined,
         dot: n.isSelf ? "self" : n.online ? "online" : "offline",
         disabled: !n.online,
       })),
-    [clusterNodes, t]
+    [clusterNodes, hostNodeId, t]
   );
 
   const selectedNodeValue = session.runner_node_id

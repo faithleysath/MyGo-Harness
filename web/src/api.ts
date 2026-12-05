@@ -4,6 +4,26 @@ const TOKEN_KEY = "mygo_token";
 let hashToken: string | undefined;
 let onUnauthorized: () => void = () => {};
 
+const PROXY_PATH_MATCH =
+  typeof location !== "undefined"
+    ? /^\/nodes\/(nod_[a-z0-9]+)(?:\/|$)/.exec(location.pathname)
+    : null;
+export const PROXIED_NODE_ID: string | null = PROXY_PATH_MATCH ? PROXY_PATH_MATCH[1] : null;
+export const API_BASE = PROXIED_NODE_ID ? `/nodes/${PROXIED_NODE_ID}/api` : "";
+
+export function resolveApiPath(path: string, scope: "view" | "host" = "view"): string {
+  if (scope === "host" || !API_BASE) return path;
+  return path.startsWith("/") ? `${API_BASE}${path}` : `${API_BASE}/${path}`;
+}
+
+export function nodeWebuiUrl(nodeId: string | null): string {
+  return nodeId ? `/nodes/${nodeId}/` : "/";
+}
+
+export function scopedStorageKey(base: string): string {
+  return PROXIED_NODE_ID ? `${base}:${PROXIED_NODE_ID}` : base;
+}
+
 export class ApiError extends Error {
   status: number;
 
@@ -69,6 +89,7 @@ export interface ApiFetchOptions {
   body?: unknown;
   token?: string;
   signal?: AbortSignal;
+  scope?: "view" | "host";
 }
 
 export async function apiFetchWithHeaders<T = unknown>(
@@ -95,7 +116,8 @@ export async function apiFetchWithHeaders<T = unknown>(
     }
   }
 
-  const res = await fetch(path, {
+  const url = resolveApiPath(path, opts.scope || "view");
+  const res = await fetch(url, {
     method: opts.method || "GET",
     headers,
     body,
@@ -161,7 +183,7 @@ export function connectSse(path: string, { onOpen, onEvent, onStatus, signal }: 
         const headers = new Headers({ Accept: "text/event-stream" });
         const token = getToken();
         if (token) headers.set("Authorization", `Bearer ${token}`);
-        const res = await fetch(path, { headers, signal: currentAbort.signal });
+        const res = await fetch(resolveApiPath(path, "view"), { headers, signal: currentAbort.signal });
         if (res.status === 401) {
           setToken("");
           onUnauthorized();
@@ -306,7 +328,7 @@ export async function acquireMediaUrl(id: string): Promise<{ url: string; releas
       const headers = new Headers();
       const token = getToken();
       if (token) headers.set("Authorization", `Bearer ${token}`);
-      const res = await fetch(`/attachments/${id}`, { headers });
+      const res = await fetch(resolveApiPath(`/attachments/${id}`, "view"), { headers });
       if (res.status === 401) {
         setToken("");
         onUnauthorized();

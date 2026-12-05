@@ -1,7 +1,16 @@
 import type { TargetedSubmitEvent } from "preact";
 import { render } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { apiFetch, consumeHashToken, copyText, errorMessage, getSessionDiagnostics, setToken } from "./api.ts";
+import {
+  PROXIED_NODE_ID,
+  apiFetch,
+  consumeHashToken,
+  copyText,
+  errorMessage,
+  getSessionDiagnostics,
+  nodeWebuiUrl,
+  setToken,
+} from "./api.ts";
 import {
   EMPTY_ITEMS,
   createSession as storeCreateSession,
@@ -111,8 +120,18 @@ function TokenGate({
     setBusy(true);
     setErr("");
     try {
-      await apiFetch<ClusterStatus>("/cluster", { token });
+      await apiFetch<ClusterStatus>("/cluster", { token, scope: "host" });
       setToken(token);
+      if (!PROXIED_NODE_ID) {
+        try {
+          const ret = sessionStorage.getItem("mygo_return_to");
+          if (ret && ret.startsWith("/nodes/")) {
+            sessionStorage.removeItem("mygo_return_to");
+            location.replace(ret);
+            return;
+          }
+        } catch {}
+      }
       onSuccess();
     } catch (ex) {
       setErr(errorMessage(ex) || t("Invalid Bearer token"));
@@ -759,6 +778,36 @@ function App() {
     return store.clusterStatus?.self.name || null;
   }, [activeSession, store.runNodeBySid, nodeNameById, store.clusterStatus]);
 
+  const proxiedHostPeer = useMemo(() => {
+    if (!PROXIED_NODE_ID || !store.hostClusterStatus) return null;
+    return store.hostClusterStatus.peers.find((p) => p.node_id === PROXIED_NODE_ID) || null;
+  }, [store.hostClusterStatus]);
+
+  const remoteViewName =
+    store.clusterStatus?.self.name ||
+    proxiedHostPeer?.name ||
+    (PROXIED_NODE_ID ? PROXIED_NODE_ID.slice(0, 12) : "");
+  const hostNodeName = store.hostClusterStatus?.self.name || "";
+  const remoteViewIssue: "offline" | "denied" | null = PROXIED_NODE_ID
+    ? proxiedHostPeer
+      ? proxiedHostPeer.revoked || proxiedHostPeer.expired || !proxiedHostPeer.can_proxy_api
+        ? "denied"
+        : !proxiedHostPeer.online
+          ? "offline"
+          : null
+      : store.hostClusterStatus
+        ? "offline"
+        : null
+    : null;
+
+  useEffect(() => {
+    if (PROXIED_NODE_ID) {
+      document.title = `[${remoteViewName}] MyGo Harness`;
+    } else {
+      document.title = "MyGo Harness";
+    }
+  }, [remoteViewName]);
+
   return (
     <I18nContext.Provider value={locale}>
       {store.authed === null ? (
@@ -772,7 +821,37 @@ function App() {
           onSuccess={() => setAuthed(true)}
         />
       ) : (
-        <div class="layout">
+        <div class="app-frame">
+          {PROXIED_NODE_ID && (
+            <div class={`remote-view-bar${remoteViewIssue ? " is-warn" : ""}`} role="status">
+              <div class="remote-view-bar-main truncate">
+                <span
+                  class={`status-dot ${remoteViewIssue ? "dot-error" : "dot-remote"}`}
+                  aria-hidden="true"
+                />
+                <strong>{t("Remote view")}</strong>
+                <span class="remote-view-sep">·</span>
+                <span class="truncate">
+                  {t("Viewing as")} <strong>{remoteViewName}</strong>
+                  {hostNodeName ? ` (${t("via")} ${hostNodeName})` : ""}
+                </span>
+                {remoteViewIssue === "offline" && (
+                  <span class="remote-view-warn-text">
+                    — {t("This remote node is currently offline or unreachable from the host node.")}
+                  </span>
+                )}
+                {remoteViewIssue === "denied" && (
+                  <span class="remote-view-warn-text">
+                    — {t("The host node no longer has API permission for this node.")}
+                  </span>
+                )}
+              </div>
+              <a class="remote-view-back" href={nodeWebuiUrl(null)}>
+                {t("Back to local")}
+              </a>
+            </div>
+          )}
+          <div class="layout">
           <Sidebar
             sessions={store.sessions}
             activeId={store.activeId}
@@ -781,6 +860,7 @@ function App() {
             width={sidebarWidth}
             searchOpen={searchOpen}
             clusterStatus={store.clusterStatus}
+            hostClusterStatus={store.hostClusterStatus}
             globalSseStatus={store.globalSseStatus}
             updateCheck={store.updateCheck}
             nodeNameById={nodeNameById}
@@ -915,6 +995,7 @@ function App() {
                       queuedCount={store.queuedIds.size}
                       summary={store.summary}
                       clusterNodes={clusterNodes}
+                      hostNodeId={PROXIED_NODE_ID ? store.hostClusterStatus?.self.node_id : undefined}
                       nodeNameById={nodeNameById}
                       runNode={store.runNodeBySid[activeSession.id] || ""}
                       onChangeRunNode={onChangeRunNode}
@@ -1016,6 +1097,7 @@ function App() {
             providers={store.providers}
             models={store.models}
             sessions={store.sessions}
+            hostClusterStatus={store.hostClusterStatus}
             nodeNameById={nodeNameById}
             mcpRefreshNonce={store.mcpRefreshNonce}
             themePref={themePref}
@@ -1069,6 +1151,20 @@ function App() {
                     {t("This page will reconnect automatically once the service is ready.")}
                   </p>
                 </div>
+              ) : PROXIED_NODE_ID ? (
+                <div class="tab-stack">
+                  <p class="small" style="margin:0">
+                    {t("Remote node did not reconnect in time. Check the node or switch back to your local node.")}
+                  </p>
+                  <div class="row gap-1">
+                    <button type="button" class="btn-primary btn-sm" onClick={() => location.reload()}>
+                      {t("Retry")}
+                    </button>
+                    <a class="btn-ghost btn-sm" href={nodeWebuiUrl(null)}>
+                      {t("Back to local")}
+                    </a>
+                  </div>
+                </div>
               ) : (
                 <div class="tab-stack">
                   <p class="small" style="margin:0">
@@ -1084,6 +1180,7 @@ function App() {
             </div>
           </ModalDialog>
           <ToastHost toasts={store.toasts} />
+          </div>
         </div>
       )}
     </I18nContext.Provider>
