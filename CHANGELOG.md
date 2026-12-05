@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [v0.2.1] - 2026-12-05
+
+### Changed
+- **Up to 8× lower local send & session start latency in multi-node clusters**:
+  - Removed redundant unconditional `CatalogSync` + `SessionSync` + `CheckOccupancy` round trips on `POST /sessions/{sid}/messages` and `PATCH /sessions/{sid}` (metadata updates) by trusting the live `PresenceSync` whiteboard and using 0-RTT on-demand checks for clean hot sessions (`resolve_session_writer`), while retaining strict occupancy probes + vector freshness checks on `withdraw` and branch switches.
+  - Replaced unconditional pre-claim `sync_session_best_effort` in `acquire_connected_gate` (`PUT /sessions/{sid}/run` and delete gates) with `sync_session_on_demand` (with automatic catalog-sync retry on missing model/provider), relying on `CheckOccupancy`'s built-in `peer_ahead_of_local` verification.
+  - Moved post-start ordered `PresenceSync -> ReleaseClaim` notifications off the `PUT /sessions/{sid}/run` HTTP response critical path (while releasing local claims synchronously) and parallelized `pull_catalog_peers` + `pull_session_peers` via `tokio::join!` when catch-up sync is needed.
+
 ## [v0.2.0] - 2026-12-05
 
 This stable minor release consolidates all changes from `v0.1.1-rc.1` through `v0.1.1-rc.5` together with the redesigned Cluster WebUI, headless `mygo cluster` CLI, and single-hop remote node WebUI & API perspective proxy.
