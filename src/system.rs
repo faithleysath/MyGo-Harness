@@ -780,7 +780,7 @@ async fn setup_permission_signing(State(app): State<App>) -> Result<Json<serde_j
         let message = if restarting {
             "Local code signing is enabled. Restarting daemon to apply the new signature.".into()
         } else {
-            "Local code signing is enabled for ~/Applications/MyGo.app. Restart the daemon to apply the new signature.".into()
+            "Local code signing is enabled for ~/Applications/MyGo Harness.app. Restart the daemon to apply the new signature.".into()
         };
 
         let result = crate::macos::permissions::SetupSigningResult {

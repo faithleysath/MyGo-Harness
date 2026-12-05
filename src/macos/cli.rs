@@ -124,7 +124,7 @@ fn help() {
     s.row("(none)", "One-click wizard: ensure local signing, trigger prompts and guide settings");
     s.row("status", "Show signing and permission status without prompting");
     s.row("request [ID...]", "Request all core permissions or specific permission IDs");
-    s.row("sign", "Set up local self-signing certificate and re-sign MyGo.app");
+    s.row("sign", "Set up local self-signing certificate and re-sign MyGo Harness.app");
     s.section("Options:");
     s.row("--json", "Output raw JSON (with 'status')");
     s.row("--target <BUNDLE_ID>", "Extra Automation target app Bundle ID (repeatable, with 'request')");
@@ -269,7 +269,7 @@ fn ensure_running_daemon_socket() -> io::Result<PathBuf> {
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
-        "MyGo user service is not running. Run 'mygo install && mygo service install && mygo service start' first so macOS attaches permissions to MyGo.app instead of your terminal.",
+        "MyGo user service is not running. Run 'mygo install && mygo service install && mygo service start' first so macOS attaches permissions to MyGo Harness.app instead of your terminal.",
     ))
 }
 
@@ -515,12 +515,12 @@ fn run_wizard() -> io::Result<ExitCode> {
 
     let interactive = io::stdin().is_terminal();
     println!(
-        "\n{} Guided System Settings toggles (MyGo.app will be highlighted in Finder):",
+        "\n{} Guided System Settings toggles (MyGo Harness.app will be highlighted in Finder):",
         s.heading("[3/3]")
     );
     println!(
         "  {}",
-        s.dim("Tip 1: If MyGo is not listed yet (e.g. Full Disk Access / Developer Tools / App Management), drag MyGo.app from Finder straight into the list (or click '+').")
+        s.dim("Tip 1: If MyGo Harness is not listed yet (e.g. Full Disk Access / Developer Tools / App Management), drag MyGo Harness.app from Finder straight into the list (or click '+').")
     );
     println!(
         "  {}",
@@ -568,9 +568,9 @@ fn run_wizard() -> io::Result<ExitCode> {
         }
         let detectable = matches!(id, "accessibility" | "full_disk_access" | "screen_recording");
         let add_hint = if entry.trigger_mode == "settings_only" {
-            "Drag MyGo.app from Finder into the list (or click '+') and toggle ON"
+            "Drag MyGo Harness.app from Finder into the list (or click '+') and toggle ON"
         } else {
-            "Toggle MyGo ON (if not listed yet, switch pane or drag MyGo.app in)"
+            "Toggle MyGo Harness ON (if not listed yet, switch pane or drag MyGo Harness.app in)"
         };
         let later_hint = if entry.needs_restart {
             "; click 'Later' if asked to Quit & Reopen"

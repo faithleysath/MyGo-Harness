@@ -598,7 +598,7 @@ const ZH = {
   "Enable local signing": "一键启用本机自签",
   "Setting up signing…": "正在配置本机自签…",
   "Requesting…": "正在申请…",
-  "Locate MyGo.app": "定位 MyGo.app",
+  "Locate MyGo Harness.app": "定位 MyGo Harness.app",
   "Persists across updates": "升级不掉权限",
   "Ad-hoc (resets on update)": "临时签名（升级后权限会失效）",
   "Self-signed": "本机自签",
@@ -637,10 +637,10 @@ const ZH = {
   "Local signing enabled. Confirm Touch ID / password on Mac if prompted.": "已触发本机自签配置，如桌面弹出指纹/密码确认请点允许。",
   "Permission prompts triggered. Toggle remaining items in System Settings.": "已触发权限申请，请在系统设置中勾选剩余项目。",
   "Opened System Settings": "已打开系统设置",
-  "Revealed MyGo.app in Finder": "已在 Finder 中定位 MyGo.app",
-  "Grant once for unattended runs; permissions apply to MyGo.app and its child commands.": "一次性配置好后台权限，无人值守运行脚本与子命令时不再临时卡顿。",
-  "Drag MyGo.app or click +": "拖入 MyGo.app 或点 + 添加",
-  "Tip: Items like Full Disk Access, Developer Tools and App Management never appear automatically — click \"Locate MyGo.app\" and drag MyGo.app into the Settings list (or click '+'). If macOS asks to \"Quit & Reopen\", click \"Later\" and use \"Restart to apply\" once done.": "小提示：完全磁盘访问、开发者工具、App 管理等项默认不会自动出现在列表里，点「定位 MyGo.app」后直接把 Finder 里的 MyGo.app 拖进系统设置列表（或点左下角 + 添加）即可；如弹窗提示「退出并重新打开」，建议先点「以后」，全部拨完再点「重启服务生效」（误点也会自动拉起后台服务）。",
+  "Revealed MyGo Harness.app in Finder": "已在 Finder 中定位 MyGo Harness.app",
+  "Grant once for unattended runs; permissions apply to MyGo Harness.app and its child commands.": "一次性配置好后台权限，无人值守运行脚本与子命令时不再临时卡顿。",
+  "Drag MyGo Harness.app or click +": "拖入 MyGo Harness.app 或点 + 添加",
+  "Tip: Items like Full Disk Access, Developer Tools and App Management never appear automatically — click \"Locate MyGo Harness.app\" and drag MyGo Harness.app into the Settings list (or click '+'). If macOS asks to \"Quit & Reopen\", click \"Later\" and use \"Restart to apply\" once done.": "小提示：完全磁盘访问、开发者工具、App 管理等项默认不会自动出现在列表里，点「定位 MyGo Harness.app」后直接把 Finder 里的 MyGo Harness.app 拖进系统设置列表（或点左下角 + 添加）即可；如弹窗提示「退出并重新打开」，建议先点「以后」，全部拨完再点「重启服务生效」（误点也会自动拉起后台服务）。",
 } as const;
 
 export type Msg = keyof typeof ZH;

@@ -844,7 +844,7 @@ pub fn request_permissions(
                 let res = trigger_local_network_prompt();
                 if res == "denied" {
                     notes.push(
-                        "Local Network packet was rejected by macOS; toggle MyGo on in System Settings -> Privacy & Security -> Local Network.".into(),
+                        "Local Network packet was rejected by macOS; toggle MyGo Harness on in System Settings -> Privacy & Security -> Local Network.".into(),
                     );
                 }
             }
@@ -888,7 +888,7 @@ pub fn request_permissions(
 
     if !snapshot.signing.persists_across_updates {
         notes.push(
-            "MyGo.app is currently ad-hoc signed; enable local self-signing so granted permissions survive future updates.".into(),
+            "MyGo Harness.app is currently ad-hoc signed; enable local self-signing so granted permissions survive future updates.".into(),
         );
     }
 

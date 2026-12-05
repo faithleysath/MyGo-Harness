@@ -17,6 +17,9 @@ use std::{
     process::{Command, Stdio},
 };
 
+const APP_ICON_ICNS: &[u8] = include_bytes!("../../assets/mygo.icns");
+const LEGACY_APP_NAME: &str = "MyGo.app";
+
 #[derive(Clone, Debug, Serialize)]
 pub struct BundleInfo {
     pub installed_as_app: bool,
@@ -133,12 +136,14 @@ pub fn info_plist_xml(version: &str) -> String {
   <string>MyGo Harness</string>
   <key>CFBundleExecutable</key>
   <string>{BIN_NAME}</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>{BUNDLE_ID}</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>MyGo</string>
+  <string>MyGo Harness</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -277,7 +282,9 @@ pub fn install_bundle_from_binary(
     let staged_app = stage_parent.path().join(APP_NAME);
     let contents = staged_app.join("Contents");
     let macos_dir = contents.join("MacOS");
+    let resources_dir = contents.join("Resources");
     fs::create_dir_all(&macos_dir)?;
+    fs::create_dir_all(&resources_dir)?;
 
     let staged_bin = macos_dir.join(BIN_NAME);
     {
@@ -286,6 +293,14 @@ pub fn install_bundle_from_binary(
         io::copy(&mut src, &mut dst)?;
         dst.set_permissions(Permissions::from_mode(0o755))?;
         dst.sync_all()?;
+    }
+
+    let icon_path = resources_dir.join("AppIcon.icns");
+    {
+        let mut icon = File::create(&icon_path)?;
+        icon.write_all(APP_ICON_ICNS)?;
+        icon.set_permissions(Permissions::from_mode(0o644))?;
+        icon.sync_all()?;
     }
 
     let plist_path = contents.join("Info.plist");
@@ -299,7 +314,7 @@ pub fn install_bundle_from_binary(
     if let Err(err) = signing::sign_bundle(&staged_app, identity.as_deref()) {
         if matches!(policy, BundleSignPolicy::InstallEnsureLocal) && identity.is_some() {
             signing_warning = Some(format!(
-                "local self-signing could not sign MyGo.app ({err}); falling back to ad-hoc signature. Run 'mygo permissions' or enable signing in WebUI later."
+                "local self-signing could not sign {APP_NAME} ({err}); falling back to ad-hoc signature. Run 'mygo permissions' or enable signing in WebUI later."
             ));
             signing::sign_bundle(&staged_app, None)?;
         } else {
@@ -308,7 +323,7 @@ pub fn install_bundle_from_binary(
     }
 
     // Move staged bundle alongside `dest` in `apps` so `renameat_with(EXCHANGE)` stays atomic.
-    let sibling_stage = apps.join(format!(".MyGo.app.{}.tmp", std::process::id()));
+    let sibling_stage = apps.join(format!(".MyGo-Harness.app.{}.tmp", std::process::id()));
     let _ = fs::remove_dir_all(&sibling_stage);
     fs::rename(&staged_app, &sibling_stage)?;
     if let Err(err) = atomic_swap_bundle(&sibling_stage, &dest) {
@@ -316,8 +331,24 @@ pub fn install_bundle_from_binary(
         return Err(err);
     }
 
+    // Clean up an earlier `MyGo.app` rc bundle if it belongs to this bundle ID.
+    let legacy = apps.join(LEGACY_APP_NAME);
+    if legacy != dest
+        && let Ok(plist_text) = fs::read_to_string(legacy.join("Contents/Info.plist"))
+        && plist_text.contains(BUNDLE_ID)
+    {
+        let _ = fs::remove_dir_all(&legacy);
+    }
+
     let executable = dest.join("Contents/MacOS").join(BIN_NAME);
     ensure_cli_symlink(&link, &executable)?;
+    let _ = Command::new("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
+        .arg("-f")
+        .arg(&dest)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     let signing = signing::inspect_signing(&dest);
 
     Ok(BundleInstallOutcome {

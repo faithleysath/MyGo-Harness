@@ -765,7 +765,7 @@ function MacPermissionsPanel({
         body: { id, reveal_app: revealApp },
       });
       armPolling();
-      onToast?.(id === "reveal_app" ? t("Revealed MyGo.app in Finder") : t("Opened System Settings"), "ok");
+      onToast?.(id === "reveal_app" ? t("Revealed MyGo Harness.app in Finder") : t("Opened System Settings"), "ok");
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -823,7 +823,7 @@ function MacPermissionsPanel({
               <span class={pill.cls}>{pill.label}</span>
               {p.group === "optional" && <span class="pill">{t("Optional")}</span>}
               {p.trigger_mode === "settings_only" && p.status !== "granted" && (
-                <span class="muted xs">{t("Drag MyGo.app or click +")}</span>
+                <span class="muted xs">{t("Drag MyGo Harness.app or click +")}</span>
               )}
               {p.needs_restart && p.status !== "granted" && (
                 <span class="muted xs">{t("Restart required after toggling")}</span>
@@ -910,7 +910,7 @@ function MacPermissionsPanel({
             onClick={() => void handleOpenSettings("reveal_app", false)}
           >
             <Icon n="external" s={12} />
-            <span>{t("Locate MyGo.app")}</span>
+            <span>{t("Locate MyGo Harness.app")}</span>
           </button>
           <button
             type="button"
@@ -941,11 +941,11 @@ function MacPermissionsPanel({
         </div>
       </div>
 
-      <div class="muted small">{t("Grant once for unattended runs; permissions apply to MyGo.app and its child commands.")}</div>
+      <div class="muted small">{t("Grant once for unattended runs; permissions apply to MyGo Harness.app and its child commands.")}</div>
 
       {snap?.can_prompt_gui && (
         <div class="probe-box small muted">
-          {t("Tip: Items like Full Disk Access, Developer Tools and App Management never appear automatically — click \"Locate MyGo.app\" and drag MyGo.app into the Settings list (or click '+'). If macOS asks to \"Quit & Reopen\", click \"Later\" and use \"Restart to apply\" once done.")}
+          {t("Tip: Items like Full Disk Access, Developer Tools and App Management never appear automatically — click \"Locate MyGo Harness.app\" and drag MyGo Harness.app into the Settings list (or click '+'). If macOS asks to \"Quit & Reopen\", click \"Later\" and use \"Restart to apply\" once done.")}
         </div>
       )}
 

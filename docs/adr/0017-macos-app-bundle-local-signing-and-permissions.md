@@ -1,4 +1,4 @@
-# ADR-0017: macOS 最小 `MyGo.app` 壳、本机自签持久化与守护进程代理 TCC
+# ADR-0017: macOS 最小 `MyGo Harness.app` 壳、本机自签持久化与守护进程代理 TCC
 
 - **状态**：Accepted
 - **日期**：2026-12-05
@@ -11,9 +11,9 @@
 
 ## 决策
 
-1. **云端发版与本机装壳/重签解耦**：GitHub Actions 保持原有 6 平台瘦身发版流程与 ~3 MiB ULMO `.dmg` 裸二进制包，不引入云端签名私钥；macOS 本机 `mygo install` 与 `mygo update` 在校验 `BLAKE3SUMS` 后，将二进制装入极简 `~/Applications/MyGo.app`（`--system` 为 `/Applications/MyGo.app`），内置约 1 KiB `Info.plist`（固定 `CFBundleIdentifier=io.mygo.daemon`、`LSUIElement=true` 隐藏 Dock 图标及必要隐私文案），保留 `~/.local/bin/mygo` 为指向包内二进制的软链接，并经 APFS `RENAME_SWAP` 原子换壳。`launchd` plist 指向包内二进制并声明 `AssociatedBundleIdentifiers`。
-2. **本机免费自签持久化（`MyGo Local Signing`）**：用户级 `mygo install`（包括 `install.sh`）、`mygo permissions` 与 WebUI `POST /system/permissions/setup-signing` 均用系统自带 LibreSSL 与 `/usr/bin/security` 幂等创建/复用登录钥匙串里的 10 年 Code Signing 证书（`certificate leaf = H"<cert-hash>"`），导入时授权 `/usr/bin/codesign` 以便后续静默重签；若桌面确认不可用，`install` 降级 `ad-hoc` 并提示，而 `update` 对已证书签名的 `MyGo.app` 严守“签不过即中止、绝不静默降级”底线。
-3. **守护进程内 `dlopen` 代理 TCC 与 LaunchServices 自恢复**：CLI（经 Unix Socket）与 WebUI（经 Bearer HTTP）统一委托用户级 `mygo daemon` 在 `spawn_blocking` 中执行权限探测与触发，确保 TCC 归属到 `MyGo.app`；系统框架通过 `dlopen`/`dlsym` 按需加载（零新增 crate、不增启动链接库与空闲 RSS），并对 `AEDeterminePermissionToAutomateTarget` 施加并发有界超时与按 Bundle ID 去重以防卡死 App 阻塞轮询；当系统设置「退出并重新打开」以无参/`-psn_` 且 `ppid == 1` 拉起 `MyGo.app` 时，自动调用 `launchd` 重启服务恢复运行。
+1. **云端发版与本机装壳/重签解耦**：GitHub Actions 保持原有 6 平台瘦身发版流程与 ~3 MiB ULMO `.dmg` 裸二进制包，不引入云端签名私钥；macOS 本机 `mygo install` 与 `mygo update` 在校验 `BLAKE3SUMS` 后，将二进制装入极简 `~/Applications/MyGo Harness.app`（`--system` 为 `/Applications/MyGo Harness.app`），内置约 1 KiB `Info.plist`（固定 `CFBundleIdentifier=io.mygo.daemon`、`CFBundleName=MyGo Harness`、`LSUIElement=true` 隐藏 Dock 图标及必要隐私文案）与 30 KiB macOS 圆角图标 `Contents/Resources/AppIcon.icns`，保留 `~/.local/bin/mygo` 为指向包内二进制的软链接，并经 APFS `RENAME_SWAP` 原子换壳。`launchd` plist 指向包内二进制并声明 `AssociatedBundleIdentifiers`。
+2. **本机免费自签持久化（`MyGo Local Signing`）**：用户级 `mygo install`（包括 `install.sh`）、`mygo permissions` 与 WebUI `POST /system/permissions/setup-signing` 均用系统自带 LibreSSL 与 `/usr/bin/security` 幂等创建/复用登录钥匙串里的 10 年 Code Signing 证书（`certificate leaf = H"<cert-hash>"`），导入时授权 `/usr/bin/codesign` 以便后续静默重签；若桌面确认不可用，`install` 降级 `ad-hoc` 并提示，而 `update` 对已证书签名的 `MyGo Harness.app` 严守“签不过即中止、绝不静默降级”底线。
+3. **守护进程内 `dlopen` 代理 TCC 与 LaunchServices 自恢复**：CLI（经 Unix Socket）与 WebUI（经 Bearer HTTP）统一委托用户级 `mygo daemon` 在 `spawn_blocking` 中执行权限探测与触发，确保 TCC 归属到 `MyGo Harness.app`；系统框架通过 `dlopen`/`dlsym` 按需加载（零新增 crate、不增启动链接库与空闲 RSS），并对 `AEDeterminePermissionToAutomateTarget` 施加并发有界超时与按 Bundle ID 去重以防卡死 App 阻塞轮询；当系统设置「退出并重新打开」以无参/`-psn_` 且 `ppid == 1` 拉起 `MyGo Harness.app` 时，自动调用 `launchd` 重启服务恢复运行。
 
 ## 放弃的方案与原因
 

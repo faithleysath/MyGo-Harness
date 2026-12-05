@@ -457,7 +457,7 @@ pub fn resolve_update_identity(existing_bundle: &Path) -> io::Result<Option<Stri
         let info = inspect_signing(existing_bundle);
         if matches!(info.mode, "self_signed" | "developer_id") {
             let authority = info.authority.ok_or_else(|| {
-                io::Error::other("installed MyGo.app is signed but has no Authority name")
+                io::Error::other("installed MyGo Harness.app is signed but has no Authority name")
             })?;
             let lookup = find_identity(&authority);
             return lookup.valid_sha1.map(Some).ok_or_else(|| {
