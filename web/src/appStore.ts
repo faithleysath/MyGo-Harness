@@ -382,6 +382,10 @@ export async function triggerSystemRestart(): Promise<void> {
   beginRestartRecovery(null);
 }
 
+export function notifyServiceRestarting(): void {
+  beginRestartRecovery(null);
+}
+
 export async function loadCatalog(): Promise<void> {
   const [providers, models] = await Promise.all([
     apiFetch<ProviderInfo[]>("/providers?include_archived=true"),

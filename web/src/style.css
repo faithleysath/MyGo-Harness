@@ -2457,6 +2457,28 @@ dialog.ui-dialog[open]:not([data-closing])::backdrop {
 .probe-ok { background: var(--ok-soft); border-color: transparent; }
 .probe-err { background: var(--danger-soft); color: var(--danger); border-color: transparent; }
 
+.perm-list { display: flex; flex-direction: column; gap: 6px; }
+.perm-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.perm-row-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.perm-row-info { flex: 1; min-width: 200px; display: flex; flex-direction: column; gap: 3px; }
+.perm-targets { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.perm-custom-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.perm-custom-row input { flex: 1; min-width: 200px; }
+
 .usage-toolbar {
   display: flex;
   align-items: center;

@@ -335,9 +335,23 @@ fn extract_zip_binary(archive: &Path, dir: &Path) -> io::Result<tempfile::NamedT
     Ok(dst)
 }
 
+pub(crate) fn work_dir(dest: &Path) -> io::Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = crate::macos::bundle::app_bundle_from_executable(dest) {
+        return bundle
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| io::Error::other("app bundle has no parent directory"));
+    }
+    dest.parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| io::Error::other("executable has no parent directory"))
+}
+
 fn install_extracted_binary(
     dest: &Path,
     dir: &Path,
+    version: &str,
     file: tempfile::NamedTempFile,
 ) -> io::Result<()> {
     let archive = file.into_temp_path();
@@ -349,10 +363,27 @@ fn install_extracted_binary(
             .as_file()
             .set_permissions(fs::Permissions::from_mode(0o755))?;
         extracted.as_file().sync_all()?;
-        extracted.persist(dest).map_err(|e| e.error)?;
+        if let Some(bundle) = crate::macos::bundle::app_bundle_from_executable(dest) {
+            let scope = if crate::macos::bundle::app_bundle_path(Scope::System)
+                .is_ok_and(|p| p == bundle)
+            {
+                Scope::System
+            } else {
+                Scope::User
+            };
+            crate::macos::bundle::install_bundle_from_binary(
+                scope,
+                extracted.path(),
+                version,
+                crate::macos::bundle::BundleSignPolicy::UpdatePreserve,
+            )?;
+        } else {
+            extracted.persist(dest).map_err(|e| e.error)?;
+        }
     }
     #[cfg(target_os = "linux")]
     {
+        let _ = version;
         use std::os::unix::fs::PermissionsExt;
         let extracted = extract_tar_gz_binary(&archive, dir)?;
         extracted
@@ -363,6 +394,7 @@ fn install_extracted_binary(
     }
     #[cfg(windows)]
     {
+        let _ = version;
         let extracted = extract_zip_binary(&archive, dir)?;
         extracted.as_file().sync_all()?;
         let temp = extracted.into_temp_path();
@@ -446,18 +478,17 @@ pub(crate) fn effective_release_config(
 pub(crate) fn install_downloaded_binary(
     dest: &Path,
     expected_current: &str,
+    new_version: &str,
     file: tempfile::NamedTempFile,
 ) -> io::Result<()> {
-    let dir = dest
-        .parent()
-        .ok_or_else(|| io::Error::other("executable has no parent directory"))?;
-    let _lock = update_lock(dir)?;
+    let dir = work_dir(dest)?;
+    let _lock = update_lock(&dir)?;
     if installed_version(dest)? != expected_current {
         return Err(io::Error::other(
             "installed version changed during download; retry update",
         ));
     }
-    install_extracted_binary(dest, dir, file)?;
+    install_extracted_binary(dest, &dir, new_version, file)?;
     Ok(())
 }
 
@@ -469,10 +500,8 @@ pub fn run(scope: Scope, channel: Option<String>, source: Option<String>) -> io:
     scope.check()?;
     let asset = platform_asset()?;
     let dest = resolve_target_binary(Some(scope))?;
-    let dir = dest
-        .parent()
-        .ok_or_else(|| io::Error::other("executable has no parent directory"))?;
-    let _lock = update_lock(dir)?;
+    let dir = work_dir(&dest)?;
+    let _lock = update_lock(&dir)?;
     let managed = service::is_installed(scope)?;
     let current = installed_version(&dest)?;
     let channel = override_value(channel, "MYGO_RELEASE_CHANNEL")?;
@@ -497,7 +526,7 @@ pub fn run(scope: Scope, channel: Option<String>, source: Option<String>) -> io:
         &channel,
         &current,
         &asset,
-        dir,
+        &dir,
     ))?;
     let Some((version, file)) = downloaded else {
         println!("mygo {current} {}", crate::Style::stdout().good("is up to date"));
@@ -509,7 +538,7 @@ pub fn run(scope: Scope, channel: Option<String>, source: Option<String>) -> io:
         ));
     }
     let restart = service::is_installed(scope)? && service::is_running(scope)?;
-    install_extracted_binary(&dest, dir, file)?;
+    install_extracted_binary(&dest, &dir, &version, file)?;
     println!("{} mygo {current} to {version} at {}", crate::Style::stdout().good("updated"), dest.display());
     if restart {
         service::run(scope, service::Action::Restart)

@@ -86,6 +86,24 @@ pub fn data_dir(scope: Scope) -> io::Result<PathBuf> {
     Ok(Service::new(scope)?.data)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn active_user_socket() -> io::Result<Option<PathBuf>> {
+    let svc = Service::new(Scope::User)?;
+    if svc.config.try_exists()?
+        && let Some(pid) = svc.running_pid()?
+    {
+        let sock = svc.socket_path();
+        if query_service_runtime(&sock, pid)?.is_some() {
+            return Ok(Some(sock));
+        }
+    }
+    let default = crate::socket::default_path()?;
+    if crate::socket::query_runtime(&default).is_ok_and(|info| info.is_some()) {
+        return Ok(Some(default));
+    }
+    Ok(None)
+}
+
 struct Service {
     scope: Scope,
     binary: PathBuf,
@@ -345,6 +363,9 @@ pub fn run(scope: Scope, action: Action) -> io::Result<ExitCode> {
                 println!("service is not installed ({})", svc.config.display());
             }
             if remove_binary {
+                #[cfg(target_os = "macos")]
+                install::remove_installed(scope)?;
+                #[cfg(not(target_os = "macos"))]
                 install::remove_binary(&svc.binary)?;
             }
         }

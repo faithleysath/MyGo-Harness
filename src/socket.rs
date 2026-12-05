@@ -80,6 +80,69 @@ pub(crate) fn query_json<T: serde::de::DeserializeOwned>(
     Ok(Some(value))
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn call_json<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    method: &str,
+    route: &str,
+    body: Option<&serde_json::Value>,
+    timeout: Duration,
+) -> io::Result<Option<T>> {
+    let mut stream = UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let payload = body
+        .map(|v| serde_json::to_vec(v).map_err(|e| io::Error::other(e.to_string())))
+        .transpose()?;
+    if let Some(bytes) = payload.as_deref() {
+        write!(
+            stream,
+            "{method} {route} HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            bytes.len()
+        )?;
+        stream.write_all(bytes)?;
+    } else {
+        write!(
+            stream,
+            "{method} {route} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )?;
+    }
+    let mut buf = Vec::new();
+    (&stream).take(262_144).read_to_end(&mut buf)?;
+    let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed HTTP response",
+        ));
+    };
+    let head = std::str::from_utf8(&buf[..split])
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let status_line = head.lines().next().unwrap_or_default();
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body_bytes = &buf[split + 4..];
+    if code == 204 {
+        return Ok(None);
+    }
+    if !(200..300).contains(&code) {
+        let msg = serde_json::from_slice::<serde_json::Value>(body_bytes)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+            .unwrap_or_else(|| format!("daemon returned HTTP {code} for {method} {route}"));
+        return Err(io::Error::other(msg));
+    }
+    let value: T = serde_json::from_slice(body_bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid daemon response for {route}: {e}"),
+        )
+    })?;
+    Ok(Some(value))
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn query_runtime(path: &Path) -> io::Result<Option<RuntimeInfo>> {
     query_json(path, RUNTIME_PATH)

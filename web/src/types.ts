@@ -830,3 +830,58 @@ export interface ChangelogResponse {
   release_version: string;
   entries: ChangelogEntry[];
 }
+
+export interface MacBundleInfo {
+  installed_as_app: boolean;
+  bundle_path: string | null;
+  expected_bundle_path: string | null;
+  bundle_id: string;
+  executable_path: string;
+}
+
+export interface MacSigningInfo {
+  mode: "self_signed" | "developer_id" | "adhoc" | "unsigned";
+  authority: string | null;
+  persists_across_updates: boolean;
+  designated_requirement: string | null;
+  identity_present: boolean;
+  identity_trusted: boolean;
+}
+
+export interface MacAutomationTarget {
+  bundle_id: string;
+  name: string;
+  status: "granted" | "denied" | "not_determined" | "not_running" | "unknown";
+}
+
+export interface MacPermissionEntry {
+  id: string;
+  group: "core" | "optional";
+  status: "granted" | "denied" | "partial" | "not_determined" | "manual" | "unknown";
+  trigger_mode: "direct_dialog" | "prompt_and_settings" | "settings_only";
+  needs_restart: boolean;
+  settings_url: string;
+  targets?: MacAutomationTarget[];
+}
+
+export interface MacPermissionsSnapshot {
+  bundle: MacBundleInfo;
+  signing: MacSigningInfo;
+  running_mode: SystemMode;
+  can_prompt_gui: boolean;
+  permissions: MacPermissionEntry[];
+}
+
+export interface MacRequestPermissionsResult {
+  requested: string[];
+  opened_settings: string[];
+  revealed_app: boolean;
+  notes: string[];
+  snapshot: MacPermissionsSnapshot;
+}
+
+export interface MacSetupSigningResult {
+  signing: MacSigningInfo;
+  restarting: boolean;
+  message: string;
+}

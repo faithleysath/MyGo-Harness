@@ -1,4 +1,6 @@
-use crate::{BIN_NAME, VERSION, service};
+#[cfg(not(target_os = "macos"))]
+use crate::BIN_NAME;
+use crate::{VERSION, service};
 use rustix::{
     fs::{CWD, OFlags, RenameFlags, renameat_with},
     process::geteuid,
@@ -26,11 +28,18 @@ pub fn home() -> io::Result<PathBuf> {
 
 impl Scope {
     pub fn binary(self) -> io::Result<PathBuf> {
-        Ok(match self {
-            Self::User => home()?.join(".local/bin"),
-            Self::System => PathBuf::from("/usr/local/bin"),
+        #[cfg(target_os = "macos")]
+        {
+            crate::macos::bundle::bundle_executable_path(self)
         }
-        .join(BIN_NAME))
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(match self {
+                Self::User => home()?.join(".local/bin"),
+                Self::System => PathBuf::from("/usr/local/bin"),
+            }
+            .join(BIN_NAME))
+        }
     }
 
     pub fn check(self) -> io::Result<()> {
@@ -123,39 +132,89 @@ pub fn install(scope: Scope) -> io::Result<()> {
 pub fn copy_binary(scope: Scope, flags: RenameFlags) -> io::Result<()> {
     scope.check()?;
     let src = fs::canonicalize(env::current_exe()?)?;
-    let dest = scope.binary()?;
-    if same_file(&src, &dest)? {
-        println!("mygo {VERSION} is already installed at {}", dest.display());
-        return Ok(());
-    }
-    let bin_dir = dest.parent().unwrap();
-    if !bin_dir.try_exists()? {
-        fs::create_dir_all(bin_dir)?;
-        fs::set_permissions(bin_dir, Permissions::from_mode(0o755))?;
-    }
-    atomic_write(&dest, 0o755, flags, |file| {
-        io::copy(&mut File::open(src)?, file)?;
-        Ok(())
-    })?;
-    println!("installed mygo {VERSION} to {}", dest.display());
-    if scope == Scope::User
-        && !env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| p == bin_dir)
+    #[cfg(target_os = "macos")]
     {
+        let _ = flags;
+        let outcome = crate::macos::bundle::install_bundle_from_binary(
+            scope,
+            &src,
+            VERSION,
+            crate::macos::bundle::BundleSignPolicy::InstallEnsureLocal,
+        )?;
         println!(
-            "{} add {} to PATH",
-            crate::Style::stdout().dim("note:"),
-            bin_dir.display()
+            "installed mygo {VERSION} to {} (symlink: {})",
+            outcome.bundle.display(),
+            outcome.symlink.display()
         );
+        if outcome.signing.persists_across_updates {
+            let auth = outcome.signing.authority.as_deref().unwrap_or("local certificate");
+            println!(
+                "{} signed with {auth} (macOS permissions persist across updates)",
+                crate::Style::stdout().good("signing:")
+            );
+        } else if let Some(warning) = outcome.signing_warning {
+            eprintln!("{} {warning}", crate::Style::stderr().warning("warning:"));
+        }
+        let bin_dir = outcome.symlink.parent().unwrap();
+        if scope == Scope::User
+            && !env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| p == bin_dir)
+        {
+            println!(
+                "{} add {} to PATH",
+                crate::Style::stdout().dim("note:"),
+                bin_dir.display()
+            );
+        }
+        if service::is_installed(scope)? {
+            println!(
+                "run `{}` to use the new executable",
+                scope.command("service restart")
+            );
+        }
+        Ok(())
     }
-    if service::is_installed(scope)? {
-        println!(
-            "run `{}` to use the new executable",
-            scope.command("service restart")
-        );
+    #[cfg(not(target_os = "macos"))]
+    {
+        let dest = scope.binary()?;
+        if same_file(&src, &dest)? {
+            println!("mygo {VERSION} is already installed at {}", dest.display());
+            return Ok(());
+        }
+        let bin_dir = dest.parent().unwrap();
+        if !bin_dir.try_exists()? {
+            fs::create_dir_all(bin_dir)?;
+            fs::set_permissions(bin_dir, Permissions::from_mode(0o755))?;
+        }
+        atomic_write(&dest, 0o755, flags, |file| {
+            io::copy(&mut File::open(src)?, file)?;
+            Ok(())
+        })?;
+        println!("installed mygo {VERSION} to {}", dest.display());
+        if scope == Scope::User
+            && !env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| p == bin_dir)
+        {
+            println!(
+                "{} add {} to PATH",
+                crate::Style::stdout().dim("note:"),
+                bin_dir.display()
+            );
+        }
+        if service::is_installed(scope)? {
+            println!(
+                "run `{}` to use the new executable",
+                scope.command("service restart")
+            );
+        }
+        Ok(())
     }
-    Ok(())
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn remove_installed(scope: Scope) -> io::Result<()> {
+    crate::macos::bundle::remove_bundle_and_symlink(scope)
+}
+
+#[cfg(not(target_os = "macos"))]
 pub(super) fn remove_binary(dest: &Path) -> io::Result<()> {
     match fs::remove_file(dest) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {

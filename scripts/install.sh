@@ -347,6 +347,11 @@ main() {
     if [ -n "$scope_suffix" ]; then
         say "  sudo mygo webui --system --no-open   # show a sign-in link for your browser"
     else
+        case "$target" in
+            *-apple-darwin)
+                say "  mygo permissions      # one-click macOS permissions wizard (or Settings -> General in WebUI)"
+                ;;
+        esac
         say "  mygo webui            # open the WebUI and sign in automatically"
     fi
     say "  mygo service status$scope_suffix   # view service and connection details"

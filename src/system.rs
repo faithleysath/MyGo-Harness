@@ -228,6 +228,16 @@ pub fn routes(app: App) -> Router {
         .route("/system/changelog", get(get_changelog))
         .route("/system/update", post(start_update))
         .route("/system/restart", post(trigger_restart))
+        .route("/system/permissions", get(get_permissions))
+        .route("/system/permissions/request", post(request_permissions))
+        .route(
+            "/system/permissions/open-settings",
+            post(open_permission_settings),
+        )
+        .route(
+            "/system/permissions/setup-signing",
+            post(setup_permission_signing),
+        )
         .with_state(app)
 }
 
@@ -393,10 +403,7 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
             .await
             .map_err(|e| Error::internal(e.to_string()))?
             .map_err(|e| Error::internal(e.to_string()))?;
-        let dir = dest
-            .parent()
-            .ok_or_else(|| Error::internal("executable has no parent directory"))?
-            .to_path_buf();
+        let dir = update::work_dir(&dest).map_err(|e| Error::internal(e.to_string()))?;
         let dest_for_probe = dest.clone();
         let installed_ver = tokio::task::spawn_blocking(move || {
             update::probe_installed_version(&dest_for_probe)
@@ -466,8 +473,14 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
                 },
             );
 
+            let version_for_install = version.clone();
             let install_res = tokio::task::spawn_blocking(move || {
-                update::install_downloaded_binary(&dest, &installed_ver, file)
+                update::install_downloaded_binary(
+                    &dest,
+                    &installed_ver,
+                    &version_for_install,
+                    file,
+                )
             })
             .await;
 
@@ -616,5 +629,167 @@ async fn trigger_restart(State(app): State<App>) -> Result<(StatusCode, Json<Upd
             bg_guard.disarm();
         });
         Ok((StatusCode::ACCEPTED, Json(status)))
+    }
+}
+
+async fn get_permissions(State(app): State<App>) -> Result<Json<serde_json::Value>> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        return Err(Error(
+            StatusCode::NOT_IMPLEMENTED,
+            "macOS permission management is only available on macOS".into(),
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let scope = app.system.running_scope().await;
+        let mode = app.system.mode().await;
+        let snapshot = tokio::task::spawn_blocking(move || {
+            crate::macos::permissions::collect_snapshot(scope, mode, &[])
+        })
+        .await
+        .map_err(|e| Error::internal(e.to_string()))?;
+        Ok(Json(
+            serde_json::to_value(snapshot).map_err(|e| Error::internal(e.to_string()))?,
+        ))
+    }
+}
+
+async fn request_permissions(
+    State(app): State<App>,
+    body: Option<Json<serde_json::Value>>,
+) -> Result<Json<serde_json::Value>> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, body);
+        return Err(Error(
+            StatusCode::NOT_IMPLEMENTED,
+            "macOS permission management is only available on macOS".into(),
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let input: crate::macos::permissions::RequestPermissionsInput = match body {
+            Some(Json(val)) => {
+                serde_json::from_value(val).map_err(|e| Error::bad(e.to_string()))?
+            }
+            None => crate::macos::permissions::RequestPermissionsInput::default(),
+        };
+        let scope = app.system.running_scope().await;
+        let mode = app.system.mode().await;
+        let result = tokio::task::spawn_blocking(move || {
+            crate::macos::permissions::request_permissions(scope, mode, input)
+        })
+        .await
+        .map_err(|e| Error::internal(e.to_string()))?
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::InvalidInput {
+                Error::bad(e.to_string())
+            } else {
+                Error::internal(e.to_string())
+            }
+        })?;
+        Ok(Json(
+            serde_json::to_value(result).map_err(|e| Error::internal(e.to_string()))?,
+        ))
+    }
+}
+
+async fn open_permission_settings(
+    State(app): State<App>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<StatusCode> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, body);
+        return Err(Error(
+            StatusCode::NOT_IMPLEMENTED,
+            "macOS permission management is only available on macOS".into(),
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let input: crate::macos::permissions::OpenSettingsInput =
+            serde_json::from_value(body).map_err(|e| Error::bad(e.to_string()))?;
+        let scope = app.system.running_scope().await;
+        tokio::task::spawn_blocking(move || {
+            crate::macos::permissions::open_settings_pane(&input.id, input.reveal_app, scope)
+        })
+        .await
+        .map_err(|e| Error::internal(e.to_string()))?
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::InvalidInput {
+                Error::bad(e.to_string())
+            } else {
+                Error::internal(e.to_string())
+            }
+        })?;
+        Ok(StatusCode::NO_CONTENT)
+    }
+}
+
+async fn setup_permission_signing(State(app): State<App>) -> Result<Json<serde_json::Value>> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        return Err(Error(
+            StatusCode::NOT_IMPLEMENTED,
+            "macOS local code signing is only available on macOS".into(),
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let scope = app.system.running_scope().await;
+        if scope == Some(Scope::System) {
+            return Err(Error::bad(
+                "local code signing is only supported for user-scope services (LaunchAgent)",
+            ));
+        }
+        if app
+            .system
+            .busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(Error::conflict(
+                "an update, restart, or signing task is already in progress",
+            ));
+        }
+        let mut guard = BusyGuard::new(app.clone());
+        let signing = tokio::task::spawn_blocking(move || {
+            crate::macos::permissions::setup_local_signing(Scope::User)
+        })
+        .await
+        .map_err(|e| Error::internal(e.to_string()))?
+        .map_err(|e| Error::internal(e.to_string()))?;
+
+        let restarting = scope == Some(Scope::User);
+        if restarting {
+            let bg_app = app.clone();
+            guard.disarm();
+            tokio::spawn(async move {
+                let mut bg_guard = BusyGuard::new(bg_app.clone());
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                let _ = tokio::task::spawn_blocking(|| service::trigger_self_restart(Scope::User))
+                    .await;
+                bg_guard.disarm();
+            });
+        }
+
+        let message = if restarting {
+            "Local code signing is enabled. Restarting daemon to apply the new signature.".into()
+        } else {
+            "Local code signing is enabled for ~/Applications/MyGo.app. Restart the daemon to apply the new signature.".into()
+        };
+
+        let result = crate::macos::permissions::SetupSigningResult {
+            signing,
+            restarting,
+            message,
+        };
+        Ok(Json(
+            serde_json::to_value(result).map_err(|e| Error::internal(e.to_string()))?,
+        ))
     }
 }

@@ -21,6 +21,8 @@ static ALLOC: heap::Direct = heap::Direct;
 mod install;
 #[cfg(windows)]
 mod launcher;
+#[cfg(target_os = "macos")]
+mod macos;
 mod mcp;
 mod media;
 mod model;
@@ -140,6 +142,11 @@ fn help() {
             "service",
             "Manage the background service for the current user",
         );
+        #[cfg(target_os = "macos")]
+        s.row(
+            "permissions",
+            "Check and grant macOS permissions for unattended runs",
+        );
     }
     s.row(
         "exec",
@@ -235,6 +242,8 @@ enum Cli {
     Webui(webui_cli::Options),
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     Update(install::Scope, Option<String>, Option<String>),
+    #[cfg(target_os = "macos")]
+    Permissions(macos::cli::Action),
     #[cfg(windows)]
     Launcher,
     Exit(ExitCode),
@@ -366,6 +375,12 @@ fn parse() -> std::result::Result<Cli, String> {
         Some("daemon") => return DaemonOptions::parse(args),
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         Some("update") => return update::parse(args),
+        Some("permissions") => {
+            cfg_select! {
+                target_os = "macos" => { return macos::cli::parse(args); }
+                _ => { return Err("permissions is only supported on macOS".into()); }
+            }
+        }
         Some(name @ ("install" | "uninstall" | "service")) => {
             cfg_select! {
                 any(target_os = "macos", target_os = "linux", windows) => { return service::parse(name, args); }
@@ -537,6 +552,10 @@ fn main() -> ExitCode {
         Ok(Cli::Update(scope, channel, source)) => {
             return update::run(scope, channel, source)
                 .map_or_else(cli_error, |_| ExitCode::SUCCESS);
+        }
+        #[cfg(target_os = "macos")]
+        Ok(Cli::Permissions(action)) => {
+            return macos::cli::run(action).unwrap_or_else(cli_error);
         }
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         Ok(Cli::Webui(options)) => {

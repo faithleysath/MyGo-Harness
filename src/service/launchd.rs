@@ -160,6 +160,7 @@ impl Service {
 <plist version="1.0">
 <dict>
   <key>Label</key><string>{LABEL}</string>
+  <key>AssociatedBundleIdentifiers</key><array><string>{bundle_id}</string></array>
   <key>ProgramArguments</key><array><string>{binary}</string><string>daemon</string><string>--foreground</string><string>--unix-socket</string><string>{socket}</string></array>
   <key>WorkingDirectory</key><string>{data}</string>
   <key>RunAtLoad</key><true/>
@@ -171,6 +172,7 @@ impl Service {
 </dict>
 </plist>
 "#,
+                bundle_id = crate::macos::BUNDLE_ID,
                 exit_timeout = EXIT_TIMEOUT.as_secs(),
             )
         })?;
