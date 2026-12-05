@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [v0.1.1-rc.4] - 2026-12-05
+
+### Added
+- **Dual-stack fixed default P2P port (`UDP 26947`) & explicit public address override**: Cluster endpoints now bind `0.0.0.0:26947` alongside optional `[::]:26947` (auto-incrementing across `26947..26996` on port collision before falling back to an OS ephemeral dual-stack port) while preserving standalone lazy-standby (`0` UDP sockets until joining or inviting); added the repeatable `--cluster-public-addr <IP:PORT>` CLI flag for static EIP/port-forwarded deployments.
+- **Zero-new-crate 1-hop peer-relay & holepunching fallback**: Implemented `PeerRelayTransport` (`src/cluster/relay.rs`) over `iroh` `CustomTransport` to multiplex strictly 1-hop encrypted QUIC datagrams across existing authenticated `CLUSTER_ALPN` connections (`direct_peers` PEX advertisements), paired with a 3-tier `ClusterPathSelector` (Direct IPv6/IPv4 > `iroh` official relay > 1-hop `peer_relay`) so NATted peers sharing a reachable cluster peer stay connected even if public `iroh` relays are unreachable.
+- **4-tier public IP self-healing & Schema v2 migration**: Added idempotent forward migration `migrations/0002_cluster_domain_and_public_addrs.sql` (`PRAGMA user_version = 2`, adding `local_node.domain`, `local_node.last_public_addrs`, and `cluster_peers.domain`); combines explicit `--cluster-public-addr`, mutually-authenticated Peer-STUN `observed_addr` exchange, a lazy zero-dependency RFC 5389 STUN fallback (`src/cluster/stun.rs`), synchronous boot restoration of matching-port `last_public_addrs`, and cached global-IP preservation for 1:1 NAT cloud VPS nodes.
+- **Per-node DDNS `domain` with RFC 2782 SRV + dual-stack A/AAAA resolution**: Nodes can configure an optional domain (editable in WebUI `Settings -> Cluster`, replicated via `meta_seq`, and embedded in invites, including domain-only invites); `src/cluster/dns.rs` resolves `_mygo._udp.<domain>` SRV records (priority/weight sorted) plus dual-stack A/AAAA records, falling back to previously known peer ports and default `26947` with 60 s bounded caching invalidated immediately on dial failure.
+- **P2P port visibility & Linux firewall setup**: Surfaced live `p2p_port`, `default_p2p_port`, `domain`, `bound_addrs`, `public_addrs`, and `peer_relay` paths across `mygo service status`, `GET /cluster`, `src/openapi.json`, and WebUI (`Settings -> Cluster`); `scripts/install.sh` now automatically opens `26947/udp` in active Linux `ufw`/`firewalld` firewalls when run as root (opt-out via `MYGO_NO_FIREWALL=1`) and prints exact non-root `sudo` and cloud security group hints.
+
+### Changed
+- **Automatic newcomer name disambiguation on cluster join (`CLUSTER_WIRE_VERSION = 4`, breaking wire bump)**: `mygo/join/1` `AuthMsg::Admission` now transmits occupied cluster names (nodes, active providers, and shared MCP servers) so joining newcomers automatically suffix colliding node names (`-2`, `-3`, …) and colliding provider/MCP names (` (<node_name>)`, including local-only MCPs while skipping self-IDs on rejoin) without mutating existing cluster members; bumped `CLUSTER_WIRE_VERSION` from `3` to `4` (existing cluster nodes should upgrade together).
+- Updated [ADR-0014](docs/adr/0014-on-demand-quic-four-alpn-planes-and-split-wire-encoding.md), `README.md`, `README.zh-CN.md`, and `how-it-work/08-cluster-sync-and-execution.md` to document wire v4 join disambiguation, fixed dual-stack `UDP 26947`, DDNS SRV/AAAA, public IP self-healing, and 1-hop peer-relay fallback.
+
 ## [v0.1.1-rc.3] - 2026-12-05
 
 ### Added
