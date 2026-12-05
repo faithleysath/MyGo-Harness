@@ -49,7 +49,7 @@ semver = "1.0.28"
 semver = "1.0.28"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs", "net", "process"] }
+rustix = { version = "1", features = ["fs", "net", "process", "termios"] }
 
 [target.'cfg(windows)'.build-dependencies]
 find-msvc-tools = "0.1.16"

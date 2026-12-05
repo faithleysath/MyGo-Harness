@@ -207,9 +207,116 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
     Ok(Cli::Exec(options))
 }
 
-struct Endpoint {
-    base_url: String,
-    token: Option<String>,
+pub(crate) struct Endpoint {
+    pub(crate) base_url: String,
+    pub(crate) token: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct ConnectArgs {
+    pub(crate) url: Option<String>,
+    pub(crate) token: Option<String>,
+    #[cfg(unix)]
+    pub(crate) socket: Option<PathBuf>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) system: bool,
+}
+
+impl ConnectArgs {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self.system && (self.socket.is_some() || self.url.is_some()) {
+            return Err("--system cannot be combined with --unix-socket or --url".into());
+        }
+        #[cfg(unix)]
+        if self.socket.is_some() && self.url.is_some() {
+            return Err("--unix-socket and --url cannot be used together".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resolve_endpoint(&self) -> io::Result<Endpoint> {
+        let env_url = std::env::var("MYGO_URL").ok().filter(|s| !s.trim().is_empty());
+        let env_token = std::env::var("MYGO_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let explicit_token = self.token.clone().or(env_token);
+
+        #[cfg(unix)]
+        let use_local_socket = self.socket.is_some();
+        #[cfg(not(unix))]
+        let use_local_socket = false;
+
+        if let Some(url) = self
+            .url
+            .clone()
+            .or_else(|| (!use_local_socket).then_some(env_url).flatten())
+        {
+            return Ok(Endpoint {
+                base_url: url.trim_end_matches('/').to_owned(),
+                token: explicit_token,
+            });
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let info = if let Some(path) = &self.socket {
+                crate::socket::query_runtime(path)
+                    .and_then(|info| {
+                        info.ok_or_else(|| {
+                            io::Error::other("daemon did not provide runtime information")
+                        })
+                    })
+                    .map_err(|e| {
+                        io::Error::new(e.kind(), format!("query {}: {e}", path.display()))
+                    })?
+            } else {
+                let scope = if self.system {
+                    crate::install::Scope::System
+                } else {
+                    crate::install::Scope::User
+                };
+                crate::service::webui_runtime(scope).map_err(|e| {
+                    if self.system && e.kind() == io::ErrorKind::PermissionDenied {
+                        io::Error::new(
+                            e.kind(),
+                            format!("{e}; try running with sudo or pass --url and --token"),
+                        )
+                    } else {
+                        io::Error::new(
+                            e.kind(),
+                            format!("{e} (start the daemon with 'mygo daemon' or pass --url)"),
+                        )
+                    }
+                })?
+            };
+            let addr = normalize_local_addr(info.listen);
+            Ok(Endpoint {
+                base_url: format!("http://{addr}"),
+                token: explicit_token.or(Some(info.token)),
+            })
+        }
+
+        #[cfg(windows)]
+        {
+            let info = crate::service::runtime(crate::install::Scope::User).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("{e} (start the service or pass --url and --token)"),
+                )
+            })?;
+            let addr = normalize_local_addr(info.listen);
+            Ok(Endpoint {
+                base_url: format!("http://{addr}"),
+                token: explicit_token.or(Some(info.token)),
+            })
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        Err(io::Error::other(
+            "pass --url <URL> (and --token <TOKEN>) to connect to a MyGo daemon on this platform",
+        ))
+    }
 }
 
 fn normalize_local_addr(mut addr: SocketAddr) -> SocketAddr {
@@ -260,80 +367,15 @@ impl Options {
     }
 
     fn resolve_endpoint(&self) -> io::Result<Endpoint> {
-        let env_url = std::env::var("MYGO_URL").ok().filter(|s| !s.trim().is_empty());
-        let env_token = std::env::var("MYGO_TOKEN")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        let explicit_token = self.token.clone().or(env_token);
-
-        #[cfg(unix)]
-        let use_local_socket = self.socket.is_some();
-        #[cfg(not(unix))]
-        let use_local_socket = false;
-
-        if let Some(url) = self.url.clone().or_else(|| (!use_local_socket).then_some(env_url).flatten()) {
-            return Ok(Endpoint {
-                base_url: url.trim_end_matches('/').to_owned(),
-                token: explicit_token,
-            });
-        }
-
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        {
-            let info = if let Some(path) = &self.socket {
-                crate::socket::query_runtime(path)
-                    .and_then(|info| {
-                        info.ok_or_else(|| {
-                            io::Error::other("daemon did not provide runtime information")
-                        })
-                    })
-                    .map_err(|e| io::Error::new(e.kind(), format!("query {}: {e}", path.display())))?
-            } else {
-                let scope = if self.system {
-                    crate::install::Scope::System
-                } else {
-                    crate::install::Scope::User
-                };
-                crate::service::webui_runtime(scope).map_err(|e| {
-                    if self.system && e.kind() == io::ErrorKind::PermissionDenied {
-                        io::Error::new(
-                            e.kind(),
-                            format!("{e}; try running with sudo or pass --url and --token"),
-                        )
-                    } else {
-                        io::Error::new(
-                            e.kind(),
-                            format!("{e} (start the daemon with 'mygo daemon' or pass --url)"),
-                        )
-                    }
-                })?
-            };
-            let addr = normalize_local_addr(info.listen);
-            Ok(Endpoint {
-                base_url: format!("http://{addr}"),
-                token: explicit_token.or(Some(info.token)),
-            })
-        }
-
-        #[cfg(windows)]
-        {
-            let info = crate::service::runtime(crate::install::Scope::User).map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("{e} (start the service or pass --url and --token)"),
-                )
-            })?;
-            let addr = normalize_local_addr(info.listen);
-            Ok(Endpoint {
-                base_url: format!("http://{addr}"),
-                token: explicit_token.or(Some(info.token)),
-            })
-        }
-
-        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-        Err(io::Error::other(
-            "pass --url <URL> (and --token <TOKEN>) to connect to a MyGo daemon on this platform",
-        ))
+        let args = ConnectArgs {
+            url: self.url.clone(),
+            token: self.token.clone(),
+            #[cfg(unix)]
+            socket: self.socket.clone(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            system: self.system,
+        };
+        args.resolve_endpoint()
     }
 
     pub fn run(self) -> ExitCode {
