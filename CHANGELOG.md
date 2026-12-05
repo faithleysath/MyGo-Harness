@@ -6,6 +6,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [v0.2.0] - 2026-12-05
+
+This stable minor release consolidates all changes from `v0.1.1-rc.1` through `v0.1.1-rc.5` together with the redesigned Cluster WebUI, headless `mygo cluster` CLI, and single-hop remote node WebUI & API perspective proxy.
+
+### Added
+- **Single-hop remote node WebUI & API perspective proxy (`/nodes/{node_id}/` & `/nodes/{node_id}/api/{*rest}`)**:
+  - Browse and manage any online cluster peer whose dual-sided ACL permits `mygo_api` directly from the local host node's WebUI—serving the target node's own embedded `app.js` / `app.css` (gzip + ETag `304` passthrough) so frontend and backend versions always stay in exact lockstep with zero wire/ALPN protocol bump.
+  - Streams REST, 50 MiB attachments, and live SSE (`/events`, `/sessions/{sid}/events`) over the authenticated post-quantum QUIC `cap` plane; mounts `/nodes/{node_id}/api/*` strictly on the outer authenticated router (never on `internal_router`) to structurally forbid `A -> B -> C` multi-hop chaining, blocks `/cluster/root/*`, `/_runtime`, and self-proxying, strips `Authorization`/`Cookie`, and remaps upstream `401` to `502`.
+  - Added `can_proxy_api` to `GET /cluster` (`ClusterPeerView`), sidebar top node-perspective switcher (with new-tab support), "Open WebUI ↗" shortcut on Cluster peer cards, persistent top remote-view banner with offline/denied detection and one-click return, per-node `localStorage` isolation, and Composer host/view node disambiguation.
+- **Headless `mygo cluster` CLI subcommand suite**:
+  - Added full terminal cluster management for SSH/headless servers (`status`, `self`, `identity`, `init`, `join`, `leave`, `sync`, `ticket`, `grant`, `acl`, `revoke`, `admin list`, `admin prepare`, `root grant-admin`, `root revoke-admin`, `root override`) reusing local Unix Socket / Windows Named Pipe / `--system` / `--url`+`--token` discovery and `--json`.
+  - Zero new crates: hidden no-echo TTY prompts (`rustix::termios` on Unix, Console API on Windows) with `Zeroizing`, stdin automation (`--passphrase-stdin` / `--mnemonic-stdin`), pure bare-token `stdout` for piping, human duration parsing (`10m`, `24h`, `7d`, `never`), and device-name / label / unique-prefix resolution.
+- **Redesigned Cluster WebUI (`Settings -> Cluster`)**:
+  - Simplified cluster onboarding and daily management with plain-language copy, hover `?` tooltips, 3 directional custom ACL groups (inbound tools, synced data, outbound cluster capabilities), targeted API-bypass and runner-dependency warnings, and role-baseline preservation when switching to custom permissions.
+- **Full-stack post-quantum cluster governance & non-equal 4-plane ACL (from `v0.1.1-rc.5`)**:
+  - Unified `aws-lc-rs` with `X25519MLKEM768` TLS 1.3 + decoupled `ML-DSA-65` node identities (`nod_...`) + 24-word BIP-39 Root key (`SLH-DSA-SHA2-128s`, never stored on disk) + password-locked `ML-DSA-65` Admin vaults (`Argon2id + ChaCha20-Poly1305`).
+  - Deterministic two-pass signed governance log (`gov_events`), single-use tickets (`mygo-ticket-v1:...`), offline grants (`mygo-grant-v1:...`), `Admin`/`Member`/`Worker`/`Observer`/`Custom` ACL presets with optional expiry leases, zero-data-leak `Worker` isolation, and local daemon `--cap-deny` / `--worker-mode` hard ceilings.
+- **Cluster networking resilience & NAT traversal (from `v0.1.1-rc.4`)**:
+  - Dual-stack fixed default P2P port (`UDP 26947`), repeatable `--cluster-public-addr`, zero-new-crate 1-hop `peer_relay` transport fallback, 4-tier public IP self-healing (Peer-STUN + lazy RFC 5389 STUN), per-node DDNS `domain` (RFC 2782 SRV + dual-stack A/AAAA), automatic newcomer name disambiguation on join, and Linux `ufw`/`firewalld` `26947/udp` setup in `scripts/install.sh`.
+- **macOS `MyGo Harness.app` bundle, local self-signing & permissions wizard (from `v0.1.1-rc.1..rc.3`)**:
+  - Headless `~/Applications/MyGo Harness.app` packaging with native squircle icon, persistent `MyGo Local Signing` across updates, `mygo permissions` CLI & WebUI TCC wizard, macOS `phys_footprint` memory telemetry, structured `http.request` error codes with sanitized cause chains, and stream-indexed `models.dev` cache with idle eviction.
+
+### Changed
+- **Breaking from `v0.1.0` — Schema v3 & Wire v5 (`PRAGMA user_version = 3`, `CLUSTER_WIRE_VERSION = 5`)**: Replaced shared `cluster_secret` and `cluster_peer_states` with standalone-by-default startup and post-quantum Root/Admin governance tables. Existing `v0.1.0` databases must start fresh; `v0.1.1-rc.5` databases upgrade in place with zero migration required.
+- Updated `src/openapi.json` to `0.2.0` (including `ClusterPeerView.can_proxy_api` and `/nodes/{node_id}/api/{path}`).
+
 ## [v0.1.1-rc.5] - 2026-12-05
 
 ### Added
