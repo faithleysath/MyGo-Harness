@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [v0.1.1-rc.3] - 2026-12-05
+
+### Added
+- **macOS physical footprint telemetry (`process.footprint_bytes`)**: Switched macOS process telemetry to a single `TASK_VM_INFO` (rev1) Mach call to report `phys_footprint` (matching macOS Activity Monitor) alongside `resident_size` in `GET /runtime` (omitted on Linux/Windows) and updated `src/openapi.json` and the WebUI Runtime Panel (`Settings -> General`) to display `Mem <footprint> (RSS <rss>)` on macOS.
+
+### Changed
+- **Stream-indexed `models.dev` cache & idle auto-eviction**: Eliminated duplicate in-memory storage of parsed `PresetModel` structs in `catalog::Directory` by streaming providers into a single compact `Bytes` buffer with a lightweight provider offset index (~80 entries) and decoding a single provider slice on demand during `GET /providers/{id}/remote-models`, cutting live retained heap objects by >90%; added a background `catalog::reap_idle` task (60 s sweep, 10 min idle / 6 h TTL) that drops the buffer and runs `heap::trim()` so the ~2.8 MiB `mmap` allocation returns directly to the OS when idle.
+
 ## [v0.1.1-rc.2] - 2026-12-05
 
 ### Changed
