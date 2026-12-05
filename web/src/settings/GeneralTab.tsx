@@ -822,6 +822,9 @@ function MacPermissionsPanel({
               <strong>{copy ? t(copy.name) : p.id}</strong>
               <span class={pill.cls}>{pill.label}</span>
               {p.group === "optional" && <span class="pill">{t("Optional")}</span>}
+              {p.trigger_mode === "settings_only" && p.status !== "granted" && (
+                <span class="muted xs">{t("Drag MyGo.app or click +")}</span>
+              )}
               {p.needs_restart && p.status !== "granted" && (
                 <span class="muted xs">{t("Restart required after toggling")}</span>
               )}
@@ -939,6 +942,12 @@ function MacPermissionsPanel({
       </div>
 
       <div class="muted small">{t("Grant once for unattended runs; permissions apply to MyGo.app and its child commands.")}</div>
+
+      {snap?.can_prompt_gui && (
+        <div class="probe-box small muted">
+          {t("Tip: Items like Full Disk Access, Developer Tools and App Management never appear automatically — click \"Locate MyGo.app\" and drag MyGo.app into the Settings list (or click '+'). If macOS asks to \"Quit & Reopen\", click \"Later\" and use \"Restart to apply\" once done.")}
+        </div>
+      )}
 
       {snap && (
         <div class="system-meta-row">

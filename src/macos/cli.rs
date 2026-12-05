@@ -1,15 +1,21 @@
 use crate::{
     Cli,
     install::Scope,
-    macos::permissions::{ALL_PERMISSION_IDS, CORE_PERMISSION_IDS},
+    macos::{
+        bundle,
+        permissions::{ALL_PERMISSION_IDS, CORE_PERMISSION_IDS},
+    },
     service, socket,
     style::Style,
 };
 use serde::Deserialize;
 use serde_json::json;
 use std::{
+    env,
     ffi::OsString,
+    fs,
     io::{self, IsTerminal, Write},
+    os::unix::process::parent_id,
     path::{Path, PathBuf},
     process::ExitCode,
     sync::{
@@ -25,6 +31,7 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub enum Action {
     Wizard,
+    AppRelaunch,
     Status { json: bool },
     Request {
         ids: Vec<String>,
@@ -32,6 +39,26 @@ pub enum Action {
         no_open: bool,
     },
     Sign,
+}
+
+/// Detect when macOS LaunchServices launches `MyGo.app` directly (e.g., when the user clicks
+/// "Quit & Reopen" in System Settings or double-clicks `MyGo.app` in Finder/Spotlight).
+pub fn is_app_relaunch(first_arg: Option<&str>) -> bool {
+    if first_arg.is_some_and(|arg| arg.starts_with("-psn_")) {
+        return true;
+    }
+    if first_arg.is_some()
+        || io::stdin().is_terminal()
+        || io::stdout().is_terminal()
+        || parent_id() != 1
+    {
+        return false;
+    }
+    env::current_exe()
+        .and_then(fs::canonicalize)
+        .or_else(|_| env::current_exe())
+        .ok()
+        .is_some_and(|exe| bundle::app_bundle_from_executable(&exe).is_some())
 }
 
 #[derive(Deserialize)]
@@ -60,6 +87,7 @@ struct PermissionView {
     id: String,
     group: String,
     status: String,
+    trigger_mode: String,
     needs_restart: bool,
     #[serde(default)]
     targets: Option<Vec<AutoTargetView>>,
@@ -371,6 +399,15 @@ fn run_setup_signing(sock: &Path) -> io::Result<PathBuf> {
 
 pub fn run(action: Action) -> io::Result<ExitCode> {
     match action {
+        Action::AppRelaunch => {
+            // System Settings "Quit & Reopen" terminates the launchd daemon (which exits 0)
+            // and relaunches MyGo.app with no arguments. Hand control back to launchd cleanly.
+            thread::sleep(Duration::from_millis(250));
+            if service::is_installed(Scope::User)? {
+                return service::run(Scope::User, service::Action::Restart);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Action::Status { json: true } => {
             let sock = ensure_running_daemon_socket()?;
             let raw: serde_json::Value =
@@ -478,8 +515,16 @@ fn run_wizard() -> io::Result<ExitCode> {
 
     let interactive = io::stdin().is_terminal();
     println!(
-        "\n{} Guided System Settings toggles (MyGo.app will be highlighted in Finder for easy '+' adding):",
+        "\n{} Guided System Settings toggles (MyGo.app will be highlighted in Finder):",
         s.heading("[3/3]")
+    );
+    println!(
+        "  {}",
+        s.dim("Tip 1: If MyGo is not listed yet (e.g. Full Disk Access / Developer Tools / App Management), drag MyGo.app from Finder straight into the list (or click '+').")
+    );
+    println!(
+        "  {}",
+        s.dim("Tip 2: If macOS asks to \"Quit & Reopen\", click \"Later\" — this wizard restarts the service automatically at the end.")
     );
 
     let manual_order = [
@@ -522,15 +567,23 @@ fn run_wizard() -> io::Result<ExitCode> {
             continue;
         }
         let detectable = matches!(id, "accessibility" | "full_disk_access" | "screen_recording");
+        let add_hint = if entry.trigger_mode == "settings_only" {
+            "Drag MyGo.app from Finder into the list (or click '+') and toggle ON"
+        } else {
+            "Toggle MyGo ON (if not listed yet, switch pane or drag MyGo.app in)"
+        };
+        let later_hint = if entry.needs_restart {
+            "; click 'Later' if asked to Quit & Reopen"
+        } else {
+            ""
+        };
         if detectable {
             print!(
-                "     Toggle {} ON in System Settings (auto-detects, or press Enter for next): ",
-                s.good("MyGo")
+                "     {add_hint}{later_hint} (auto-detects, or press Enter for next): "
             );
         } else {
             print!(
-                "     Enable {} in System Settings, then press Enter to continue: ",
-                s.good("MyGo")
+                "     {add_hint}{later_hint}, then press Enter to continue: "
             );
         }
         let _ = io::stdout().flush();

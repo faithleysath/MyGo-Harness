@@ -348,12 +348,23 @@ fn parse() -> std::result::Result<Cli, String> {
     let Some(command) = args.next() else {
         cfg_select! {
             windows => { return Ok(Cli::Launcher); }
+            target_os = "macos" => {
+                if macos::cli::is_app_relaunch(None) {
+                    return Ok(Cli::Permissions(macos::cli::Action::AppRelaunch));
+                }
+                help();
+                return Ok(Cli::Exit(ExitCode::SUCCESS));
+            }
             _ => {
                 help();
                 return Ok(Cli::Exit(ExitCode::SUCCESS));
             }
         }
     };
+    #[cfg(target_os = "macos")]
+    if macos::cli::is_app_relaunch(command.to_str()) {
+        return Ok(Cli::Permissions(macos::cli::Action::AppRelaunch));
+    }
     match command.to_str() {
         Some("-h" | "--help" | "-V" | "--version") => {
             if let Some(extra) = args.next() {

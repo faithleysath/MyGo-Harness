@@ -639,6 +639,8 @@ const ZH = {
   "Opened System Settings": "已打开系统设置",
   "Revealed MyGo.app in Finder": "已在 Finder 中定位 MyGo.app",
   "Grant once for unattended runs; permissions apply to MyGo.app and its child commands.": "一次性配置好后台权限，无人值守运行脚本与子命令时不再临时卡顿。",
+  "Drag MyGo.app or click +": "拖入 MyGo.app 或点 + 添加",
+  "Tip: Items like Full Disk Access, Developer Tools and App Management never appear automatically — click \"Locate MyGo.app\" and drag MyGo.app into the Settings list (or click '+'). If macOS asks to \"Quit & Reopen\", click \"Later\" and use \"Restart to apply\" once done.": "小提示：完全磁盘访问、开发者工具、App 管理等项默认不会自动出现在列表里，点「定位 MyGo.app」后直接把 Finder 里的 MyGo.app 拖进系统设置列表（或点左下角 + 添加）即可；如弹窗提示「退出并重新打开」，建议先点「以后」，全部拨完再点「重启服务生效」（误点也会自动拉起后台服务）。",
 } as const;
 
 export type Msg = keyof typeof ZH;
