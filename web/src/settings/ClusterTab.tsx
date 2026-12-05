@@ -18,6 +18,28 @@ import type { ToastItem } from "../ui.tsx";
 
 type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;
 
+function HelpTip({ text, align = "left" }: { text: string; align?: "left" | "right" }) {
+  return (
+    <span
+      class={`help-tip${align === "right" ? " align-right" : ""}`}
+      tabIndex={0}
+      aria-label={text}
+    >
+      ?
+      <span class="help-tip-pop" role="tooltip">{text}</span>
+    </span>
+  );
+}
+
+function LabelWithTip({ label, tip, align = "left" }: { label: string; tip?: string; align?: "left" | "right" }) {
+  return (
+    <span class="field-label-row">
+      <span>{label}</span>
+      {tip && <HelpTip text={tip} align={align} />}
+    </span>
+  );
+}
+
 function natLabelKey(nat?: string): Msg {
   if (nat === "cone") return "Cone NAT";
   if (nat === "symmetric") return "Symmetric NAT";
@@ -120,17 +142,13 @@ function presetPillCls(preset: AclPreset, isAdmin?: boolean): string {
   return "";
 }
 
-function summarizeProvidedCaps(p: CapPrimitives): string[] {
-  const out: string[] = [];
-  if (p.fs) out.push("fs");
-  if (p.http) out.push("http");
-  if (p.proc) out.push("proc");
-  if (p.mcp) out.push("mcp");
-  if (p.mygo_api) out.push("mygo_api");
-  return out;
-}
-
-const PRIM_KEYS: Array<keyof CapPrimitives> = ["fs", "http", "proc", "mcp", "mygo_api"];
+const PRIM_META: Array<{ key: keyof CapPrimitives; label: Msg }> = [
+  { key: "fs", label: "Files" },
+  { key: "proc", label: "Shell / Exec" },
+  { key: "http", label: "HTTP" },
+  { key: "mcp", label: "MCP" },
+  { key: "mygo_api", label: "API" },
+];
 
 function parseExpirySecs(choice: string): number | null {
   switch (choice) {
@@ -150,24 +168,30 @@ function parseExpirySecs(choice: string): number | null {
 export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: () => void; onToast?: ToastFn }) {
   const { locale, t } = useI18n();
   const [status, setStatus] = useState<ClusterStatus | null>(null);
+
+  // Self edit drawer (collapsed by default!)
+  const [editingSelf, setEditingSelf] = useState(false);
   const [selfName, setSelfName] = useState("");
   const [selfDesc, setSelfDesc] = useState("");
   const [selfDomain, setSelfDomain] = useState("");
-  const [selfIdentity, setSelfIdentity] = useState("");
+  const [busySave, setBusySave] = useState(false);
 
-  // Standalone create cluster
+  // Standalone mode tabs: Create vs Join
+  const [standaloneTab, setStandaloneTab] = useState<"create" | "join">("create");
   const [initPassphrase, setInitPassphrase] = useState("");
   const [initLabel, setInitLabel] = useState("");
   const [busyInit, setBusyInit] = useState(false);
   const [createdMnemonic, setCreatedMnemonic] = useState("");
 
-  // Join token
+  // Join / switch cluster
+  const [showSwitchBox, setShowSwitchBox] = useState(false);
   const [joinToken, setJoinToken] = useState("");
   const [pendingForceToken, setPendingForceToken] = useState("");
   const [busyJoin, setBusyJoin] = useState(false);
 
-  // Issue ticket / offline grant
-  const [enrollMode, setEnrollMode] = useState<"none" | "ticket" | "grant">("none");
+  // Add device drawer (collapsed by default!)
+  const [showAddDevice, setShowAddDevice] = useState(false);
+  const [enrollKind, setEnrollKind] = useState<"ticket" | "grant">("ticket");
   const [enrollPreset, setEnrollPreset] = useState<AclPreset>("worker");
   const [enrollAcl, setEnrollAcl] = useState<NodeAcl>(() => defaultAclForPreset("worker"));
   const [enrollExpiry, setEnrollExpiry] = useState("never");
@@ -177,8 +201,9 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
   const [busyEnroll, setBusyEnroll] = useState(false);
   const [issuedToken, setIssuedToken] = useState("");
   const [issuedKind, setIssuedKind] = useState<"ticket" | "grant" | null>(null);
+  const [issuedTtlMin, setIssuedTtlMin] = useState(10);
 
-  // Per-peer ACL edit / revoke
+  // Per-peer inline ACL edit / remove
   const [editingPeerId, setEditingPeerId] = useState<string | null>(null);
   const [editPreset, setEditPreset] = useState<AclPreset>("worker");
   const [editAcl, setEditAcl] = useState<NodeAcl>(() => defaultAclForPreset("worker"));
@@ -191,7 +216,8 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
   const [revokePassphrase, setRevokePassphrase] = useState("");
   const [busyRevoke, setBusyRevoke] = useState(false);
 
-  // Admin & Root Governance
+  // Advanced Admin & Recovery Key (1 action tab visible at a time)
+  const [govAction, setGovAction] = useState<"prepare" | "approve" | "disable" | "override">("approve");
   const [prepPassphrase, setPrepPassphrase] = useState("");
   const [prepLabel, setPrepLabel] = useState("");
   const [busyPrep, setBusyPrep] = useState(false);
@@ -202,7 +228,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
   const [busyGrantAdmin, setBusyGrantAdmin] = useState(false);
 
   const [revokeAdminId, setRevokeAdminId] = useState("");
-  const [revokeAdminSeq, setRevokeAdminSeq] = useState("");
+  const [revokeAdminScope, setRevokeAdminScope] = useState<"future" | "all">("future");
   const [revokeAdminReason, setRevokeAdminReason] = useState("");
   const [revokeAdminAlsoNode, setRevokeAdminAlsoNode] = useState(true);
   const [revokeAdminMnemonic, setRevokeAdminMnemonic] = useState("");
@@ -216,7 +242,6 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
   const [busyOverride, setBusyOverride] = useState(false);
 
   const [busySync, setBusySync] = useState(false);
-  const [busySave, setBusySave] = useState(false);
   const [busyLeave, setBusyLeave] = useState(false);
   const [confirmLeave, setConfirmLeave] = useState(false);
   const [notice, setNotice] = useState("");
@@ -228,6 +253,9 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
     setSelfName(st.self.name);
     setSelfDesc(st.self.description);
     setSelfDomain(st.self.domain || "");
+    if (!st.self.is_active_admin && !st.self.revoked) {
+      setGovAction((cur) => (cur === "approve" ? "prepare" : cur));
+    }
   };
 
   useEffect(() => {
@@ -241,6 +269,17 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
         selfDomain.trim() !== (status.self.domain || ""))
   );
 
+  const copyMyIdentity = async () => {
+    setErr("");
+    try {
+      const res = await apiFetch<{ identity: string }>("/cluster/identity");
+      await navigator.clipboard.writeText(res.identity);
+      onToast?.(t("Copied device ID code"), "ok");
+    } catch (ex) {
+      setErr(errorMessage(ex));
+    }
+  };
+
   const saveSelf = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!selfDirty || busySave) return;
@@ -253,6 +292,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
         body: { name: selfName, description: selfDesc, domain: selfDomain.trim() },
       });
       await load();
+      setEditingSelf(false);
       onClusterChanged();
       onToast?.(t("Node info saved"), "ok");
     } catch (ex) {
@@ -262,28 +302,15 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
     }
   };
 
-  const toggleIdentity = async () => {
-    if (selfIdentity) {
-      setSelfIdentity("");
-      return;
-    }
-    setErr("");
-    try {
-      const res = await apiFetch<{ identity: string }>("/cluster/identity");
-      setSelfIdentity(res.identity);
-    } catch (ex) {
-      setErr(errorMessage(ex));
-    }
-  };
-
   const triggerSync = async () => {
     setErr("");
     setNotice("");
     setBusySync(true);
     try {
       const res = await apiFetch<ClusterSyncSummary>("/cluster/sync", { method: "POST", body: {} });
-      setNotice(
-        `${t("Synced:")} ${res.peers_queried} ${t("peers queried")}, ${res.catalog_rows_updated} ${t("catalog updated")}, ${res.sessions_updated} ${t("sessions updated")}`
+      onToast?.(
+        `${t("Synced:")} ${res.peers_queried} ${t("peers queried")}, ${res.catalog_rows_updated} ${t("catalog updated")}, ${res.sessions_updated} ${t("sessions updated")}`,
+        "ok"
       );
       await load();
       onClusterChanged();
@@ -333,7 +360,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
     setBusyEnroll(true);
     try {
       const expSecs = parseExpirySecs(enrollExpiry);
-      if (enrollMode === "ticket") {
+      if (enrollKind === "ticket") {
         const res = await apiFetch<{ ticket: string }>("/cluster/tickets", {
           method: "POST",
           body: {
@@ -346,7 +373,8 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
         });
         setIssuedToken(res.ticket);
         setIssuedKind("ticket");
-      } else if (enrollMode === "grant") {
+        setIssuedTtlMin(Math.round(ticketTtlSecs / 60));
+      } else {
         const res = await apiFetch<{ grant: string }>("/cluster/grants", {
           method: "POST",
           body: {
@@ -392,6 +420,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
       });
       setJoinToken("");
       setPendingForceToken("");
+      setShowSwitchBox(false);
       const renamedParts: string[] = [];
       if (res.renamed?.node) {
         renamedParts.push(`${t("Node")} ${res.renamed.node.from} → ${res.renamed.node.to}`);
@@ -463,7 +492,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
       setEditPassphrase("");
       await load();
       onClusterChanged();
-      onToast?.(t("ACL updated"), "ok");
+      onToast?.(t("Permissions updated"), "ok");
     } catch (ex) {
       setErr(errorMessage(ex));
     } finally {
@@ -487,7 +516,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
       setRevokeReason("");
       await load();
       onClusterChanged();
-      onToast?.(t("Node revoked"), "ok");
+      onToast?.(t("Device removed"), "ok");
     } catch (ex) {
       setErr(errorMessage(ex));
     } finally {
@@ -507,7 +536,8 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
       setSelfDomain(st.self.domain || "");
       setIssuedToken("");
       setIssuedKind(null);
-      setEnrollMode("none");
+      setShowAddDevice(false);
+      setShowSwitchBox(false);
       setPendingForceToken("");
       setPreparedRequest("");
       setConfirmLeave(false);
@@ -563,7 +593,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
       setGrantAdminMnemonic("");
       await load();
       onClusterChanged();
-      onToast?.(t("Admin granted"), "ok");
+      onToast?.(t("Admin approved"), "ok");
     } catch (ex) {
       setErr(errorMessage(ex));
     } finally {
@@ -578,24 +608,22 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
     setNotice("");
     setBusyRevokeAdmin(true);
     try {
-      const trimmedSeq = revokeAdminSeq.trim();
-      const seqNum = trimmedSeq === "" ? null : Number(trimmedSeq);
       await apiFetch("/cluster/root/revoke-admin", {
         method: "POST",
         body: {
           mnemonic: revokeAdminMnemonic.trim(),
           admin_key_id: revokeAdminId,
-          valid_through_seq: seqNum != null && Number.isFinite(seqNum) ? seqNum : null,
+          valid_through_seq: revokeAdminScope === "all" ? 0 : null,
           reason: revokeAdminReason.trim(),
           also_revoke_node: revokeAdminAlsoNode,
         },
       });
       setRevokeAdminMnemonic("");
       setRevokeAdminReason("");
-      setRevokeAdminSeq("");
+      setRevokeAdminId("");
       await load();
       onClusterChanged();
-      onToast?.(t("Admin revoked"), "ok");
+      onToast?.(t("Admin disabled"), "ok");
     } catch (ex) {
       setErr(errorMessage(ex));
     } finally {
@@ -624,7 +652,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
       setOverrideReason("");
       await load();
       onClusterChanged();
-      onToast?.(t("Root override applied"), "ok");
+      onToast?.(t("Override applied"), "ok");
     } catch (ex) {
       setErr(errorMessage(ex));
     } finally {
@@ -633,7 +661,11 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
   };
 
   const isClustered = status?.mode === "cluster";
+  const activePeers = (status?.peers || []).filter((p) => !p.revoked);
+  const revokedPeers = (status?.peers || []).filter((p) => p.revoked);
+  const onlineCount = activePeers.filter((p) => p.online && !p.expired).length;
   const activeAdmins = (status?.admins || []).filter((a) => !a.revoked);
+  const mnemonicWords = createdMnemonic ? createdMnemonic.trim().split(/\s+/) : [];
 
   return (
     <div class="tab-stack">
@@ -641,22 +673,28 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
       {notice && <div class="probe-box probe-ok small">{notice}</div>}
 
       {createdMnemonic && (
-        <section class="panel" style="border-color: var(--warn, #d97706)">
+        <section class="panel mnemonic-panel">
           <div class="panel-head">
-            <h4>{t("Root Recovery Mnemonic (shown once)")}</h4>
-            <CopyBtn text={createdMnemonic} label={t("Copy")} />
+            <div class="row gap-1">
+              <h4>{t("Recovery phrase (24 words)")}</h4>
+              <HelpTip text={t("Master key for the cluster — never stored on disk. Only needed to add/disable admins or force-remove a device.")} />
+            </div>
+            <CopyBtn text={createdMnemonic} label={t("Copy all")} />
           </div>
           <div class="small muted">
-            {t("Write down these 24 words offline. They derive the post-quantum Root key (SLH-DSA) and are never stored on disk.")}
+            {t("Shown once. Save these 24 words offline — they are never stored on disk.")}
           </div>
-          <textarea rows={3} readOnly class="mono small" value={createdMnemonic} />
+          <div class="mnemonic-grid">
+            {mnemonicWords.map((w, idx) => (
+              <div key={`${idx}-${w}`} class="mnemonic-word">
+                <span class="mnemonic-idx">{idx + 1}.</span>
+                <span>{w}</span>
+              </div>
+            ))}
+          </div>
           <div class="row gap-1">
-            <button
-              type="button"
-              class="btn-primary btn-xs"
-              onClick={() => setCreatedMnemonic("")}
-            >
-              {t("I have backed up the 24-word mnemonic")}
+            <button type="button" class="btn-primary btn-xs" onClick={() => setCreatedMnemonic("")}>
+              {t("Saved, hide this")}
             </button>
           </div>
         </section>
@@ -664,111 +702,77 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
 
       {status?.self.revoked && (
         <div class="err-inline">
-          {t("This node has been revoked from the cluster. Leave cluster to return to standalone mode.")}
+          {t("This device was removed from the cluster. Leave cluster to switch back to standalone mode.")}
         </div>
       )}
 
-      <section class="panel">
-        <div class="panel-head">
-          <div class="row gap-1" style="flex-wrap:wrap">
-            <h4>{t("This Node")}</h4>
-            {status && (
-              <span class={`pill ${isClustered ? "pill-succeeded" : ""}`}>
-                {isClustered ? t("Clustered") : t("Standalone")}
-              </span>
-            )}
-            {status && isClustered && (
-              <span class={`pill ${presetPillCls(status.self.preset, status.self.is_active_admin)}`}>
-                {t(presetLabelKey(status.self.preset))}
-              </span>
-            )}
-            {status?.self.is_active_admin && (
-              <span class="pill pill-succeeded">{t("Active Admin")}</span>
-            )}
-            {status?.self.cap_ceiling.worker_mode && (
-              <span class="pill pill-paused">{t("Worker Ceiling")}</span>
-            )}
-            {status?.self.local_only && <span class="pill">{t("Local-only")}</span>}
-          </div>
-          <div class="row gap-1">
-            <button type="button" class="btn-ghost btn-xs" onClick={toggleIdentity}>
-              {selfIdentity ? t("Hide Identity") : t("Show Identity")}
-            </button>
-            {isClustered && (
-              <button type="button" class="btn-ghost btn-xs" disabled={busySync} onClick={triggerSync}>
-                <Icon n="refresh" s={12} />
-                <span>{busySync ? t("Syncing…") : t("Sync Now")}</span>
-              </button>
-            )}
-          </div>
-        </div>
-        {status && (
-          <>
-            <div class="row gap-1 small" style="min-width:0">
-              <span class="muted" style="flex-shrink:0;white-space:nowrap">{t("Node ID")}:</span>
-              <code class="md-inline-code mono truncate" style="min-width:0;flex:1">{status.self.node_id}</code>
-              <CopyBtn text={status.self.node_id} />
-              <span class="pill mono">{status.self.os}/{status.self.arch}</span>
-            </div>
-            {isClustered && (
-              <div class="row gap-1 small" style="min-width:0">
-                <span class="muted" style="flex-shrink:0;white-space:nowrap">{t("Cluster ID")}:</span>
-                <code class="md-inline-code mono truncate" style="min-width:0;flex:1">{status.cluster_id}</code>
-                <CopyBtn text={status.cluster_id} />
-                <span class="pill mono">{t("Gov rev")} #{status.gov_rev}</span>
-                {status.active_ticket_count > 0 && (
-                  <span class="pill mono">{t("Pending tickets")}: {status.active_ticket_count}</span>
-                )}
-              </div>
-            )}
-            {selfIdentity && (
-              <div class="form-box">
-                <div class="row gap-1" style="justify-content:space-between">
-                  <span class="small muted">{t("Node Identity")} (mygo-identity-v1)</span>
-                  <CopyBtn text={selfIdentity} label={t("Copy")} />
-                </div>
-                <textarea rows={2} readOnly class="mono small" value={selfIdentity} />
-              </div>
-            )}
-            <div class="meta-inline small">
-              <span class={`pill mono ${status.self.p2p_port != null ? "pill-succeeded" : ""}`}>
-                {status.self.p2p_port != null
-                  ? `P2P UDP :${status.self.p2p_port}`
-                  : `P2P ${t("standby")} · UDP :${status.self.default_p2p_port}`}
-              </span>
-              {status.self.domain && <span class="pill mono">{status.self.domain}</span>}
-              {status.self.net && (
-                <>
-                  <span class={`pill ${status.self.net.nat_v4 === "symmetric" ? "pill-paused" : ""}`}>
-                    IPv4: {t(natLabelKey(status.self.net.nat_v4))}
-                  </span>
-                  {status.self.net.udp_v4 && <span class="pill mono">UDPv4</span>}
-                  {status.self.net.udp_v6 && <span class="pill mono">UDPv6</span>}
-                  {status.self.net.preferred_relay && (
-                    <span class="pill mono" title={status.self.net.preferred_relay}>
-                      {t("Relay")}: {shortRelayHost(status.self.net.preferred_relay)}
-                      {(() => {
-                        const hit = status.self.net?.relay_latencies.find(
-                          (r) => r.url === status.self.net?.preferred_relay
-                        );
-                        return hit ? ` ${formatMs(hit.rtt_ms)}` : "";
-                      })()}
-                    </span>
-                  )}
-                  {status.self.net.captive_portal && (
-                    <span class="pill pill-failed">{t("Captive portal detected")}</span>
-                  )}
-                </>
-              )}
-              {status.self.hlc_drift_ms != null && (
-                <span
-                  class={`pill mono ${Math.abs(status.self.hlc_drift_ms) > 100 ? "pill-paused" : ""}`}
-                  title={t("HLC drift")}
-                >
-                  {t("HLC drift")}: {status.self.hlc_drift_ms >= 0 ? "+" : ""}{status.self.hlc_drift_ms}ms
+      {/* Compact This Device Card */}
+      {status && (
+        <section class="panel">
+          <div class="panel-head">
+            <div class="row gap-1" style="flex-wrap:wrap">
+              <h4>{status.self.name || t("This Node")}</h4>
+              {isClustered ? (
+                <span class={`pill ${presetPillCls(status.self.preset, status.self.is_active_admin)}`}>
+                  {status.self.is_active_admin ? t("Admin") : t(presetLabelKey(status.self.preset))}
                 </span>
+              ) : (
+                <span class="pill">{t("Standalone")}</span>
               )}
+              {status.self.cap_ceiling.worker_mode && (
+                <span class="pill pill-paused">{t("Worker Ceiling")}</span>
+              )}
+              {status.self.local_only && <span class="pill">{t("Local-only")}</span>}
             </div>
+            <div class="row gap-1">
+              {isClustered && (
+                <button type="button" class="btn-ghost btn-xs" disabled={busySync} onClick={triggerSync}>
+                  <Icon n="refresh" s={12} />
+                  <span>{busySync ? t("Syncing") : t("Sync Now")}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                class={editingSelf ? "btn-primary btn-xs" : "btn-ghost btn-xs"}
+                onClick={() => setEditingSelf(!editingSelf)}
+              >
+                {editingSelf ? t("Cancel") : t("Edit")}
+              </button>
+            </div>
+          </div>
+
+          <div class="meta-inline xs muted">
+            <span class="mono">{status.self.os}/{status.self.arch}</span>
+            <span>·</span>
+            <span class="mono">
+              {status.self.p2p_port != null
+                ? `UDP :${status.self.p2p_port}`
+                : `${t("standby")} (:${status.self.default_p2p_port})`}
+            </span>
+            {status.self.description && (
+              <>
+                <span>·</span>
+                <span class="truncate">{status.self.description}</span>
+              </>
+            )}
+            {status.self.domain && (
+              <>
+                <span>·</span>
+                <span class="mono">{status.self.domain}</span>
+              </>
+            )}
+            {isClustered && (
+              <>
+                <span>·</span>
+                <span class="row gap-1">
+                  <span class="mono">{status.cluster_id.slice(0, 12)}…</span>
+                  <CopyBtn text={status.cluster_id} />
+                </span>
+              </>
+            )}
+          </div>
+
+          {editingSelf && (
             <form class="form-box" onSubmit={saveSelf}>
               <div class="grid-2">
                 <label class="field">
@@ -777,221 +781,229 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                 </label>
                 <label class="field">
                   <span>{t("Description")}</span>
-                  <input value={selfDesc} onInput={(e) => setSelfDesc(e.currentTarget.value)} />
+                  <input
+                    value={selfDesc}
+                    placeholder={t("Optional, e.g. My Mac")}
+                    onInput={(e) => setSelfDesc(e.currentTarget.value)}
+                  />
                 </label>
               </div>
               <label class="field">
-                <span>{t("Domain (optional)")}</span>
+                <LabelWithTip
+                  label={t("Domain (optional)")}
+                  tip={t("Optional dynamic DNS hostname. Resolves _mygo._udp.<domain> SRV first, then A/AAAA.")}
+                />
                 <input
                   value={selfDomain}
                   placeholder="home.example.com"
                   onInput={(e) => setSelfDomain(e.currentTarget.value)}
                 />
-                <span class="muted xs">
-                  {t("Dynamic public hostname; resolves _mygo._udp.<domain> SRV then A/AAAA")}
-                </span>
               </label>
               <div class="row gap-1">
                 <button type="submit" class="btn-primary btn-xs" disabled={!selfDirty || busySave}>
                   {busySave ? t("Saving…") : t("Save")}
                 </button>
+                <button type="button" class="btn-ghost btn-xs" onClick={() => setEditingSelf(false)}>
+                  {t("Cancel")}
+                </button>
               </div>
             </form>
-            <details class="release-settings-details">
-              <summary class="release-settings-summary">
-                <Icon n="chevron" s={12} cls="chev" />
-                <span>{t("Network & NAT")}</span>
-                <span style="margin-left:auto" onClick={(e) => e.stopPropagation()}>
-                  <CopyBtn text={JSON.stringify(status, null, 2)} label={t("Copy JSON")} />
-                </span>
-              </summary>
-              <div class="obs-detail-stack small" style="padding-top:8px">
-                <div class="obs-kv-grid mono xs">
-                  <div class="obs-kv">
-                    <span class="muted">{t("P2P port")}</span>
-                    <span>
-                      {status.self.p2p_port != null
-                        ? `udp :${status.self.p2p_port}`
-                        : `${t("standby")} (default udp :${status.self.default_p2p_port})`}
-                    </span>
-                  </div>
-                  <div class="obs-kv">
-                    <span class="muted">iroh ID</span>
-                    <span class="truncate">{status.self.iroh_endpoint_id}</span>
-                  </div>
-                  {status.self.bound_addrs.length > 0 && (
-                    <div class="obs-kv">
-                      <span class="muted">{t("Bound UDP")}</span>
-                      <span>{status.self.bound_addrs.join(", ")}</span>
-                    </div>
-                  )}
-                  {status.self.public_addrs.length > 0 && (
-                    <div class="obs-kv">
-                      <span class="muted">{t("Public addrs")}</span>
-                      <span>{status.self.public_addrs.join(", ")}</span>
-                    </div>
-                  )}
-                  {status.self.net && (
-                    <>
-                      <div class="obs-kv">
-                        <span class="muted">NATv4 / NATv6</span>
-                        <span>{status.self.net.nat_v4} / {status.self.net.nat_v6}</span>
-                      </div>
-                      {status.self.net.global_v4 && (
-                        <div class="obs-kv">
-                          <span class="muted">Global v4</span>
-                          <span>{status.self.net.global_v4}</span>
-                        </div>
-                      )}
-                      {status.self.net.global_v6 && (
-                        <div class="obs-kv">
-                          <span class="muted">Global v6</span>
-                          <span>{status.self.net.global_v6}</span>
-                        </div>
-                      )}
-                    </>
-                  )}
+          )}
+
+          <details class="release-settings-details">
+            <summary class="release-settings-summary">
+              <Icon n="chevron" s={12} cls="chev" />
+              <span>{t("Network & IDs")}</span>
+              <span style="margin-left:auto" class="row gap-1" onClick={(e) => e.stopPropagation()}>
+                <button type="button" class="btn-ghost btn-xs" onClick={() => void copyMyIdentity()}>
+                  {t("Copy this device's ID code")}
+                </button>
+              </span>
+            </summary>
+            <div class="obs-detail-stack small" style="padding-top:8px">
+              <div class="obs-kv-grid mono xs">
+                <div class="obs-kv">
+                  <span class="muted">{t("Node ID")}</span>
+                  <span class="row gap-1" style="min-width:0">
+                    <span class="truncate">{status.self.node_id}</span>
+                    <CopyBtn text={status.self.node_id} />
+                  </span>
                 </div>
-                {status.self.net && status.self.net.relay_latencies.length > 0 && (
-                  <div class="obs-section">
-                    <div class="muted xs">{t("Relay latencies")}</div>
-                    <div class="meta-inline mono xs">
-                      {status.self.net.relay_latencies.map((r) => (
-                        <span
-                          key={r.url}
-                          class={`pill ${r.url === status.self.net?.preferred_relay ? "pill-succeeded" : ""}`}
-                          title={r.url}
-                        >
-                          {shortRelayHost(r.url)} {formatMs(r.rtt_ms)}
-                        </span>
-                      ))}
-                    </div>
+                <div class="obs-kv">
+                  <span class="muted">iroh ID</span>
+                  <span class="truncate">{status.self.iroh_endpoint_id}</span>
+                </div>
+                {status.self.bound_addrs.length > 0 && (
+                  <div class="obs-kv">
+                    <span class="muted">{t("Bound UDP")}</span>
+                    <span>{status.self.bound_addrs.join(", ")}</span>
                   </div>
                 )}
-                {status.self.iroh_metrics && (
-                  <details class="obs-l3-details">
-                    <summary class="obs-l3-summary xs" style="justify-content:flex-start">
-                      <Icon n="chevron" s={11} cls="chev" />
-                      <span>{t("iroh lifetime metrics")}</span>
-                    </summary>
-                    <div class="obs-kv-grid mono xs" style="padding-top:6px">
-                      <div class="obs-kv">
-                        <span class="muted">Holepunch</span>
-                        <span>{status.self.iroh_metrics.holepunch_attempts}</span>
-                      </div>
-                      <div class="obs-kv">
-                        <span class="muted">Conns (dir/open/close)</span>
-                        <span>
-                          {status.self.iroh_metrics.num_conns_direct} / {status.self.iroh_metrics.num_conns_opened} / {status.self.iroh_metrics.num_conns_closed}
-                        </span>
-                      </div>
-                      <div class="obs-kv">
-                        <span class="muted">IPv4 TX / RX</span>
-                        <span>
-                          {formatBytesCompact(status.self.iroh_metrics.send_ipv4)} / {formatBytesCompact(status.self.iroh_metrics.recv_data_ipv4)}
-                        </span>
-                      </div>
-                      <div class="obs-kv">
-                        <span class="muted">IPv6 TX / RX</span>
-                        <span>
-                          {formatBytesCompact(status.self.iroh_metrics.send_ipv6)} / {formatBytesCompact(status.self.iroh_metrics.recv_data_ipv6)}
-                        </span>
-                      </div>
-                      <div class="obs-kv">
-                        <span class="muted">Relay TX / RX</span>
-                        <span>
-                          {formatBytesCompact(status.self.iroh_metrics.send_relay)} / {formatBytesCompact(status.self.iroh_metrics.recv_data_relay)}
-                        </span>
-                      </div>
+                {status.self.public_addrs.length > 0 && (
+                  <div class="obs-kv">
+                    <span class="muted">{t("Public addrs")}</span>
+                    <span>{status.self.public_addrs.join(", ")}</span>
+                  </div>
+                )}
+                {status.self.net && (
+                  <>
+                    <div class="obs-kv">
+                      <span class="muted">NATv4 / NATv6</span>
+                      <span>
+                        {t(natLabelKey(status.self.net.nat_v4))} / {status.self.net.nat_v6}
+                      </span>
                     </div>
-                  </details>
+                    {status.self.net.preferred_relay && (
+                      <div class="obs-kv">
+                        <span class="muted">{t("Relay")}</span>
+                        <span>{shortRelayHost(status.self.net.preferred_relay)}</span>
+                      </div>
+                    )}
+                  </>
+                )}
+                {status.self.hlc_drift_ms != null && (
+                  <div class="obs-kv">
+                    <span class="muted">{t("HLC drift")}</span>
+                    <span>{status.self.hlc_drift_ms >= 0 ? "+" : ""}{status.self.hlc_drift_ms}ms</span>
+                  </div>
                 )}
               </div>
-            </details>
-          </>
-        )}
-      </section>
-
-      {status && !isClustered && (
-        <section class="panel">
-          <div class="panel-head">
-            <h4>{t("Create Private Cluster")}</h4>
-          </div>
-          <div class="small muted">
-            {t("Create a private post-quantum cluster or join one with a ticket / offline grant.")}
-          </div>
-          <form class="form-box" onSubmit={handleInitCluster}>
-            <div class="grid-2">
-              <label class="field">
-                <span>{t("Admin passphrase (min 8 chars)")}</span>
-                <input
-                  type="password"
-                  autocomplete="new-password"
-                  value={initPassphrase}
-                  onInput={(e) => setInitPassphrase(e.currentTarget.value)}
-                />
-              </label>
-              <label class="field">
-                <span>{t("Admin label (optional)")}</span>
-                <input
-                  value={initLabel}
-                  placeholder={status.self.name}
-                  onInput={(e) => setInitLabel(e.currentTarget.value)}
-                />
-              </label>
+              {status.self.iroh_metrics && (
+                <div class="row gap-1" style="justify-content:flex-end">
+                  <CopyBtn text={JSON.stringify(status, null, 2)} label={t("Copy JSON")} />
+                </div>
+              )}
             </div>
-            <div class="row gap-1">
-              <button
-                type="submit"
-                class="btn-primary btn-xs"
-                disabled={busyInit || initPassphrase.length < 8}
-              >
-                {busyInit ? t("Creating…") : t("Create Cluster")}
-              </button>
-            </div>
-          </form>
-
-          <form class="row gap-1" onSubmit={submitJoin}>
-            <input
-              style="flex:1"
-              placeholder={t("Paste ticket or offline grant…")}
-              value={joinToken}
-              onInput={(e) => {
-                setJoinToken(e.currentTarget.value);
-                if (pendingForceToken) setPendingForceToken("");
-              }}
-            />
-            <button type="submit" class="btn-primary btn-xs" disabled={busyJoin || !joinToken.trim()}>
-              {busyJoin ? t("Joining…") : t("Join")}
-            </button>
-          </form>
+          </details>
         </section>
       )}
 
+      {/* Standalone Mode: Clean 2-tab Create or Join */}
+      {status && !isClustered && (
+        <section class="panel">
+          <div class="panel-head">
+            <div class="seg-bar">
+              <button
+                type="button"
+                class={`seg-btn${standaloneTab === "create" ? " active" : ""}`}
+                onClick={() => setStandaloneTab("create")}
+              >
+                {t("Create cluster")}
+              </button>
+              <button
+                type="button"
+                class={`seg-btn${standaloneTab === "join" ? " active" : ""}`}
+                onClick={() => setStandaloneTab("join")}
+              >
+                {t("Join cluster")}
+              </button>
+            </div>
+          </div>
+
+          {standaloneTab === "create" ? (
+            <form class="form-box" onSubmit={handleInitCluster}>
+              <div class="grid-2">
+                <label class="field">
+                  <LabelWithTip
+                    label={t("Admin password")}
+                    tip={t("Stored locally to lock this device's admin key. Required when inviting, editing, or removing devices.")}
+                  />
+                  <input
+                    type="password"
+                    autocomplete="new-password"
+                    placeholder={t("At least 8 characters")}
+                    value={initPassphrase}
+                    onInput={(e) => setInitPassphrase(e.currentTarget.value)}
+                  />
+                </label>
+                <label class="field">
+                  <LabelWithTip
+                    label={t("Device label")}
+                    tip={t("Helps you tell admin devices apart (e.g. Work Mac, Home PC). Defaults to this device's name.")}
+                  />
+                  <input
+                    placeholder={t("Optional, e.g. My Mac")}
+                    value={initLabel}
+                    onInput={(e) => setInitLabel(e.currentTarget.value)}
+                  />
+                </label>
+              </div>
+              <div class="row gap-1" style="flex-wrap:wrap;justify-content:space-between">
+                <span class="xs muted">{t("Creates a 24-word recovery phrase shown once.")}</span>
+                <button
+                  type="submit"
+                  class="btn-primary btn-xs"
+                  disabled={busyInit || initPassphrase.length < 8}
+                >
+                  {busyInit ? t("Creating…") : t("Create cluster")}
+                </button>
+              </div>
+            </form>
+          ) : (
+            <form class="form-box" onSubmit={submitJoin}>
+              <label class="field">
+                <LabelWithTip
+                  label={t("Join code")}
+                  tip={t("Paste a one-time invite code or an offline authorization code from an admin.")}
+                />
+                <div class="row gap-1">
+                  <input
+                    style="flex:1"
+                    placeholder={t("Paste invite or offline code")}
+                    value={joinToken}
+                    onInput={(e) => {
+                      setJoinToken(e.currentTarget.value);
+                      if (pendingForceToken) setPendingForceToken("");
+                    }}
+                  />
+                  <button type="submit" class="btn-primary btn-xs" disabled={busyJoin || !joinToken.trim()}>
+                    {busyJoin ? t("Joining…") : t("Join")}
+                  </button>
+                </div>
+              </label>
+              <div class="row gap-1 xs muted">
+                <span>{t("Need offline authorization?")}</span>
+                <button type="button" class="link-btn" onClick={() => void copyMyIdentity()}>
+                  {t("Copy this device's ID code")}
+                </button>
+              </div>
+            </form>
+          )}
+        </section>
+      )}
+
+      {/* Clustered Mode */}
       {status && isClustered && (
         <>
           <section class="panel">
             <div class="panel-head">
-              <h4>{t("Peers & Join")}</h4>
+              <div class="row gap-1">
+                <h4>{t("Cluster devices")}</h4>
+                <span class="pill mono">{onlineCount + 1}/{activePeers.length + 1} {t("online")}</span>
+              </div>
               <div class="row gap-1" style="flex-wrap:wrap">
                 {status.self.is_active_admin && (
-                  <>
-                    <button
-                      type="button"
-                      class={enrollMode === "ticket" ? "btn-primary btn-xs" : "btn-ghost btn-xs"}
-                      onClick={() => setEnrollMode(enrollMode === "ticket" ? "none" : "ticket")}
-                    >
-                      {t("Issue Ticket")}
-                    </button>
-                    <button
-                      type="button"
-                      class={enrollMode === "grant" ? "btn-primary btn-xs" : "btn-ghost btn-xs"}
-                      onClick={() => setEnrollMode(enrollMode === "grant" ? "none" : "grant")}
-                    >
-                      {t("Offline Grant")}
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    class={showAddDevice ? "btn-ghost btn-xs" : "btn-primary btn-xs"}
+                    onClick={() => {
+                      setShowAddDevice(!showAddDevice);
+                      setShowSwitchBox(false);
+                    }}
+                  >
+                    {showAddDevice ? t("Cancel") : `+ ${t("Add device")}`}
+                  </button>
                 )}
+                <button
+                  type="button"
+                  class="btn-ghost btn-xs"
+                  onClick={() => {
+                    setShowSwitchBox(!showSwitchBox);
+                    setShowAddDevice(false);
+                  }}
+                >
+                  {t("Switch cluster")}
+                </button>
                 {confirmLeave ? (
                   <InlineConfirm
                     confirmLabel={busyLeave ? t("Leaving…") : t("Confirm?")}
@@ -1013,129 +1025,168 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
               </div>
             </div>
 
-            {status.self.is_active_admin && enrollMode !== "none" && (
+            {/* Add Device Drawer */}
+            {status.self.is_active_admin && showAddDevice && (
               <form class="form-box" onSubmit={handleEnrollSubmit}>
-                {enrollMode === "grant" && (
+                <div class="row gap-1" style="justify-content:space-between;flex-wrap:wrap">
+                  <div class="row gap-1">
+                    <div class="seg-bar">
+                      <button
+                        type="button"
+                        class={`seg-btn${enrollKind === "ticket" ? " active" : ""}`}
+                        onClick={() => setEnrollKind("ticket")}
+                      >
+                        {t("Online invite")}
+                      </button>
+                      <button
+                        type="button"
+                        class={`seg-btn${enrollKind === "grant" ? " active" : ""}`}
+                        onClick={() => setEnrollKind("grant")}
+                      >
+                        {t("Offline grant")}
+                      </button>
+                    </div>
+                    <HelpTip text={t("Online invite: the other device pastes it to join directly (single-use). Offline grant: paste the other device's ID code to authorize it ahead of time.")} />
+                  </div>
+                  <button
+                    type="button"
+                    class="link-btn"
+                    onClick={() => onSelectEnrollPreset(enrollPreset === "custom" ? "worker" : "custom")}
+                  >
+                    {enrollPreset === "custom" ? t("Worker only") : t("Custom permissions")}
+                  </button>
+                </div>
+
+                {enrollKind === "grant" && (
                   <label class="field">
-                    <span>{t("Target node identity (mygo-identity-v1:...)")}</span>
+                    <LabelWithTip
+                      label={t("Device ID code")}
+                      tip={t("Click \"Copy this device's ID code\" on the target machine, then paste it here.")}
+                    />
                     <input
+                      placeholder={t("Paste device ID code")}
                       value={grantTargetIdentity}
-                      placeholder="mygo-identity-v1:..."
                       onInput={(e) => setGrantTargetIdentity(e.currentTarget.value)}
                     />
                   </label>
                 )}
-                <div class="grid-2">
-                  <label class="field">
-                    <span>{t("Role Preset")}</span>
-                    <select
-                      value={enrollPreset}
-                      onChange={(e) => onSelectEnrollPreset(e.currentTarget.value as AclPreset)}
-                    >
-                      <option value="worker">{t("Worker")}</option>
-                      <option value="member">{t("Member")}</option>
-                      <option value="observer">{t("Observer")}</option>
-                      <option value="custom">{t("Custom")}</option>
-                    </select>
-                  </label>
-                  <label class="field">
-                    <span>{t("Node Expiry")}</span>
-                    <select value={enrollExpiry} onChange={(e) => setEnrollExpiry(e.currentTarget.value)}>
-                      <option value="never">{t("Never")}</option>
-                      <option value="1h">{t("1 hour")}</option>
-                      <option value="24h">{t("24 hours")}</option>
-                      <option value="7d">{t("7 days")}</option>
-                      <option value="30d">{t("30 days")}</option>
-                    </select>
-                  </label>
-                </div>
 
                 <div class="field">
-                  <span>{t("Remote Capabilities Provided")}</span>
-                  <div class="row gap-1" style="flex-wrap:wrap">
-                    {PRIM_KEYS.map((k) => (
-                      <label key={k} class="row gap-1 small mono">
-                        <input
-                          type="checkbox"
-                          checked={enrollAcl.cap.provide_primitives[k]}
-                          onChange={(e) =>
-                            setEnrollAcl({
-                              ...enrollAcl,
-                              cap: {
-                                ...enrollAcl.cap,
-                                provide_callers:
-                                  e.currentTarget.checked && enrollAcl.cap.provide_callers.mode === "none"
-                                    ? { mode: "any" }
-                                    : enrollAcl.cap.provide_callers,
-                                provide_primitives: {
-                                  ...enrollAcl.cap.provide_primitives,
-                                  [k]: e.currentTarget.checked,
-                                },
-                              },
-                            })
-                          }
-                        />
-                        <span>{k}</span>
-                      </label>
+                  <LabelWithTip
+                    label={t("Device role")}
+                    tip={t("Worker only is safest for temporary machines: runs tools without syncing chats or API keys. Full member syncs everything for your own devices.")}
+                  />
+                  <div class="role-grid">
+                    {(
+                      [
+                        ["worker", "Worker only", "Tools only, no data synced"],
+                        ["member", "Full member", "Syncs chats & API keys"],
+                        ["observer", "Read-only", "Views chats, no API keys"],
+                      ] as const
+                    ).map(([presetKey, titleKey, subKey]) => (
+                      <button
+                        key={presetKey}
+                        type="button"
+                        class={`role-card${enrollPreset === presetKey ? " active" : ""}`}
+                        onClick={() => onSelectEnrollPreset(presetKey)}
+                      >
+                        <span class="role-card-title">{t(titleKey)}</span>
+                        <span class="role-card-sub">{t(subKey)}</span>
+                      </button>
                     ))}
                   </div>
                 </div>
 
+                {(enrollPreset === "worker" || enrollPreset === "custom") && (
+                  <div class="field">
+                    <LabelWithTip
+                      label={t("Allowed tools")}
+                      tip={t("Choose which remote capabilities other devices may invoke on this machine.")}
+                    />
+                    <div class="cap-chips">
+                      {PRIM_META.map(({ key, label }) => {
+                        const checked = enrollAcl.cap.provide_primitives[key];
+                        return (
+                          <label key={key} class={`cap-chip${checked ? " on" : ""}`}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) =>
+                                setEnrollAcl({
+                                  ...enrollAcl,
+                                  cap: {
+                                    ...enrollAcl.cap,
+                                    provide_callers:
+                                      e.currentTarget.checked && enrollAcl.cap.provide_callers.mode === "none"
+                                        ? { mode: "any" }
+                                        : enrollAcl.cap.provide_callers,
+                                    provide_primitives: {
+                                      ...enrollAcl.cap.provide_primitives,
+                                      [key]: e.currentTarget.checked,
+                                    },
+                                  },
+                                })
+                              }
+                            />
+                            <span>{t(label)}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 {enrollPreset === "custom" && (
                   <div class="field">
-                    <span>{t("Data Sync Scopes")} / {t("Session Execution")}</span>
-                    <div class="row gap-1" style="flex-wrap:wrap">
+                    <div class="cap-chips">
                       {(
                         [
-                          ["catalog_read", t("Catalog R")],
-                          ["catalog_write", t("Catalog W")],
-                          ["secrets_read", t("Secrets R")],
-                          ["secrets_write", t("Secrets W")],
-                          ["sessions_read", t("Sessions R")],
-                          ["sessions_write", t("Sessions W")],
+                          ["catalog_read", "Read catalog"],
+                          ["catalog_write", "Write catalog"],
+                          ["secrets_read", "Read API keys"],
+                          ["secrets_write", "Write API keys"],
+                          ["sessions_read", "Read chats"],
+                          ["sessions_write", "Write chats"],
                         ] as const
-                      ).map(([field, label]) => (
-                        <label key={field} class="row gap-1 small">
-                          <input
-                            type="checkbox"
-                            checked={enrollAcl.data[field]}
-                            onChange={(e) =>
-                              setEnrollAcl({
-                                ...enrollAcl,
-                                data: { ...enrollAcl.data, [field]: e.currentTarget.checked },
-                              })
-                            }
-                          />
-                          <span>{label}</span>
-                        </label>
-                      ))}
-                      <label class="row gap-1 small">
+                      ).map(([field, label]) => {
+                        const on = enrollAcl.data[field];
+                        return (
+                          <label key={field} class={`cap-chip${on ? " on" : ""}`}>
+                            <input
+                              type="checkbox"
+                              checked={on}
+                              onChange={(e) =>
+                                setEnrollAcl({
+                                  ...enrollAcl,
+                                  data: { ...enrollAcl.data, [field]: e.currentTarget.checked },
+                                })
+                              }
+                            />
+                            <span>{t(label)}</span>
+                          </label>
+                        );
+                      })}
+                      <label class={`cap-chip${enrollAcl.exec.control ? " on" : ""}`}>
                         <input
                           type="checkbox"
                           checked={enrollAcl.exec.control}
                           onChange={(e) =>
-                            setEnrollAcl({
-                              ...enrollAcl,
-                              exec: { ...enrollAcl.exec, control: e.currentTarget.checked },
-                            })
+                            setEnrollAcl({ ...enrollAcl, exec: { ...enrollAcl.exec, control: e.currentTarget.checked } })
                           }
                         />
-                        <span>{t("Control")}</span>
+                        <span>{t("Control chats")}</span>
                       </label>
-                      <label class="row gap-1 small">
+                      <label class={`cap-chip${enrollAcl.exec.run ? " on" : ""}`}>
                         <input
                           type="checkbox"
                           checked={enrollAcl.exec.run}
                           onChange={(e) =>
-                            setEnrollAcl({
-                              ...enrollAcl,
-                              exec: { ...enrollAcl.exec, run: e.currentTarget.checked },
-                            })
+                            setEnrollAcl({ ...enrollAcl, exec: { ...enrollAcl.exec, run: e.currentTarget.checked } })
                           }
                         />
-                        <span>{t("Run")}</span>
+                        <span>{t("Run chats")}</span>
                       </label>
-                      <label class="row gap-1 small">
+                      <label class={`cap-chip${enrollAcl.cap.invoke_targets.mode === "any" ? " on" : ""}`}>
                         <input
                           type="checkbox"
                           checked={enrollAcl.cap.invoke_targets.mode === "any"}
@@ -1152,9 +1203,9 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                             })
                           }
                         />
-                        <span>{t("Invoke caps")}</span>
+                        <span>{t("Call other devices")}</span>
                       </label>
-                      <label class="row gap-1 small">
+                      <label class={`cap-chip${enrollAcl.allow_relay ? " on" : ""}`}>
                         <input
                           type="checkbox"
                           checked={enrollAcl.allow_relay}
@@ -1162,7 +1213,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                             setEnrollAcl({ ...enrollAcl, allow_relay: e.currentTarget.checked })
                           }
                         />
-                        <span>{t("Allow relay")}</span>
+                        <span>{t("Help relay")}</span>
                       </label>
                     </div>
                   </div>
@@ -1170,17 +1221,21 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
 
                 <div class="grid-2">
                   <label class="field">
-                    <span>{t("Admin passphrase")}</span>
-                    <input
-                      type="password"
-                      autocomplete="current-password"
-                      value={enrollPassphrase}
-                      onInput={(e) => setEnrollPassphrase(e.currentTarget.value)}
+                    <LabelWithTip
+                      label={t("Access duration")}
+                      tip={t("Optional auto-expiry for temporary devices. Access stops automatically when expired.")}
                     />
+                    <select value={enrollExpiry} onChange={(e) => setEnrollExpiry(e.currentTarget.value)}>
+                      <option value="never">{t("Forever")}</option>
+                      <option value="1h">{t("1 hour")}</option>
+                      <option value="24h">{t("24 hours")}</option>
+                      <option value="7d">{t("7 days")}</option>
+                      <option value="30d">{t("30 days")}</option>
+                    </select>
                   </label>
-                  {enrollMode === "ticket" && (
+                  {enrollKind === "ticket" ? (
                     <label class="field">
-                      <span>{t("Ticket TTL")}</span>
+                      <span>{t("Invite expires")}</span>
                       <select
                         value={String(ticketTtlSecs)}
                         onChange={(e) => setTicketTtlSecs(Number(e.currentTarget.value))}
@@ -1190,37 +1245,48 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                         <option value="3600">{t("60 min")}</option>
                       </select>
                     </label>
+                  ) : (
+                    <div />
                   )}
                 </div>
 
                 <div class="row gap-1">
+                  <input
+                    type="password"
+                    autocomplete="current-password"
+                    style="flex:1"
+                    placeholder={t("Enter local admin password")}
+                    value={enrollPassphrase}
+                    onInput={(e) => setEnrollPassphrase(e.currentTarget.value)}
+                  />
                   <button
                     type="submit"
                     class="btn-primary btn-xs"
                     disabled={
                       busyEnroll ||
                       !enrollPassphrase ||
-                      (enrollMode === "grant" && !grantTargetIdentity.trim())
+                      (enrollKind === "grant" && !grantTargetIdentity.trim())
                     }
                   >
-                    {busyEnroll
-                      ? t("Issuing…")
-                      : enrollMode === "ticket"
-                        ? t("Issue Ticket")
-                        : t("Offline Grant")}
-                  </button>
-                  <button type="button" class="btn-ghost btn-xs" onClick={() => setEnrollMode("none")}>
-                    {t("Cancel")}
+                    {busyEnroll ? t("Generating…") : t("Generate code")}
                   </button>
                 </div>
               </form>
             )}
 
+            {/* Issued Token Result */}
             {issuedToken && (
               <div class="form-box">
                 <div class="row gap-1" style="justify-content:space-between">
-                  <span class="small muted">
-                    {issuedKind === "grant" ? t("Offline grant token") : t("One-time enrollment ticket")}
+                  <span class="small">
+                    <strong>
+                      {issuedKind === "grant" ? t("Offline authorization code") : t("One-time invite code")}
+                    </strong>
+                    {issuedKind === "ticket" && (
+                      <span class="muted xs" style="margin-left:8px">
+                        {t("Single-use, expires in")} {issuedTtlMin}m
+                      </span>
+                    )}
                   </span>
                   <div class="row gap-1">
                     <CopyBtn text={issuedToken} label={t("Copy")} />
@@ -1229,63 +1295,63 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                     </button>
                   </div>
                 </div>
-                <textarea rows={2} readOnly class="mono small" value={issuedToken} />
+                <textarea rows={2} readOnly class="mono xs" value={issuedToken} />
               </div>
             )}
 
-            <form class="row gap-1" onSubmit={submitJoin}>
-              <input
-                style="flex:1"
-                placeholder={t("Paste ticket or offline grant…")}
-                value={joinToken}
-                onInput={(e) => {
-                  setJoinToken(e.currentTarget.value);
-                  if (pendingForceToken) setPendingForceToken("");
-                }}
-              />
-              <button type="submit" class="btn-primary btn-xs" disabled={busyJoin || !joinToken.trim()}>
-                {busyJoin ? t("Joining…") : t("Join")}
-              </button>
-            </form>
-
-            {pendingForceToken && (
-              <div class="form-box">
-                <div class="small muted">
-                  {t("This node already has cluster peers. Switching cluster keeps local data and replaces peer membership.")}
-                </div>
+            {/* Switch Cluster Drawer */}
+            {showSwitchBox && (
+              <form class="form-box" onSubmit={submitJoin}>
                 <div class="row gap-1">
-                  <button
-                    type="button"
-                    class="btn-danger btn-xs"
-                    disabled={busyJoin}
-                    onClick={() => void joinWithToken(pendingForceToken, true)}
-                  >
-                    {busyJoin ? t("Joining…") : t("Force Switch Cluster")}
-                  </button>
-                  <button
-                    type="button"
-                    class="btn-ghost btn-xs"
-                    disabled={busyJoin}
-                    onClick={() => setPendingForceToken("")}
-                  >
-                    {t("Cancel")}
+                  <input
+                    style="flex:1"
+                    placeholder={t("Paste invite or offline code")}
+                    value={joinToken}
+                    onInput={(e) => {
+                      setJoinToken(e.currentTarget.value);
+                      if (pendingForceToken) setPendingForceToken("");
+                    }}
+                  />
+                  <button type="submit" class="btn-primary btn-xs" disabled={busyJoin || !joinToken.trim()}>
+                    {busyJoin ? t("Joining…") : t("Join")}
                   </button>
                 </div>
-              </div>
+                {pendingForceToken && (
+                  <div class="row gap-1" style="justify-content:space-between;flex-wrap:wrap">
+                    <span class="xs muted">
+                      {t("This node already has cluster peers. Switching cluster keeps local data and replaces peer membership.")}
+                    </span>
+                    <div class="row gap-1">
+                      <button
+                        type="button"
+                        class="btn-danger btn-xs"
+                        disabled={busyJoin}
+                        onClick={() => void joinWithToken(pendingForceToken, true)}
+                      >
+                        {t("Force Switch Cluster")}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn-ghost btn-xs"
+                        onClick={() => setPendingForceToken("")}
+                      >
+                        {t("Cancel")}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </form>
             )}
 
+            {/* Active Device List */}
             <div class="item-list">
-              {status.peers.length === 0 && (
-                <div class="empty-hint small">{t("No other nodes in this cluster yet.")}</div>
+              {activePeers.length === 0 && (
+                <div class="empty-hint small">
+                  {t("No other devices yet. Click \"Add device\" to invite one.")}
+                </div>
               )}
-              {status.peers.map((p) => {
+              {activePeers.map((p) => {
                 const conn = p.connection;
-                const pathPillCls =
-                  conn?.path_type === "direct"
-                    ? "pill-succeeded"
-                    : conn?.path_type === "relay" || conn?.path_type === "peer_relay"
-                      ? "pill-paused"
-                      : "";
                 const pathLabel =
                   conn?.path_type === "direct"
                     ? t("Direct")
@@ -1293,63 +1359,44 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                       ? t("Relay")
                       : conn?.path_type === "peer_relay"
                         ? t("Peer relay")
-                        : conn?.path_type === "mixed"
-                          ? t("Mixed")
-                          : conn?.path_type || "";
-                const providedCaps = summarizeProvidedCaps(p.acl.cap.provide_primitives);
+                        : conn?.path_type || "";
                 const noData =
                   !p.acl.data.catalog_read && !p.acl.data.secrets_read && !p.acl.data.sessions_read;
-                const canAdminManage = status.self.is_active_admin && !p.is_admin && !p.revoked;
+                const canAdminManage = status.self.is_active_admin && !p.is_admin;
                 const hasDetail = Boolean(conn || p.net || p.sync?.last_sync_at || p.sync?.last_sync_error);
 
                 return (
-                  <div key={p.node_id} class="peer-row-wrap" style={p.revoked ? "opacity:0.65" : undefined}>
+                  <div key={p.node_id} class="peer-row-wrap">
                     <div class="list-row">
                       <div style="min-width:0;flex:1">
                         <div class="row gap-1" style="flex-wrap:wrap">
+                          <span
+                            class={`status-dot ${p.online && !p.expired ? "dot-online" : ""}`}
+                            aria-hidden="true"
+                          />
                           <strong>{p.name || p.node_id.slice(0, 12)}</strong>
-                          {p.revoked ? (
-                            <span class="pill pill-failed">{t("Revoked")}</span>
-                          ) : p.expired ? (
-                            <span class="pill pill-failed">{t("Expired")}</span>
-                          ) : (
-                            <span class={`pill ${p.online ? "pill-succeeded" : ""}`}>
-                              {p.online ? t("online") : t("offline")}
-                            </span>
-                          )}
                           <span class={`pill ${presetPillCls(p.preset, p.is_admin)}`}>
                             {p.is_admin ? t("Admin") : t(presetLabelKey(p.preset))}
                           </span>
-                          {noData && !p.revoked && <span class="pill">{t("No data sync")}</span>}
-                          {!p.revoked && providedCaps.length > 0 && (
-                            <span class="pill mono">{providedCaps.join("·")}</span>
-                          )}
-                          {p.expires_at != null && !p.revoked && (
+                          {p.expired && <span class="pill pill-failed">{t("Expired")}</span>}
+                          {noData && <span class="pill">{t("No data sync")}</span>}
+                          {p.expires_at != null && !p.expired && (
                             <span class="pill mono">
-                              {t("Expires")}: {formatShortTimeLoc(p.expires_at, locale)}
+                              {t("Valid until")} {formatShortTimeLoc(p.expires_at, locale)}
                             </span>
                           )}
                           {p.online && conn && pathLabel && (
-                            <span class={`pill mono ${pathPillCls}`}>
-                              {pathLabel}
-                              {conn.rtt_ms != null ? ` ${formatMs(conn.rtt_ms)}` : ""}
+                            <span class="muted xs mono">
+                              {pathLabel}{conn.rtt_ms != null ? ` ${formatMs(conn.rtt_ms)}` : ""}
                             </span>
                           )}
-                          {p.workload && (p.workload.active_sessions > 0 || p.workload.active_tasks > 0) && (
-                            <span class="pill mono">
-                              {p.workload.active_sessions} {t("sessions")} · {p.workload.active_tasks} {t("tasks")}
-                            </span>
-                          )}
-                          {p.os && <span class="pill mono">{p.os}/{p.arch}</span>}
-                          {p.domain && <span class="pill mono">{p.domain}</span>}
                         </div>
-                        <div class="meta-inline muted small">
-                          <span class="row gap-1">
-                            <span class="mono">{p.node_id.slice(0, 16)}…</span>
-                            <CopyBtn text={p.node_id} />
-                          </span>
-                          {p.description && <span class="wrap-anywhere">{p.description}</span>}
-                          {p.last_seen_at > 0 && <span>{formatRelTimeLoc(p.last_seen_at, locale)}</span>}
+                        <div class="meta-inline muted xs">
+                          {p.os && <span class="mono">{p.os}/{p.arch}</span>}
+                          {p.description && <span class="truncate">{p.description}</span>}
+                          {p.last_seen_at > 0 && !p.online && (
+                            <span>{formatRelTimeLoc(p.last_seen_at, locale)}</span>
+                          )}
                         </div>
                       </div>
                       {canAdminManage && (
@@ -1361,7 +1408,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                               editingPeerId === p.node_id ? setEditingPeerId(null) : startEditPeer(p)
                             }
                           >
-                            {t("Edit ACL")}
+                            {t("Permissions")}
                           </button>
                           <button
                             type="button"
@@ -1373,7 +1420,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                               setRevokeReason("");
                             }}
                           >
-                            {t("Revoke")}
+                            {t("Remove")}
                           </button>
                         </div>
                       )}
@@ -1383,7 +1430,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                       <form class="form-box" style="margin:6px 0" onSubmit={(e) => void submitEditAcl(e, p)}>
                         <div class="grid-2">
                           <label class="field">
-                            <span>{t("Role Preset")}</span>
+                            <span>{t("Device role")}</span>
                             <select
                               value={editPreset}
                               onChange={(e) => {
@@ -1392,17 +1439,17 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                                 if (next !== "custom") setEditAcl(defaultAclForPreset(next));
                               }}
                             >
-                              <option value="worker">{t("Worker")}</option>
-                              <option value="member">{t("Member")}</option>
-                              <option value="observer">{t("Observer")}</option>
+                              <option value="worker">{t("Worker only")}</option>
+                              <option value="member">{t("Full member")}</option>
+                              <option value="observer">{t("Read-only")}</option>
                               <option value="custom">{t("Custom")}</option>
                             </select>
                           </label>
                           <label class="field">
-                            <span>{t("Node Expiry")}</span>
+                            <span>{t("Access duration")}</span>
                             <select value={editExpiry} onChange={(e) => setEditExpiry(e.currentTarget.value)}>
-                              <option value="keep">—</option>
-                              <option value="never">{t("Never")}</option>
+                              <option value="keep">{t("Keep current")}</option>
+                              <option value="never">{t("Forever")}</option>
                               <option value="1h">{t("1 hour")}</option>
                               <option value="24h">{t("24 hours")}</option>
                               <option value="7d">{t("7 days")}</option>
@@ -1410,47 +1457,49 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                             </select>
                           </label>
                         </div>
-                        <div class="field">
-                          <span>{t("Remote Capabilities Provided")}</span>
-                          <div class="row gap-1" style="flex-wrap:wrap">
-                            {PRIM_KEYS.map((k) => (
-                              <label key={k} class="row gap-1 small mono">
-                                <input
-                                  type="checkbox"
-                                  checked={editAcl.cap.provide_primitives[k]}
-                                  onChange={(e) =>
-                                    setEditAcl({
-                                      ...editAcl,
-                                      cap: {
-                                        ...editAcl.cap,
-                                        provide_callers:
-                                          e.currentTarget.checked && editAcl.cap.provide_callers.mode === "none"
-                                            ? { mode: "any" }
-                                            : editAcl.cap.provide_callers,
-                                        provide_primitives: {
-                                          ...editAcl.cap.provide_primitives,
-                                          [k]: e.currentTarget.checked,
+                        {(editPreset === "worker" || editPreset === "custom") && (
+                          <div class="cap-chips">
+                            {PRIM_META.map(({ key, label }) => {
+                              const checked = editAcl.cap.provide_primitives[key];
+                              return (
+                                <label key={key} class={`cap-chip${checked ? " on" : ""}`}>
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={(e) =>
+                                      setEditAcl({
+                                        ...editAcl,
+                                        cap: {
+                                          ...editAcl.cap,
+                                          provide_callers:
+                                            e.currentTarget.checked && editAcl.cap.provide_callers.mode === "none"
+                                              ? { mode: "any" }
+                                              : editAcl.cap.provide_callers,
+                                          provide_primitives: {
+                                            ...editAcl.cap.provide_primitives,
+                                            [key]: e.currentTarget.checked,
+                                          },
                                         },
-                                      },
-                                    })
-                                  }
-                                />
-                                <span>{k}</span>
-                              </label>
-                            ))}
+                                      })
+                                    }
+                                  />
+                                  <span>{t(label)}</span>
+                                </label>
+                              );
+                            })}
                           </div>
-                        </div>
+                        )}
                         <div class="row gap-1">
                           <input
                             type="password"
                             autocomplete="current-password"
                             style="flex:1"
-                            placeholder={t("Admin passphrase")}
+                            placeholder={t("Enter local admin password")}
                             value={editPassphrase}
                             onInput={(e) => setEditPassphrase(e.currentTarget.value)}
                           />
                           <button type="submit" class="btn-primary btn-xs" disabled={busyAcl || !editPassphrase}>
-                            {busyAcl ? t("Saving…") : t("Save ACL")}
+                            {busyAcl ? t("Saving…") : t("Save changes")}
                           </button>
                           <button type="button" class="btn-ghost btn-xs" onClick={() => setEditingPeerId(null)}>
                             {t("Cancel")}
@@ -1469,12 +1518,12 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                           <input
                             type="password"
                             autocomplete="current-password"
-                            placeholder={t("Admin passphrase")}
+                            placeholder={t("Enter local admin password")}
                             value={revokePassphrase}
                             onInput={(e) => setRevokePassphrase(e.currentTarget.value)}
                           />
                           <input
-                            placeholder={t("Reason (optional)")}
+                            placeholder={t("Optional note")}
                             value={revokeReason}
                             onInput={(e) => setRevokeReason(e.currentTarget.value)}
                           />
@@ -1485,7 +1534,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                             class="btn-danger btn-xs"
                             disabled={busyRevoke || !revokePassphrase}
                           >
-                            {busyRevoke ? t("Revoking…") : t("Revoke")}
+                            {busyRevoke ? t("Removing…") : t("Remove")}
                           </button>
                           <button type="button" class="btn-ghost btn-xs" onClick={() => setRevokingPeerId(null)}>
                             {t("Cancel")}
@@ -1499,65 +1548,53 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                         <summary class="obs-l3-summary xs">
                           <Icon n="chevron" s={11} cls="chev" />
                           <span>{t("Connection & Paths")}</span>
-                          {conn?.selected_addr && (
-                            <span class="mono muted truncate">{conn.selected_addr}</span>
-                          )}
                           {p.sync?.last_sync_error && (
                             <span class="err-text truncate">{p.sync.last_sync_error}</span>
                           )}
                         </summary>
                         <div class="call-detail small" style="margin:6px 0 8px">
-                          {(status.self.net || p.net) && (
-                            <div class="meta-inline xs mono">
-                              <span class="muted">{t("Dual NAT")}:</span>
-                              <span>
-                                {t("This node")} ({status.self.net?.nat_v4 ?? "?"}/{status.self.net?.nat_v6 ?? "?"})
-                                {" ↔ "}
-                                {p.name || p.node_id.slice(0, 8)} ({p.net?.nat_v4 ?? "?"}/{p.net?.nat_v6 ?? "?"})
+                          <div class="obs-kv-grid mono xs">
+                            <div class="obs-kv">
+                              <span class="muted">{t("Node ID")}</span>
+                              <span class="row gap-1" style="min-width:0">
+                                <span class="truncate">{p.node_id}</span>
+                                <CopyBtn text={p.node_id} />
                               </span>
                             </div>
-                          )}
-                          {conn && (
-                            <div class="obs-kv-grid mono xs">
+                            {conn && (
+                              <>
+                                <div class="obs-kv">
+                                  <span class="muted">Path</span>
+                                  <span>{conn.selected_addr || "—"}</span>
+                                </div>
+                                <div class="obs-kv">
+                                  <span class="muted">RTT / MTU</span>
+                                  <span>{formatMs(conn.rtt_ms)} / {conn.mtu ?? "—"}</span>
+                                </div>
+                                <div class="obs-kv">
+                                  <span class="muted">TX / RX</span>
+                                  <span>
+                                    {formatBytesCompact(conn.tx_bytes)} / {formatBytesCompact(conn.rx_bytes)}
+                                  </span>
+                                </div>
+                                <div class="obs-kv">
+                                  <span class="muted">BW</span>
+                                  <span>{formatRate(conn.bandwidth_bps)}</span>
+                                </div>
+                              </>
+                            )}
+                            {p.sync?.last_sync_at != null && (
                               <div class="obs-kv">
-                                <span class="muted">Path</span>
-                                <span>{conn.selected_addr || "—"}</span>
-                              </div>
-                              <div class="obs-kv">
-                                <span class="muted">RTT / MTU</span>
-                                <span>{formatMs(conn.rtt_ms)} / {conn.mtu ?? "—"}</span>
-                              </div>
-                              <div class="obs-kv">
-                                <span class="muted">CWND / BW</span>
+                                <span class="muted">{t("Sync status")}</span>
                                 <span>
-                                  {conn.cwnd_bytes != null ? formatBytesCompact(conn.cwnd_bytes) : "—"} / {formatRate(conn.bandwidth_bps)}
+                                  {formatRelTimeLoc(p.sync.last_sync_at, locale)}
+                                  {p.sync.last_sync_duration_ms != null
+                                    ? ` · ${formatDuration(p.sync.last_sync_duration_ms)}`
+                                    : ""}
                                 </span>
                               </div>
-                              <div class="obs-kv">
-                                <span class="muted">TX / RX</span>
-                                <span>
-                                  {formatBytesCompact(conn.tx_bytes)} / {formatBytesCompact(conn.rx_bytes)}
-                                </span>
-                              </div>
-                            </div>
-                          )}
-                          {p.sync && (
-                            <div class="meta-inline xs mono muted">
-                              <span>{t("Sync status")}:</span>
-                              {p.sync.last_sync_at != null && (
-                                <span>{formatRelTimeLoc(p.sync.last_sync_at, locale)}</span>
-                              )}
-                              {p.sync.last_sync_duration_ms != null && (
-                                <span>{formatDuration(p.sync.last_sync_duration_ms)}</span>
-                              )}
-                              {p.sync.catalog_rev_cursor != null && (
-                                <span>rev #{p.sync.catalog_rev_cursor}</span>
-                              )}
-                              {p.sync.last_sync_error && (
-                                <span class="err-text">{p.sync.last_sync_error}</span>
-                              )}
-                            </div>
-                          )}
+                            )}
+                          </div>
                         </div>
                       </details>
                     )}
@@ -1565,13 +1602,36 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                 );
               })}
             </div>
+
+            {/* Collapsed Revoked History */}
+            {revokedPeers.length > 0 && (
+              <details class="release-settings-details">
+                <summary class="release-settings-summary xs muted">
+                  <Icon n="chevron" s={11} cls="chev" />
+                  <span>{t("Removed devices")} ({revokedPeers.length})</span>
+                </summary>
+                <div class="item-list" style="padding-top:6px">
+                  {revokedPeers.map((p) => (
+                    <div key={p.node_id} class="list-row" style="opacity:0.65">
+                      <div class="row gap-1" style="min-width:0">
+                        <span class="small">{p.name || p.node_id.slice(0, 12)}</span>
+                        <span class="pill pill-failed">{t("Revoked")}</span>
+                        <span class="mono xs muted">{p.node_id.slice(0, 14)}…</span>
+                      </div>
+                      <CopyBtn text={p.node_id} />
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
           </section>
 
+          {/* Collapsed Advanced: Admins & Recovery Key */}
           <section class="panel">
             <details class="release-settings-details">
               <summary class="release-settings-summary">
                 <Icon n="chevron" s={12} cls="chev" />
-                <span>{t("Admins & Root Governance")}</span>
+                <span>{t("Admins & Recovery Key")}</span>
                 <span class="pill mono" style="margin-left:auto">
                   {activeAdmins.length} {t("Admin")}
                 </span>
@@ -1579,62 +1639,98 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
 
               <div class="tab-stack" style="padding-top:10px">
                 <div class="item-list">
-                  {status.admins.length === 0 && (
-                    <div class="empty-hint small">{t("No active admins found.")}</div>
-                  )}
                   {status.admins.map((a) => (
                     <div key={a.admin_key_id} class="list-row">
-                      <div style="min-width:0;flex:1">
-                        <div class="row gap-1" style="flex-wrap:wrap">
-                          <strong>{a.label || a.admin_key_id.slice(0, 12)}</strong>
-                          <span class={`pill ${a.revoked ? "pill-failed" : "pill-succeeded"}`}>
-                            {a.revoked ? t("Revoked") : t("Active")}
-                          </span>
-                          {a.bound_node_id === status.self.node_id && (
-                            <span class="pill">{t("This node")}</span>
-                          )}
-                          <span class="pill mono">root #{a.granted_root_seq}</span>
-                        </div>
-                        <div class="meta-inline muted xs mono">
-                          <span>{a.admin_key_id.slice(0, 18)}…</span>
-                          <CopyBtn text={a.admin_key_id} />
-                          <span>→ {a.bound_node_id.slice(0, 14)}…</span>
-                        </div>
+                      <div class="row gap-1" style="flex-wrap:wrap;min-width:0">
+                        <strong class="small">{a.label || a.admin_key_id.slice(0, 12)}</strong>
+                        <span class={`pill ${a.revoked ? "pill-failed" : "pill-succeeded"}`}>
+                          {a.revoked ? t("Revoked") : t("Active")}
+                        </span>
+                        {a.bound_node_id === status.self.node_id && (
+                          <span class="pill">{t("This node")}</span>
+                        )}
                       </div>
+                      <span class="mono xs muted">{a.admin_key_id.slice(0, 14)}…</span>
                     </div>
                   ))}
                 </div>
 
-                {!status.self.is_active_admin && !status.self.revoked && (
+                <div class="seg-bar">
+                  {!status.self.is_active_admin && !status.self.revoked && (
+                    <button
+                      type="button"
+                      class={`seg-btn${govAction === "prepare" ? " active" : ""}`}
+                      onClick={() => setGovAction("prepare")}
+                    >
+                      {t("Make this device an admin")}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    class={`seg-btn${govAction === "approve" ? " active" : ""}`}
+                    onClick={() => setGovAction("approve")}
+                  >
+                    {t("Approve new admin")}
+                  </button>
+                  {activeAdmins.length > 0 && (
+                    <button
+                      type="button"
+                      class={`seg-btn${govAction === "disable" ? " active" : ""}`}
+                      onClick={() => setGovAction("disable")}
+                    >
+                      {t("Disable admin")}
+                    </button>
+                  )}
+                  {status.peers.length > 0 && (
+                    <button
+                      type="button"
+                      class={`seg-btn${govAction === "override" ? " active" : ""}`}
+                      onClick={() => setGovAction("override")}
+                    >
+                      {t("Emergency override")}
+                    </button>
+                  )}
+                </div>
+
+                {govAction === "prepare" && !status.self.is_active_admin && !status.self.revoked && (
                   <form class="form-box" onSubmit={handlePrepareAdmin}>
-                    <div class="small"><strong>{t("Prepare Admin Key on This Node")}</strong></div>
+                    <div class="row gap-1 small">
+                      <strong>{t("Make this device an admin")}</strong>
+                      <HelpTip text={t("Gives this device its own password-locked admin key, then outputs a request code to approve with your 24-word recovery phrase.")} />
+                    </div>
                     <div class="grid-2">
-                      <input
-                        type="password"
-                        autocomplete="new-password"
-                        placeholder={t("Admin passphrase (min 8 chars)")}
-                        value={prepPassphrase}
-                        onInput={(e) => setPrepPassphrase(e.currentTarget.value)}
-                      />
-                      <input
-                        placeholder={t("Admin label (optional)")}
-                        value={prepLabel}
-                        onInput={(e) => setPrepLabel(e.currentTarget.value)}
-                      />
+                      <label class="field">
+                        <span>{t("Admin password")}</span>
+                        <input
+                          type="password"
+                          autocomplete="new-password"
+                          placeholder={t("At least 8 characters")}
+                          value={prepPassphrase}
+                          onInput={(e) => setPrepPassphrase(e.currentTarget.value)}
+                        />
+                      </label>
+                      <label class="field">
+                        <span>{t("Device label")}</span>
+                        <input
+                          placeholder={t("Optional, e.g. My Mac")}
+                          value={prepLabel}
+                          onInput={(e) => setPrepLabel(e.currentTarget.value)}
+                        />
+                      </label>
                     </div>
                     <div class="row gap-1">
                       <button
                         type="submit"
-                        class="btn-ghost btn-xs"
+                        class="btn-primary btn-xs"
                         disabled={busyPrep || prepPassphrase.length < 8}
                       >
-                        {busyPrep ? t("Preparing…") : t("Prepare Admin Key on This Node")}
+                        {busyPrep ? t("Preparing…") : t("Generate request")}
                       </button>
                     </div>
                     {preparedRequest && (
                       <div class="field">
                         <div class="row gap-1" style="justify-content:space-between">
-                          <span class="xs muted">{t("Admin request (copy to Root machine)")}</span>
+                          <span class="xs muted">{t("Admin request code")}</span>
                           <CopyBtn text={preparedRequest} label={t("Copy")} />
                         </div>
                         <textarea rows={2} readOnly class="mono xs" value={preparedRequest} />
@@ -1643,37 +1739,50 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                   </form>
                 )}
 
-                <form class="form-box" onSubmit={handleRootGrantAdmin}>
-                  <div class="small"><strong>{t("Root: Grant Admin")}</strong></div>
-                  <input
-                    placeholder={t("Paste mygo-admin-req-v1:...")}
-                    value={grantAdminReq}
-                    onInput={(e) => setGrantAdminReq(e.currentTarget.value)}
-                  />
-                  <input
-                    type="password"
-                    autocomplete="off"
-                    placeholder={t("24-word Root recovery mnemonic")}
-                    value={grantAdminMnemonic}
-                    onInput={(e) => setGrantAdminMnemonic(e.currentTarget.value)}
-                  />
-                  <div class="row gap-1">
-                    <button
-                      type="submit"
-                      class="btn-primary btn-xs"
-                      disabled={busyGrantAdmin || !grantAdminReq.trim() || !grantAdminMnemonic.trim()}
-                    >
-                      {busyGrantAdmin ? t("Granting…") : t("Grant Admin")}
-                    </button>
-                  </div>
-                </form>
+                {govAction === "approve" && (
+                  <form class="form-box" onSubmit={handleRootGrantAdmin}>
+                    <div class="row gap-1 small">
+                      <strong>{t("Approve new admin")}</strong>
+                      <HelpTip text={t("Paste a request code generated on the target device and approve it with your 24-word recovery phrase.")} />
+                    </div>
+                    <label class="field">
+                      <span>{t("Admin request code")}</span>
+                      <input
+                        placeholder={t("Paste request code")}
+                        value={grantAdminReq}
+                        onInput={(e) => setGrantAdminReq(e.currentTarget.value)}
+                      />
+                    </label>
+                    <label class="field">
+                      <LabelWithTip
+                        label={t("Recovery phrase")}
+                        tip={t("Master key for the cluster — never stored on disk. Only needed to add/disable admins or force-remove a device.")}
+                      />
+                      <input
+                        type="password"
+                        autocomplete="off"
+                        placeholder={t("Enter 24-word recovery phrase")}
+                        value={grantAdminMnemonic}
+                        onInput={(e) => setGrantAdminMnemonic(e.currentTarget.value)}
+                      />
+                    </label>
+                    <div class="row gap-1">
+                      <button
+                        type="submit"
+                        class="btn-primary btn-xs"
+                        disabled={busyGrantAdmin || !grantAdminReq.trim() || !grantAdminMnemonic.trim()}
+                      >
+                        {busyGrantAdmin ? t("Approving…") : t("Approve")}
+                      </button>
+                    </div>
+                  </form>
+                )}
 
-                {activeAdmins.length > 0 && (
+                {govAction === "disable" && activeAdmins.length > 0 && (
                   <form class="form-box" onSubmit={handleRootRevokeAdmin}>
-                    <div class="small"><strong>{t("Root: Revoke Admin")}</strong></div>
                     <div class="grid-2">
                       <label class="field">
-                        <span>{t("Target Admin")}</span>
+                        <span>{t("Select admin")}</span>
                         <select
                           value={revokeAdminId}
                           onChange={(e) => setRevokeAdminId(e.currentTarget.value)}
@@ -1681,57 +1790,68 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                           <option value="">—</option>
                           {activeAdmins.map((a) => (
                             <option key={a.admin_key_id} value={a.admin_key_id}>
-                              {a.label || a.admin_key_id.slice(0, 14)} ({a.admin_key_id.slice(0, 12)}…)
+                              {a.label || a.admin_key_id.slice(0, 14)}
                             </option>
                           ))}
                         </select>
                       </label>
                       <label class="field">
-                        <span>{t("Reason (optional)")}</span>
-                        <input
-                          value={revokeAdminReason}
-                          onInput={(e) => setRevokeAdminReason(e.currentTarget.value)}
+                        <LabelWithTip
+                          label={t("Revocation scope")}
+                          tip={t("Choose \"Block future actions\" for retired devices, or \"Invalidate all\" if the device may have been compromised.")}
                         />
+                        <select
+                          value={revokeAdminScope}
+                          onChange={(e) => setRevokeAdminScope(e.currentTarget.value as "future" | "all")}
+                        >
+                          <option value="future">{t("Block future actions only")}</option>
+                          <option value="all">{t("Invalidate all past actions too")}</option>
+                        </select>
                       </label>
                     </div>
-                    <input
-                      placeholder={t("Valid through seq (blank = keep history, 0 = invalidate all)")}
-                      value={revokeAdminSeq}
-                      onInput={(e) => setRevokeAdminSeq(e.currentTarget.value)}
-                    />
                     <label class="row gap-1 small">
                       <input
                         type="checkbox"
                         checked={revokeAdminAlsoNode}
                         onChange={(e) => setRevokeAdminAlsoNode(e.currentTarget.checked)}
                       />
-                      <span>{t("Also revoke bound node")}</span>
+                      <span>{t("Also remove this device from cluster")}</span>
                     </label>
-                    <input
-                      type="password"
-                      autocomplete="off"
-                      placeholder={t("24-word Root recovery mnemonic")}
-                      value={revokeAdminMnemonic}
-                      onInput={(e) => setRevokeAdminMnemonic(e.currentTarget.value)}
-                    />
+                    <div class="grid-2">
+                      <input
+                        type="password"
+                        autocomplete="off"
+                        placeholder={t("Enter 24-word recovery phrase")}
+                        value={revokeAdminMnemonic}
+                        onInput={(e) => setRevokeAdminMnemonic(e.currentTarget.value)}
+                      />
+                      <input
+                        placeholder={t("Optional note")}
+                        value={revokeAdminReason}
+                        onInput={(e) => setRevokeAdminReason(e.currentTarget.value)}
+                      />
+                    </div>
                     <div class="row gap-1">
                       <button
                         type="submit"
                         class="btn-danger btn-xs"
                         disabled={busyRevokeAdmin || !revokeAdminId || !revokeAdminMnemonic.trim()}
                       >
-                        {busyRevokeAdmin ? t("Revoking…") : t("Revoke Admin")}
+                        {busyRevokeAdmin ? t("Disabling…") : t("Disable")}
                       </button>
                     </div>
                   </form>
                 )}
 
-                {status.peers.length > 0 && (
+                {govAction === "override" && status.peers.length > 0 && (
                   <form class="form-box" onSubmit={handleRootOverride}>
-                    <div class="small"><strong>{t("Root: Override Node")}</strong></div>
+                    <div class="row gap-1 small">
+                      <strong>{t("Emergency override")}</strong>
+                      <HelpTip text={t("Force-remove or reset any device using your 24-word recovery phrase, overriding any admin change.")} />
+                    </div>
                     <div class="grid-2">
                       <label class="field">
-                        <span>{t("Target Node")}</span>
+                        <span>{t("Select device")}</span>
                         <select
                           value={overrideNodeId}
                           onChange={(e) => setOverrideNodeId(e.currentTarget.value)}
@@ -1750,26 +1870,26 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                           value={overrideAction}
                           onChange={(e) => setOverrideAction(e.currentTarget.value as "revoke" | "set_acl")}
                         >
-                          <option value="revoke">{t("Force Revoke")}</option>
-                          <option value="set_acl">{t("Force Set ACL")}</option>
+                          <option value="revoke">{t("Remove from cluster")}</option>
+                          <option value="set_acl">{t("Reset permissions")}</option>
                         </select>
                       </label>
                     </div>
                     {overrideAction === "set_acl" ? (
                       <label class="field">
-                        <span>{t("Role Preset")}</span>
+                        <span>{t("Device role")}</span>
                         <select
                           value={overridePreset}
                           onChange={(e) => setOverridePreset(e.currentTarget.value as AclPreset)}
                         >
-                          <option value="member">{t("Member")}</option>
-                          <option value="worker">{t("Worker")}</option>
-                          <option value="observer">{t("Observer")}</option>
+                          <option value="worker">{t("Worker only")}</option>
+                          <option value="member">{t("Full member")}</option>
+                          <option value="observer">{t("Read-only")}</option>
                         </select>
                       </label>
                     ) : (
                       <input
-                        placeholder={t("Reason (optional)")}
+                        placeholder={t("Optional note")}
                         value={overrideReason}
                         onInput={(e) => setOverrideReason(e.currentTarget.value)}
                       />
@@ -1777,7 +1897,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                     <input
                       type="password"
                       autocomplete="off"
-                      placeholder={t("24-word Root recovery mnemonic")}
+                      placeholder={t("Enter 24-word recovery phrase")}
                       value={overrideMnemonic}
                       onInput={(e) => setOverrideMnemonic(e.currentTarget.value)}
                     />
@@ -1787,7 +1907,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                         class="btn-danger btn-xs"
                         disabled={busyOverride || !overrideNodeId || !overrideMnemonic.trim()}
                       >
-                        {busyOverride ? t("Applying…") : t("Apply Root Override")}
+                        {busyOverride ? t("Applying…") : t("Apply")}
                       </button>
                     </div>
                   </form>

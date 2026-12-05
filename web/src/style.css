@@ -2698,6 +2698,175 @@ dialog.ui-dialog[open]:not([data-closing])::backdrop {
 .backdrop { display: none; }
 .welcome-menu { position: absolute; top: 12px; left: 12px; }
 
+/* Cluster minimalist UI & hover tooltips */
+.help-tip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border-strong);
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: help;
+  user-select: none;
+  flex-shrink: 0;
+  vertical-align: middle;
+  transition: color 0.12s, border-color 0.12s, background 0.12s;
+}
+.help-tip:hover, .help-tip:focus-visible {
+  color: var(--ink);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  outline: none;
+}
+.help-tip-pop {
+  position: absolute;
+  bottom: calc(100% + 7px);
+  left: -8px;
+  width: max-content;
+  max-width: 248px;
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-md);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.48;
+  white-space: normal;
+  text-align: left;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(3px);
+  transition: opacity 0.12s ease, transform 0.12s ease, visibility 0.12s;
+  pointer-events: none;
+  z-index: 60;
+}
+.help-tip.align-right .help-tip-pop { left: auto; right: -8px; }
+.help-tip:hover .help-tip-pop, .help-tip:focus-visible .help-tip-pop {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+}
+.field-label-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.seg-bar {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  gap: 2px;
+  flex-wrap: wrap;
+}
+.seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  padding: 5px 11px;
+  border-radius: calc(var(--r-sm) - 2px);
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+.seg-btn:hover { color: var(--ink); }
+.seg-btn.active {
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+.role-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.role-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 9px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s;
+}
+.role-card:hover { border-color: var(--border-strong); background: var(--hover); }
+.role-card.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.role-card-title { font-size: var(--text-sm); font-weight: 600; color: var(--ink); }
+.role-card-sub { font-size: 11.5px; color: var(--muted); line-height: 1.35; }
+.cap-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.cap-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.12s, background 0.12s, color 0.12s;
+}
+.cap-chip input { margin: 0; accent-color: var(--accent); }
+.cap-chip.on {
+  border-color: rgba(77, 107, 254, 0.35);
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+.mnemonic-panel {
+  border-color: rgba(176, 115, 20, 0.38);
+  background: var(--warn-soft);
+}
+.mnemonic-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.mnemonic-word {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 5px 8px;
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.mnemonic-idx { color: var(--muted); font-size: 10.5px; min-width: 16px; }
+.link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.link-btn:hover { color: var(--ink); }
+
 @media (max-width: 960px) {
   .turn-rail { display: none; }
   .timeline { padding: 18px 14px 24px; }
@@ -2740,7 +2909,8 @@ dialog.ui-dialog[open]:not([data-closing])::backdrop {
   .tab-btn { width: auto; flex-shrink: 0; }
   .setting-row { flex-direction: column; align-items: flex-start; }
   .setting-row-info { min-width: 0; width: 100%; }
-  .grid-2, .pricing-calendar-grid, .pricing-time-row { grid-template-columns: 1fr; }
+  .grid-2, .pricing-calendar-grid, .pricing-time-row, .role-grid { grid-template-columns: 1fr; }
+  .mnemonic-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .pricing-tier-header { display: none; }
   .pricing-tier-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
