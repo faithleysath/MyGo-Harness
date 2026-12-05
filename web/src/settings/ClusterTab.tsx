@@ -180,14 +180,10 @@ function AclPermissionGroups({
   if (!showTools) return null;
 
   const invokeEnabled = acl.cap.invoke_targets.mode !== "none";
-  const hasBypassInvoke =
-    invokeEnabled &&
-    (acl.cap.invoke_primitives.fs ||
-      acl.cap.invoke_primitives.proc ||
-      acl.cap.invoke_primitives.mygo_api);
   const restrictedElsewhere =
     !acl.data.sessions_read || !acl.data.secrets_read || !acl.exec.control;
-  const warnBypass = showAll && hasBypassInvoke && restrictedElsewhere;
+  const warnBypass =
+    showAll && invokeEnabled && acl.cap.invoke_primitives.mygo_api && restrictedElsewhere;
   const warnRunnerMissingDeps =
     showAll &&
     acl.exec.run &&
@@ -387,7 +383,7 @@ function AclPermissionGroups({
 
           {warnBypass && (
             <div class="acl-warn">
-              {t("Allowing \"Call other devices\" (files, shell, or API) can bypass data and chat restrictions on target machines. Only enable for trusted devices.")}
+              {t("Allowing \"API\" on other devices can bypass data and chat restrictions on target machines. Only enable for trusted devices.")}
             </div>
           )}
           {warnRunnerMissingDeps && (
