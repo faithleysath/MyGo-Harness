@@ -254,7 +254,8 @@ async fn patch_session(
     if fields.is_empty() {
         return Err(Error::bad("expected session settings"));
     }
-    match app.exec.resolve_session_writer(sid).await? {
+    let probe_remote = fields.contains_key("active_head");
+    match app.exec.resolve_session_writer(sid, probe_remote).await? {
         WriterTarget::Remote(peer_id) => app
             .exec
             .patch_session_remote(&peer_id, sid, fields)
@@ -673,7 +674,7 @@ async fn enqueue(
             store::Enqueued::Existing(id) => (StatusCode::OK, id),
         }
     } else {
-        match app.exec.resolve_session_writer(sid).await? {
+        match app.exec.resolve_session_writer(sid, false).await? {
             WriterTarget::Remote(peer_id) => {
                 match app
                     .exec
@@ -802,7 +803,7 @@ async fn withdraw(
     State(app): State<App>,
     Path((sid, mid)): Path<(SessionId, ItemId)>,
 ) -> Result<StatusCode> {
-    match app.exec.resolve_session_writer(sid).await? {
+    match app.exec.resolve_session_writer(sid, true).await? {
         WriterTarget::Remote(peer_id) => app.exec.withdraw_remote(&peer_id, sid, mid).await?,
         WriterTarget::Local => withdraw_local(&app, sid, mid).await?,
     }

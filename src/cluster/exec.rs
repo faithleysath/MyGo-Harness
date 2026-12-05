@@ -1259,9 +1259,27 @@ impl ExecPlane {
             async move { (peer_id.clone(), self.exec_rpc(&peer_id, req_ref, EXEC_PROBE_TIMEOUT).await) }
         }))
         .await;
+        let local_state = self
+            .db
+            .call(move |s| {
+                let head_ts: Option<String> = s
+                    .conn
+                    .prepare_cached(
+                        "SELECT active_head_ts FROM sessions WHERE id=? AND deleted=0",
+                    )?
+                    .query_row([sid], |r| r.get(0))
+                    .optional()?;
+                let Some(head_ts) = head_ts else {
+                    return Ok(None);
+                };
+                let vector = read_vector(&s.conn, &session_scope(sid))?;
+                Ok(Some((head_ts, vector)))
+            })
+            .await?;
         let mut best: Option<String> = None;
         let mut starting_holder: Option<String> = None;
         let mut deleted_peers = Vec::new();
+        let mut ahead_peers = Vec::new();
         for (peer_id, res) in replies {
             if let Ok(ExecResp::Occupancy {
                 occupied,
@@ -1269,12 +1287,26 @@ impl ExecPlane {
                 status,
                 occupied_by_claim,
                 session_deleted,
+                session_active_head_ts,
+                session_vector,
                 ..
             }) = res
             {
                 if session_deleted {
                     deleted_peers.push(peer_id);
                     continue;
+                }
+                let is_ahead = match &local_state {
+                    Some((local_head_ts, local_vector)) => peer_ahead_of_local(
+                        &session_active_head_ts,
+                        &session_vector,
+                        local_head_ts,
+                        local_vector,
+                    ),
+                    None => !session_active_head_ts.is_empty() || !session_vector.is_empty(),
+                };
+                if is_ahead {
+                    ahead_peers.push(peer_id.clone());
                 }
                 if occupied {
                     let owner = runner_node_id.unwrap_or(peer_id);
@@ -1302,6 +1334,9 @@ impl ExecPlane {
             return Err(Error::conflict(format!(
                 "session run is starting on node {holder}"
             )));
+        }
+        if !ahead_peers.is_empty() {
+            let _ = self.sync.sync_session_strict(sid, &ahead_peers).await;
         }
         Ok(None)
     }
@@ -1404,8 +1439,12 @@ impl ExecPlane {
             self.sync.ensure_session_attachments(sid).await?;
             let started = app.start_local_checked(sid, false).await?;
             let peers = self.net.online_peer_ids();
-            if !peers.is_empty() {
-                self.broadcast_presence_to(&peers).await;
+            if !peers.is_empty()
+                && let Some(plane) = self.self_weak.get().and_then(Weak::upgrade)
+            {
+                self.workers.spawn(async move {
+                    plane.broadcast_presence_to(&peers).await;
+                });
             }
             return Ok(started);
         }
@@ -1468,15 +1507,48 @@ impl ExecPlane {
     ) -> Result<Session> {
         let Ok(session) = started else {
             if let Some(cg) = gate.claim_guard.take() {
-                cg.release_now().await;
+                // Local claim releases synchronously on drop; remote ReleaseClaim runs in background.
+                drop(cg);
             }
             return started;
         };
-        if !gate.online_peers.is_empty() && self.presence.local_owner(sid).is_some() {
-            self.broadcast_presence_to(&gate.online_peers).await;
-        }
-        if let Some(cg) = gate.claim_guard.take() {
-            cg.release_now().await;
+        let should_broadcast =
+            !gate.online_peers.is_empty() && self.presence.local_owner(sid).is_some();
+        let remote_release = gate
+            .claim_guard
+            .take()
+            .and_then(|cg| cg.release_local_and_take_remote());
+        if should_broadcast || remote_release.is_some() {
+            let plane = self.self_weak.get().and_then(Weak::upgrade);
+            let presence_peers = if should_broadcast {
+                gate.online_peers
+            } else {
+                Vec::new()
+            };
+            if let Some(plane) = plane {
+                self.workers.spawn(async move {
+                    // Preserve order: peers observe PresenceSync (owner=self) BEFORE ReleaseClaim.
+                    if !presence_peers.is_empty() {
+                        plane.broadcast_presence_to(&presence_peers).await;
+                    }
+                    if let Some((peers, holder_node_id, claim_id)) = remote_release {
+                        let req = ExecReq::ReleaseClaim {
+                            session_id: sid,
+                            holder_node_id,
+                            claim_id,
+                        };
+                        futures_util::future::join_all(peers.into_iter().map(|peer_id| {
+                            let req_ref = &req;
+                            let plane = plane.clone();
+                            async move {
+                                let _ =
+                                    plane.exec_rpc(&peer_id, req_ref, EXEC_PROBE_TIMEOUT).await;
+                            }
+                        }))
+                        .await;
+                    }
+                });
+            }
         }
         Ok(session)
     }
@@ -1576,9 +1648,10 @@ impl ExecPlane {
                 continue;
             }
 
-            // Run potentially slow best-effort sync BEFORE acquiring the short-lived claim so
-            // multi-page or slow peer syncs cannot burn through CLAIM_TTL before CheckOccupancy.
-            self.sync.sync_session_best_effort(sid).await?;
+            // Run on-demand sync BEFORE acquiring the short-lived claim (0 RTT when hot & clean;
+            // pulls dirty/cold/incomplete sessions upfront so slow syncs never burn CLAIM_TTL).
+            // Any unseen remote advance is still caught by CheckOccupancy's vector comparison below.
+            self.sync.sync_session_on_demand(sid).await?;
 
             if self.presence.local_owner(sid).is_some()
                 || self.presence.remote_owner(sid).is_some()
@@ -1613,6 +1686,16 @@ impl ExecPlane {
             let (local_id, local_head_ts, local_vector) =
                 match self.validate_pre_probe_preconditions(sid, purpose, false).await {
                     Ok(v) => v,
+                    Err(err)
+                        if attempt == 0
+                            && err.0 == axum::http::StatusCode::NOT_FOUND
+                            && !online.is_empty() =>
+                    {
+                        claim_guard.release_now().await;
+                        // Model or provider referenced by this session may not have arrived yet.
+                        let _ = self.sync.sync_session_best_effort(sid).await;
+                        continue;
+                    }
                     Err(err) => {
                         claim_guard.release_now().await;
                         return Err(err);
@@ -1847,7 +1930,11 @@ impl ExecPlane {
         app.pause_local(sid, hard).await
     }
 
-    pub async fn resolve_session_writer(&self, sid: SessionId) -> Result<WriterTarget> {
+    pub async fn resolve_session_writer(
+        &self,
+        sid: SessionId,
+        probe_remote: bool,
+    ) -> Result<WriterTarget> {
         if self.presence.known_peer_count() == 0 {
             return Ok(WriterTarget::Local);
         }
@@ -1862,7 +1949,22 @@ impl ExecPlane {
                 "session is currently occupied on node {peer_id} (not directly reachable)"
             )));
         }
-        if !self.net.online_peer_ids().is_empty() {
+        let local_id = self.presence.local_node_id();
+        if let Some((holder, by_claim)) = self.presence.active_claim_holder_excluding(sid, &local_id)
+        {
+            if by_claim {
+                return Err(Error::conflict(format!(
+                    "session run is starting on node {holder}"
+                )));
+            }
+            if self.net.is_peer_online(&holder) {
+                return Ok(WriterTarget::Remote(holder));
+            }
+            return Err(Error::conflict(format!(
+                "session is currently occupied on node {holder} (not directly reachable)"
+            )));
+        }
+        if probe_remote && !self.net.online_peer_ids().is_empty() {
             if let Some(peer_id) = self.probe_online_occupancy(sid).await? {
                 if self.net.is_peer_online(&peer_id) {
                     return Ok(WriterTarget::Remote(peer_id));
@@ -1871,10 +1973,8 @@ impl ExecPlane {
                     "session is currently occupied on node {peer_id} (not directly reachable)"
                 )));
             }
-            self.sync.sync_session_best_effort(sid).await?;
-        } else {
-            self.sync.sync_session_on_demand(sid).await?;
         }
+        self.sync.sync_session_on_demand(sid).await?;
         Ok(WriterTarget::Local)
     }
 
@@ -2235,6 +2335,23 @@ impl ClaimReleaseGuard {
                 self.peers.push(peer_id.clone());
             }
         }
+    }
+
+    fn release_local_and_take_remote(mut self) -> Option<(Vec<String>, String, String)> {
+        if !self.armed {
+            return None;
+        }
+        self.armed = false;
+        self.presence.release_local_claim(self.sid, &self.claim_id);
+        let peers = std::mem::take(&mut self.peers);
+        if peers.is_empty() {
+            return None;
+        }
+        Some((
+            peers,
+            std::mem::take(&mut self.holder_node_id),
+            std::mem::take(&mut self.claim_id),
+        ))
     }
 
     async fn release_now(mut self) {

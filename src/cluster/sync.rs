@@ -2210,13 +2210,17 @@ impl SyncEngine {
         }
         let mgen = self.net.membership_gen();
         if !peers.is_empty() {
-            let (_, _, catalog_err, _) = self.pull_catalog_peers(peers, mgen, true).await;
-            if strict && let Some(err) = catalog_err {
-                return Err(err);
-            }
-            let (_, _, session_err) = self.pull_session_peers(sid, peers, mgen).await;
-            if strict && let Some(err) = session_err {
-                return Err(err);
+            let ((_, _, catalog_err, _), (_, _, session_err)) = tokio::join!(
+                self.pull_catalog_peers(peers, mgen, true),
+                self.pull_session_peers(sid, peers, mgen),
+            );
+            if strict {
+                if let Some(err) = catalog_err {
+                    return Err(err);
+                }
+                if let Some(err) = session_err {
+                    return Err(err);
+                }
             }
             if self.net.membership_gen() != mgen {
                 return Err(Error::conflict("membership generation changed"));
@@ -2334,9 +2338,13 @@ impl SyncEngine {
             return Ok(());
         }
         if !known {
-            self.pull_catalog_peers(&peers, mgen, true).await;
+            tokio::join!(
+                self.pull_catalog_peers(&peers, mgen, true),
+                self.pull_session_peers(sid, &peers, mgen),
+            );
+        } else {
+            self.pull_session_peers(sid, &peers, mgen).await;
         }
-        self.pull_session_peers(sid, &peers, mgen).await;
         if self.is_session_deleted_local(sid).await? {
             return Err(rusqlite::Error::QueryReturnedNoRows.into());
         }
