@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [v0.1.1-rc.5] - 2026-12-05
+
+### Added
+- **Full-stack post-quantum cluster security (`X25519MLKEM768` + `SLH-DSA-SHA2-128s` + `ML-DSA-65`)**:
+  - Switched `iroh`, `rustls`, and `reqwest` from `ring` to a unified `aws-lc-rs` provider with `prefer-post-quantum` (`X25519MLKEM768` TLS 1.3 key exchange) and native assembly `ML-DSA-65` (`src/cluster/crypto.rs`).
+  - Decoupled cluster identity from `iroh` Ed25519 transport IDs: each node persists an independent `ML-DSA-65` keypair whose 256-bit BLAKE3 digest forms its PQ `node_id` (`nod_...`), cryptographically bound to `iroh_endpoint_id` in governance events and mutual PQ handshakes.
+  - Added a wallet-style two-tier sovereignty model: `POST /cluster/init` generates a 24-word BIP-39 Root recovery mnemonic deterministically deriving `SLH-DSA-SHA2-128s` (never stored on disk, returned once with `Cache-Control: no-store`); unlimited Admin nodes each generate an independent local `ML-DSA-65` sub-key sealed in `local_admin_vault` with `Argon2id (64 MiB, t=3, p=1) + ChaCha20-Poly1305` (zero plaintext in daemon RAM, unlocked per operation in `spawn_blocking` and immediately `zeroize`d).
+- **Signed governance log (`gov_events`), single-use enrollment tickets & offline grants**:
+  - Added deterministic two-pass governance replay (`src/cluster/gov.rs`) with `root_epoch` dominance (immune to tampered future HLC timestamps), `RevokeAdmin { valid_through_seq }` history truncation, Admin mutual-non-revocation protection, automatic read-scope expansion backfill (`peer_catalog_cursors` reset), and top-priority `GovSync` gossip on `mygo/cluster/1`.
+  - Added single-use online enrollment tickets (`POST /cluster/tickets` → `mygo-ticket-v1:...`, RAM-only ephemeral enrollment key bound by `EnrollmentAuth` to one `ticket_id`, exact ACL, and expiry) and offline grants (`GET /cluster/identity` + `POST /cluster/grants` → `mygo-grant-v1:...`), plus `PATCH /cluster/nodes/{node_id}/acl`, `DELETE /cluster/nodes/{node_id}`, `POST /cluster/admin/prepare`, and `POST /cluster/root/{grant-admin,revoke-admin,override-node}`.
+- **Non-equal four-plane primitive ACL & local daemon ceilings (`--cap-deny`, `--worker-mode`)**:
+  - Introduced `Admin`, `Member`, `Worker`, `Observer`, and `Custom` ACL presets with optional `expires_at` leases across `data` (`catalog`/`secrets`/`sessions` read/write), `exec` (`control`/`run`), `cap` (bidirectional selectors + `fs`/`http`/`proc`/`mcp`/`mygo_api`), and `allow_relay`.
+  - `Worker` nodes receive zero synced sessions, zero LLM providers/API keys, and zero shared MCP secrets, cannot invoke remote capabilities or control primary sessions (`EACCES` / `403`), cannot poison CRDT tables (bidirectional sender + `origin_node_id` write checks), and never block `Admin`/`Member` session runs or deletes when offline (`online_exec_run_peers`).
+  - Added `mygo daemon --cap-deny <LIST>` and `--worker-mode` hard local ceilings intersected with governance ACLs, updated WebUI (`Settings -> Cluster` governance/ACL/Root recovery panels, `exec.run` runner picker filtering, live `cluster.updated` SSE refresh) and `src/openapi.json` (59 paths / 78 operations).
+- Added [ADR-0018](docs/adr/0018-pq-root-admin-governance-and-acl-cluster.md) and updated [ADR-0014](docs/adr/0014-on-demand-quic-four-alpn-planes-and-split-wire-encoding.md), [ADR-0016](docs/adr/0016-slim-release-toolchain-and-compiler-optimization-boundaries.md), `README.md`, `README.zh-CN.md`, and `how-it-work/`.
+
+### Changed
+- **Breaking Schema v3 & Wire v5 (`PRAGMA user_version = 3`, `CLUSTER_WIRE_VERSION = 5`)**: Replaced shared `cluster_secret` and `cluster_peer_states` with standalone-by-default startup, PQ identity/governance tables, and leading-version `postcard` `AuthMsg` handshakes with mutual `ML-DSA-65` challenge-response signatures and cold-start `admission_proof` (existing pre-v3 databases must start fresh; Linux CI/Release now installs `cmake` for `aws-lc-sys`).
+- **Removed legacy cluster endpoints**: Replaced `POST /cluster/invite` and `DELETE /cluster/peers/{node_id}` with `POST /cluster/tickets`, `POST /cluster/grants`, and `DELETE /cluster/nodes/{node_id}`.
+
 ## [v0.1.1-rc.4] - 2026-12-05
 
 ### Added
