@@ -752,6 +752,10 @@ async fn serve(
         app.db.clone(),
         app.stopping.clone(),
     ));
+    app.workers.spawn(catalog::reap_idle(
+        app.discovery.clone(),
+        app.stopping.clone(),
+    ));
     let web = webui::routes();
     let docs = listen.ip().is_loopback().then(docs::routes);
     #[cfg(not(windows))]

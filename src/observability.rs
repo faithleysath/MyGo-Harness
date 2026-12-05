@@ -48,51 +48,42 @@ pub fn routes() -> Router<App> {
 }
 
 #[cfg(target_os = "macos")]
-fn os_process_stats() -> (Option<u64>, Option<usize>) {
-    #[repr(C)]
-    struct MachTaskBasicInfo {
-        virtual_size: u64,
-        resident_size: u64,
-        resident_size_max: u64,
-        user_time: [i32; 2],
-        system_time: [i32; 2],
-        policy: i32,
-        suspend_count: i32,
-    }
-    const MACH_TASK_BASIC_INFO: u32 = 20;
-    const MACH_TASK_BASIC_INFO_COUNT: u32 =
-        (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
+fn os_process_stats() -> (Option<u64>, Option<u64>, Option<usize>) {
+    // `TASK_VM_INFO` (flavor 22) rev1 covers 38 `u32` words (152 bytes / 19 `u64`s):
+    // word[2] (offset 16) = `resident_size`, word[18] (offset 144) = `phys_footprint`.
+    const TASK_VM_INFO: u32 = 22;
+    const TASK_VM_INFO_REV1_COUNT: u32 = 38;
+    const _: () = assert!(std::mem::size_of::<[u64; 19]>() == (TASK_VM_INFO_REV1_COUNT as usize) * 4);
     unsafe extern "C" {
         static mach_task_self_: u32;
         fn task_info(target_task: u32, flavor: u32, info: *mut u32, count: *mut u32) -> i32;
     }
-    let rss = {
-        let mut info = std::mem::MaybeUninit::<MachTaskBasicInfo>::zeroed();
-        let mut count = MACH_TASK_BASIC_INFO_COUNT;
-        // SAFETY: `info` points to a valid `MachTaskBasicInfo` buffer of size `count * 4`.
+    let (rss, footprint) = {
+        let mut words = [0u64; 19];
+        let mut count = TASK_VM_INFO_REV1_COUNT;
+        // SAFETY: `words` is an 8-byte-aligned 152-byte buffer matching `TASK_VM_INFO_REV1_COUNT`.
         let kr = unsafe {
             task_info(
                 mach_task_self_,
-                MACH_TASK_BASIC_INFO,
-                info.as_mut_ptr().cast::<u32>(),
+                TASK_VM_INFO,
+                words.as_mut_ptr().cast::<u32>(),
                 &mut count,
             )
         };
-        if kr == 0 {
-            // SAFETY: `task_info` returned KERN_SUCCESS (0) and populated `info`.
-            Some(unsafe { info.assume_init() }.resident_size)
+        if kr == 0 && count >= TASK_VM_INFO_REV1_COUNT {
+            (Some(words[2]), Some(words[18]))
         } else {
-            None
+            (None, None)
         }
     };
     let open_fds = fs::read_dir("/dev/fd")
         .ok()
         .map(|rd| rd.count().saturating_sub(1));
-    (rss, open_fds)
+    (rss, footprint, open_fds)
 }
 
 #[cfg(target_os = "linux")]
-fn os_process_stats() -> (Option<u64>, Option<usize>) {
+fn os_process_stats() -> (Option<u64>, Option<u64>, Option<usize>) {
     let rss = fs::read_to_string("/proc/self/status").ok().and_then(|txt| {
         txt.lines().find_map(|line| {
             let rest = line.strip_prefix("VmRSS:")?.trim();
@@ -103,11 +94,11 @@ fn os_process_stats() -> (Option<u64>, Option<usize>) {
     let open_fds = fs::read_dir("/proc/self/fd")
         .ok()
         .map(|rd| rd.count().saturating_sub(1));
-    (rss, open_fds)
+    (rss, None, open_fds)
 }
 
 #[cfg(windows)]
-fn os_process_stats() -> (Option<u64>, Option<usize>) {
+fn os_process_stats() -> (Option<u64>, Option<u64>, Option<usize>) {
     use windows_sys::Win32::System::{
         ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
         Threading::{GetCurrentProcess, GetProcessHandleCount},
@@ -134,12 +125,12 @@ fn os_process_stats() -> (Option<u64>, Option<usize>) {
         None
     };
 
-    (rss, open_fds)
+    (rss, None, open_fds)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-fn os_process_stats() -> (Option<u64>, Option<usize>) {
-    (None, None)
+fn os_process_stats() -> (Option<u64>, Option<u64>, Option<usize>) {
+    (None, None, None)
 }
 
 fn redact_proxy_url(raw: &str) -> String {
@@ -202,6 +193,8 @@ struct ProcessRuntime {
     started_at: i64,
     uptime_ms: i64,
     rss_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    footprint_bytes: Option<u64>,
     open_fds: Option<usize>,
 }
 
@@ -385,7 +378,7 @@ async fn runtime_snapshot(State(app): State<App>) -> Result<Json<RuntimeSnapshot
     let mode = app.system.mode().await;
     let started_at = started_at_ms();
     let uptime_ms = (chrono::Utc::now().timestamp_millis() - started_at).max(0);
-    let (rss_bytes, open_fds) = os_process_stats();
+    let (rss_bytes, footprint_bytes, open_fds) = os_process_stats();
     let metrics = tokio::runtime::Handle::current().metrics();
     let tokio_stats = TokioRuntimeStats {
         workers: metrics.num_workers(),
@@ -488,6 +481,7 @@ async fn runtime_snapshot(State(app): State<App>) -> Result<Json<RuntimeSnapshot
             started_at,
             uptime_ms,
             rss_bytes,
+            footprint_bytes,
             open_fds,
         },
         tokio: tokio_stats,

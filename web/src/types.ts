@@ -584,6 +584,7 @@ export interface RuntimeSnapshot {
     started_at: number;
     uptime_ms: number;
     rss_bytes: number | null;
+    footprint_bytes?: number | null;
     open_fds: number | null;
   };
   tokio: {

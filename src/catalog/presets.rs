@@ -3,17 +3,17 @@ use crate::{Error, Result, model::Protocol};
 use axum::body::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap, ops::Range};
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(super) struct PresetModel {
     pub model_key: String,
     name: String,
     context_window_tokens: Option<i64>,
     max_output_tokens: Option<i64>,
-    input_modalities: Vec<&'static str>,
+    input_modalities: Vec<Cow<'static, str>>,
     reasoning_efforts: Vec<String>,
-    cache_ttls: Vec<&'static str>,
+    cache_ttls: Vec<Cow<'static, str>>,
     pricing: Option<Box<RawValue>>,
 }
 
@@ -24,7 +24,7 @@ impl PresetModel {
             name: id.to_owned(),
             context_window_tokens: None,
             max_output_tokens: None,
-            input_modalities: vec!["text"],
+            input_modalities: vec![Cow::Borrowed("text")],
             reasoning_efforts: vec![],
             cache_ttls: vec![],
             pricing: None,
@@ -32,19 +32,23 @@ impl PresetModel {
     }
 }
 
-#[derive(Serialize)]
 struct Preset {
-    #[serde(skip)]
     match_id: String,
-    #[serde(skip)]
     match_name: String,
-    #[serde(skip)]
     match_url: String,
     id: String,
     name: String,
     base_url: String,
     protocol: Protocol,
     models: Vec<PresetModel>,
+}
+
+struct ProviderIndex {
+    match_id: String,
+    match_name: String,
+    match_url: String,
+    protocol: Protocol,
+    models_range: Range<usize>,
 }
 
 #[derive(Deserialize)]
@@ -82,8 +86,11 @@ struct SourceModel<'a> {
 }
 
 pub(super) struct Directory {
-    providers: Vec<Preset>,
-    // A cache hit can stream the array directly, including to concurrent slow readers.
+    // Compact index (~80 providers) into `encoded`; avoids retaining tens of thousands of
+    // parsed `PresetModel` heap allocations alongside the serialized JSON bytes.
+    index: Box<[ProviderIndex]>,
+    // Single contiguous buffer (mmap-backed on macOS via `heap::Direct`) streamed directly
+    // on cache hits and immediately returned to the OS on idle eviction.
     pub encoded: Bytes,
 }
 
@@ -258,6 +265,7 @@ fn model(key: &str, raw: &RawValue, protocol: Protocol, base_url: &str) -> Optio
         model.input_modalities = ["text", "image", "audio", "video"]
             .into_iter()
             .filter(|m| supports_modality(protocol, m) && inputs.iter().any(|v| v == m))
+            .map(Cow::Borrowed)
             .collect();
         if model.input_modalities.is_empty() {
             return None;
@@ -283,7 +291,7 @@ fn model(key: &str, raw: &RawValue, protocol: Protocol, base_url: &str) -> Optio
         }
     }
     if protocol == Protocol::AnthropicMessages {
-        model.cache_ttls = vec!["5m", "1h"];
+        model.cache_ttls = vec![Cow::Borrowed("5m"), Cow::Borrowed("1h")];
     }
     model.pricing = pricing(value.cost);
     Some(model)
@@ -355,6 +363,23 @@ fn endpoint(url: &str, protocol: Protocol) -> String {
     }
 }
 
+fn write_preset_json(out: &mut Vec<u8>, preset: &Preset) -> serde_json::Result<Range<usize>> {
+    out.extend_from_slice(br#"{"id":"#);
+    serde_json::to_writer(&mut *out, &preset.id)?;
+    out.extend_from_slice(br#","name":"#);
+    serde_json::to_writer(&mut *out, &preset.name)?;
+    out.extend_from_slice(br#","base_url":"#);
+    serde_json::to_writer(&mut *out, &preset.base_url)?;
+    out.extend_from_slice(br#","protocol":"#);
+    serde_json::to_writer(&mut *out, &preset.protocol)?;
+    out.extend_from_slice(br#","models":"#);
+    let start = out.len();
+    serde_json::to_writer(&mut *out, &preset.models)?;
+    let end = out.len();
+    out.push(b'}');
+    Ok(start..end)
+}
+
 impl Directory {
     pub fn parse(body: &[u8]) -> Result<Self> {
         let invalid = || {
@@ -363,13 +388,16 @@ impl Directory {
                 "models.dev returned an invalid or unsupported directory".into(),
             )
         };
-        // Decode one provider at a time; discard descriptions, release dates and unused metadata.
+        // Decode and serialize one provider at a time so temporary `PresetModel` allocations are
+        // freed immediately instead of keeping tens of thousands of small objects alive together.
         let raw: BTreeMap<String, &RawValue> =
             serde_json::from_slice(body).map_err(|_| invalid())?;
         if raw.len() > 2048 {
             return Err(invalid());
         }
-        let mut providers = Vec::new();
+        let mut index = Vec::new();
+        let mut encoded = Vec::with_capacity(256 * 1024);
+        encoded.push(b'[');
         let mut model_count = 0;
         for (id, provider) in raw {
             let Ok(value) = serde_json::from_str::<SourceProvider<'_>>(provider.get()) else {
@@ -386,24 +414,36 @@ impl Directory {
                 return Err(invalid());
             }
             if let Some(preset) = preset(&id, &value, &models) {
-                providers.push(preset);
+                if !index.is_empty() {
+                    encoded.push(b',');
+                }
+                let models_range = write_preset_json(&mut encoded, &preset).map_err(|_| invalid())?;
+                index.push(ProviderIndex {
+                    match_id: preset.match_id,
+                    match_name: preset.match_name,
+                    match_url: preset.match_url,
+                    protocol: preset.protocol,
+                    models_range,
+                });
             }
         }
-        if providers.is_empty() {
+        if index.is_empty() {
             return Err(invalid());
         }
-        let encoded = serde_json::to_vec(&providers)
-            .map_err(|_| invalid())?
-            .into();
-        Ok(Self { providers, encoded })
+        encoded.push(b']');
+        encoded.shrink_to_fit();
+        Ok(Self {
+            index: index.into_boxed_slice(),
+            encoded: encoded.into(),
+        })
     }
 
-    pub fn models(&self, name: &str, api: &str, protocol: Protocol) -> &[PresetModel] {
+    pub fn models(&self, name: &str, api: &str, protocol: Protocol) -> Vec<PresetModel> {
         let name = normalized_name(name);
         let api = endpoint(api, protocol);
         let mut best_score = 0;
         let mut best = None;
-        for preset in self.providers.iter().filter(|p| p.protocol == protocol) {
+        for preset in self.index.iter().filter(|p| p.protocol == protocol) {
             let same_url = !api.is_empty() && preset.match_url == api;
             let same_name =
                 !name.is_empty() && (preset.match_id == name || preset.match_name == name);
@@ -415,6 +455,12 @@ impl Directory {
                 best = None;
             }
         }
-        best.map_or(&[], |preset| preset.models.as_slice())
+        let Some(preset) = best else {
+            return Vec::new();
+        };
+        let Some(slice) = self.encoded.get(preset.models_range.clone()) else {
+            return Vec::new();
+        };
+        serde_json::from_slice(slice).unwrap_or_default()
     }
 }

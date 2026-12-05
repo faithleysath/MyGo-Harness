@@ -28,6 +28,8 @@ const DIRECTORY_LIMIT: usize = 16 << 20;
 const REMOTE_LIMIT: usize = 4 << 20;
 const TIMEOUT: Duration = Duration::from_secs(15);
 const TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const IDLE_EVICT: Duration = Duration::from_secs(10 * 60);
+const REAP_INTERVAL: Duration = Duration::from_secs(60);
 const RETRY_DELAY: Duration = Duration::from_secs(30);
 
 pub(super) fn routes() -> Router<App> {
@@ -78,6 +80,7 @@ async fn fetch(request: RequestBuilder, limit: usize, source: &'static str) -> R
 #[derive(Clone, Default)]
 struct Cached {
     attempted: Option<Instant>,
+    last_used: Option<Instant>,
     directory: Option<Arc<Directory>>,
     error: Option<Error>,
 }
@@ -123,6 +126,31 @@ impl Default for Discovery {
 }
 
 impl Discovery {
+    pub fn evict_idle(&self) -> bool {
+        let dropped = {
+            let mut entry = self.cache.lock().unwrap();
+            let idle = entry
+                .last_used
+                .is_some_and(|at| at.elapsed() >= IDLE_EVICT);
+            let expired = entry.attempted.is_some_and(|at| at.elapsed() >= TTL);
+            if entry.directory.is_some() && (idle || expired) {
+                entry.attempted = None;
+                entry.last_used = None;
+                entry.error = None;
+                entry.directory.take()
+            } else {
+                None
+            }
+        };
+        if dropped.is_some() {
+            drop(dropped);
+            crate::heap::trim();
+            true
+        } else {
+            false
+        }
+    }
+
     async fn directory(
         &self,
         client: &Client,
@@ -130,10 +158,13 @@ impl Discovery {
     ) -> Result<(Arc<Directory>, Option<String>)> {
         let started = Instant::now();
         let cached = || {
-            let entry = self.cache.lock().unwrap();
-            entry
-                .usable(started, refresh)
-                .then(|| entry.clone().result())
+            let mut entry = self.cache.lock().unwrap();
+            if entry.usable(started, refresh) {
+                entry.last_used = Some(Instant::now());
+                Some(entry.clone().result())
+            } else {
+                None
+            }
         };
         if let Some(result) = cached() {
             return result;
@@ -161,8 +192,10 @@ impl Discovery {
             }
             Err(error) => Err(error),
         };
+        let now = Instant::now();
         let mut entry = self.cache.lock().unwrap();
-        entry.attempted = Some(Instant::now());
+        entry.attempted = Some(now);
+        entry.last_used = Some(now);
         match update {
             Ok(dir) => {
                 entry.directory = Some(Arc::new(dir));
@@ -171,6 +204,23 @@ impl Discovery {
             Err(error) => entry.error = Some(error),
         }
         entry.clone().result()
+    }
+}
+
+pub async fn reap_idle(
+    discovery: Arc<Discovery>,
+    stopping: tokio_util::sync::CancellationToken,
+) {
+    let mut interval = tokio::time::interval(REAP_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval.tick().await;
+    loop {
+        tokio::select! {
+            _ = stopping.cancelled() => break,
+            _ = interval.tick() => {
+                discovery.evict_idle();
+            }
+        }
     }
 }
 
@@ -317,9 +367,10 @@ async fn remote_models(State(app): State<App>, Path(id): Path<ProviderId>) -> Re
         })
         .await?;
     let bytes = tokio::task::spawn_blocking(move || {
-        let metadata = directory.as_ref().map_or(&[][..], |d| {
-            d.models(&provider.name, &provider.base_url, provider.protocol)
-        });
+        let metadata = directory
+            .as_ref()
+            .map(|d| d.models(&provider.name, &provider.base_url, provider.protocol))
+            .unwrap_or_default();
         #[derive(Serialize)]
         struct ModelList<'a> {
             models: Vec<Candidate<'a>>,

@@ -20,7 +20,7 @@ use std::collections::HashSet;
 mod discovery;
 mod presets;
 
-pub use discovery::Discovery;
+pub use discovery::{Discovery, reap_idle};
 
 type Document = Json<Map<String, Value>>;
 pub fn routes() -> Router<App> {

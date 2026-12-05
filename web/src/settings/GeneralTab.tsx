@@ -419,7 +419,14 @@ function RuntimePanel() {
         <>
           <div class="meta-inline mono small muted">
             <span>{t("Uptime")} {formatUptime(rt.process.uptime_ms)}</span>
-            {rt.process.rss_bytes != null && <span>RSS {formatBytesCompact(rt.process.rss_bytes)}</span>}
+            {rt.process.footprint_bytes != null ? (
+              <span title={t("Physical footprint (matches macOS Activity Monitor; excludes shared system libraries)")}>
+                {t("Mem")} {formatBytesCompact(rt.process.footprint_bytes)}
+                {rt.process.rss_bytes != null ? ` (RSS ${formatBytesCompact(rt.process.rss_bytes)})` : ""}
+              </span>
+            ) : (
+              rt.process.rss_bytes != null && <span>RSS {formatBytesCompact(rt.process.rss_bytes)}</span>
+            )}
             {rt.process.open_fds != null && <span>FD {rt.process.open_fds}</span>}
             <span>
               DB {formatBytesCompact(rt.storage.db_bytes)} + WAL {formatBytesCompact(rt.storage.wal_bytes)}
@@ -439,6 +446,18 @@ function RuntimePanel() {
                 <div class="muted xs">{t("Process & Tokio")}</div>
                 <div class="obs-kv-grid mono xs">
                   <div class="obs-kv"><span class="muted">PID</span><span>{rt.process.pid}</span></div>
+                  {rt.process.footprint_bytes != null && (
+                    <div class="obs-kv">
+                      <span class="muted">Footprint</span>
+                      <span>{formatBytesCompact(rt.process.footprint_bytes)}</span>
+                    </div>
+                  )}
+                  {rt.process.rss_bytes != null && (
+                    <div class="obs-kv">
+                      <span class="muted">RSS</span>
+                      <span>{formatBytesCompact(rt.process.rss_bytes)}</span>
+                    </div>
+                  )}
                   <div class="obs-kv"><span class="muted">Tokio workers</span><span>{rt.tokio.workers}</span></div>
                   <div class="obs-kv"><span class="muted">Alive tasks</span><span>{rt.tokio.alive_tasks}</span></div>
                   <div class="obs-kv"><span class="muted">Global queue</span><span>{rt.tokio.global_queue_depth}</span></div>
