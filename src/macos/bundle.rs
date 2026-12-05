@@ -18,7 +18,6 @@ use std::{
 };
 
 const APP_ICON_ICNS: &[u8] = include_bytes!("../../assets/mygo.icns");
-const LEGACY_APP_NAME: &str = "MyGo.app";
 
 #[derive(Clone, Debug, Serialize)]
 pub struct BundleInfo {
@@ -329,15 +328,6 @@ pub fn install_bundle_from_binary(
     if let Err(err) = atomic_swap_bundle(&sibling_stage, &dest) {
         let _ = fs::remove_dir_all(&sibling_stage);
         return Err(err);
-    }
-
-    // Clean up an earlier `MyGo.app` rc bundle if it belongs to this bundle ID.
-    let legacy = apps.join(LEGACY_APP_NAME);
-    if legacy != dest
-        && let Ok(plist_text) = fs::read_to_string(legacy.join("Contents/Info.plist"))
-        && plist_text.contains(BUNDLE_ID)
-    {
-        let _ = fs::remove_dir_all(&legacy);
     }
 
     let executable = dest.join("Contents/MacOS").join(BIN_NAME);

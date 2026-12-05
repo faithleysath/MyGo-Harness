@@ -400,12 +400,22 @@ fn run_setup_signing(sock: &Path) -> io::Result<PathBuf> {
 pub fn run(action: Action) -> io::Result<ExitCode> {
     match action {
         Action::AppRelaunch => {
-            // System Settings "Quit & Reopen" terminates the launchd daemon (which exits 0)
-            // and relaunches MyGo.app with no arguments. Hand control back to launchd cleanly.
+            // Launched via macOS LaunchServices (double-clicking MyGo Harness.app in Finder/Spotlight,
+            // or clicking "Quit & Reopen" in System Settings). Ensure the user background service is
+            // running and open the local WebUI signed in automatically.
             thread::sleep(Duration::from_millis(250));
-            if service::is_installed(Scope::User)? {
-                return service::run(Scope::User, service::Action::Restart);
+            if !service::is_installed(Scope::User)? {
+                service::run(Scope::User, service::Action::Install)?;
             }
+            if !service::is_running(Scope::User)? {
+                service::run(Scope::User, service::Action::Start)?;
+            }
+            if service::wait_ready(Scope::User).is_err() {
+                service::run(Scope::User, service::Action::Start)?;
+                service::wait_ready(Scope::User)?;
+            }
+            let info = service::webui_runtime(Scope::User)?;
+            crate::webui_cli::WebLink::new(info.listen, &info.token)?.open()?;
             Ok(ExitCode::SUCCESS)
         }
         Action::Status { json: true } => {

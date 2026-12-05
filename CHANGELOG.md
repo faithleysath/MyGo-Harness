@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [v0.1.1-rc.2] - 2026-12-05
+
+### Changed
+- **macOS `MyGo Harness.app` naming, native icon & double-click launcher**: Renamed the macOS app bundle from `MyGo.app` to `~/Applications/MyGo Harness.app` (`CFBundleName = MyGo Harness`), embedded an optimized 30 KiB native macOS squircle icon (`Contents/Resources/AppIcon.icns`, macOS-only) with `lsregister -f` cache refresh, and updated LaunchServices launches so double-clicking `MyGo Harness.app` in Finder/Spotlight (or clicking "Quit & Reopen" in System Settings) ensures the user background service is running and opens the signed-in WebUI automatically.
+
 ## [v0.1.1-rc.1] - 2026-12-05
 
 ### Added
