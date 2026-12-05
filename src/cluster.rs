@@ -1,10 +1,16 @@
 pub mod api;
 pub mod cap;
+pub mod dns;
 pub mod exec;
 pub mod identity;
 pub mod ledger;
 pub mod net;
+pub mod relay;
+pub mod stun;
 pub mod sync;
+
+pub const DEFAULT_P2P_PORT: u16 = 26947;
+pub const DEFAULT_P2P_PORT_ATTEMPTS: u16 = 50;
 
 use std::{
     borrow::Borrow,
@@ -180,6 +186,7 @@ impl ClusterSignal {
 pub struct ClusterConfig {
     pub local_only: bool,
     pub bind_addr: Option<SocketAddr>,
+    pub public_addrs: Vec<SocketAddr>,
 }
 
 pub struct ClusterStart {
@@ -243,9 +250,12 @@ impl Cluster {
 
     pub async fn join_cluster(&self, invite: String, force: bool) -> Result<identity::JoinOutcome> {
         let (secret, peer) = identity::decode_invite(&invite)?;
-        if self.net.is_local_only() && !identity::has_direct_ip(&peer.addrs) {
+        if self.net.is_local_only()
+            && !identity::has_direct_ip(&peer.addrs)
+            && peer.domain.is_empty()
+        {
             return Err(Error::bad(
-                "local-only cluster invite must include at least one direct IP address",
+                "local-only cluster invite must include at least one direct IP address or domain",
             ));
         }
         if peer.node_id == self.net.local_node_id() {

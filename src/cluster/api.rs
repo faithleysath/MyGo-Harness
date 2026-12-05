@@ -37,10 +37,15 @@ struct SelfNodeStatus {
     node_id: String,
     name: String,
     description: String,
+    domain: String,
     os: &'static str,
     arch: &'static str,
     meta_seq: i64,
     addrs: Vec<String>,
+    p2p_port: Option<u16>,
+    default_p2p_port: u16,
+    bound_addrs: Vec<String>,
+    public_addrs: Vec<String>,
     local_only: bool,
     hlc_drift_ms: i64,
     net: Option<SelfNetReport>,
@@ -60,6 +65,7 @@ struct ClusterPeerView {
     node_id: String,
     name: String,
     description: String,
+    domain: String,
     os: String,
     arch: String,
     meta_seq: i64,
@@ -72,6 +78,43 @@ struct ClusterPeerView {
     sync: PeerSyncView,
 }
 
+fn build_self_node_status(
+    app: &App,
+    local: crate::cluster::identity::LocalNode,
+    hlc_drift_ms: i64,
+) -> SelfNodeStatus {
+    let addrs = encode_endpoint_addrs(&app.cluster.net.endpoint_addr());
+    let p2p_port = app.cluster.net.bound_p2p_port();
+    let default_p2p_port = app.cluster.net.default_p2p_port();
+    let bound_addrs = app.cluster.net.bound_addrs();
+    let mut public_addrs = app.cluster.net.public_addrs();
+    if public_addrs.is_empty() && !local.last_public_addrs.is_empty() {
+        public_addrs = local
+            .last_public_addrs
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+    }
+    SelfNodeStatus {
+        node_id: local.node_id,
+        name: local.name,
+        description: local.description,
+        domain: local.domain,
+        os: current_os(),
+        arch: current_arch(),
+        meta_seq: local.meta_seq,
+        addrs,
+        p2p_port,
+        default_p2p_port,
+        bound_addrs,
+        public_addrs,
+        local_only: app.cluster.net.is_local_only(),
+        hlc_drift_ms,
+        net: app.cluster.net.self_net_report(),
+        iroh_metrics: app.cluster.net.iroh_metrics(),
+    }
+}
+
 #[derive(Serialize)]
 struct ClusterStatus {
     #[serde(rename = "self")]
@@ -80,12 +123,8 @@ struct ClusterStatus {
 }
 
 async fn status(State(app): State<App>) -> Result<Json<ClusterStatus>> {
-    let addrs = encode_endpoint_addrs(&app.cluster.net.endpoint_addr());
     let online_set: std::collections::HashSet<String> =
         app.cluster.net.online_peer_ids().into_iter().collect();
-    let local_only = app.cluster.net.is_local_only();
-    let self_net = app.cluster.net.self_net_report();
-    let iroh_metrics = app.cluster.net.iroh_metrics();
     let (local, peers, hlc_drift_ms, cursors) = app
         .db
         .call(|s| {
@@ -101,19 +140,7 @@ async fn status(State(app): State<App>) -> Result<Json<ClusterStatus>> {
             Ok((local, peers, drift, cursors))
         })
         .await?;
-    let self_node = SelfNodeStatus {
-        node_id: local.node_id,
-        name: local.name,
-        description: local.description,
-        os: current_os(),
-        arch: current_arch(),
-        meta_seq: local.meta_seq,
-        addrs,
-        local_only,
-        hlc_drift_ms,
-        net: self_net,
-        iroh_metrics,
-    };
+    let self_node = build_self_node_status(&app, local, hlc_drift_ms);
     let peers = peers
         .into_iter()
         .map(|p| {
@@ -136,6 +163,7 @@ async fn status(State(app): State<App>) -> Result<Json<ClusterStatus>> {
                 node_id: p.node_id,
                 name: p.name,
                 description: p.description,
+                domain: p.domain,
                 os: p.os,
                 arch: p.arch,
                 meta_seq: p.meta_seq,
@@ -157,42 +185,27 @@ async fn status(State(app): State<App>) -> Result<Json<ClusterStatus>> {
 struct PatchSelf {
     name: Option<String>,
     description: Option<String>,
+    domain: Option<String>,
 }
 
 async fn patch_self(
     State(app): State<App>,
     Json(body): Json<PatchSelf>,
 ) -> Result<Json<SelfNodeStatus>> {
-    if body.name.is_none() && body.description.is_none() {
-        return Err(Error::bad("expected name or description"));
+    if body.name.is_none() && body.description.is_none() && body.domain.is_none() {
+        return Err(Error::bad("expected name, description, or domain"));
     }
-    let addrs = encode_endpoint_addrs(&app.cluster.net.endpoint_addr());
-    let local_only = app.cluster.net.is_local_only();
-    let self_net = app.cluster.net.self_net_report();
-    let iroh_metrics = app.cluster.net.iroh_metrics();
     let (local, hlc_drift_ms) = app
         .db
         .write(
-            move |conn| update_self_meta(conn, body.name, body.description),
+            move |conn| update_self_meta(conn, body.name, body.description, body.domain),
             |s, updated| {
                 s.sync_tx.notify_self_meta();
                 Ok((updated, s.hlc_drift_ms()))
             },
         )
         .await?;
-    Ok(Json(SelfNodeStatus {
-        node_id: local.node_id,
-        name: local.name,
-        description: local.description,
-        os: current_os(),
-        arch: current_arch(),
-        meta_seq: local.meta_seq,
-        addrs,
-        local_only,
-        hlc_drift_ms,
-        net: self_net,
-        iroh_metrics,
-    }))
+    Ok(Json(build_self_node_status(&app, local, hlc_drift_ms)))
 }
 
 #[derive(Serialize)]
@@ -232,24 +245,8 @@ async fn join(State(app): State<App>, Json(body): Json<JoinBody>) -> Result<Json
 
 async fn leave(State(app): State<App>) -> Result<Json<ClusterStatus>> {
     let local = app.cluster.leave_cluster().await?;
-    let addrs = encode_endpoint_addrs(&app.cluster.net.endpoint_addr());
-    let local_only = app.cluster.net.is_local_only();
-    let self_net = app.cluster.net.self_net_report();
-    let iroh_metrics = app.cluster.net.iroh_metrics();
     let hlc_drift_ms = app.db.call(|s| Ok(s.hlc_drift_ms())).await?;
-    let self_node = SelfNodeStatus {
-        node_id: local.node_id,
-        name: local.name,
-        description: local.description,
-        os: current_os(),
-        arch: current_arch(),
-        meta_seq: local.meta_seq,
-        addrs,
-        local_only,
-        hlc_drift_ms,
-        net: self_net,
-        iroh_metrics,
-    };
+    let self_node = build_self_node_status(&app, local, hlc_drift_ms);
     Ok(Json(ClusterStatus {
         self_node,
         peers: Vec::new(),

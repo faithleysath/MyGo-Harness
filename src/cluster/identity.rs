@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
@@ -15,6 +15,7 @@ const INVITE_PREFIX: &str = "mygo-cluster-v1:";
 pub const MAX_CLUSTER_PEERS: usize = 256;
 pub const MAX_PEX_PEERS: usize = 64;
 const MAX_ADDRS_PER_PEER: usize = 16;
+const MAX_LOCAL_PUBLIC_ADDRS: usize = 4;
 const MAX_ENTITY_NAME_BYTES: usize = 128;
 const MAX_NODE_TAG_BYTES: usize = 48;
 
@@ -66,6 +67,8 @@ pub struct LocalNode {
     pub cluster_secret: [u8; 32],
     pub name: String,
     pub description: String,
+    pub domain: String,
+    pub last_public_addrs: Vec<SocketAddr>,
     pub db_epoch: String,
     pub meta_seq: i64,
     pub membership_gen: i64,
@@ -76,6 +79,8 @@ pub struct PeerInfo {
     pub node_id: String,
     pub name: String,
     pub description: String,
+    #[serde(default)]
+    pub domain: String,
     pub os: String,
     pub arch: String,
     pub meta_seq: i64,
@@ -137,9 +142,111 @@ pub fn validate_node_description(description: &str) -> Result<String> {
     Ok(description.to_owned())
 }
 
+pub fn validate_node_domain(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 253 || !trimmed.is_ascii() || trimmed.contains('\0') {
+        return Err(Error::bad(
+            "node domain must be a valid ASCII hostname up to 253 bytes",
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.parse::<IpAddr>().is_ok()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.contains("://")
+        || lower.contains('/')
+        || lower.contains(':')
+    {
+        return Err(Error::bad(
+            "node domain must be a DNS hostname without scheme, port, or IP literal",
+        ));
+    }
+    let labels: Vec<&str> = lower.split('.').collect();
+    if labels.len() < 2 {
+        return Err(Error::bad("node domain must contain at least two labels"));
+    }
+    for (idx, label) in labels.iter().enumerate() {
+        if label.is_empty() || label.len() > 63 {
+            return Err(Error::bad("invalid DNS label length in node domain"));
+        }
+        let body = if idx < labels.len() - 1 {
+            label.strip_prefix('_').unwrap_or(label)
+        } else {
+            label
+        };
+        if body.is_empty()
+            || body.starts_with('-')
+            || body.ends_with('-')
+            || !body
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(Error::bad("invalid character in node domain"));
+        }
+    }
+    Ok(lower)
+}
+
+pub fn is_global_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    if a == 0 // 0.0.0.0/8 "this network"
+        || a == 10 // 10.0.0.0/8 RFC1918
+        || (a == 100 && (64..=127).contains(&b)) // 100.64.0.0/10 CGNAT
+        || a == 127 // 127.0.0.0/8 loopback
+        || (a == 169 && b == 254) // 169.254.0.0/16 link-local
+        || (a == 172 && (16..=31).contains(&b)) // 172.16.0.0/12 RFC1918
+        || (a == 192 && b == 0 && (c == 0 || c == 2)) // IETF / TEST-NET-1
+        || (a == 192 && b == 168) // 192.168.0.0/16 RFC1918
+        || (a == 198 && (18..=19).contains(&b)) // benchmarking
+        || (a == 198 && b == 51 && c == 100) // TEST-NET-2
+        || (a == 203 && b == 0 && c == 113) // TEST-NET-3
+        || a >= 224
+    // multicast + reserved + broadcast
+    {
+        return false;
+    }
+    true
+}
+
+pub fn is_global_v6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_global_v4(v4);
+    }
+    let segs = ip.segments();
+    if ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || (segs[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+        || (segs[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8) // documentation 2001:db8::/32
+        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+    // discard-only 100::/64
+    {
+        return false;
+    }
+    // Global unicast (2000::/3) or other routable unicast space.
+    (segs[0] & 0xe000) == 0x2000
+}
+
+pub fn is_global_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_global_v4(v4),
+        IpAddr::V6(v6) => is_global_v6(v6),
+    }
+}
+
 fn validate_peer_fields(peer: &PeerInfo) -> Result<()> {
     validate_node_name(&peer.name)?;
     validate_node_description(&peer.description)?;
+    if !peer.domain.is_empty() {
+        let normalized = validate_node_domain(&peer.domain)?;
+        if normalized != peer.domain {
+            return Err(Error::bad("peer domain must be normalized lowercase"));
+        }
+    }
     if peer.os.len() > 64
         || peer.os.contains('\0')
         || peer.arch.len() > 64
@@ -195,7 +302,7 @@ pub fn ensure_local_node(conn: &Connection) -> Result<()> {
 
 pub fn load_local_node(conn: &Connection) -> Result<LocalNode> {
     conn.query_row(
-        "SELECT secret_key,node_id,cluster_secret,name,description,db_epoch,meta_seq,membership_gen
+        "SELECT secret_key,node_id,cluster_secret,name,description,domain,last_public_addrs,db_epoch,meta_seq,membership_gen
          FROM local_node WHERE id=1",
         [],
         |r| {
@@ -211,15 +318,25 @@ pub fn load_local_node(conn: &Connection) -> Result<LocalNode> {
                     rusqlite::types::Type::Blob,
                 )
             })?;
+            let raw_public: String = r.get(6)?;
+            let last_public_addrs = serde_json::from_str::<Vec<String>>(&raw_public)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|s| s.strip_prefix("ip:").unwrap_or(&s).parse::<SocketAddr>().ok())
+                .filter(|sa| sa.port() > 0 && is_global_ip(sa.ip()))
+                .take(MAX_LOCAL_PUBLIC_ADDRS)
+                .collect();
             Ok(LocalNode {
                 secret_key,
                 node_id: r.get(1)?,
                 cluster_secret,
                 name: r.get(3)?,
                 description: r.get(4)?,
-                db_epoch: r.get(5)?,
-                meta_seq: r.get(6)?,
-                membership_gen: r.get(7)?,
+                domain: r.get(5)?,
+                last_public_addrs,
+                db_epoch: r.get(7)?,
+                meta_seq: r.get(8)?,
+                membership_gen: r.get(9)?,
             })
         },
     )
@@ -230,6 +347,7 @@ pub fn update_self_meta(
     conn: &Connection,
     name: Option<String>,
     description: Option<String>,
+    domain: Option<String>,
 ) -> Result<LocalNode> {
     let current = load_local_node(conn)?;
     let next_name = match name {
@@ -240,11 +358,45 @@ pub fn update_self_meta(
         Some(d) => validate_node_description(&d)?,
         None => current.description,
     };
+    let next_domain = match domain {
+        Some(d) => validate_node_domain(&d)?,
+        None => current.domain,
+    };
     conn.execute(
-        "UPDATE local_node SET name=?1, description=?2, meta_seq=meta_seq+1 WHERE id=1",
-        params![next_name, next_desc],
+        "UPDATE local_node SET name=?1, description=?2, domain=?3, meta_seq=meta_seq+1 WHERE id=1",
+        params![next_name, next_desc, next_domain],
     )?;
     load_local_node(conn)
+}
+
+pub fn save_local_public_addrs(conn: &Connection, addrs: &[SocketAddr]) -> Result<bool> {
+    let mut normalized: Vec<SocketAddr> = addrs
+        .iter()
+        .copied()
+        .filter(|sa| sa.port() > 0 && is_global_ip(sa.ip()))
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    normalized.truncate(MAX_LOCAL_PUBLIC_ADDRS);
+    if normalized.is_empty() {
+        return Ok(false);
+    }
+    let encoded: Vec<String> = normalized.into_iter().map(|sa| format!("ip:{sa}")).collect();
+    let json = serde_json::to_string(&encoded)
+        .map_err(|e| Error::internal(format!("failed to encode local public addrs: {e}")))?;
+    let current: String = conn.query_row(
+        "SELECT last_public_addrs FROM local_node WHERE id=1",
+        [],
+        |r| r.get(0),
+    )?;
+    if current == json {
+        return Ok(false);
+    }
+    conn.execute(
+        "UPDATE local_node SET last_public_addrs=?1 WHERE id=1",
+        [&json],
+    )?;
+    Ok(true)
 }
 
 pub fn encode_endpoint_addrs(addr: &EndpointAddr) -> Vec<String> {
@@ -279,21 +431,35 @@ pub fn decode_endpoint_addr(node_id: &str, addrs: &[String]) -> Result<EndpointA
 
 pub fn sanitize_addrs(addrs: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
+    let mut relays = Vec::new();
+    let mut global_ips = Vec::new();
+    let mut local_ips = Vec::new();
     for a in addrs {
-        if a.len() > 512 {
+        if a.len() > 512 || !seen.insert(a.clone()) {
             continue;
         }
-        let valid = a
-            .strip_prefix("relay:")
-            .is_some_and(|r| r.parse::<RelayUrl>().is_ok())
-            || a.strip_prefix("ip:")
-                .is_some_and(|ip| ip.parse::<SocketAddr>().is_ok());
-        if valid && seen.insert(a.clone()) {
-            out.push(a.clone());
-            if out.len() >= MAX_ADDRS_PER_PEER {
-                break;
+        if let Some(r) = a.strip_prefix("relay:") {
+            if r.parse::<RelayUrl>().is_ok() {
+                relays.push(a.clone());
             }
+        } else if let Some(raw_ip) = a.strip_prefix("ip:")
+            && let Ok(sock) = raw_ip.parse::<SocketAddr>()
+            && sock.port() > 0
+        {
+            if is_global_ip(sock.ip()) {
+                global_ips.push(a.clone());
+            } else {
+                local_ips.push(a.clone());
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(MAX_ADDRS_PER_PEER);
+    for bucket in [relays, global_ips, local_ips] {
+        for entry in bucket {
+            if out.len() >= MAX_ADDRS_PER_PEER {
+                return out;
+            }
+            out.push(entry);
         }
     }
     out
@@ -306,12 +472,47 @@ pub fn has_direct_ip(addrs: &[String]) -> bool {
     })
 }
 
+pub fn has_global_direct_ip(addrs: &[String]) -> bool {
+    addrs.iter().any(|a| {
+        a.strip_prefix("ip:")
+            .and_then(|ip| ip.parse::<SocketAddr>().ok())
+            .is_some_and(|sa| is_global_ip(sa.ip()))
+    })
+}
+
+pub fn extract_known_ports(addrs: &[String]) -> Vec<u16> {
+    let mut global_ports = Vec::new();
+    let mut local_ports = Vec::new();
+    for a in addrs {
+        if let Some(raw) = a.strip_prefix("ip:")
+            && let Ok(sa) = raw.parse::<SocketAddr>()
+            && sa.port() > 0
+        {
+            if is_global_ip(sa.ip()) {
+                if !global_ports.contains(&sa.port()) {
+                    global_ports.push(sa.port());
+                }
+            } else if !local_ports.contains(&sa.port()) {
+                local_ports.push(sa.port());
+            }
+        }
+    }
+    for p in local_ports {
+        if !global_ports.contains(&p) {
+            global_ports.push(p);
+        }
+    }
+    global_ports.truncate(2);
+    global_ports
+}
+
 pub fn self_peer_info(local: &LocalNode, addr: &EndpointAddr) -> PeerInfo {
     let now = chrono::Utc::now().timestamp_millis();
     PeerInfo {
         node_id: local.node_id.clone(),
         name: local.name.clone(),
         description: local.description.clone(),
+        domain: local.domain.clone(),
         os: current_os().to_owned(),
         arch: current_arch().to_owned(),
         meta_seq: local.meta_seq,
@@ -358,9 +559,10 @@ pub fn decode_invite(invite: &str) -> Result<([u8; 32], PeerInfo)> {
         .node_id
         .parse::<EndpointId>()
         .map_err(|_| Error::bad("invalid node_id in invite"))?;
+    payload.node.domain = validate_node_domain(&payload.node.domain)?;
     validate_peer_fields(&payload.node)?;
     payload.node.addrs = sanitize_addrs(&payload.node.addrs);
-    if payload.node.addrs.is_empty() {
+    if payload.node.addrs.is_empty() && payload.node.domain.is_empty() {
         return Err(Error::bad("cluster invite contains no valid endpoint address"));
     }
     Ok((secret, payload.node))
@@ -681,6 +883,18 @@ pub fn upsert_peer_if_gen(
     direct: bool,
     expected_gen: i64,
 ) -> Result<bool> {
+    upsert_peer_if_gen_with_live(tx, self_node_id, peer, now, direct, None, expected_gen)
+}
+
+pub fn upsert_peer_if_gen_with_live(
+    tx: &mut DbTx<'_>,
+    self_node_id: &str,
+    peer: &PeerInfo,
+    now: i64,
+    direct: bool,
+    observed_direct: Option<SocketAddr>,
+    expected_gen: i64,
+) -> Result<bool> {
     let current_gen: i64 =
         tx.conn
             .query_row("SELECT membership_gen FROM local_node WHERE id=1", [], |r| {
@@ -689,7 +903,7 @@ pub fn upsert_peer_if_gen(
     if current_gen != expected_gen {
         return Ok(false);
     }
-    upsert_peer(tx, self_node_id, peer, now, direct)
+    upsert_peer_with_live(tx, self_node_id, peer, now, direct, observed_direct)
 }
 
 pub fn upsert_peer(
@@ -698,6 +912,17 @@ pub fn upsert_peer(
     peer: &PeerInfo,
     now: i64,
     direct: bool,
+) -> Result<bool> {
+    upsert_peer_with_live(tx, self_node_id, peer, now, direct, None)
+}
+
+pub fn upsert_peer_with_live(
+    tx: &mut DbTx<'_>,
+    self_node_id: &str,
+    peer: &PeerInfo,
+    now: i64,
+    direct: bool,
+    observed_direct: Option<SocketAddr>,
 ) -> Result<bool> {
     let conn = tx.conn;
     if peer.node_id == self_node_id || peer.node_id.parse::<EndpointId>().is_err() {
@@ -709,13 +934,21 @@ pub fn upsert_peer(
     if validate_peer_fields(peer).is_err() {
         return Ok(false);
     }
-    let sanitized_addrs = sanitize_addrs(&peer.addrs);
-    let addrs_json = serde_json::to_string(&sanitized_addrs)
-        .map_err(|e| Error::internal(format!("failed to encode peer addrs: {e}")))?;
+    let mut incoming_addrs = peer.addrs.clone();
+    if let Some(sa) = observed_direct
+        && sa.port() > 0
+    {
+        incoming_addrs.push(format!("ip:{sa}"));
+    }
+    let sanitized_addrs = sanitize_addrs(&incoming_addrs);
 
-    let existing: Option<(i64, String, i64)> = conn
-        .prepare_cached("SELECT meta_seq, addrs_json, addrs_ts FROM cluster_peers WHERE node_id=?")?
-        .query_row([&peer.node_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    let existing: Option<(i64, String, i64, String)> = conn
+        .prepare_cached(
+            "SELECT meta_seq, addrs_json, addrs_ts, domain FROM cluster_peers WHERE node_id=?",
+        )?
+        .query_row([&peer.node_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
         .optional()?;
 
     let incoming_ts = if direct {
@@ -734,18 +967,21 @@ pub fn upsert_peer(
                     return Ok(false);
                 }
             }
+            let addrs_json = serde_json::to_string(&sanitized_addrs)
+                .map_err(|e| Error::internal(format!("failed to encode peer addrs: {e}")))?;
             let ts = if sanitized_addrs.is_empty() {
                 0
             } else {
                 incoming_ts
             };
             conn.execute(
-                "INSERT INTO cluster_peers(node_id,name,description,os,arch,meta_seq,addrs_json,addrs_ts,last_seen_at)
-                 VALUES(?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO cluster_peers(node_id,name,description,domain,os,arch,meta_seq,addrs_json,addrs_ts,last_seen_at)
+                 VALUES(?,?,?,?,?,?,?,?,?,?)",
                 params![
                     peer.node_id,
                     peer.name,
                     peer.description,
+                    peer.domain,
                     peer.os,
                     peer.arch,
                     peer.meta_seq,
@@ -757,45 +993,74 @@ pub fn upsert_peer(
             tx.stage_peers_changed();
             Ok(true)
         }
-        Some((old_seq, old_addrs, old_addrs_ts)) => {
+        Some((old_seq, old_addrs, old_addrs_ts, old_domain)) => {
             let take_addrs = !sanitized_addrs.is_empty()
                 && (direct
                     || old_addrs == "[]"
                     || peer.meta_seq > old_seq
                     || (peer.meta_seq == old_seq && incoming_ts > old_addrs_ts));
-            let (next_addrs, next_ts) = if take_addrs {
-                (addrs_json.as_str(), incoming_ts.max(old_addrs_ts))
+            let merged_addrs_json = if take_addrs {
+                let mut merged = sanitized_addrs;
+                // Preserve cached global direct IPs if the incoming snapshot has none
+                // (e.g. a 1:1 NAT cloud VPS restarted while STUN/iroh was unreachable).
+                if !has_global_direct_ip(&merged)
+                    && let Ok(prev_list) = serde_json::from_str::<Vec<String>>(&old_addrs)
+                {
+                    let mut kept = 0usize;
+                    for prev in prev_list {
+                        if let Some(raw) = prev.strip_prefix("ip:")
+                            && let Ok(sa) = raw.parse::<SocketAddr>()
+                            && is_global_ip(sa.ip())
+                        {
+                            merged.push(prev);
+                            kept += 1;
+                            if kept >= 2 {
+                                break;
+                            }
+                        }
+                    }
+                    merged = sanitize_addrs(&merged);
+                }
+                serde_json::to_string(&merged)
+                    .map_err(|e| Error::internal(format!("failed to encode peer addrs: {e}")))?
             } else {
-                (old_addrs.as_str(), old_addrs_ts)
+                old_addrs.clone()
             };
+            let next_ts = if take_addrs {
+                incoming_ts.max(old_addrs_ts)
+            } else {
+                old_addrs_ts
+            };
+            let domain_changed = peer.meta_seq > old_seq && peer.domain != old_domain;
             if peer.meta_seq > old_seq {
                 conn.execute(
                     "UPDATE cluster_peers
-                     SET name=?2, description=?3, os=?4, arch=?5, meta_seq=?6, addrs_json=?7, addrs_ts=?8,
-                         last_seen_at=CASE WHEN ?9>0 THEN max(last_seen_at, ?9) ELSE last_seen_at END
+                     SET name=?2, description=?3, domain=?4, os=?5, arch=?6, meta_seq=?7, addrs_json=?8, addrs_ts=?9,
+                         last_seen_at=CASE WHEN ?10>0 THEN max(last_seen_at, ?10) ELSE last_seen_at END
                      WHERE node_id=?1",
                     params![
                         peer.node_id,
                         peer.name,
                         peer.description,
+                        peer.domain,
                         peer.os,
                         peer.arch,
                         peer.meta_seq,
-                        next_addrs,
+                        merged_addrs_json,
                         next_ts,
                         direct_seen
                     ],
                 )?;
-                Ok(next_addrs != old_addrs)
+                Ok(merged_addrs_json != old_addrs || domain_changed)
             } else if take_addrs || direct {
                 conn.execute(
                     "UPDATE cluster_peers
                      SET addrs_json=?2, addrs_ts=?3,
                          last_seen_at=CASE WHEN ?4>0 THEN max(last_seen_at, ?4) ELSE last_seen_at END
                      WHERE node_id=?1",
-                    params![peer.node_id, next_addrs, next_ts, direct_seen],
+                    params![peer.node_id, merged_addrs_json, next_ts, direct_seen],
                 )?;
-                Ok(next_addrs != old_addrs)
+                Ok(merged_addrs_json != old_addrs)
             } else {
                 Ok(false)
             }
@@ -804,25 +1069,26 @@ pub fn upsert_peer(
 }
 
 fn peer_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PeerInfo> {
-    let addrs_raw: String = r.get(6)?;
+    let addrs_raw: String = r.get(7)?;
     let addrs: Vec<String> = serde_json::from_str(&addrs_raw).unwrap_or_default();
     Ok(PeerInfo {
         node_id: r.get(0)?,
         name: r.get(1)?,
         description: r.get(2)?,
-        os: r.get(3)?,
-        arch: r.get(4)?,
-        meta_seq: r.get(5)?,
+        domain: r.get(3)?,
+        os: r.get(4)?,
+        arch: r.get(5)?,
+        meta_seq: r.get(6)?,
         addrs,
-        addrs_ts: r.get(7)?,
-        last_seen_at: r.get(8)?,
+        addrs_ts: r.get(8)?,
+        last_seen_at: r.get(9)?,
     })
 }
 
 pub fn get_peer(conn: &Connection, node_id: &str) -> Result<Option<PeerInfo>> {
     Ok(conn
         .prepare_cached(
-            "SELECT node_id,name,description,os,arch,meta_seq,addrs_json,addrs_ts,last_seen_at
+            "SELECT node_id,name,description,domain,os,arch,meta_seq,addrs_json,addrs_ts,last_seen_at
              FROM cluster_peers WHERE node_id=?1",
         )?
         .query_row([node_id], peer_from_row)
@@ -838,7 +1104,7 @@ pub fn count_peers(conn: &Connection) -> Result<usize> {
 
 pub fn list_peers(conn: &Connection) -> Result<Vec<PeerInfo>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT node_id,name,description,os,arch,meta_seq,addrs_json,addrs_ts,last_seen_at
+        "SELECT node_id,name,description,domain,os,arch,meta_seq,addrs_json,addrs_ts,last_seen_at
          FROM cluster_peers ORDER BY name, node_id",
     )?;
     let rows = stmt

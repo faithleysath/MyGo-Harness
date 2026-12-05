@@ -339,6 +339,10 @@ pub fn run(scope: Scope, action: Action) -> io::Result<ExitCode> {
                             "[hidden]"
                         };
                         println!("Listen: http://{}\nToken: {token}", info.listen);
+                        match info.p2p_port {
+                            Some(port) => println!("P2P: udp :{port}"),
+                            None => println!("P2P: standby (default udp :{})", info.p2p_default_port),
+                        }
                     }
                     Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                         println!("Listen: permission denied (try with sudo)");

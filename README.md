@@ -37,7 +37,7 @@ Once installed, manage everything directly with `mygo` (no need to re-run the in
 mygo exec "summarize ./README.md"  # run a prompt from your terminal (--json, -s <sid>, --timeout)
 mygo webui                         # open WebUI and sign in automatically
 mygo permissions                   # (macOS) one-click local signing & permissions wizard
-mygo service status                # view WebUI address and one-time Bearer token
+mygo service status                # view WebUI address, Bearer token and P2P UDP port
 mygo update                        # verify BLAKE3SUMS and self-update in place
 mygo uninstall                     # remove the service and executable
 ```
@@ -55,7 +55,7 @@ mygo daemon --foreground  # foreground mode, logs to stderr
 
 - **Single Binary & Tiny Footprint**: Pure Rust (`1.100.0`, edition 2024) with a ~65 KB gzipped Preact WebUI, interactive Scalar OpenAPI docs, and an append-only SQLite ledger with batched single-writer commits and branching context DAGs.
 - **Minimal 2-Tool `codemode` Sandbox**: Exposes only `codemode` and `codemode_wait` to the model. Inside QuickJS (`rquickjs`), scripts compose `fs`, `http`, `proc.exec`, `mcp`, and `mygo.request` across nodes—including direct cross-node streaming—and return only distilled results.
-- **Zero-Config Private P2P Cluster**: Peer nodes join via invite codes over `iroh` QUIC (`mygo/{cluster,exec,cap,join}/1`) with automatic newcomer name disambiguation on colliding nodes, providers, and MCP servers, converge conflict-free with semilattice CRDTs, and separate control from execution without a master node or quorum.
+- **Zero-Config Private P2P Cluster**: Peer nodes join via invite codes over dual-stack `iroh` QUIC (lazy-bound default `UDP 26947`, `mygo/{cluster,exec,cap,join}/1`) with automatic newcomer name disambiguation on colliding nodes, providers, and MCP servers, optional DDNS `domain` resolution (RFC 2782 `_mygo._udp.<domain>` SRV + `A/AAAA`), peer-assisted STUN and 1-hop peer-relay holepunching fallback when public `iroh` infrastructure is unavailable, conflict-free semilattice CRDT sync, and decoupled control/execution with no master node or quorum.
 - **Multi-Protocol Models & Visual Pricing**: Native **OpenAI Responses** (with `strict: true` tool schemas), **OpenAI Chat Completions**, and **Anthropic Messages** (with 5m/1h prompt cache TTLs, 3-breakpoint sliding cache, and `cache_write_1h` billing); online provider presets and pricing via [`models.dev`](https://models.dev/), one-click remote `/models` discovery, visual PriceBook editing, and exact integer nano-USD billing.
 - **MCP & OAuth 2.1**: Supports both `stdio` (guarded by a POSIX pipe crash lifeline / Windows `JobObject`) and `streamable-http` MCP servers with OAuth 2.1, scoped per-node or shared across the cluster.
 - **Unified Cross-Platform CLI**: Consistent `exec`, `webui`, `daemon`, `install`, `uninstall`, `service`, and `update` commands across macOS, Linux, and Windows (`--system` on Linux/macOS, `--channel stable|prerelease`, `--source`), plus macOS `MyGo Harness.app` bundling, local self-signing, and one-click `mygo permissions` (and matching WebUI Settings panel) for unattended runs.

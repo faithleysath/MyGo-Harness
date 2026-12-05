@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicI64, AtomicU64, Ordering},
@@ -9,10 +10,10 @@ use std::{
 
 use axum::body::Bytes;
 use iroh::{
-    Endpoint, EndpointAddr, RelayMode, SecretKey, TransportAddr,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr,
     endpoint::{
-        Connection, IdleTimeout, LocalTransportAddr, QuicTransportConfig, RecvStream, SendStream,
-        presets,
+        BindOpts, Connection, IdleTimeout, LocalTransportAddr, QuicTransportConfig, RecvStream,
+        SendStream, presets,
     },
     unstable_net_report::NetReport,
 };
@@ -24,14 +25,17 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use crate::{
     Error, Result,
     cluster::{
-        ClusterSignal, WeakMap,
+        ClusterSignal, DEFAULT_P2P_PORT, DEFAULT_P2P_PORT_ATTEMPTS, WeakMap,
         cap::CapServer,
+        dns::DomainResolver,
         exec::{ExecPlane, ExecServer, PeerNetSummary, PresenceState},
         identity::{
             LocalNode, OccupiedNames, PeerInfo, collect_occupied_names, decode_endpoint_addr,
-            encode_endpoint_addrs, list_peers, load_local_node, sanitize_addrs, self_peer_info,
-            upsert_peer_if_gen,
+            encode_endpoint_addrs, extract_known_ports, is_global_ip, list_peers, load_local_node,
+            sanitize_addrs, save_local_public_addrs, self_peer_info, upsert_peer_if_gen_with_live,
         },
+        relay::{ClusterPathSelector, PeerRelayHub, PeerRelayTransport, format_peer_relay_addr},
+        stun::probe_public_ips,
         sync::SyncEngine,
     },
     store::Db,
@@ -69,6 +73,8 @@ enum AuthMsg {
         wire_version: u16,
         nonce: [u8; 32],
         peer: PeerInfo,
+        #[serde(default)]
+        observed_addr: Option<String>,
     },
     Challenge {
         #[serde(default)] // A missing version decodes as zero and fails the handshake guard.
@@ -76,6 +82,8 @@ enum AuthMsg {
         nonce: [u8; 32],
         mac: [u8; 32],
         peer: PeerInfo,
+        #[serde(default)]
+        observed_addr: Option<String>,
     },
     Finish {
         mac: [u8; 32],
@@ -187,9 +195,74 @@ fn format_transport_addr(addr: &TransportAddr) -> (&'static str, String) {
     match addr {
         TransportAddr::Ip(sa) => ("direct", sa.to_string()),
         TransportAddr::Relay(url) => ("relay", url.to_string()),
-        TransportAddr::Custom(c) => ("custom", format!("{c:?}")),
+        TransportAddr::Custom(c) => {
+            if let Some(via) = format_peer_relay_addr(c) {
+                ("peer_relay", via)
+            } else {
+                ("custom", format!("{c:?}"))
+            }
+        }
         _ => ("other", format!("{addr:?}")),
     }
+}
+
+fn conn_direct_remote_addr(conn: &Connection) -> Option<SocketAddr> {
+    let mut fallback = None;
+    for p in conn.paths().iter() {
+        if let TransportAddr::Ip(sa) = p.remote_addr() {
+            if p.is_selected() {
+                return Some(*sa);
+            }
+            if fallback.is_none() {
+                fallback = Some(*sa);
+            }
+        }
+    }
+    fallback
+}
+
+fn conn_global_remote_addr(conn: &Connection) -> Option<SocketAddr> {
+    let mut fallback = None;
+    for p in conn.paths().iter() {
+        if let TransportAddr::Ip(sa) = p.remote_addr()
+            && is_global_ip(sa.ip())
+        {
+            if p.is_selected() {
+                return Some(*sa);
+            }
+            if fallback.is_none() {
+                fallback = Some(*sa);
+            }
+        }
+    }
+    fallback
+}
+
+fn conn_direct_rtt_ms(conn: &Connection) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for p in conn.paths().iter() {
+        if p.is_ip() {
+            let ms = round2(p.stats().rtt.as_secs_f64() * 1000.0);
+            if p.is_selected() {
+                return Some(ms);
+            }
+            best = Some(best.map_or(ms, |cur| cur.min(ms)));
+        }
+    }
+    best
+}
+
+fn endpoint_udp_ports(endpoint: &Endpoint) -> (Option<u16>, Option<u16>) {
+    let mut v4 = None;
+    let mut v6 = None;
+    for sa in endpoint.bound_sockets() {
+        if sa.is_ipv4() && v4.is_none() {
+            v4 = Some(sa.port());
+        } else if sa.is_ipv6() && v6.is_none() {
+            v6 = Some(sa.port());
+        }
+    }
+    (v4, v6)
 }
 
 fn format_local_addr(addr: &LocalTransportAddr) -> Option<String> {
@@ -314,6 +387,15 @@ impl AuxKind {
     }
 }
 
+#[derive(Default)]
+struct ExternalAddrState {
+    persisted: Vec<SocketAddr>,
+    stun_v4: Option<SocketAddr>,
+    stun_v6: Option<SocketAddr>,
+    peer_v4: Option<SocketAddr>,
+    peer_v6: Option<SocketAddr>,
+}
+
 pub struct ClusterNet {
     db: Db,
     // Shutdown stores None if it wins the race with the first bind.
@@ -323,6 +405,9 @@ pub struct ClusterNet {
     auth: Mutex<NetAuthState>,
     membership_gen_fast: AtomicI64,
     local_node_id: String,
+    relay_hub: Arc<PeerRelayHub>,
+    dns: Arc<DomainResolver>,
+    external_addrs: Mutex<ExternalAddrState>,
     peers: Mutex<HashMap<String, PeerEntry>>,
     cap_peers: AuxConnMap,
     cap_dial_locks: AuxLockMap,
@@ -631,10 +716,12 @@ impl ClusterNet {
         stopping: CancellationToken,
     ) -> Arc<Self> {
         let gen_cancel = stopping.child_token();
+        let secret_key = SecretKey::from_bytes(&local.secret_key);
+        let relay_hub = PeerRelayHub::new(secret_key.public());
         Arc::new(Self {
             db,
             endpoint: OnceCell::new(),
-            secret_key: SecretKey::from_bytes(&local.secret_key),
+            secret_key,
             config,
             membership_gen_fast: AtomicI64::new(local.membership_gen),
             auth: Mutex::new(NetAuthState {
@@ -643,6 +730,9 @@ impl ClusterNet {
                 gen_cancel,
             }),
             local_node_id: local.node_id,
+            relay_hub,
+            dns: Arc::new(DomainResolver::default()),
+            external_addrs: Mutex::default(),
             peers: Mutex::default(),
             cap_peers: Mutex::default(),
             cap_dial_locks: WeakMap::default(),
@@ -667,14 +757,11 @@ impl ClusterNet {
         })
     }
 
-    async fn bind_endpoint(&self) -> Result<Endpoint> {
-        let transport = QuicTransportConfig::builder()
-            .keep_alive_interval(Duration::from_secs(2))
-            .max_idle_timeout(Some(
-                IdleTimeout::try_from(Duration::from_secs(6))
-                    .map_err(|e| Error::internal(format!("invalid QUIC idle timeout: {e}")))?,
-            ))
-            .build();
+    fn make_endpoint_builder(
+        &self,
+        transport: QuicTransportConfig,
+        extra_external: &[SocketAddr],
+    ) -> iroh::endpoint::Builder {
         let mut builder = if self.config.local_only {
             Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
         } else {
@@ -682,28 +769,99 @@ impl ClusterNet {
         }
         .secret_key(self.secret_key.clone())
         .transport_config(transport)
+        .add_custom_transport(PeerRelayTransport::new(self.relay_hub.clone()))
+        .path_selector(Arc::new(ClusterPathSelector))
         .alpns(vec![
             CLUSTER_ALPN.to_vec(),
             CAP_ALPN.to_vec(),
             EXEC_ALPN.to_vec(),
             JOIN_ALPN.to_vec(),
         ]);
-        if let Some(addr) = self.config.bind_addr {
-            builder = builder
-                .clear_ip_transports()
-                .bind_addr(addr)
-                .map_err(|e| Error::internal(format!("invalid cluster bind addr {addr}: {e}")))?;
+        for &sa in &self.config.public_addrs {
+            builder = builder.external_addr(sa);
+        }
+        for &sa in extra_external {
+            if !self.config.public_addrs.contains(&sa) {
+                builder = builder.external_addr(sa);
+            }
         }
         builder
+    }
+
+    async fn bind_endpoint(&self) -> Result<(Endpoint, Vec<SocketAddr>)> {
+        let transport = QuicTransportConfig::builder()
+            .keep_alive_interval(Duration::from_secs(2))
+            .max_idle_timeout(Some(
+                IdleTimeout::try_from(Duration::from_secs(6))
+                    .map_err(|e| Error::internal(format!("invalid QUIC idle timeout: {e}")))?,
+            ))
+            .build();
+        let saved_public = self
+            .db
+            .call(|s| load_local_node(&s.conn))
+            .await
+            .map(|l| l.last_public_addrs)
+            .unwrap_or_default();
+
+        if let Some(addr) = self.config.bind_addr {
+            let matching: Vec<SocketAddr> = saved_public
+                .iter()
+                .copied()
+                .filter(|sa| addr.port() != 0 && sa.port() == addr.port() && sa.is_ipv4() == addr.is_ipv4())
+                .collect();
+            let ep = self
+                .make_endpoint_builder(transport, &matching)
+                .clear_ip_transports()
+                .bind_addr(addr)
+                .map_err(|e| Error::internal(format!("invalid cluster bind addr {addr}: {e}")))?
+                .bind()
+                .await
+                .map_err(|e| Error::internal(format!("failed to bind iroh endpoint: {e}")))?;
+            return Ok((ep, matching));
+        }
+
+        for offset in 0..DEFAULT_P2P_PORT_ATTEMPTS {
+            let Some(port) = DEFAULT_P2P_PORT.checked_add(offset) else {
+                break;
+            };
+            let matching: Vec<SocketAddr> = saved_public
+                .iter()
+                .copied()
+                .filter(|sa| sa.port() == port)
+                .collect();
+            let v4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+            let v6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
+            let builder = self
+                .make_endpoint_builder(transport.clone(), &matching)
+                .clear_ip_transports()
+                .bind_addr(v4)
+                .map_err(|e| Error::internal(format!("invalid cluster bind addr {v4}: {e}")))?
+                .bind_addr_with_opts(v6, BindOpts::default().set_is_required(false))
+                .map_err(|e| Error::internal(format!("invalid cluster bind addr {v6}: {e}")))?;
+            match builder.bind().await {
+                Ok(ep) => return Ok((ep, matching)),
+                Err(err) => {
+                    tracing::debug!(port, error = %err, "default P2P UDP port busy, trying next");
+                }
+            }
+        }
+
+        // Fall back to OS-assigned ephemeral dual-stack ports if all candidate ports are busy.
+        let ep = self
+            .make_endpoint_builder(transport, &[])
             .bind()
             .await
-            .map_err(|e| Error::internal(format!("failed to bind iroh endpoint: {e}")))
+            .map_err(|e| Error::internal(format!("failed to bind iroh endpoint: {e}")))?;
+        Ok((ep, Vec::new()))
     }
 
     pub(super) async fn ensure_endpoint(self: &Arc<Self>) -> Result<&Endpoint> {
         let mut starting_loops = None;
         let init = self.endpoint.get_or_try_init(|| async {
-            let endpoint = self.bind_endpoint().await?;
+            let (endpoint, restored) = self.bind_endpoint().await?;
+            if !restored.is_empty() {
+                self.external_addrs.lock().unwrap().persisted = restored;
+            }
             starting_loops = Some(self.tasks.token());
             Ok::<_, Error>(Some(endpoint))
         });
@@ -716,7 +874,7 @@ impl ClusterNet {
         .as_ref()
         .ok_or_else(stopped)?;
         // Only the initializer starts the loops, after publication. Hold its tracker
-        // token until both loops are registered so shutdown can await them.
+        // token until all loops are registered so shutdown can await them.
         if starting_loops.is_some() {
             self.tasks.spawn(self.clone().accept_loop(endpoint.clone()));
             self.tasks.spawn(self.clone().dial_loop(endpoint.clone()));
@@ -724,8 +882,191 @@ impl ClusterNet {
                 .spawn(self.clone().addr_watch_loop(endpoint.clone()));
             self.tasks
                 .spawn(self.clone().net_report_watch_loop(endpoint.clone()));
+            if !self.config.local_only {
+                self.tasks
+                    .spawn(self.clone().stun_fallback_loop(endpoint.clone()));
+            }
         }
         Ok(endpoint)
+    }
+
+    async fn persist_public_addr_if_matching_port(&self, endpoint: &Endpoint, sa: SocketAddr) {
+        if !is_global_ip(sa.ip()) || sa.port() == 0 {
+            return;
+        }
+        let (v4_port, v6_port) = endpoint_udp_ports(endpoint);
+        let matches_bound = match sa {
+            SocketAddr::V4(_) => v4_port == Some(sa.port()),
+            SocketAddr::V6(_) => v6_port == Some(sa.port()),
+        };
+        if !matches_bound {
+            return;
+        }
+        let next_list = {
+            let mut st = self.external_addrs.lock().unwrap();
+            st.persisted.retain(|old| old.is_ipv4() != sa.is_ipv4());
+            st.persisted.push(sa);
+            st.persisted.clone()
+        };
+        let _ = self
+            .db
+            .call(move |s| save_local_public_addrs(&s.conn, &next_list))
+            .await;
+    }
+
+    async fn clear_stun_addr(&self, endpoint: &Endpoint, is_v4: bool) {
+        let prev = {
+            let mut st = self.external_addrs.lock().unwrap();
+            if is_v4 {
+                st.stun_v4.take()
+            } else {
+                st.stun_v6.take()
+            }
+        };
+        if let Some(old) = prev {
+            let _ = endpoint.remove_external_addr(&old).await;
+        }
+    }
+
+    pub async fn record_observed_addr(&self, raw: Option<&str>) {
+        let Some(raw) = raw else {
+            return;
+        };
+        let Ok(sa) = raw.parse::<SocketAddr>() else {
+            return;
+        };
+        if sa.port() == 0 || !is_global_ip(sa.ip()) {
+            return;
+        }
+        let Some(endpoint) = self.endpoint().cloned() else {
+            return;
+        };
+        let (prev_peer, prev_stun, unchanged) = {
+            let mut st = self.external_addrs.lock().unwrap();
+            if sa.is_ipv4() {
+                if st.peer_v4 == Some(sa) {
+                    (None, None, true)
+                } else {
+                    let old_p = st.peer_v4.replace(sa);
+                    let old_s = st.stun_v4.take();
+                    (old_p, old_s, false)
+                }
+            } else if st.peer_v6 == Some(sa) {
+                (None, None, true)
+            } else {
+                let old_p = st.peer_v6.replace(sa);
+                let old_s = st.stun_v6.take();
+                (old_p, old_s, false)
+            }
+        };
+        if unchanged {
+            return;
+        }
+        if let Some(old) = prev_stun
+            && old != sa
+        {
+            let _ = endpoint.remove_external_addr(&old).await;
+        }
+        if let Some(old) = prev_peer
+            && old != sa
+        {
+            let _ = endpoint.remove_external_addr(&old).await;
+        }
+        endpoint.add_external_addr(sa).await;
+        self.persist_public_addr_if_matching_port(&endpoint, sa)
+            .await;
+    }
+
+    async fn stun_fallback_loop(self: Arc<Self>, endpoint: Endpoint) {
+        // Give iroh's built-in QAD/net_report a short head start before hitting public STUN.
+        let mut delay = Duration::from_secs(5);
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.stopping.cancelled() => return,
+                _ = endpoint.closed() => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            delay = Duration::from_secs(300);
+
+            let (v4_port, v6_port) = endpoint_udp_ports(&endpoint);
+            let cur_addr = endpoint.addr();
+            let has_global_v4 = cur_addr
+                .ip_addrs()
+                .any(|sa| sa.is_ipv4() && is_global_ip(sa.ip()));
+            let has_global_v6 = cur_addr
+                .ip_addrs()
+                .any(|sa| sa.is_ipv6() && is_global_ip(sa.ip()));
+            let need_v4 = v4_port.is_some() && !has_global_v4;
+            let need_v6 = v6_port.is_some() && !has_global_v6;
+            if !need_v4 && !need_v6 {
+                continue;
+            }
+
+            let (found_v4, found_v6) = tokio::select! {
+                biased;
+                _ = self.stopping.cancelled() => return,
+                _ = endpoint.closed() => return,
+                res = probe_public_ips(need_v4, need_v6) => res,
+            };
+
+            if let (Some(ip), Some(port)) = (found_v4, v4_port) {
+                let sa = SocketAddr::new(ip.into(), port);
+                let prev = {
+                    let mut st = self.external_addrs.lock().unwrap();
+                    if st.peer_v4.is_some() || st.stun_v4 == Some(sa) {
+                        None
+                    } else {
+                        Some(st.stun_v4.replace(sa))
+                    }
+                };
+                if let Some(old_opt) = prev {
+                    if let Some(old) = old_opt {
+                        let _ = endpoint.remove_external_addr(&old).await;
+                    }
+                    endpoint.add_external_addr(sa).await;
+                    let has_persisted_v4 = self
+                        .external_addrs
+                        .lock()
+                        .unwrap()
+                        .persisted
+                        .iter()
+                        .any(|a| a.is_ipv4());
+                    if !has_persisted_v4 {
+                        self.persist_public_addr_if_matching_port(&endpoint, sa)
+                            .await;
+                    }
+                }
+            }
+            if let (Some(ip), Some(port)) = (found_v6, v6_port) {
+                let sa = SocketAddr::new(ip.into(), port);
+                let prev = {
+                    let mut st = self.external_addrs.lock().unwrap();
+                    if st.peer_v6.is_some() || st.stun_v6 == Some(sa) {
+                        None
+                    } else {
+                        Some(st.stun_v6.replace(sa))
+                    }
+                };
+                if let Some(old_opt) = prev {
+                    if let Some(old) = old_opt {
+                        let _ = endpoint.remove_external_addr(&old).await;
+                    }
+                    endpoint.add_external_addr(sa).await;
+                    let has_persisted_v6 = self
+                        .external_addrs
+                        .lock()
+                        .unwrap()
+                        .persisted
+                        .iter()
+                        .any(|a| a.is_ipv6());
+                    if !has_persisted_v6 {
+                        self.persist_public_addr_if_matching_port(&endpoint, sa)
+                            .await;
+                    }
+                }
+            }
+        }
     }
 
     async fn net_report_watch_loop(self: Arc<Self>, endpoint: Endpoint) {
@@ -733,6 +1074,7 @@ impl ClusterNet {
         let mut watcher = endpoint.net_report();
         if let Some(ref rep) = watcher.get() {
             self.presence.set_local_net(Some(summarize_net_report(rep)));
+            self.on_net_report_addrs(&endpoint, rep).await;
         }
         loop {
             let next = tokio::select! {
@@ -746,6 +1088,24 @@ impl ClusterNet {
             };
             self.presence
                 .set_local_net(next.as_ref().map(summarize_net_report));
+            if let Some(ref rep) = next {
+                self.on_net_report_addrs(&endpoint, rep).await;
+            }
+        }
+    }
+
+    async fn on_net_report_addrs(&self, endpoint: &Endpoint, rep: &NetReport) {
+        if let Some(v4) = rep.global_v4 {
+            let sa = SocketAddr::V4(v4);
+            self.clear_stun_addr(endpoint, true).await;
+            self.persist_public_addr_if_matching_port(endpoint, sa)
+                .await;
+        }
+        if let Some(v6) = rep.global_v6 {
+            let sa = SocketAddr::V6(v6);
+            self.clear_stun_addr(endpoint, false).await;
+            self.persist_public_addr_if_matching_port(endpoint, sa)
+                .await;
         }
     }
 
@@ -801,6 +1161,7 @@ impl ClusterNet {
         let mut mtu: Option<u16> = None;
         let mut has_direct = false;
         let mut has_relay = false;
+        let mut has_peer_relay = false;
         let mut tx_bytes = 0u64;
         let mut rx_bytes = 0u64;
         let mut sent_packets = 0u64;
@@ -821,10 +1182,12 @@ impl ClusterNet {
             congestion_events = congestion_events.saturating_add(st.congestion_events);
             spurious_congestion_events =
                 spurious_congestion_events.saturating_add(st.spurious_congestion_events);
-            if p.is_ip() {
+            if kind == "direct" {
                 has_direct = true;
-            } else if p.is_relay() {
+            } else if kind == "relay" {
                 has_relay = true;
+            } else if kind == "peer_relay" {
+                has_peer_relay = true;
             }
             let selected = p.is_selected();
             if selected {
@@ -854,9 +1217,11 @@ impl ClusterNet {
         let path_type = match selected_kind {
             Some("direct") => "direct",
             Some("relay") => "relay",
-            _ if has_direct && has_relay => "mixed",
+            Some("peer_relay") => "peer_relay",
+            _ if has_direct && (has_relay || has_peer_relay) => "mixed",
             _ if has_direct => "direct",
             _ if has_relay => "relay",
+            _ if has_peer_relay => "peer_relay",
             _ => "unknown",
         };
         let loss_rate = if sent_packets > 0 {
@@ -991,6 +1356,132 @@ impl ClusterNet {
             .map_or_else(|| EndpointAddr::new(self.secret_key.public()), Endpoint::addr)
     }
 
+    pub fn bound_p2p_port(&self) -> Option<u16> {
+        let ep = self.endpoint()?;
+        let (v4, v6) = endpoint_udp_ports(ep);
+        v4.or(v6)
+    }
+
+    pub fn default_p2p_port(&self) -> u16 {
+        self.config
+            .bind_addr
+            .map(|a| a.port())
+            .filter(|&p| p > 0)
+            .unwrap_or(DEFAULT_P2P_PORT)
+    }
+
+    pub fn bound_addrs(&self) -> Vec<String> {
+        let Some(ep) = self.endpoint() else {
+            return Vec::new();
+        };
+        let mut out: Vec<String> = ep.bound_sockets().into_iter().map(|s| s.to_string()).collect();
+        out.sort();
+        out
+    }
+
+    pub fn public_addrs(&self) -> Vec<String> {
+        let mut out: Vec<SocketAddr> = self
+            .endpoint_addr()
+            .ip_addrs()
+            .copied()
+            .filter(|sa| is_global_ip(sa.ip()))
+            .collect();
+        if out.is_empty() {
+            out.extend(self.config.public_addrs.iter().copied());
+        }
+        out.sort();
+        out.dedup();
+        out.into_iter().map(|s| s.to_string()).collect()
+    }
+
+    pub fn direct_peer_ids(&self, exclude: Option<&str>) -> Vec<String> {
+        let current_gen = self.membership_gen();
+        let peers = self.peers.lock().unwrap();
+        let mut ids: Vec<String> = peers
+            .iter()
+            .filter(|(id, entry)| {
+                exclude != Some(id.as_str())
+                    && entry.membership_gen == current_gen
+                    && entry.conn.close_reason().is_none()
+                    && conn_direct_rtt_ms(&entry.conn).is_some()
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    pub fn peer_direct_rtt(&self, node_id: &str) -> Option<f64> {
+        let current_gen = self.membership_gen();
+        let peers = self.peers.lock().unwrap();
+        let entry = peers
+            .get(node_id)
+            .filter(|e| e.membership_gen == current_gen && e.conn.close_reason().is_none())?;
+        conn_direct_rtt_ms(&entry.conn)
+    }
+
+    pub fn peer_direct_remote_addr(&self, node_id: &str) -> Option<SocketAddr> {
+        let current_gen = self.membership_gen();
+        let peers = self.peers.lock().unwrap();
+        let entry = peers
+            .get(node_id)
+            .filter(|e| e.membership_gen == current_gen && e.conn.close_reason().is_none())?;
+        conn_direct_remote_addr(&entry.conn)
+    }
+
+    pub fn peer_global_remote_addr(&self, node_id: &str) -> Option<SocketAddr> {
+        let current_gen = self.membership_gen();
+        let peers = self.peers.lock().unwrap();
+        let entry = peers
+            .get(node_id)
+            .filter(|e| e.membership_gen == current_gen && e.conn.close_reason().is_none())?;
+        conn_global_remote_addr(&entry.conn)
+    }
+
+    pub fn update_peer_helpers(&self, helper_id: &str, direct_peers: Vec<String>) -> bool {
+        if self.peer_direct_rtt(helper_id).is_none() {
+            self.relay_hub.remove_helper(helper_id);
+            return false;
+        }
+        let has_offline_target = direct_peers
+            .iter()
+            .any(|id| id != &self.local_node_id && !self.is_peer_online(id));
+        self.relay_hub.update_helper_targets(helper_id, direct_peers);
+        has_offline_target
+    }
+
+    async fn build_dial_addr(
+        &self,
+        peer: &PeerInfo,
+        include_peer_relay: bool,
+    ) -> Result<EndpointAddr> {
+        let mut addr = decode_endpoint_addr(&peer.node_id, &peer.addrs)?;
+        if !peer.domain.is_empty() {
+            let known_ports = extract_known_ports(&peer.addrs);
+            let resolved = self
+                .dns
+                .resolve(
+                    &peer.domain,
+                    &known_ports,
+                    DEFAULT_P2P_PORT,
+                    self.config.local_only,
+                )
+                .await;
+            for sa in resolved {
+                addr = addr.with_ip_addr(sa);
+            }
+        }
+        if include_peer_relay {
+            let relay_addrs = self
+                .relay_hub
+                .pick_relay_addrs(&peer.node_id, |h| self.peer_direct_rtt(h));
+            if !relay_addrs.is_empty() {
+                addr = addr.with_addrs(relay_addrs.into_iter().map(TransportAddr::Custom));
+            }
+        }
+        Ok(addr)
+    }
+
     pub fn local_node_id(&self) -> &str {
         &self.local_node_id
     }
@@ -1065,6 +1556,7 @@ impl ClusterNet {
     fn notify_peer_offline(&self, node_id: &str) {
         self.clear_aux_for_peer(AuxKind::Cap, node_id, 3, b"peer offline");
         self.clear_aux_for_peer(AuxKind::Exec, node_id, 3, b"peer offline");
+        self.relay_hub.unregister_peer(node_id);
         self.connected_peers.lock().unwrap().peers.remove(node_id);
         self.peer_rpc_sems.remove(node_id);
         let plane = self.exec_plane.lock().unwrap().as_ref().and_then(Weak::upgrade);
@@ -1094,6 +1586,7 @@ impl ClusterNet {
         }
         self.drain_aux_all(AuxKind::Cap, 2, b"cluster changed");
         self.drain_aux_all(AuxKind::Exec, 2, b"cluster changed");
+        self.relay_hub.clear_all();
         self.dialing.lock().unwrap().clear();
         self.peer_rpc_sems.clear();
         self.connected_peers.lock().unwrap().peers.clear();
@@ -1124,6 +1617,7 @@ impl ClusterNet {
         }
         self.drain_aux_all(AuxKind::Cap, 0, b"shutdown");
         self.drain_aux_all(AuxKind::Exec, 0, b"shutdown");
+        self.relay_hub.clear_all();
         if let Some(endpoint) = self.endpoint.get_or_init(|| async { None }).await {
             endpoint.close().await;
         }
@@ -1211,12 +1705,21 @@ impl ClusterNet {
             return Ok(());
         }
         let (mgen, cluster_secret, gen_cancel) = self.auth_context();
-        let addr = decode_endpoint_addr(&peer.node_id, &peer.addrs)?;
+        let addr = self.build_dial_addr(peer, true).await?;
         let conn = tokio::select! {
             _ = gen_cancel.cancelled() => return Err(Error::conflict("membership changed during dial")),
             res = tokio::time::timeout(DIAL_TIMEOUT, endpoint.connect(addr, CLUSTER_ALPN)) => {
-                res.map_err(|_| Error::internal("dial timed out"))?
-                    .map_err(|e| Error::internal(format!("dial failed: {e}")))?
+                match res {
+                    Ok(Ok(conn)) => conn,
+                    Ok(Err(e)) => {
+                        self.dns.invalidate(&peer.domain);
+                        return Err(Error::internal(format!("dial failed: {e}")));
+                    }
+                    Err(_) => {
+                        self.dns.invalidate(&peer.domain);
+                        return Err(Error::internal("dial timed out"));
+                    }
+                }
             }
         };
         let remote_id = conn.remote_id().to_string();
@@ -1234,7 +1737,7 @@ impl ClusterNet {
                 self.authenticate_outbound(&conn, &cluster_secret, b"mygo-auth-srv", b"mygo-auth-cli"),
             ) => r,
         };
-        let remote_peer = match res {
+        let (remote_peer, observed) = match res {
             Ok(Ok(info)) => info,
             Ok(Err(e)) => {
                 close_auth_failure(&conn, &e);
@@ -1245,6 +1748,7 @@ impl ClusterNet {
                 return Err(Error::internal("cluster auth timed out"));
             }
         };
+        self.record_observed_addr(observed.as_deref()).await;
         self.register_peer_conn(conn, remote_peer, true, mgen, gen_cancel)
             .await;
         Ok(())
@@ -1256,7 +1760,7 @@ impl ClusterNet {
         peer: &PeerInfo,
     ) -> Result<OccupiedNames> {
         let endpoint = self.ensure_endpoint().await?;
-        let addr = decode_endpoint_addr(&peer.node_id, &peer.addrs)?;
+        let addr = self.build_dial_addr(peer, false).await?;
         let conn = match tokio::time::timeout(
             DIAL_TIMEOUT,
             endpoint.connect(addr, JOIN_ALPN),
@@ -1265,12 +1769,14 @@ impl ClusterNet {
         {
             Ok(Ok(conn)) => conn,
             Ok(Err(e)) => {
+                self.dns.invalidate(&peer.domain);
                 return Err(Error(
                     axum::http::StatusCode::SERVICE_UNAVAILABLE,
                     format!("invite peer unreachable: {e}"),
                 ));
             }
             Err(_) => {
+                self.dns.invalidate(&peer.domain);
                 return Err(Error(
                     axum::http::StatusCode::SERVICE_UNAVAILABLE,
                     "timed out reaching invite peer".into(),
@@ -1292,7 +1798,7 @@ impl ClusterNet {
             ),
         )
         .await;
-        let (_peer, _send, mut recv) = match auth {
+        let (_peer, observed, _send, mut recv) = match auth {
             Ok(Ok(ok)) => ok,
             Ok(Err(e)) => {
                 close_auth_failure(&conn, &e);
@@ -1310,6 +1816,7 @@ impl ClusterNet {
                 ));
             }
         };
+        self.record_observed_addr(observed.as_deref()).await;
         let reply = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
             read_auth_limit(&mut recv, ADMISSION_MAX_BYTES),
@@ -1379,7 +1886,7 @@ impl ClusterNet {
             }
             r = tokio::time::timeout(HANDSHAKE_TIMEOUT, self.authenticate_inbound(&conn, &cluster_secret, srv_label, cli_label)) => r,
         };
-        let remote_peer = match res {
+        let (remote_peer, observed) = match res {
             Ok(Ok(info)) => info,
             Ok(Err(e)) => {
                 close_auth_failure(&conn, &e);
@@ -1390,6 +1897,7 @@ impl ClusterNet {
                 return;
             }
         };
+        self.record_observed_addr(observed.as_deref()).await;
         if let Some(kind) = aux {
             if remote_peer.node_id == self.local_node_id {
                 conn.close(1u32.into(), b"self connection");
@@ -1408,11 +1916,11 @@ impl ClusterNet {
         cluster_secret: &[u8; 32],
         srv_label: &[u8],
         cli_label: &[u8],
-    ) -> Result<PeerInfo> {
-        let (peer, _, _) = self
+    ) -> Result<(PeerInfo, Option<String>)> {
+        let (peer, observed, _, _) = self
             .authenticate_outbound_stream(conn, cluster_secret, srv_label, cli_label)
             .await?;
-        Ok(peer)
+        Ok((peer, observed))
     }
 
     async fn authenticate_outbound_stream(
@@ -1421,9 +1929,10 @@ impl ClusterNet {
         cluster_secret: &[u8; 32],
         srv_label: &[u8],
         cli_label: &[u8],
-    ) -> Result<(PeerInfo, SendStream, RecvStream)> {
+    ) -> Result<(PeerInfo, Option<String>, SendStream, RecvStream)> {
         let local = self.db.call(|s| load_local_node(&s.conn)).await?;
         let self_info = self_peer_info(&local, &self.endpoint_addr());
+        let observed_remote = conn_global_remote_addr(conn).map(|a| a.to_string());
         let mut client_nonce = [0u8; 32];
         getrandom::fill(&mut client_nonce).map_err(|_| Error::internal("entropy unavailable"))?;
 
@@ -1437,18 +1946,20 @@ impl ClusterNet {
                 wire_version: CLUSTER_WIRE_VERSION,
                 nonce: client_nonce,
                 peer: self_info,
+                observed_addr: observed_remote,
             },
         )
         .await?;
 
-        let (wire_version, server_nonce, server_mac, remote_peer) =
+        let (wire_version, server_nonce, server_mac, remote_peer, observed_self) =
             match read_auth(&mut recv).await? {
                 AuthMsg::Challenge {
                     wire_version,
                     nonce,
                     mac,
                     peer,
-                } => (wire_version, nonce, mac, peer),
+                    observed_addr,
+                } => (wire_version, nonce, mac, peer, observed_addr),
                 _ => return Err(Error::bad("unexpected auth challenge")),
             };
         let remote_id = conn.remote_id().to_string();
@@ -1479,7 +1990,7 @@ impl ClusterNet {
         write_auth(&mut send, &AuthMsg::Finish { mac: client_mac }).await?;
         let _ = send.finish();
         match read_auth(&mut recv).await? {
-            AuthMsg::Ok => Ok((remote_peer, send, recv)),
+            AuthMsg::Ok => Ok((remote_peer, observed_self, send, recv)),
             _ => Err(Error::bad("cluster authentication rejected")),
         }
     }
@@ -1490,12 +2001,12 @@ impl ClusterNet {
         cluster_secret: &[u8; 32],
         srv_label: &[u8],
         cli_label: &[u8],
-    ) -> Result<PeerInfo> {
-        let (remote_peer, mut send, _) = self
+    ) -> Result<(PeerInfo, Option<String>)> {
+        let (remote_peer, observed, mut send, _) = self
             .authenticate_inbound_stream(conn, cluster_secret, srv_label, cli_label)
             .await?;
         let _ = send.finish();
-        Ok(remote_peer)
+        Ok((remote_peer, observed))
     }
 
     async fn authenticate_inbound_stream(
@@ -1504,21 +2015,23 @@ impl ClusterNet {
         cluster_secret: &[u8; 32],
         srv_label: &[u8],
         cli_label: &[u8],
-    ) -> Result<(PeerInfo, SendStream, RecvStream)> {
+    ) -> Result<(PeerInfo, Option<String>, SendStream, RecvStream)> {
         let local = self.db.call(|s| load_local_node(&s.conn)).await?;
         let remote_id = conn.remote_id().to_string();
         let (mut send, mut recv) = conn
             .accept_bi()
             .await
             .map_err(|e| Error::internal(format!("auth accept failed: {e}")))?;
-        let (wire_version, client_nonce, remote_peer) = match read_auth(&mut recv).await? {
-            AuthMsg::Init {
-                wire_version,
-                nonce,
-                peer,
-            } => (wire_version, nonce, peer),
-            _ => return Err(Error::bad("expected auth init")),
-        };
+        let (wire_version, client_nonce, remote_peer, observed_self) =
+            match read_auth(&mut recv).await? {
+                AuthMsg::Init {
+                    wire_version,
+                    nonce,
+                    peer,
+                    observed_addr,
+                } => (wire_version, nonce, peer, observed_addr),
+                _ => return Err(Error::bad("expected auth init")),
+            };
         if remote_peer.node_id != remote_id {
             return Err(Error::bad("remote peer identity mismatch"));
         }
@@ -1534,6 +2047,7 @@ impl ClusterNet {
             &server_nonce,
         );
         let self_info = self_peer_info(&local, &self.endpoint_addr());
+        let observed_remote = conn_global_remote_addr(conn).map(|a| a.to_string());
         write_auth(
             &mut send,
             &AuthMsg::Challenge {
@@ -1541,6 +2055,7 @@ impl ClusterNet {
                 nonce: server_nonce,
                 mac: server_mac,
                 peer: self_info,
+                observed_addr: observed_remote,
             },
         )
         .await?;
@@ -1561,7 +2076,7 @@ impl ClusterNet {
             return Err(Error::bad("cluster client authentication failed"));
         }
         write_auth(&mut send, &AuthMsg::Ok).await?;
-        Ok((remote_peer, send, recv))
+        Ok((remote_peer, observed_self, send, recv))
     }
 
     async fn admit_joining_peer(self: Arc<Self>, conn: Connection) {
@@ -1581,7 +2096,7 @@ impl ClusterNet {
                 ),
             ) => r,
         };
-        let (remote_peer, mut send, _recv) = match res {
+        let (remote_peer, observed, mut send, _recv) = match res {
             Ok(Ok(ok)) => ok,
             Ok(Err(e)) => {
                 close_auth_failure(&conn, &e);
@@ -1596,6 +2111,8 @@ impl ClusterNet {
             conn.close(1u32.into(), b"self connection");
             return;
         }
+        self.record_observed_addr(observed.as_deref()).await;
+        let live_direct = conn_direct_remote_addr(&conn);
         // Register before acknowledging so immediate reconnects recognize the joining peer.
         let admission = self
             .db
@@ -1608,7 +2125,15 @@ impl ClusterNet {
                     let now = chrono::Utc::now().timestamp_millis();
                     let occupied = collect_occupied_names(tx.conn, &remote_peer.node_id)?;
                     crate::cluster::identity::admit_peer_state(tx, &remote_peer.node_id)?;
-                    upsert_peer_if_gen(tx, &local.node_id, &remote_peer, now, true, mgen)?;
+                    upsert_peer_if_gen_with_live(
+                        tx,
+                        &local.node_id,
+                        &remote_peer,
+                        now,
+                        true,
+                        live_direct,
+                        mgen,
+                    )?;
                     if crate::cluster::identity::get_peer(tx.conn, &remote_peer.node_id)?.is_none()
                     {
                         return Err(Error::bad("invalid joining peer"));
@@ -1779,14 +2304,26 @@ impl ClusterNet {
             return Ok(found);
         }
         let endpoint = self.endpoint().ok_or("cluster endpoint is offline")?;
-        let addr = decode_endpoint_addr(&peer.node_id, &peer.addrs).map_err(|e| e.to_string())?;
+        let addr = self
+            .build_dial_addr(peer, true)
+            .await
+            .map_err(|e| e.to_string())?;
         let conn = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err("cancelled".into()),
             _ = gen_cancel.cancelled() => return Err(format!("membership changed during {tag} dial")),
             res = tokio::time::timeout(DIAL_TIMEOUT, endpoint.connect(addr, kind.alpn())) => {
-                res.map_err(|_| format!("{tag} dial to {} timed out", peer.node_id))?
-                    .map_err(|e| format!("{tag} dial to {} failed: {e}", peer.node_id))?
+                match res {
+                    Ok(Ok(conn)) => conn,
+                    Ok(Err(e)) => {
+                        self.dns.invalidate(&peer.domain);
+                        return Err(format!("{tag} dial to {} failed: {e}", peer.node_id));
+                    }
+                    Err(_) => {
+                        self.dns.invalidate(&peer.domain);
+                        return Err(format!("{tag} dial to {} timed out", peer.node_id));
+                    }
+                }
             }
         };
         if conn.remote_id().to_string() != peer.node_id {
@@ -1810,7 +2347,9 @@ impl ClusterNet {
             ) => r,
         };
         match auth {
-            Ok(Ok(_)) => {}
+            Ok(Ok((_, observed))) => {
+                self.record_observed_addr(observed.as_deref()).await;
+            }
             Ok(Err(e)) => {
                 close_auth_failure(&conn, &e);
                 return Err(e.to_string());
@@ -1933,7 +2472,15 @@ impl ClusterNet {
             return;
         }
         let remote_id = remote_peer.node_id.clone();
+        let remote_ep: EndpointId = match remote_id.parse() {
+            Ok(id) => id,
+            Err(_) => {
+                conn.close(1u32.into(), b"invalid node id");
+                return;
+            }
+        };
         let self_id = self.local_node_id.clone();
+        let live_direct = conn_direct_remote_addr(&conn);
         let registered = self
             .db
             .call(move |s| {
@@ -1946,7 +2493,15 @@ impl ClusterNet {
                         return Err(Error::bad("peer revoked"));
                     }
                     let now = chrono::Utc::now().timestamp_millis();
-                    upsert_peer_if_gen(tx, &self_id, &remote_peer, now, true, mgen)?;
+                    upsert_peer_if_gen_with_live(
+                        tx,
+                        &self_id,
+                        &remote_peer,
+                        now,
+                        true,
+                        live_direct,
+                        mgen,
+                    )?;
                     Ok(())
                 })
             })
@@ -1997,14 +2552,27 @@ impl ClusterNet {
         if let Some(prev) = old {
             prev.conn.close(4u32.into(), b"superseded connection");
         }
-        {
+        let relay_cancel = gen_cancel.child_token();
+        self.relay_hub.register_peer_link(
+            remote_ep,
+            conn_id,
+            conn.clone(),
+            relay_cancel.clone(),
+            &self.tasks,
+        );
+        let peer_count_now = {
             self.connected_peers
                 .lock()
                 .unwrap()
                 .peers
                 .insert(remote_id.clone());
-        }
+            self.peers.lock().unwrap().len()
+        };
         self.connect_notify.notify_one();
+        // Refresh PEX with already-online peers so they learn about new direct peer-relay routes.
+        if peer_count_now > 1 {
+            self.signal.notify_self_meta();
+        }
 
         let net = self.clone();
         let reader_remote = remote_id.clone();
@@ -2030,8 +2598,25 @@ impl ClusterNet {
                             Err(_) => break,
                         }
                     }
+                    uni = conn.accept_uni() => {
+                        match uni {
+                            Ok(recv) => {
+                                let hub = net.relay_hub.clone();
+                                let rc = relay_cancel.clone();
+                                let n = net.clone();
+                                net.tasks.spawn(async move {
+                                    hub.handle_incoming_uni(remote_ep, recv, rc, move |target| {
+                                        n.peer_direct_rtt(target).is_some()
+                                    })
+                                    .await;
+                                });
+                            }
+                            Err(_) => break,
+                        }
+                    }
                 }
             }
+            relay_cancel.cancel();
             let removed = {
                 let mut peers = net.peers.lock().unwrap();
                 if peers.get(&reader_remote).is_some_and(|e| e.conn_id == conn_id) {

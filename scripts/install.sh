@@ -9,12 +9,14 @@
 #   MYGO_RELEASE_CHANNEL  "stable" (default) or "prerelease"
 #   MYGO_SYSTEM           Set to 1 for system-wide install/service (requires root/sudo)
 #   MYGO_NO_START         Set to 1 to skip service install/start after binary install
+#   MYGO_NO_FIREWALL      Set to 1 to skip automatic Linux firewall rule for P2P UDP 26947
 
 set -eu
 
 DEFAULT_SOURCE="https://mygo.isok.dev/releases/releases.json,faithleysath/MyGo-Harness"
 RELEASE_SOURCE="${MYGO_RELEASE_SOURCE:-$DEFAULT_SOURCE}"
 RELEASE_CHANNEL="${MYGO_RELEASE_CHANNEL:-stable}"
+DEFAULT_P2P_PORT="26947"
 
 say() {
     printf '%s\n' "$*"
@@ -228,6 +230,58 @@ verify_checksum() {
     err "release does not provide a verifiable checksum manifest (need b3sum for BLAKE3SUMS or SHA256SUMS)"
 }
 
+configure_p2p_firewall() {
+    target="$1"
+    FIREWALL_STATUS="none"
+    FIREWALL_TOOL=""
+    FIREWALL_HINT=""
+
+    case "$target" in
+        *-unknown-linux-*) ;;
+        *) return 0 ;;
+    esac
+
+    is_root=0
+    if [ "$(id -u)" = "0" ]; then
+        is_root=1
+    fi
+
+    if [ "$is_root" = "1" ] && [ "${MYGO_NO_FIREWALL:-0}" != "1" ]; then
+        if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "status:[[:space:]]*active"; then
+            if ufw allow "${DEFAULT_P2P_PORT}/udp" comment "MyGo Harness P2P" >/dev/null 2>&1; then
+                FIREWALL_STATUS="opened"
+                FIREWALL_TOOL="ufw"
+                return 0
+            fi
+            say "Warning: failed to add ufw rule for UDP ${DEFAULT_P2P_PORT}." >&2
+            FIREWALL_STATUS="hint"
+            FIREWALL_HINT="sudo ufw allow ${DEFAULT_P2P_PORT}/udp comment \"MyGo Harness P2P\""
+            return 0
+        fi
+        if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+            if firewall-cmd --permanent --add-port="${DEFAULT_P2P_PORT}/udp" >/dev/null 2>&1 \
+                && firewall-cmd --reload >/dev/null 2>&1; then
+                FIREWALL_STATUS="opened"
+                FIREWALL_TOOL="firewalld"
+                return 0
+            fi
+            say "Warning: failed to add firewalld rule for UDP ${DEFAULT_P2P_PORT}." >&2
+            FIREWALL_STATUS="hint"
+            FIREWALL_HINT="sudo firewall-cmd --permanent --add-port=${DEFAULT_P2P_PORT}/udp && sudo firewall-cmd --reload"
+            return 0
+        fi
+        FIREWALL_STATUS="cloud_only"
+        return 0
+    fi
+
+    FIREWALL_STATUS="hint"
+    if command -v ufw >/dev/null 2>&1; then
+        FIREWALL_HINT="sudo ufw allow ${DEFAULT_P2P_PORT}/udp comment \"MyGo Harness P2P\""
+    elif command -v firewall-cmd >/dev/null 2>&1; then
+        FIREWALL_HINT="sudo firewall-cmd --permanent --add-port=${DEFAULT_P2P_PORT}/udp && sudo firewall-cmd --reload"
+    fi
+}
+
 main() {
     case "$RELEASE_CHANNEL" in
         stable|prerelease) ;;
@@ -329,6 +383,8 @@ main() {
         "$installed_bin" service "$@" status || true
     fi
 
+    configure_p2p_firewall "$target"
+
     case ":${PATH:-}:" in
         *":$install_dir:"*) ;;
         *)
@@ -340,6 +396,22 @@ main() {
 
     say ""
     say "MyGo Harness $tag installed successfully."
+    case "$FIREWALL_STATUS" in
+        opened)
+            say "Firewall: allowed UDP ${DEFAULT_P2P_PORT} (IPv4/IPv6) via ${FIREWALL_TOOL} for P2P clustering."
+            say "Note: if this machine is behind a cloud security group, also allow inbound UDP ${DEFAULT_P2P_PORT}."
+            ;;
+        hint)
+            say "P2P clustering firewall (optional, recommended on public servers; default UDP ${DEFAULT_P2P_PORT}):"
+            if [ -n "$FIREWALL_HINT" ]; then
+                say "  $FIREWALL_HINT"
+            fi
+            say "  (If behind a cloud security group, also allow inbound UDP ${DEFAULT_P2P_PORT}.)"
+            ;;
+        cloud_only)
+            say "Note: default P2P clustering port is UDP ${DEFAULT_P2P_PORT} (allow inbound in cloud security group if public)."
+            ;;
+    esac
     say "Next steps:"
     if [ "${MYGO_NO_START:-0}" = "1" ]; then
         say "  mygo service install$scope_suffix && mygo service start$scope_suffix"
@@ -354,7 +426,7 @@ main() {
         esac
         say "  mygo webui            # open the WebUI and sign in automatically"
     fi
-    say "  mygo service status$scope_suffix   # view service and connection details"
+    say "  mygo service status$scope_suffix   # view service, WebUI and P2P port details"
     say "  mygo update$scope_suffix           # verify and install the latest release"
     say "  mygo uninstall$scope_suffix        # remove the service and executable"
 }

@@ -311,6 +311,8 @@ CREATE TABLE local_node (
     cluster_secret BLOB NOT NULL CHECK (length(cluster_secret) = 32),
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
+    domain TEXT NOT NULL DEFAULT '',
+    last_public_addrs TEXT NOT NULL DEFAULT '[]' CHECK (json_type(last_public_addrs) = 'array'),
     db_epoch TEXT NOT NULL CHECK (db_epoch != ''),
     meta_seq INTEGER NOT NULL DEFAULT 1 CHECK (meta_seq > 0),
     membership_gen INTEGER NOT NULL DEFAULT 1 CHECK (membership_gen > 0),
@@ -324,6 +326,7 @@ CREATE TABLE cluster_peers (
     node_id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
+    domain TEXT NOT NULL DEFAULT '',
     os TEXT NOT NULL DEFAULT '',
     arch TEXT NOT NULL DEFAULT '',
     meta_seq INTEGER NOT NULL DEFAULT 0,
@@ -361,4 +364,4 @@ CREATE TABLE sync_hot_sessions (
 CREATE INDEX sync_hot_by_active ON sync_hot_sessions(last_active_at, session_id);
 CREATE INDEX sync_hot_dirty ON sync_hot_sessions(session_id) WHERE dirty = 1;
 
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;

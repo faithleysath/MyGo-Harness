@@ -342,7 +342,7 @@ impl Db {
         if !initialized && version == 0 {
             tx.execute_batch(include_str!("../schema.sql"))?;
         } else {
-            migrate_schema(version)?;
+            migrate_schema(&tx, version)?;
             crate::id::seed_from_db(&tx)?;
         }
         crate::cluster::identity::ensure_local_node(&tx)?;
@@ -1470,13 +1470,49 @@ pub fn publish_tools(
 }
 
 const BATCH_BYTES: usize = 64 * 1024;
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+const MIGRATION_0002: &str = include_str!("../migrations/0002_cluster_domain_and_public_addrs.sql");
 
-fn migrate_schema(version: i64) -> Result<()> {
-    if version != SCHEMA_VERSION {
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn apply_idempotent_migration(conn: &Connection, sql: &str) -> Result<()> {
+    for raw in sql.split(';') {
+        let stmt = raw.trim();
+        if stmt.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = stmt.split_whitespace().collect();
+        if tokens.len() >= 6
+            && tokens[0].eq_ignore_ascii_case("ALTER")
+            && tokens[1].eq_ignore_ascii_case("TABLE")
+            && tokens[3].eq_ignore_ascii_case("ADD")
+            && tokens[4].eq_ignore_ascii_case("COLUMN")
+            && table_has_column(conn, tokens[2], tokens[5])?
+        {
+            continue;
+        }
+        conn.execute_batch(stmt)?;
+    }
+    Ok(())
+}
+
+fn migrate_schema(conn: &Connection, version: i64) -> Result<()> {
+    if !(1..=SCHEMA_VERSION).contains(&version) {
         return Err(Error::internal(format!(
-            "incompatible database schema version {version} (expected {SCHEMA_VERSION}), start with a fresh database"
+            "incompatible database schema version {version} (expected 1..={SCHEMA_VERSION}), start with a fresh database"
         )));
+    }
+    if version < 2 {
+        apply_idempotent_migration(conn, MIGRATION_0002)?;
     }
     Ok(())
 }

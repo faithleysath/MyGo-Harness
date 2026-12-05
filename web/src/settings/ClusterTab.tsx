@@ -36,6 +36,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
   const [status, setStatus] = useState<ClusterStatus | null>(null);
   const [selfName, setSelfName] = useState("");
   const [selfDesc, setSelfDesc] = useState("");
+  const [selfDomain, setSelfDomain] = useState("");
   const [inviteCode, setInviteCode] = useState("");
   const [joinInvite, setJoinInvite] = useState("");
   const [pendingForceInvite, setPendingForceInvite] = useState("");
@@ -53,6 +54,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
     setStatus(st);
     setSelfName(st.self.name);
     setSelfDesc(st.self.description);
+    setSelfDomain(st.self.domain || "");
   };
 
   useEffect(() => {
@@ -60,7 +62,10 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
   }, []);
 
   const selfDirty = Boolean(
-    status && (selfName !== status.self.name || selfDesc !== status.self.description)
+    status &&
+      (selfName !== status.self.name ||
+        selfDesc !== status.self.description ||
+        selfDomain.trim() !== (status.self.domain || ""))
   );
 
   const saveSelf = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
@@ -72,7 +77,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
     try {
       await apiFetch("/cluster/self", {
         method: "PATCH",
-        body: { name: selfName, description: selfDesc },
+        body: { name: selfName, description: selfDesc, domain: selfDomain.trim() },
       });
       await load();
       onClusterChanged();
@@ -186,6 +191,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
       setStatus(st);
       setSelfName(st.self.name);
       setSelfDesc(st.self.description);
+      setSelfDomain(st.self.domain || "");
       setInviteCode("");
       setPendingForceInvite("");
       setConfirmLeave(false);
@@ -224,41 +230,45 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
               <CopyBtn text={status.self.node_id} />
               <span class="pill mono">{status.self.os}/{status.self.arch}</span>
             </div>
-            {(status.self.net || status.self.hlc_drift_ms != null) && (
-              <div class="meta-inline small">
-                {status.self.net && (
-                  <>
-                    <span class={`pill ${status.self.net.nat_v4 === "symmetric" ? "pill-paused" : ""}`}>
-                      IPv4: {t(natLabelKey(status.self.net.nat_v4))}
-                    </span>
-                    {status.self.net.udp_v4 && <span class="pill mono">UDPv4</span>}
-                    {status.self.net.udp_v6 && <span class="pill mono">UDPv6</span>}
-                    {status.self.net.preferred_relay && (
-                      <span class="pill mono" title={status.self.net.preferred_relay}>
-                        {t("Relay")}: {shortRelayHost(status.self.net.preferred_relay)}
-                        {(() => {
-                          const hit = status.self.net?.relay_latencies.find(
-                            (r) => r.url === status.self.net?.preferred_relay
-                          );
-                          return hit ? ` ${formatMs(hit.rtt_ms)}` : "";
-                        })()}
-                      </span>
-                    )}
-                    {status.self.net.captive_portal && (
-                      <span class="pill pill-failed">{t("Captive portal detected")}</span>
-                    )}
-                  </>
-                )}
-                {status.self.hlc_drift_ms != null && (
-                  <span
-                    class={`pill mono ${Math.abs(status.self.hlc_drift_ms) > 100 ? "pill-paused" : ""}`}
-                    title={t("HLC drift")}
-                  >
-                    {t("HLC drift")}: {status.self.hlc_drift_ms >= 0 ? "+" : ""}{status.self.hlc_drift_ms}ms
+            <div class="meta-inline small">
+              <span class={`pill mono ${status.self.p2p_port != null ? "pill-succeeded" : ""}`}>
+                {status.self.p2p_port != null
+                  ? `P2P UDP :${status.self.p2p_port}`
+                  : `P2P ${t("standby")} · UDP :${status.self.default_p2p_port}`}
+              </span>
+              {status.self.domain && <span class="pill mono">{status.self.domain}</span>}
+              {status.self.net && (
+                <>
+                  <span class={`pill ${status.self.net.nat_v4 === "symmetric" ? "pill-paused" : ""}`}>
+                    IPv4: {t(natLabelKey(status.self.net.nat_v4))}
                   </span>
-                )}
-              </div>
-            )}
+                  {status.self.net.udp_v4 && <span class="pill mono">UDPv4</span>}
+                  {status.self.net.udp_v6 && <span class="pill mono">UDPv6</span>}
+                  {status.self.net.preferred_relay && (
+                    <span class="pill mono" title={status.self.net.preferred_relay}>
+                      {t("Relay")}: {shortRelayHost(status.self.net.preferred_relay)}
+                      {(() => {
+                        const hit = status.self.net?.relay_latencies.find(
+                          (r) => r.url === status.self.net?.preferred_relay
+                        );
+                        return hit ? ` ${formatMs(hit.rtt_ms)}` : "";
+                      })()}
+                    </span>
+                  )}
+                  {status.self.net.captive_portal && (
+                    <span class="pill pill-failed">{t("Captive portal detected")}</span>
+                  )}
+                </>
+              )}
+              {status.self.hlc_drift_ms != null && (
+                <span
+                  class={`pill mono ${Math.abs(status.self.hlc_drift_ms) > 100 ? "pill-paused" : ""}`}
+                  title={t("HLC drift")}
+                >
+                  {t("HLC drift")}: {status.self.hlc_drift_ms >= 0 ? "+" : ""}{status.self.hlc_drift_ms}ms
+                </span>
+              )}
+            </div>
             <form class="form-box" onSubmit={saveSelf}>
               <div class="grid-2">
                 <label class="field">
@@ -270,61 +280,91 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                   <input value={selfDesc} onInput={(e) => setSelfDesc(e.currentTarget.value)} />
                 </label>
               </div>
+              <label class="field">
+                <span>{t("Domain (optional)")}</span>
+                <input
+                  value={selfDomain}
+                  placeholder="home.example.com"
+                  onInput={(e) => setSelfDomain(e.currentTarget.value)}
+                />
+                <span class="muted xs">
+                  {t("Dynamic public hostname; resolves _mygo._udp.<domain> SRV then A/AAAA")}
+                </span>
+              </label>
               <div class="row gap-1">
                 <button type="submit" class="btn-primary btn-xs" disabled={!selfDirty || busySave}>
                   {busySave ? t("Saving…") : t("Save")}
                 </button>
               </div>
             </form>
-            {(status.self.net || status.self.iroh_metrics) && (
-              <details class="release-settings-details">
-                <summary class="release-settings-summary">
-                  <Icon n="chevron" s={12} cls="chev" />
-                  <span>{t("Network & NAT")}</span>
-                  <span style="margin-left:auto" onClick={(e) => e.stopPropagation()}>
-                    <CopyBtn text={JSON.stringify(status, null, 2)} label={t("Copy JSON")} />
-                  </span>
-                </summary>
-                <div class="obs-detail-stack small" style="padding-top:8px">
+            <details class="release-settings-details">
+              <summary class="release-settings-summary">
+                <Icon n="chevron" s={12} cls="chev" />
+                <span>{t("Network & NAT")}</span>
+                <span style="margin-left:auto" onClick={(e) => e.stopPropagation()}>
+                  <CopyBtn text={JSON.stringify(status, null, 2)} label={t("Copy JSON")} />
+                </span>
+              </summary>
+              <div class="obs-detail-stack small" style="padding-top:8px">
+                <div class="obs-kv-grid mono xs">
+                  <div class="obs-kv">
+                    <span class="muted">{t("P2P port")}</span>
+                    <span>
+                      {status.self.p2p_port != null
+                        ? `udp :${status.self.p2p_port}`
+                        : `${t("standby")} (default udp :${status.self.default_p2p_port})`}
+                    </span>
+                  </div>
+                  {status.self.bound_addrs.length > 0 && (
+                    <div class="obs-kv">
+                      <span class="muted">{t("Bound UDP")}</span>
+                      <span>{status.self.bound_addrs.join(", ")}</span>
+                    </div>
+                  )}
+                  {status.self.public_addrs.length > 0 && (
+                    <div class="obs-kv">
+                      <span class="muted">{t("Public addrs")}</span>
+                      <span>{status.self.public_addrs.join(", ")}</span>
+                    </div>
+                  )}
                   {status.self.net && (
                     <>
-                      <div class="obs-kv-grid mono xs">
-                        <div class="obs-kv">
-                          <span class="muted">NATv4 / NATv6</span>
-                          <span>{status.self.net.nat_v4} / {status.self.net.nat_v6}</span>
-                        </div>
-                        {status.self.net.global_v4 && (
-                          <div class="obs-kv">
-                            <span class="muted">Global v4</span>
-                            <span>{status.self.net.global_v4}</span>
-                          </div>
-                        )}
-                        {status.self.net.global_v6 && (
-                          <div class="obs-kv">
-                            <span class="muted">Global v6</span>
-                            <span>{status.self.net.global_v6}</span>
-                          </div>
-                        )}
+                      <div class="obs-kv">
+                        <span class="muted">NATv4 / NATv6</span>
+                        <span>{status.self.net.nat_v4} / {status.self.net.nat_v6}</span>
                       </div>
-                      {status.self.net.relay_latencies.length > 0 && (
-                        <div class="obs-section">
-                          <div class="muted xs">{t("Relay latencies")}</div>
-                          <div class="meta-inline mono xs">
-                            {status.self.net.relay_latencies.map((r) => (
-                              <span
-                                key={r.url}
-                                class={`pill ${r.url === status.self.net?.preferred_relay ? "pill-succeeded" : ""}`}
-                                title={r.url}
-                              >
-                                {shortRelayHost(r.url)} {formatMs(r.rtt_ms)}
-                              </span>
-                            ))}
-                          </div>
+                      {status.self.net.global_v4 && (
+                        <div class="obs-kv">
+                          <span class="muted">Global v4</span>
+                          <span>{status.self.net.global_v4}</span>
+                        </div>
+                      )}
+                      {status.self.net.global_v6 && (
+                        <div class="obs-kv">
+                          <span class="muted">Global v6</span>
+                          <span>{status.self.net.global_v6}</span>
                         </div>
                       )}
                     </>
                   )}
-                  {status.self.iroh_metrics && (
+                </div>
+                {status.self.net && status.self.net.relay_latencies.length > 0 && (
+                  <div class="obs-section">
+                    <div class="muted xs">{t("Relay latencies")}</div>
+                    <div class="meta-inline mono xs">
+                      {status.self.net.relay_latencies.map((r) => (
+                        <span
+                          key={r.url}
+                          class={`pill ${r.url === status.self.net?.preferred_relay ? "pill-succeeded" : ""}`}
+                          title={r.url}
+                        >
+                          {shortRelayHost(r.url)} {formatMs(r.rtt_ms)}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {status.self.iroh_metrics && (
                     <details class="obs-l3-details">
                       <summary class="obs-l3-summary xs" style="justify-content:flex-start">
                         <Icon n="chevron" s={11} cls="chev" />
@@ -374,9 +414,8 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                       </div>
                     </details>
                   )}
-                </div>
-              </details>
-            )}
+              </div>
+            </details>
           </>
         )}
       </section>
@@ -468,7 +507,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
             const pathPillCls =
               conn?.path_type === "direct"
                 ? "pill-succeeded"
-                : conn?.path_type === "relay"
+                : conn?.path_type === "relay" || conn?.path_type === "peer_relay"
                   ? "pill-paused"
                   : "";
             const pathLabel =
@@ -476,9 +515,11 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                 ? t("Direct")
                 : conn?.path_type === "relay"
                   ? t("Relay")
-                  : conn?.path_type === "mixed"
-                    ? t("Mixed")
-                    : conn?.path_type || "";
+                  : conn?.path_type === "peer_relay"
+                    ? t("Peer relay")
+                    : conn?.path_type === "mixed"
+                      ? t("Mixed")
+                      : conn?.path_type || "";
             const hasDetail = Boolean(conn || p.net || p.sync?.last_sync_at || p.sync?.last_sync_error);
             return (
               <div key={p.node_id} class="peer-row-wrap">
@@ -501,6 +542,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                         </span>
                       )}
                       <span class="pill mono">{p.os}/{p.arch}</span>
+                      {p.domain && <span class="pill mono">{p.domain}</span>}
                     </div>
                     <div class="meta-inline muted small">
                       <span class="row gap-1">

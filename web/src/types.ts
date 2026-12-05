@@ -139,10 +139,15 @@ export interface SelfNodeStatus {
   node_id: string;
   name: string;
   description: string;
+  domain: string;
   os: string;
   arch: string;
   meta_seq: number;
   addrs: string[];
+  p2p_port: number | null;
+  default_p2p_port: number;
+  bound_addrs: string[];
+  public_addrs: string[];
   local_only: boolean;
   hlc_drift_ms?: number;
   net?: SelfNetReport | null;
@@ -153,6 +158,7 @@ export interface ClusterPeerView {
   node_id: string;
   name: string;
   description: string;
+  domain: string;
   os: string;
   arch: string;
   meta_seq: number;

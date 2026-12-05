@@ -23,13 +23,26 @@ pub struct RuntimeInfo {
     pub pid: u32,
     pub listen: SocketAddr,
     pub token: String,
+    #[serde(default)]
+    pub p2p_port: Option<u16>,
+    #[serde(default = "default_p2p_port")]
+    pub p2p_default_port: u16,
 }
 
-pub fn runtime_route(listen: SocketAddr, token: Arc<str>) -> axum::Router {
+fn default_p2p_port() -> u16 {
+    crate::cluster::DEFAULT_P2P_PORT
+}
+
+pub fn runtime_route(
+    listen: SocketAddr,
+    token: Arc<str>,
+    net: Arc<crate::cluster::net::ClusterNet>,
+) -> axum::Router {
     axum::Router::new().route(
         RUNTIME_PATH,
         axum::routing::get(move || {
             let token = token.clone();
+            let net = net.clone();
             async move {
                 (
                     [(axum::http::header::CACHE_CONTROL, "no-store")],
@@ -37,6 +50,8 @@ pub fn runtime_route(listen: SocketAddr, token: Arc<str>) -> axum::Router {
                         pid: std::process::id(),
                         listen,
                         token: token.to_string(),
+                        p2p_port: net.bound_p2p_port(),
+                        p2p_default_port: net.default_p2p_port(),
                     }),
                 )
             }

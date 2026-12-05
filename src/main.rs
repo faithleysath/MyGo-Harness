@@ -204,7 +204,14 @@ fn daemon_help() {
     s.row("--cluster-local", "Disable public relay and DNS discovery");
     s.row(
         "--cluster-bind <IP:PORT>",
-        "Bind the cluster endpoint to this UDP address",
+        &format!(
+            "Bind the cluster endpoint to this UDP address (default: dual-stack UDP {})",
+            cluster::DEFAULT_P2P_PORT
+        ),
+    );
+    s.row(
+        "--cluster-public-addr <IP:PORT>",
+        "Advertise an explicit public UDP address for this node (repeatable)",
     );
     #[cfg(unix)]
     {
@@ -227,6 +234,7 @@ struct DaemonOptions {
     token: Option<String>,
     cluster_local: bool,
     cluster_bind: Option<SocketAddr>,
+    cluster_public_addrs: Vec<SocketAddr>,
     #[cfg(unix)]
     unix_socket: Option<PathBuf>,
     #[cfg(unix)]
@@ -416,6 +424,7 @@ impl DaemonOptions {
         let mut token: Option<String> = None;
         let mut cluster_local = false;
         let mut cluster_bind: Option<SocketAddr> = None;
+        let mut cluster_public_addrs: Vec<SocketAddr> = Vec::new();
         #[cfg(unix)]
         let mut unix_socket: Option<PathBuf> = None;
         #[cfg(unix)]
@@ -489,6 +498,21 @@ impl DaemonOptions {
                         format!("invalid value '{val}' for '--cluster-bind': {e}")
                     })?);
                 }
+                "--cluster-public-addr" => {
+                    let val = args.take_str(inline, "--cluster-public-addr")?;
+                    let addr = val.parse::<SocketAddr>().map_err(|e| {
+                        format!("invalid value '{val}' for '--cluster-public-addr': {e}")
+                    })?;
+                    if addr.port() == 0 {
+                        return Err("value for '--cluster-public-addr' must include a non-zero port".into());
+                    }
+                    if cluster_public_addrs.len() >= 8 {
+                        return Err("at most 8 '--cluster-public-addr' values are allowed".into());
+                    }
+                    if !cluster_public_addrs.contains(&addr) {
+                        cluster_public_addrs.push(addr);
+                    }
+                }
                 #[cfg(unix)]
                 "--unix-socket" => {
                     if unix_socket.is_some() {
@@ -532,6 +556,7 @@ impl DaemonOptions {
             token,
             cluster_local,
             cluster_bind,
+            cluster_public_addrs,
             #[cfg(unix)]
             unix_socket,
             #[cfg(unix)]
@@ -706,6 +731,7 @@ async fn serve(
                 config: cluster::ClusterConfig {
                     local_only: options.cluster_local,
                     bind_addr: options.cluster_bind,
+                    public_addrs: options.cluster_public_addrs,
                 },
                 stopping: stopping.clone(),
             },
@@ -765,6 +791,7 @@ async fn serve(
         let service_stop = service::publish_runtime(
             listen,
             Arc::from(token.as_str()),
+            app.cluster.net.clone(),
             app.stopping.clone(),
             app.workers.clone(),
         )?;
@@ -802,7 +829,9 @@ async fn serve(
         if let Some((listener, _socket_file)) = unix {
             let unix_server = axum::serve(
                 listener,
-                routes.merge(web).merge(socket::runtime_route(listen, token)),
+                routes
+                    .merge(web)
+                    .merge(socket::runtime_route(listen, token, app.cluster.net.clone())),
             )
             .with_graceful_shutdown(app.stopping.clone().cancelled_owned());
             return tokio::try_join!(tcp_server.into_future(), unix_server.into_future())

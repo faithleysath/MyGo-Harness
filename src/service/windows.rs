@@ -100,6 +100,14 @@ pub(crate) struct RuntimeInfo {
     pub(crate) listen: SocketAddr,
     pub(crate) token: String,
     pub(crate) version: Option<String>,
+    #[serde(default)]
+    pub(crate) p2p_port: Option<u16>,
+    #[serde(default = "default_p2p_port")]
+    pub(crate) p2p_default_port: u16,
+}
+
+fn default_p2p_port() -> u16 {
+    crate::cluster::DEFAULT_P2P_PORT
 }
 
 fn current_user_sid() -> io::Result<String> {
@@ -214,6 +222,7 @@ fn direct_parent_pid() -> io::Result<u32> {
 pub fn publish_runtime(
     listen: SocketAddr,
     token: Arc<str>,
+    net: Arc<crate::cluster::net::ClusterNet>,
     stopping: CancellationToken,
     workers: TaskTracker,
 ) -> io::Result<Option<oneshot::Receiver<()>>> {
@@ -237,12 +246,6 @@ pub fn publish_runtime(
     let first = secure_pipe(&name, true)?;
     let (tx, rx) = oneshot::channel();
     let signal = Arc::new(Mutex::new(Some(tx)));
-    let info = Arc::new(RuntimeInfo {
-        pid: std::process::id(),
-        listen,
-        token: token.to_string(),
-        version: Some(crate::VERSION.to_owned()),
-    });
     let limit = Arc::new(Semaphore::new(8));
     let conn_workers = workers.clone();
     workers.spawn(async move {
@@ -268,7 +271,14 @@ pub fn publish_runtime(
             let Ok(permit) = limit.clone().try_acquire_owned() else {
                 continue;
             };
-            let info = info.clone();
+            let info = RuntimeInfo {
+                pid: std::process::id(),
+                listen,
+                token: token.to_string(),
+                version: Some(crate::VERSION.to_owned()),
+                p2p_port: net.bound_p2p_port(),
+                p2p_default_port: net.default_p2p_port(),
+            };
             let signal = signal.clone();
             conn_workers.spawn(async move {
                 let _permit = permit;
@@ -284,10 +294,10 @@ pub fn publish_runtime(
 
 async fn serve_connection(
     mut pipe: NamedPipeServer,
-    info: Arc<RuntimeInfo>,
+    info: RuntimeInfo,
     signal: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 ) -> io::Result<()> {
-    let mut payload = serde_json::to_vec(&*info).map_err(io::Error::other)?;
+    let mut payload = serde_json::to_vec(&info).map_err(io::Error::other)?;
     payload.push(b'\n');
     pipe.write_all(&payload).await?;
     let mut reader = BufReader::new(&mut pipe);
@@ -866,6 +876,10 @@ pub fn run(scope: Scope, action: Action) -> io::Result<ExitCode> {
                     println!("PID: {}\nListen: http://{}", info.pid, info.listen);
                     if io::stdout().is_terminal() {
                         println!("Token: {}", info.token);
+                    }
+                    match info.p2p_port {
+                        Some(port) => println!("P2P: udp :{port}"),
+                        None => println!("P2P: standby (default udp :{})", info.p2p_default_port),
                     }
                 }
                 Err(e)

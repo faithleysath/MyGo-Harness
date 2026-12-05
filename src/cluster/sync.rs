@@ -19,7 +19,7 @@ use crate::{
         ClusterSignal, WeakMap,
         identity::{
             MAX_PEX_PEERS, PeerInfo, assert_membership_gen, list_peers, load_local_node,
-            sample_peers_for_pex, self_peer_info, upsert_peer_if_gen,
+            sample_peers_for_pex, self_peer_info, upsert_peer_if_gen, upsert_peer_if_gen_with_live,
         },
         ledger::{
             self, CALLS_SCOPE, CatalogDelta, McpServerWire, SessionDelta, apply_catalog_delta,
@@ -58,6 +58,8 @@ enum RpcReq {
     ExchangePeers {
         self_info: PeerInfo,
         peers: Vec<PeerInfo>,
+        direct_peers: Vec<String>,
+        observed_addr: Option<String>,
     },
     NotifyDirty {
         catalog: bool,
@@ -110,6 +112,8 @@ enum RpcResp {
     Peers {
         self_info: PeerInfo,
         peers: Vec<PeerInfo>,
+        direct_peers: Vec<String>,
+        observed_addr: Option<String>,
     },
     Ack,
     CatalogDelta(CatalogDelta),
@@ -794,11 +798,21 @@ impl SyncEngine {
             RpcReq::ExchangePeers {
                 self_info,
                 mut peers,
+                direct_peers,
+                observed_addr,
             } => {
                 if peers.len() > MAX_PEX_PEERS {
                     peers.truncate(MAX_PEX_PEERS);
                 }
+                self.net.record_observed_addr(observed_addr.as_deref()).await;
+                let live_direct = self.net.peer_direct_remote_addr(from_peer);
+                let helper_found = self.net.update_peer_helpers(from_peer, direct_peers);
                 let addr = self.net.endpoint_addr();
+                let my_direct_peers = self.net.direct_peer_ids(Some(from_peer));
+                let reply_observed = self
+                    .net
+                    .peer_global_remote_addr(from_peer)
+                    .map(|sa| sa.to_string());
                 let (my_info, my_peers, discovered) = self
                     .db
                     .call(move |s| {
@@ -808,12 +822,13 @@ impl SyncEngine {
                             if local.membership_gen != conn_gen {
                                 return Err(Error::conflict("membership changed during PEX"));
                             }
-                            let mut changed = upsert_peer_if_gen(
+                            let mut changed = upsert_peer_if_gen_with_live(
                                 tx,
                                 &local.node_id,
                                 &self_info,
                                 now,
                                 true,
+                                live_direct,
                                 conn_gen,
                             )?;
                             for p in peers {
@@ -834,13 +849,15 @@ impl SyncEngine {
                         Ok((my_info, my_peers, changed))
                     })
                     .await?;
-                if discovered {
+                if discovered || helper_found {
                     self.net.wake_dialer();
                 }
                 Ok((
                     RpcResp::Peers {
                         self_info: my_info,
                         peers: my_peers,
+                        direct_peers: my_direct_peers,
+                        observed_addr: reply_observed,
                     },
                     None,
                 ))
@@ -1066,6 +1083,11 @@ impl SyncEngine {
     async fn exchange_peers_with(&self, peer_id: &str) -> Result<()> {
         let mgen = self.net.membership_gen();
         let addr = self.net.endpoint_addr();
+        let my_direct_peers = self.net.direct_peer_ids(Some(peer_id));
+        let observed_remote = self
+            .net
+            .peer_global_remote_addr(peer_id)
+            .map(|sa| sa.to_string());
         let (self_info, peers) = self
             .db
             .call(move |s| {
@@ -1081,7 +1103,12 @@ impl SyncEngine {
             .rpc(
                 peer_id,
                 mgen,
-                &RpcReq::ExchangePeers { self_info, peers },
+                &RpcReq::ExchangePeers {
+                    self_info,
+                    peers,
+                    direct_peers: my_direct_peers,
+                    observed_addr: observed_remote,
+                },
                 RPC_TIMEOUT_SHORT,
             )
             .await?;
@@ -1091,11 +1118,16 @@ impl SyncEngine {
         if let RpcResp::Peers {
             self_info,
             mut peers,
+            direct_peers,
+            observed_addr,
         } = resp
         {
             if peers.len() > MAX_PEX_PEERS {
                 peers.truncate(MAX_PEX_PEERS);
             }
+            self.net.record_observed_addr(observed_addr.as_deref()).await;
+            let live_direct = self.net.peer_direct_remote_addr(peer_id);
+            let helper_found = self.net.update_peer_helpers(peer_id, direct_peers);
             let discovered = self
                 .db
                 .call(move |s| {
@@ -1105,8 +1137,15 @@ impl SyncEngine {
                         if local.membership_gen != mgen {
                             return Ok(false);
                         }
-                        let mut changed =
-                            upsert_peer_if_gen(tx, &local.node_id, &self_info, now, true, mgen)?;
+                        let mut changed = upsert_peer_if_gen_with_live(
+                            tx,
+                            &local.node_id,
+                            &self_info,
+                            now,
+                            true,
+                            live_direct,
+                            mgen,
+                        )?;
                         for p in peers {
                             changed |=
                                 upsert_peer_if_gen(tx, &local.node_id, &p, now, false, mgen)?;
@@ -1115,7 +1154,7 @@ impl SyncEngine {
                     })
                 })
                 .await?;
-            if discovered {
+            if discovered || helper_found {
                 self.net.wake_dialer();
             }
         }
