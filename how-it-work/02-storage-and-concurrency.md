@@ -13,7 +13,7 @@
 主进程启动后，干活的核心其实只有两条线：
 
 - **网络与调度线**：Tokio 单线程异步运行时（`Builder::new_current_thread()`），接 HTTP、推 SSE、连大模型、做异步 I/O。
-- **独占记账线**：一条名叫 `sqlite` 的专用操作系统线程，手里攥着**全进程唯一一条 SQLite 连接**打开当前工作目录的 `mygo.sqlite3`（Unix 下文件权限 `0600`，预处理语句缓存容量设为 **64**，且热点分页查询统一用 `LIMIT (?+0)` 规避 SQLite 重绑定裸参数触发重复重编译）。外部所有读写都要排进一条容量 **64** 的 `mpsc` 通道（`Db`），由这一个人串行接单。开库时校验终态 `PRAGMA user_version = 1`（[schema.sql](../schema.sql) 直接内建全部覆盖/局部索引、`attachment_blobs` 内容去重表、`unattached_items` 派生表、持久化 `local_node.hlc_high_water` 高水位与 `sync_hot_sessions` 有界同步热集，无历史迁移包袱）。
+- **独占记账线**：一条名叫 `sqlite` 的专用操作系统线程，手里攥着**全进程唯一一条 SQLite 连接**打开当前工作目录的 `mygo.sqlite3`（Unix 下文件权限 `0600`，预处理语句缓存容量设为 **64**，且热点分页查询统一用 `LIMIT (?+0)` 规避 SQLite 重绑定裸参数触发重复重编译）。外部所有读写都要排进一条容量 **64** 的 `mpsc` 通道（`Db`），由这一个人串行接单。开库时校验 `PRAGMA user_version = 3`（[schema.sql](../schema.sql) 直接内建全部覆盖/局部索引、`attachment_blobs` 内容去重表、`unattached_items` 派生表、后量子治理表 `gov_*`/`local_admin_vault`、持久化 `local_node.hlc_high_water` 高水位与 `sync_hot_sessions` 有界同步热集）。
 
 连接参数故意开了 `PRAGMA journal_mode=WAL`，却又锁死 `PRAGMA locking_mode=EXCLUSIVE`——压根**不搞多读单写连接池**。好处非常实在：
 1. **消灭并发读写锁撕裂**：查改库和内存状态表（`active`、`tasks`、`mcp`、`wake_sequences`）同在一条线程上按序完成，绝不会出现“库里写完了但内存还没记上”的窗口；
