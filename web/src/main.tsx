@@ -697,19 +697,27 @@ function App() {
     if (!store.clusterStatus) return [];
     return [
       { id: store.clusterStatus.self.node_id, name: store.clusterStatus.self.name, online: true, isSelf: true },
-      ...store.clusterStatus.peers.map((p) => ({
-        id: p.node_id,
-        name: p.name,
-        online: p.online,
-        isSelf: false,
-      })),
+      ...store.clusterStatus.peers
+        .filter((p) => !p.revoked && !p.expired && p.acl.exec.run)
+        .map((p) => ({
+          id: p.node_id,
+          name: p.name,
+          online: p.online,
+          isSelf: false,
+        })),
     ];
   }, [store.clusterStatus]);
 
-  const nodeNameById = useMemo(
-    () => new Map(clusterNodes.map((n) => [n.id, n.name])),
-    [clusterNodes]
-  );
+  const nodeNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    if (store.clusterStatus) {
+      map.set(store.clusterStatus.self.node_id, store.clusterStatus.self.name);
+      for (const p of store.clusterStatus.peers) {
+        map.set(p.node_id, p.name);
+      }
+    }
+    return map;
+  }, [store.clusterStatus]);
 
   const modelsById = useMemo(() => new Map(store.models.map((m) => [m.id, m])), [store.models]);
   const activeModel = activeSession?.model_id ? modelsById.get(activeSession.model_id) : undefined;

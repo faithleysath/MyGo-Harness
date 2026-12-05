@@ -75,6 +75,9 @@ impl Error {
     fn bad(message: impl Into<String>) -> Self {
         Self(StatusCode::BAD_REQUEST, message.into())
     }
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self(StatusCode::FORBIDDEN, message.into())
+    }
     fn conflict(message: impl Into<String>) -> Self {
         Self(StatusCode::CONFLICT, message.into())
     }
@@ -213,6 +216,14 @@ fn daemon_help() {
         "--cluster-public-addr <IP:PORT>",
         "Advertise an explicit public UDP address for this node (repeatable)",
     );
+    s.row(
+        "--cap-deny <LIST>",
+        "Deny remote capability primitives locally (comma-separated: fs,http,proc,mcp,mygo_api)",
+    );
+    s.row(
+        "--worker-mode",
+        "Enforce a local worker ceiling (no synced data, no session execution, no outbound caps)",
+    );
     #[cfg(unix)]
     {
         s.row(
@@ -235,6 +246,7 @@ struct DaemonOptions {
     cluster_local: bool,
     cluster_bind: Option<SocketAddr>,
     cluster_public_addrs: Vec<SocketAddr>,
+    cap_ceiling: cluster::gov::LocalCapCeiling,
     #[cfg(unix)]
     unix_socket: Option<PathBuf>,
     #[cfg(unix)]
@@ -425,6 +437,9 @@ impl DaemonOptions {
         let mut cluster_local = false;
         let mut cluster_bind: Option<SocketAddr> = None;
         let mut cluster_public_addrs: Vec<SocketAddr> = Vec::new();
+        let mut cap_ceiling = cluster::gov::LocalCapCeiling::default();
+        let mut cap_deny_seen = false;
+        let mut worker_mode = false;
         #[cfg(unix)]
         let mut unix_socket: Option<PathBuf> = None;
         #[cfg(unix)]
@@ -513,6 +528,27 @@ impl DaemonOptions {
                         cluster_public_addrs.push(addr);
                     }
                 }
+                "--cap-deny" => {
+                    if cap_deny_seen {
+                        return Err(
+                            "the argument '--cap-deny <LIST>' cannot be used multiple times".into(),
+                        );
+                    }
+                    let val = args.take_str(inline, "--cap-deny")?;
+                    let allowed = cluster::gov::LocalCapCeiling::parse_deny_list(&val)
+                        .map_err(|e| e.to_string())?;
+                    cap_ceiling.allowed_provide = cap_ceiling.allowed_provide.intersect(&allowed);
+                    cap_deny_seen = true;
+                }
+                "--worker-mode" if inline.is_none() => {
+                    if worker_mode {
+                        return Err(
+                            "the argument '--worker-mode' cannot be used multiple times".into(),
+                        );
+                    }
+                    worker_mode = true;
+                    cap_ceiling.worker_mode = true;
+                }
                 #[cfg(unix)]
                 "--unix-socket" => {
                     if unix_socket.is_some() {
@@ -557,6 +593,7 @@ impl DaemonOptions {
             cluster_local,
             cluster_bind,
             cluster_public_addrs,
+            cap_ceiling,
             #[cfg(unix)]
             unix_socket,
             #[cfg(unix)]
@@ -572,7 +609,7 @@ fn cli_error(err: io::Error) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let command = parse();
     #[cfg(windows)]
     if !matches!(command, Ok(Cli::Launcher)) {
@@ -732,6 +769,7 @@ async fn serve(
                     local_only: options.cluster_local,
                     bind_addr: options.cluster_bind,
                     public_addrs: options.cluster_public_addrs,
+                    cap_ceiling: options.cap_ceiling,
                 },
                 stopping: stopping.clone(),
             },

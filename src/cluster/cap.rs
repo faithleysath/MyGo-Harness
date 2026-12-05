@@ -466,6 +466,65 @@ impl CapServer {
         };
 
         let (req, req_body) = req;
+        let prim = match &req {
+            CapReq::Call { method, .. } => crate::cluster::gov::CapPrimitive::from_method(method),
+            CapReq::FsReadStream { .. }
+            | CapReq::FsWriteStream { .. }
+            | CapReq::FsReadDir { .. } => Some(crate::cluster::gov::CapPrimitive::Fs),
+            CapReq::HttpStream { method, .. } => {
+                crate::cluster::gov::CapPrimitive::from_method(method)
+            }
+        };
+        let Some(prim) = prim else {
+            Self::send_err(&mut send, HostError::coded("EINVAL", "unsupported remote capability")).await;
+            return;
+        };
+        let caller_id = from_peer.clone();
+        let ceiling = self.app.cluster.net.local_cap_ceiling().clone();
+        let auth = self
+            .app
+            .db
+            .call(move |s| {
+                let local = crate::cluster::identity::load_local_node(&s.conn)?;
+                let Some(caller_gov) = crate::cluster::gov::load_gov_node(&s.conn, &caller_id)?
+                else {
+                    return Ok(false);
+                };
+                if !caller_gov.is_active() {
+                    return Ok(false);
+                }
+                let self_acl = crate::cluster::gov::self_effective_acl(&s.conn, &ceiling)?;
+                let eff = crate::cluster::gov::effective_remote_capabilities(
+                    &caller_gov.acl,
+                    &self_acl,
+                    &caller_id,
+                    &local.node_id,
+                    &ceiling,
+                );
+                Ok(eff.allows(prim))
+            })
+            .await;
+        match auth {
+            Ok(true) => {}
+            Ok(false) => {
+                Self::send_err(
+                    &mut send,
+                    HostError::coded(
+                        "EACCES",
+                        format!(
+                            "remote capability '{}' denied by cluster ACL or node policy",
+                            prim.as_str()
+                        ),
+                    ),
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                Self::send_err(&mut send, format!("ACL verification failed: {err}")).await;
+                return;
+            }
+        }
         match req {
             CapReq::Call {
                 method,

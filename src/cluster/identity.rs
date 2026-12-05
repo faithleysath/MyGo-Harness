@@ -4,14 +4,22 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 
-use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result, store::DbTx};
+use crate::{
+    Error, Result,
+    cluster::{
+        crypto::{
+            ALG_ML_DSA_65, MlDsaKeyPair, TaggedPubKey, derive_node_id, generate_random_32,
+            is_valid_node_id,
+        },
+        gov::{self, AclPreset, LocalAdminVaultRecord, LocalCapCeiling, NodeAcl, SignedGovEvent},
+    },
+    store::DbTx,
+};
 
-const INVITE_PREFIX: &str = "mygo-cluster-v1:";
 pub const MAX_CLUSTER_PEERS: usize = 256;
 pub const MAX_PEX_PEERS: usize = 64;
 const MAX_ADDRS_PER_PEER: usize = 16;
@@ -56,15 +64,23 @@ pub struct JoinRenames {
 }
 
 pub struct JoinOutcome {
+    pub cluster_id: String,
     pub peer: PeerInfo,
+    pub preset: AclPreset,
+    pub acl: NodeAcl,
+    pub expires_at: Option<i64>,
     pub renamed: JoinRenames,
 }
 
 #[derive(Clone)]
 pub struct LocalNode {
-    pub secret_key: [u8; 32],
+    pub iroh_secret_key: [u8; 32],
+    pub iroh_endpoint_id: String,
+    pub node_pq_seed: [u8; 32],
+    pub node_pq_pubkey: TaggedPubKey,
     pub node_id: String,
-    pub cluster_secret: [u8; 32],
+    pub cluster_id: String,
+    pub root_pubkey: Option<TaggedPubKey>,
     pub name: String,
     pub description: String,
     pub domain: String,
@@ -74,9 +90,21 @@ pub struct LocalNode {
     pub membership_gen: i64,
 }
 
+impl LocalNode {
+    pub fn is_clustered(&self) -> bool {
+        !self.cluster_id.is_empty() && self.root_pubkey.is_some()
+    }
+
+    pub fn iroh_secret_key_obj(&self) -> SecretKey {
+        SecretKey::from_bytes(&self.iroh_secret_key)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PeerInfo {
     pub node_id: String,
+    #[serde(default)]
+    pub iroh_endpoint_id: String,
     pub name: String,
     pub description: String,
     #[serde(default)]
@@ -89,12 +117,6 @@ pub struct PeerInfo {
     pub addrs_ts: i64,
     #[serde(default)]
     pub last_seen_at: i64,
-}
-
-#[derive(Serialize, Deserialize)]
-struct InvitePayload {
-    cluster_secret: String,
-    node: PeerInfo,
 }
 
 pub fn current_os() -> &'static str {
@@ -238,7 +260,7 @@ pub fn is_global_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn validate_peer_fields(peer: &PeerInfo) -> Result<()> {
+pub fn validate_peer_fields(peer: &PeerInfo) -> Result<()> {
     validate_node_name(&peer.name)?;
     validate_node_description(&peer.description)?;
     if !peer.domain.is_empty() {
@@ -246,6 +268,12 @@ fn validate_peer_fields(peer: &PeerInfo) -> Result<()> {
         if normalized != peer.domain {
             return Err(Error::bad("peer domain must be normalized lowercase"));
         }
+    }
+    if !is_valid_node_id(&peer.node_id) {
+        return Err(Error::bad("invalid peer node_id"));
+    }
+    if !peer.iroh_endpoint_id.is_empty() && peer.iroh_endpoint_id.parse::<EndpointId>().is_err() {
+        return Err(Error::bad("invalid peer iroh_endpoint_id"));
     }
     if peer.os.len() > 64
         || peer.os.contains('\0')
@@ -269,12 +297,12 @@ pub fn ensure_local_node(conn: &Connection) -> Result<()> {
     if exists {
         return Ok(());
     }
-    let mut secret_key = [0u8; 32];
-    getrandom::fill(&mut secret_key).map_err(|_| Error::internal("entropy unavailable"))?;
-    let key = SecretKey::from_bytes(&secret_key);
-    let node_id = key.public().to_string();
-    let mut cluster_secret = [0u8; 32];
-    getrandom::fill(&mut cluster_secret).map_err(|_| Error::internal("entropy unavailable"))?;
+    let iroh_secret = generate_random_32()?;
+    let iroh_endpoint_id = SecretKey::from_bytes(&iroh_secret).public().to_string();
+    let pq_seed = generate_random_32()?;
+    let pq_kp = MlDsaKeyPair::from_seed(&pq_seed)?;
+    let pq_pk = pq_kp.public_key();
+    let node_id = derive_node_id(&pq_pk)?;
     let mut epoch_bytes = [0u8; 16];
     getrandom::fill(&mut epoch_bytes).map_err(|_| Error::internal("entropy unavailable"))?;
     let mut db_epoch = String::with_capacity(32);
@@ -285,15 +313,19 @@ pub fn ensure_local_node(conn: &Connection) -> Result<()> {
     let name = default_node_name();
     conn.execute(
         "INSERT INTO local_node(
-            id,secret_key,node_id,cluster_secret,name,description,db_epoch,
-            meta_seq,membership_gen,catalog_rev
-         ) VALUES(1,?,?,?,?,?,?,1,1,0)",
+            id, iroh_secret_key, iroh_endpoint_id,
+            node_pq_alg, node_pq_seed, node_pq_pubkey, node_id,
+            cluster_id, root_pubkey_alg, root_pubkey,
+            name, description, db_epoch, meta_seq, membership_gen, catalog_rev, gov_rev
+         ) VALUES(1,?1,?2,?3,?4,?5,?6,'',0,X'',?7,'',?8,1,1,0,0)",
         params![
-            secret_key.as_slice(),
+            iroh_secret.as_slice(),
+            iroh_endpoint_id,
+            ALG_ML_DSA_65 as i64,
+            pq_seed.as_slice(),
+            pq_pk.bytes,
             node_id,
-            cluster_secret.as_slice(),
             name,
-            "",
             db_epoch,
         ],
     )?;
@@ -302,23 +334,45 @@ pub fn ensure_local_node(conn: &Connection) -> Result<()> {
 
 pub fn load_local_node(conn: &Connection) -> Result<LocalNode> {
     conn.query_row(
-        "SELECT secret_key,node_id,cluster_secret,name,description,domain,last_public_addrs,db_epoch,meta_seq,membership_gen
+        "SELECT iroh_secret_key, iroh_endpoint_id, node_pq_alg, node_pq_seed, node_pq_pubkey,
+                node_id, cluster_id, root_pubkey_alg, root_pubkey,
+                name, description, domain, last_public_addrs, db_epoch, meta_seq, membership_gen
          FROM local_node WHERE id=1",
         [],
         |r| {
-            let sk: Vec<u8> = r.get(0)?;
-            let cs: Vec<u8> = r.get(2)?;
-            let secret_key: [u8; 32] = sk.try_into().map_err(|_| {
-                rusqlite::Error::InvalidColumnType(0, "secret_key".into(), rusqlite::types::Type::Blob)
-            })?;
-            let cluster_secret: [u8; 32] = cs.try_into().map_err(|_| {
+            let isk: Vec<u8> = r.get(0)?;
+            let iroh_secret_key: [u8; 32] = isk.try_into().map_err(|_| {
                 rusqlite::Error::InvalidColumnType(
-                    2,
-                    "cluster_secret".into(),
+                    0,
+                    "iroh_secret_key".into(),
                     rusqlite::types::Type::Blob,
                 )
             })?;
-            let raw_public: String = r.get(6)?;
+            let node_pq_alg: i64 = r.get(2)?;
+            let pq_seed_vec: Vec<u8> = r.get(3)?;
+            let node_pq_seed: [u8; 32] = pq_seed_vec.try_into().map_err(|_| {
+                rusqlite::Error::InvalidColumnType(
+                    3,
+                    "node_pq_seed".into(),
+                    rusqlite::types::Type::Blob,
+                )
+            })?;
+            let node_pq_pubkey = TaggedPubKey {
+                alg: node_pq_alg as u8,
+                bytes: r.get(4)?,
+            };
+            let cluster_id: String = r.get(6)?;
+            let root_alg: i64 = r.get(7)?;
+            let root_bytes: Vec<u8> = r.get(8)?;
+            let root_pubkey = if cluster_id.is_empty() {
+                None
+            } else {
+                Some(TaggedPubKey {
+                    alg: root_alg as u8,
+                    bytes: root_bytes,
+                })
+            };
+            let raw_public: String = r.get(12)?;
             let last_public_addrs = serde_json::from_str::<Vec<String>>(&raw_public)
                 .unwrap_or_default()
                 .into_iter()
@@ -327,16 +381,20 @@ pub fn load_local_node(conn: &Connection) -> Result<LocalNode> {
                 .take(MAX_LOCAL_PUBLIC_ADDRS)
                 .collect();
             Ok(LocalNode {
-                secret_key,
-                node_id: r.get(1)?,
-                cluster_secret,
-                name: r.get(3)?,
-                description: r.get(4)?,
-                domain: r.get(5)?,
+                iroh_secret_key,
+                iroh_endpoint_id: r.get(1)?,
+                node_pq_seed,
+                node_pq_pubkey,
+                node_id: r.get(5)?,
+                cluster_id,
+                root_pubkey,
+                name: r.get(9)?,
+                description: r.get(10)?,
+                domain: r.get(11)?,
                 last_public_addrs,
-                db_epoch: r.get(7)?,
-                meta_seq: r.get(8)?,
-                membership_gen: r.get(9)?,
+                db_epoch: r.get(13)?,
+                meta_seq: r.get(14)?,
+                membership_gen: r.get(15)?,
             })
         },
     )
@@ -410,10 +468,10 @@ pub fn encode_endpoint_addrs(addr: &EndpointAddr) -> Vec<String> {
     out
 }
 
-pub fn decode_endpoint_addr(node_id: &str, addrs: &[String]) -> Result<EndpointAddr> {
-    let id: EndpointId = node_id
+pub fn decode_endpoint_addr(iroh_endpoint_id: &str, addrs: &[String]) -> Result<EndpointAddr> {
+    let id: EndpointId = iroh_endpoint_id
         .parse()
-        .map_err(|_| Error::bad("invalid peer node_id"))?;
+        .map_err(|_| Error::bad("invalid peer iroh_endpoint_id"))?;
     let mut out = EndpointAddr::new(id);
     for entry in addrs {
         if let Some(raw) = entry.strip_prefix("relay:") {
@@ -510,6 +568,7 @@ pub fn self_peer_info(local: &LocalNode, addr: &EndpointAddr) -> PeerInfo {
     let now = chrono::Utc::now().timestamp_millis();
     PeerInfo {
         node_id: local.node_id.clone(),
+        iroh_endpoint_id: local.iroh_endpoint_id.clone(),
         name: local.name.clone(),
         description: local.description.clone(),
         domain: local.domain.clone(),
@@ -520,52 +579,6 @@ pub fn self_peer_info(local: &LocalNode, addr: &EndpointAddr) -> PeerInfo {
         addrs_ts: now,
         last_seen_at: now,
     }
-}
-
-pub fn encode_invite(local: &LocalNode, addr: &EndpointAddr) -> Result<String> {
-    let payload = InvitePayload {
-        cluster_secret: BASE64_URL_SAFE_NO_PAD.encode(local.cluster_secret),
-        node: self_peer_info(local, addr),
-    };
-    let json = serde_json::to_vec(&payload)
-        .map_err(|e| Error::internal(format!("failed to encode invite: {e}")))?;
-    Ok(format!(
-        "{INVITE_PREFIX}{}",
-        BASE64_URL_SAFE_NO_PAD.encode(json)
-    ))
-}
-
-pub fn decode_invite(invite: &str) -> Result<([u8; 32], PeerInfo)> {
-    let encoded = invite
-        .trim()
-        .strip_prefix(INVITE_PREFIX)
-        .ok_or_else(|| Error::bad("invalid cluster invite format"))?;
-    if encoded.len() > 32 * 1024 {
-        return Err(Error::bad("cluster invite is too large"));
-    }
-    let raw = BASE64_URL_SAFE_NO_PAD
-        .decode(encoded)
-        .map_err(|_| Error::bad("invalid cluster invite encoding"))?;
-    let mut payload: InvitePayload =
-        serde_json::from_slice(&raw).map_err(|_| Error::bad("invalid cluster invite payload"))?;
-    let secret_vec = BASE64_URL_SAFE_NO_PAD
-        .decode(&payload.cluster_secret)
-        .map_err(|_| Error::bad("invalid cluster secret in invite"))?;
-    let secret: [u8; 32] = secret_vec
-        .try_into()
-        .map_err(|_| Error::bad("invalid cluster secret length"))?;
-    payload
-        .node
-        .node_id
-        .parse::<EndpointId>()
-        .map_err(|_| Error::bad("invalid node_id in invite"))?;
-    payload.node.domain = validate_node_domain(&payload.node.domain)?;
-    validate_peer_fields(&payload.node)?;
-    payload.node.addrs = sanitize_addrs(&payload.node.addrs);
-    if payload.node.addrs.is_empty() && payload.node.domain.is_empty() {
-        return Err(Error::bad("cluster invite contains no valid endpoint address"));
-    }
-    Ok((secret, payload.node))
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
@@ -619,7 +632,12 @@ fn unique_scoped_name(base: &str, node_name: &str, taken: &HashSet<String>) -> S
     }
 }
 
-pub fn collect_occupied_names(conn: &Connection, exclude_node_id: &str) -> Result<OccupiedNames> {
+pub fn collect_occupied_names(
+    conn: &Connection,
+    exclude_node_id: &str,
+    include_catalog: bool,
+    include_secrets: bool,
+) -> Result<OccupiedNames> {
     let local = load_local_node(conn)?;
     let mut nodes = vec![local.name];
     {
@@ -630,7 +648,7 @@ pub fn collect_occupied_names(conn: &Connection, exclude_node_id: &str) -> Resul
         }
     }
     let mut providers = Vec::new();
-    {
+    if include_catalog {
         let mut stmt = conn.prepare_cached(
             "SELECT id, name FROM llm_providers WHERE archived_at IS NULL ORDER BY id",
         )?;
@@ -645,7 +663,7 @@ pub fn collect_occupied_names(conn: &Connection, exclude_node_id: &str) -> Resul
         }
     }
     let mut mcp_servers = Vec::new();
-    {
+    if include_secrets {
         let mut stmt = conn.prepare_cached(
             "SELECT id, name FROM mcp_servers WHERE shared = 1 AND deleted = 0 ORDER BY id",
         )?;
@@ -801,65 +819,176 @@ fn resolve_join_collisions(
     Ok(renamed)
 }
 
-pub fn apply_join(
+fn clear_cluster_state_tables(conn: &Connection) -> Result<()> {
+    conn.execute("DELETE FROM local_admin_vault", [])?;
+    conn.execute("DELETE FROM gov_events", [])?;
+    conn.execute("DELETE FROM gov_admins", [])?;
+    conn.execute("DELETE FROM gov_nodes", [])?;
+    conn.execute("DELETE FROM gov_consumed_tickets", [])?;
+    conn.execute("DELETE FROM cluster_peers", [])?;
+    conn.execute("DELETE FROM peer_catalog_cursors", [])?;
+    conn.execute("DELETE FROM peer_gov_cursors", [])?;
+    crate::mcp::oauth::clear_all_pending_refreshes(conn)?;
+    Ok(())
+}
+
+pub fn apply_init_cluster(
     tx: &mut DbTx<'_>,
-    new_secret: [u8; 32],
-    peer: PeerInfo,
-    occupied: &OccupiedNames,
+    cluster_id: String,
+    root_pubkey: TaggedPubKey,
+    admin_vault: LocalAdminVaultRecord,
+    genesis_events: &[SignedGovEvent],
+) -> Result<(i64, LocalNode)> {
+    let local = load_local_node(tx.conn)?;
+    if local.is_clustered() {
+        return Err(Error::conflict(
+            "node already belongs to a cluster; leave the current cluster first",
+        ));
+    }
+    let next_gen = local.membership_gen + 1;
+    clear_cluster_state_tables(tx.conn)?;
+    tx.conn.execute(
+        "UPDATE local_node
+         SET cluster_id=?1, root_pubkey_alg=?2, root_pubkey=?3,
+             membership_gen=?4, gov_rev=0, effective_read_mask=0
+         WHERE id=1",
+        params![
+            cluster_id,
+            root_pubkey.alg as i64,
+            root_pubkey.bytes,
+            next_gen,
+        ],
+    )?;
+    tx.conn.execute(
+        "INSERT INTO local_admin_vault(
+            admin_key_id, cluster_id, alg, public_key, vault_envelope, next_admin_seq, created_at
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            admin_vault.admin_key_id,
+            admin_vault.cluster_id,
+            admin_vault.public_key.alg as i64,
+            admin_vault.public_key.bytes,
+            admin_vault.vault_envelope,
+            admin_vault.next_admin_seq as i64,
+            admin_vault.created_at,
+        ],
+    )?;
+    gov::verify_and_insert_gov_events(tx, &cluster_id, &root_pubkey, genesis_events)?;
+    let self_gov = gov::load_gov_node(tx.conn, &local.node_id)?
+        .filter(|n| n.is_active())
+        .ok_or_else(|| Error::internal("genesis governance failed to admit local node"))?;
+    tx.conn.execute(
+        "UPDATE local_node SET effective_read_mask=?1 WHERE id=1",
+        [self_gov.acl.data.read_mask()],
+    )?;
+    tx.stage_gov();
+    tx.stage_peers_changed();
+    let updated = load_local_node(tx.conn)?;
+    Ok((next_gen, updated))
+}
+
+pub fn apply_join_cluster(
+    tx: &mut DbTx<'_>,
+    cluster_id: String,
+    root_pubkey: TaggedPubKey,
+    issuer_peer: PeerInfo,
+    gov_events: &[SignedGovEvent],
+    occupied: Option<&OccupiedNames>,
     force: bool,
-) -> Result<(bool, i64, [u8; 32], JoinOutcome)> {
+) -> Result<(bool, i64, JoinOutcome)> {
     let mut local = load_local_node(tx.conn)?;
-    let secret_changed = local.cluster_secret != new_secret;
-    let (next_gen, renamed) = if secret_changed {
-        let has_peers: bool = tx.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM cluster_peers)",
-            [],
-            |r| r.get(0),
-        )?;
-        if has_peers && !force {
+    let cluster_changed = local.cluster_id != cluster_id
+        || local.root_pubkey.as_ref() != Some(&root_pubkey);
+    let next_gen = if cluster_changed {
+        if local.is_clustered() && !force {
             return Err(Error::conflict(
                 "node already belongs to another cluster; pass force=true to switch clusters",
             ));
         }
         let next_gen = local.membership_gen + 1;
+        clear_cluster_state_tables(tx.conn)?;
         tx.conn.execute(
-            "UPDATE local_node SET cluster_secret=?1, membership_gen=?2 WHERE id=1",
-            params![new_secret.as_slice(), next_gen],
+            "UPDATE local_node
+             SET cluster_id=?1, root_pubkey_alg=?2, root_pubkey=?3,
+                 membership_gen=?4, gov_rev=0, effective_read_mask=0
+             WHERE id=1",
+            params![
+                cluster_id,
+                root_pubkey.alg as i64,
+                root_pubkey.bytes,
+                next_gen,
+            ],
         )?;
-        tx.conn.execute("DELETE FROM cluster_peers", [])?;
-        tx.conn.execute("DELETE FROM cluster_peer_states", [])?;
-        tx.conn.execute("DELETE FROM peer_catalog_cursors", [])?;
-        crate::mcp::oauth::clear_all_pending_refreshes(tx.conn)?;
-        let renamed = resolve_join_collisions(tx, &mut local, occupied)?;
-        tx.stage_peers_changed();
-        (next_gen, renamed)
+        local.cluster_id = cluster_id.clone();
+        local.root_pubkey = Some(root_pubkey.clone());
+        local.membership_gen = next_gen;
+        next_gen
     } else {
-        (local.membership_gen, JoinRenames::default())
+        local.membership_gen
     };
-    if is_peer_revoked(tx.conn, &peer.node_id)? {
-        admit_peer_state(tx, &peer.node_id)?;
-    }
+
+    gov::verify_and_insert_gov_events(tx, &cluster_id, &root_pubkey, gov_events)?;
+    let self_gov = gov::load_gov_node(tx.conn, &local.node_id)?
+        .filter(|n| n.is_active())
+        .ok_or_else(|| {
+            Error::forbidden("governance log does not admit this node as an active cluster member")
+        })?;
+
+    let renamed = if cluster_changed {
+        if let Some(occ) = occupied {
+            let scoped = OccupiedNames {
+                nodes: occ.nodes.clone(),
+                providers: if self_gov.acl.data.catalog_read {
+                    occ.providers.clone()
+                } else {
+                    Vec::new()
+                },
+                mcp_servers: if self_gov.acl.data.secrets_read {
+                    occ.mcp_servers.clone()
+                } else {
+                    Vec::new()
+                },
+            };
+            resolve_join_collisions(tx, &mut local, &scoped)?
+        } else {
+            JoinRenames::default()
+        }
+    } else {
+        JoinRenames::default()
+    };
+
     let now = chrono::Utc::now().timestamp_millis();
-    upsert_peer(tx, &local.node_id, &peer, now, true)?;
-    Ok((secret_changed, next_gen, new_secret, JoinOutcome { peer, renamed }))
+    upsert_peer(tx, &local.node_id, &issuer_peer, now, true)?;
+    tx.stage_gov();
+    tx.stage_peers_changed();
+    Ok((
+        cluster_changed,
+        next_gen,
+        JoinOutcome {
+            cluster_id,
+            peer: issuer_peer,
+            preset: self_gov.preset,
+            acl: self_gov.acl,
+            expires_at: self_gov.expires_at,
+            renamed,
+        },
+    ))
 }
 
-pub fn apply_leave(tx: &mut DbTx<'_>) -> Result<(i64, [u8; 32], LocalNode)> {
+pub fn apply_leave(tx: &mut DbTx<'_>) -> Result<(i64, LocalNode)> {
     let local = load_local_node(tx.conn)?;
-    let mut new_secret = [0u8; 32];
-    getrandom::fill(&mut new_secret).map_err(|_| Error::internal("entropy unavailable"))?;
     let next_gen = local.membership_gen + 1;
     tx.conn.execute(
-        "UPDATE local_node SET cluster_secret=?1, membership_gen=?2 WHERE id=1",
-        params![new_secret.as_slice(), next_gen],
+        "UPDATE local_node
+         SET cluster_id='', root_pubkey_alg=0, root_pubkey=X'',
+             membership_gen=?1, gov_rev=0, effective_read_mask=0
+         WHERE id=1",
+        params![next_gen],
     )?;
-    tx.conn.execute("DELETE FROM cluster_peers", [])?;
-    tx.conn.execute("DELETE FROM cluster_peer_states", [])?;
-    tx.conn.execute("DELETE FROM peer_catalog_cursors", [])?;
-    crate::mcp::oauth::clear_all_pending_refreshes(tx.conn)?;
+    clear_cluster_state_tables(tx.conn)?;
     tx.stage_peers_changed();
     let updated = load_local_node(tx.conn)?;
-    Ok((next_gen, new_secret, updated))
+    Ok((next_gen, updated))
 }
 
 pub fn assert_membership_gen(conn: &Connection, expected_gen: i64) -> Result<()> {
@@ -925,10 +1054,10 @@ pub fn upsert_peer_with_live(
     observed_direct: Option<SocketAddr>,
 ) -> Result<bool> {
     let conn = tx.conn;
-    if peer.node_id == self_node_id || peer.node_id.parse::<EndpointId>().is_err() {
+    if peer.node_id == self_node_id || !is_valid_node_id(&peer.node_id) {
         return Ok(false);
     }
-    if is_peer_revoked(conn, &peer.node_id)? {
+    if !is_peer_active_in_gov(conn, &peer.node_id)? {
         return Ok(false);
     }
     if validate_peer_fields(peer).is_err() {
@@ -1073,6 +1202,7 @@ fn peer_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PeerInfo> {
     let addrs: Vec<String> = serde_json::from_str(&addrs_raw).unwrap_or_default();
     Ok(PeerInfo {
         node_id: r.get(0)?,
+        iroh_endpoint_id: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
         name: r.get(1)?,
         description: r.get(2)?,
         domain: r.get(3)?,
@@ -1088,8 +1218,11 @@ fn peer_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PeerInfo> {
 pub fn get_peer(conn: &Connection, node_id: &str) -> Result<Option<PeerInfo>> {
     Ok(conn
         .prepare_cached(
-            "SELECT node_id,name,description,domain,os,arch,meta_seq,addrs_json,addrs_ts,last_seen_at
-             FROM cluster_peers WHERE node_id=?1",
+            "SELECT p.node_id, p.name, p.description, p.domain, p.os, p.arch, p.meta_seq,
+                    p.addrs_json, p.addrs_ts, p.last_seen_at, g.iroh_endpoint_id
+             FROM cluster_peers p
+             LEFT JOIN gov_nodes g ON g.node_id = p.node_id
+             WHERE p.node_id=?1",
         )?
         .query_row([node_id], peer_from_row)
         .optional()?)
@@ -1104,8 +1237,11 @@ pub fn count_peers(conn: &Connection) -> Result<usize> {
 
 pub fn list_peers(conn: &Connection) -> Result<Vec<PeerInfo>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT node_id,name,description,domain,os,arch,meta_seq,addrs_json,addrs_ts,last_seen_at
-         FROM cluster_peers ORDER BY name, node_id",
+        "SELECT p.node_id, p.name, p.description, p.domain, p.os, p.arch, p.meta_seq,
+                p.addrs_json, p.addrs_ts, p.last_seen_at, g.iroh_endpoint_id
+         FROM cluster_peers p
+         LEFT JOIN gov_nodes g ON g.node_id = p.node_id
+         ORDER BY p.name, p.node_id",
     )?;
     let rows = stmt
         .query_map([], peer_from_row)?
@@ -1167,7 +1303,15 @@ pub fn list_cluster_nodes(
     net: &crate::cluster::net::ClusterNet,
 ) -> Result<Vec<serde_json::Value>> {
     let local = load_local_node(conn)?;
+    let ceiling = net.local_cap_ceiling();
+    let self_acl = gov::self_effective_acl(conn, ceiling)?;
+    let self_preset = gov::load_gov_node(conn, &local.node_id)?
+        .map_or(AclPreset::Admin, |n| n.preset);
     let peers = list_peers(conn)?;
+    let gov_map: HashMap<String, gov::GovNodeRecord> = gov::list_gov_nodes(conn)?
+        .into_iter()
+        .map(|g| (g.node_id.clone(), g))
+        .collect();
     let mut nodes = Vec::with_capacity(1 + peers.len());
     nodes.push((
         local.name.clone(),
@@ -1179,10 +1323,33 @@ pub fn list_cluster_nodes(
             "os": current_os(),
             "arch": current_arch(),
             "online": true,
+            "role": self_preset.as_str(),
+            "exec_run": self_acl.exec.run,
+            "capabilities": {
+                "fs": true,
+                "http": true,
+                "proc": true,
+                "mcp": true,
+                "mygo_api": true,
+            },
         }),
     ));
+    let no_ceiling = LocalCapCeiling::default();
     for peer in peers {
+        let Some(g) = gov_map.get(&peer.node_id) else {
+            continue;
+        };
+        if !g.is_active() {
+            continue;
+        }
         let online = net.is_peer_online(&peer.node_id);
+        let caps = gov::effective_remote_capabilities(
+            &self_acl,
+            &g.acl,
+            &local.node_id,
+            &peer.node_id,
+            &no_ceiling,
+        );
         nodes.push((
             peer.name.clone(),
             peer.node_id.clone(),
@@ -1193,6 +1360,9 @@ pub fn list_cluster_nodes(
                 "os": peer.os,
                 "arch": peer.arch,
                 "online": online,
+                "role": g.preset.as_str(),
+                "exec_run": g.acl.exec.run,
+                "capabilities": caps,
             }),
         ));
     }
@@ -1231,29 +1401,11 @@ pub fn sample_peers_for_pex(mut peers: Vec<PeerInfo>, limit: usize) -> Vec<PeerI
     peers
 }
 
-pub fn is_peer_revoked(conn: &Connection, node_id: &str) -> Result<bool> {
-    let row: Option<(String, String)> = conn
-        .prepare_cached("SELECT revoked_ts, admitted_ts FROM cluster_peer_states WHERE node_id=?1")?
-        .query_row([node_id], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?;
-    Ok(row.is_some_and(|(revoked_ts, admitted_ts)| {
-        !revoked_ts.is_empty() && revoked_ts.as_str() > admitted_ts.as_str()
-    }))
-}
-
-pub fn admit_peer_state(tx: &mut DbTx<'_>, node_id: &str) -> Result<()> {
-    let ts = tx.tick_hlc()?;
-    let rev = crate::cluster::ledger::next_catalog_rev(tx.conn)?;
-    tx.conn.prepare_cached(
-        "INSERT INTO cluster_peer_states(node_id, revoked_ts, admitted_ts, sync_rev)
-         VALUES(?1, '', ?2, ?3)
-         ON CONFLICT(node_id) DO UPDATE SET
-           admitted_ts = CASE WHEN excluded.admitted_ts > admitted_ts THEN excluded.admitted_ts ELSE admitted_ts END,
-           sync_rev = excluded.sync_rev",
-    )?
-    .execute(params![node_id, ts, rev])?;
-    tx.stage_catalog();
-    Ok(())
+pub fn is_peer_active_in_gov(conn: &Connection, node_id: &str) -> Result<bool> {
+    let Some(g) = gov::load_gov_node(conn, node_id)? else {
+        return Ok(false);
+    };
+    Ok(g.is_active())
 }
 
 pub fn purge_peer_local_records(tx: &mut DbTx<'_>, node_id: &str) -> Result<bool> {
@@ -1264,31 +1416,13 @@ pub fn purge_peer_local_records(tx: &mut DbTx<'_>, node_id: &str) -> Result<bool
         "DELETE FROM peer_catalog_cursors WHERE peer_node_id=?",
         [node_id],
     )?;
+    tx.conn.execute(
+        "DELETE FROM peer_gov_cursors WHERE peer_node_id=?",
+        [node_id],
+    )?;
     crate::mcp::oauth::clear_pending_refreshes_for_coordinator(tx.conn, node_id)?;
     if changed > 0 {
         tx.stage_peers_changed();
     }
     Ok(changed > 0)
-}
-
-pub fn delete_peer(tx: &mut DbTx<'_>, node_id: &str) -> Result<bool> {
-    let local = load_local_node(tx.conn)?;
-    if node_id == local.node_id {
-        return Err(Error::bad("cannot remove the local node from the cluster"));
-    }
-    let removed = purge_peer_local_records(tx, node_id)?;
-    if removed {
-        let ts = tx.tick_hlc()?;
-        let rev = crate::cluster::ledger::next_catalog_rev(tx.conn)?;
-        tx.conn.prepare_cached(
-            "INSERT INTO cluster_peer_states(node_id, revoked_ts, admitted_ts, sync_rev)
-             VALUES(?1, ?2, '', ?3)
-             ON CONFLICT(node_id) DO UPDATE SET
-               revoked_ts = CASE WHEN excluded.revoked_ts > revoked_ts THEN excluded.revoked_ts ELSE revoked_ts END,
-               sync_rev = excluded.sync_rev",
-        )?
-        .execute(params![node_id, ts, rev])?;
-        tx.stage_catalog();
-    }
-    Ok(removed)
 }

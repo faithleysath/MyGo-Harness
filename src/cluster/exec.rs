@@ -8,10 +8,7 @@ use std::{
 };
 
 use axum::body::Bytes;
-use iroh::{
-    EndpointId,
-    endpoint::{Connection, RecvStream, SendStream},
-};
+use iroh::endpoint::{Connection, RecvStream, SendStream};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
@@ -846,28 +843,79 @@ impl ExecPlane {
         self.publish_presence_changes(changed);
     }
 
+    async fn online_exec_run_peers(&self) -> Vec<String> {
+        let online = self.net.online_peer_ids();
+        if online.is_empty() {
+            return online;
+        }
+        let ceiling = self.net.local_cap_ceiling().clone();
+        self.db
+            .call(move |s| {
+                let self_acl = crate::cluster::gov::self_effective_acl(&s.conn, &ceiling)?;
+                if !self_acl.exec.run && !self_acl.exec.control {
+                    return Ok(Vec::new());
+                }
+                let mut out = Vec::new();
+                for pid in online {
+                    if let Some(g) = crate::cluster::gov::load_gov_node(&s.conn, &pid)?
+                        && g.is_active()
+                        && g.acl.exec.run
+                    {
+                        out.push(pid);
+                    }
+                }
+                Ok(out)
+            })
+            .await
+            .unwrap_or_default()
+    }
+
     async fn push_presence_round(
         &self,
         targets: Vec<(String, bool)>,
         timeout: Duration,
     ) -> Vec<(String, bool)> {
-        let snapshot = self.presence.local_snapshot();
-        let seq = snapshot.seq;
-        let mut req = ExecReq::PresenceSync {
-            presence: snapshot,
-            want_reply: false,
-        };
-        let mut frames = [None, None];
-        for reply in [false, true] {
-            if targets.iter().any(|(_, wanted)| *wanted == reply) {
-                if let ExecReq::PresenceSync { want_reply, .. } = &mut req {
-                    *want_reply = reply;
+        let full_snapshot = self.presence.local_snapshot();
+        let seq = full_snapshot.seq;
+        let mut minimal_snapshot = full_snapshot.clone();
+        minimal_snapshot.sessions.clear();
+        let target_ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
+        let can_see_sessions: HashSet<String> = self
+            .db
+            .call(move |s| {
+                let mut set = HashSet::new();
+                for pid in target_ids {
+                    if let Some(g) = crate::cluster::gov::load_gov_node(&s.conn, &pid)?
+                        && g.is_active()
+                        && (g.acl.data.sessions_read || g.acl.exec.control)
+                    {
+                        set.insert(pid);
+                    }
                 }
-                frames[usize::from(reply)] = serde_json::to_vec(&req).ok().map(Bytes::from);
-            }
+                Ok(set)
+            })
+            .await
+            .unwrap_or_default();
+        let mut full_frames = [None, None];
+        let mut min_frames = [None, None];
+        for reply in [false, true] {
+            let full_req = ExecReq::PresenceSync {
+                presence: full_snapshot.clone(),
+                want_reply: reply,
+            };
+            full_frames[usize::from(reply)] = serde_json::to_vec(&full_req).ok().map(Bytes::from);
+            let min_req = ExecReq::PresenceSync {
+                presence: minimal_snapshot.clone(),
+                want_reply: reply,
+            };
+            min_frames[usize::from(reply)] = serde_json::to_vec(&min_req).ok().map(Bytes::from);
         }
         futures_util::future::join_all(targets.into_iter().map(|(peer, reply)| {
-            let bytes = frames[usize::from(reply)].clone();
+            let bytes = if can_see_sessions.contains(&peer) {
+                full_frames[usize::from(reply)].clone()
+            } else {
+                min_frames[usize::from(reply)].clone()
+            };
             async move {
                 let ok = match bytes {
                     Some(bytes) => self.push_presence(&peer, bytes, seq, timeout).await,
@@ -887,11 +935,23 @@ impl ExecPlane {
         timeout: Duration,
     ) -> bool {
         match self.exec_rpc_encoded(peer_id, bytes, timeout).await {
-            Ok(ExecResp::Presence { presence }) => {
+            Ok(ExecResp::Presence { mut presence }) => {
                 if self.net.is_peer_online(peer_id) {
                     let mut acked = self.acked_seq.lock().unwrap();
                     let cur = acked.entry(peer_id.to_owned()).or_insert(0);
                     *cur = (*cur).max(sent_seq);
+                }
+                let pid_check = peer_id.to_owned();
+                let peer_can_run = self
+                    .db
+                    .call(move |s| {
+                        Ok(crate::cluster::gov::load_gov_node(&s.conn, &pid_check)?
+                            .is_some_and(|g| g.is_active() && g.acl.exec.run))
+                    })
+                    .await
+                    .unwrap_or(false);
+                if !peer_can_run {
+                    presence.sessions.clear();
                 }
                 let changed = self.presence.apply_remote_presence(peer_id, presence);
                 self.publish_presence_changes(changed);
@@ -1186,7 +1246,7 @@ impl ExecPlane {
         if let Some((owner, _)) = self.presence.remote_owner(sid) {
             return Ok(Some(owner));
         }
-        let online = self.net.online_peer_ids();
+        let online = self.online_exec_run_peers().await;
         if online.is_empty() {
             return Ok(None);
         }
@@ -1499,7 +1559,7 @@ impl ExecPlane {
 
         for attempt in 0..max_attempts {
             let known_pre = self.presence.known_peer_count();
-            let online = self.net.online_peer_ids();
+            let online = self.online_exec_run_peers().await;
 
             if online.is_empty() {
                 self.validate_pre_probe_preconditions(sid, purpose, true)
@@ -1507,7 +1567,7 @@ impl ExecPlane {
                 if known_pre > 0 && require_model_caps {
                     self.sync.ensure_session_attachments(sid).await?;
                 }
-                if self.net.online_peer_ids().is_empty() {
+                if self.online_exec_run_peers().await.is_empty() {
                     return Ok(ConnectedGate {
                         online_peers: Vec::new(),
                         claim_guard: None,
@@ -1559,7 +1619,7 @@ impl ExecPlane {
                     }
                 };
 
-            let online = self.net.online_peer_ids();
+            let online = self.online_exec_run_peers().await;
             if online.is_empty() {
                 claim_guard.release_now().await;
                 return Ok(ConnectedGate {
@@ -2352,20 +2412,68 @@ impl ExecServer {
             Ok(Err(ReadExecErr::Transport(_))) | Err(_) => return,
         };
 
+        let caller_id = from_peer.clone();
+        let ceiling = self.app.cluster.net.local_cap_ceiling().clone();
+        let auth_info = self
+            .app
+            .db
+            .call(move |s| {
+                let peer_gov = crate::cluster::gov::load_gov_node(&s.conn, &caller_id)?
+                    .filter(crate::cluster::gov::GovNodeRecord::is_active)
+                    .ok_or_else(|| Error::forbidden("peer is not active in governance"))?;
+                let self_acl = crate::cluster::gov::self_effective_acl(&s.conn, &ceiling)?;
+                Ok((peer_gov.acl, self_acl))
+            })
+            .await;
+        let (peer_acl, self_acl) = match auth_info {
+            Ok(pair) => pair,
+            Err(err) => {
+                Self::send_reply(&mut send, &Self::to_wire_err(err)).await;
+                return;
+            }
+        };
+
+        async fn deny(mut s: SendStream, msg: &str) {
+            ExecServer::send_reply(
+                &mut s,
+                &ExecResp::Error {
+                    status: 403,
+                    message: msg.to_owned(),
+                },
+            )
+            .await;
+        }
+
         match req {
             ExecReq::PresenceSync {
-                presence,
+                mut presence,
                 want_reply,
             } => {
+                if !peer_acl.exec.run {
+                    presence.sessions.clear();
+                }
                 self.app.exec.apply_remote_presence(&from_peer, presence);
                 if want_reply {
-                    let presence = self.app.exec.presence().local_snapshot();
-                    Self::send_reply(&mut send, &ExecResp::Presence { presence }).await;
+                    let mut reply_presence = self.app.exec.presence().local_snapshot();
+                    if !peer_acl.data.sessions_read && !peer_acl.exec.control {
+                        reply_presence.sessions.clear();
+                    }
+                    Self::send_reply(
+                        &mut send,
+                        &ExecResp::Presence {
+                            presence: reply_presence,
+                        },
+                    )
+                    .await;
                 } else {
                     Self::send_reply(&mut send, &ExecResp::Ack).await;
                 }
             }
             ExecReq::CheckOccupancy { session_id, claim } => {
+                if !peer_acl.exec.run && !peer_acl.exec.control {
+                    deny(send, "peer lacks exec permission").await;
+                    return;
+                }
                 let resp = self
                     .handle_check_occupancy(&from_peer, session_id, claim)
                     .await;
@@ -2376,6 +2484,10 @@ impl ExecServer {
                 holder_node_id,
                 claim_id,
             } => {
+                if !peer_acl.exec.run && !peer_acl.exec.control {
+                    deny(send, "peer lacks exec permission").await;
+                    return;
+                }
                 self.app
                     .exec
                     .presence()
@@ -2383,6 +2495,14 @@ impl ExecServer {
                 Self::send_reply(&mut send, &ExecResp::Ack).await;
             }
             ExecReq::StartRun { session_id } => {
+                if !peer_acl.exec.control {
+                    deny(send, "peer lacks exec.control permission").await;
+                    return;
+                }
+                if !self_acl.exec.run {
+                    deny(send, "target node lacks exec.run permission").await;
+                    return;
+                }
                 let resp = match self.app.exec.start_run_local(&self.app, session_id).await {
                     Ok(session) => ExecResp::Session {
                         session: json!(session),
@@ -2392,6 +2512,10 @@ impl ExecServer {
                 Self::send_reply(&mut send, &resp).await;
             }
             ExecReq::PauseRun { session_id, hard } => {
+                if !peer_acl.exec.control {
+                    deny(send, "peer lacks exec.control permission").await;
+                    return;
+                }
                 let resp = match self.handle_pause_local(session_id, hard).await {
                     Ok(session) => ExecResp::Session {
                         session: json!(session),
@@ -2406,6 +2530,10 @@ impl ExecServer {
                 idempotency_key,
                 attachments,
             } => {
+                if !peer_acl.exec.control {
+                    deny(send, "peer lacks exec.control permission").await;
+                    return;
+                }
                 let resp = match self
                     .handle_enqueue_local(session_id, content, idempotency_key, attachments)
                     .await
@@ -2419,6 +2547,10 @@ impl ExecServer {
                 session_id,
                 message_id,
             } => {
+                if !peer_acl.exec.control {
+                    deny(send, "peer lacks exec.control permission").await;
+                    return;
+                }
                 let resp = match self.handle_withdraw_local(session_id, message_id).await {
                     Ok(()) => ExecResp::Ack,
                     Err(e) => Self::to_wire_err(e),
@@ -2426,6 +2558,10 @@ impl ExecServer {
                 Self::send_reply(&mut send, &resp).await;
             }
             ExecReq::PatchSession { session_id, fields } => {
+                if !peer_acl.exec.control {
+                    deny(send, "peer lacks exec.control permission").await;
+                    return;
+                }
                 let resp = match self.handle_patch_local(session_id, fields).await {
                     Ok(session) => ExecResp::Session {
                         session: json!(session),
@@ -2438,6 +2574,10 @@ impl ExecServer {
                 session_id,
                 include_output,
             } => {
+                if !peer_acl.exec.control && !peer_acl.data.sessions_read {
+                    deny(send, "peer lacks session read/control permission").await;
+                    return;
+                }
                 let resp = match self
                     .app
                     .db
@@ -2460,6 +2600,10 @@ impl ExecServer {
                 session_id,
                 task_id,
             } => {
+                if !peer_acl.exec.control && !peer_acl.data.sessions_read {
+                    deny(send, "peer lacks session read/control permission").await;
+                    return;
+                }
                 let resp = match ItemId::from_task_id(&task_id).map_err(Error::bad) {
                     Err(e) => Self::to_wire_err(e),
                     Ok(id) => match self
@@ -2486,6 +2630,10 @@ impl ExecServer {
                 session_id,
                 task_id,
             } => {
+                if !peer_acl.exec.control {
+                    deny(send, "peer lacks exec.control permission").await;
+                    return;
+                }
                 let resp = match ItemId::from_task_id(&task_id).map_err(Error::bad) {
                     Err(e) => Self::to_wire_err(e),
                     Ok(id) => match self
@@ -2509,6 +2657,10 @@ impl ExecServer {
                 Self::send_reply(&mut send, &resp).await;
             }
             ExecReq::SubscribeSessionEvents { session_id } => {
+                if !peer_acl.data.sessions_read && !peer_acl.exec.control {
+                    deny(send, "peer lacks sessions_read permission").await;
+                    return;
+                }
                 let Ok(_sse_permit) = self.sse_sem.try_acquire() else {
                     Self::send_reply(
                         &mut send,
@@ -2539,6 +2691,10 @@ impl ExecServer {
                     .await;
             }
             ExecReq::OAuthCallback { server_id, url } => {
+                if !peer_acl.data.secrets_write || !self_acl.data.secrets_write {
+                    deny(send, "peer lacks secrets_write permission").await;
+                    return;
+                }
                 let resp = match crate::mcp::oauth::complete_local(&self.app.db, server_id, &url)
                     .await
                 {
@@ -2557,7 +2713,7 @@ impl ExecServer {
         claim: Option<RunClaim>,
     ) -> ExecResp {
         if let Some(ref c) = claim
-            && c.node_id.parse::<EndpointId>().is_err()
+            && !crate::cluster::crypto::is_valid_node_id(&c.node_id)
         {
             return ExecResp::Error {
                 status: 400,

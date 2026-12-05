@@ -135,8 +135,68 @@ export interface PeerSyncView {
   catalog_rev_cursor: number | null;
 }
 
+export type AclPreset = "admin" | "member" | "worker" | "observer" | "custom";
+
+export interface DataScopes {
+  catalog_read: boolean;
+  catalog_write: boolean;
+  secrets_read: boolean;
+  secrets_write: boolean;
+  sessions_read: boolean;
+  sessions_write: boolean;
+}
+
+export interface ExecScopes {
+  control: boolean;
+  run: boolean;
+}
+
+export interface CapPrimitives {
+  fs: boolean;
+  http: boolean;
+  proc: boolean;
+  mcp: boolean;
+  mygo_api: boolean;
+}
+
+export type NodeSelector =
+  | { mode: "none" }
+  | { mode: "any" }
+  | { mode: "nodes"; nodes: string[] };
+
+export interface CapScopes {
+  invoke_targets: NodeSelector;
+  invoke_primitives: CapPrimitives;
+  provide_callers: NodeSelector;
+  provide_primitives: CapPrimitives;
+}
+
+export interface NodeAcl {
+  data: DataScopes;
+  exec: ExecScopes;
+  cap: CapScopes;
+  allow_relay: boolean;
+}
+
+export interface LocalCapCeiling {
+  worker_mode: boolean;
+  allowed_provide: CapPrimitives;
+}
+
+export interface GovAdminRecord {
+  admin_key_id: string;
+  bound_node_id: string;
+  alg: number;
+  label: string;
+  expires_at: number | null;
+  revoked: boolean;
+  valid_through_seq: number | null;
+  granted_root_seq: number;
+}
+
 export interface SelfNodeStatus {
   node_id: string;
+  iroh_endpoint_id: string;
   name: string;
   description: string;
   domain: string;
@@ -150,12 +210,21 @@ export interface SelfNodeStatus {
   public_addrs: string[];
   local_only: boolean;
   hlc_drift_ms?: number;
+  preset: AclPreset;
+  acl: NodeAcl;
+  expires_at: number | null;
+  revoked: boolean;
+  has_admin_vault: boolean;
+  local_admin_key_id: string | null;
+  is_active_admin: boolean;
+  cap_ceiling: LocalCapCeiling;
   net?: SelfNetReport | null;
   iroh_metrics?: IrohMetricsSnapshot | null;
 }
 
 export interface ClusterPeerView {
   node_id: string;
+  iroh_endpoint_id: string;
   name: string;
   description: string;
   domain: string;
@@ -165,6 +234,12 @@ export interface ClusterPeerView {
   addrs: string[];
   last_seen_at: number;
   online: boolean;
+  preset: AclPreset;
+  acl: NodeAcl;
+  expires_at: number | null;
+  revoked: boolean;
+  expired: boolean;
+  is_admin: boolean;
   net?: PeerNetSummary | null;
   connection?: PeerConnectionInfo | null;
   workload?: PeerWorkload;
@@ -172,8 +247,13 @@ export interface ClusterPeerView {
 }
 
 export interface ClusterStatus {
+  mode: "standalone" | "cluster";
+  cluster_id: string;
+  gov_rev: number;
+  active_ticket_count: number;
   self: SelfNodeStatus;
   peers: ClusterPeerView[];
+  admins: GovAdminRecord[];
 }
 
 export interface ClusterSyncSummary {

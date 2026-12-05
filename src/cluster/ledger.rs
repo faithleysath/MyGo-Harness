@@ -24,6 +24,7 @@ pub const MAX_HLC_WALL_MS: u64 = 1u64 << 60;
 
 #[derive(Default)]
 pub struct StagedSignals {
+    pub gov: bool,
     pub catalog: bool,
     pub sessions: HashSet<SessionId>,
     pub peers_changed: bool,
@@ -32,6 +33,10 @@ pub struct StagedSignals {
 }
 
 impl StagedSignals {
+    pub fn stage_gov(&mut self) {
+        self.gov = true;
+    }
+
     pub fn stage_catalog(&mut self) {
         self.catalog = true;
     }
@@ -45,6 +50,7 @@ impl StagedSignals {
     }
 
     pub fn merge(&mut self, other: Self) {
+        self.gov |= other.gov;
         self.catalog |= other.catalog;
         self.peers_changed |= other.peers_changed;
         self.attachment_presence_changed |= other.attachment_presence_changed;
@@ -57,6 +63,7 @@ impl StagedSignals {
     }
 
     pub fn clear(&mut self) {
+        self.gov = false;
         self.catalog = false;
         self.sessions.clear();
         self.peers_changed = false;
@@ -113,6 +120,11 @@ fn hlc_parts(ts: &str) -> Result<(u64, u32)> {
         return Ok((0, 0));
     }
     parse_hlc(ts).ok_or_else(|| Error::bad("invalid HLC timestamp"))
+}
+
+pub fn hlc_wall_ms(ts: &str) -> Result<u64> {
+    let (wall_ms, _) = hlc_parts(ts)?;
+    Ok(wall_ms)
 }
 
 impl HlcClock {
@@ -474,14 +486,6 @@ pub struct PrunedContextNodeWire {
     pub origin_seq: i64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PeerStateWire {
-    pub node_id: String,
-    pub revoked_ts: String,
-    pub admitted_ts: String,
-    pub sync_rev: i64,
-}
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CatalogDelta {
     pub db_epoch: String,
@@ -491,7 +495,6 @@ pub struct CatalogDelta {
     pub models: Vec<ModelWire>,
     pub mcp_servers: Vec<McpServerWire>,
     pub sessions: Vec<SessionWire>,
-    pub peer_states: Vec<PeerStateWire>,
     pub calls: Vec<LlmCallWire>,
     pub calls_vector: BTreeMap<String, i64>,
 }
@@ -1834,9 +1837,10 @@ fn provider_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderWir
     })
 }
 
-pub fn merge_provider_wire(
+pub fn merge_provider_wire_with_secret_policy(
     tx: &mut DbTx<'_>,
     w: &ProviderWire,
+    allow_endpoint_secrets: bool,
 ) -> Result<(bool, Option<ProviderId>)> {
     id::observe_id(w.id);
     for ts in [&w.name_ts, &w.endpoint_ts, &w.protocol_ts, &w.archived_ts] {
@@ -1848,18 +1852,24 @@ pub fn merge_provider_wire(
         .prepare_cached(provider_wire_sql!(" FROM llm_providers WHERE id=?1"))?
         .query_row([w.id], provider_wire_from_row)
         .optional()?;
+    let mut sanitized_new = w.clone();
+    if !allow_endpoint_secrets {
+        sanitized_new.api_key = None;
+    }
     let merged = match local.as_mut() {
-        None => w,
+        None => &sanitized_new,
         Some(p) => {
             let mut changed = lww_take(&mut p.name, &mut p.name_ts, w.name.clone(), &w.name_ts);
-            changed |= lww_take_pair(
-                &mut p.base_url,
-                &mut p.api_key,
-                &mut p.endpoint_ts,
-                w.base_url.clone(),
-                w.api_key.clone(),
-                &w.endpoint_ts,
-            );
+            if allow_endpoint_secrets {
+                changed |= lww_take_pair(
+                    &mut p.base_url,
+                    &mut p.api_key,
+                    &mut p.endpoint_ts,
+                    w.base_url.clone(),
+                    w.api_key.clone(),
+                    &w.endpoint_ts,
+                );
+            }
             changed |= lww_take(
                 &mut p.protocol,
                 &mut p.protocol_ts,
@@ -3018,136 +3028,109 @@ fn merge_llm_call_row(conn: &Connection, w: &LlmCallWire) -> Result<bool> {
     Ok(changed)
 }
 
-fn merge_peer_state_wire(tx: &mut DbTx<'_>, wire: &PeerStateWire) -> Result<(bool, bool)> {
-    if wire.node_id.parse::<iroh::EndpointId>().is_err() {
-        return Err(Error::bad("invalid peer_state node_id"));
-    }
-    tx.observe_hlc(&wire.revoked_ts)?;
-    tx.observe_hlc(&wire.admitted_ts)?;
-    let existing: Option<(String, String)> = tx
-        .prepare_cached("SELECT revoked_ts, admitted_ts FROM cluster_peer_states WHERE node_id=?1")?
-        .query_row([&wire.node_id], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?;
-    let (cur_revoked, cur_admitted) = existing.clone().unwrap_or_default();
-    let next_revoked = if wire.revoked_ts > cur_revoked {
-        wire.revoked_ts.clone()
-    } else {
-        cur_revoked
-    };
-    let next_admitted = if wire.admitted_ts > cur_admitted {
-        wire.admitted_ts.clone()
-    } else {
-        cur_admitted
-    };
-    let now_revoked = !next_revoked.is_empty() && next_revoked.as_str() > next_admitted.as_str();
-    let changed = match existing {
-        None => !next_revoked.is_empty() || !next_admitted.is_empty(),
-        Some((r, a)) => next_revoked != r || next_admitted != a,
-    };
-    if changed {
-        let rev = next_catalog_rev(tx)?;
-        tx.prepare_cached(
-            "INSERT INTO cluster_peer_states(node_id, revoked_ts, admitted_ts, sync_rev)
-             VALUES(?1, ?2, ?3, ?4)
-             ON CONFLICT(node_id) DO UPDATE SET
-               revoked_ts=excluded.revoked_ts,
-               admitted_ts=excluded.admitted_ts,
-               sync_rev=excluded.sync_rev",
-        )?
-        .execute(params![&wire.node_id, &next_revoked, &next_admitted, rev])?;
-    }
-    let mut disconnected = false;
-    if now_revoked && wire.node_id != tx.node_id {
-        let purged = crate::cluster::identity::purge_peer_local_records(tx, &wire.node_id)?;
-        if changed || purged {
-            disconnected = true;
-        }
-    }
-    Ok((changed, disconnected))
-}
-
-pub fn apply_catalog_delta(tx: &mut DbTx<'_>, delta: &CatalogDelta) -> Result<CatalogMergeOutcome> {
+pub fn apply_catalog_delta(
+    tx: &mut DbTx<'_>,
+    delta: &CatalogDelta,
+    sender_scopes: &crate::cluster::gov::DataScopes,
+) -> Result<CatalogMergeOutcome> {
     tx.savepoint("merge_catalog_delta", |tx| {
         let mut out = CatalogMergeOutcome::default();
-        for p in &delta.providers {
-            let (changed, _) = merge_provider_wire(tx, p)?;
-            if changed {
-                out.changed = true;
-                out.catalog_changed = true;
-            }
-        }
-        for m in &delta.models {
-            let (changed, _) = merge_model_wire(tx, m)?;
-            if changed {
-                out.changed = true;
-                out.catalog_changed = true;
-            }
-        }
-        for s in &delta.mcp_servers {
-            let (changed, ch) = merge_mcp_server_wire(tx, s)?;
-            if changed {
-                out.changed = true;
-            }
-            if let Some(ch) = ch {
-                out.mcp_changes.push(ch);
-            }
-        }
-        for sess in &delta.sessions {
-            if !sess.deleted {
-                mark_hot_session_dirty(tx, sess.id)?;
-                out.touched_sessions.push(sess.id);
-            }
-            match merge_session_wire(tx, sess)? {
-                SessionMergeResult::Unchanged => {}
-                SessionMergeResult::Updated {
-                    deleted,
-                    branch_switched,
-                    context_advanced,
-                    head_rewritten,
-                } => {
+        if sender_scopes.catalog_write || sender_scopes.secrets_write {
+            for p in &delta.providers {
+                let (changed, _) =
+                    merge_provider_wire_with_secret_policy(tx, p, sender_scopes.secrets_write)?;
+                if changed {
                     out.changed = true;
-                    if head_rewritten {
-                        out.notify_catalog = true;
-                    }
-                    if deleted {
-                        out.deleted_sessions.insert(sess.id);
-                    } else {
-                        out.changed_sessions.insert(sess.id);
-                        if branch_switched {
-                            out.switched_sessions.insert(sess.id);
-                        } else if context_advanced {
-                            out.resync_sessions.insert(sess.id);
+                    out.catalog_changed = true;
+                }
+            }
+        }
+        if sender_scopes.catalog_write {
+            for m in &delta.models {
+                let (changed, _) = merge_model_wire(tx, m)?;
+                if changed {
+                    out.changed = true;
+                    out.catalog_changed = true;
+                }
+            }
+        }
+        if sender_scopes.secrets_write {
+            for s in &delta.mcp_servers {
+                let (changed, ch) = merge_mcp_server_wire(tx, s)?;
+                if changed {
+                    out.changed = true;
+                }
+                if let Some(ch) = ch {
+                    out.mcp_changes.push(ch);
+                }
+            }
+        }
+        if sender_scopes.sessions_write {
+            for sess in &delta.sessions {
+                if !sess.deleted {
+                    mark_hot_session_dirty(tx, sess.id)?;
+                    out.touched_sessions.push(sess.id);
+                }
+                match merge_session_wire(tx, sess)? {
+                    SessionMergeResult::Unchanged => {}
+                    SessionMergeResult::Updated {
+                        deleted,
+                        branch_switched,
+                        context_advanced,
+                        head_rewritten,
+                    } => {
+                        out.changed = true;
+                        if head_rewritten {
+                            out.notify_catalog = true;
+                        }
+                        if deleted {
+                            out.deleted_sessions.insert(sess.id);
+                        } else {
+                            out.changed_sessions.insert(sess.id);
+                            if branch_switched {
+                                out.switched_sessions.insert(sess.id);
+                            } else if context_advanced {
+                                out.resync_sessions.insert(sess.id);
+                            }
                         }
                     }
                 }
             }
-        }
-        for ps in &delta.peer_states {
-            let (changed, disconnected) = merge_peer_state_wire(tx, ps)?;
-            if changed {
-                out.changed = true;
-            }
-            if disconnected {
-                out.revoked_peers.push(ps.node_id.clone());
-            }
-        }
-        if let [call] = delta.calls.as_slice()
-            && delta.calls_vector.is_empty()
-        {
-            out.changed |= merge_llm_call_wire(tx, call)?;
-        } else {
-            let mut maxima: BTreeMap<&str, i64> = delta
-                .calls_vector
-                .iter()
-                .map(|(origin, &seq)| (origin.as_str(), seq))
-                .collect();
-            for call in &delta.calls {
-                out.changed |= merge_llm_call_row(tx, call)?;
-                let max = maxima.entry(&call.origin_node_id).or_default();
-                *max = (*max).max(call.origin_seq);
-            }
-            for (origin, seq) in maxima {
-                advance_vector(tx, CALLS_SCOPE, origin, seq)?;
+            let mut origin_ok_cache: HashMap<String, bool> = HashMap::new();
+            let mut origin_allowed = |conn: &Connection, origin: &str| -> Result<bool> {
+                if let Some(&allowed) = origin_ok_cache.get(origin) {
+                    return Ok(allowed);
+                }
+                let allowed = crate::cluster::gov::node_can_write_data(conn, origin, |d| {
+                    d.sessions_write
+                })?;
+                origin_ok_cache.insert(origin.to_owned(), allowed);
+                Ok(allowed)
+            };
+            if let [call] = delta.calls.as_slice()
+                && delta.calls_vector.is_empty()
+            {
+                if origin_allowed(tx.conn, &call.origin_node_id)? {
+                    out.changed |= merge_llm_call_wire(tx, call)?;
+                }
+            } else {
+                let mut maxima: BTreeMap<&str, i64> = BTreeMap::new();
+                for (origin, &seq) in &delta.calls_vector {
+                    if origin_allowed(tx.conn, origin)? {
+                        maxima.insert(origin.as_str(), seq);
+                    }
+                }
+                for call in &delta.calls {
+                    if !origin_allowed(tx.conn, &call.origin_node_id)? {
+                        continue;
+                    }
+                    out.changed |= merge_llm_call_row(tx, call)?;
+                    let max = maxima.entry(&call.origin_node_id).or_default();
+                    *max = (*max).max(call.origin_seq);
+                }
+                for (origin, seq) in maxima {
+                    advance_vector(tx, CALLS_SCOPE, origin, seq)?;
+                }
             }
         }
         Ok(out)
@@ -3225,9 +3208,55 @@ fn extend_page_leaf(
     Ok(true)
 }
 
-pub fn apply_session_delta(tx: &mut DbTx<'_>, delta: &SessionDelta) -> Result<SessionMergeOutcome> {
+pub fn apply_session_delta(
+    tx: &mut DbTx<'_>,
+    delta: &SessionDelta,
+    sender_scopes: &crate::cluster::gov::DataScopes,
+) -> Result<SessionMergeOutcome> {
+    if !sender_scopes.sessions_write {
+        return Err(Error::forbidden("peer lacks sessions_write permission"));
+    }
     let sid = delta.session_id;
     id::observe_id(sid);
+    // Validate every origin_node_id in this session delta holds sessions_write permission.
+    {
+        let mut origin_cache: HashMap<&str, bool> = HashMap::new();
+        let origins = delta
+            .items
+            .iter()
+            .map(|i| i.origin_node_id.as_str())
+            .chain(delta.context_nodes.iter().map(|n| n.origin_node_id.as_str()))
+            .chain(delta.turn_settled.iter().map(|t| t.origin_node_id.as_str()))
+            .chain(
+                delta
+                    .invalidated_warnings
+                    .iter()
+                    .map(|w| w.origin_node_id.as_str()),
+            )
+            .chain(
+                delta
+                    .pruned_context_nodes
+                    .iter()
+                    .map(|p| p.origin_node_id.as_str()),
+            )
+            .chain(delta.advanced_vector.keys().map(String::as_str));
+        for origin in origins {
+            let allowed = if let Some(&v) = origin_cache.get(origin) {
+                v
+            } else {
+                let v = crate::cluster::gov::node_can_write_data(tx.conn, origin, |d| {
+                    d.sessions_write
+                })?;
+                origin_cache.insert(origin, v);
+                v
+            };
+            if !allowed {
+                return Err(Error::forbidden(format!(
+                    "origin node {origin} lacks sessions_write permission"
+                )));
+            }
+        }
+    }
     tx.savepoint("merge_session_delta", |tx| {
         let conn = tx.conn;
         let mut out = SessionMergeOutcome::default();
@@ -3600,7 +3629,6 @@ enum CatalogKey {
     Model(ModelId),
     Mcp(McpServerId),
     Session(SessionId),
-    PeerState(String),
 }
 
 struct CatalogMeta {
@@ -3762,14 +3790,23 @@ pub fn read_catalog_delta(
     has_octet_length: bool,
     since_rev: i64,
     remote_calls_vector: &BTreeMap<String, i64>,
+    peer_scopes: &crate::cluster::gov::DataScopes,
 ) -> Result<CatalogDelta> {
     let db_epoch: String =
         conn.query_row("SELECT db_epoch FROM local_node WHERE id=1", [], |r| r.get(0))?;
     let head_rev = current_catalog_rev(conn)?;
+    if !peer_scopes.any_read() {
+        return Ok(CatalogDelta {
+            db_epoch,
+            next_rev: head_rev,
+            has_more: false,
+            ..Default::default()
+        });
+    }
     let mut metas: Vec<CatalogMeta> = Vec::new();
     let mut safe_ceiling = i64::MAX;
 
-    {
+    if peer_scopes.catalog_read || peer_scopes.secrets_read {
         let mut stmt = conn.prepare_cached(size_sql!(has_octet_length,
             "SELECT id, sync_rev,
                     octet_length(name) + octet_length(base_url)
@@ -3789,7 +3826,7 @@ pub fn read_catalog_delta(
         collect_bounded_metas(list, |m| m.sync_rev, &mut metas, &mut safe_ceiling);
     }
 
-    {
+    if peer_scopes.catalog_read {
         let mut stmt = conn.prepare_cached(size_sql!(
             has_octet_length,
             "SELECT id, sync_rev,
@@ -3812,7 +3849,7 @@ pub fn read_catalog_delta(
         collect_bounded_metas(list, |m| m.sync_rev, &mut metas, &mut safe_ceiling);
     }
 
-    {
+    if peer_scopes.secrets_read {
         let mut stmt = conn.prepare_cached(size_sql!(
             has_octet_length,
             "SELECT m.id, m.sync_rev,
@@ -3840,7 +3877,7 @@ pub fn read_catalog_delta(
         collect_bounded_metas(list, |m| m.sync_rev, &mut metas, &mut safe_ceiling);
     }
 
-    {
+    if peer_scopes.sessions_read {
         let mut stmt = conn.prepare_cached(size_sql!(
             has_octet_length,
             "SELECT id, sync_rev,
@@ -3870,29 +3907,6 @@ pub fn read_catalog_delta(
         collect_bounded_metas(list, |m| m.sync_rev, &mut metas, &mut safe_ceiling);
     }
 
-    {
-        let mut stmt = conn.prepare_cached(
-            "SELECT node_id, sync_rev,
-                    length(node_id) + length(revoked_ts) + length(admitted_ts) + 128
-             FROM cluster_peer_states WHERE sync_rev > ?1
-             ORDER BY sync_rev ASC, node_id ASC LIMIT (?2+0)",
-        )?;
-        let list = stmt
-            .query_map(params![since_rev, DELTA_PAGE_LIMIT as i64], |r| {
-                let raw_bytes: i64 = r.get(2)?;
-                Ok(CatalogMeta {
-                    sync_rev: r.get(1)?,
-                    est_bytes: usize::try_from(raw_bytes)
-                        .unwrap_or(192)
-                        .saturating_mul(2)
-                        .saturating_add(128),
-                    key: CatalogKey::PeerState(r.get(0)?),
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        collect_bounded_metas(list, |m| m.sync_rev, &mut metas, &mut safe_ceiling);
-    }
-
     metas.retain(|r| r.sync_rev <= safe_ceiling);
     metas.sort_by_key(|m| m.sync_rev);
 
@@ -3909,7 +3923,6 @@ pub fn read_catalog_delta(
     let mut models = Vec::new();
     let mut servers = Vec::new();
     let mut sessions = Vec::new();
-    let mut states = Vec::new();
     for (idx, meta) in metas.into_iter().enumerate() {
         if idx > 0 && total_bytes.saturating_add(meta.est_bytes) > MAX_DELTA_BYTES {
             delta.has_more = true;
@@ -3922,7 +3935,6 @@ pub fn read_catalog_delta(
             CatalogKey::Model(id) => models.push(id),
             CatalogKey::Mcp(id) => servers.push(id),
             CatalogKey::Session(id) => sessions.push(id),
-            CatalogKey::PeerState(id) => states.push(id),
         }
     }
     delta.providers = page_rows(
@@ -3933,6 +3945,11 @@ pub fn read_catalog_delta(
         &providers,
         provider_wire_from_row,
     )?;
+    if !peer_scopes.secrets_read {
+        for p in &mut delta.providers {
+            p.api_key = None;
+        }
+    }
     delta.models = page_rows(
         conn,
         "SELECT llm_models.id, provider_id, model_key, identity_ts,
@@ -3965,23 +3982,19 @@ pub fn read_catalog_delta(
         &sessions,
         session_wire_from_row,
     )?;
-    delta.peer_states = page_rows(conn, "SELECT node_id, revoked_ts, admitted_ts, sync_rev, j.key
-         FROM json_each(?1) j CROSS JOIN cluster_peer_states WHERE cluster_peer_states.node_id=j.value", &states, |r| Ok(PeerStateWire {
-        node_id: r.get(0)?,
-        revoked_ts: r.get(1)?,
-        admitted_ts: r.get(2)?,
-        sync_rev: r.get(3)?,
-    }))?;
 
     if delta.providers.is_empty()
         && delta.models.is_empty()
         && delta.mcp_servers.is_empty()
         && delta.sessions.is_empty()
-        && delta.peer_states.is_empty()
     {
         delta.next_rev = head_rev;
     } else if !delta.has_more && total_rows > 0 {
         delta.next_rev = delta.next_rev.max(head_rev);
+    }
+
+    if !peer_scopes.sessions_read {
+        return Ok(delta);
     }
 
     // Two-phase bounded llm_calls fetch past remote_calls_vector.

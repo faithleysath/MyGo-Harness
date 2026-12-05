@@ -874,6 +874,8 @@ function startGlobal(): void {
         sync.onEvent(name, data as SessionDeletedEvent);
       } else if (name === "catalog.updated") {
         void loadCatalog().catch(() => {});
+      } else if (name === "cluster.updated") {
+        void refreshClusterBadge();
       } else if (name === "mcp.updated") {
         patchState((cur) => ({ mcpRefreshNonce: cur.mcpRefreshNonce + 1 }));
       } else if (name === "system.update") {

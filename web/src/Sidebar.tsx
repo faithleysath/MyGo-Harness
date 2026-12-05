@@ -118,9 +118,12 @@ export function Sidebar({
   const themeIcon = themePref === "system" ? "monitor" : themePref === "dark" ? "moon" : "sun";
 
   const selfId = clusterStatus?.self.node_id;
-  const totalNodes = clusterStatus ? 1 + clusterStatus.peers.length : 0;
+  const activePeers = clusterStatus
+    ? clusterStatus.peers.filter((p) => !p.revoked && !p.expired)
+    : [];
+  const totalNodes = clusterStatus ? 1 + activePeers.length : 0;
   const onlineNodes = clusterStatus
-    ? 1 + clusterStatus.peers.filter((p) => p.online).length
+    ? 1 + activePeers.filter((p) => p.online).length
     : 0;
   const isReconnecting = globalSseStatus === "reconnecting";
   const hasUpdate = Boolean(updateCheck?.update_available && updateCheck.latest);
