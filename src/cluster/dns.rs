@@ -222,7 +222,8 @@ fn windows_nameservers() -> Vec<SocketAddr> {
     if first != ERROR_BUFFER_OVERFLOW || len == 0 || len > 1024 * 1024 {
         return Vec::new();
     }
-    let mut buf = vec![0u8; len as usize];
+    let words = (len as usize).div_ceil(std::mem::size_of::<usize>());
+    let mut buf = vec![0usize; words];
     let rc = unsafe { GetNetworkParams(buf.as_mut_ptr().cast::<FIXED_INFO_W2KSP1>(), &mut len) };
     if rc != ERROR_SUCCESS {
         return Vec::new();
@@ -234,9 +235,16 @@ fn windows_nameservers() -> Vec<SocketAddr> {
     while !cur.is_null() && guard < 16 {
         guard += 1;
         let node = unsafe { &*cur };
-        let bytes = &node.IpAddress.String;
-        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-        if let Ok(text) = std::str::from_utf8(&bytes[..end])
+        let mut raw = [0u8; 16];
+        let mut end = 0usize;
+        for &b in &node.IpAddress.String {
+            if b == 0 || end == raw.len() {
+                break;
+            }
+            raw[end] = b as u8;
+            end += 1;
+        }
+        if let Ok(text) = std::str::from_utf8(&raw[..end])
             && let Ok(ip) = text.trim().parse::<IpAddr>()
             && !ip.is_unspecified()
         {
