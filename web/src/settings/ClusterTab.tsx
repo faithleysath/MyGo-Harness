@@ -425,6 +425,7 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
   const [showAddDevice, setShowAddDevice] = useState(false);
   const [enrollKind, setEnrollKind] = useState<"ticket" | "grant">("ticket");
   const [enrollPreset, setEnrollPreset] = useState<AclPreset>("worker");
+  const [lastEnrollBase, setLastEnrollBase] = useState<"worker" | "member" | "observer">("worker");
   const [enrollAcl, setEnrollAcl] = useState<NodeAcl>(() => defaultAclForPreset("worker"));
   const [enrollExpiry, setEnrollExpiry] = useState("never");
   const [ticketTtlSecs, setTicketTtlSecs] = useState(600);
@@ -581,7 +582,12 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
 
   const onSelectEnrollPreset = (p: AclPreset) => {
     setEnrollPreset(p);
-    setEnrollAcl(defaultAclForPreset(p));
+    if (p !== "custom") {
+      if (p === "worker" || p === "member" || p === "observer") {
+        setLastEnrollBase(p);
+      }
+      setEnrollAcl(defaultAclForPreset(p));
+    }
   };
 
   const handleEnrollSubmit = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
@@ -1260,33 +1266,24 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
             {/* Add Device Drawer */}
             {status.self.is_active_admin && showAddDevice && (
               <form class="form-box" onSubmit={handleEnrollSubmit}>
-                <div class="row gap-1" style="justify-content:space-between;flex-wrap:wrap">
-                  <div class="row gap-1">
-                    <div class="seg-bar">
-                      <button
-                        type="button"
-                        class={`seg-btn${enrollKind === "ticket" ? " active" : ""}`}
-                        onClick={() => setEnrollKind("ticket")}
-                      >
-                        {t("Online invite")}
-                      </button>
-                      <button
-                        type="button"
-                        class={`seg-btn${enrollKind === "grant" ? " active" : ""}`}
-                        onClick={() => setEnrollKind("grant")}
-                      >
-                        {t("Offline grant")}
-                      </button>
-                    </div>
-                    <HelpTip text={t("Online invite: the other device pastes it to join directly (single-use). Offline grant: paste the other device's ID code to authorize it ahead of time.")} />
+                <div class="row gap-1">
+                  <div class="seg-bar">
+                    <button
+                      type="button"
+                      class={`seg-btn${enrollKind === "ticket" ? " active" : ""}`}
+                      onClick={() => setEnrollKind("ticket")}
+                    >
+                      {t("Online invite")}
+                    </button>
+                    <button
+                      type="button"
+                      class={`seg-btn${enrollKind === "grant" ? " active" : ""}`}
+                      onClick={() => setEnrollKind("grant")}
+                    >
+                      {t("Offline grant")}
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    class="link-btn"
-                    onClick={() => onSelectEnrollPreset(enrollPreset === "custom" ? "worker" : "custom")}
-                  >
-                    {enrollPreset === "custom" ? t("Worker only") : t("Custom permissions")}
-                  </button>
+                  <HelpTip text={t("Online invite: the other device pastes it to join directly (single-use). Offline grant: paste the other device's ID code to authorize it ahead of time.")} />
                 </div>
 
                 {enrollKind === "grant" && (
@@ -1304,10 +1301,23 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                 )}
 
                 <div class="field">
-                  <LabelWithTip
-                    label={t("Device role")}
-                    tip={t("Worker only is safest for temporary machines: runs tools without syncing chats or API keys. Full member syncs everything for your own devices.")}
-                  />
+                  <div class="row gap-1" style="justify-content:space-between">
+                    <LabelWithTip
+                      label={t("Device role")}
+                      tip={t("Worker only is safest for temporary machines: runs tools without syncing chats or API keys. Full member syncs everything for your own devices.")}
+                    />
+                    <button
+                      type="button"
+                      class="link-btn"
+                      onClick={() =>
+                        onSelectEnrollPreset(enrollPreset === "custom" ? lastEnrollBase : "custom")
+                      }
+                    >
+                      {enrollPreset === "custom"
+                        ? t(presetLabelKey(lastEnrollBase))
+                        : t("Custom permissions")}
+                    </button>
+                  </div>
                   <div class="role-grid">
                     {(
                       [
