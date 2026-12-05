@@ -2834,6 +2834,31 @@ dialog.ui-dialog[open]:not([data-closing])::backdrop {
   background: var(--accent-soft);
   color: var(--ink);
 }
+.acl-groups { display: flex; flex-direction: column; gap: 10px; }
+.acl-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.acl-group:first-child { padding-top: 0; border-top: none; }
+.acl-sub-chips {
+  margin-top: 2px;
+  padding-left: 10px;
+  border-left: 2px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.acl-warn {
+  padding: 6px 9px;
+  border-radius: var(--r-sm);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 12px;
+  line-height: 1.45;
+}
 .mnemonic-panel {
   border-color: rgba(176, 115, 20, 0.38);
   background: var(--warn-soft);

@@ -165,6 +165,242 @@ function parseExpirySecs(choice: string): number | null {
   }
 }
 
+function AclPermissionGroups({
+  preset,
+  acl,
+  onChange,
+}: {
+  preset: AclPreset;
+  acl: NodeAcl;
+  onChange: (next: NodeAcl) => void;
+}) {
+  const { t } = useI18n();
+  const showTools = preset === "worker" || preset === "custom";
+  const showAll = preset === "custom";
+  if (!showTools) return null;
+
+  const invokeEnabled = acl.cap.invoke_targets.mode !== "none";
+  const hasBypassInvoke =
+    invokeEnabled &&
+    (acl.cap.invoke_primitives.fs ||
+      acl.cap.invoke_primitives.proc ||
+      acl.cap.invoke_primitives.mygo_api);
+  const restrictedElsewhere =
+    !acl.data.sessions_read || !acl.data.secrets_read || !acl.exec.control;
+  const warnBypass = showAll && hasBypassInvoke && restrictedElsewhere;
+  const warnRunnerMissingDeps =
+    showAll &&
+    acl.exec.run &&
+    (!acl.data.sessions_read || !acl.data.catalog_read || !acl.data.secrets_read);
+  const warnExposeApi =
+    acl.cap.provide_primitives.mygo_api && (preset === "worker" || restrictedElsewhere);
+
+  return (
+    <div class="acl-groups">
+      {/* Group 1: Others -> This device */}
+      <div class="acl-group">
+        <span class="xs muted">
+          <LabelWithTip
+            label={t("Allowed tools")}
+            tip={t("Choose which remote capabilities other devices may invoke on this machine.")}
+          />
+        </span>
+        <div class="cap-chips">
+          {PRIM_META.map(({ key, label }) => {
+            const checked = acl.cap.provide_primitives[key];
+            return (
+              <label key={key} class={`cap-chip${checked ? " on" : ""}`}>
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  onChange={(e) => {
+                    const nextPrims = {
+                      ...acl.cap.provide_primitives,
+                      [key]: e.currentTarget.checked,
+                    };
+                    const anyOn = Object.values(nextPrims).some(Boolean);
+                    onChange({
+                      ...acl,
+                      cap: {
+                        ...acl.cap,
+                        provide_callers: anyOn
+                          ? acl.cap.provide_callers.mode === "none"
+                            ? { mode: "any" }
+                            : acl.cap.provide_callers
+                          : { mode: "none" },
+                        provide_primitives: nextPrims,
+                      },
+                    });
+                  }}
+                />
+                <span>{t(label)}</span>
+              </label>
+            );
+          })}
+        </div>
+        {warnExposeApi && (
+          <div class="acl-warn">
+            {t("Opening \"API\" lets remote callers inspect or restart this device's daemon. Leave it off for worker machines unless needed.")}
+          </div>
+        )}
+      </div>
+
+      {/* Group 2: Cluster data <-> This device */}
+      {showAll && (
+        <div class="acl-group">
+          <span class="xs muted">
+            <LabelWithTip
+              label={t("Data synced to this device")}
+              tip={t("Control which cluster data this device can read or modify. Without \"Read API keys\", plain API keys and shared MCP credentials are never synced.")}
+            />
+          </span>
+          <div class="cap-chips">
+            {(
+              [
+                ["catalog_read", "Read catalog"],
+                ["catalog_write", "Write catalog"],
+                ["secrets_read", "Read API keys"],
+                ["secrets_write", "Write API keys"],
+                ["sessions_read", "Read chats"],
+                ["sessions_write", "Write chats"],
+              ] as const
+            ).map(([field, label]) => {
+              const on = acl.data[field];
+              return (
+                <label key={field} class={`cap-chip${on ? " on" : ""}`}>
+                  <input
+                    type="checkbox"
+                    checked={on}
+                    onChange={(e) =>
+                      onChange({
+                        ...acl,
+                        data: { ...acl.data, [field]: e.currentTarget.checked },
+                      })
+                    }
+                  />
+                  <span>{t(label)}</span>
+                </label>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Group 3: This device -> Cluster */}
+      {showAll && (
+        <div class="acl-group">
+          <span class="xs muted">
+            <LabelWithTip
+              label={t("What this device can do to the cluster")}
+              tip={t("Control what this device can actively do to the rest of the cluster: steer sessions, act as a runner, invoke remote tools, or relay encrypted NAT traffic.")}
+            />
+          </span>
+          <div class="cap-chips">
+            <label class={`cap-chip${acl.exec.control ? " on" : ""}`}>
+              <input
+                type="checkbox"
+                checked={acl.exec.control}
+                onChange={(e) =>
+                  onChange({
+                    ...acl,
+                    exec: { ...acl.exec, control: e.currentTarget.checked },
+                  })
+                }
+              />
+              <span>{t("Control chats")}</span>
+            </label>
+            <label class={`cap-chip${acl.exec.run ? " on" : ""}`}>
+              <input
+                type="checkbox"
+                checked={acl.exec.run}
+                onChange={(e) =>
+                  onChange({
+                    ...acl,
+                    exec: { ...acl.exec, run: e.currentTarget.checked },
+                  })
+                }
+              />
+              <span>{t("Run chats")}</span>
+            </label>
+            <label class={`cap-chip${invokeEnabled ? " on" : ""}`}>
+              <input
+                type="checkbox"
+                checked={invokeEnabled}
+                onChange={(e) =>
+                  onChange({
+                    ...acl,
+                    cap: {
+                      ...acl.cap,
+                      invoke_targets: e.currentTarget.checked ? { mode: "any" } : { mode: "none" },
+                      invoke_primitives: e.currentTarget.checked
+                        ? { fs: true, http: true, proc: true, mcp: true, mygo_api: false }
+                        : { fs: false, http: false, proc: false, mcp: false, mygo_api: false },
+                    },
+                  })
+                }
+              />
+              <span>{t("Call other devices")}</span>
+            </label>
+            <label class={`cap-chip${acl.allow_relay ? " on" : ""}`}>
+              <input
+                type="checkbox"
+                checked={acl.allow_relay}
+                onChange={(e) =>
+                  onChange({ ...acl, allow_relay: e.currentTarget.checked })
+                }
+              />
+              <span>{t("Help relay")}</span>
+            </label>
+          </div>
+
+          {invokeEnabled && (
+            <div class="acl-sub-chips">
+              <span class="xs muted">{t("Tools it may call on other devices")}</span>
+              <div class="cap-chips">
+                {PRIM_META.map(({ key, label }) => {
+                  const checked = acl.cap.invoke_primitives[key];
+                  return (
+                    <label key={`inv-${key}`} class={`cap-chip${checked ? " on" : ""}`}>
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) =>
+                          onChange({
+                            ...acl,
+                            cap: {
+                              ...acl.cap,
+                              invoke_primitives: {
+                                ...acl.cap.invoke_primitives,
+                                [key]: e.currentTarget.checked,
+                              },
+                            },
+                          })
+                        }
+                      />
+                      <span>{t(label)}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {warnBypass && (
+            <div class="acl-warn">
+              {t("Allowing \"Call other devices\" (files, shell, or API) can bypass data and chat restrictions on target machines. Only enable for trusted devices.")}
+            </div>
+          )}
+          {warnRunnerMissingDeps && (
+            <div class="acl-warn">
+              {t("\"Run chats\" normally requires Read chats, Read catalog, and Read API keys so this device has history and credentials to run sessions.")}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: () => void; onToast?: ToastFn }) {
   const { locale, t } = useI18n();
   const [status, setStatus] = useState<ClusterStatus | null>(null);
@@ -1097,127 +1333,11 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                   </div>
                 </div>
 
-                {(enrollPreset === "worker" || enrollPreset === "custom") && (
-                  <div class="field">
-                    <LabelWithTip
-                      label={t("Allowed tools")}
-                      tip={t("Choose which remote capabilities other devices may invoke on this machine.")}
-                    />
-                    <div class="cap-chips">
-                      {PRIM_META.map(({ key, label }) => {
-                        const checked = enrollAcl.cap.provide_primitives[key];
-                        return (
-                          <label key={key} class={`cap-chip${checked ? " on" : ""}`}>
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={(e) =>
-                                setEnrollAcl({
-                                  ...enrollAcl,
-                                  cap: {
-                                    ...enrollAcl.cap,
-                                    provide_callers:
-                                      e.currentTarget.checked && enrollAcl.cap.provide_callers.mode === "none"
-                                        ? { mode: "any" }
-                                        : enrollAcl.cap.provide_callers,
-                                    provide_primitives: {
-                                      ...enrollAcl.cap.provide_primitives,
-                                      [key]: e.currentTarget.checked,
-                                    },
-                                  },
-                                })
-                              }
-                            />
-                            <span>{t(label)}</span>
-                          </label>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-
-                {enrollPreset === "custom" && (
-                  <div class="field">
-                    <div class="cap-chips">
-                      {(
-                        [
-                          ["catalog_read", "Read catalog"],
-                          ["catalog_write", "Write catalog"],
-                          ["secrets_read", "Read API keys"],
-                          ["secrets_write", "Write API keys"],
-                          ["sessions_read", "Read chats"],
-                          ["sessions_write", "Write chats"],
-                        ] as const
-                      ).map(([field, label]) => {
-                        const on = enrollAcl.data[field];
-                        return (
-                          <label key={field} class={`cap-chip${on ? " on" : ""}`}>
-                            <input
-                              type="checkbox"
-                              checked={on}
-                              onChange={(e) =>
-                                setEnrollAcl({
-                                  ...enrollAcl,
-                                  data: { ...enrollAcl.data, [field]: e.currentTarget.checked },
-                                })
-                              }
-                            />
-                            <span>{t(label)}</span>
-                          </label>
-                        );
-                      })}
-                      <label class={`cap-chip${enrollAcl.exec.control ? " on" : ""}`}>
-                        <input
-                          type="checkbox"
-                          checked={enrollAcl.exec.control}
-                          onChange={(e) =>
-                            setEnrollAcl({ ...enrollAcl, exec: { ...enrollAcl.exec, control: e.currentTarget.checked } })
-                          }
-                        />
-                        <span>{t("Control chats")}</span>
-                      </label>
-                      <label class={`cap-chip${enrollAcl.exec.run ? " on" : ""}`}>
-                        <input
-                          type="checkbox"
-                          checked={enrollAcl.exec.run}
-                          onChange={(e) =>
-                            setEnrollAcl({ ...enrollAcl, exec: { ...enrollAcl.exec, run: e.currentTarget.checked } })
-                          }
-                        />
-                        <span>{t("Run chats")}</span>
-                      </label>
-                      <label class={`cap-chip${enrollAcl.cap.invoke_targets.mode === "any" ? " on" : ""}`}>
-                        <input
-                          type="checkbox"
-                          checked={enrollAcl.cap.invoke_targets.mode === "any"}
-                          onChange={(e) =>
-                            setEnrollAcl({
-                              ...enrollAcl,
-                              cap: {
-                                ...enrollAcl.cap,
-                                invoke_targets: e.currentTarget.checked ? { mode: "any" } : { mode: "none" },
-                                invoke_primitives: e.currentTarget.checked
-                                  ? { fs: true, http: true, proc: true, mcp: true, mygo_api: true }
-                                  : { fs: false, http: false, proc: false, mcp: false, mygo_api: false },
-                              },
-                            })
-                          }
-                        />
-                        <span>{t("Call other devices")}</span>
-                      </label>
-                      <label class={`cap-chip${enrollAcl.allow_relay ? " on" : ""}`}>
-                        <input
-                          type="checkbox"
-                          checked={enrollAcl.allow_relay}
-                          onChange={(e) =>
-                            setEnrollAcl({ ...enrollAcl, allow_relay: e.currentTarget.checked })
-                          }
-                        />
-                        <span>{t("Help relay")}</span>
-                      </label>
-                    </div>
-                  </div>
-                )}
+                <AclPermissionGroups
+                  preset={enrollPreset}
+                  acl={enrollAcl}
+                  onChange={setEnrollAcl}
+                />
 
                 <div class="grid-2">
                   <label class="field">
@@ -1457,38 +1577,11 @@ export function ClusterTab({ onClusterChanged, onToast }: { onClusterChanged: ()
                             </select>
                           </label>
                         </div>
-                        {(editPreset === "worker" || editPreset === "custom") && (
-                          <div class="cap-chips">
-                            {PRIM_META.map(({ key, label }) => {
-                              const checked = editAcl.cap.provide_primitives[key];
-                              return (
-                                <label key={key} class={`cap-chip${checked ? " on" : ""}`}>
-                                  <input
-                                    type="checkbox"
-                                    checked={checked}
-                                    onChange={(e) =>
-                                      setEditAcl({
-                                        ...editAcl,
-                                        cap: {
-                                          ...editAcl.cap,
-                                          provide_callers:
-                                            e.currentTarget.checked && editAcl.cap.provide_callers.mode === "none"
-                                              ? { mode: "any" }
-                                              : editAcl.cap.provide_callers,
-                                          provide_primitives: {
-                                            ...editAcl.cap.provide_primitives,
-                                            [key]: e.currentTarget.checked,
-                                          },
-                                        },
-                                      })
-                                    }
-                                  />
-                                  <span>{t(label)}</span>
-                                </label>
-                              );
-                            })}
-                          </div>
-                        )}
+                        <AclPermissionGroups
+                          preset={editPreset}
+                          acl={editAcl}
+                          onChange={setEditAcl}
+                        />
                         <div class="row gap-1">
                           <input
                             type="password"
