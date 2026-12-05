@@ -36,6 +36,7 @@ curl -fsSL https://mygo.isok.dev/install.sh | sh
 ```sh
 mygo exec "总结一下 ./README.md"  # 终端直接跑任务（支持 --json、-s 续聊、--timeout）
 mygo webui                         # 一键打开本机 WebUI 并自动登录
+mygo permissions                   # (macOS) 一键完成本机自签与无人值守权限向导
 mygo service status                # 查看 WebUI 地址与一次性 Bearer Token
 mygo update                        # 自动校验 BLAKE3SUMS 并原地更新
 mygo uninstall                     # 一并卸载后台服务与可执行文件
@@ -57,7 +58,7 @@ mygo daemon --foreground  # 前台运行，日志输出到 stderr
 - **零配置 P2P 私有集群**：节点凭邀请码经 `iroh` QUIC（`mygo/{cluster,exec,cap,join}/1`）直连组群，基于半格律 CRDT 无冲突合流，无主从、无选民，天然实现控制面与执行面分离。
 - **三大主流协议与可视化定价**：原生支持 **OpenAI Responses**（启用 `strict: true` 严格工具 schema）、**OpenAI Chat Completions** 与 **Anthropic Messages**（支持 `5m`/`1h` 提示词缓存 TTL、三断点滑动缓存与 `cache_write_1h` 独立计费）；在线对接 [`models.dev`](https://models.dev/) 供应商预设与定价、一键拉取远端模型列表、可视化价格表编辑与整数纳美元精确计费。
 - **完整 MCP 与 OAuth 2.1**：支持 `stdio`（带 Unix 崩溃生命线 / Windows `JobObject` 进程树托管）与 `streamable-http` 双传输及 OAuth 2.1，支持节点私有或全群共享。
-- **三平台统一 CLI**：macOS、Linux、Windows 提供一致的 `exec`、`webui`、`daemon`、`install`、`uninstall`、`service`、`update` 体验（Linux/macOS 支持 `--system`，三平台统一支持 `--channel stable|prerelease`、`--source`）。
+- **三平台统一 CLI**：macOS、Linux、Windows 提供一致的 `exec`、`webui`、`daemon`、`install`、`uninstall`、`service`、`update` 体验（Linux/macOS 支持 `--system`，三平台统一支持 `--channel stable|prerelease`、`--source`）；macOS 额外提供最小 `MyGo.app` 封装、本机自签防升级掉权与 CLI/WebUI 一键权限向导（`mygo permissions`）。
 
 ### 架构与文档
 

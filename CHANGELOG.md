@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [v0.1.1-rc.1] - 2026-12-05
+
+### Added
+- **macOS minimal `MyGo.app` bundle & local self-signing**: On macOS, `mygo install` (including `install.sh`) now packages the binary into a headless `~/Applications/MyGo.app` (`LSUIElement=true`, `CFBundleIdentifier=io.mygo.daemon`, privacy usage descriptions), symlinks `~/.local/bin/mygo` for seamless CLI usage, binds `AssociatedBundleIdentifiers` in the `launchd` plist, and automatically initializes/reuses a local `MyGo Local Signing` Code Signing certificate in the login keychain so granted macOS permissions survive `mygo update` upgrades (using APFS `RENAME_SWAP` atomic bundle replacement and strict signature preservation).
+- **One-click macOS permissions wizard (CLI & WebUI)**: Added `mygo permissions` (`status`, `request`, `sign`, or no-arg interactive wizard) and the macOS Permissions panel in WebUI (`Settings -> General`), backed by daemon-side `dlopen` TCC APIs (`/system/permissions`, `/system/permissions/request`, `/system/permissions/open-settings`, `/system/permissions/setup-signing`) with bounded/deduplicated Automation probing, Finder `MyGo.app` reveal, and automatic recovery when clicking "Quit & Reopen" in macOS System Settings.
+- Added [ADR-0017](docs/adr/0017-macos-app-bundle-local-signing-and-permissions.md) documenting the macOS `.app` bundle, local self-signing, and daemon-proxied TCC architecture.
+
 ## [v0.1.0] - 2026-12-05
 
 ### Added

@@ -6,7 +6,7 @@
 - 想知道日常开发**必须守哪些红线**，读 [AGENTS.md](../../AGENTS.md)；
 - 准备改动核心设计、依赖、存储语义或协议前，**先扫一眼下表**，避免重复踩坑或把既有取舍“好心改坏”。
 
-## 决策索引（共 16 篇，按 5 层架构分组）
+## 决策索引（共 17 篇，按 5 层架构分组）
 
 ### A · 核心运行模型与存储底座
 
@@ -48,6 +48,7 @@
 | :--- | :--- | :--- | :--- |
 | [0015](0015-lean-dependencies-hand-rolled-protocols-and-static-contracts.md) | 克制依赖哲学：手写轻量协议、链接平台 SQLite、静态契约与零膨胀内存/前端 | Accepted | 连砍 `utoipa`/`rmcp`/`oauth2`/`clap`/`bigdecimal`/`bundled SQLite` 等重依赖，自研 152 行 `heap.rs` 与单依赖 Preact WebUI |
 | [0016](0016-slim-release-toolchain-and-compiler-optimization-boundaries.md) | 瘦身发版与编译边界：单 TLS、去 `portmapper`、局部 `-O3` 与 Nightly `build-std` | Accepted | 统一 `rustls-ring`、仅 6 热点 crate 开 `-O3`、发版用 Nightly `build-std` + 压缩包分发，全平台拒绝 UPX、PGO 与 Order-File |
+| [0017](0017-macos-app-bundle-local-signing-and-permissions.md) | macOS 最小 `MyGo.app` 壳、本机自签持久化与守护进程代理 TCC | Accepted | 云端发版与本机装壳/重签解耦，`MyGo.app` + 本机自签保权限跨升级不失效，`dlopen` 在 daemon 内代理 TCC 并自动恢复「退出并重新打开」 |
 
 ## 编写与维护约定
 
