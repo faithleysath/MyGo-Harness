@@ -2,7 +2,7 @@
 
 - **状态**：Accepted
 - **日期**：2026-12-05
-- **演进节点**：`d3d654d`（控制/执行面分离）→ `a0ca5d0` / `2f5024c`（曾实现 Single-Decree Paxos Voter/Edge 租约）→ `c5fda55`（**亲手删掉 Paxos，净删 2,520 行**改 6 跳 BGP Gossip）→ `68449ba`（**亲手删掉 6 跳 BGP Gossip，再净删 1,126 行**收束为 1-hop 直连网状）
+- **演进节点**：`d3d654d`（控制/执行面分离）→ `a0ca5d0` / `2f5024c`（曾实现 Single-Decree Paxos Voter/Edge 租约）→ `c5fda55`（**亲手删掉 Paxos，净删 2,520 行**改 6 跳 BGP Gossip）→ `68449ba`（**亲手删掉 6 跳 BGP Gossip，再净删 1,126 行**收束为 1-hop 直连网状）→ `f1c2941`（本机热路径 0-RTT 发信 + 1-RTT 敲门开跑 + 后台有序释放声明）
 - **相关位置**：`src/cluster/exec.rs`、`src/cluster/ledger.rs`、`how-it-work/08-cluster-sync-and-execution.md`
 
 ## 背景与问题
@@ -16,7 +16,7 @@ MyGo 面向个人或小团队的跨设备私有集群（笔记本、台式机、
 全群节点**完全对等，彻底取消主从/选民/边缘身份**，把“数据收敛”与“运行互斥”彻底解耦：
 
 1. **数据层纯 AP 收敛（CRDT + 上下文 DAG）**：任何设备断网照常读写和开跑；若分区期间两台机器各自续聊同一会话，重连后两条分支都无损保留在 `context_nodes` DAG 中（见 [ADR-0003](0003-append-only-items-context-dag-and-dual-status.md)、[ADR-0004](0004-semilattice-crdt-triggerless-schema-and-typeids.md)），后续按需切换、剪枝（`pruned_context_nodes`）或 `POST /fork` 拆成独立会话。
-2. **执行互斥用 1-hop 直连白板 + 门口敲门探测**：依赖 `iroh` NAT 穿透与中继形成直连全网；直连同伴间用 `PresenceSync` 交换内存占有白板（含 `presence.remote` 视图补齐瞬时 A↔B↔C 盲区）；开跑、删会话或删分支前向全部直连在线同伴并发 1-hop `CheckOccupancy` 验冲突、拉齐最新进度并配合 **10 秒**内存短声明 `RunClaim`（按 `node_id` 决胜）破冰。无任何在线同伴的孤岛直接放行开跑。
+2. **执行互斥用 1-hop 直连白板 + 门口敲门探测**：依赖 `iroh` NAT 穿透与中继形成直连全网；直连同伴间用 `PresenceSync` 交换内存占有白板（含 `presence.remote` 视图补齐瞬时 A↔B↔C 盲区）；常规本机投信（`POST /messages`）与元数据改写直接信任实时白板并走 0-RTT 按需核验实现秒上屏，开跑、删会话或删分支前仅按需预拉脏会话并向全部直连在线 `exec.run` 同伴并发唯一 1 次 1-hop `CheckOccupancy` 验冲突、凭回复向量拉齐领先进度并配合 **10 秒**内存短声明 `RunClaim`（按 `node_id` 决胜）破冰，落盘点火后立刻本地释放声明并在后台有序异步完成 `PresenceSync -> ReleaseClaim`。无任何在线 `exec.run` 同伴的孤岛直接放行开跑。
 
 ## 放弃的方案与原因
 

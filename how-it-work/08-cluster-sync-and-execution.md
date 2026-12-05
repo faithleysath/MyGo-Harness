@@ -132,17 +132,20 @@ MyGo Harness 的数据同步建立在**半格律（Semilattice）CRDT** 上—�
 - **本地占有与私有叠加态**：本机运行模型或挂着后台 `codemode` 任务时，占有记录写入内存 `PresenceState`，高频 `running`/`pausing` 状态只写本地 `sessions.local_status` 绝不上网，停稳回 `idle`/`paused` 才写回共享 `status`。
 - **白板视野按 ACL 过滤**：`PresenceSync` 发出前，若对端既没有 `sessions_read` 也没有 `exec.control`（例如 `Worker`），清空 `sessions` 列表只交换网络诊断摘要，不把正在跑的会话 ID 暴露给 `Worker`；收到对端白板时，若对方没有 `exec.run` 权限，同样忽略其上报的会话占有，防止恶意 `Worker` 假报占有卡死主节点会话。
 
-### 2. 门口敲门与离线 `Worker` 豁免（`online_exec_run_peers`）
+### 2. 门口敲门、0-RTT 本机发信与离线 `Worker` 豁免（`online_exec_run_peers`）
 
-调 `PUT /sessions/{sid}/run`、删会话（`DELETE /sessions/{sid}`）或剪枝（`DELETE /sessions/{sid}/branches/{head_id}`）时，门禁 `acquire_connected_gate` / `acquire_delete_gate` 先算出 **`online_exec_run_peers`**：
-- **若本机自身既无 `exec.run` 也无 `exec.control`**（比如你在 `Worker` 机器上起了纯本地会话），直接返回空列表、不向集群发任何探测；
-- **若本机是 `Admin` / `Member`**，只挑选当前在线且治理视图中 **`exec.run == true`** 的成员节点参与 1-hop `CheckOccupancy` 探测。**`Worker` 与 `Observer` 无论在线还是掉线，都不会进入探测名单，因此永远不会拖慢或阻塞 `Admin`/`Member` 跑会话或删会话！**
+在跨地域广域网集群（例如笔记本直连 200 ms 延迟的云端 VPS）里，本机发消息如果每次都先串行同步目录、同步正文再敲门并同步等通知回包，会凭空增加 1 秒以上的卡顿。因此 MyGo 把**投信热路径**与**开跑门禁**拆得极干净：
 
-其余四步敲门流程与既有纯 AP 保证完全一致：
+- **常规本机投信（`POST /sessions/{sid}/messages`）与元数据改写（`PATCH /sessions/{sid}` 非切分支）做到 `0 RTT`**：`resolve_session_writer(sid, probe_remote = false)` 直接查看实时白板 `PresenceState`——若已知远端节点正在运行此会话则立刻单跳转发（实现实时 `steer`）；若无人占有则走 `sync_session_on_demand`（本地干净热会话 **0 RTT** 直接落盘，输入框毫秒级清空上屏）。仅对撤回（`DELETE /messages/{mid}`）与切换分支头（`active_head`）保留 `probe_remote = true` 发起 1 次 `CheckOccupancy`（并顺手复用回包里的 `session_vector` 检出领先对端按需追平）。
+- **开跑与删会话门禁只对在线 `exec.run` 成员敲门（`1 RTT`）**：调 `PUT /sessions/{sid}/run`、删会话（`DELETE /sessions/{sid}`）或剪枝（`DELETE /sessions/{sid}/branches/{head_id}`）时，门禁 `acquire_connected_gate` / `acquire_delete_gate` 先算出 **`online_exec_run_peers`**：
+  - **若本机自身既无 `exec.run` 也无 `exec.control`**（比如你在 `Worker` 机器上起了纯本地会话），直接返回空列表、不向集群发任何探测；
+  - **若本机是 `Admin` / `Member`**，只挑选当前在线且治理视图中 **`exec.run == true`** 的成员节点参与 1-hop `CheckOccupancy` 探测。**`Worker` 与 `Observer` 无论在线还是掉线，都不会进入探测名单，因此永远不会拖慢或阻塞 `Admin`/`Member` 跑会话或删会话！**
+
+其余四步敲门流程既守住 1-hop 防双跑，又把常态往返压到唯一 1 次：
 1. **单机或断网孤岛直接放行**（无在线 `exec.run` 同伴时本地验完即跑）；
-2. **先 `sync_session_best_effort` 预拉、查白板，再立 10 秒自清抢跑便签 `RunClaim`**；
-3. **向在线 `exec.run` 同伴并发 1-hop `CheckOccupancy`（超时 `3s`）**：遇已删墓碑拉回返 `404`；遇活跃占有或同毫秒抢跑返 `409`（同毫秒按 `node_id` 字典序破冰重试最多 6 次）；遇对方进度领先先放便签走 `sync_session_strict` 追平再重探；遇健康在线成员探针超时绝不静默放行，重试耗尽返 `503`；
-4. **验分支补附件、便签升格 `committing` 落盘点火、广播白板并 `ReleaseClaim`**：正式开跑后零心跳，中途断网绝不杀任务。
+2. **先走按需 `sync_session_on_demand`（干净热会话 0 RTT，脏/冷/不完整会话先并发 `tokio::join!` 追平保护 `CLAIM_TTL`），查白板后立 10 秒自清抢跑便签 `RunClaim`**（若本地缺会话引用的新模型/供应商目录则自动补拉一次目录并重试）；
+3. **向在线 `exec.run` 同伴并发唯一 1 次 1-hop `CheckOccupancy`（超时 `3s`）**：遇已删墓碑拉回返 `404`；遇活跃占有或同毫秒抢跑返 `409`（同毫秒按 `node_id` 字典序破冰重试最多 6 次）；遇对方进度领先先放便签走 `sync_session_strict`（内部 `CatalogSync` 与 `SessionSync` 并发执行）追平再重探；遇健康在线成员探针超时绝不静默放行，重试耗尽返 `503`；
+4. **验分支补附件、便签升格 `committing` 落盘点火、同步释放本地便签并立刻返回 HTTP，同时在后台有序异步完成 `PresenceSync -> ReleaseClaim`**：保证对端先看到新占有再撤掉临时便签，且绝不额外拖慢开跑响应；正式开跑后零心跳，中途断网绝不杀任务。
 
 ---
 
@@ -151,9 +154,10 @@ MyGo Harness 的数据同步建立在**半格律（Semilattice）CRDT** 上—�
 1. **会话执行面（`mygo/exec/1`）**：
    - `PUT /sessions/{sid}/run` 可传 `{ "node": "<id或名称>" }` 指定在线成员节点点火（WebUI 执行节点选择器自动只列有 `exec.run` 权限的节点）；若对 `Worker`/`Observer` 发起 `StartRun` 或反向由 `Worker` 操控主节点会话，`ExecServer` 入口校验双边 `exec.control` / `exec.run` 后当场返回 **`403 Forbidden`**。
    - 与合法 `Runner` 直连在线时，发消息、撤回、改标题、软硬暂停、查/杀任务与共享 SSE 中继（按 `session_id` 共享单条上游流，上限 64 路，出口 256 条 `SeenSavedItems` 去重）自动单跳转发；`SubscribeSessionEvents` 同样要求调用方具备 `sessions_read` 或 `exec.control`。
-2. **跨节点原语能力面（`mygo/cap/1`，[src/cluster/cap.rs](../src/cluster/cap.rs)）**：
+2. **跨节点原语能力面与单跳远程视角代理（`mygo/cap/1`，[src/cluster/cap.rs](../src/cluster/cap.rs)）**：
    - 沙箱内 `cluster.nodes()` 会为每个节点返回 `{ id, name, ..., role, exec_run, capabilities }`，明确告知模型对每个节点可调用哪些原语；
-   - `CapServer::handle_stream` 在受理每条跨节点 `fs.*` / `http.request` / `proc.exec` / `mcp.*` / `mygo.request` 前，实时计算 `effective_remote_capabilities(调用方 ACL, 目标机 ACL, 调用方 ID, 目标机 ID, 目标机本地天花板)`——**调用方允许调、目标机允许提供、且未被目标机 `--cap-deny`/`--worker-mode` 禁止**三者同时满足才放行，否则立刻返回带标准错误码的 **`EACCES`**。因此 `Admin`/`Member` 可以安全指挥 `Worker` 读写文件、跑命令、调本机 MCP，而 `Worker` 反向触碰 `Admin`/`Member` 的任何原语都会被硬拦截。
+   - `CapServer::handle_stream` 在受理每条跨节点 `fs.*` / `http.request` / `proc.exec` / `mcp.*` / `mygo.request` 前，实时计算 `effective_remote_capabilities(调用方 ACL, 目标机 ACL, 调用方 ID, 目标机 ID, 目标机本地天花板)`——**调用方允许调、目标机允许提供、且未被目标机 `--cap-deny`/`--worker-mode` 禁止**三者同时满足才放行，否则立刻返回带标准错误码的 **`EACCES`**。因此 `Admin`/`Member` 可以安全指挥 `Worker` 读写文件、跑命令、调本机 MCP，而 `Worker` 反向触碰 `Admin`/`Member` 的任何原语都会被硬拦截；
+   - 宿主节点的单跳远程 WebUI/API 反代（`ANY /nodes/{node_id}/api/{*rest}`，[ADR-0019](../docs/adr/0019-single-hop-remote-webui-and-api-proxy.md)）同样直接复用 `cap` 通道的 `CapReq::HttpStream { method: "mygo.request", stream_response: true }`（`proxy_remote_http`），与沙箱远端调用共享同一套 `mygo_api` 双向 ACL 与本地天花板校验，零额外 ALPN 协议开销。
 
 ---
 

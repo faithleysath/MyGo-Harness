@@ -6,7 +6,7 @@
 - 想知道日常开发**必须守哪些红线**，读 [AGENTS.md](../../AGENTS.md)；
 - 准备改动核心设计、依赖、存储语义或协议前，**先扫一眼下表**，避免重复踩坑或把既有取舍“好心改坏”。
 
-## 决策索引（共 18 篇，按 5 层架构分组）
+## 决策索引（共 19 篇，按 5 层架构分组）
 
 ### A · 核心运行模型与存储底座
 
@@ -42,6 +42,7 @@
 | [0013](0013-change-driven-sync-bounded-hot-set.md) | 变更驱动同步 + 64 有界内部热集（移除公开 `/watch`） | Accepted | 砍掉会无限膨胀的公开 `/watch`，守住纯读零写副作用与空闲巡检 0 RPC |
 | [0014](0014-on-demand-quic-four-alpn-planes-and-split-wire-encoding.md) | 按需绑定 QUIC、四平面 ALPN 与分平面线编码（`postcard` vs JSON） | Accepted | 单机零 UDP 绑定；数据面与 PQ 握手切 `postcard` + 原始体直传 + 2 MiB 分块，动态控制面留 JSON，前导 `wire_version = 5` 守门 |
 | [0018](0018-pq-root-admin-governance-and-acl-cluster.md) | 后量子双层主权密钥、签名治理日志与细粒度非平权集群 ACL | Accepted | 废除平权 `cluster_secret`；`SLH-DSA` 24 词 Root 主印 + 多独立口令锁盒 `ML-DSA-65` Admin 副章 + 只增签名治理日志 + 四平面原语 ACL 隔离零数据泄露 Worker |
+| [0019](0019-single-hop-remote-webui-and-api-proxy.md) | 单跳远程节点 WebUI 与 API 视角反代（目标节点自供前端 + 仅外层路由防多跳） | Accepted | 外层挂载 `/nodes/{id}/` 引导壳与 `/nodes/{id}/api/*` 反代且绝不入 `internal_router` 防多跳；复用 `mygo/cap/1` 透传目标节点自配套前端防版本漂移，拦截 `/cluster/root/*` |
 
 ### E · 零膨胀依赖、内存卫生与瘦身发版
 

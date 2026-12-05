@@ -35,6 +35,7 @@ curl -fsSL https://mygo.isok.dev/install.sh | sh
 
 ```sh
 mygo exec "总结一下 ./README.md"  # 终端直接跑任务（支持 --json、-s 续聊、--timeout）
+mygo cluster status                # 无头 SSH 服务器直接管集群（支持 ticket/join/acl/admin/root 与 --json）
 mygo webui                         # 一键打开本机 WebUI 并自动登录
 mygo permissions                   # (macOS) 一键完成本机自签与无人值守权限向导
 mygo service status                # 查看 WebUI 地址、一次性 Bearer Token 与 P2P UDP 端口
@@ -53,12 +54,12 @@ mygo daemon --foreground  # 前台运行，日志输出到 stderr
 
 ### 核心亮点
 
-- **单二进制与极致轻量**：纯 Rust（`1.100.0`，edition 2024）构建，内嵌约 106 KB gzip 的 Preact 前端与 Scalar OpenAPI 文档，底层采用只增 SQLite 账本、顺手拼车合批落盘与可分叉上下文 DAG。
+- **单二进制与极致轻量**：纯 Rust（`1.100.0`，edition 2024）构建，内嵌约 112 KB gzip 的 Preact 前端与 Scalar OpenAPI 文档，底层采用只增 SQLite 账本、顺手拼车合批落盘与可分叉上下文 DAG。
 - **极简 2-Tool `codemode` 车间**：外层只给模型 `codemode` 与 `codemode_wait` 两把工具；在 QuickJS（`rquickjs`）沙箱内自由编排跨节点 `fs`、`http`、`proc.exec`、`mcp` 与 `mygo.request`（含跨节点流式读写），只返回提炼结果，省下大量多轮 Token。
-- **后量子私有 P2P 集群与细粒度 ACL**：默认单机态零端口监听，建群或入群后按需双栈绑定 `UDP 26947` 并以 `aws-lc-rs` 统一启用 TLS 1.3 后量子混合密钥交换（`X25519MLKEM768`）；采用 24 词 BIP-39 助记词派生的 `SLH-DSA-SHA2-128s` Root 主印（永不落盘）+ 任意数量独立口令锁盒（`Argon2id + ChaCha20-Poly1305`）的 `ML-DSA-65` Admin 副章 + 纯后量子节点身份（`nod_...`），支持一次性入群券、离线工牌、只增签名治理日志（`gov_events`）硬吊销与原语级 ACL 档位（`Admin` / `Member` / `Worker` / `Observer` 叠加本机 `--cap-deny` / `--worker-mode` 硬上限）——受限 `Worker` 仅提供远端 `fs`/`proc`/`http`/`mcp` 能力，不同步会话与 API 密钥、禁止反打且掉线不阻塞主节点；并保留动态域名 SRV/`A`/`AAAA`、公网地址自愈、1 跳同伴信令打洞/私有中继与半格律 CRDT 无冲突合流。
+- **后量子私有 P2P 集群、远程视角代理与细粒度 ACL**：默认单机态零端口监听，建群或入群后按需双栈绑定 `UDP 26947` 并以 `aws-lc-rs` 统一启用 TLS 1.3 后量子混合密钥交换（`X25519MLKEM768`）；采用 24 词 BIP-39 助记词派生的 `SLH-DSA-SHA2-128s` Root 主印（永不落盘）+ 任意数量独立口令锁盒（`Argon2id + ChaCha20-Poly1305`）的 `ML-DSA-65` Admin 副章 + 纯后量子节点身份（`nod_...`），支持一次性入群券、离线工牌、只增签名治理日志（`gov_events`）硬吊销与原语级 ACL 档位（`Admin` / `Member` / `Worker` / `Observer` 叠加本机 `--cap-deny` / `--worker-mode` 硬上限）——受限 `Worker` 仅提供远端 `fs`/`proc`/`http`/`mcp` 能力，不同步会话与 API 密钥、禁止反打且掉线不阻塞主节点；支持动态域名 SRV/`A`/`AAAA`、公网地址自愈、1 跳同伴信令打洞/私有中继、半格律 CRDT 无冲突合流、本机 0-RTT 发消息秒上屏，以及免 SSH 转发的**单跳远程节点 WebUI 视角切换**（`/nodes/{node_id}/`，直接经后量子 QUIC 拉取目标节点自配套前端与接口）。
 - **三大主流协议与可视化定价**：原生支持 **OpenAI Responses**（启用 `strict: true` 严格工具 schema）、**OpenAI Chat Completions** 与 **Anthropic Messages**（支持 `5m`/`1h` 提示词缓存 TTL、三断点滑动缓存与 `cache_write_1h` 独立计费）；在线对接 [`models.dev`](https://models.dev/) 供应商预设与定价、一键拉取远端模型列表、可视化价格表编辑与整数纳美元精确计费。
 - **完整 MCP 与 OAuth 2.1**：支持 `stdio`（带 Unix 崩溃生命线 / Windows `JobObject` 进程树托管）与 `streamable-http` 双传输及 OAuth 2.1，支持节点私有或全群共享。
-- **三平台统一 CLI**：macOS、Linux、Windows 提供一致的 `exec`、`webui`、`daemon`、`install`、`uninstall`、`service`、`update` 体验（Linux/macOS 支持 `--system`，三平台统一支持 `--channel stable|prerelease`、`--source`）；macOS 额外提供最小 `MyGo Harness.app` 封装、本机自签防升级掉权与 CLI/WebUI 一键权限向导（`mygo permissions`）。
+- **三平台统一 CLI**：macOS、Linux、Windows 提供一致的 `exec`、`cluster`、`webui`、`daemon`、`install`、`uninstall`、`service`、`update` 体验（Linux/macOS 支持 `--system`，三平台统一支持 `--channel stable|prerelease`、`--source`）；其中 `mygo cluster` 面向无头 SSH 服务器提供完整集群运维命令（无回显终端口令/助记词输入、裸编码串 `stdout` 管道友好与 `--json`）；macOS 额外提供最小 `MyGo Harness.app` 封装、本机自签防升级掉权与 CLI/WebUI 一键权限向导（`mygo permissions`）。
 
 ### 架构与文档
 

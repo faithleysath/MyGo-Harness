@@ -14,15 +14,15 @@ MyGo Harness 是一个用 Rust（`1.100.0`，edition 2024）编写的极简常�
 
 ```mermaid
 flowchart TB
-    Client["外部客户端 / mygo exec / 浏览器 WebUI"] -->|TCP + Bearer Token| TcpRouter["TCP 监听（默认 127.0.0.1:26946..27045）"]
+    Client["外部客户端 / mygo exec / mygo cluster / 浏览器 WebUI"] -->|TCP + Bearer Token| TcpRouter["TCP 监听（默认 127.0.0.1:26946..27045）"]
     Client -->|"Unix Socket（免 Token，限 Unix）"| UnixRouter["Unix Socket（mygo-uid/mygo.sock）"]
 
     TcpRouter --> Auth["恒定时间 Bearer 鉴权"]
     TcpRouter -->|回环地址免鉴权| Docs["/docs 与 /openapi.json"]
-    TcpRouter --> WebUI["内嵌 Preact WebUI（/ 与 /ui/*）"]
+    TcpRouter --> WebUI["内嵌 Preact WebUI（/、/ui/* 与 /nodes/{id}/ 引导壳）"]
     UnixRouter --> WebUI
 
-    Auth --> ApiLayer["Axum HTTP 路由 + 统一 SSE 广播中心（Hub）"]
+    Auth --> ApiLayer["Axum HTTP 路由 + 外层单跳节点反代（/nodes/{id}/api/*）+ 统一 SSE 广播中心（Hub）"]
     UnixRouter --> ApiLayer
 
     subgraph Runtime["主进程：单线程 Tokio 运行时 + 独占 SQLite 记账员"]
@@ -40,7 +40,7 @@ flowchart TB
     subgraph Sandbox["QuickJS 车间（每任务 96 MiB 内存 / 256 KiB 栈）"]
         Pool --> VM["QuickJS 异步脚本 + 64 微任务轮转"]
         VM -->|"cluster.node(target)（本地或 mygo/cap/1）/ task.* / session.emit / sleep"| HostIO["宿主管控 I/O（node.fs / node.http / node.proc；全局 32 槽位 / 128 流句柄）"]
-        VM -->|"node.mygo.request（免 Token 直调）"| InternalApi["目标节点内部路由（含 /openapi.json）"]
+        VM -->|"node.mygo.request（免 Token 直调）"| InternalApi["目标节点内部路由（含 /openapi.json 与 /ui/app.*，不含 /nodes/*）"]
         VM -->|"node.mcp.*"| McpPool["按会话隔离的 MCP 连接池（上限 64 条）"]
     end
 
@@ -62,9 +62,9 @@ flowchart TB
 | 第 4 篇 | [Codemode 上篇：最小完备原语、独立车间与宿主能力](04-codemode-sandbox.md) | 怎么让模型写 JS 安全干重活，既不冻住主线程也不留孤儿进程 | JS 工人池与 QuickJS 隔离、`cluster`/`session`/`task` 冻结命名空间、Web 标准全局（`TextEncoder`/`TextDecoder`、`URL`/`URLSearchParams`、`atob`/`btoa`）、跨节点流句柄与背压、`fs`（字节切片与 `realpath`）/`http`（可选重定向）/`proc.exec`（进程笼、Unix POSIX 管道崩溃生命线、非交互环境净化与 1 MiB 首尾保留）、`node.mygo.request`、256 KiB 文本 / 52 MiB 媒体双预算与 `savepoint` 落盘 |
 | 第 5 篇 | [Codemode 下篇：前后台分流、原地等信、实时透视与租期恢复](05-codemode-lifecycle.md) | 脚本跑久了怎么办、没跑完怎么不轮询等信、怎么查进度和防死循环 | 两把外层工具与沙箱内 `task.*`、前后台双轨配额与前台应急预留、90 秒后台欠条、`codemode_event` 与 `wake`、门外双信箱分叉、`codemode_wait` 唤醒弦与 `trigger_code` 探针、`LiveState` 指纹去重、2 小时租期与 `invalidated_warnings`、3 秒等遗言 |
 | 第 6 篇 | [外部工具扩展：MCP 协议、双传输与 OAuth 2.1](06-mcp-and-oauth.md) | 脚本怎么连外部工具，怎么防泄密、防 SSRF、并发和跨节点刷新不丢令牌 | 按会话懒连接池、标准 `initialize` 握手与按通知能力缓存、Stdio 两槽预占、`BinaryData` 打包、结构化错误脱敏与未知结果语义、诊断体检、OAuth 2.1 全链路（含受 SSRF 保护的 RFC 7009 撤销）、`EpochLwwAction` 纪元时间戳、`shared` 开关与跨节点刷新协调 |
-| 第 7 篇 | [实时流、HTTP API、内置文档与 WebUI](07-realtime-api-and-webui.md) | 打字机实时流怎么不错不漏、前端怎么同步状态、接口怎么暴露 | 统一 `Hub` 单通道预组帧 SSE（共享 `Bytes`、容量 256）与取消安全 `lag_recovery`、`ALPN mygo/exec/1` 按会话共享跨节点中继、59 路径 / 78 操作接口全景（含完整 `/cluster/*` 治理接口、`GET /calls?ids=...` 与 `GET/DELETE /attachments`）、三条路由面、Scalar 文档、编译期 ETag 内嵌 Preact WebUI（`appStore.ts` + 集群治理页 + 引用计数媒体缓存） |
-| 第 8 篇 | [私有集群：后量子主权治理、无冲突同步与 1-hop 协作](08-cluster-sync-and-execution.md) | 谁有资格拉人踢人、怎么安全接入零数据泄露的 Worker 算力机、多机数据怎么自动合流与防撞车 | 双层后量子主权（24 词 `SLH-DSA` Root + 多独立 `Argon2id` 锁盒 `ML-DSA-65` Admin 副章）、纯后量子 `nod_...` 身份、`wire v5` 握手与一次性入群券/离线工牌、只增签名治理日志 `gov_events` 与两阶段重放、四平面原语级 ACL + 本地天花板、按权限裁剪的半格律 CRDT（29 张表）、1-hop 直连白板占有与面向 `exec.run` 节点的 `CheckOccupancy` 探测 |
-| 第 9 篇 | [部署运维与瘦身发布](09-deployment-testing-and-tooling.md) | 怎么跨平台安装、终端直跑、自更新、托管服务与自动发版 | 启动握手管道、Token 保密、`--cap-deny`/`--worker-mode` 本地天花板、`mygo exec` 薄 CLI 客户端、三平台 CLI 与 `mygo update`（`BLAKE3SUMS`）、Windows 托盘启动器、统一 `aws-lc-rs` 后量子 TLS 与多平台原生压缩包发布（`.tar.gz`/`.zip`/`.dmg`） |
+| 第 7 篇 | [实时流、HTTP API、内置文档与 WebUI](07-realtime-api-and-webui.md) | 打字机实时流怎么不错不漏、前端怎么同步状态、接口怎么暴露、如何免 SSH 切远程节点视角 | 统一 `Hub` 单通道预组帧 SSE（共享 `Bytes`、容量 256）与取消安全 `lag_recovery`、`ALPN mygo/exec/1` 按会话共享跨节点中继、60 路径 / 83 操作接口全景（含完整 `/cluster/*` 治理接口与外层独占的单跳节点反代 `/nodes/{node_id}/api/*`）、三条路由面、Scalar 文档、编译期 ETag 内嵌 Preact WebUI（`appStore.ts` + 目标节点自供前端的 `/nodes/{node_id}/` 视角切换 + 极简 3 组定向 ACL 集群页 + 引用计数媒体缓存） |
+| 第 8 篇 | [私有集群：后量子主权治理、无冲突同步与 1-hop 协作](08-cluster-sync-and-execution.md) | 谁有资格拉人踢人、怎么安全接入零数据泄露的 Worker 算力机、多机数据怎么自动合流、怎么既防撞车又低延迟发信 | 双层后量子主权（24 词 `SLH-DSA` Root + 多独立 `Argon2id` 锁盒 `ML-DSA-65` Admin 副章）、纯后量子 `nod_...` 身份、`wire v5` 握手与一次性入群券/离线工牌、只增签名治理日志 `gov_events` 与两阶段重放、四平面原语级 ACL + 本地天花板、按权限裁剪的半格律 CRDT（29 张表）与并发补拉、1-hop 直连白板（0-RTT 本机发信 + 1-RTT 敲门开跑 + 后台有序释放声明）与 `mygo/cap/1` 单跳视角反代 |
+| 第 9 篇 | [部署运维与瘦身发布](09-deployment-testing-and-tooling.md) | 怎么跨平台安装、终端直跑、SSH 管集群、自更新、托管服务与自动发版 | 启动握手管道、Token 保密、`--cap-deny`/`--worker-mode` 本地天花板、`mygo exec` 与无头 SSH 集群管理工具 `mygo cluster`（共享本机发现 + 零新增 crate 无回显终端输入）、三平台 CLI 与 `mygo update`（`BLAKE3SUMS`）、Windows 托盘启动器、统一 `aws-lc-rs` 后量子 TLS 与多平台原生压缩包发布（`.tar.gz`/`.zip`/`.dmg`） |
 
 ---
 
@@ -91,3 +91,4 @@ flowchart TB
 | **`LiveState` 与 `invalidated_warnings`** | 内存中实时抄送 `console`、子进程管道尾部和 MCP 阶段；作废表负责屏蔽门外已过时的续租提醒 | [第 5 篇](05-codemode-lifecycle.md) |
 | **世代号（`generation`）** | 每次 MCP OAuth 登录发一块唯一新牌子，配合端点指纹 `auth_fingerprint` 防迟到回调或刷新任务把已注销或换了地址的登录复活 | [第 6 篇](06-mcp-and-oauth.md) |
 | **统一 SSE 通道、`gapOpen` 与 `X-History-View`** | 服务端通过 `Hub` 单会话统一通道（容量 256）按序推送成品与草稿，掉队走取消安全的 `lag_recovery`；`X-History-View` 校验历史视图连续性，前端重连锁游标补缺口，切分支直接重拉 | [第 7 篇](07-realtime-api-and-webui.md) |
+| **单跳远程节点视角代理（`/nodes/{id}/`）** | 宿主节点仅在外层路由挂载引导壳与 `/nodes/{id}/api/*` 单跳 QUIC 反代（绝不进 `internal_router` 防多跳，拦截 `/cluster/root/*`），直接加载目标节点自配套前端，免 SSH 转发且杜绝前后端版本漂移 | [第 7 篇](07-realtime-api-and-webui.md) |
