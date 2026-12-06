@@ -44,6 +44,7 @@ import type {
   LlmCallInfo,
   MediaKind,
   ModelInfo,
+  ProfileInfo,
   ProviderInfo,
   RetryNotice,
   SessionDeletedEvent,
@@ -66,6 +67,7 @@ export interface AppState {
   authed: boolean | null;
   providers: ProviderInfo[];
   models: ModelInfo[];
+  profiles: ProfileInfo[];
   sessions: SessionInfo[];
   activeId: string | null;
   clusterStatus: ClusterStatus | null;
@@ -83,6 +85,7 @@ export interface AppState {
   summary: CallsSummary | null;
   callsById: Map<string, LlmCallInfo>;
   contextRefreshNonce: number;
+  graphRefreshNonce: number;
   sseStatus: SseStatus;
   globalSseStatus: SseStatus;
   bannerErr: string;
@@ -103,6 +106,7 @@ function initialState(): AppState {
     authed: null,
     providers: [],
     models: [],
+    profiles: [],
     sessions: [],
     activeId: null,
     clusterStatus: null,
@@ -120,6 +124,7 @@ function initialState(): AppState {
     summary: null,
     callsById: new Map(),
     contextRefreshNonce: 0,
+    graphRefreshNonce: 0,
     sseStatus: "open",
     globalSseStatus: "open",
     bannerErr: "",
@@ -403,11 +408,12 @@ export function notifyServiceRestarting(): void {
 }
 
 export async function loadCatalog(): Promise<void> {
-  const [providers, models] = await Promise.all([
+  const [providers, models, profiles] = await Promise.all([
     apiFetch<ProviderInfo[]>("/providers?include_archived=true"),
     apiFetch<ModelInfo[]>("/models?include_archived=true"),
+    apiFetch<ProfileInfo[]>("/profiles").catch(() => [] as ProfileInfo[]),
   ]);
-  patchState({ providers, models });
+  patchState({ providers, models, profiles });
 }
 
 export function syncGlobal(): void {
@@ -559,6 +565,7 @@ function startActiveSession(sid: string | null): void {
           summary: sum,
           tasks: tlist,
           contextRefreshNonce: cur.contextRefreshNonce + 1,
+          graphRefreshNonce: cur.graphRefreshNonce + 1,
         }));
         syncTaskPolling();
         const visible = state.itemsState.sid === sid ? state.itemsState.list : EMPTY_ITEMS;
@@ -723,17 +730,24 @@ function startActiveSession(sid: string | null): void {
         }));
         syncTaskPolling();
         triggerSidecars();
+      } else if (name === "graph.updated" || name === "graph.layout") {
+        patchState((cur) => ({ graphRefreshNonce: cur.graphRefreshNonce + 1 }));
       } else if (name === "session.updated") {
         const updated = data as SessionInfo;
         globalSync?.touchSession(sid);
         patchState((cur) => ({
           sessions: cur.sessions.map((s) => (s.id === updated.id ? updated : s)),
+          graphRefreshNonce: cur.graphRefreshNonce + 1,
         }));
         syncTaskPolling();
       } else if (name === "session.reset") {
         closedCalls.clear();
         closedItems.clear();
-        patchState({ draft: null, retryNotice: null });
+        patchState((cur) => ({
+          draft: null,
+          retryNotice: null,
+          graphRefreshNonce: cur.graphRefreshNonce + 1,
+        }));
         globalSync?.touchSession(sid);
         apiFetch<SessionInfo>(`/sessions/${sid}`)
           .then((sess) => {
@@ -888,7 +902,7 @@ function startGlobal(): void {
         sync.onEvent(name, data as SessionStatusEvent);
       } else if (name === "session.deleted") {
         sync.onEvent(name, data as SessionDeletedEvent);
-      } else if (name === "catalog.updated") {
+      } else if (name === "catalog.updated" || name === "profile.created" || name === "profile.updated" || name === "profile.deleted") {
         void loadCatalog().catch(() => {});
       } else if (name === "cluster.updated") {
         void refreshClusterBadge();
@@ -1011,30 +1025,35 @@ export function onToggleTasksOpen(open: boolean): void {
   }
 }
 
-export async function createSession(): Promise<"ok" | "no_models" | "error"> {
+export async function createSession(profileId?: string): Promise<"ok" | "no_models" | "error"> {
   setBannerErr("");
   try {
-    const available = state.models.filter((x) => !x.archived_at && !x.provider_archived_at);
-    if (available.length === 0) {
-      setBannerErr(msg("Add an active model before creating a session."));
-      return "no_models";
-    }
-    let savedModelId: string | null = null;
-    let savedEffort: string | null = null;
-    let savedCacheTtl: string | null = null;
-    try {
-      savedModelId = localStorage.getItem(scopedStorageKey("mygo_last_model_id"));
-      savedEffort = localStorage.getItem(scopedStorageKey("mygo_last_reasoning_effort"));
-      savedCacheTtl = localStorage.getItem(scopedStorageKey("mygo_last_cache_ttl"));
-    } catch {}
-    const selected =
-      (savedModelId ? available.find((x) => x.id === savedModelId) : undefined) || available[0];
-    const body: Record<string, unknown> = { model_id: selected.id };
-    if (savedEffort && selected.reasoning_efforts.includes(savedEffort)) {
-      body.reasoning_effort = savedEffort;
-    }
-    if (savedCacheTtl && selected.cache_ttls?.includes(savedCacheTtl)) {
-      body.cache_ttl = savedCacheTtl;
+    const body: Record<string, unknown> = {};
+    if (profileId) {
+      body.profile_id = profileId;
+    } else {
+      const available = state.models.filter((x) => !x.archived_at && !x.provider_archived_at);
+      if (available.length === 0) {
+        setBannerErr(msg("Add an active model before creating a session."));
+        return "no_models";
+      }
+      let savedModelId: string | null = null;
+      let savedEffort: string | null = null;
+      let savedCacheTtl: string | null = null;
+      try {
+        savedModelId = localStorage.getItem(scopedStorageKey("mygo_last_model_id"));
+        savedEffort = localStorage.getItem(scopedStorageKey("mygo_last_reasoning_effort"));
+        savedCacheTtl = localStorage.getItem(scopedStorageKey("mygo_last_cache_ttl"));
+      } catch {}
+      const selected =
+        (savedModelId ? available.find((x) => x.id === savedModelId) : undefined) || available[0];
+      body.model_id = selected.id;
+      if (savedEffort && selected.reasoning_efforts.includes(savedEffort)) {
+        body.reasoning_effort = savedEffort;
+      }
+      if (savedCacheTtl && selected.cache_ttls?.includes(savedCacheTtl)) {
+        body.cache_ttl = savedCacheTtl;
+      }
     }
     const s = await apiFetch<SessionInfo>("/sessions", { method: "POST", body });
     try {

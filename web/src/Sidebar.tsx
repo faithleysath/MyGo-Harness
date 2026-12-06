@@ -4,7 +4,7 @@ import { PROXIED_NODE_ID, formatAbsTime, nodeWebuiUrl } from "./api.ts";
 import { dateGroupLabelLoc, formatRelTimeLoc, statusText, useI18n } from "./i18n.ts";
 import { BrandMark, Icon } from "./Icons.tsx";
 import type { SettingsTabId } from "./Settings.tsx";
-import type { ClusterStatus, SessionInfo, SseStatus, ThemePref, UpdateCheck } from "./types.ts";
+import type { ClusterStatus, ProfileInfo, SessionInfo, SseStatus, ThemePref, UpdateCheck } from "./types.ts";
 import { InlineConfirm } from "./ui.tsx";
 
 export const SIDEBAR_DEFAULT_WIDTH = 256;
@@ -17,6 +17,7 @@ export function clampSidebarWidth(w: number): number {
 
 export interface SidebarProps {
   sessions: SessionInfo[];
+  profiles: ProfileInfo[];
   activeId: string | null;
   open: boolean;
   collapsed: boolean;
@@ -30,7 +31,7 @@ export interface SidebarProps {
   themePref: ThemePref;
   searchInputRef: RefObject<HTMLInputElement | null>;
   onSelect: (id: string) => void;
-  onCreate: () => void;
+  onCreate: (profileId?: string) => void;
   onDelete: (id: string) => void;
   onCycleTheme: () => void;
   onOpenSettingsTab: (tab: SettingsTabId) => void;
@@ -42,6 +43,7 @@ export interface SidebarProps {
 
 export function Sidebar({
   sessions,
+  profiles,
   activeId,
   open,
   collapsed,
@@ -69,9 +71,29 @@ export function Sidebar({
   const [query, setQuery] = useState("");
   const [resizing, setResizing] = useState(false);
   const [viewMenuOpen, setViewMenuOpen] = useState(false);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const asideRef = useRef<HTMLElement>(null);
   const viewSwitcherRef = useRef<HTMLDivElement>(null);
+  const profileMenuRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
+
+  useEffect(() => {
+    if (!profileMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (profileMenuRef.current && !profileMenuRef.current.contains(e.target as Node)) {
+        setProfileMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setProfileMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [profileMenuOpen]);
 
   useEffect(() => {
     if (!viewMenuOpen) return;
@@ -344,20 +366,67 @@ export function Sidebar({
                 )}
               </div>
             )}
-            <button
-              type="button"
-              class="new-session-btn"
-              title={`${t("New Session")} (Alt+N)`}
-              onClick={() => {
-                onCreate();
-                onClose();
-              }}
-            >
-              <span class="row gap-1 truncate">
-                <Icon n="plus" s={14} />
-                <span class="truncate">{t("New Session")}</span>
-              </span>
-            </button>
+            <div class="new-session-wrap" ref={profileMenuRef}>
+              <div class={`new-session-row ${profiles.length > 0 ? "has-profiles" : ""}`}>
+                <button
+                  type="button"
+                  class="new-session-btn"
+                  title={`${t("New Session")} (Alt+N)`}
+                  onClick={() => {
+                    onCreate();
+                    onClose();
+                  }}
+                >
+                  <span class="row gap-1 truncate">
+                    <Icon n="plus" s={14} />
+                    <span class="truncate">{t("New Session")}</span>
+                  </span>
+                </button>
+                {profiles.length > 0 && (
+                  <button
+                    type="button"
+                    class="new-session-profile-btn"
+                    title={t("New session from profile")}
+                    aria-label={t("New session from profile")}
+                    aria-expanded={profileMenuOpen}
+                    onClick={() => setProfileMenuOpen((v) => !v)}
+                  >
+                    <Icon n="chevronDown" s={13} cls={`chev-flip ${profileMenuOpen ? "open" : ""}`} />
+                  </button>
+                )}
+              </div>
+              {profileMenuOpen && profiles.length > 0 && (
+                <div class="profile-menu" role="menu">
+                  <button
+                    type="button"
+                    class="profile-menu-item"
+                    onClick={() => {
+                      setProfileMenuOpen(false);
+                      onCreate();
+                      onClose();
+                    }}
+                  >
+                    <span class="truncate">{t("Blank session")}</span>
+                  </button>
+                  {profiles.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      class="profile-menu-item"
+                      title={p.description || p.name}
+                      onClick={() => {
+                        setProfileMenuOpen(false);
+                        onCreate(p.id);
+                        onClose();
+                      }}
+                    >
+                      <span class="truncate">{p.name}</span>
+                      {p.description && <span class="muted xs truncate">{p.description}</span>}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
 
           <div class="sessions-head">

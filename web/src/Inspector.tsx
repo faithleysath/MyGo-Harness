@@ -109,6 +109,15 @@ function summarizePayload(kind: string, p: HistoryPayload): string {
   if (kind === "reasoning") {
     return extractReasoningText(p).replace(/\s+/g, " ").trim();
   }
+  if (kind === "checkpoint") {
+    const sum = (p as Record<string, unknown>).summary;
+    return typeof sum === "string" ? sum.replace(/\s+/g, " ").trim() : "";
+  }
+  if (kind === "content_block") {
+    const title = (p as Record<string, unknown>).title;
+    const txt = extractMessageText(p.content).replace(/\s+/g, " ").trim();
+    return title ? `[${title}] ${txt}`.trim() : txt;
+  }
   if (kind === "withdrawal") return "";
   const txt = extractMessageText(p.content).replace(/\s+/g, " ").trim();
   if (txt) return txt;
@@ -442,7 +451,8 @@ export function TraceView({
 }
 
 function inferContextKind(c: ContextItem, itemsById: Map<string, HistoryItem>): string {
-  const known = itemsById.get(c.item_id)?.kind;
+  if (c.kind && c.kind !== "message_item") return c.kind;
+  const known = c.item_id ? itemsById.get(c.item_id)?.kind : undefined;
   if (known) return known;
   const p = c.payload || {};
   if (p.role === "user") return "user_message";
@@ -598,11 +608,15 @@ export function ContextView({
           key: c.position,
           kind,
           payload: c.payload || {},
-          searchText: [`pos #${c.position}`, c.item_id, c.llm_call_id, originLabel].filter(Boolean).join(" "),
+          searchText: [`pos #${c.position}`, c.item_id, c.node_id, c.llm_call_id, originLabel].filter(Boolean).join(" "),
           badges: (
             <>
               <span class="pill mono">pos #{c.position}</span>
-              <span class="muted small mono">item {c.item_id}</span>
+              {c.item_id ? (
+                <span class="muted small mono">item {c.item_id}</span>
+              ) : c.node_id ? (
+                <span class="muted small mono">node {c.node_id}</span>
+              ) : null}
               <span class={`kind-badge kind-${kind} mono`}>{kind}</span>
               {c.llm_call_id != null && <span class="muted small mono">call {c.llm_call_id}</span>}
               {originLabel && <span class="muted small mono">@{originLabel}</span>}

@@ -2,7 +2,7 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode,
-    routing::{patch, post, put},
+    routing::{get, patch, post, put},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -945,6 +945,11 @@ struct LayoutPatchReq {
 
 pub fn routes() -> Router<App> {
     Router::new()
+        .route("/sessions/{sid}/graph", get(get_graph))
+        .route(
+            "/sessions/{sid}/graph/turns/{turn_group_id}",
+            get(get_turn_detail),
+        )
         .route("/sessions/{sid}/graph/nodes", post(create_node))
         .route(
             "/sessions/{sid}/graph/nodes/{nid}",
@@ -955,6 +960,780 @@ pub fn routes() -> Router<App> {
             put(put_edge).delete(delete_edge),
         )
         .route("/sessions/{sid}/graph/layout", patch(patch_layout))
+}
+
+#[derive(Serialize)]
+struct CardLayoutView {
+    x: f64,
+    y: f64,
+    collapsed: bool,
+    color: String,
+    pinned: bool,
+}
+
+#[derive(Serialize)]
+struct GraphCardView {
+    card_id: String,
+    kind: String,
+    root_node_id: ContextNodeId,
+    head_node_id: ContextNodeId,
+    depth: i64,
+    created_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assistant_preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text_preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    char_len: Option<usize>,
+    step_count: usize,
+    tool_call_count: usize,
+    steer_count: usize,
+    attachment_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_id: Option<String>,
+    total_cost_nano_usd: i64,
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payload: Option<Value>,
+    layout: CardLayoutView,
+}
+
+#[derive(Serialize)]
+struct GraphEdgeView {
+    from_card_id: String,
+    to_card_id: String,
+    parent_node_id: ContextNodeId,
+    child_node_id: ContextNodeId,
+    ord: i64,
+    edge_kind: String,
+}
+
+#[derive(Serialize)]
+struct SessionGraphView {
+    session_id: SessionId,
+    active_head: Option<ContextNodeId>,
+    active_card_id: Option<String>,
+    active_order: Vec<String>,
+    covered_card_ids: Vec<String>,
+    cards: Vec<GraphCardView>,
+    edges: Vec<GraphEdgeView>,
+}
+
+fn preview_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    let mut out = String::new();
+    let mut count = 0;
+    for ch in trimmed.chars() {
+        if count >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
+
+fn extract_preview_from_content(content: &Value, max_chars: usize) -> (String, usize) {
+    if let Some(s) = content.as_str() {
+        return (preview_chars(s, max_chars), 0);
+    }
+    let Some(arr) = content.as_array() else {
+        return (String::new(), 0);
+    };
+    let mut texts = Vec::new();
+    let mut media = 0usize;
+    for part in arr {
+        match part.get("type").and_then(Value::as_str) {
+            Some("text" | "input_text" | "output_text" | "refusal") => {
+                if let Some(t) = part
+                    .get("text")
+                    .or_else(|| part.get("refusal"))
+                    .and_then(Value::as_str)
+                    && !t.trim().is_empty()
+                {
+                    texts.push(t.trim());
+                }
+            }
+            Some("image" | "audio" | "video") => media += 1,
+            _ => {}
+        }
+    }
+    let joined = texts.join("\n");
+    (preview_chars(&joined, max_chars), media)
+}
+
+async fn get_graph(
+    State(app): State<App>,
+    Path(sid): Path<SessionId>,
+) -> Result<Json<SessionGraphView>> {
+    if app.exec.presence().known_peer_count() > 0 {
+        app.cluster.sync_session_on_demand(sid).await?;
+    }
+    let view = app
+        .db
+        .call(move |s| build_session_graph_view(&s.conn, sid))
+        .await?;
+    Ok(Json(view))
+}
+
+fn build_session_graph_view(conn: &Connection, sid: SessionId) -> Result<SessionGraphView> {
+    let sess = session(conn, sid)?;
+
+    struct NodeRow {
+        parent_id: Option<ContextNodeId>,
+        depth: i64,
+        kind: String,
+        item_id: Option<ItemId>,
+        turn_group_id: Option<String>,
+        payload: String,
+        send_to_llm: bool,
+    }
+
+    let mut nodes: HashMap<ContextNodeId, NodeRow> = HashMap::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, parent_id, depth, kind, item_id, turn_group_id, payload, send_to_llm
+             FROM context_nodes WHERE session_id=?1",
+        )?;
+        let mut rows = stmt.query([sid])?;
+        while let Some(r) = rows.next()? {
+            let id: ContextNodeId = r.get(0)?;
+            nodes.insert(
+                id,
+                NodeRow {
+                    parent_id: r.get(1)?,
+                    depth: r.get(2)?,
+                    kind: r.get(3)?,
+                    item_id: r.get(4)?,
+                    turn_group_id: r.get(5)?,
+                    payload: r.get(6)?,
+                    send_to_llm: r.get::<_, i64>(7)? != 0,
+                },
+            );
+        }
+    }
+
+    let mut raw_edges: HashMap<ContextNodeId, Vec<(i64, ContextNodeId)>> = HashMap::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT child_id, ord, parent_id FROM context_edges
+             WHERE session_id=?1 AND deleted=0
+             ORDER BY child_id, ord ASC, parent_id ASC",
+        )?;
+        let mut rows = stmt.query([sid])?;
+        while let Some(r) = rows.next()? {
+            raw_edges
+                .entry(r.get(0)?)
+                .or_default()
+                .push((r.get(1)?, r.get(2)?));
+        }
+    }
+
+    let mut pruned_roots: HashSet<ContextNodeId> = HashSet::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT context_node_id FROM pruned_context_nodes WHERE session_id=?1",
+        )?;
+        let mut rows = stmt.query([sid])?;
+        while let Some(r) = rows.next()? {
+            pruned_roots.insert(r.get(0)?);
+        }
+    }
+
+    let parents_of = |nid: ContextNodeId| -> Vec<(i64, ContextNodeId)> {
+        if let Some(list) = raw_edges.get(&nid)
+            && !list.is_empty()
+        {
+            return list.clone();
+        }
+        nodes
+            .get(&nid)
+            .and_then(|n| n.parent_id)
+            .map(|p| vec![(0, p)])
+            .unwrap_or_default()
+    };
+
+    // Determine pruned nodes (any node with a pruned ancestor) so deleted branches stay hidden.
+    let mut pruned_memo: HashMap<ContextNodeId, bool> = HashMap::with_capacity(nodes.len());
+    if !pruned_roots.is_empty() {
+        let mut all_ids: Vec<ContextNodeId> = nodes.keys().copied().collect();
+        all_ids.sort();
+        for nid in all_ids {
+            let mut stack = vec![nid];
+            let mut visited = HashSet::new();
+            let mut is_p = false;
+            while let Some(cur) = stack.pop() {
+                if let Some(&known) = pruned_memo.get(&cur) {
+                    if known {
+                        is_p = true;
+                        break;
+                    }
+                    continue;
+                }
+                if pruned_roots.contains(&cur) {
+                    is_p = true;
+                    break;
+                }
+                if !visited.insert(cur) {
+                    continue;
+                }
+                for (_, p) in parents_of(cur) {
+                    stack.push(p);
+                }
+            }
+            pruned_memo.insert(nid, is_p);
+        }
+    }
+
+    let mut settled_set: HashSet<ContextNodeId> = HashSet::new();
+    {
+        let mut stmt =
+            conn.prepare_cached("SELECT context_node_id FROM turn_settled WHERE session_id=?1")?;
+        let mut rows = stmt.query([sid])?;
+        while let Some(r) = rows.next()? {
+            settled_set.insert(r.get(0)?);
+        }
+    }
+
+    let mut layouts: HashMap<String, (f64, f64, bool, String)> = HashMap::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT node_id, x, y, collapsed, color FROM node_layout WHERE session_id=?1",
+        )?;
+        let mut rows = stmt.query([sid])?;
+        while let Some(r) = rows.next()? {
+            layouts.insert(
+                r.get(0)?,
+                (r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0, r.get(4)?),
+            );
+        }
+    }
+
+    // Group visible nodes into cards.
+    let mut node_to_card: HashMap<ContextNodeId, String> = HashMap::new();
+    let mut turn_groups: HashMap<String, Vec<ContextNodeId>> = HashMap::new();
+    let mut standalone_nodes: Vec<ContextNodeId> = Vec::new();
+
+    for (nid, node) in &nodes {
+        if pruned_memo.get(nid).copied().unwrap_or(false) {
+            continue;
+        }
+        match node.kind.as_str() {
+            "message_item" => {
+                let gid = node
+                    .turn_group_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| nid.to_string());
+                node_to_card.insert(*nid, gid.clone());
+                turn_groups.entry(gid).or_default().push(*nid);
+            }
+            "system_block" | "content_block" | "checkpoint" => {
+                let cid = nid.to_string();
+                node_to_card.insert(*nid, cid);
+                standalone_nodes.push(*nid);
+            }
+            "custom" => {
+                let val: Value = serde_json::from_str(&node.payload).unwrap_or(Value::Null);
+                if val.get("canvas_visible").and_then(Value::as_bool) == Some(true) {
+                    let cid = nid.to_string();
+                    node_to_card.insert(*nid, cid);
+                    standalone_nodes.push(*nid);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Preload item metadata and llm_calls costs for turn aggregation in bounded SQL queries.
+    let mut item_info: HashMap<ItemId, (String, Value, Option<crate::id::CallId>)> = HashMap::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, kind, payload, llm_call_id FROM items WHERE session_id=?1",
+        )?;
+        let mut rows = stmt.query([sid])?;
+        while let Some(r) = rows.next()? {
+            item_info.insert(r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?));
+        }
+    }
+    let mut call_info: HashMap<crate::id::CallId, (String, i64)> = HashMap::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, model_id, coalesce(cost_nano_usd, 0) FROM llm_calls WHERE session_id=?1",
+        )?;
+        let mut rows = stmt.query([sid])?;
+        while let Some(r) = rows.next()? {
+            call_info.insert(r.get(0)?, (r.get(1)?, r.get(2)?));
+        }
+    }
+    let mut att_counts: HashMap<String, usize> = HashMap::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT item_id, count(*) FROM item_attachments WHERE session_id=?1 GROUP BY item_id",
+        )?;
+        let mut rows = stmt.query([sid])?;
+        while let Some(r) = rows.next()? {
+            let cnt: i64 = r.get(1)?;
+            att_counts.insert(r.get(0)?, usize::try_from(cnt).unwrap_or(0));
+        }
+    }
+
+    let mut cards: Vec<GraphCardView> = Vec::with_capacity(turn_groups.len() + standalone_nodes.len());
+
+    // Build QA turn cards
+    let mut turn_entries: Vec<(String, Vec<ContextNodeId>)> = turn_groups.into_iter().collect();
+    turn_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (gid, mut nids) in turn_entries {
+        nids.sort_by_key(|nid| (nodes[nid].depth, *nid));
+        let root_node_id = nids[0];
+        let head_node_id = *nids.last().unwrap();
+        let depth = nodes[&head_node_id].depth;
+
+        let mut user_preview: Option<String> = None;
+        let mut assistant_preview: Option<String> = None;
+        let mut user_msg_count = 0usize;
+        let mut tool_call_count = 0usize;
+        let mut attachment_count = 0usize;
+        let mut seen_calls: HashSet<crate::id::CallId> = HashSet::new();
+        let mut last_model: Option<String> = None;
+        let mut total_cost = 0i64;
+
+        for nid in &nids {
+            let Some(iid) = nodes[nid].item_id else {
+                continue;
+            };
+            attachment_count += att_counts.get(iid.as_str()).copied().unwrap_or(0);
+            let Some((ikind, payload, call_id)) = item_info.get(&iid) else {
+                continue;
+            };
+            if let Some(cid) = call_id
+                && seen_calls.insert(*cid)
+                && let Some((mid, cost)) = call_info.get(cid)
+            {
+                last_model = Some(mid.clone());
+                total_cost = total_cost.saturating_add(*cost);
+            }
+            match ikind.as_str() {
+                "user_message" => {
+                    user_msg_count += 1;
+                    if user_preview.is_none() {
+                        let (txt, _) = extract_preview_from_content(&payload["content"], 240);
+                        if !txt.is_empty() {
+                            user_preview = Some(txt);
+                        }
+                    }
+                }
+                "external_event" => {
+                    if user_preview.is_none() {
+                        let src = payload.get("source").and_then(Value::as_str).unwrap_or("event");
+                        let ev = payload.get("event_type").and_then(Value::as_str).unwrap_or("");
+                        let (txt, _) = extract_preview_from_content(&payload["content"], 200);
+                        user_preview = Some(format!("[{src}/{ev}] {txt}"));
+                    }
+                }
+                "codemode_event" => {
+                    if user_preview.is_none() {
+                        let (txt, _) = extract_preview_from_content(&payload["content"], 200);
+                        user_preview = Some(format!("[codemode] {txt}"));
+                    }
+                }
+                "assistant_message" => {
+                    let (txt, _) = extract_preview_from_content(&payload["content"], 360);
+                    if !txt.is_empty() {
+                        assistant_preview = Some(txt);
+                    }
+                }
+                "function_call" => {
+                    tool_call_count += 1;
+                }
+                _ => {}
+            }
+        }
+        let status = if sess.active_head == Some(head_node_id)
+            && matches!(sess.status, SessionStatus::Running | SessionStatus::Pausing)
+        {
+            "running"
+        } else if sess.active_head == Some(head_node_id) && sess.status == SessionStatus::Paused {
+            "paused"
+        } else if settled_set.contains(&head_node_id) {
+            "settled"
+        } else {
+            "pending"
+        };
+        let step_count = if !seen_calls.is_empty() {
+            seen_calls.len()
+        } else if assistant_preview.is_some() {
+            1
+        } else {
+            0
+        };
+        let stored_layout = layouts
+            .get(&gid)
+            .or_else(|| layouts.get(root_node_id.as_str()))
+            .or_else(|| layouts.get(head_node_id.as_str()));
+        let layout = match stored_layout {
+            Some((x, y, collapsed, color)) => CardLayoutView {
+                x: *x,
+                y: *y,
+                collapsed: *collapsed,
+                color: color.clone(),
+                pinned: true,
+            },
+            None => CardLayoutView {
+                x: 0.0,
+                y: 0.0,
+                collapsed: false,
+                color: String::new(),
+                pinned: false,
+            },
+        };
+        cards.push(GraphCardView {
+            card_id: gid,
+            kind: "turn".into(),
+            root_node_id,
+            head_node_id,
+            depth,
+            created_at: root_node_id.timestamp_ms(),
+            title: None,
+            user_preview,
+            assistant_preview,
+            text_preview: None,
+            char_len: None,
+            step_count,
+            tool_call_count,
+            steer_count: user_msg_count.saturating_sub(1),
+            attachment_count,
+            model_id: last_model,
+            total_cost_nano_usd: total_cost,
+            status: status.into(),
+            payload: None,
+            layout,
+        });
+    }
+
+    // Build standalone cards (`system_block`, `content_block`, `checkpoint`, visible `custom`)
+    standalone_nodes.sort_by_key(|nid| (nodes[nid].depth, *nid));
+    for nid in standalone_nodes {
+        let node = &nodes[&nid];
+        let payload_val: Value = serde_json::from_str(&node.payload).unwrap_or_else(|_| json!({}));
+        let (title, text_preview, char_len, att_cnt) = match node.kind.as_str() {
+            "system_block" => {
+                let title = payload_val
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let txt = payload_val.get("text").and_then(Value::as_str).unwrap_or("");
+                (
+                    title,
+                    Some(preview_chars(txt, 360)),
+                    Some(txt.chars().count()),
+                    0,
+                )
+            }
+            "content_block" => {
+                let title = payload_val
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let (prev, media) = extract_preview_from_content(&payload_val["content"], 360);
+                let total_len = payload_val["content"].to_string().chars().count();
+                (title, Some(prev), Some(total_len), media)
+            }
+            "checkpoint" => {
+                let title = payload_val
+                    .get("ext_id")
+                    .and_then(Value::as_str)
+                    .map(|e| format!("Checkpoint ({e})"))
+                    .or_else(|| Some("Checkpoint".into()));
+                let summary = payload_val
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                (
+                    title,
+                    Some(preview_chars(summary, 360)),
+                    Some(summary.chars().count()),
+                    0,
+                )
+            }
+            _ => {
+                let title = payload_val
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let prev = payload_val
+                    .get("summary")
+                    .or_else(|| payload_val.get("text"))
+                    .and_then(Value::as_str)
+                    .map(|s| preview_chars(s, 300));
+                (title, prev, None, 0)
+            }
+        };
+        let cid = nid.to_string();
+        let layout = match layouts.get(&cid) {
+            Some((x, y, collapsed, color)) => CardLayoutView {
+                x: *x,
+                y: *y,
+                collapsed: *collapsed,
+                color: color.clone(),
+                pinned: true,
+            },
+            None => CardLayoutView {
+                x: 0.0,
+                y: 0.0,
+                collapsed: false,
+                color: String::new(),
+                pinned: false,
+            },
+        };
+        cards.push(GraphCardView {
+            card_id: cid,
+            kind: node.kind.clone(),
+            root_node_id: nid,
+            head_node_id: nid,
+            depth: node.depth,
+            created_at: nid.timestamp_ms(),
+            title,
+            user_preview: None,
+            assistant_preview: None,
+            text_preview,
+            char_len,
+            step_count: 0,
+            tool_call_count: 0,
+            steer_count: 0,
+            attachment_count: att_cnt,
+            model_id: None,
+            total_cost_nano_usd: 0,
+            status: if node.send_to_llm {
+                "active".into()
+            } else {
+                "muted".into()
+            },
+            payload: Some(payload_val),
+            layout,
+        });
+    }
+
+    // Build inter-card directed edges
+    let mut edges: Vec<GraphEdgeView> = Vec::new();
+    let mut seen_edges: HashSet<(String, String)> = HashSet::new();
+    let mut card_nodes: Vec<ContextNodeId> = node_to_card.keys().copied().collect();
+    card_nodes.sort_by_key(|nid| (nodes[nid].depth, *nid));
+    for child_nid in card_nodes {
+        let to_card = &node_to_card[&child_nid];
+        for (ord, parent_nid) in parents_of(child_nid) {
+            let Some(from_card) = node_to_card.get(&parent_nid) else {
+                continue;
+            };
+            if from_card == to_card {
+                continue;
+            }
+            if !seen_edges.insert((from_card.clone(), to_card.clone())) {
+                continue;
+            }
+            let parent_kind = nodes.get(&parent_nid).map(|n| n.kind.as_str()).unwrap_or("");
+            let edge_kind = match parent_kind {
+                "system_block" => "system",
+                "content_block" => "content",
+                "checkpoint" => "checkpoint",
+                _ if ord == 0 => "primary",
+                _ => "secondary",
+            };
+            edges.push(GraphEdgeView {
+                from_card_id: from_card.clone(),
+                to_card_id: to_card.clone(),
+                parent_node_id: parent_nid,
+                child_node_id: child_nid,
+                ord,
+                edge_kind: edge_kind.into(),
+            });
+        }
+    }
+
+    // Deterministic layered auto-layout for any cards without persisted coordinates
+    assign_default_layout(&mut cards, &edges);
+
+    // Active path projection for highlighting & linear order badges (#1, #2, ...)
+    let mut active_order: Vec<String> = Vec::new();
+    let mut active_seen: HashSet<String> = HashSet::new();
+    let mut covered_card_ids: Vec<String> = Vec::new();
+    let mut covered_seen: HashSet<String> = HashSet::new();
+    if let Some(head) = sess.active_head
+        && let Some(proj) = project_branch(conn, sid, head)?
+    {
+        for nid in proj.system_blocks {
+            if let Some(cid) = node_to_card.get(&nid)
+                && active_seen.insert(cid.clone())
+            {
+                active_order.push(cid.clone());
+            }
+        }
+        for entry in proj.entries {
+            if let Some(cid) = node_to_card.get(&entry.node_id())
+                && active_seen.insert(cid.clone())
+            {
+                active_order.push(cid.clone());
+            }
+        }
+        for nid in proj.covered_nodes {
+            if let Some(cid) = node_to_card.get(&nid)
+                && !active_seen.contains(cid)
+                && covered_seen.insert(cid.clone())
+            {
+                covered_card_ids.push(cid.clone());
+            }
+        }
+    }
+    let active_card_id = sess
+        .active_head
+        .and_then(|h| node_to_card.get(&h).cloned());
+
+    Ok(SessionGraphView {
+        session_id: sid,
+        active_head: sess.active_head,
+        active_card_id,
+        active_order,
+        covered_card_ids,
+        cards,
+        edges,
+    })
+}
+
+fn assign_default_layout(cards: &mut [GraphCardView], edges: &[GraphEdgeView]) {
+    if cards.iter().all(|c| c.layout.pinned) {
+        return;
+    }
+    let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
+    for e in edges {
+        parents
+            .entry(e.to_card_id.as_str())
+            .or_default()
+            .push(e.from_card_id.as_str());
+    }
+    let mut layer: HashMap<String, usize> = HashMap::new();
+    let mut order_ids: Vec<String> = cards.iter().map(|c| c.card_id.clone()).collect();
+    order_ids.sort();
+    // Compute topological layer = max(parent layer) + 1
+    let card_index: HashMap<String, usize> = cards
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.card_id.clone(), i))
+        .collect();
+    let mut changed = true;
+    let mut guard = 0usize;
+    while changed && guard < cards.len() + 4 {
+        changed = false;
+        guard += 1;
+        for c in cards.iter() {
+            let want = parents
+                .get(c.card_id.as_str())
+                .map(|ps| {
+                    ps.iter()
+                        .filter_map(|p| layer.get(*p))
+                        .max()
+                        .map_or(0, |m| m + 1)
+                })
+                .unwrap_or(0);
+            if layer.get(&c.card_id).copied().unwrap_or(0) < want {
+                layer.insert(c.card_id.clone(), want);
+                changed = true;
+            }
+        }
+    }
+    let mut buckets: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (idx, c) in cards.iter().enumerate() {
+        let l = layer.get(&c.card_id).copied().unwrap_or(0);
+        buckets.entry(l).or_default().push(idx);
+    }
+    let col_w = 340.0;
+    let row_h = 230.0;
+    for (lvl, mut indices) in buckets {
+        indices.sort_by(|&a, &b| {
+            let ca = &cards[a];
+            let cb = &cards[b];
+            let ka = matches!(ca.kind.as_str(), "system_block" | "content_block");
+            let kb = matches!(cb.kind.as_str(), "system_block" | "content_block");
+            kb.cmp(&ka).then_with(|| ca.created_at.cmp(&cb.created_at))
+        });
+        let total_w = (indices.len().saturating_sub(1) as f64) * col_w;
+        for (slot, idx) in indices.into_iter().enumerate() {
+            if !cards[idx].layout.pinned {
+                cards[idx].layout.x = (slot as f64) * col_w - total_w / 2.0;
+                cards[idx].layout.y = (lvl as f64) * row_h;
+            }
+        }
+    }
+    let _ = (order_ids, card_index);
+}
+
+#[derive(Serialize)]
+struct TurnDetailResp {
+    turn_group_id: String,
+    node_ids: Vec<ContextNodeId>,
+    items: Vec<Value>,
+}
+
+async fn get_turn_detail(
+    State(app): State<App>,
+    Path((sid, turn_group_id)): Path<(SessionId, String)>,
+) -> Result<Json<TurnDetailResp>> {
+    if app.exec.presence().known_peer_count() > 0 {
+        app.cluster.sync_session_on_demand(sid).await?;
+    }
+    let resp = app
+        .db
+        .call(move |s| {
+            session(&s.conn, sid)?;
+            let mut stmt = s.conn.prepare_cached(
+                "SELECT n.id, i.id, i.kind, i.payload, i.target_id, i.llm_call_id, i.origin_node_id
+                 FROM context_nodes n
+                 JOIN items i ON i.id = n.item_id AND i.session_id = n.session_id
+                 WHERE n.session_id = ?1 AND (n.turn_group_id = ?2 OR n.id = ?2)
+                 ORDER BY n.depth ASC, n.id ASC",
+            )?;
+            let mut node_ids = Vec::new();
+            let mut items = Vec::new();
+            let mut rows = stmt.query(params![sid, &turn_group_id])?;
+            while let Some(r) = rows.next()? {
+                let nid: ContextNodeId = r.get(0)?;
+                let iid: ItemId = r.get(1)?;
+                let kind: String = r.get(2)?;
+                let payload: Value = r.get(3)?;
+                let target_id: Option<ItemId> = r.get(4)?;
+                let llm_call_id: Option<crate::id::CallId> = r.get(5)?;
+                let origin_node_id: String = r.get(6)?;
+                node_ids.push(nid);
+                items.push(json!({
+                    "id": iid,
+                    "kind": kind,
+                    "payload": payload,
+                    "target_id": target_id,
+                    "llm_call_id": llm_call_id,
+                    "created_at": iid.timestamp_ms(),
+                    "origin_node_id": origin_node_id,
+                }));
+            }
+            if items.is_empty() {
+                return Err(Error(StatusCode::NOT_FOUND, "turn not found".into()));
+            }
+            Ok(TurnDetailResp {
+                turn_group_id,
+                node_ids,
+                items,
+            })
+        })
+        .await?;
+    Ok(Json(resp))
 }
 
 async fn create_node(

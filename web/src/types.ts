@@ -2,15 +2,93 @@ import type { PriceBook } from "./PricingEditor.tsx";
 
 export type Theme = "light" | "dark";
 export type ThemePref = "system" | "light" | "dark";
-export type MainTab = "chat" | "trace" | "context";
+export type MainTab = "chat" | "canvas" | "trace" | "context";
 export type SseStatus = "open" | "reconnecting";
 export type SessionStatus = "idle" | "running" | "pausing" | "paused";
 
 export interface BranchHead {
   head_id: string;
   depth: number;
-  last_item_id: string;
+  last_item_id: string | null;
   origin_node_id: string;
+}
+
+export interface ProfileSystemBlock {
+  title: string;
+  text: string;
+}
+
+export interface ProfileContentBlock {
+  title: string;
+  content: ContentBlock[];
+}
+
+export interface ProfileInfo {
+  id: string;
+  name: string;
+  description: string;
+  model_id: string;
+  reasoning_effort: string | null;
+  cache_ttl?: string | null;
+  system_blocks: ProfileSystemBlock[];
+  content_blocks: ProfileContentBlock[];
+  extensions: unknown[];
+}
+
+export interface CardLayoutView {
+  x: number;
+  y: number;
+  collapsed: boolean;
+  color: string;
+  pinned: boolean;
+}
+
+export interface GraphCardView {
+  card_id: string;
+  kind: "turn" | "system_block" | "content_block" | "checkpoint" | "custom" | string;
+  root_node_id: string;
+  head_node_id: string;
+  depth: number;
+  created_at: number;
+  title?: string;
+  user_preview?: string;
+  assistant_preview?: string;
+  text_preview?: string;
+  char_len?: number;
+  step_count: number;
+  tool_call_count: number;
+  steer_count: number;
+  attachment_count: number;
+  model_id?: string;
+  total_cost_nano_usd: number;
+  status: string;
+  payload?: Record<string, unknown>;
+  layout: CardLayoutView;
+}
+
+export interface GraphEdgeView {
+  from_card_id: string;
+  to_card_id: string;
+  parent_node_id: string;
+  child_node_id: string;
+  ord: number;
+  edge_kind: "primary" | "secondary" | "system" | "content" | "checkpoint" | string;
+}
+
+export interface SessionGraphView {
+  session_id: string;
+  active_head: string | null;
+  active_card_id: string | null;
+  active_order: string[];
+  covered_card_ids: string[];
+  cards: GraphCardView[];
+  edges: GraphEdgeView[];
+}
+
+export interface TurnDetailResp {
+  turn_group_id: string;
+  node_ids: string[];
+  items: HistoryItem[];
 }
 
 export interface SessionInfo {
@@ -23,6 +101,8 @@ export interface SessionInfo {
   cache_ttl?: string | null;
   last_error: string;
   model_id: string;
+  profile_id?: string | null;
+  extensions?: unknown[];
   runner_node_id: string | null;
   active_head?: string | null;
   branches?: BranchHead[];
@@ -537,7 +617,9 @@ export interface HistoryItem {
 
 export interface ContextItem {
   position: number;
-  item_id: string;
+  node_id?: string;
+  kind?: string;
+  item_id: string | null;
   llm_call_id: string | null;
   payload: HistoryPayload;
   created_at?: number;

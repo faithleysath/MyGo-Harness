@@ -43,6 +43,7 @@ import {
   useAppState,
   withdrawActiveMsg,
 } from "./appStore.ts";
+import { CanvasView } from "./Canvas.tsx";
 import { ChangelogModal } from "./ChangelogModal.tsx";
 import { Composer } from "./Composer.tsx";
 import type { ClusterNodeOption } from "./Composer.tsx";
@@ -532,6 +533,14 @@ function TopBar({
         </button>
         <button
           type="button"
+          class={`view-tab ${activeTab === "canvas" ? "active" : ""}`}
+          onClick={() => onSelectTab("canvas")}
+        >
+          <Icon n="network" s={14} />
+          <span>{t("Canvas")}</span>
+        </button>
+        <button
+          type="button"
           class={`view-tab ${activeTab === "trace" ? "active" : ""}`}
           onClick={() => onSelectTab("trace")}
         >
@@ -655,10 +664,13 @@ function App() {
   const openModelsSettings = useCallback(() => openSettings("models"), [openSettings]);
   const openUsageSettings = useCallback((sid: string) => openSettings("usage", String(sid)), [openSettings]);
 
-  const handleCreateSession = useCallback(async () => {
-    const res = await storeCreateSession();
-    if (res === "no_models") openSettings("models");
-  }, [openSettings]);
+  const handleCreateSession = useCallback(
+    async (profileId?: string) => {
+      const res = await storeCreateSession(profileId);
+      if (res === "no_models") openSettings("models");
+    },
+    [openSettings]
+  );
 
   const handleClusterChanged = useCallback(() => {
     void refreshClusterBadge();
@@ -854,6 +866,7 @@ function App() {
           <div class="layout">
           <Sidebar
             sessions={store.sessions}
+            profiles={store.profiles}
             activeId={store.activeId}
             open={sidebarOpen}
             collapsed={sidebarCollapsed}
@@ -1010,6 +1023,24 @@ function App() {
                       onOpenModels={openModelsSettings}
                     />
                   </div>
+                )}
+
+                {activeTab === "canvas" && (
+                  <CanvasView
+                    key={activeSession.id}
+                    session={activeSession}
+                    refreshNonce={store.graphRefreshNonce + store.contextRefreshNonce}
+                    callsById={store.callsById}
+                    activeModel={activeModel}
+                    draft={store.draft}
+                    retryNotice={store.retryNotice}
+                    runNode={store.runNodeBySid[activeSession.id] || ""}
+                    nodeNameById={nodeNameById}
+                    multiNode={clusterNodes.length > 1}
+                    onPatchSession={patchSession}
+                    onToast={showToast}
+                    onOpenChat={() => setActiveTab("chat")}
+                  />
                 )}
 
                 {activeTab === "trace" && (
