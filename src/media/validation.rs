@@ -175,7 +175,9 @@ impl<'de> Visitor<'de> for Scan<'_> {
             return self.block(map);
         }
         let payload = self.slot == Slot::Payload;
-        let mut valid = !payload || self.kind != "codemode_event" || self.validator.text;
+        let mut valid = !payload
+            || !matches!(self.kind, "codemode_event" | "external_event")
+            || self.validator.text;
         let mut found = false;
         while let Some(key) = map.next_key::<Field>()? {
             let selected = payload
@@ -184,7 +186,11 @@ impl<'de> Visitor<'de> for Scan<'_> {
                     Field::Output => self.kind == "function_call_output",
                     Field::Content => matches!(
                         self.kind,
-                        "reasoning" | "user_message" | "assistant_message" | "codemode_event"
+                        "reasoning"
+                            | "user_message"
+                            | "assistant_message"
+                            | "codemode_event"
+                            | "external_event"
                     ),
                     _ => false,
                 };

@@ -712,6 +712,20 @@ fn preview_item(kind: &str, payload: &Value) -> String {
                 })
                 .unwrap_or_default()
         ),
+        "external_event" => format!(
+            "[{} / {}]: {}",
+            payload["source"].as_str().unwrap_or(""),
+            payload["event_type"].as_str().unwrap_or(""),
+            payload["content"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| p["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default()
+        ),
         _ => {
             if let Some(arr) = payload["content"].as_array() {
                 arr.iter()

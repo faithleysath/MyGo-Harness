@@ -15,7 +15,7 @@ use std::{
 
 use super::{
     AttachmentBlob, at_part,
-    messages::{Messages, event_label, mark_cache_suffix},
+    messages::{Messages, event_label, external_event_label, mark_cache_suffix, wire_call_id},
     parts::parts,
 };
 use crate::{
@@ -427,9 +427,18 @@ impl Page {
             .map_err(|e| Error::internal(e.to_string()))
     }
 
-    fn responses_message(&mut self, conn: &Connection, kind: &str, payload: Value) -> Result<()> {
-        if kind == "codemode_event" {
-            let label = event_label(&payload)?;
+    fn responses_message(
+        &mut self,
+        conn: &Connection,
+        kind: &str,
+        mut payload: Value,
+    ) -> Result<()> {
+        if kind == "codemode_event" || kind == "external_event" {
+            let label = if kind == "codemode_event" {
+                event_label(&payload)?
+            } else {
+                external_event_label(&payload)?
+            };
             let parts = payload["content"]
                 .as_array()
                 .ok_or_else(|| Error::internal("missing event content"))?;
@@ -447,6 +456,14 @@ impl Page {
             return Ok(());
         }
         let tool = kind == "function_call_output";
+        if tool
+            && let Some(raw_cid) = payload.get("call_id").and_then(Value::as_str)
+        {
+            let norm = wire_call_id(Protocol::OpenaiResponses, raw_cid);
+            if matches!(norm, std::borrow::Cow::Owned(_)) {
+                payload["call_id"] = Value::String(norm.into_owned());
+            }
+        }
         let field = if tool { "output" } else { "content" };
         if tool && payload[field].is_string() || !tool && payload["role"] != "user" {
             return self.value(&payload);
@@ -498,7 +515,7 @@ impl Page {
     ) -> Result<()> {
         if matches!(
             kind,
-            "user_message" | "function_call_output" | "codemode_event"
+            "user_message" | "function_call_output" | "codemode_event" | "external_event"
         ) {
             self.json.push(b','); // the Responses prefix already contains the developer message
             return self.responses_message(conn, kind, row.get(2)?);
@@ -549,6 +566,14 @@ impl Page {
         if let Some(obj) = payload.as_object_mut() {
             obj.remove("id");
             obj.remove("status");
+            if kind == "function_call"
+                && let Some(raw_cid) = obj.get("call_id").and_then(Value::as_str)
+            {
+                let norm = wire_call_id(Protocol::OpenaiResponses, raw_cid);
+                if matches!(norm, std::borrow::Cow::Owned(_)) {
+                    obj.insert("call_id".into(), Value::String(norm.into_owned()));
+                }
+            }
         }
         self.json.push(b',');
         self.value(&payload)

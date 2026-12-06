@@ -99,14 +99,9 @@ pub async fn execute(
         _ => {}
     }
 
-    let is_node_op = op == "proc.exec"
-        || op.starts_with("fs.")
-        || op.starts_with("mcp.")
-        || op == "http.request"
-        || op == "mygo.request";
-    if !is_node_op {
+    let Some(cap) = super::native::resolve_op(op) else {
         return Err(format!("unknown host operation {op}").into());
-    }
+    };
     if host.cancel.is_cancelled() {
         return Err("cancelled".into());
     }
@@ -136,7 +131,9 @@ pub async fn execute(
         .map_err(|(code, msg)| HostError::coded(code, msg))?;
 
     match resolved {
-        ResolvedNode::Local { name, .. } => execute_local_cap(host, &name, op, args, data).await,
+        ResolvedNode::Local { name, .. } => {
+            super::native::dispatch_local(host, &name, cap, op, args, data).await
+        }
         ResolvedNode::Remote(peer) => {
             crate::cluster::cap::execute_remote(host, peer, op, args, data).await
         }
@@ -210,33 +207,61 @@ async fn execute_orchestration(
     }
 }
 
-async fn execute_local_cap(
+pub(crate) async fn execute_local_proc(
+    host: &Host,
+    node_name: &str,
+    args: &Value,
+    data: Option<Vec<u8>>,
+) -> Result<Reply, HostError> {
+    // Managed processes must finish their own cancellation and group cleanup.
+    Ok(Reply::value(
+        command_local(host, node_name, args, data).await?,
+    ))
+}
+
+pub(crate) async fn execute_local_fs_cancellable(
+    host: &Host,
+    op: &str,
+    args: &Value,
+    data: Option<Vec<u8>>,
+) -> Result<Reply, HostError> {
+    tokio::select! {
+        biased;
+        _ = host.cancel.cancelled() => Err("cancelled".into()),
+        result = local_fs(host, op, args, data) => result,
+    }
+}
+
+pub(crate) async fn execute_local_mcp_cancellable(
     host: &Host,
     node_name: &str,
     op: &str,
     args: Value,
-    data: Option<Vec<u8>>,
 ) -> Result<Reply, HostError> {
-    if op == "proc.exec" {
-        // Managed processes must finish their own cancellation and group cleanup.
-        return Ok(Reply::value(command_local(host, node_name, &args, data).await?));
-    }
     tokio::select! {
         biased;
         _ = host.cancel.cancelled() => Err("cancelled".into()),
         result = async {
-            match op {
-                op if op.starts_with("fs.") => local_fs(host, op, &args, data).await,
-                op if op.starts_with("mcp.") => {
-                    let call = McpGuard::start(&host.live, node_name, op, &args);
-                    crate::mcp::execute(&host.app, host.sid, host.origin, op, args, |phase| {
-                        call.set_phase(phase);
-                    }).await.map_err(Into::into)
-                }
-                "http.request" | "mygo.request" => local_request(host, op, &args, data).await,
-                _ => Err(format!("unknown host operation {op}").into()),
-            }
+            let call = McpGuard::start(&host.live, node_name, op, &args);
+            crate::mcp::execute(&host.app, host.sid, host.origin, op, args, |phase| {
+                call.set_phase(phase);
+            })
+            .await
+            .map_err(Into::into)
         } => result,
+    }
+}
+
+pub(crate) async fn execute_local_request_cancellable(
+    host: &Host,
+    op: &str,
+    args: &Value,
+    data: Option<Vec<u8>>,
+) -> Result<Reply, HostError> {
+    tokio::select! {
+        biased;
+        _ = host.cancel.cancelled() => Err("cancelled".into()),
+        result = local_request(host, op, args, data) => result,
     }
 }
 

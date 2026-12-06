@@ -1,5 +1,6 @@
 use rusqlite::Connection;
 use serde_json::{Value, value::RawValue};
+use std::borrow::Cow;
 
 use super::{
     at_part,
@@ -42,6 +43,55 @@ pub(super) fn event_label(payload: &Value) -> Result<String> {
             .as_i64()
             .ok_or_else(|| Error::internal("missing event sequence"))?
     ))
+}
+
+pub(super) fn external_event_label(payload: &Value) -> Result<String> {
+    let source = field(payload, "source")?;
+    let event_type = field(payload, "event_type")?;
+    if let Some(group) = payload
+        .get("group_key")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        Ok(format!(
+            "External event [source={source}, type={event_type}, group={group}]."
+        ))
+    } else {
+        Ok(format!(
+            "External event [source={source}, type={event_type}]."
+        ))
+    }
+}
+
+/// Deterministic cross-protocol call_id normalization for wire replay (never mutates stored items).
+/// Protects strict upstreams (especially Anthropic's `^[a-zA-Z0-9_-]{1,64}$`) when replaying history
+/// produced by third-party gateways with unconventional IDs.
+pub(super) fn wire_call_id<'a>(protocol: Protocol, raw: &'a str) -> Cow<'a, str> {
+    let valid = match protocol {
+        Protocol::AnthropicMessages => {
+            !raw.is_empty()
+                && raw.len() <= 64
+                && raw
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        }
+        Protocol::OpenaiResponses | Protocol::OpenaiChat => {
+            !raw.is_empty()
+                && raw.len() <= 64
+                && raw
+                    .bytes()
+                    .all(|b| b.is_ascii_graphic() && !b.is_ascii_whitespace())
+        }
+    };
+    if valid {
+        return Cow::Borrowed(raw);
+    }
+    let hex = blake3::hash(raw.as_bytes()).to_hex();
+    let prefix = match protocol {
+        Protocol::AnthropicMessages => "toolu_",
+        Protocol::OpenaiResponses | Protocol::OpenaiChat => "call_",
+    };
+    Cow::Owned(format!("{prefix}{}", &hex[..32]))
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
@@ -239,10 +289,12 @@ impl Messages {
     ) -> Result<()> {
         let chat = matches!(self.protocol, Protocol::OpenaiChat);
         match kind {
-            "user_message" | "codemode_event" => {
-                let label = (kind == "codemode_event")
-                    .then(|| event_label(payload))
-                    .transpose()?;
+            "user_message" | "codemode_event" | "external_event" => {
+                let label = match kind {
+                    "codemode_event" => Some(event_label(payload)?),
+                    "external_event" => Some(external_event_label(payload)?),
+                    _ => None,
+                };
                 let before = page.json.len();
                 self.user(page, conn, parts(&payload["content"])?, label.as_deref())?;
                 if mark_cache && !chat {
@@ -296,13 +348,13 @@ impl Messages {
             }
             "reasoning" => (), // Signed/encrypted reasoning belongs to its source protocol.
             "function_call" => {
-                let id = field(payload, "call_id")?;
+                let id = wire_call_id(self.protocol, field(payload, "call_id")?);
                 let name = field(payload, "name")?;
                 let args = field(payload, "arguments")?;
                 if chat {
                     self.chat_field(page, call, Open::ChatTools);
                     page.json.extend_from_slice(br#"{"type":"function","id":"#);
-                    page.value(id)?;
+                    page.value(id.as_ref())?;
                     page.json.extend_from_slice(br#", "function":{"name":"#);
                     page.value(name)?;
                     page.json.extend_from_slice(br#", "arguments":"#);
@@ -317,7 +369,7 @@ impl Messages {
                         })?;
                     self.block(page, Open::AssistantBlocks);
                     page.json.extend_from_slice(br#"{"type":"tool_use","id":"#);
-                    page.value(id)?;
+                    page.value(id.as_ref())?;
                     page.json.extend_from_slice(br#", "name":"#);
                     page.value(name)?;
                     page.json.extend_from_slice(br#", "input":"#);
@@ -345,7 +397,7 @@ impl Messages {
         mark_cache: bool,
         cache_ttl: Option<&str>,
     ) -> Result<bool> {
-        let id = field(payload, "call_id")?;
+        let id = wire_call_id(self.protocol, field(payload, "call_id")?);
         let output = &payload["output"];
         let content = parts(output)?;
         if matches!(self.protocol, Protocol::OpenaiChat) {
@@ -372,7 +424,7 @@ impl Messages {
             self.close(page);
             page.json
                 .extend_from_slice(br#",{"role":"tool","tool_call_id":"#);
-            page.value(id)?;
+            page.value(id.as_ref())?;
             page.json.extend_from_slice(br#", "content":""#);
             let mut media = false;
             for (i, part) in content.iter().enumerate() {
@@ -391,7 +443,7 @@ impl Messages {
         let before = page.json.len();
         page.json
             .extend_from_slice(br#"{"type":"tool_result","tool_use_id":"#);
-        page.value(id)?;
+        page.value(id.as_ref())?;
         page.json.extend_from_slice(br#", "content":"#);
         if let Some(s) = output.as_str() {
             page.value(s)?;

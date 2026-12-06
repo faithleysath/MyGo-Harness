@@ -797,7 +797,7 @@ fn check_session_after(
     // active branch, and finally the unwithdrawn queue take_pending will append by id.
     let queries = [
         "SELECT i.id,i.kind,i.payload FROM active_context c JOIN items i ON i.id=c.item_id
-         WHERE c.session_id=?1 AND c.position>?2 AND i.kind IN ('user_message','codemode_event','assistant_message','reasoning','function_call_output')
+         WHERE c.session_id=?1 AND c.position>?2 AND i.kind IN ('user_message','codemode_event','external_event','assistant_message','reasoning','function_call_output')
          ORDER BY c.position",
         if active_head.is_some() {
             // Retries can share an input head. The call that produced the head is eligible too.
@@ -843,7 +843,9 @@ fn check_session_after(
             let payload: Value = row.get(2)?;
             let checked = match kind {
                 "user_message" => validate_message(conn, &payload["content"], protocol, modalities),
-                "codemode_event" => check_event(conn, &payload["content"], protocol, modalities),
+                "codemode_event" | "external_event" => {
+                    check_event(conn, &payload["content"], protocol, modalities)
+                }
                 "assistant_message" => check_parts(conn, &payload["content"], protocol, modalities),
                 "function_call_output" => {
                     check_parts(conn, &payload["output"], protocol, modalities)

@@ -4,6 +4,7 @@ pub mod ledger;
 #[cfg(unix)]
 mod lifeline;
 mod live;
+pub(crate) mod native;
 mod output;
 mod process;
 #[cfg(unix)]

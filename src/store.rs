@@ -1357,18 +1357,145 @@ pub fn has_pending(conn: &Connection, sid: SessionId) -> Result<bool> {
 }
 
 pub fn pending_reason(conn: &Connection, sid: SessionId) -> Result<Option<&'static str>> {
-    let (user, event): (bool, bool) = conn
+    let (user, task_event, ext_event): (bool, bool, bool) = conn
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM pending_inputs WHERE session_id=?1 AND kind='user_message'),
-                    EXISTS(SELECT 1 FROM pending_inputs WHERE session_id=?1 AND kind='codemode_event')",
+                    EXISTS(SELECT 1 FROM pending_inputs WHERE session_id=?1 AND kind='codemode_event'),
+                    EXISTS(SELECT 1 FROM pending_inputs WHERE session_id=?1 AND kind='external_event')",
         )?
-        .query_row([sid], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    match (user, event) {
-        (true, true) => Ok(Some("pending_input")),
-        (true, false) => Ok(Some("user_message")),
-        (false, true) => Ok(Some("task_event")),
-        (false, false) => Ok(None),
+        .query_row([sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    match (user, task_event, ext_event) {
+        (false, false, false) => Ok(None),
+        (true, false, false) => Ok(Some("user_message")),
+        (false, true, false) => Ok(Some("task_event")),
+        (false, false, true) => Ok(Some("external_event")),
+        _ => Ok(Some("pending_input")),
     }
+}
+
+pub struct ExternalEventInput {
+    pub source: String,
+    pub event_type: String,
+    pub group_key: Option<String>,
+    pub notify: bool,
+    pub metadata: Option<Value>,
+    pub content: Value,
+    pub idempotency_key: Option<String>,
+}
+
+pub const MAX_PENDING_EXTERNAL_EVENTS: i64 = 128;
+
+pub fn insert_external_event(
+    tx: &mut DbTx<'_>,
+    sid: SessionId,
+    input: ExternalEventInput,
+) -> Result<Enqueued> {
+    if input.source.trim().is_empty()
+        || input.source.len() > 128
+        || input.source.contains('\0')
+    {
+        return Err(Error::bad(
+            "source must be a nonempty string up to 128 bytes without NUL",
+        ));
+    }
+    if input.event_type.trim().is_empty()
+        || input.event_type.len() > 128
+        || input.event_type.contains('\0')
+    {
+        return Err(Error::bad(
+            "event_type must be a nonempty string up to 128 bytes without NUL",
+        ));
+    }
+    if let Some(ref g) = input.group_key
+        && (g.len() > 256 || g.contains('\0'))
+    {
+        return Err(Error::bad(
+            "group_key must be at most 256 bytes without NUL",
+        ));
+    }
+    if let Some(ref meta) = input.metadata {
+        if !meta.is_object() {
+            return Err(Error::bad("metadata must be a JSON object"));
+        }
+        let encoded = serde_json::to_string(meta).map_err(|e| Error::bad(e.to_string()))?;
+        if encoded.len() > 16 * 1024 {
+            return Err(Error::bad("metadata exceeds 16 KiB limit"));
+        }
+    }
+    let content = match input.content {
+        Value::String(s) => json!([{"type": "text", "text": s}]),
+        Value::Array(arr) => Value::Array(arr),
+        _ => return Err(Error::bad("content must be a string or content block array")),
+    };
+    let mut payload = json!({
+        "source": input.source,
+        "event_type": input.event_type,
+        "notify": input.notify,
+        "content": content,
+    });
+    if let Some(group_key) = input.group_key.filter(|g| !g.is_empty()) {
+        payload["group_key"] = Value::String(group_key);
+    }
+    if let Some(metadata) = input.metadata {
+        payload["metadata"] = metadata;
+    }
+
+    if let Some(ref key) = input.idempotency_key {
+        let mut lookup = tx.prepare_cached(
+            "SELECT id, payload FROM items
+             WHERE session_id=?1 AND idempotency_key=?2 AND kind='external_event'
+             ORDER BY id ASC LIMIT 1",
+        )?;
+        if let Some((id, existing)) = lookup
+            .query_row((sid, key), |r| Ok((r.get::<_, ItemId>(0)?, r.get::<_, Value>(1)?)))
+            .optional()?
+        {
+            if existing != payload {
+                return Err(Error::conflict(
+                    "idempotency key reused with different event payload",
+                ));
+            }
+            return Ok(Enqueued::Existing(id));
+        }
+    }
+
+    let model_id: ModelId = tx
+        .prepare_cached("SELECT model_id FROM sessions WHERE id=? AND deleted=0")?
+        .query_row([sid], |r| r.get(0))?;
+    let (modalities, _, _, protocol) = crate::catalog::available_capabilities(tx, model_id)?;
+    crate::media::check_event(tx, &payload["content"], protocol, &modalities)?;
+
+    if input.notify {
+        let queued: i64 = tx
+            .prepare_cached(
+                "SELECT count(*) FROM pending_inputs WHERE session_id=?1 AND kind='external_event'",
+            )?
+            .query_row([sid], |r| r.get(0))?;
+        if queued >= MAX_PENDING_EXTERNAL_EVENTS {
+            return Err(Error::conflict(
+                "backpressure: pending external event limit reached for this session",
+            ));
+        }
+    }
+
+    let id = ItemId::new()?;
+    let seq = next_origin_seq(tx, &session_scope(sid), tx.node_id)?;
+    tx.prepare_cached(
+        "INSERT INTO items(id,session_id,kind,payload,idempotency_key,origin_node_id,origin_seq)
+         VALUES(?1,?2,'external_event',?3,?4,?5,?6)",
+    )?
+    .execute(params![id, sid, payload, input.idempotency_key, tx.node_id, seq])?;
+    on_item_inserted(tx, sid, id, "external_event", &payload, None)?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let rev = next_catalog_rev(tx)?;
+    tx.prepare_cached(
+        "UPDATE sessions SET updated_at=max(updated_at,?2), sync_rev=?3 WHERE id=?1",
+    )?
+    .execute(params![sid, now, rev])?;
+    touch_hot_session(tx, sid, now)?;
+    tx.stage_session(sid);
+    tx.stage_catalog();
+    Ok(Enqueued::Created(id))
 }
 
 pub fn max_context_position(conn: &Connection, sid: SessionId) -> Result<i64> {
@@ -1631,6 +1758,104 @@ pub fn history_snapshot(
         ids.reverse();
     }
     Ok(ids)
+}
+
+pub fn history_by_ids(
+    conn: &Connection,
+    sid: SessionId,
+    ids: &[ItemId],
+) -> Result<Vec<ItemId>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut found = Vec::with_capacity(ids.len());
+    let mut seen = HashSet::with_capacity(ids.len());
+    let mut stmt =
+        conn.prepare_cached("SELECT 1 FROM items WHERE session_id=?1 AND id=?2 LIMIT 1")?;
+    for &id in ids {
+        if seen.insert(id) && stmt.query_row((sid, id), |_| Ok(())).optional()?.is_some() {
+            found.push(id);
+        }
+    }
+    Ok(found)
+}
+
+pub fn history_search_snapshot(
+    conn: &Connection,
+    sid: SessionId,
+    after: Option<ItemId>,
+    before: Option<ItemId>,
+    tail: bool,
+    limit: i64,
+    query: Option<&str>,
+    kinds: Option<&[String]>,
+    all_branches: bool,
+) -> Result<Vec<ItemId>> {
+    let terms: Vec<String> = query
+        .unwrap_or("")
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let branch_scoped = !all_branches && has_inactive_branch(conn, sid)?;
+    let descending = tail || before.is_some();
+    let order = if descending { "DESC" } else { "ASC" };
+    let mut sql = String::from("SELECT i.id, i.kind, i.payload FROM items i WHERE i.session_id=?1");
+    if branch_scoped {
+        sql.push_str(
+            " AND (EXISTS(SELECT 1 FROM active_context c WHERE c.session_id=i.session_id AND c.item_id=i.id)
+                   OR EXISTS(SELECT 1 FROM unattached_items u WHERE u.session_id=i.session_id AND u.item_id=i.id))",
+        );
+    }
+    if before.is_some() {
+        sql.push_str(" AND i.id<?2");
+    } else if after.is_some() {
+        sql.push_str(" AND i.id>?2");
+    }
+    sql.push_str(" ORDER BY i.id ");
+    sql.push_str(order);
+
+    let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = if let Some(b) = before {
+        stmt.query(params![sid, b])?
+    } else if let Some(a) = after {
+        stmt.query(params![sid, a])?
+    } else {
+        stmt.query(params![sid])?
+    };
+
+    let mut matched = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: ItemId = row.get(0)?;
+        let kind = row
+            .get_ref(1)?
+            .as_str()
+            .map_err(|e| Error::internal(e.to_string()))?;
+        if let Some(allowed) = kinds
+            && !allowed.iter().any(|k| k == kind)
+        {
+            continue;
+        }
+        if !terms.is_empty() {
+            let payload_str = row
+                .get_ref(2)?
+                .as_str()
+                .map_err(|e| Error::internal(e.to_string()))?;
+            let lower = payload_str.to_lowercase();
+            if !terms.iter().all(|t| lower.contains(t.as_str())) {
+                continue;
+            }
+        }
+        matched.push(id);
+        if matched.len() >= limit_usize {
+            break;
+        }
+    }
+    if descending {
+        matched.reverse();
+    }
+    Ok(matched)
 }
 
 pub fn context_snapshot(
@@ -2170,7 +2395,7 @@ fn recent_tool_steps(conn: &Connection, sid: SessionId) -> Result<Vec<ToolStepSu
     let mut start = 0usize;
     for (idx, row) in rows.iter().enumerate().rev() {
         match row.kind.as_str() {
-            "user_message" | "codemode_event" => {
+            "user_message" | "codemode_event" | "external_event" => {
                 start = idx + 1;
                 break;
             }

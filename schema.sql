@@ -209,6 +209,15 @@ CREATE TABLE items (
            AND coalesce(json_extract(payload,'$.event'),'') IN ('message','lease_warning','completed')
            AND coalesce(json_type(payload,'$.notify'),'') IN ('true','false')
            AND (json_extract(payload,'$.event')='completed' OR json_extract(payload,'$.notify')=1)
+           AND json_type(payload,'$.content') IS 'array')),
+    CHECK (kind!='external_event' OR (codemode_call_item_id IS NULL AND target_id IS NULL
+           AND json_type(payload,'$.source') IS 'text'
+           AND length(json_extract(payload,'$.source')) > 0
+           AND json_type(payload,'$.event_type') IS 'text'
+           AND length(json_extract(payload,'$.event_type')) > 0
+           AND coalesce(json_type(payload,'$.group_key'), 'null') IN ('null', 'text')
+           AND coalesce(json_type(payload,'$.metadata'), 'null') IN ('null', 'object')
+           AND coalesce(json_type(payload,'$.notify'),'') IN ('true','false')
            AND json_type(payload,'$.content') IS 'array'))
 );
 CREATE INDEX items_by_session_id ON items(session_id, id);
@@ -289,7 +298,7 @@ CREATE TABLE unattached_items (
 CREATE TABLE pending_inputs (
     session_id TEXT NOT NULL,
     item_id TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('user_message','codemode_event')),
+    kind TEXT NOT NULL CHECK (kind IN ('user_message','codemode_event','external_event')),
     PRIMARY KEY (session_id, item_id)
 ) WITHOUT ROWID;
 CREATE INDEX pending_inputs_by_kind ON pending_inputs(session_id, kind, item_id);

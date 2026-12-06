@@ -1451,6 +1451,7 @@ impl App {
                     | "assistant_message"
                     | "function_call_output"
                     | "codemode_event"
+                    | "external_event"
             ) {
                 return Err(Error::internal("unexpected reserved output item type"));
             }

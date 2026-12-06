@@ -71,7 +71,10 @@ pub fn routes(app: App) -> Router {
         .route("/sessions/{sid}/run", put(agent::start).delete(agent::pause))
         .route("/sessions/{sid}/history", get(history))
         .route("/sessions/{sid}/context", get(context))
-        .route("/sessions/{sid}/events", get(events::subscribe))
+        .route(
+            "/sessions/{sid}/events",
+            get(events::subscribe).post(enqueue_external_event),
+        )
         .route("/sessions/{sid}/tasks", get(list_tasks))
         .route("/sessions/{sid}/tasks/{tid}", get(get_task).delete(kill_task))
         .merge(crate::cluster::api::routes())
@@ -655,19 +658,7 @@ async fn enqueue(
     headers: HeaderMap,
     Json(message): Json<Message>,
 ) -> Result<(StatusCode, Json<MessageId>)> {
-    let mut keys = headers.get_all("idempotency-key").iter();
-    let key = keys
-        .next()
-        .map(|v| {
-            v.to_str()
-                .map(str::trim)
-                .map(String::from)
-                .map_err(|_| Error::bad("invalid idempotency key"))
-        })
-        .transpose()?;
-    if keys.next().is_some() || key.as_ref().is_some_and(|k| k.is_empty() || k.len() > 256) {
-        return Err(Error::bad("invalid idempotency key"));
-    }
+    let key = parse_idempotency_key(&headers)?;
     let (status, id) = if app.exec.presence().known_peer_count() == 0 {
         match app.db.enqueue(sid, message.content, key).await? {
             store::Enqueued::Created(id) => (StatusCode::CREATED, id),
@@ -868,6 +859,102 @@ fn check_page_mode(has_after: bool, has_before: bool, tail: bool, limit: i64) ->
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ExternalEventRequest {
+    source: String,
+    event_type: String,
+    #[serde(default)]
+    group_key: Option<String>,
+    #[serde(default = "default_true")]
+    notify: bool,
+    #[serde(default = "default_true")]
+    wake: bool,
+    #[serde(default)]
+    metadata: Option<Value>,
+    content: Value,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn parse_idempotency_key(headers: &HeaderMap) -> Result<Option<String>> {
+    let mut keys = headers.get_all("idempotency-key").iter();
+    let key = keys
+        .next()
+        .map(|v| {
+            v.to_str()
+                .map(str::trim)
+                .map(String::from)
+                .map_err(|_| Error::bad("invalid idempotency key"))
+        })
+        .transpose()?;
+    if keys.next().is_some() || key.as_ref().is_some_and(|k| k.is_empty() || k.len() > 256) {
+        return Err(Error::bad("invalid idempotency key"));
+    }
+    Ok(key)
+}
+
+async fn enqueue_external_event(
+    State(app): State<App>,
+    Path(sid): Path<SessionId>,
+    headers: HeaderMap,
+    Json(req): Json<ExternalEventRequest>,
+) -> Result<(StatusCode, Json<MessageId>)> {
+    let key = parse_idempotency_key(&headers)?;
+    let wake = req.wake && req.notify;
+    let input = store::ExternalEventInput {
+        source: req.source,
+        event_type: req.event_type,
+        group_key: req.group_key,
+        notify: req.notify,
+        metadata: req.metadata,
+        content: req.content,
+        idempotency_key: key,
+    };
+    let app_for_wake = app.clone();
+    let outcome = app
+        .db
+        .write(
+            move |tx| store::insert_external_event(tx, sid, input),
+            move |s, outcome| {
+                let id = match outcome {
+                    store::Enqueued::Created(id) => {
+                        s.item_saved(sid, id)?;
+                        if wake {
+                            s.wake_waiters(sid);
+                            if !s.closing
+                                && !s.active.contains_key(&sid)
+                                && s.presence.remote_owner(sid).is_none()
+                                && session(&s.conn, sid)
+                                    .is_ok_and(|cur| cur.status == SessionStatus::Idle)
+                            {
+                                if let Some(pending) = s.pending_wakes.get_mut(&sid) {
+                                    pending.again = true;
+                                } else {
+                                    s.pending_wakes.insert(
+                                        sid,
+                                        store::PendingWake {
+                                            ticket: id,
+                                            again: false,
+                                        },
+                                    );
+                                    app_for_wake.wake(sid, id);
+                                }
+                            }
+                        }
+                        (StatusCode::CREATED, id)
+                    }
+                    store::Enqueued::Existing(id) => (StatusCode::OK, id),
+                };
+                Ok(id)
+            },
+        )
+        .await?;
+    Ok((outcome.0, Json(MessageId { id: outcome.1 })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct HistoryPage {
     after: Option<ItemId>,
     before: Option<ItemId>,
@@ -876,6 +963,11 @@ struct HistoryPage {
     #[serde(default = "default_limit")]
     limit: i64,
     view: Option<String>,
+    ids: Option<String>,
+    q: Option<String>,
+    kinds: Option<String>,
+    #[serde(default)]
+    all_branches: bool,
 }
 
 #[derive(Deserialize)]
@@ -903,12 +995,46 @@ async fn history(
     Path(sid): Path<SessionId>,
     Query(page): Query<HistoryPage>,
 ) -> Result<Response> {
-    check_page_mode(
-        page.after.is_some(),
-        page.before.is_some(),
-        page.tail,
-        page.limit,
-    )?;
+    let parsed_ids: Option<Vec<ItemId>> = if let Some(ref raw) = page.ids {
+        if page.after.is_some()
+            || page.before.is_some()
+            || page.tail
+            || page.q.as_deref().is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(Error::bad(
+                "ids cannot be combined with after, before, tail, or q",
+            ));
+        }
+        let mut out = Vec::new();
+        for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let id: ItemId = tok
+                .parse()
+                .map_err(|e: String| Error::bad(format!("invalid item id {tok}: {e}")))?;
+            out.push(id);
+            if out.len() > 200 {
+                return Err(Error::bad("at most 200 ids per request"));
+            }
+        }
+        Some(out)
+    } else {
+        check_page_mode(
+            page.after.is_some(),
+            page.before.is_some(),
+            page.tail,
+            page.limit,
+        )?;
+        None
+    };
+    let parsed_kinds: Option<Vec<String>> = page.kinds.as_deref().map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect()
+    });
+    let has_filter = page.q.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || parsed_kinds.as_ref().is_some_and(|v| !v.is_empty())
+        || page.all_branches;
     if app.exec.presence().known_peer_count() > 0 {
         app.cluster.sync_session_on_demand(sid).await?;
     }
@@ -924,14 +1050,30 @@ async fn history(
             {
                 return Err(Error::conflict("history view changed; reload from tail"));
             }
-            let items = store::history_snapshot(
-                &s.conn,
-                sid,
-                page.after,
-                page.before,
-                page.tail,
-                page.limit,
-            )?;
+            let items = if let Some(ref ids) = parsed_ids {
+                store::history_by_ids(&s.conn, sid, ids)?
+            } else if has_filter {
+                store::history_search_snapshot(
+                    &s.conn,
+                    sid,
+                    page.after,
+                    page.before,
+                    page.tail,
+                    page.limit,
+                    page.q.as_deref(),
+                    parsed_kinds.as_deref(),
+                    page.all_branches,
+                )?
+            } else {
+                store::history_snapshot(
+                    &s.conn,
+                    sid,
+                    page.after,
+                    page.before,
+                    page.tail,
+                    page.limit,
+                )?
+            };
             Ok((store::history_body(&s.conn, db, items)?, view))
         })
         .await?;

@@ -1293,31 +1293,35 @@ fn reconcile_active_context_inner(
 }
 
 pub fn reconcile_idempotency_key(conn: &Connection, sid: SessionId, key: &str) -> Result<()> {
-    let settled_or_withdrawn: bool = conn
-        .prepare_cached(
-            "SELECT EXISTS(
-                SELECT 1 FROM items i
-                WHERE i.session_id=?1 AND i.idempotency_key=?2 AND i.kind='user_message'
-                  AND (EXISTS(SELECT 1 FROM context_nodes c WHERE c.session_id=?1 AND c.item_id=i.id)
-                       OR EXISTS(SELECT 1 FROM items w INDEXED BY items_by_target WHERE w.session_id=?1 AND w.kind='withdrawal' AND w.target_id=i.id))
-            )",
-        )?
-        .query_row(params![sid, key], |r| r.get(0))?;
-    conn.prepare_cached(
-        "DELETE FROM pending_inputs
-         WHERE session_id=?1
-           AND item_id IN (SELECT id FROM items WHERE session_id=?1 AND idempotency_key=?2 AND kind='user_message')",
-    )?
-    .execute(params![sid, key])?;
-    if !settled_or_withdrawn {
+    for kind in ["user_message", "external_event"] {
+        let settled_or_withdrawn: bool = conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM items i
+                    WHERE i.session_id=?1 AND i.idempotency_key=?2 AND i.kind=?3
+                      AND (EXISTS(SELECT 1 FROM context_nodes c WHERE c.session_id=?1 AND c.item_id=i.id)
+                           OR (?3='user_message' AND EXISTS(SELECT 1 FROM items w INDEXED BY items_by_target WHERE w.session_id=?1 AND w.kind='withdrawal' AND w.target_id=i.id))
+                           OR (?3='external_event' AND json_extract(i.payload,'$.notify') != 1))
+                )",
+            )?
+            .query_row(params![sid, key, kind], |r| r.get(0))?;
         conn.prepare_cached(
-            "INSERT INTO pending_inputs(session_id, item_id, kind)
-             SELECT ?1, id, 'user_message' FROM items
-             WHERE session_id=?1 AND idempotency_key=?2 AND kind='user_message'
-             ORDER BY id ASC LIMIT 1
-             ON CONFLICT(session_id, item_id) DO NOTHING",
+            "DELETE FROM pending_inputs
+             WHERE session_id=?1
+               AND item_id IN (SELECT id FROM items WHERE session_id=?1 AND idempotency_key=?2 AND kind=?3)",
         )?
-        .execute(params![sid, key])?;
+        .execute(params![sid, key, kind])?;
+        if !settled_or_withdrawn {
+            conn.prepare_cached(
+                "INSERT INTO pending_inputs(session_id, item_id, kind)
+                 SELECT ?1, id, ?3 FROM items
+                 WHERE session_id=?1 AND idempotency_key=?2 AND kind=?3
+                   AND (?3!='external_event' OR json_extract(payload,'$.notify')=1)
+                 ORDER BY id ASC LIMIT 1
+                 ON CONFLICT(session_id, item_id) DO NOTHING",
+            )?
+            .execute(params![sid, key, kind])?;
+        }
     }
     Ok(())
 }
@@ -1443,6 +1447,19 @@ fn on_item_inserted_with_keys(
                      SELECT ?1, ?2, 'codemode_event'
                      WHERE NOT EXISTS(SELECT 1 FROM invalidated_warnings iw WHERE iw.item_id=?2)
                        AND NOT EXISTS(SELECT 1 FROM context_nodes c WHERE c.session_id=?1 AND c.item_id=?2)
+                     ON CONFLICT(session_id, item_id) DO NOTHING",
+                )?
+                .execute(params![sid, id])?;
+            }
+        }
+        "external_event" => {
+            if payload.get("notify").and_then(Value::as_bool) == Some(true)
+                && !keys.reconcile(conn, sid, id)?
+            {
+                conn.prepare_cached(
+                    "INSERT INTO pending_inputs(session_id, item_id, kind)
+                     SELECT ?1, ?2, 'external_event'
+                     WHERE NOT EXISTS(SELECT 1 FROM context_nodes c WHERE c.session_id=?1 AND c.item_id=?2)
                      ON CONFLICT(session_id, item_id) DO NOTHING",
                 )?
                 .execute(params![sid, id])?;
@@ -4364,7 +4381,7 @@ pub fn read_session_delta(
         for mut item in items {
             if matches!(
                 item.kind.as_str(),
-                "user_message" | "function_call_output" | "codemode_event"
+                "user_message" | "function_call_output" | "codemode_event" | "external_event"
             ) {
                 collect_attachment_refs_from_item(&item.payload, &mut referenced_attachments);
             }
