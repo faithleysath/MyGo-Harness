@@ -315,11 +315,30 @@
         });
     }
 
+    const extProxy = new Proxy(Object.freeze({
+        async list() { return call('ext.list', {}); },
+        async describe(id) { return call('ext.describe', { id: String(id) }); },
+    }), {
+        get(target, prop, receiver) {
+            if (typeof prop !== 'string' || prop in target || prop === 'then') {
+                return Reflect.get(target, prop, receiver);
+            }
+            const extId = prop;
+            return new Proxy(Object.freeze({}), {
+                get(_, method) {
+                    if (typeof method !== 'string' || method === 'then') return undefined;
+                    return (...args) => call('ext.call', { id: extId, method, args });
+                },
+            });
+        },
+    });
+
     Object.assign(globalThis, {
         cluster: Object.freeze({
             async nodes() { return call('cluster.nodes', {}); },
             node(target) { return createNode(target); },
         }),
+        ext: extProxy,
         session: Object.freeze({
             id: sessionId,
             async emit(value) { return emit(value); },

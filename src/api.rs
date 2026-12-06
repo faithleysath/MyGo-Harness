@@ -21,7 +21,7 @@ use subtle::ConstantTimeEq;
 
 pub async fn authorize_tcp(
     State(token): State<Arc<str>>,
-    request: Request,
+    mut request: Request,
     next: axum::middleware::Next,
 ) -> Response {
     let mut headers = request.headers().get_all(header::AUTHORIZATION).iter();
@@ -38,6 +38,9 @@ pub async fn authorize_tcp(
                 )
         });
     if authorized && headers.next().is_none() {
+        request
+            .headers_mut()
+            .remove(crate::extensions::runtime::SANDBOX_HEADER);
         next.run(request).await
     } else {
         (
@@ -79,6 +82,7 @@ pub fn routes(app: App) -> Router {
         .route("/sessions/{sid}/tasks/{tid}", get(get_task).delete(kill_task))
         .merge(crate::graph::routes())
         .merge(crate::profiles::routes())
+        .merge(crate::extensions::routes())
         .merge(crate::cluster::api::routes())
         .merge(crate::catalog::routes())
         .merge(crate::mcp::routes())
@@ -650,6 +654,7 @@ async fn delete_session(
     }
     let delete_gate = app.exec.acquire_delete_gate(sid).await?;
     // The SQLite job can outlive its HTTP caller. Keep its grant through commit or rollback.
+    app.extensions.scratch.clear_session(sid);
     app.workers
         .clone()
         .spawn(finish_delete(app, sid, delete_gate))

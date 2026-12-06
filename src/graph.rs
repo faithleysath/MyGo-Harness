@@ -424,6 +424,36 @@ pub fn materialize_projection(
     })
 }
 
+/// Returns all reachable non-pruned ancestors of `head_id` in primary-parent-first post-order
+/// (including nodes masked by previous checkpoints), used by compaction/extension inspectors.
+pub fn branch_ancestor_topo(
+    conn: &Connection,
+    sid: SessionId,
+    head_id: ContextNodeId,
+) -> Result<Vec<ContextNodeId>> {
+    let graph = LoadedGraph::load(conn, sid)?;
+    let mut state: HashMap<ContextNodeId, u8> = HashMap::new();
+    let mut topo: Vec<ContextNodeId> = Vec::new();
+    fn dfs(
+        u: ContextNodeId,
+        graph: &LoadedGraph,
+        state: &mut HashMap<ContextNodeId, u8>,
+        topo: &mut Vec<ContextNodeId>,
+    ) {
+        if state.contains_key(&u) || graph.pruned.contains(&u) || !graph.nodes.contains_key(&u) {
+            return;
+        }
+        state.insert(u, 1);
+        for p in graph.parents_of(u) {
+            dfs(p, graph, state, topo);
+        }
+        state.insert(u, 2);
+        topo.push(u);
+    }
+    dfs(head_id, &graph, &mut state, &mut topo);
+    Ok(topo)
+}
+
 /// Checks whether adding edge `parent_id -> child_id` creates a cycle in the session DAG.
 pub fn would_create_cycle(
     conn: &Connection,
@@ -563,53 +593,17 @@ pub fn effective_system_prompt(conn: &Connection, sid: SessionId) -> Result<(Str
     }
 
     // 2. Static manifest system prompts of enabled trusted extensions on this session
-    let ext_ids: Vec<String> = {
-        let raw: Option<String> = conn
-            .prepare_cached("SELECT extensions_json FROM sessions WHERE id=?1 AND deleted=0")?
-            .query_row([sid], |r| r.get(0))
-            .optional()?;
-        raw.and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|v| {
-                v.as_str()
-                    .map(str::to_owned)
-                    .or_else(|| v.get("id").and_then(Value::as_str).map(str::to_owned))
-            })
-            .collect()
-    };
-    if !ext_ids.is_empty() {
-        let mut stmt = conn.prepare_cached(
-            "SELECT e.scope, e.content_hash, json_extract(e.manifest_json, '$.static_system_prompt'),
-                    EXISTS(SELECT 1 FROM local_ext_trust t WHERE t.ext_id=e.id AND t.content_hash=e.content_hash),
-                    EXISTS(SELECT 1 FROM gov_ext_approvals g WHERE g.ext_id=e.id AND g.content_hash=e.content_hash AND g.revoked=0)
-             FROM extensions e WHERE e.id=?1 AND e.deleted=0",
-        )?;
-        for eid in ext_ids {
-            if let Some((scope, _hash, static_prompt, local_ok, gov_ok)) = stmt
-                .query_row([&eid], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, bool>(3)?,
-                        r.get::<_, bool>(4)?,
-                    ))
-                })
-                .optional()?
-            {
-                let trusted = match scope.as_str() {
-                    "local" => local_ok,
-                    "cluster" => local_ok || gov_ok,
-                    _ => false,
-                };
-                if trusted
-                    && let Some(prompt) = static_prompt
-                    && !prompt.trim().is_empty()
-                {
-                    out.push_str("\n\n");
-                    out.push_str(prompt.trim());
-                }
+    let exts = crate::extensions::registry::resolve_session_extensions(
+        conn,
+        sid,
+        &crate::cluster::gov::LocalCapCeiling::default(),
+    )?;
+    for ext in exts {
+        if let Some(prompt) = ext.manifest.static_system_prompt.as_deref() {
+            let trimmed = prompt.trim();
+            if !trimmed.is_empty() {
+                out.push_str("\n\n");
+                out.push_str(trimmed);
             }
         }
     }
@@ -743,15 +737,27 @@ pub fn insert_graph_node(
         }
     }
 
-    // Non-conversation checkpoints/custom/blocks attached as active head are settled immediately
-    // so they don't spuriously trigger model inference.
+    // Non-conversation checkpoints/custom/blocks attached as active head inherit their primary
+    // parent's settled state (roots with no parent start settled) so inserting a checkpoint or
+    // custom metadata mid-step never falsely marks an in-flight turn as settled, while idle
+    // branches stay idle.
     if set_active_head {
-        let sseq = next_origin_seq(tx, &scope, tx.node_id)?;
-        tx.prepare_cached(
-            "INSERT INTO turn_settled(context_node_id, session_id, origin_node_id, origin_seq)
-             VALUES(?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
-        )?
-        .execute(params![nid, sid, tx.node_id, sseq])?;
+        let should_settle = match primary_parent {
+            None => true,
+            Some(pid) => tx
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM turn_settled WHERE context_node_id=?1)",
+                )?
+                .query_row([pid], |r| r.get::<_, bool>(0))?,
+        };
+        if should_settle {
+            let sseq = next_origin_seq(tx, &scope, tx.node_id)?;
+            tx.prepare_cached(
+                "INSERT INTO turn_settled(context_node_id, session_id, origin_node_id, origin_seq)
+                 VALUES(?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+            )?
+            .execute(params![nid, sid, tx.node_id, sseq])?;
+        }
         let now = chrono::Utc::now().timestamp_millis();
         let rev = next_catalog_rev(tx)?;
         tx.prepare_cached(

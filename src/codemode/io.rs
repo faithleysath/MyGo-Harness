@@ -93,7 +93,8 @@ pub async fn execute(
             return Ok(Reply::value(Value::Array(nodes)));
         }
         "task.list" | "task.status" | "task.kill" | "task.renew" | "upload.open"
-        | "stream.next" | "stream.write" | "stream.finish" | "sleep" => {
+        | "stream.next" | "stream.write" | "stream.finish" | "sleep"
+        | "ext.list" | "ext.describe" | "ext.call" => {
             return execute_orchestration(host, op, &args, data).await;
         }
         _ => {}
@@ -200,6 +201,41 @@ async fn execute_orchestration(
                     let ms = args["ms"].as_u64().ok_or("ms must be a nonnegative integer")?;
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                     Ok(Reply::value(Value::Null))
+                }
+                "ext.list" => {
+                    let val = host
+                        .app
+                        .extensions
+                        .codemode_list(&host.app, host.sid)
+                        .await
+                        .map_err(|e| HostError::from(e.to_string()))?;
+                    Ok(Reply::value(val))
+                }
+                "ext.describe" => {
+                    let id = string(args, "id")?;
+                    let val = host
+                        .app
+                        .extensions
+                        .codemode_describe(&host.app, host.sid, id)
+                        .await
+                        .map_err(|e| HostError::from(e.to_string()))?;
+                    Ok(Reply::value(val))
+                }
+                "ext.call" => {
+                    let id = string(args, "id")?;
+                    let method = string(args, "method")?;
+                    let call_args = args
+                        .get("args")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let val = host
+                        .app
+                        .extensions
+                        .codemode_call(&host.app, host.sid, id, method, call_args)
+                        .await
+                        .map_err(|e| HostError::from(e.to_string()))?;
+                    Ok(Reply::value(val))
                 }
                 _ => Err(format!("unknown host operation {op}").into()),
             }
@@ -708,7 +744,8 @@ pub(crate) async fn execute_mygo_prepared(
     let target = sanitize_mygo_path(path);
     let mut builder = Request::builder()
         .method(parse_method("mygo.request", Some(&target), args)?)
-        .uri(uri);
+        .uri(uri)
+        .header(crate::extensions::runtime::SANDBOX_HEADER, "1");
     if let Some(headers) = args.get("headers") {
         for (name, value) in headers.as_object().ok_or_else(|| {
             http_err(
@@ -720,6 +757,9 @@ pub(crate) async fn execute_mygo_prepared(
                 None,
             )
         })? {
+            if name.eq_ignore_ascii_case(crate::extensions::runtime::SANDBOX_HEADER) {
+                continue;
+            }
             let value = value.as_str().ok_or_else(|| {
                 http_err(
                     "EINVAL",

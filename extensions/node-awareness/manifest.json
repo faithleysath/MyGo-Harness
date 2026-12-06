@@ -1,0 +1,18 @@
+{
+  "id": "node-awareness",
+  "version": "1.0.0",
+  "name": "Node Awareness",
+  "description": "Injects ephemeral current execution node context and logs a persistent external_event whenever a session switches nodes.",
+  "enabled_default": true,
+  "entry": {
+    "hooks": "hooks.js"
+  },
+  "permissions": [
+    "session.read_raw",
+    "session.write_custom",
+    "session.emit_event",
+    "hooks.lifecycle",
+    "hooks.context"
+  ],
+  "config_schema": {}
+}

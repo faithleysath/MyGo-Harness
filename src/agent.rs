@@ -359,6 +359,7 @@ impl App {
             })
             .await?;
         self.stopping.cancel();
+        self.extensions.shutdown();
         self.workers.close();
         if tokio::time::timeout(Duration::from_secs(5), self.workers.wait())
             .await
@@ -381,6 +382,15 @@ impl App {
             }
         }
         crate::mcp::close(&self.db).await
+    }
+
+    fn spawn_handoff(&self, sid: SessionId, target_node: String) {
+        let app = self.clone();
+        self.workers.spawn(async move {
+            if let Err(e) = app.exec.start_run(&app, sid, Some(target_node.clone())).await {
+                tracing::warn!(%sid, target = %target_node, error = %e, "graceful migration remote handoff failed");
+            }
+        });
     }
 
     async fn run(self, sid: SessionId, control: Control) {
@@ -406,11 +416,61 @@ impl App {
 
     async fn run_loop(&self, sid: SessionId, control: &Control) -> Result<()> {
         let mut retries = 0;
+        let mut overflow_retries = 0u32;
         let mut attempt = 0u64;
         let mut prior_retries: Vec<calls::RetryRecord> = Vec::new();
         let mut retry_body: Option<model::CachedBody> = None;
         let run_gen = control.run_gen;
         loop {
+            // Phase 1: ingest pending inputs and verify the session still needs a model call.
+            let soft_pre = control.soft.clone();
+            let pre_needed = self
+                .db
+                .write_for_run(
+                    sid,
+                    run_gen,
+                    move |conn| {
+                        if soft_pre.is_cancelled() {
+                            return Err(Error::conflict("paused"));
+                        }
+                        if conn
+                            .prepare_cached("SELECT deleted FROM sessions WHERE id=?")?
+                            .query_row([sid], |r| r.get::<_, bool>(0))?
+                        {
+                            return Err(Error::conflict("session deleted"));
+                        }
+                        store::take_pending(conn, sid)?;
+                        let needed = store::needs_model(conn, sid)?;
+                        if !needed {
+                            let now = chrono::Utc::now().timestamp_millis();
+                            conn.set_session_durable_status(sid, "idle", "", now)?;
+                            return Ok(Err(now));
+                        }
+                        Ok(Ok(()))
+                    },
+                    move |s, outcome| match outcome {
+                        Ok(()) => Ok(true),
+                        Err(now) => {
+                            if s.active.get(&sid).is_some_and(|c| c.run_gen == run_gen) {
+                                s.active.remove(&sid);
+                            }
+                            s.refresh_local_presence_with(sid, SessionStatus::Idle, "", now);
+                            s.notify_status(sid, "idle", "", now);
+                            Ok(false)
+                        }
+                    },
+                )
+                .await?;
+            if !pre_needed {
+                return Ok(());
+            }
+
+            // Phase 2: L2 `before_step` lifecycle hooks (fail-open, outside DB write lock).
+            if let Err(e) = self.extensions.run_before_step(self, sid).await {
+                tracing::warn!(%sid, error = %e, "before_step extension hooks failed");
+            }
+
+            // Phase 3: ingest any events emitted by `before_step` and begin the LLM call.
             enum BeginOutcome {
                 Input(model::Input),
                 Idle(i64),
@@ -456,9 +516,21 @@ impl App {
                     },
                 )
                 .await?;
-            let Some(input) = input else {
+            let Some(mut input) = input else {
                 return Ok(());
             };
+
+            // Phase 4: L2 `transform_context` hooks (injects ephemeral_tail without breaking cache).
+            match self
+                .extensions
+                .run_transform_context(self, sid, &input.model)
+                .await
+            {
+                Ok(tail) => input.ephemeral_tail = tail,
+                Err(e) => {
+                    tracing::warn!(%sid, error = %e, "transform_context extension hooks failed");
+                }
+            }
             attempt += 1;
             let call_id = input.call_id;
             let call_started_ms = chrono::Utc::now().timestamp_millis();
@@ -643,7 +715,27 @@ impl App {
                     return Err(Error::internal(format!("retry limit reached: {reason}")));
                 }
                 Err(Failure::Cancelled) => return Err(Error::conflict("paused")),
-                Err(Failure::Fatal(err)) => return Err(err),
+                Err(Failure::Fatal(err)) => {
+                    if overflow_retries < 2 && is_context_overflow_error(&err.1) {
+                        match self
+                            .extensions
+                            .run_on_context_overflow(self, sid, &err.1)
+                            .await
+                        {
+                            Ok(true) => {
+                                overflow_retries += 1;
+                                retry_body = None;
+                                tracing::info!(%sid, overflow_retries, "extension handled context overflow; retrying step");
+                                continue;
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                tracing::warn!(%sid, error = %e, "on_context_overflow hook failed");
+                            }
+                        }
+                    }
+                    return Err(err);
+                }
                 Ok(()) if !output.answer && !output.tools => {
                     self.streams.clear_call(sid, call_id, true);
                     return Err(Error::internal(
@@ -653,12 +745,14 @@ impl App {
                 Ok(()) => (),
             }
             retries = 0;
+            overflow_retries = 0;
             prior_retries.clear();
             retry_body = None;
             let tools = output.tools;
             let final_output_index = output.final_output_index;
             let soft = control.soft.clone();
-            let stopped = match self
+            let will_settle = !tools && !soft.is_cancelled();
+            let (stopped, committed_state) = match self
                 .db
                 .write_for_run(
                     sid,
@@ -671,6 +765,26 @@ impl App {
                             return Err(Error::conflict("session deleted"));
                         }
                         if tools {
+                            // If a codemode extension attached a custom/checkpoint node onto active_head
+                            // during this step, link tool outputs linearly after it to avoid forking.
+                            if let Ok(sess_now) = session(conn, sid)
+                                && let Some(cur_h) = sess_now.active_head
+                                && Some(cur_h) != step_head
+                                && let Ok(Some(kind)) = conn
+                                    .prepare_cached(
+                                        "SELECT kind FROM context_nodes WHERE id=?1 AND session_id=?2",
+                                    )
+                                    .and_then(|mut st| {
+                                        rusqlite::OptionalExtension::optional(
+                                            st.query_row(rusqlite::params![cur_h, sid], |r| {
+                                                r.get::<_, String>(0)
+                                            }),
+                                        )
+                                    })
+                                && matches!(kind.as_str(), "custom" | "checkpoint")
+                            {
+                                step_head = Some(cur_h);
+                            }
                             let (_, next_head) = store::publish_tools(
                                 conn,
                                 sid,
@@ -697,6 +811,12 @@ impl App {
                         } else {
                             None
                         };
+                        if will_settle {
+                            // Hold status as running while `before_settle` hooks execute outside DB lock.
+                            let now = chrono::Utc::now().timestamp_millis();
+                            conn.set_session_local_status(sid, "running", "", now)?;
+                            return Ok((saved, "settling", now));
+                        }
                         if !tools
                             && let Some(h) = step_head
                         {
@@ -764,7 +884,7 @@ impl App {
                         if let Some(id) = saved {
                             s.item_saved(sid, id)?;
                         }
-                        if state != "running" {
+                        if !matches!(state, "running" | "settling") {
                             if s.active.get(&sid).is_some_and(|c| c.run_gen == run_gen) {
                                 s.active.remove(&sid);
                             }
@@ -776,12 +896,12 @@ impl App {
                                 s.notify_status(sid, state, &info.last_error, now);
                             }
                         }
-                        Ok(state != "running")
+                        Ok((!matches!(state, "running" | "settling"), state))
                     },
                 )
                 .await
             {
-                Ok(stopped) => stopped,
+                Ok(res) => res,
                 Err(err) => {
                     if let Some(report) = fallback_report {
                         let _ = self
@@ -798,9 +918,115 @@ impl App {
                 self.streams.finish_item(sid, call_id, idx);
             }
             self.streams.clear_call(sid, call_id, true);
-            if stopped {
+
+            if committed_state == "settling" {
+                let settle_out = self
+                    .extensions
+                    .run_before_settle(self, sid)
+                    .await
+                    .unwrap_or_default();
+                let handoff_target = settle_out.handoff_node.clone();
+                let continue_req = settle_out.continue_run;
+                let soft_fin = control.soft.clone();
+                let (fin_stopped, fin_state) = self
+                    .db
+                    .write_for_run(
+                        sid,
+                        run_gen,
+                        move |conn| {
+                            if conn
+                                .prepare_cached("SELECT deleted FROM sessions WHERE id=?")?
+                                .query_row([sid], |r| r.get::<_, bool>(0))?
+                            {
+                                return Err(Error::conflict("session deleted"));
+                            }
+                            let cur_sess = session(conn, sid)?;
+                            if let Some(h) = cur_sess.active_head {
+                                crate::cluster::ledger::mark_turn_settled_node(conn, sid, h)?;
+                            }
+                            let state = if soft_fin.is_cancelled() {
+                                "paused"
+                            } else if handoff_target.is_some() {
+                                "idle"
+                            } else if continue_req || store::has_pending(conn, sid)? {
+                                "running"
+                            } else {
+                                "idle"
+                            };
+                            let now = chrono::Utc::now().timestamp_millis();
+                            if matches!(state, "idle" | "paused") {
+                                let status_ts = conn.tick_hlc()?;
+                                let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
+                                conn.prepare_cached(
+                                    "UPDATE sessions
+                                     SET status=?2,
+                                         last_error=CASE WHEN ?2='paused' THEN coalesce(nullif(local_error,''), last_error) ELSE '' END,
+                                         local_status=NULL,
+                                         local_error='',
+                                         updated_at=max(updated_at,?3),
+                                         status_ts=?4,
+                                         sync_rev=?5
+                                     WHERE id=?1",
+                                )?
+                                .execute((sid, state, now, status_ts, rev))?;
+                                conn.stage_catalog();
+                            } else {
+                                conn.set_session_local_status(sid, "running", "", now)?;
+                            }
+                            Ok((state, now))
+                        },
+                        move |s, (state, now)| {
+                            if state != "running" {
+                                if s.active.get(&sid).is_some_and(|c| c.run_gen == run_gen) {
+                                    s.active.remove(&sid);
+                                }
+                                s.refresh_local_presence(sid);
+                                if state == "idle" {
+                                    s.notify_status(sid, "idle", "", now);
+                                } else {
+                                    let info = session(&s.conn, sid)?;
+                                    s.notify_status(sid, state, &info.last_error, now);
+                                }
+                            }
+                            Ok((state != "running", state))
+                        },
+                    )
+                    .await?;
+                if fin_stopped {
+                    self.extensions.spawn_after_turn(
+                        self.clone(),
+                        sid,
+                        json!({
+                            "call_id": call_id,
+                            "status": fin_state,
+                            "handoff_node": settle_out.handoff_node,
+                        }),
+                    );
+                    if let Some(target_node) = settle_out.handoff_node {
+                        self.spawn_handoff(sid, target_node);
+                    }
+                    return Ok(());
+                }
+            } else if stopped {
+                self.extensions.spawn_after_turn(
+                    self.clone(),
+                    sid,
+                    json!({ "call_id": call_id, "status": committed_state }),
+                );
                 return Ok(());
             }
         }
     }
+}
+
+fn is_context_overflow_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("prompt is too long")
+        || lower.contains("input is too long")
+        || lower.contains("too many tokens")
+        || lower.contains("exceeds the maximum number of tokens")
+        || lower.contains("context window")
+        || lower.contains("context_length")
 }

@@ -11,6 +11,7 @@ mod daemon;
 mod docs;
 mod events;
 mod exec_cli;
+mod extensions;
 mod graph;
 mod heap;
 mod id;
@@ -126,6 +127,7 @@ struct App {
     cluster: Arc<cluster::Cluster>,
     exec: Arc<cluster::exec::ExecPlane>,
     codemode: Arc<codemode::Engine>,
+    extensions: Arc<extensions::ExtensionManager>,
     client: reqwest::Client,
     mcp_probes: Arc<tokio::sync::Semaphore>,
     discovery: Arc<catalog::Discovery>,
@@ -874,9 +876,13 @@ async fn start_daemon_components(
             workers.clone(),
         );
         cluster.net.attach_exec_plane(Arc::downgrade(&exec));
+        let data_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let extensions = Arc::new(extensions::ExtensionManager::new(&data_dir));
+        extensions.init(&db).await?;
         let mut app = App {
             internal_router: std::sync::Weak::new(),
             codemode: Arc::new(codemode::Engine::new(threads, make_client()?)?),
+            extensions,
             mcp_probes: Arc::new(tokio::sync::Semaphore::new(4)),
             discovery: Arc::default(),
             system: Arc::default(),
@@ -889,6 +895,7 @@ async fn start_daemon_components(
             workers,
         };
         let (routes, internal_router) = api::bind_routes(&mut app);
+        app.extensions.start_cron_loop(app.clone());
         exec.spawn_loops();
         let cap_server = Arc::new(cluster::cap::CapServer::new(app.clone()));
         app.cluster.net.attach_cap_handler(Arc::downgrade(&cap_server));

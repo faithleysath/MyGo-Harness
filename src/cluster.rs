@@ -922,6 +922,63 @@ impl Cluster {
         Ok(())
     }
 
+    /// Signs and commits an arbitrary Admin-authorized governance action (such as `ExtApprove` /
+    /// `ExtRevoke`), materializing it immediately and staging governance gossip to cluster peers.
+    pub async fn sign_admin_gov_action(
+        &self,
+        passphrase: Zeroizing<String>,
+        action: GovAction,
+    ) -> Result<String> {
+        let (local, vault, admin_seed, root_epoch) = self.unlock_local_admin(passphrase).await?;
+        let root_pk = local
+            .root_pubkey
+            .clone()
+            .ok_or_else(|| Error::internal("missing cluster root_pubkey"))?;
+        let aid = vault.admin_key_id.clone();
+        let (admin_seq, hlc_ts) = self
+            .db
+            .call(move |s| {
+                s.transaction(|tx| {
+                    let seq = allocate_local_admin_seq(tx.conn, &aid)?;
+                    let hlc = tx.tick_hlc()?;
+                    Ok((seq, hlc))
+                })
+            })
+            .await?;
+
+        let cid = local.cluster_id.clone();
+        let ev = tokio::task::spawn_blocking(move || -> Result<_> {
+            let admin_kp = MlDsaKeyPair::from_seed(&admin_seed)?;
+            sign_gov_event_admin(
+                &admin_kp,
+                cid,
+                vault.admin_key_id,
+                admin_seq,
+                root_epoch,
+                hlc_ts,
+                action,
+            )
+        })
+        .await
+        .map_err(|e| Error::internal(format!("governance action signing failed: {e}")))??;
+
+        let event_id = ev.event_id.clone();
+        let cid_db = local.cluster_id.clone();
+        self.db
+            .write(
+                move |tx| {
+                    gov::verify_and_insert_gov_events(tx, &cid_db, &root_pk, &[ev])?;
+                    Ok(())
+                },
+                |s, ()| {
+                    s.publish_global("cluster.updated", serde_json::json!({}));
+                    Ok(())
+                },
+            )
+            .await?;
+        Ok(event_id)
+    }
+
     pub async fn revoke_node(
         &self,
         passphrase: Zeroizing<String>,

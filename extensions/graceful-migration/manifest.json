@@ -1,0 +1,18 @@
+{
+  "id": "graceful-migration",
+  "version": "1.0.0",
+  "name": "Graceful Migration",
+  "description": "Coordinates safe workspace handoff from one cluster node to another before seamlessly resuming the session on the target node.",
+  "enabled_default": true,
+  "entry": {
+    "tools": "tools.js",
+    "hooks": "hooks.js"
+  },
+  "permissions": [
+    "codemode.module",
+    "session.emit_event",
+    "hooks.lifecycle",
+    "mygo.api"
+  ],
+  "config_schema": {}
+}

@@ -40,7 +40,15 @@ static IO_SLOTS: Semaphore = Semaphore::const_new(32);
 fn exempt_from_io_slots(op: &str) -> bool {
     matches!(
         op,
-        "sleep" | "task.list" | "task.status" | "task.kill" | "task.renew" | "cluster.nodes"
+        "sleep"
+            | "task.list"
+            | "task.status"
+            | "task.kill"
+            | "task.renew"
+            | "cluster.nodes"
+            | "ext.list"
+            | "ext.describe"
+            | "ext.call"
     )
 }
 
