@@ -46,9 +46,6 @@ fn exempt_from_io_slots(op: &str) -> bool {
             | "task.kill"
             | "task.renew"
             | "cluster.nodes"
-            | "ext.list"
-            | "ext.describe"
-            | "ext.call"
     )
 }
 

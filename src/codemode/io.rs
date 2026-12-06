@@ -93,8 +93,7 @@ pub async fn execute(
             return Ok(Reply::value(Value::Array(nodes)));
         }
         "task.list" | "task.status" | "task.kill" | "task.renew" | "upload.open"
-        | "stream.next" | "stream.write" | "stream.finish" | "sleep"
-        | "ext.list" | "ext.describe" | "ext.call" => {
+        | "stream.next" | "stream.write" | "stream.finish" | "sleep" => {
             return execute_orchestration(host, op, &args, data).await;
         }
         _ => {}
@@ -202,44 +201,64 @@ async fn execute_orchestration(
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                     Ok(Reply::value(Value::Null))
                 }
-                "ext.list" => {
-                    let val = host
-                        .app
-                        .extensions
-                        .codemode_list(&host.app, host.sid)
-                        .await
-                        .map_err(|e| HostError::from(e.to_string()))?;
-                    Ok(Reply::value(val))
-                }
-                "ext.describe" => {
-                    let id = string(args, "id")?;
-                    let val = host
-                        .app
-                        .extensions
-                        .codemode_describe(&host.app, host.sid, id)
-                        .await
-                        .map_err(|e| HostError::from(e.to_string()))?;
-                    Ok(Reply::value(val))
-                }
-                "ext.call" => {
-                    let id = string(args, "id")?;
-                    let method = string(args, "method")?;
-                    let call_args = args
-                        .get("args")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    let val = host
-                        .app
-                        .extensions
-                        .codemode_call(&host.app, host.sid, id, method, call_args)
-                        .await
-                        .map_err(|e| HostError::from(e.to_string()))?;
-                    Ok(Reply::value(val))
-                }
                 _ => Err(format!("unknown host operation {op}").into()),
             }
         } => result,
+    }
+}
+
+pub(crate) async fn execute_ext_op(
+    app: &crate::App,
+    sid: Option<crate::id::SessionId>,
+    op: &str,
+    args: &Value,
+) -> Result<Reply, HostError> {
+    match op {
+        "ext.list" => {
+            let val = app
+                .extensions
+                .codemode_list(app, sid)
+                .await
+                .map_err(|e| HostError::from(e.to_string()))?;
+            Ok(Reply::value(val))
+        }
+        "ext.describe" => {
+            let id = string(args, "id")?;
+            let val = app
+                .extensions
+                .codemode_describe(app, sid, id)
+                .await
+                .map_err(|e| HostError::from(e.to_string()))?;
+            Ok(Reply::value(val))
+        }
+        "ext.call" => {
+            let id = string(args, "id")?;
+            let method = string(args, "method")?;
+            let call_args = args
+                .get("args")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let val = app
+                .extensions
+                .codemode_call(app, sid, id, method, call_args)
+                .await
+                .map_err(|e| HostError::from(e.to_string()))?;
+            Ok(Reply::value(val))
+        }
+        _ => Err(format!("unknown extension operation {op}").into()),
+    }
+}
+
+pub(crate) async fn execute_local_ext_cancellable(
+    host: &Host,
+    op: &str,
+    args: &Value,
+) -> Result<Reply, HostError> {
+    tokio::select! {
+        biased;
+        _ = host.cancel.cancelled() => Err("cancelled".into()),
+        res = execute_ext_op(&host.app, Some(host.sid), op, args) => res,
     }
 }
 

@@ -12,7 +12,7 @@ MyGo 内核坚持 [ADR-0008](0008-minimal-complete-primitives-two-outer-tools.md
 ## 决策
 
 1. **四层渐进式扩展能力（L1–L4）与零外层工具膨胀**：
-   - **L1（沙箱模块）**：扩展通过 `globalThis.ext.<id>` 挂载到 `codemode` 沙箱，外层模型工具表始终锁死 2 把。
+   - **L1（节点扩展模块）**：扩展统一通过 `cluster.node(target).ext.<id>`（`n.ext.list()` / `n.ext.describe(id)` / `n.ext.<id>.<method>(...)`）挂载到 `codemode` 节点句柄下（无裸全局 `ext`），与 `n.fs`/`n.http`/`n.proc`/`n.mcp`/`n.mygo` 完全同构，外层模型工具表始终锁死 2 把；跨节点调用经后量子 QUIC `cap` 通道转发，并受新增集群 ACL 原语 `ext`（及目标节点本地授信与 `--cap-deny ext` / `--worker-mode` 上限）严格约束。
    - **L2（生命周期钩子）**：覆盖 `before_step`、`transform_context`、`on_context_overflow`、`before_settle`、`after_turn`、`on_event`、`on_cron`，全部运行在**按需拉起、用完即毁的独立 QuickJS 实例**中（零常驻 RSS），并配全局熔断降级（连续故障自动 Fail-Open 熔断，绝不拖垮主对话循环）与每会话内存暂存 `ext.scratch`。
    - **L3（双轨持久化存储）**：重检索、本地日志或大体量结构化数据走扩展私有 SQLite（`ext.db`，自带 FTS5 与 `interrupt_handle` 超时中断，不同步集群）；轻量配置与需跨节点共享的状态走半格律 CRDT 键值表 `ext_kv`（`ext.kv`，自动随集群收敛）。
    - **L4（受管外部子进程 + `pin_node`）**：长驻桥接进程复用受管进程笼与崩溃生命线，通过 NDJSON 推送结构化 `external_event` 唤醒会话；靠 `pin_node` 锚定单台执行节点防多机重复拉起。

@@ -349,7 +349,7 @@ impl ExtRunner {
         ext: &LoadedExtension,
         method: &str,
         args: Vec<Value>,
-        sid: SessionId,
+        sid: Option<SessionId>,
     ) -> Result<Value> {
         let entry_path = ext
             .manifest
@@ -369,7 +369,7 @@ impl ExtRunner {
             entry_path,
             method,
             args,
-            Some(sid),
+            sid,
             DEFAULT_TOOL_TIMEOUT,
             0,
         )

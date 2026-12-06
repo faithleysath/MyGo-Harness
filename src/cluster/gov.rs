@@ -144,6 +144,7 @@ pub enum CapPrimitive {
     Proc,
     Mcp,
     MygoApi,
+    Ext,
 }
 
 impl CapPrimitive {
@@ -158,6 +159,8 @@ impl CapPrimitive {
             Some(Self::Mcp)
         } else if method == "mygo.request" {
             Some(Self::MygoApi)
+        } else if method.starts_with("ext.") {
+            Some(Self::Ext)
         } else {
             None
         }
@@ -170,6 +173,7 @@ impl CapPrimitive {
             Self::Proc => "proc",
             Self::Mcp => "mcp",
             Self::MygoApi => "mygo_api",
+            Self::Ext => "ext",
         }
     }
 }
@@ -181,6 +185,8 @@ pub struct CapPrimitives {
     pub proc: bool,
     pub mcp: bool,
     pub mygo_api: bool,
+    #[serde(default)]
+    pub ext: bool,
 }
 
 impl CapPrimitives {
@@ -191,6 +197,7 @@ impl CapPrimitives {
             proc: true,
             mcp: true,
             mygo_api: true,
+            ext: true,
         }
     }
 
@@ -201,6 +208,7 @@ impl CapPrimitives {
             proc: true,
             mcp: true,
             mygo_api: false,
+            ext: true,
         }
     }
 
@@ -215,6 +223,7 @@ impl CapPrimitives {
             CapPrimitive::Proc => self.proc,
             CapPrimitive::Mcp => self.mcp,
             CapPrimitive::MygoApi => self.mygo_api,
+            CapPrimitive::Ext => self.ext,
         }
     }
 
@@ -225,6 +234,7 @@ impl CapPrimitives {
             proc: self.proc && other.proc,
             mcp: self.mcp && other.mcp,
             mygo_api: self.mygo_api && other.mygo_api,
+            ext: self.ext && other.ext,
         }
     }
 }
@@ -412,9 +422,10 @@ impl LocalCapCeiling {
                 "proc" => allowed.proc = false,
                 "mcp" => allowed.mcp = false,
                 "mygo_api" | "mygo" => allowed.mygo_api = false,
+                "ext" | "extensions" => allowed.ext = false,
                 other => {
                     return Err(Error::bad(format!(
-                        "unknown capability in --cap-deny: {other} (expected fs,http,proc,mcp,mygo_api)"
+                        "unknown capability in --cap-deny: {other} (expected fs,http,proc,mcp,mygo_api,ext)"
                     )));
                 }
             }
@@ -762,18 +773,304 @@ pub fn decode_admin_request(s: &str) -> Result<AdminRequestExport> {
     Ok(req)
 }
 
+// Legacy 5-primitive wire decoders for historical signed `gov_events` / enrollment tickets
+// encoded before `CapPrimitives::ext` was added. Historical grants default `ext: false`
+// (fail-closed / least privilege) without breaking PQ signatures over raw `body_bytes`.
+#[derive(Deserialize)]
+struct CapPrimitivesV5 {
+    fs: bool,
+    http: bool,
+    proc: bool,
+    mcp: bool,
+    mygo_api: bool,
+}
+
+impl From<CapPrimitivesV5> for CapPrimitives {
+    fn from(v: CapPrimitivesV5) -> Self {
+        Self {
+            fs: v.fs,
+            http: v.http,
+            proc: v.proc,
+            mcp: v.mcp,
+            mygo_api: v.mygo_api,
+            ext: false,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct CapScopesV5 {
+    invoke_targets: NodeSelector,
+    invoke_primitives: CapPrimitivesV5,
+    provide_callers: NodeSelector,
+    provide_primitives: CapPrimitivesV5,
+}
+
+#[derive(Deserialize)]
+struct NodeAclV5 {
+    data: DataScopes,
+    exec: ExecScopes,
+    cap: CapScopesV5,
+    allow_relay: bool,
+}
+
+impl From<NodeAclV5> for NodeAcl {
+    fn from(v: NodeAclV5) -> Self {
+        Self {
+            data: v.data,
+            exec: v.exec,
+            cap: CapScopes {
+                invoke_targets: v.cap.invoke_targets,
+                invoke_primitives: v.cap.invoke_primitives.into(),
+                provide_callers: v.cap.provide_callers,
+                provide_primitives: v.cap.provide_primitives.into(),
+            },
+            allow_relay: v.allow_relay,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+enum RootNodeOverrideV5 {
+    SetAcl {
+        preset: AclPreset,
+        acl: NodeAclV5,
+        expires_at: Option<i64>,
+    },
+    Revoke {
+        reason: String,
+    },
+}
+
+#[derive(Deserialize)]
+enum GovActionV5 {
+    ClusterGenesis {
+        root_pubkey: TaggedPubKey,
+        created_at: i64,
+    },
+    GrantAdmin {
+        admin_key_id: String,
+        admin_pubkey: TaggedPubKey,
+        bound_node_id: String,
+        label: String,
+        expires_at: Option<i64>,
+    },
+    RevokeAdmin {
+        admin_key_id: String,
+        valid_through_seq: u64,
+        reason: String,
+    },
+    RootOverrideNode {
+        node_id: String,
+        state: RootNodeOverrideV5,
+    },
+    AdmitNode {
+        node_id: String,
+        node_pq_pubkey: TaggedPubKey,
+        iroh_endpoint_id: String,
+        preset: AclPreset,
+        acl: NodeAclV5,
+        expires_at: Option<i64>,
+        ticket_id: Option<String>,
+    },
+    UpdateNodeAcl {
+        node_id: String,
+        preset: AclPreset,
+        acl: NodeAclV5,
+        expires_at: Option<i64>,
+    },
+    UpdateNodeTransport {
+        node_id: String,
+        iroh_endpoint_id: String,
+    },
+    RevokeNode {
+        node_id: String,
+        reason: String,
+    },
+    ExtApprove {
+        ext_id: String,
+        content_hash: String,
+        permissions: Vec<String>,
+    },
+    ExtRevoke {
+        ext_id: String,
+        content_hash: Option<String>,
+        reason: String,
+    },
+}
+
+#[derive(Deserialize)]
+struct GovEventBodyV5 {
+    cluster_id: String,
+    signer: SignerAuthority,
+    hlc_ts: String,
+    action: GovActionV5,
+}
+
+impl From<GovEventBodyV5> for GovEventBody {
+    fn from(v: GovEventBodyV5) -> Self {
+        let action = match v.action {
+            GovActionV5::ClusterGenesis {
+                root_pubkey,
+                created_at,
+            } => GovAction::ClusterGenesis {
+                root_pubkey,
+                created_at,
+            },
+            GovActionV5::GrantAdmin {
+                admin_key_id,
+                admin_pubkey,
+                bound_node_id,
+                label,
+                expires_at,
+            } => GovAction::GrantAdmin {
+                admin_key_id,
+                admin_pubkey,
+                bound_node_id,
+                label,
+                expires_at,
+            },
+            GovActionV5::RevokeAdmin {
+                admin_key_id,
+                valid_through_seq,
+                reason,
+            } => GovAction::RevokeAdmin {
+                admin_key_id,
+                valid_through_seq,
+                reason,
+            },
+            GovActionV5::RootOverrideNode { node_id, state } => GovAction::RootOverrideNode {
+                node_id,
+                state: match state {
+                    RootNodeOverrideV5::SetAcl {
+                        preset,
+                        acl,
+                        expires_at,
+                    } => RootNodeOverride::SetAcl {
+                        preset,
+                        acl: acl.into(),
+                        expires_at,
+                    },
+                    RootNodeOverrideV5::Revoke { reason } => RootNodeOverride::Revoke { reason },
+                },
+            },
+            GovActionV5::AdmitNode {
+                node_id,
+                node_pq_pubkey,
+                iroh_endpoint_id,
+                preset,
+                acl,
+                expires_at,
+                ticket_id,
+            } => GovAction::AdmitNode {
+                node_id,
+                node_pq_pubkey,
+                iroh_endpoint_id,
+                preset,
+                acl: acl.into(),
+                expires_at,
+                ticket_id,
+            },
+            GovActionV5::UpdateNodeAcl {
+                node_id,
+                preset,
+                acl,
+                expires_at,
+            } => GovAction::UpdateNodeAcl {
+                node_id,
+                preset,
+                acl: acl.into(),
+                expires_at,
+            },
+            GovActionV5::UpdateNodeTransport {
+                node_id,
+                iroh_endpoint_id,
+            } => GovAction::UpdateNodeTransport {
+                node_id,
+                iroh_endpoint_id,
+            },
+            GovActionV5::RevokeNode { node_id, reason } => {
+                GovAction::RevokeNode { node_id, reason }
+            }
+            GovActionV5::ExtApprove {
+                ext_id,
+                content_hash,
+                permissions,
+            } => GovAction::ExtApprove {
+                ext_id,
+                content_hash,
+                permissions,
+            },
+            GovActionV5::ExtRevoke {
+                ext_id,
+                content_hash,
+                reason,
+            } => GovAction::ExtRevoke {
+                ext_id,
+                content_hash,
+                reason,
+            },
+        };
+        Self {
+            cluster_id: v.cluster_id,
+            signer: v.signer,
+            hlc_ts: v.hlc_ts,
+            action,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct EnrollmentAuthBodyV5 {
+    cluster_id: String,
+    ticket_id: String,
+    issuer_admin_key_id: String,
+    issuer_admin_seq: u64,
+    base_root_epoch: u64,
+    enroll_pubkey: TaggedPubKey,
+    preset: AclPreset,
+    acl: NodeAclV5,
+    node_expires_at: Option<i64>,
+    ticket_expires_at: i64,
+    hlc_ts: String,
+}
+
+impl From<EnrollmentAuthBodyV5> for EnrollmentAuthBody {
+    fn from(v: EnrollmentAuthBodyV5) -> Self {
+        Self {
+            cluster_id: v.cluster_id,
+            ticket_id: v.ticket_id,
+            issuer_admin_key_id: v.issuer_admin_key_id,
+            issuer_admin_seq: v.issuer_admin_seq,
+            base_root_epoch: v.base_root_epoch,
+            enroll_pubkey: v.enroll_pubkey,
+            preset: v.preset,
+            acl: v.acl.into(),
+            node_expires_at: v.node_expires_at,
+            ticket_expires_at: v.ticket_expires_at,
+            hlc_ts: v.hlc_ts,
+        }
+    }
+}
+
 pub fn encode_gov_body(body: &GovEventBody) -> Result<Vec<u8>> {
     postcard::to_allocvec(body)
         .map_err(|e| Error::internal(format!("failed to encode governance body: {e}")))
 }
 
 pub fn decode_gov_body(bytes: &[u8]) -> Result<GovEventBody> {
-    let (body, rest): (GovEventBody, &[u8]) = postcard::take_from_bytes(bytes)
+    if let Ok((body, rest)) = postcard::take_from_bytes::<GovEventBody>(bytes)
+        && rest.is_empty()
+        && validate_action(&body.action).is_ok()
+    {
+        return Ok(body);
+    }
+    let (legacy, rest): (GovEventBodyV5, &[u8]) = postcard::take_from_bytes(bytes)
         .map_err(|e| Error::bad(format!("invalid governance body: {e}")))?;
     if !rest.is_empty() {
         return Err(Error::bad("trailing bytes in governance body"));
     }
-    Ok(body)
+    Ok(legacy.into())
 }
 
 pub fn encode_enrollment_auth_body(body: &EnrollmentAuthBody) -> Result<Vec<u8>> {
@@ -782,12 +1079,18 @@ pub fn encode_enrollment_auth_body(body: &EnrollmentAuthBody) -> Result<Vec<u8>>
 }
 
 pub fn decode_enrollment_auth_body(bytes: &[u8]) -> Result<EnrollmentAuthBody> {
-    let (body, rest): (EnrollmentAuthBody, &[u8]) = postcard::take_from_bytes(bytes)
+    if let Ok((body, rest)) = postcard::take_from_bytes::<EnrollmentAuthBody>(bytes)
+        && rest.is_empty()
+        && body.acl.validate().is_ok()
+    {
+        return Ok(body);
+    }
+    let (legacy, rest): (EnrollmentAuthBodyV5, &[u8]) = postcard::take_from_bytes(bytes)
         .map_err(|e| Error::bad(format!("invalid enrollment auth body: {e}")))?;
     if !rest.is_empty() {
         return Err(Error::bad("trailing bytes in enrollment auth body"));
     }
-    Ok(body)
+    Ok(legacy.into())
 }
 
 pub fn sign_gov_event_root(

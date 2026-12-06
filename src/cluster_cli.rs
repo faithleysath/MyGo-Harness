@@ -54,7 +54,7 @@ impl AclOverrides {
             base_acl.unwrap_or_else(|| base_preset.default_acl())
         };
         if let Some(ref tools) = self.tools {
-            let any = tools.fs || tools.http || tools.proc || tools.mcp || tools.mygo_api;
+            let any = tools.fs || tools.http || tools.proc || tools.mcp || tools.mygo_api || tools.ext;
             acl.cap.provide_primitives = tools.clone();
             acl.cap.provide_callers = if any {
                 NodeSelector::any()
@@ -69,7 +69,7 @@ impl AclOverrides {
             acl.exec = exec.clone();
         }
         if let Some(ref invoke) = self.invoke {
-            let any = invoke.fs || invoke.http || invoke.proc || invoke.mcp || invoke.mygo_api;
+            let any = invoke.fs || invoke.http || invoke.proc || invoke.mcp || invoke.mygo_api || invoke.ext;
             acl.cap.invoke_primitives = invoke.clone();
             acl.cap.invoke_targets = if any {
                 NodeSelector::any()
@@ -304,10 +304,10 @@ fn subcommand_help(cmd: &str) {
 fn print_acl_options(s: &Style) {
     s.section("Role & Permission Options:");
     s.row("--role <ROLE>", "worker (default), member, observer, or custom");
-    s.row("--tools <LIST>", "Tools others can call on target: fs,proc,http,mcp,mygo_api | all | none");
+    s.row("--tools <LIST>", "Tools others can call on target: fs,proc,http,mcp,mygo_api,ext | all | none");
     s.row("--data <LIST>", "Data scopes: catalog_r,catalog_w,secrets_r,secrets_w,sessions_r,sessions_w | all | none");
     s.row("--exec <LIST>", "Session execution scopes: control,run | all | none");
-    s.row("--invoke <LIST>", "Tools target may call on other devices: fs,proc,http,mcp,mygo_api | all | none");
+    s.row("--invoke <LIST>", "Tools target may call on other devices: fs,proc,http,mcp,mygo_api,ext | all | none");
     s.row("--relay / --no-relay", "Allow or disallow 1-hop encrypted peer relay");
 }
 
@@ -347,9 +347,10 @@ fn parse_primitives_list(raw: &str, flag: &str) -> Result<CapPrimitives, String>
             "proc" | "exec" | "shell" => out.proc = true,
             "mcp" => out.mcp = true,
             "mygo_api" | "mygo" | "api" => out.mygo_api = true,
+            "ext" | "extensions" => out.ext = true,
             other => {
                 return Err(format!(
-                    "unknown tool {other:?} in {flag} (expected fs,proc,http,mcp,mygo_api, all, or none)"
+                    "unknown tool {other:?} in {flag} (expected fs,proc,http,mcp,mygo_api,ext, all, or none)"
                 ));
             }
         }

@@ -18,7 +18,7 @@ async function prepare(opts = {}) {
     source: "graceful-migration",
     event_type: "prepare",
     group_key: migrationId,
-    content: `[Graceful Migration ${migrationId}] Please transfer your active workspace/state from "${state.source_node}" to target node "${target}". Reason: ${reason}. When transfer is finished, call await ext.graceful_migration.complete("${migrationId}", { target_node: "${target}", summary: "..." }) inside codemode and conclude your response so the harness automatically resumes execution on "${target}".`,
+    content: `[Graceful Migration ${migrationId}] Please transfer your active workspace/state from "${state.source_node}" to target node "${target}". Reason: ${reason}. When transfer is finished, call await cluster.node("${state.source_node_id}").ext.graceful_migration.complete("${migrationId}", { target_node: "${target}", summary: "..." }) inside codemode and conclude your response so the harness automatically resumes execution on "${target}".`,
     metadata: state,
     wake: opts.wake !== false,
   });

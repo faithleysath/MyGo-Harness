@@ -488,10 +488,10 @@ impl CapServer {
                 let local = crate::cluster::identity::load_local_node(&s.conn)?;
                 let Some(caller_gov) = crate::cluster::gov::load_gov_node(&s.conn, &caller_id)?
                 else {
-                    return Ok(false);
+                    return Ok((false, false));
                 };
                 if !caller_gov.is_active() {
-                    return Ok(false);
+                    return Ok((false, false));
                 }
                 let self_acl = crate::cluster::gov::self_effective_acl(&s.conn, &ceiling)?;
                 let eff = crate::cluster::gov::effective_remote_capabilities(
@@ -501,12 +501,12 @@ impl CapServer {
                     &local.node_id,
                     &ceiling,
                 );
-                Ok(eff.allows(prim))
+                Ok((eff.allows(prim), caller_gov.acl.data.sessions_read))
             })
             .await;
-        match auth {
-            Ok(true) => {}
-            Ok(false) => {
+        let caller_sessions_r = match auth {
+            Ok((true, sessions_r)) => sessions_r,
+            Ok((false, _)) => {
                 Self::send_err(
                     &mut send,
                     HostError::coded(
@@ -524,7 +524,7 @@ impl CapServer {
                 Self::send_err(&mut send, format!("ACL verification failed: {err}")).await;
                 return;
             }
-        }
+        };
         match req {
             CapReq::Call {
                 method,
@@ -539,6 +539,7 @@ impl CapServer {
                     has_data.then_some(req_body),
                     sid,
                     origin,
+                    caller_sessions_r,
                     send,
                     recv,
                     call_cancel,
@@ -609,6 +610,7 @@ impl CapServer {
         data: Option<PermittedBytes>,
         sid: Option<String>,
         origin: Option<String>,
+        caller_sessions_r: bool,
         mut send: SendStream,
         recv: RecvStream,
         call_cancel: CancellationToken,
@@ -665,6 +667,17 @@ impl CapServer {
                     let prep = cm_io::execute_mygo_prepared(&self.app, &args, None, data_vec, false).await?;
                     cm_io::collect_http_body("mygo.request", prep).await
                 } => res,
+            }
+        } else if matches!(method.as_str(), "ext.list" | "ext.describe" | "ext.call") {
+            let parsed_sid = if caller_sessions_r {
+                sid.as_deref().and_then(|s| s.parse::<SessionId>().ok())
+            } else {
+                None
+            };
+            tokio::select! {
+                biased;
+                _ = call_cancel.cancelled() => Err("cancelled".into()),
+                res = cm_io::execute_ext_op(&self.app, parsed_sid, &method, &args) => res,
             }
         } else {
             Err(format!("unsupported remote capability operation {method}").into())
@@ -1424,7 +1437,11 @@ async fn execute_remote_simple_call(
         method: op.to_owned(),
         args,
         has_data: data.is_some(),
-        sid: None,
+        sid: if op.starts_with("ext.") {
+            Some(host.sid.to_string())
+        } else {
+            None
+        },
         origin: None,
     };
     if let Err(e) = write_cap_frame(&mut send, &req, data.map(Bytes::from)).await {

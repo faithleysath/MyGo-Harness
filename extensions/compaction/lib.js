@@ -131,7 +131,7 @@ function renderSummary(nodesToCompact, prevRoundCutoffIdx, cfg, pruneMap) {
   const header =
     "Format: entries start with [user itm_...] / [assistant itm_...] / * tool itm_... / → itm_...; " +
     "a leading backslash marks literal text; '(collapsed N tool calls ...)' folds older tool runs; " +
-    "'[background]' / '[event]' are folded structured events. Use ext.compaction.recall({ ids }) to read full text or return [{ type:'image', attachment_id }] to inspect media.";
+    "'[background]' / '[event]' are folded structured events. Use cluster.node(target).ext.compaction.recall({ ids }) to read full text or return [{ type:'image', attachment_id }] to inspect media.";
 
   const blocks = [header];
   let toolRun = [];
@@ -281,7 +281,7 @@ function renderSummary(nodesToCompact, prevRoundCutoffIdx, cfg, pruneMap) {
   }
 
   flushToolRun();
-  blocks.push("---\nRecall any item_id with ext.compaction.recall({ ids: ['itm_...'] }).");
+  blocks.push("---\nRecall any item_id with cluster.node(target).ext.compaction.recall({ ids: ['itm_...'] }).");
   return blocks.join("\n\n");
 }
 

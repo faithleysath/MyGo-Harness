@@ -1331,6 +1331,7 @@ pub fn list_cluster_nodes(
                 "proc": true,
                 "mcp": true,
                 "mygo_api": true,
+                "ext": true,
             },
         }),
     ));

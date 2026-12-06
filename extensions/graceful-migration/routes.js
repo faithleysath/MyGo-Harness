@@ -41,7 +41,7 @@ async function handle(req) {
       source: "graceful-migration",
       event_type: "prepare",
       group_key: migrationId,
-      content: `[Graceful Migration ${migrationId}] Please transfer your active workspace/state from "${ext.node.name || ext.node.node_id}" to target node "${body.target_node}". Reason: ${reason}. Once transferred, call await ext.graceful_migration.complete("${migrationId}", { target_node: "${body.target_node}", summary: "..." }) inside codemode and finish your reply so execution automatically resumes on "${body.target_node}".`,
+      content: `[Graceful Migration ${migrationId}] Please transfer your active workspace/state from "${ext.node.name || ext.node.node_id}" to target node "${body.target_node}". Reason: ${reason}. Once transferred, call await cluster.node("${ext.node.node_id}").ext.graceful_migration.complete("${migrationId}", { target_node: "${body.target_node}", summary: "..." }) inside codemode and finish your reply so execution automatically resumes on "${body.target_node}".`,
       metadata: {
         migration_id: migrationId,
         source_node_id: ext.node.node_id,

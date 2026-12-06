@@ -13,6 +13,7 @@ pub(crate) enum NativeCapability {
     Proc,
     Mcp,
     Mygo,
+    Ext,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -54,6 +55,12 @@ pub(crate) const NATIVE_CAPABILITIES: &[NativeCapMeta] = &[
         acl_key: "mygo",
         supported: true,
     },
+    NativeCapMeta {
+        cap: NativeCapability::Ext,
+        namespace: "ext",
+        acl_key: "ext",
+        supported: true,
+    },
 ];
 
 pub(crate) fn resolve_op(op: &str) -> Option<NativeCapability> {
@@ -67,6 +74,8 @@ pub(crate) fn resolve_op(op: &str) -> Option<NativeCapability> {
         Some(NativeCapability::Mcp)
     } else if op == "mygo.request" {
         Some(NativeCapability::Mygo)
+    } else if op.starts_with("ext.") {
+        Some(NativeCapability::Ext)
     } else {
         None
     }
@@ -109,5 +118,6 @@ pub(crate) async fn dispatch_local(
         NativeCapability::Http | NativeCapability::Mygo => {
             io::execute_local_request_cancellable(host, op, &args, data).await
         }
+        NativeCapability::Ext => io::execute_local_ext_cancellable(host, op, &args).await,
     }
 }

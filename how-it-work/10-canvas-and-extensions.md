@@ -52,7 +52,7 @@ MyGo 守着一条铁律（[ADR-0008](../docs/adr/0008-minimal-complete-primitive
 
 ```mermaid
 flowchart LR
-    Model["大模型（永远只有 2 把外层工具）"] -->|codemode| Sandbox["QuickJS 沙箱 · globalThis.ext.*（L1）"]
+    Model["大模型（永远只有 2 把外层工具）"] -->|codemode| Sandbox["QuickJS 沙箱 · cluster.node(target).ext.*（L1）"]
     AgentLoop["Agent 生命周期"] -->|"按需创建、用完即毁（0 常驻 RSS）+ 熔断降级"| Hooks["L2 生命周期钩子"]
     ExtCode["扩展脚本（经过 BLAKE3 哈希 + 双轨信任放行）"] --> Db["L3a 私有 SQLite FTS5（ext.db，仅本机）"]
     ExtCode --> Kv["L3b CRDT 共享键值（ext.kv，随集群同步）"]
@@ -62,7 +62,7 @@ flowchart LR
 
 ### 1. L1–L4 四层能力与零常驻内存
 
-- **L1 · 沙箱模块（`globalThis.ext.<id>`）**：给 `codemode` 注入便捷 JS API，不往外层工具表多塞哪怕一个 token；
+- **L1 · 节点扩展模块（`cluster.node(target).ext.<id>`）**：与 `n.fs`/`n.http`/`n.proc`/`n.mcp`/`n.mygo` 完全统一挂在节点句柄下（无裸全局 `ext`），既不往外层工具表多塞哪怕一个 token，又能按集群 `ext` 原语 ACL 直接跨机调用远端节点上的扩展工具；
 - **L2 · 生命周期钩子**：`before_step`（步前状态核对与切机事件记录）、`transform_context`（拼 `ephemeral_tail` 临时尾注）、`on_context_overflow`（上游报超长时当场补压并让内核自动重试）、`before_settle`（回合收尾前无打断落盘剪枝结果或触发跨机交接）、`after_turn`（自动阈值压缩）、`on_event`、`on_cron`。每次触发都在**临时 QuickJS 实例里跑完即毁（空闲 0 内存）**，外层套了全局**熔断降级器**——就算某个坏扩展连续崩溃或死循环，也会自动 Fail-Open 熔断并告警，绝不拖垮主对话循环；跨钩子临时信息放进每会话内存暂存区 `ext.scratch`。
 - **L3 · 双轨持久化存储（各干各的活）**：
   - **`ext.db`（私有 SQLite + FTS5）**：每个扩展独享独立数据库文件（绝不碰主账本 `mygo.sqlite3`），内置全文检索和基于 `interrupt_handle` 的超时急停，只存本机、不同步集群——用来放重日志、索引和大体量缓存；
@@ -91,7 +91,7 @@ flowchart LR
 
 | 内置扩展 | 解决什么问题 | 用到了哪些内核机制 |
 | :--- | :--- | :--- |
-| **`compaction`** | 零额外 LLM 调用的确定性上下文压缩、按不可变 `item_id` 回查原文/零拷贝唤回旧原图、分支隔离式 `prune` 修剪、超限自动补压重试与结构化后台事件 `×N` 折叠 | L1 `ext.compaction.{compact,recall,prune}` + L2 `after_turn`/`on_context_overflow`/`before_settle` + `checkpoint`/`custom` 节点 + `ext.scratch` |
+| **`compaction`** | 零额外 LLM 调用的确定性上下文压缩、按不可变 `item_id` 回查原文/零拷贝唤回旧原图、分支隔离式 `prune` 修剪、超限自动补压重试与结构化后台事件 `×N` 折叠 | L1 `n.ext.compaction.{compact,recall,prune}` + L2 `after_turn`/`on_context_overflow`/`before_settle` + `checkpoint`/`custom` 节点 + `ext.scratch` |
 | **`node-awareness`** | 让模型随时知道当前正跑在哪台节点且不破前缀缓存；跨节点接力运行时自动在账本里记一笔 `node_switched` 持久事件 | L2 `transform_context`（`ephemeral_tail`）+ `before_step`（`custom` 记录上次运行节点 + `external_event`） |
-| **`graceful-migration`** | 会话运行中途需要换到另一台机器（如把 Mac 上的任务优雅迁去 `hk-vps`）：一键发起迁移、让模型用跨节点流搬完临时文件后回调 `complete`，内核在回合收尾自动把会话切去目标节点续跑 | L1 `ext.graceful_migration` + L2 `before_settle` 远端交接 + M3 `/ext/.../api` 与零构建 Preact `session_action` 一键迁移按钮 |
-| **`creator-mode`** | 引导模型在沙箱里直接给 MyGo 造新扩展（含私有 SQLite、HTTP 接口与零构建 Preact 界面），自动做脚手架校验并提交给人类审批 | 静态系统指南 + L1 `ext.creator_mode` + `/extensions/drafts/*` 防提权草稿流 |
+| **`graceful-migration`** | 会话运行中途需要换到另一台机器（如把 Mac 上的任务优雅迁去 `hk-vps`）：一键发起迁移、让模型用跨节点流搬完临时文件后回调 `complete`，内核在回合收尾自动把会话切去目标节点续跑 | L1 `n.ext.graceful_migration` + L2 `before_settle` 远端交接 + M3 `/ext/.../api` 与零构建 Preact `session_action` 一键迁移按钮 |
+| **`creator-mode`** | 引导模型在沙箱里直接给 MyGo 造新扩展（含私有 SQLite、HTTP 接口与零构建 Preact 界面），自动做脚手架校验并提交给人类审批 | 静态系统指南 + L1 `n.ext.creator_mode` + `/extensions/drafts/*` 防提权草稿流 |

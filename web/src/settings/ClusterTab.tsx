@@ -83,9 +83,9 @@ function defaultAclForPreset(preset: AclPreset): NodeAcl {
       exec: { control: true, run: true },
       cap: {
         invoke_targets: { mode: "any" },
-        invoke_primitives: { fs: true, http: true, proc: true, mcp: true, mygo_api: true },
+        invoke_primitives: { fs: true, http: true, proc: true, mcp: true, mygo_api: true, ext: true },
         provide_callers: { mode: "any" },
-        provide_primitives: { fs: true, http: true, proc: true, mcp: true, mygo_api: true },
+        provide_primitives: { fs: true, http: true, proc: true, mcp: true, mygo_api: true, ext: true },
       },
       allow_relay: true,
     };
@@ -103,9 +103,9 @@ function defaultAclForPreset(preset: AclPreset): NodeAcl {
       exec: { control: false, run: false },
       cap: {
         invoke_targets: { mode: "none" },
-        invoke_primitives: { fs: false, http: false, proc: false, mcp: false, mygo_api: false },
+        invoke_primitives: { fs: false, http: false, proc: false, mcp: false, mygo_api: false, ext: false },
         provide_callers: { mode: "none" },
-        provide_primitives: { fs: false, http: false, proc: false, mcp: false, mygo_api: false },
+        provide_primitives: { fs: false, http: false, proc: false, mcp: false, mygo_api: false, ext: false },
       },
       allow_relay: false,
     };
@@ -122,9 +122,9 @@ function defaultAclForPreset(preset: AclPreset): NodeAcl {
     exec: { control: false, run: false },
     cap: {
       invoke_targets: { mode: "none" },
-      invoke_primitives: { fs: false, http: false, proc: false, mcp: false, mygo_api: false },
+      invoke_primitives: { fs: false, http: false, proc: false, mcp: false, mygo_api: false, ext: false },
       provide_callers: { mode: "any" },
-      provide_primitives: { fs: true, http: true, proc: true, mcp: true, mygo_api: false },
+      provide_primitives: { fs: true, http: true, proc: true, mcp: true, mygo_api: false, ext: true },
     },
     allow_relay: false,
   };
@@ -156,6 +156,7 @@ const PRIM_META: Array<{ key: keyof CapPrimitives; label: Msg }> = [
   { key: "proc", label: "Shell / Exec" },
   { key: "http", label: "HTTP" },
   { key: "mcp", label: "MCP" },
+  { key: "ext", label: "Extensions" },
   { key: "mygo_api", label: "API" },
 ];
 
@@ -338,8 +339,8 @@ function AclPermissionGroups({
                       ...acl.cap,
                       invoke_targets: e.currentTarget.checked ? { mode: "any" } : { mode: "none" },
                       invoke_primitives: e.currentTarget.checked
-                        ? { fs: true, http: true, proc: true, mcp: true, mygo_api: false }
-                        : { fs: false, http: false, proc: false, mcp: false, mygo_api: false },
+                        ? { fs: true, http: true, proc: true, mcp: true, mygo_api: false, ext: true }
+                        : { fs: false, http: false, proc: false, mcp: false, mygo_api: false, ext: false },
                     },
                   })
                 }

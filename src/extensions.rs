@@ -34,7 +34,8 @@ use crate::{
 
 use registry::{
     ExtensionManifest, ExtensionSummary, LoadedExtension, list_extensions, load_extension,
-    resolve_session_extensions, upsert_extension, validate_ext_id,
+    resolve_optional_session_extensions, resolve_session_extensions, upsert_extension,
+    validate_ext_id,
 };
 use runtime::{DEFAULT_HOOK_TIMEOUT, ExtRunner, SANDBOX_HEADER};
 use service::{ServiceManager, StartServiceSpec};
@@ -200,13 +201,13 @@ impl ExtensionManager {
         }
     }
 
-    // ─── L1: codemode globalThis.ext bridge ────────────────────────────────────
+    // ─── L1: codemode node.ext bridge ──────────────────────────────────────────
 
-    pub async fn codemode_list(&self, app: &App, sid: SessionId) -> Result<Value> {
+    pub async fn codemode_list(&self, app: &App, sid: Option<SessionId>) -> Result<Value> {
         let ceiling = app.cluster.net.local_cap_ceiling().clone();
         let exts = app
             .db
-            .call(move |s| resolve_session_extensions(&s.conn, sid, &ceiling))
+            .call(move |s| resolve_optional_session_extensions(&s.conn, sid, &ceiling))
             .await?;
         let mut out = Vec::new();
         for ext in exts {
@@ -232,7 +233,7 @@ impl ExtensionManager {
     pub async fn codemode_describe(
         &self,
         app: &App,
-        sid: SessionId,
+        sid: Option<SessionId>,
         ext_id: &str,
     ) -> Result<Value> {
         let ext = self.find_session_ext(app, sid, ext_id).await?;
@@ -256,7 +257,7 @@ impl ExtensionManager {
     pub async fn codemode_call(
         &self,
         app: &App,
-        sid: SessionId,
+        sid: Option<SessionId>,
         ext_id: &str,
         method: &str,
         args: Vec<Value>,
@@ -268,13 +269,13 @@ impl ExtensionManager {
     async fn find_session_ext(
         &self,
         app: &App,
-        sid: SessionId,
+        sid: Option<SessionId>,
         ext_id: &str,
     ) -> Result<LoadedExtension> {
         let ceiling = app.cluster.net.local_cap_ceiling().clone();
         let exts = app
             .db
-            .call(move |s| resolve_session_extensions(&s.conn, sid, &ceiling))
+            .call(move |s| resolve_optional_session_extensions(&s.conn, sid, &ceiling))
             .await?;
         let alt = ext_id.replace('_', "-");
         exts.into_iter()
@@ -282,7 +283,7 @@ impl ExtensionManager {
             .ok_or_else(|| {
                 Error(
                     StatusCode::NOT_FOUND,
-                    format!("extension '{ext_id}' is not enabled or trusted for this session"),
+                    format!("extension '{ext_id}' is not enabled or trusted on this node"),
                 )
             })
     }

@@ -604,11 +604,24 @@ pub fn resolve_session_extensions(
     sid: SessionId,
     ceiling: &LocalCapCeiling,
 ) -> Result<Vec<LoadedExtension>> {
-    let raw_overrides: String = conn
-        .prepare_cached("SELECT extensions_json FROM sessions WHERE id=?1 AND deleted=0")?
-        .query_row([sid], |r| r.get(0))
-        .optional()?
-        .unwrap_or_else(|| "[]".into());
+    resolve_optional_session_extensions(conn, Some(sid), ceiling)
+}
+
+/// Resolves enabled + trusted extensions on this node, optionally applying a session's
+/// `extensions_json` overrides when `sid` is provided and present on this node.
+pub fn resolve_optional_session_extensions(
+    conn: &Connection,
+    sid: Option<SessionId>,
+    ceiling: &LocalCapCeiling,
+) -> Result<Vec<LoadedExtension>> {
+    let raw_overrides: String = match sid {
+        Some(sid) => conn
+            .prepare_cached("SELECT extensions_json FROM sessions WHERE id=?1 AND deleted=0")?
+            .query_row([sid], |r| r.get(0))
+            .optional()?
+            .unwrap_or_else(|| "[]".into()),
+        None => "[]".into(),
+    };
     let overrides_val: Value = serde_json::from_str(&raw_overrides).unwrap_or_else(|_| Value::Array(vec![]));
 
     let mut force_enabled: HashSet<String> = HashSet::new();

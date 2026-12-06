@@ -12392,6 +12392,10 @@
           },
           "mygo_api": {
             "type": "boolean"
+          },
+          "ext": {
+            "type": "boolean",
+            "default": false
           }
         }
       },

@@ -287,6 +287,7 @@ export interface CapPrimitives {
   proc: boolean;
   mcp: boolean;
   mygo_api: boolean;
+  ext?: boolean;
 }
 
 export type NodeSelector =
