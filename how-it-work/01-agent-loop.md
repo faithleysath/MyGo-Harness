@@ -47,7 +47,7 @@ MyGo Harness 把会话引擎拆得非常干净：**先把账目和排队分开�
                                                    ▲ active_head
 ```
 
-> **防伪边界**：流水账里的类型分成模型产出和宿主系统写入两类。[src/model.rs](../src/model.rs) 接收上游输出时会自动把 assistant 文本归为 `assistant_message`，同时严格拒收任何冒充 `user_message`、`withdrawal`、`function_call_output`、`codemode_event` 的输出项。
+> **防伪边界与多父扩展**：流水账里的类型分成模型产出和宿主系统写入两类。[src/model.rs](../src/model.rs) 接收上游输出时会自动把 assistant 文本归为 `assistant_message`，同时严格拒收任何冒充 `user_message`、`withdrawal`、`function_call_output`、`codemode_event`、`external_event` 的输出项。当会话进入多分支合流、静态块挂载、`checkpoint` 压缩折叠与画布编排时，底层进一步由独立多父边表 `context_edges` 配合主父优先展开规则承载（详见 [第 10 篇 · 多父上下文图、内置无限画布与 QuickJS 渐进式扩展体系](10-canvas-and-extensions.md)）。
 
 ---
 

@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://github.com/faithleysath/MyGo-Harness/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/faithleysath/MyGo-Harness/ci.yml?branch=main&label=CI" alt="CI" /></a>
   <a href="https://github.com/faithleysath/MyGo-Harness/releases"><img src="https://img.shields.io/github/v/release/faithleysath/MyGo-Harness?include_prereleases" alt="Release" /></a>
-  <a href="how-it-work/README.md"><img src="https://img.shields.io/badge/architecture-9%20chapters-4d6bfe" alt="Architecture" /></a>
+  <a href="how-it-work/README.md"><img src="https://img.shields.io/badge/architecture-10%20chapters-4d6bfe" alt="Architecture" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/faithleysath/MyGo-Harness" alt="MIT License" /></a>
 </p>
 
@@ -54,8 +54,9 @@ mygo daemon --foreground  # foreground mode, logs to stderr
 
 ### Highlights
 
-- **Single Binary & Tiny Footprint**: Pure Rust (`1.100.0`, edition 2024) with an embedded ~112 KB gzipped Preact WebUI, interactive Scalar OpenAPI docs, and an append-only SQLite ledger with batched single-writer commits and branching context DAGs.
-- **Minimal 2-Tool `codemode` Sandbox**: Exposes only `codemode` and `codemode_wait` to the model. Inside QuickJS (`rquickjs`), scripts compose `fs`, `http`, `proc.exec`, `mcp`, and `mygo.request` across nodes—including direct cross-node streaming—and return only distilled results.
+- **Single Binary & Tiny Footprint**: Pure Rust (`1.100.0`, edition 2024) with an embedded ~136 KB gzipped Preact 11 WebUI (including the built-in Infinite Canvas and offline zero-build extension Preact SDK), interactive Scalar OpenAPI docs (`85` paths / `124` operations), and an append-only SQLite ledger with batched single-writer commits and native multi-parent context DAGs.
+- **Native Multi-Parent Context Graph, Built-in Infinite Canvas & Agent Profiles**: Branch in place from any turn, merge multiple branches with primary-parent prefix preservation (zero prompt-cache busting) and common-ancestor deduplication, attach `system_block` / `content_block` / `checkpoint` nodes, and inspect or wire sessions visually in the zero-3P-library **Canvas** tab (`Chat | Canvas | Trace | Context`) alongside Copy-on-Create **Agent Profiles**.
+- **Minimal 2-Tool `codemode` Sandbox & Progressive QuickJS Extensions (L1–L4)**: Exposes only `codemode` and `codemode_wait` to the model—even with extensions installed. Progressive QuickJS extensions add `globalThis.ext.*` modules, zero-idle-RSS lifecycle hooks (`before_step` / `transform_context` / `on_context_overflow` / `before_settle` / `after_turn` / `on_event` / `on_cron`) with fail-open circuit breaking, dual-track storage (local FTS5 SQLite `ext.db` + CRDT `ext.kv`), `pin_node`-anchored managed child processes, full-stack `/ext/{id}/api|ui` with offline Preact 11 SDK + sandboxed `<iframe>` RPC + `?safe=1` safe mode, PQ `gov_events` (`ExtApprove`/`ExtRevoke`) + BLAKE3 tamper fail-closed trust, and anti-privilege-escalation **Creator Mode** (`403` hard block against sandbox self-approval). Ships with 4 built-in forkable JS dogfood extensions (`compaction`, `node-awareness`, `graceful-migration`, `creator-mode`).
 - **Post-Quantum Private P2P Cluster, Remote WebUI Proxy & Fine-Grained ACL**: Runs standalone by default (`UDP 26947` bound lazily on cluster init/join) over dual-stack `iroh` QUIC with `aws-lc-rs` (`X25519MLKEM768` TLS 1.3), pure PQ `ML-DSA-65` node identities (`nod_...`), a 24-word BIP-39 Root key (`SLH-DSA-SHA2-128s`, never stored on disk), unlimited independent passphrase-sealed Admin sub-keys (`Argon2id + ChaCha20-Poly1305`), single-use enrollment tickets & offline grants, an append-only signed governance log (`gov_events`), and primitive-level ACL presets (`Admin` / `Member` / `Worker` / `Observer` + local `--cap-deny` / `--worker-mode` ceilings) so temporary `Worker` nodes expose remote `fs`/`proc`/`http`/`mcp` capabilities while receiving zero sessions or API keys and never blocking primary nodes. Supports DDNS `_mygo._udp.<domain>` SRV + `A/AAAA`, peer-assisted STUN, 1-hop peer-relay holepunching, conflict-free semilattice CRDT sync, 0-RTT local sends, and single-hop remote node WebUI perspective switching (`/nodes/{node_id}/`, serving each target node's own matching WebUI & APIs over QUIC without SSH port forwarding).
 - **Multi-Protocol Models & Visual Pricing**: Native **OpenAI Responses** (with `strict: true` tool schemas), **OpenAI Chat Completions**, and **Anthropic Messages** (with 5m/1h prompt cache TTLs, 3-breakpoint sliding cache, and `cache_write_1h` billing); online provider presets and pricing via [`models.dev`](https://models.dev/), one-click remote `/models` discovery, visual PriceBook editing, and exact integer nano-USD billing.
 - **MCP & OAuth 2.1**: Supports both `stdio` (guarded by a POSIX pipe crash lifeline / Windows `JobObject`) and `streamable-http` MCP servers with OAuth 2.1, scoped per-node or shared across the cluster.
@@ -63,11 +64,12 @@ mygo daemon --foreground  # foreground mode, logs to stderr
 
 ### Architecture & Documentation
 
-Read the 9-chapter deep dive in [**How MyGo Harness Works**](how-it-work/README.md) (Chinese):
+Read the 10-chapter deep dive in [**How MyGo Harness Works**](how-it-work/README.md) (Chinese):
 
 1. [Core Abstractions & Agent Loop](how-it-work/01-agent-loop.md) · [Storage, Batching & Streaming](how-it-work/02-storage-and-concurrency.md) · [Catalog, Media & Billing](how-it-work/03-catalog-media-and-billing.md)
 2. [Codemode Sandbox](how-it-work/04-codemode-sandbox.md) · [Codemode Lifecycle & Wait](how-it-work/05-codemode-lifecycle.md) · [MCP & OAuth 2.1](how-it-work/06-mcp-and-oauth.md)
 3. [Realtime Streams, API & WebUI](how-it-work/07-realtime-api-and-webui.md) · [P2P Cluster Sync & Execution](how-it-work/08-cluster-sync-and-execution.md) · [Deployment & Slim Releases](how-it-work/09-deployment-testing-and-tooling.md)
+4. [Multi-Parent Context Graph, Infinite Canvas & QuickJS Extensions](how-it-work/10-canvas-and-extensions.md)
 
 ### License
 

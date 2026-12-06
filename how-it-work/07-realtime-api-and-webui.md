@@ -40,7 +40,7 @@
 
 ## HTTP API 全景、三条路由面与内置 OpenAPI 文档
 
-整套系统共暴露 **60 条路径、83 个操作**，完整 OpenAPI `3.1.0` 契约包含 **143 个 Schema**（含开放式多态 `ItemPayload`、9 阶段调用遥测、双端 NAT/传输路径、后量子治理与 `NodeAcl`、`ClusterPeerView.can_proxy_api`、`RuntimeSnapshot`、`SessionDiagnostics`、`ListedAttachment` 与任务实时内存/I/O 快照）与 **20 组复用错误响应（`#/components/responses`，含面向口令/ACL 拒访的 `Error403`）**（单行压缩 JSON 约 **155.4 KiB / 159,151 字节**），在编译期嵌进 [src/openapi.json](../src/openapi.json)。会话对象携带 `runner_node_id`、`active_head` 与 `branches`（`BranchHead[]`）；`/history`、`/context` 与 `/events` 统一通过 `X-History-View` 与 `?view=` 校验视图连续性（失配即返 `409 Conflict`）。
+整套系统共暴露 **85 条路径、124 个操作**，完整 OpenAPI `3.1.0` 契约包含全套会话/画布/Agent Profile/扩展与草稿/全栈 `/ext/{ext_id}/api|ui`、后量子集群治理与单跳节点反代定义，在编译期嵌进 [src/openapi.json](../src/openapi.json)。会话对象携带 `runner_node_id`、`active_head` 与 `branches`（`BranchHead[]`）；`/history`（支持 `ids`/`q`/`kinds`/`all_branches`）、`/context` 与 `/events`（`GET` 订阅 SSE / `POST` 投递结构化 `external_event`）统一通过 `X-History-View` 与 `?view=` 校验视图连续性（失配即返 `409 Conflict`）。
 
 | 模块 | 路由一览 | 核心职责 |
 | :--- | :--- | :--- |
@@ -54,6 +54,8 @@
 | **集群与治理**（20） | `GET /cluster`，`PATCH /cluster/self`，`GET /cluster/identity`，`POST /cluster/init`<br>`POST /cluster/tickets`，`POST /cluster/grants`，`POST /cluster/join`，`POST /cluster/leave`<br>`PATCH /cluster/nodes/{node_id}/acl`，`DELETE /cluster/nodes/{node_id}`<br>`POST /cluster/admin/prepare`，`POST /cluster/root/{grant-admin,revoke-admin,override-node}`，`POST /cluster/sync`<br>`ANY /nodes/{node_id}/api/{*rest}`（仅外层鉴权路由） | 查集群/治理与双端 NAT/路径指标（含每同伴的 `can_proxy_api`）、改节点名片、导出公开身份串、创建后量子集群（返回一次性 24 词 Root 助记词）、口令签发一次性入群券或离线工牌、入群/退群恢复单机态、动态改权与硬吊销普通节点、准备新 Admin 副章、Root 助记词审批/吊销 Admin 与应急覆盖节点、手动触发同步，以及面向单跳远端节点 WebUI/API 视角切换的流式反代（凡返回助记词、票据、工牌与副章请求的响应均强制附带 `Cache-Control: no-store`，口令或权限校验失败统一返 `403` 防误踢 WebUI 登录态） |
 | **本机更新设置**（2） | `GET/PUT /settings/release` | 读写本节点发布通道（`stable` / `prerelease`）与更新源（不上网同步） |
 | **系统、运行时与自更新**（6） | `GET /runtime`<br>`GET /system/info`，`GET /system/updates`，`GET /system/changelog`，`POST /system/update`，`POST /system/restart` | `GET /runtime` 只读暴露进程 RSS/FD、Tokio 调度、SQLite WAL/写批处理、全部并发池水位、活跃 MCP 与脱敏代理环境；`/system/*` 管理版本与自更新重启——两者均并入统一业务路由，与外部 API 及 `codemode` 沙箱严格同源 |
+| **无限画布与 Agent Profile**（14） | `GET /sessions/{sid}/graph`，`GET .../turns/{gid}`<br>`POST .../graph/nodes`，`PATCH/DELETE .../graph/nodes/{nid}`<br>`PUT/DELETE .../graph/edges`，`PATCH .../graph/layout`<br>`GET/POST /profiles`，`GET/PATCH/DELETE /profiles/{pid}` | 纯 Rust 聚合会话上下文图（回合卡、静态块、检查点与触发器）、防环连断边、解耦排版坐标写入（零 `session.reset`），以及 Copy-on-Create Agent Profile 模板管理（详讲见 [第 10 篇](10-canvas-and-extensions.md)） |
+| **渐进式扩展、草稿与全栈路由**（27） | `GET/POST /extensions`，`GET/PATCH/DELETE /extensions/{id}`<br>`POST /extensions/{id}/{approve,revoke,pin,reset-builtin,events}`<br>`GET .../services`，`POST .../services/{name}/{start,stop}`<br>`GET/POST /extensions/drafts`，`GET/DELETE .../drafts/{id}`，`PUT/DELETE .../files/{*path}`，`POST .../drafts/{id}/{validate,submit}`<br>`ANY /ext/{id}/api/*`，`GET /ext/{id}/ui/*` | 管理内置/本机/集群扩展包、BLAKE3 与后量子双轨审批（防沙箱自审批 `403`）、`pin_node` 受管子进程、创造模式草稿纯语法校验提审，以及扩展全栈 HTTP/SSE 与离线 Preact 静态资源（详讲见 [第 10 篇](10-canvas-and-extensions.md)） |
 
 ### 三条不同的路由出口（[src/main.rs](../src/main.rs)、[src/api.rs](../src/api.rs)）
 
@@ -73,10 +75,13 @@
 
 ### 1. 构建、压缩与强 ETag 嵌入（`web/build.mjs` & `src/webui.rs`）
 
-执行 `bun run build` 先跑 `tsc --noEmit` 全量类型检查，随后输出三份静态资源编译期通过 `include_bytes!` 焊进二进制（`src/webui/` 为构建产物不纳入 Git）：
-- `bun` 打包 + 确定性 `gzip -9` → **`src/webui/app.js.gz`（约 98.2 KiB / 100,576 字节）**；
-- 状态机压缩 CSS + gzip → **`src/webui/app.css.gz`（约 13.2 KiB / 13,557 字节）**；
-- 内联无闪屏主题探测脚本 → **`src/webui/index.html`（1,034 字节）**。
+执行 `bun run build` 先跑 `tsc --noEmit` 全量类型检查，随后输出五份静态资源编译期通过 `include_bytes!` 焊进二进制（`src/webui/` 为构建产物不纳入 Git，总计约 **136 KiB / 139 KB**）：
+- `bun` 打包 + 确定性 `gzip -9` → **`src/webui/app.js.gz`（约 111.8 KiB，含内置无限画布 `Canvas.tsx`、扩展沙箱宿主 `ExtHost.tsx` 与扩展审批页 `ExtensionsTab.tsx`）**；
+- 状态机压缩 CSS + gzip → **`src/webui/app.css.gz`（约 15.1 KiB）**；
+- 零构建离线扩展前端运行库 → **`src/webui/ext-sdk-preact.mjs.gz` + `ext-sdk-sdk.mjs.gz`（合约 8.5 KiB）**；
+- 内联无闪屏主题探测脚本 → **`src/webui/index.html`（约 1.0 KiB）**。
+
+此外顶栏并排提供「对话｜画布｜轨迹｜上下文」四视图切换，并支持 URL 参数 **`?safe=1`** 安全模式一键屏蔽所有扩展前端挂载点用于故障逃生。
 
 服务端在编译期用 `const fn fnv1a_64` 计算资源摘要并通过 `OnceLock` 缓存强 ETag（命中 `If-None-Match` 直接回 `304`），`.js` / `.css` 直接附带 `Content-Encoding: gzip` 输出；此外 [src/webui.rs](../src/webui.rs) 额外内嵌一份约 1.5 KiB 的静态远程视角引导页 `PROXY_BOOTSTRAP_HTML` 挂在 `/nodes/{node_id}` 与 `/nodes/{node_id}/`。
 

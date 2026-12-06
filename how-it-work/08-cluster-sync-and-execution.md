@@ -77,7 +77,7 @@ flowchart LR
 ### 6. 后量子握手（`CLUSTER_WIRE_VERSION = 5`）、PEX 与无外部基础设施自给自足
 
 - **按需延迟绑定与默认双栈固定端口（`UDP 26947`）**：仅当已入群、库内有同伴或显式传 `--cluster-bind` 时才绑定 UDP 端口；默认双栈 `0.0.0.0:26947` + 可选 `[::]:26947`（被占自动顺延 50 个端口，支持 `--cluster-public-addr` 显式宣告公网地址）。
-- **前导版本守门 + `ML-DSA-65` 双向挑战握手（[src/cluster/net.rs](../src/cluster/net.rs)）**：四条 ALPN（`mygo/cluster/1`、`mygo/cap/1`、`mygo/exec/1`、`mygo/join/1`）的握手帧 `AuthMsg` 统一采用**前导 2 字节 `CLUSTER_WIRE_VERSION = 5` + `postcard` 二进制编码**，版本不符瞬间拒连。认证阶段双方互换随机挑战 `nonce`，用各自 `ML-DSA-65` 节点私钥签名绑定 `(cluster_id, alpn, node_id, iroh_endpoint_id, nonces)`，核验对方在 `gov_nodes` 中处于有效未吊销状态且传输层 `conn.remote_id()` 严格等于其登记的 `iroh_endpoint_id`；刚入群的新节点还会随握手附带最小冷启动 **`admission_proof`**（创世 + 对应 `GrantAdmin` + 自身 `AdmitNode`），让尚未追上治理日志的第三方同伴当场验签放行并顺手落盘。
+- **前导版本守门 + `ML-DSA-65` 双向挑战握手（[src/cluster/net.rs](../src/cluster/net.rs)）**：四条 ALPN（`mygo/cluster/1`、`mygo/cap/1`、`mygo/exec/1`、`mygo/join/1`）的握手帧 `AuthMsg` 统一采用**前导 2 字节 `CLUSTER_WIRE_VERSION = 6` + `postcard` 二进制编码**，版本不符瞬间拒连并提示升级。认证阶段双方互换随机挑战 `nonce`，用各自 `ML-DSA-65` 节点私钥签名绑定 `(cluster_id, alpn, node_id, iroh_endpoint_id, nonces)`，核验对方在 `gov_nodes` 中处于有效未吊销状态且传输层 `conn.remote_id()` 严格等于其登记的 `iroh_endpoint_id`；刚入群的新节点还会随握手附带最小冷启动 **`admission_proof`**（创世 + 对应 `GrantAdmin` + 自身 `AdmitNode`），让尚未追上治理日志的第三方同伴当场验签放行并顺手落盘。
 - **PEX 发现、动态域名与 1 跳同伴打洞/私有中继**：
   - 握上手后先跑 **PEX（`ExchangePeers`）** 交换名片（含可选 `domain`）、最多 `64` 个**治理有效**成员（上限 `MAX_CLUSTER_PEERS = 256`，超限时保留最近 32 个并对余下随机采样，单事务刷盘）、在线直连帮手 `direct_peers` 与对端公网观测地址 `observed_addr`（Peer-STUN）。`addr_watch_loop` 监听地址变更自动广播，`upsert_peer_with_live` 保留实连直连地址；配置 `domain` 时（[src/cluster/dns.rs](../src/cluster/dns.rs)）先查 `_mygo._udp.<domain>` SRV 再回落 `A/AAAA`；后台拨号器 `dial_loop` 每 `15` 秒巡检重拨，双向同时拨通按 `node_id` 字典序确定性破冰。
   - 即使 `iroh.link` DNS、n0 官方 Relay 与公共 STUN 全部不可用，本机公网地址仍由网卡公网 IP、`iroh` QAD、零依赖 RFC 5389 STUN（[src/cluster/stun.rs](../src/cluster/stun.rs)）、Peer-STUN 与 `last_public_addrs` 四层兜底；同时直连双方的成员（仅当 `allow_relay = true`，`Worker`/`Observer` 不参与中继）通过 [src/cluster/relay.rs](../src/cluster/relay.rs) 在 `mygo/cluster/1` 单向流上严格 1 跳转发加密 QUIC 包触发原生打洞，3 级 `ClusterPathSelector` 按 **直连 > 官方 Relay > 同伴转发** 择优，打通立刻切直连。
@@ -104,20 +104,20 @@ MyGo Harness 的数据同步建立在**半格律（Semilattice）CRDT** 上—�
 
 ### 3. 轨道二：`SessionSync`（上下文 DAG 正文 + 超大分块）
 
-- **五张因果表与变更驱动热集**：聊天正文与分支生命周期由 `items`、`context_nodes`、`turn_settled`、`invalidated_warnings` 和 `pruned_context_nodes` 组成，每行带 `(origin_node_id, origin_seq)`，靠 `sync_vectors` 追更；任何正文变更顺手推进 `sessions.sync_rev`，驱动内部有界热工作集 `sync_hot_sessions`（上限 64 个）与在看 SSE 会话自动追平，纯 `GET` 读冷会话只做一次性 `sync_session_on_demand` 按需拉齐、不写热集。`SessionSync` 同样在读写两端严格校验 `sessions_read` / `sessions_write` 与每行 `origin_node_id` 写权限。
+- **因果表、`session_mut` 图元同步向量与变更驱动热集**：聊天正文、多父图边、画布布局与分支生命周期由 `items`、`context_nodes`、`context_edges`、`node_layout`、`turn_settled`、`invalidated_warnings` 和 `pruned_context_nodes` 组成，按 `(origin_node_id, origin_seq)` 与独立的 `session_mut` 向量追更；任何正文或图变更顺手推进 `sessions.sync_rev`，驱动内部有界热工作集 `sync_hot_sessions`（上限 64 个）与在看 SSE 会话自动追平，纯 `GET` 读冷会话只做一次性 `sync_session_on_demand` 按需拉齐、不写热集。`SessionSync` 同样在读写两端严格校验 `sessions_read` / `sessions_write` 与每行 `origin_node_id` 写权限。
 - **`postcard` 二进制帧头、零二次转义直传与统一 2 MiB 分块（`read_session_delta`）**：`mygo/cluster/1` 的 `RpcReq`/`RpcResp`（含 `GovSync`）全部采用紧凑二进制 `postcard` 编码（解码用 `take_from_bytes` 严拒尾部冗余字节）；正文不超过 **1,000,000 字节**时原始 UTF-8 字节紧贴拼入帧体免二次转义，超长正文（上限 32 MiB）与附件走 **2 MiB（`RPC_BODY_MAX`）** 并发分块 + `blob_open` 零整列拷贝直读 + BLAKE3 验哈希。
 - **定点去重与乱序对齐（`apply_session_delta`）**：明确唯一约束 `ON CONFLICT DO NOTHING`，批尾统一做幂等键等价类对账、剪枝叶节点维护与 `ensure_active_head_not_pruned`；遇分支切换或乱序补旧项立即推进 `view_rev`、拦停旧本地 Worker 并向在线 SSE 投递 `session.reset`。
 
-### 4. 全库 29 张表同步边界速查（[schema.sql](../schema.sql) `PRAGMA user_version = 4`）
+### 4. 全库 39 张表同步边界速查（[schema.sql](../schema.sql) `PRAGMA user_version = 5`）
 
-全库共 **29 张表**（外加 `model_catalog` 只读视图，无跨表外键与校验触发器），严格按安全与存储边界分为四档：
+全库共 **39 张表**（外加 `model_catalog` 只读视图，无跨表外键与校验触发器），严格按安全与存储边界分为四档：
 
 | 同步档位 | 涉及表名 | 具体同步与权限规则 | 省掉会出什么问题 |
 | :--- | :--- | :--- | :--- |
-| **全员治理同步**（2） | `gov_events`、`cluster_peers` | 只增签名治理日志 `gov_events` 经 `GovSync` 最高优先级全群同步；`cluster_peers` 经 PEX 交换有效成员地址 | 新成员无法互认、改权与硬吊销无法全网生效 |
-| **按 `data` ACL 裁剪同步**（4） | `llm_providers`、`llm_models`、`sessions`（共享列）、`llm_calls` | 按对端 `catalog_read` / `secrets_read` / `sessions_read` 裁剪下发（对 `Worker` 零下发、对 `Observer` 脱敏 `api_key`），入库校验发送方与 `origin_node_id` 写权限 | `Worker` 偷看聊天记录或明文 LLM API Key，或反向投毒主节点账本 |
-| **按 ACL + 按需热集同步**（9） | `items`、`context_nodes`、`turn_settled`、`invalidated_warnings`、`pruned_context_nodes`、`attachments`、`attachment_blobs`、`mcp_servers`、`mcp_oauth` | 仅在具备 `sessions_read`/`catalog_read` 时触发：正文与剪枝墓碑靠变更驱动同步热集（上限 64）与在看 SSE，冷会话按需拉齐；附件按 BLAKE3 哈希物理去重并按需 2 MiB 分块拉取；MCP 仅 `shared = 1` 时同步 | 小容量设备被大附件撑爆，或受限节点越权拉取正文与 OAuth 令牌 |
-| **死守本机 & 本地派生**（14） | `local_node`、`local_admin_vault`、`gov_admins`、`gov_nodes`、`gov_consumed_tickets`、`sessions.local_status`/`local_error`、`mcp_oauth.pending`/`pending_refresh`、`sync_hot_sessions`、`peer_catalog_cursors`、`peer_gov_cursors`、`sync_vectors`、`item_attachments`、`active_context`、`unattached_items`、`pending_inputs`、`session_leaves` | 节点 `ML-DSA-65`/Ed25519 私钥、加密 Admin 副章锁盒、本地 HLC/目录/治理水位、各节点游标与本地运行态**永远不上网**；3 张治理视图表与 4 张上下文派生表全部由本地事务确定性重建 | 私钥或口令锁盒泄露、未收尾状态污染共享列、同步游标错乱 |
+| **全员治理同步**（2） | `gov_events`、`cluster_peers` | 只增签名治理日志 `gov_events`（含节点准入/改权/吊销及 `ExtApprove`/`ExtRevoke` 扩展签章）经 `GovSync` 最高优先级全群同步；`cluster_peers` 经 PEX 交换有效成员地址 | 新成员无法互认、改权/吊销或扩展全群授信无法一致生效 |
+| **按 `data` ACL 裁剪同步**（8） | `llm_providers`、`llm_models`、`profiles`、`sessions`（共享列）、`llm_calls`、`extensions`、`extension_files`、`ext_kv` | 按对端 `catalog_read` / `secrets_read` / `sessions_read` 裁剪下发（对 `Worker` 零下发、对 `Observer` 脱敏 `api_key`），`extensions`/`extension_files` 仅同步 `scope = 'cluster'` 包且落地默认 `pending_approval` 等治理签章或本机确认，入库校验发送方与 `origin_node_id` 写权限 | `Worker` 偷看聊天记录/密钥、反向投毒账本，或野插件未经审批全群执行 |
+| **按 ACL + 按需热集同步**（11） | `items`、`context_nodes`、`context_edges`、`node_layout`、`turn_settled`、`invalidated_warnings`、`pruned_context_nodes`、`attachments`、`attachment_blobs`、`mcp_servers`、`mcp_oauth` | 仅在具备 `sessions_read`/`catalog_read` 时触发：正文、多父图边、画布布局与剪枝墓碑靠变更驱动同步热集（上限 64）与在看 SSE，冷会话按需拉齐；附件按 BLAKE3 哈希物理去重并按需 2 MiB 分块拉取；MCP 仅 `shared = 1` 时同步 | 小容量设备被大附件撑爆，或受限节点越权拉取正文与 OAuth 令牌 |
+| **死守本机 & 本地派生**（18） | `local_node`、`local_admin_vault`、`local_ext_trust`、`extension_drafts`、`gov_admins`、`gov_nodes`、`gov_consumed_tickets`、`gov_ext_approvals`、`sessions.local_status`/`local_error`、`mcp_oauth.pending`/`pending_refresh`、`sync_hot_sessions`、`peer_catalog_cursors`、`peer_gov_cursors`、`sync_vectors`、`item_attachments`、`active_context`、`active_system_blocks`、`unattached_items`、`pending_inputs`、`session_leaves` | 节点 `ML-DSA-65`/Ed25519 私钥、加密 Admin 副章锁盒、本机扩展单点授信与未提交草稿、本地 HLC/目录/治理水位、各节点游标与本地运行态**永远不上网**；4 张治理视图表（含 `gov_ext_approvals`）与 5 张上下文派生表全部由本地事务确定性重建（扩展私有 SQLite `ext.db` 亦独立存放本机数据目录，绝不上网） | 私钥/草稿泄露、未审批代码自动执行、同步游标错乱 |
 
 **离线并发合流规则**：同时改配置按 HLC 逐字段取新；同幂等键跨机撞车自动归入最小 `ItemId` 规范等价类防重跑；删会话写不可逆 `deleted = 1` 墓碑绝不复活；断网双边同时开跑自动长出并存 DAG 冲突分支，可用 `DELETE /sessions/{sid}/branches/{head_id}` 经 `pruned_context_nodes` 永久剪枝，或用 `POST /sessions/{sid}/fork` 零字节复制克隆为独立新会话并行跑。
 

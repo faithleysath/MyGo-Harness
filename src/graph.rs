@@ -67,6 +67,7 @@ pub struct BranchProjection {
     pub entries: Vec<ActiveEntry>,
     pub system_blocks: Vec<ContextNodeId>,
     pub custom_nodes: Vec<ContextNodeId>,
+    #[allow(dead_code)]
     pub active_checkpoint: Option<ContextNodeId>,
     pub covered_nodes: HashSet<ContextNodeId>,
 }

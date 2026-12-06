@@ -77,22 +77,68 @@ impl ExtensionManager {
         self.services.shutdown_all();
     }
 
-    /// Starts the lightweight background cron scheduler honoring `pin_node_id`.
+    /// Starts the lightweight background cron & managed-service reconciliation loop
+    /// honoring `pin_node_id`, deletions, revocations, and tamper fail-closed rules.
     pub fn start_cron_loop(&self, app: App) {
         let cancel = app.stopping.clone();
         app.workers.clone().spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(10));
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut ticks: u64 = 0;
             loop {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
                     _ = ticker.tick() => {
-                        app.extensions.tick_crons(&app).await;
+                        app.extensions.reconcile_services(&app).await;
+                        if ticks.is_multiple_of(10) {
+                            app.extensions.tick_crons(&app).await;
+                        }
+                        ticks = ticks.wrapping_add(1);
                     }
                 }
             }
         });
+    }
+
+    /// Stops any locally running managed child process whose extension was deleted,
+    /// disabled, revoked/tampered (including via remote cluster sync), or re-pinned away.
+    async fn reconcile_services(&self, app: &App) {
+        let active_exts = self.services.active_ext_ids();
+        if active_exts.is_empty() {
+            return;
+        }
+        let ceiling = app.cluster.net.local_cap_ceiling().clone();
+        let local_node_id = app.cluster.net.local_node_id().to_owned();
+        let Ok(to_stop) = app
+            .db
+            .call(move |s| {
+                let mut stop = Vec::new();
+                for eid in active_exts {
+                    let keep = match load_extension(&s.conn, &eid, &ceiling)? {
+                        Some(ext) => {
+                            ext.enabled_default
+                                && ext.has_perm("proc.service")
+                                && (ext.pin_node_id.is_empty()
+                                    || ext.pin_node_id == local_node_id)
+                        }
+                        None => false,
+                    };
+                    if !keep {
+                        stop.push(eid);
+                    }
+                }
+                Ok(stop)
+            })
+            .await
+        else {
+            return;
+        };
+        for eid in to_stop {
+            tracing::info!(ext_id = %eid, "stopping managed services after extension deletion, revocation, or repin");
+            self.services.stop_ext(&eid);
+            self.runner.reset_ext(&eid);
+        }
     }
 
     async fn tick_crons(&self, app: &App) {

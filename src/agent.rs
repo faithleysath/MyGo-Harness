@@ -387,8 +387,31 @@ impl App {
     fn spawn_handoff(&self, sid: SessionId, target_node: String) {
         let app = self.clone();
         self.workers.spawn(async move {
-            if let Err(e) = app.exec.start_run(&app, sid, Some(target_node.clone())).await {
-                tracing::warn!(%sid, target = %target_node, error = %e, "graceful migration remote handoff failed");
+            // Let the settling run frame drop its RunClaim and let PresenceSync propagate
+            // before asking the remote peer to acquire occupancy for this session.
+            let backoffs = [120u64, 250, 450, 800, 1200];
+            for (idx, delay_ms) in backoffs.into_iter().enumerate() {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                match app.exec.start_run(&app, sid, Some(target_node.clone())).await {
+                    Ok(_) => return,
+                    Err(e)
+                        if e.0 == axum::http::StatusCode::CONFLICT
+                            && idx + 1 < backoffs.len() =>
+                    {
+                        tracing::debug!(
+                            %sid,
+                            target = %target_node,
+                            attempt = idx + 1,
+                            error = %e,
+                            "graceful migration handoff waiting for occupancy release"
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(%sid, target = %target_node, error = %e, "graceful migration remote handoff failed");
+                        return;
+                    }
+                }
             }
         });
     }

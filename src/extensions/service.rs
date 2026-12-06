@@ -135,6 +135,23 @@ impl ServiceManager {
         }
     }
 
+    pub fn active_ext_ids(&self) -> Vec<String> {
+        let map = self.services.lock().unwrap();
+        let mut ids: Vec<String> = map
+            .iter()
+            .filter_map(|((eid, _), entry)| {
+                entry
+                    .lock()
+                    .unwrap()
+                    .running
+                    .then(|| eid.clone())
+            })
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
     pub fn stop_ext(&self, ext_id: &str) -> usize {
         let entries: Vec<Arc<Mutex<RunningService>>> = {
             let mut map = self.services.lock().unwrap();

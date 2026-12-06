@@ -6,7 +6,7 @@
 - 想知道日常开发**必须守哪些红线**，读 [AGENTS.md](../../AGENTS.md)；
 - 准备改动核心设计、依赖、存储语义或协议前，**先扫一眼下表**，避免重复踩坑或把既有取舍“好心改坏”。
 
-## 决策索引（共 19 篇，按 5 层架构分组）
+## 决策索引（共 22 篇，按 5 层架构分组）
 
 ### A · 核心运行模型与存储底座
 
@@ -17,6 +17,8 @@
 | [0003](0003-append-only-items-context-dag-and-dual-status.md) | 只增流水账 + Git 式上下文 DAG + 推导式断点与双轨状态 | Accepted | 永不改删旧 `items`、不存可变游标/布尔列、运行态不上网，统一软硬暂停、`steer`、崩溃恢复与多端分叉 |
 | [0004](0004-semilattice-crdt-triggerless-schema-and-typeids.md) | 半格律 CRDT、无外键/无触发器 Schema 与带前缀 UUIDv7 TypeID | Accepted | 推翻线性哈希链并放弃跨表外键与校验触发器，换乱序到达无损收敛与无中心协调类型安全主键 |
 | [0005](0005-content-addressed-attachment-blobs.md) | 附件按 BLAKE3 哈希物理去重（`attachment_blobs` + `blob_open`） | Accepted | 留库内并刻意不加 `WITHOUT ROWID` 保流式 `blob_open`，兼得单文件原子性、零重复拷贝与峰值 RSS 降 45% |
+| [0020](0020-multi-parent-context-graph-and-agent-profiles.md) | 原生多父上下文图（Context Graph）、`session_mut` 同步向量与 Agent Profile 模板 | Accepted | `context_edges` 多父 DAG 按主父前缀展开去重保缓存、`node_layout` 解耦防 `session.reset`、`wire v6` 独立增量同步与 Copy-on-Create 模板 |
+| [0021](0021-builtin-infinite-canvas-projection-and-view.md) | 内置无限画布视图（纯 Rust 图投影 + 零三方库 Preact 画布） | Accepted | 纯 Rust 后端聚合回合卡与触发器、零三方画布库 Preact 原生渲染（仅增 ~5 KB gz），与对话/轨迹/上下文四视图同源切换 |
 
 ### B · 多协议大模型、提示词缓存与安全边界
 
@@ -32,6 +34,7 @@
 | [0008](0008-minimal-complete-primitives-two-outer-tools.md) | 最小完备原语：外层仅保留 `codemode` 与 `codemode_wait` | Accepted | 从 6 把坍缩为 2 把外层工具，把 `task.*`/`session.emit`/宿主机能力全收进沙箱，防工具表膨胀与缓存击穿 |
 | [0009](0009-per-job-isolated-quickjs-runtime.md) | 每次调用独立创建 QuickJS 沙盒（拒绝上下文池化复用） | Accepted | 以亚毫秒级重建开销（端到端 0.66 ms）换 100% 物理隔离，杜绝原型链与全局状态跨会话串味 |
 | [0010](0010-codemode-handoff-wakeup-chord-and-process-lifeline.md) | 90 秒前后台分流、零轮询唤醒弦与受管进程笼（含崩溃生命线） | Accepted | 慢活打欠条、等信零轮询零 Token 浪费、前台超限显式报错；进程组 + `O_CLOEXEC` 管道生命线连 `SIGKILL` 都不漏孤儿 |
+| [0022](0022-progressive-quickjs-extensions-dual-storage-and-pq-trust.md) | QuickJS 渐进式扩展体系、双轨存储、后量子治理信任与防自审批创造模式 | Accepted | L1–L4 全栈能力与零外层工具膨胀、按需销毁零常驻内存、私有 FTS5 SQLite 与 CRDT `ext.kv` 分轨、PQ 治理签章与防自审批红线 |
 
 ### D · 实时流与私有集群
 
