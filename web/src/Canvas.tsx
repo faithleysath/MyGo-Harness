@@ -32,10 +32,44 @@ function estCardHeight(card: GraphCardView): number {
   return 140;
 }
 
-function bezierPath(x1: number, y1: number, x2: number, y2: number): string {
+function edgePath(
+  fromPos: { x: number; y: number },
+  fromH: number,
+  toPos: { x: number; y: number },
+  toH: number
+): string {
+  const bx = fromPos.x + CARD_W / 2;
+  const by = fromPos.y + fromH;
+  const tx = toPos.x + CARD_W / 2;
+  const ty = toPos.y;
+
+  // Normal top-down flow: bottom port -> top port
+  if (ty >= by + 12) {
+    const ctrl = Math.max(36, Math.min(180, (ty - by) * 0.48));
+    return `M ${bx} ${by} C ${bx} ${by + ctrl}, ${tx} ${ty - ctrl}, ${tx} ${ty}`;
+  }
+
+  // Side-by-side or upward flow: connect side edges cleanly so the curve never slices across card headers
+  const leftToRight = toPos.x >= fromPos.x;
+  const sx = leftToRight ? fromPos.x + CARD_W : fromPos.x;
+  const ex = leftToRight ? toPos.x : toPos.x + CARD_W;
+  const sy = fromPos.y + Math.min(fromH * 0.5, 64);
+  const ey = toPos.y + Math.min(toH * 0.5, 64);
+  const dx = Math.abs(ex - sx);
+  const hCtrl = Math.max(44, Math.min(160, dx * 0.48));
+  const dir = leftToRight ? 1 : -1;
+  return `M ${sx} ${sy} C ${sx + dir * hCtrl} ${sy}, ${ex - dir * hCtrl} ${ey}, ${ex} ${ey}`;
+}
+
+function wireBezierPath(x1: number, y1: number, x2: number, y2: number): string {
   const dy = y2 - y1;
-  const ctrl = Math.max(46, Math.min(220, Math.abs(dy) * 0.48 + (dy < 0 ? 70 : 0)));
+  const ctrl = Math.max(40, Math.min(180, Math.abs(dy) * 0.45));
   return `M ${x1} ${y1} C ${x1} ${y1 + ctrl}, ${x2} ${y2 - ctrl}, ${x2} ${y2}`;
+}
+
+function fmtCompactTok(n: number): string {
+  if (n >= 1000) return `${(n / 1000).toFixed(n >= 10000 ? 1 : 2)}k`;
+  return String(n);
 }
 
 function computeAutoLayout(cards: GraphCardView[], edges: GraphEdgeView[]): Map<string, { x: number; y: number }> {
@@ -946,11 +980,7 @@ export function CanvasView({
               if (!fromCard || !toCard) return null;
               const p1 = getPos(fromCard);
               const p2 = getPos(toCard);
-              const x1 = p1.x + CARD_W / 2;
-              const y1 = p1.y + getHeight(fromCard);
-              const x2 = p2.x + CARD_W / 2;
-              const y2 = p2.y;
-              const d = bezierPath(x1, y1, x2, y2);
+              const d = edgePath(p1, getHeight(fromCard), p2, getHeight(toCard));
               const isActivePath =
                 activeOrderMap.has(edge.from_card_id) && activeOrderMap.has(edge.to_card_id);
               const isSel =
@@ -977,7 +1007,7 @@ export function CanvasView({
             })}
             {wireDrag && (
               <path
-                d={bezierPath(wireDrag.startX, wireDrag.startY, wireDrag.curX, wireDrag.curY)}
+                d={wireBezierPath(wireDrag.startX, wireDrag.startY, wireDrag.curX, wireDrag.curY)}
                 class="canvas-edge canvas-edge-preview"
               />
             )}
@@ -1065,29 +1095,46 @@ export function CanvasView({
                             : t("Checkpoint")}
                       </span>
                     )}
-                    {card.title && <span class="canvas-card-title truncate">{card.title}</span>}
+                    {(() => {
+                      const raw = card.title || "";
+                      const shown = isCheckpoint
+                        ? raw.replace(/^checkpoint(?:\s*\((.+)\))?$/i, "$1").trim()
+                        : raw;
+                      return shown ? (
+                        <span class="canvas-card-title truncate" title={raw}>
+                          {shown}
+                        </span>
+                      ) : null;
+                    })()}
                     {isActiveHead && <span class="pill pill-running xs">{t("Active head")}</span>}
                     {isCovered && (
                       <span class="pill xs" title={t("Compacted (masked by checkpoint)")}>
-                        {t("Checkpoint")}
+                        {t("Compacted")}
                       </span>
                     )}
                   </div>
                   <div class="canvas-card-head-actions">
                     {!isStatic && (
-                      <label class="canvas-merge-check" title={t("Select for merge")}>
-                        <input
-                          type="checkbox"
-                          checked={mergeIdx >= 0}
-                          onChange={() => toggleMergeSelect(card.head_node_id)}
-                        />
-                        {mergeIdx >= 0 && <span class="mono xs">P{mergeIdx + 1}</span>}
-                      </label>
+                      <button
+                        type="button"
+                        class={`canvas-merge-btn ${mergeIdx >= 0 ? "is-selected" : ""}`}
+                        aria-pressed={mergeIdx >= 0}
+                        aria-label={t("Select for merge")}
+                        title={t("Select for merge")}
+                        onClick={() => toggleMergeSelect(card.head_node_id)}
+                      >
+                        {mergeIdx >= 0 ? (
+                          <span class="mono">P{mergeIdx + 1}</span>
+                        ) : (
+                          <Icon n="gitBranch" s={11} />
+                        )}
+                      </button>
                     )}
                     {isStatic && (
                       <button
                         type="button"
                         class="btn-icon btn-xs"
+                        aria-label={t("Edit block")}
                         title={t("Edit block")}
                         onClick={() => openEditBlock(card)}
                       >
@@ -1116,9 +1163,12 @@ export function CanvasView({
                     ) : null}
                   </div>
                 ) : isCheckpoint ? (
-                  <div class="canvas-card-body is-clickable" onClick={() => setCheckpointCard(card)}>
+                  <div
+                    class="canvas-card-body is-clickable"
+                    title={t("View full summary")}
+                    onClick={() => setCheckpointCard(card)}
+                  >
                     <p class="canvas-block-preview">{card.text_preview || "—"}</p>
-                    <div class="muted xs">{t("View full summary")}</div>
                   </div>
                 ) : (
                   <div class="canvas-card-body is-clickable" onClick={() => openEditBlock(card)}>
@@ -1149,11 +1199,12 @@ export function CanvasView({
                     {card.kind === "checkpoint" && (
                       <>
                         {typeof card.payload?.tokens_before === "number" && (
-                          <span>~{card.payload.tokens_before} tok</span>
+                          <span>~{fmtCompactTok(card.payload.tokens_before)} tok</span>
                         )}
-                        {typeof card.payload?.ext_id === "string" && (
-                          <span>{card.payload.ext_id}</span>
-                        )}
+                        {typeof card.payload?.ext_id === "string" &&
+                          !card.title?.includes(card.payload.ext_id) && (
+                            <span>{card.payload.ext_id}</span>
+                          )}
                       </>
                     )}
                   </div>
@@ -1207,16 +1258,16 @@ export function CanvasView({
         )}
         {!loading && !err && graph && cards.length === 0 && (
           <div class="canvas-empty">
-            <Icon n="network" s={28} />
-            <p class="muted">{t("Canvas is empty — send a message or add a static block to start.")}</p>
+            <Icon n="network" s={24} cls="muted" />
+            <p class="muted small" style="margin:0">{t("Canvas is empty")}</p>
             <div class="row gap-1">
               <button type="button" class="btn-ghost btn-sm" onClick={() => openCreateBlock("system_block")}>
                 <Icon n="plus" s={13} />
-                <span>{t("Add system block")}</span>
+                <span>{t("System block")}</span>
               </button>
               <button type="button" class="btn-ghost btn-sm" onClick={() => openCreateBlock("content_block")}>
                 <Icon n="plus" s={13} />
-                <span>{t("Add content block")}</span>
+                <span>{t("Content block")}</span>
               </button>
             </div>
           </div>
@@ -1252,8 +1303,14 @@ export function CanvasView({
             <span>{t("Fit view")}</span>
           </button>
           <span class="canvas-tb-sep" />
-          <button type="button" class="btn-icon btn-xs" onClick={() => zoomAround(1 / 1.18)} title={t("Zoom out")}>
-            <span>−</span>
+          <button
+            type="button"
+            class="btn-icon btn-xs"
+            onClick={() => zoomAround(1 / 1.18)}
+            title={t("Zoom out")}
+            aria-label={t("Zoom out")}
+          >
+            <Icon n="minus" s={12} />
           </button>
           <button
             type="button"
@@ -1263,10 +1320,22 @@ export function CanvasView({
           >
             {Math.round(cam.scale * 100)}%
           </button>
-          <button type="button" class="btn-icon btn-xs" onClick={() => zoomAround(1.18)} title={t("Zoom in")}>
-            <span>+</span>
+          <button
+            type="button"
+            class="btn-icon btn-xs"
+            onClick={() => zoomAround(1.18)}
+            title={t("Zoom in")}
+            aria-label={t("Zoom in")}
+          >
+            <Icon n="plus" s={12} />
           </button>
-          <button type="button" class="btn-icon btn-xs" onClick={() => void fetchGraph()} title={t("Refresh")}>
+          <button
+            type="button"
+            class="btn-icon btn-xs"
+            onClick={() => void fetchGraph()}
+            title={t("Refresh")}
+            aria-label={t("Refresh")}
+          >
             <Icon n="refresh" s={12} />
           </button>
         </div>
@@ -1344,10 +1413,12 @@ export function CanvasView({
           </div>
         )}
 
-        {/* Hint bar bottom-right */}
-        <div class="canvas-hint muted xs">
-          {t("Drag output port to wire or drop on canvas to follow up")}
-        </div>
+        {/* Contextual hint pill: shown only during active wire drag */}
+        {wireDrag && (
+          <div class="canvas-hint xs" role="status">
+            {t("Drop on a card to connect, or release to follow up")}
+          </div>
+        )}
       </div>
 
       {/* Follow-up / Merge Prompt Modal */}
@@ -1363,7 +1434,7 @@ export function CanvasView({
               ? t("Merge branches")
               : t("Follow-up from this node")}
           </span>
-          <button type="button" class="btn-icon btn-xs" onClick={() => setPromptModal(null)}>
+          <button type="button" class="btn-icon btn-xs" aria-label={t("Close")} onClick={() => setPromptModal(null)}>
             <Icon n="x" s={14} />
           </button>
         </div>
@@ -1374,9 +1445,13 @@ export function CanvasView({
                 {promptModal.parentNodeIds.map((nid, idx) => {
                   const c = cardByHeadNode.get(nid);
                   return (
-                    <span key={nid} class={`pill ${idx === 0 ? "pill-running" : ""}`}>
-                      {idx === 0 ? t("Primary parent (keeps prompt cache)") : `${t("Secondary parent")} #${idx + 1}`}:{" "}
-                      <span class="mono">{c?.title || c?.user_preview?.slice(0, 24) || nid.slice(0, 12)}</span>
+                    <span
+                      key={nid}
+                      class={`pill ${idx === 0 ? "pill-running" : ""}`}
+                      title={idx === 0 ? t("Primary parent (keeps prompt cache)") : t("Secondary parent")}
+                    >
+                      {idx === 0 ? t("Primary") : `${t("Secondary")} #${idx + 1}`} ·{" "}
+                      <span class="mono">{c?.title || c?.user_preview?.slice(0, 22) || nid.slice(0, 10)}</span>
                     </span>
                   );
                 })}

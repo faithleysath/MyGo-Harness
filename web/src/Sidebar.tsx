@@ -154,7 +154,7 @@ export function Sidebar({
     };
   }, [resizing, onChangeWidth]);
 
-  const sorted = [...sessions].sort(
+  const sorted = sessions.toSorted(
     (a, b) => (b.updated_at || 0) - (a.updated_at || 0) || (b.id > a.id ? 1 : b.id < a.id ? -1 : 0)
   );
 

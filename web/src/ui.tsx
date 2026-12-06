@@ -463,19 +463,23 @@ export function InlineConfirm({
 
 export function useImeGuard() {
   const composingRef = useRef(false);
-  const endedAtRef = useRef(0);
+  const endedAtRef = useRef<number | null>(null);
   return {
     onCompositionStart: () => {
       composingRef.current = true;
     },
-    onCompositionEnd: () => {
+    onCompositionEnd: (e: CompositionEvent) => {
       composingRef.current = false;
-      endedAtRef.current = performance.now();
+      endedAtRef.current = e.timeStamp;
     },
     isImeEnter: (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229 || composingRef.current) return true;
-      if (e.key === "Enter" && endedAtRef.current > 0 && performance.now() - endedAtRef.current < 180) {
-        endedAtRef.current = 0;
+      if (
+        e.key === "Enter" &&
+        endedAtRef.current !== null &&
+        Math.abs(e.timeStamp - endedAtRef.current) < 60
+      ) {
+        endedAtRef.current = null;
         return true;
       }
       return false;
@@ -586,6 +590,14 @@ export function ModalDialog({
       e.preventDefault();
       onCloseRef.current();
     };
+    dialog.addEventListener("cancel", onCancel);
+    const hasNativeClosedBy =
+      typeof HTMLDialogElement !== "undefined" && "closedBy" in HTMLDialogElement.prototype;
+    if (hasNativeClosedBy) {
+      return () => {
+        dialog.removeEventListener("cancel", onCancel);
+      };
+    }
     const onPointerDown = (e: PointerEvent) => {
       pressedOutsideRef.current = pointerOutsideRect(e, dialog);
     };
@@ -596,7 +608,6 @@ export function ModalDialog({
         onCloseRef.current();
       }
     };
-    dialog.addEventListener("cancel", onCancel);
     dialog.addEventListener("pointerdown", onPointerDown);
     dialog.addEventListener("pointerup", onPointerUp);
     return () => {
@@ -608,8 +619,13 @@ export function ModalDialog({
 
   if (!rendered) return null;
 
+  const closedByProps = { closedby: closeOnBackdrop ? "any" : "closerequest" } as Record<
+    string,
+    string
+  >;
+
   return (
-    <dialog ref={dialogRef} class={`ui-dialog ${className}`} aria-label={ariaLabel}>
+    <dialog ref={dialogRef} class={`ui-dialog ${className}`} aria-label={ariaLabel} {...closedByProps}>
       {children}
     </dialog>
   );

@@ -2,6 +2,12 @@ import type { PriceBook } from "./PricingEditor.tsx";
 
 export type Theme = "light" | "dark";
 export type ThemePref = "system" | "light" | "dark";
+
+declare module "preact" {
+  interface PartialInputHTMLAttributes<T extends EventTarget> {
+    switch?: boolean;
+  }
+}
 export type MainTab = "chat" | "canvas" | "trace" | "context";
 export type SseStatus = "open" | "reconnecting";
 export type SessionStatus = "idle" | "running" | "pausing" | "paused";
@@ -114,7 +120,7 @@ export interface ExtensionSummary {
   pin_node_id: string;
   config: Record<string, unknown>;
   is_builtin: boolean;
-  trust_status: "builtin" | "trusted_gov" | "trusted_local" | "pending_approval" | "hash_mismatch" | "revoked" | string;
+  trust_status: "builtin" | "trusted_gov" | "trusted_local" | "pending_approval" | "hash_changed" | "revoked" | string;
   requested_permissions: string[];
   effective_permissions: string[];
   entry: {

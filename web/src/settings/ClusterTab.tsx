@@ -715,7 +715,7 @@ export function ClusterTab({
     setRevokingPeerId(null);
     setEditingPeerId(p.node_id);
     setEditPreset(p.preset);
-    setEditAcl(JSON.parse(JSON.stringify(p.acl)) as NodeAcl);
+    setEditAcl(structuredClone(p.acl));
     setEditExpiry("keep");
     setEditPassphrase("");
   };

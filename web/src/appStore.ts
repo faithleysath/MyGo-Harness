@@ -854,7 +854,7 @@ function startGlobal(): void {
           } catch {}
           const chosen =
             merged.find((s) => s.id === saved) ||
-            [...merged].sort((a, b) => b.updated_at - a.updated_at)[0];
+            merged.toSorted((a, b) => b.updated_at - a.updated_at)[0];
           if (chosen) {
             selectedInitial = true;
             selectSession(chosen.id);

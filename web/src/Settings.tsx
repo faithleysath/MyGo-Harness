@@ -87,7 +87,9 @@ export function Settings({
   }, []);
 
   const hasUpdate = Boolean(updateCheck?.update_available);
-  const hasPendingExt = extensions.some((e) => e.trust_status === "pending_approval");
+  const hasPendingExt = extensions.some(
+    (e) => e.trust_status === "pending_approval" || e.trust_status === "hash_changed"
+  );
 
   const tabs = [
     { id: "models" as const, label: t("Models & Providers"), icon: "sliders" as const },

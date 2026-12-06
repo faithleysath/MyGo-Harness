@@ -4,16 +4,21 @@ export interface ExtFetchOpts {
   body?: unknown;
 }
 
+export type ExtLocale = "zh" | "en";
+
 export interface MyGoExtSdk {
   extId: string;
   apiBase: string;
   sessionId: string | null;
   theme: "light" | "dark";
+  locale: ExtLocale;
   api: <T = unknown>(path: string, opts?: ExtFetchOpts) => Promise<T>;
   mygo: <T = unknown>(path: string, opts?: ExtFetchOpts) => Promise<T>;
   subscribeTheme: (cb: (theme: "light" | "dark") => void) => () => void;
   subscribeSession: (cb: (sessionId: string | null) => void) => () => void;
+  subscribeLocale: (cb: (locale: ExtLocale) => void) => () => void;
   notify: (text: string, tone?: "default" | "ok" | "danger") => void;
+  close: () => void;
 }
 
 declare global {
@@ -23,6 +28,7 @@ declare global {
     __MYGO_BRIDGE__?: boolean;
     __MYGO_SESSION_ID__?: string | null;
     __MYGO_THEME__?: "light" | "dark";
+    __MYGO_LOCALE__?: ExtLocale;
   }
 }
 
@@ -58,10 +64,31 @@ function initialTheme(): "light" | "dark" {
   return "light";
 }
 
-function applyThemeToDoc(theme: "light" | "dark"): void {
-  if (typeof document !== "undefined") {
-    document.documentElement.dataset.theme = theme === "dark" ? "dark" : "";
+function initialLocale(): ExtLocale {
+  if (typeof window !== "undefined" && (window.__MYGO_LOCALE__ === "zh" || window.__MYGO_LOCALE__ === "en")) {
+    return window.__MYGO_LOCALE__;
   }
+  if (typeof navigator !== "undefined" && navigator.language?.toLowerCase().startsWith("zh")) {
+    return "zh";
+  }
+  return "en";
+}
+
+function applyThemeToDoc(theme: "light" | "dark"): void {
+  if (typeof document === "undefined") return;
+  document.documentElement.dataset.theme = theme === "dark" ? "dark" : "";
+  let meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+  if (!meta && document.head) {
+    meta = document.createElement("meta");
+    meta.name = "color-scheme";
+    document.head.appendChild(meta);
+  }
+  if (meta) meta.content = theme;
+}
+
+function applyLocaleToDoc(locale: ExtLocale): void {
+  if (typeof document === "undefined") return;
+  document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
 }
 
 export function createMyGoExtSdk(opts?: { extId?: string }): MyGoExtSdk {
@@ -72,12 +99,15 @@ export function createMyGoExtSdk(opts?: { extId?: string }): MyGoExtSdk {
   );
 
   let currentTheme: "light" | "dark" = initialTheme();
+  let currentLocale: ExtLocale = initialLocale();
   let currentSessionId: string | null =
     typeof window !== "undefined" && window.__MYGO_SESSION_ID__ ? window.__MYGO_SESSION_ID__ : null;
   applyThemeToDoc(currentTheme);
+  applyLocaleToDoc(currentLocale);
 
   const themeSubs = new Set<(t: "light" | "dark") => void>();
   const sessionSubs = new Set<(sid: string | null) => void>();
+  const localeSubs = new Set<(l: ExtLocale) => void>();
   const pendingReqs = new Map<
     string,
     { resolve: (v: unknown) => void; reject: (e: Error) => void }
@@ -98,13 +128,44 @@ export function createMyGoExtSdk(opts?: { extId?: string }): MyGoExtSdk {
         currentTheme = msg.theme;
         applyThemeToDoc(currentTheme);
         for (const fn of themeSubs) fn(currentTheme);
+      } else if (msg.type === "mygo:ext-locale" && (msg.locale === "zh" || msg.locale === "en")) {
+        currentLocale = msg.locale;
+        applyLocaleToDoc(currentLocale);
+        for (const fn of localeSubs) fn(currentLocale);
       } else if (msg.type === "mygo:ext-session") {
         currentSessionId = typeof msg.sessionId === "string" ? msg.sessionId : null;
         for (const fn of sessionSubs) fn(currentSessionId);
       }
     });
+
     if (useBridge) {
       window.parent.postMessage({ type: "mygo:ext-ready", extId }, "*");
+
+      // Report intrinsic body height to host so modal frames hug their content tightly.
+      let lastSentHeight = 0;
+      let rafId = 0;
+      const reportHeight = () => {
+        rafId = 0;
+        if (!document.body) return;
+        const h = Math.ceil(document.body.offsetHeight);
+        if (h > 0 && h !== lastSentHeight) {
+          lastSentHeight = h;
+          window.parent.postMessage({ type: "mygo:ext-resize", height: h }, "*");
+        }
+      };
+      const scheduleHeight = () => {
+        if (!rafId) rafId = requestAnimationFrame(reportHeight);
+      };
+      const attachResizeObserver = () => {
+        if (!document.body) return;
+        scheduleHeight();
+        if (typeof ResizeObserver === "function") {
+          const ro = new ResizeObserver(scheduleHeight);
+          ro.observe(document.body);
+        }
+      };
+      if (document.body) attachResizeObserver();
+      else window.addEventListener("DOMContentLoaded", attachResizeObserver, { once: true });
     }
   }
 
@@ -180,6 +241,9 @@ export function createMyGoExtSdk(opts?: { extId?: string }): MyGoExtSdk {
     get theme() {
       return currentTheme;
     },
+    get locale() {
+      return currentLocale;
+    },
     api<T = unknown>(path: string, reqOpts?: ExtFetchOpts): Promise<T> {
       const norm = path.startsWith("/") ? path : `/${path}`;
       return doReq<T>(`/ext/${encodeURIComponent(extId)}/api${norm}`, reqOpts);
@@ -198,9 +262,19 @@ export function createMyGoExtSdk(opts?: { extId?: string }): MyGoExtSdk {
       cb(currentSessionId);
       return () => sessionSubs.delete(cb);
     },
+    subscribeLocale(cb: (locale: ExtLocale) => void): () => void {
+      localeSubs.add(cb);
+      cb(currentLocale);
+      return () => localeSubs.delete(cb);
+    },
     notify(text: string, tone: "default" | "ok" | "danger" = "default"): void {
       if (useBridge) {
         window.parent.postMessage({ type: "mygo:ext-notify", text, tone }, "*");
+      }
+    },
+    close(): void {
+      if (useBridge) {
+        window.parent.postMessage({ type: "mygo:ext-close" }, "*");
       }
     },
   };

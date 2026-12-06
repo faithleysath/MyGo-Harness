@@ -177,6 +177,7 @@ function TokenGate({
             <input
               key="tok"
               type="password"
+              autocomplete="current-password"
               placeholder={t("Bearer token")}
               autoFocus
               value={value}
@@ -517,18 +518,21 @@ function TopBar({
 
         <div class="topbar-right">
           {sessionActions &&
-            sessionActions.map((act) => (
-              <button
-                key={act.key}
-                type="button"
-                class="btn-ghost btn-xs"
-                title={act.label}
-                onClick={() => onOpenSessionAction?.(act)}
-              >
-                <Icon n="bolt" s={12} />
-                <span class="hide-mobile">{act.label}</span>
-              </button>
-            ))}
+            sessionActions.map((act) => {
+              const label = act.label === "Migrate Node" ? t("Migrate Node") : act.label;
+              return (
+                <button
+                  key={act.key}
+                  type="button"
+                  class="btn-ghost btn-xs"
+                  title={label}
+                  onClick={() => onOpenSessionAction?.(act)}
+                >
+                  <Icon n="bolt" s={12} />
+                  <span class="hide-mobile">{label}</span>
+                </button>
+              );
+            })}
           <button
             type="button"
             class="btn-icon"
@@ -618,16 +622,31 @@ function App() {
     const apply = () => {
       const resolved = resolveTheme(themePref);
       document.documentElement.dataset.theme = resolved === "dark" ? "dark" : "";
+      const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+      if (meta) {
+        meta.content = themePref === "system" ? "light dark" : themePref;
+      }
     };
     apply();
     try {
       if (themePref === "system") localStorage.removeItem("mygo_theme");
       else localStorage.setItem("mygo_theme", themePref);
     } catch {}
-    if (themePref !== "system") return;
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === "mygo_theme") {
+        setThemePrefState(readThemePref());
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    if (themePref !== "system") {
+      return () => window.removeEventListener("storage", onStorage);
+    }
     const mq = matchMedia("(prefers-color-scheme: dark)");
     mq.addEventListener("change", apply);
-    return () => mq.removeEventListener("change", apply);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      mq.removeEventListener("change", apply);
+    };
   }, [themePref]);
 
   useEffect(() => {
@@ -899,7 +918,7 @@ function App() {
           {SAFE_MODE && (
             <div class="safe-mode-bar" role="status">
               <div class="row gap-1 truncate">
-                <Icon n="alert" s={14} />
+                <Icon n="shield" s={14} />
                 <span class="truncate">{t("Safe mode active — extension UI panels are disabled.")}</span>
               </div>
               <div class="row gap-1">
@@ -1003,6 +1022,7 @@ function App() {
                   path={activeExtMount.path}
                   sessionId={store.activeId}
                   theme={resolvedTheme}
+                  locale={locale}
                   title={activeExtMount.label}
                   onToast={showToast}
                 />
@@ -1276,19 +1296,27 @@ function App() {
           <ModalDialog
             open={Boolean(actionModalMount) && !SAFE_MODE}
             onClose={() => setActionModalMount(null)}
-            ariaLabel={actionModalMount?.label || t("Extension panel")}
+            ariaLabel={
+              actionModalMount?.label === "Migrate Node"
+                ? t("Migrate Node")
+                : actionModalMount?.label || t("Extension panel")
+            }
             className="modal modal-compact ext-action-modal"
           >
             <div class="modal-head">
               <div class="row gap-1">
                 <Icon n="bolt" s={14} />
-                <span class="modal-title">{actionModalMount?.label || t("Extension panel")}</span>
+                <span class="modal-title">
+                  {actionModalMount?.label === "Migrate Node"
+                    ? t("Migrate Node")
+                    : actionModalMount?.label || t("Extension panel")}
+                </span>
               </div>
-              <button type="button" class="btn-icon btn-xs" onClick={() => setActionModalMount(null)}>
+              <button type="button" class="btn-icon btn-xs" aria-label={t("Close")} onClick={() => setActionModalMount(null)}>
                 <Icon n="x" s={14} />
               </button>
             </div>
-            <div class="modal-body" style="padding:0;height:360px;display:flex;flex-direction:column">
+            <div class="modal-body ext-action-modal-body">
               {actionModalMount && (
                 <ExtFrame
                   key={`${actionModalMount.key}:${store.activeId || ""}`}
@@ -1296,7 +1324,10 @@ function App() {
                   path={actionModalMount.path}
                   sessionId={store.activeId}
                   theme={resolvedTheme}
+                  locale={locale}
+                  autoHeight
                   title={actionModalMount.label}
+                  onClose={() => setActionModalMount(null)}
                   onToast={showToast}
                 />
               )}
