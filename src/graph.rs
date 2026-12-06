@@ -1019,6 +1019,17 @@ struct GraphEdgeView {
 }
 
 #[derive(Serialize)]
+struct GraphTriggerView {
+    id: String,
+    kind: String,
+    source: String,
+    label: String,
+    event_count: usize,
+    target_card_ids: Vec<String>,
+    active: bool,
+}
+
+#[derive(Serialize)]
 struct SessionGraphView {
     session_id: SessionId,
     active_head: Option<ContextNodeId>,
@@ -1027,6 +1038,7 @@ struct SessionGraphView {
     covered_card_ids: Vec<String>,
     cards: Vec<GraphCardView>,
     edges: Vec<GraphEdgeView>,
+    triggers: Vec<GraphTriggerView>,
 }
 
 fn preview_chars(s: &str, max_chars: usize) -> String {
@@ -1080,14 +1092,21 @@ async fn get_graph(
     if app.exec.presence().known_peer_count() > 0 {
         app.cluster.sync_session_on_demand(sid).await?;
     }
+    let running_services = app.extensions.services.list(None);
+    let ceiling = app.cluster.net.local_cap_ceiling().clone();
     let view = app
         .db
-        .call(move |s| build_session_graph_view(&s.conn, sid))
+        .call(move |s| build_session_graph_view(&s.conn, sid, &running_services, &ceiling))
         .await?;
     Ok(Json(view))
 }
 
-fn build_session_graph_view(conn: &Connection, sid: SessionId) -> Result<SessionGraphView> {
+fn build_session_graph_view(
+    conn: &Connection,
+    sid: SessionId,
+    running_services: &[crate::extensions::service::ServiceStatusView],
+    ceiling: &crate::cluster::gov::LocalCapCeiling,
+) -> Result<SessionGraphView> {
     let sess = session(conn, sid)?;
 
     struct NodeRow {
@@ -1604,6 +1623,67 @@ fn build_session_graph_view(conn: &Connection, sid: SessionId) -> Result<Session
         .active_head
         .and_then(|h| node_to_card.get(&h).cloned());
 
+    // Canvas v2: collect external event source triggers, running managed services, and enabled crons.
+    let mut triggers: Vec<GraphTriggerView> = Vec::new();
+    let mut ext_source_targets: HashMap<String, (usize, Vec<String>)> = HashMap::new();
+    for (nid, node) in &nodes {
+        if node.kind != "message_item" {
+            continue;
+        }
+        let Some(iid) = node.item_id else { continue; };
+        let Some((ikind, payload, _)) = item_info.get(&iid) else { continue; };
+        if ikind == "external_event"
+            && let Some(card_id) = node_to_card.get(nid)
+        {
+            let src = payload
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or("external")
+                .to_owned();
+            let entry = ext_source_targets.entry(src).or_insert_with(|| (0, Vec::new()));
+            entry.0 += 1;
+            if !entry.1.contains(card_id) {
+                entry.1.push(card_id.clone());
+            }
+        }
+    }
+    let mut sorted_sources: Vec<(String, (usize, Vec<String>))> =
+        ext_source_targets.into_iter().collect();
+    sorted_sources.sort_by(|a, b| a.0.cmp(&b.0));
+    for (src, (cnt, targets)) in sorted_sources {
+        let svc_active = running_services
+            .iter()
+            .any(|s| s.ext_id == src && s.running);
+        triggers.push(GraphTriggerView {
+            id: format!("trig:event:{src}"),
+            kind: if svc_active { "service".into() } else { "external_event".into() },
+            source: src.clone(),
+            label: src,
+            event_count: cnt,
+            target_card_ids: targets,
+            active: svc_active,
+        });
+    }
+    // Add active running services or enabled cron sources not already represented
+    if let Ok(session_exts) =
+        crate::extensions::registry::resolve_session_extensions(conn, sid, ceiling)
+    {
+        for ext in session_exts {
+            for c in &ext.manifest.crons {
+                let tid = format!("trig:cron:{}:{}", ext.id, c.name);
+                triggers.push(GraphTriggerView {
+                    id: tid,
+                    kind: "cron".into(),
+                    source: ext.id.clone(),
+                    label: format!("{}/{} ({}s)", ext.id, c.name, c.interval_secs),
+                    event_count: 0,
+                    target_card_ids: active_card_id.iter().cloned().collect(),
+                    active: true,
+                });
+            }
+        }
+    }
+
     Ok(SessionGraphView {
         session_id: sid,
         active_head: sess.active_head,
@@ -1612,6 +1692,7 @@ fn build_session_graph_view(conn: &Connection, sid: SessionId) -> Result<Session
         covered_card_ids,
         cards,
         edges,
+        triggers,
     })
 }
 

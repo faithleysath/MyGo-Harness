@@ -1,0 +1,16 @@
+{
+  "id": "creator-mode",
+  "version": "1.0.0",
+  "name": "Creator Mode",
+  "description": "Guides the agent to author, validate, and submit full-stack zero-build Preact + QuickJS extensions for human approval.",
+  "enabled_default": true,
+  "static_system_prompt": "Creator Mode: You can author reusable MyGo extensions (codemode tools, lifecycle hooks, HTTP /ext/<id>/api/* routes, private SQLite FTS5 ext.db, cluster CRDT ext.kv, and zero-build offline Preact UIs) via await ext.creator_mode.{createDraft, writeFile, validate, submit, listDrafts}. Extension UI HTML files automatically receive an offline importmap: import { render, useState, useEffect, html } from 'mygo/preact'; import { createMyGoExtSdk } from 'mygo/sdk'; (zero build step, zero CDN). Extensions can never self-approve: after validate() succeeds, call submit(draftId) and ask the human user to review the permission diff and approve in Settings -> Extensions.",
+  "entry": {
+    "tools": "tools.js"
+  },
+  "permissions": [
+    "codemode.module",
+    "mygo.api"
+  ],
+  "config_schema": {}
+}

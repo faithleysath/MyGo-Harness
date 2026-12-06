@@ -3445,6 +3445,85 @@ dialog.ui-dialog[open]:not([data-closing])::backdrop {
 }
 .canvas-detail-body .timeline-wrap { flex: 1; min-height: 0; }
 
+/* Canvas v2 Triggers & M3 Extension Host / Safe Mode */
+.canvas-edge.edge-trigger { stroke: #10b981; stroke-width: 2; stroke-dasharray: 5 4; }
+.canvas-trigger-card {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 2;
+  width: 210px;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  background: var(--surface);
+  border: 1px dashed #10b981;
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.canvas-trigger-card.is-live { border-style: solid; }
+.canvas-kind-tag.tag-trigger { background: rgba(16, 185, 129, 0.14); color: #10b981; }
+
+.safe-mode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.sidebar-ext-list {
+  padding: 6px 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.sidebar-ext-btn {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink);
+  font-size: 12.5px;
+  text-align: left;
+}
+.sidebar-ext-btn:hover { background: var(--hover); }
+.sidebar-ext-btn.active { background: var(--active-item); font-weight: 600; }
+
+.ext-panel-shell {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+.ext-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.ext-iframe {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  border: none;
+  background: var(--bg);
+}
+
 @media (max-width: 960px) {
   .turn-rail { display: none; }
   .timeline { padding: 18px 14px 24px; }

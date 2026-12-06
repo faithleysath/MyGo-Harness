@@ -1,0 +1,207 @@
+export interface ExtFetchOpts {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: unknown;
+}
+
+export interface MyGoExtSdk {
+  extId: string;
+  apiBase: string;
+  sessionId: string | null;
+  theme: "light" | "dark";
+  api: <T = unknown>(path: string, opts?: ExtFetchOpts) => Promise<T>;
+  mygo: <T = unknown>(path: string, opts?: ExtFetchOpts) => Promise<T>;
+  subscribeTheme: (cb: (theme: "light" | "dark") => void) => () => void;
+  subscribeSession: (cb: (sessionId: string | null) => void) => () => void;
+  notify: (text: string, tone?: "default" | "ok" | "danger") => void;
+}
+
+declare global {
+  interface Window {
+    __MYGO_EXT_ID__?: string;
+    __MYGO_API_BASE__?: string;
+    __MYGO_BRIDGE__?: boolean;
+    __MYGO_SESSION_ID__?: string | null;
+    __MYGO_THEME__?: "light" | "dark";
+  }
+}
+
+function detectExtId(): string {
+  if (typeof window !== "undefined" && window.__MYGO_EXT_ID__) {
+    return window.__MYGO_EXT_ID__;
+  }
+  if (typeof location !== "undefined") {
+    const m = /\/ext\/([a-z0-9_-]+)\/ui(?:\/|$)/.exec(location.pathname);
+    if (m) return m[1];
+  }
+  return "";
+}
+
+function detectApiBase(): string {
+  if (typeof window !== "undefined" && typeof window.__MYGO_API_BASE__ === "string") {
+    return window.__MYGO_API_BASE__;
+  }
+  if (typeof location !== "undefined") {
+    const m = /^(\/nodes\/nod_[a-z0-9]+\/api)\//.exec(location.pathname);
+    if (m) return m[1];
+  }
+  return "";
+}
+
+function initialTheme(): "light" | "dark" {
+  if (typeof window !== "undefined" && (window.__MYGO_THEME__ === "dark" || window.__MYGO_THEME__ === "light")) {
+    return window.__MYGO_THEME__;
+  }
+  if (typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches) {
+    return "dark";
+  }
+  return "light";
+}
+
+function applyThemeToDoc(theme: "light" | "dark"): void {
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.theme = theme === "dark" ? "dark" : "";
+  }
+}
+
+export function createMyGoExtSdk(opts?: { extId?: string }): MyGoExtSdk {
+  const extId = opts?.extId || detectExtId();
+  const apiBase = detectApiBase();
+  const useBridge = Boolean(
+    typeof window !== "undefined" && window.__MYGO_BRIDGE__ && window.parent && window.parent !== window
+  );
+
+  let currentTheme: "light" | "dark" = initialTheme();
+  let currentSessionId: string | null =
+    typeof window !== "undefined" && window.__MYGO_SESSION_ID__ ? window.__MYGO_SESSION_ID__ : null;
+  applyThemeToDoc(currentTheme);
+
+  const themeSubs = new Set<(t: "light" | "dark") => void>();
+  const sessionSubs = new Set<(sid: string | null) => void>();
+  const pendingReqs = new Map<
+    string,
+    { resolve: (v: unknown) => void; reject: (e: Error) => void }
+  >();
+  let seq = 0;
+
+  if (typeof window !== "undefined") {
+    window.addEventListener("message", (ev: MessageEvent) => {
+      const msg = ev.data;
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "mygo:ext-res" && typeof msg.reqId === "string") {
+        const p = pendingReqs.get(msg.reqId);
+        if (!p) return;
+        pendingReqs.delete(msg.reqId);
+        if (msg.ok) p.resolve(msg.data);
+        else p.reject(new Error(msg.error || `HTTP ${msg.status || 500}`));
+      } else if (msg.type === "mygo:ext-theme" && (msg.theme === "dark" || msg.theme === "light")) {
+        currentTheme = msg.theme;
+        applyThemeToDoc(currentTheme);
+        for (const fn of themeSubs) fn(currentTheme);
+      } else if (msg.type === "mygo:ext-session") {
+        currentSessionId = typeof msg.sessionId === "string" ? msg.sessionId : null;
+        for (const fn of sessionSubs) fn(currentSessionId);
+      }
+    });
+    if (useBridge) {
+      window.parent.postMessage({ type: "mygo:ext-ready", extId }, "*");
+    }
+  }
+
+  async function requestViaBridge<T>(path: string, reqOpts?: ExtFetchOpts): Promise<T> {
+    const reqId = `r_${++seq}_${Date.now()}`;
+    return new Promise<T>((resolve, reject) => {
+      pendingReqs.set(reqId, { resolve: resolve as (v: unknown) => void, reject });
+      window.parent.postMessage(
+        {
+          type: "mygo:ext-req",
+          reqId,
+          path,
+          method: reqOpts?.method || "GET",
+          headers: reqOpts?.headers || {},
+          body: reqOpts?.body,
+        },
+        "*"
+      );
+      setTimeout(() => {
+        if (pendingReqs.has(reqId)) {
+          pendingReqs.delete(reqId);
+          reject(new Error("host bridge request timed out"));
+        }
+      }, 30_000);
+    });
+  }
+
+  async function requestDirect<T>(path: string, reqOpts?: ExtFetchOpts): Promise<T> {
+    const headers = new Headers(reqOpts?.headers || {});
+    try {
+      const tok = localStorage.getItem("mygo_token");
+      if (tok && !headers.has("Authorization")) headers.set("Authorization", `Bearer ${tok}`);
+    } catch {}
+    let body: BodyInit | undefined;
+    if (reqOpts?.body !== undefined && reqOpts?.body !== null) {
+      if (typeof reqOpts.body === "string") {
+        body = reqOpts.body;
+      } else {
+        if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+        body = JSON.stringify(reqOpts.body);
+      }
+    }
+    const url = apiBase ? `${apiBase}${path.startsWith("/") ? path : `/${path}`}` : path;
+    const res = await fetch(url, { method: reqOpts?.method || "GET", headers, body });
+    const txt = res.status === 204 ? "" : await res.text();
+    let data: unknown = null;
+    if (txt) {
+      try {
+        data = JSON.parse(txt);
+      } catch {
+        data = txt;
+      }
+    }
+    if (!res.ok) {
+      const errMsg =
+        data && typeof data === "object" && "error" in data && typeof (data as { error?: unknown }).error === "string"
+          ? String((data as { error: string }).error)
+          : `HTTP ${res.status}`;
+      throw new Error(errMsg);
+    }
+    return data as T;
+  }
+
+  const doReq = <T>(path: string, reqOpts?: ExtFetchOpts): Promise<T> =>
+    useBridge ? requestViaBridge<T>(path, reqOpts) : requestDirect<T>(path, reqOpts);
+
+  return {
+    extId,
+    apiBase,
+    get sessionId() {
+      return currentSessionId;
+    },
+    get theme() {
+      return currentTheme;
+    },
+    api<T = unknown>(path: string, reqOpts?: ExtFetchOpts): Promise<T> {
+      const norm = path.startsWith("/") ? path : `/${path}`;
+      return doReq<T>(`/ext/${encodeURIComponent(extId)}/api${norm}`, reqOpts);
+    },
+    mygo<T = unknown>(path: string, reqOpts?: ExtFetchOpts): Promise<T> {
+      const norm = path.startsWith("/") ? path : `/${path}`;
+      return doReq<T>(norm, reqOpts);
+    },
+    subscribeTheme(cb: (theme: "light" | "dark") => void): () => void {
+      themeSubs.add(cb);
+      cb(currentTheme);
+      return () => themeSubs.delete(cb);
+    },
+    subscribeSession(cb: (sessionId: string | null) => void): () => void {
+      sessionSubs.add(cb);
+      cb(currentSessionId);
+      return () => sessionSubs.delete(cb);
+    },
+    notify(text: string, tone: "default" | "ok" | "danger" = "default"): void {
+      if (useBridge) {
+        window.parent.postMessage({ type: "mygo:ext-notify", text, tone }, "*");
+      }
+    },
+  };
+}

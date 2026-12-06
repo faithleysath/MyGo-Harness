@@ -75,6 +75,16 @@ export interface GraphEdgeView {
   edge_kind: "primary" | "secondary" | "system" | "content" | "checkpoint" | string;
 }
 
+export interface GraphTriggerView {
+  id: string;
+  kind: "external_event" | "service" | "cron" | string;
+  source: string;
+  label: string;
+  event_count: number;
+  target_card_ids: string[];
+  active: boolean;
+}
+
 export interface SessionGraphView {
   session_id: string;
   active_head: string | null;
@@ -83,6 +93,40 @@ export interface SessionGraphView {
   covered_card_ids: string[];
   cards: GraphCardView[];
   edges: GraphEdgeView[];
+  triggers?: GraphTriggerView[];
+}
+
+export interface ExtensionUiMount {
+  slot: "sidebar" | "session_action" | "item_card" | string;
+  label: string;
+  path: string;
+  icon?: string | null;
+}
+
+export interface ExtensionSummary {
+  id: string;
+  version: string;
+  name: string;
+  description: string;
+  scope: "local" | "cluster" | string;
+  content_hash: string;
+  enabled_default: boolean;
+  pin_node_id: string;
+  config: Record<string, unknown>;
+  is_builtin: boolean;
+  trust_status: "builtin" | "trusted_gov" | "trusted_local" | "pending_approval" | "hash_mismatch" | "revoked" | string;
+  requested_permissions: string[];
+  effective_permissions: string[];
+  entry: {
+    tools?: string | null;
+    hooks?: string | null;
+    routes?: string | null;
+    ui?: string | null;
+  };
+  services: Array<{ name: string; description: string; default_pin_node?: string | null }>;
+  crons: Array<{ name: string; interval_secs: number }>;
+  ui_mounts: ExtensionUiMount[];
+  files: string[];
 }
 
 export interface TurnDetailResp {

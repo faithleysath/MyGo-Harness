@@ -47,6 +47,7 @@ import { CanvasView } from "./Canvas.tsx";
 import { ChangelogModal } from "./ChangelogModal.tsx";
 import { Composer } from "./Composer.tsx";
 import type { ClusterNodeOption } from "./Composer.tsx";
+import { ExtFrame, SAFE_MODE, safeModeUrl } from "./ExtHost.tsx";
 import {
   I18nContext,
   getTranslator,
@@ -62,6 +63,7 @@ import { ContextView, TraceView } from "./Inspector.tsx";
 import { Settings } from "./Settings.tsx";
 import type { SettingsTabId } from "./Settings.tsx";
 import { SIDEBAR_DEFAULT_WIDTH, Sidebar, clampSidebarWidth } from "./Sidebar.tsx";
+import type { SidebarExtMount } from "./Sidebar.tsx";
 import { emptyComposer } from "./state.ts";
 import { Timeline } from "./Timeline.tsx";
 import type { BranchDiag, ClusterStatus, MainTab, SessionInfo, SseStatus, ThemePref } from "./types.ts";
@@ -210,9 +212,11 @@ function TopBar({
   sidebarCollapsed,
   activeTab,
   itemCount,
+  sessionActions,
   hasHiddenError,
   onReopenError,
   onSelectTab,
+  onOpenSessionAction,
   onOpenSidebar,
   onPatchSession,
   onForkSession,
@@ -225,9 +229,11 @@ function TopBar({
   sidebarCollapsed: boolean;
   activeTab: MainTab;
   itemCount: number;
+  sessionActions?: SidebarExtMount[];
   hasHiddenError: boolean;
   onReopenError: () => void;
   onSelectTab: (tab: MainTab) => void;
+  onOpenSessionAction?: (mount: SidebarExtMount) => void;
   onOpenSidebar: () => void;
   onPatchSession: (
     sid: string,
@@ -510,6 +516,19 @@ function TopBar({
         </div>
 
         <div class="topbar-right">
+          {sessionActions &&
+            sessionActions.map((act) => (
+              <button
+                key={act.key}
+                type="button"
+                class="btn-ghost btn-xs"
+                title={act.label}
+                onClick={() => onOpenSessionAction?.(act)}
+              >
+                <Icon n="bolt" s={12} />
+                <span class="hide-mobile">{act.label}</span>
+              </button>
+            ))}
           <button
             type="button"
             class="btn-icon"
@@ -569,6 +588,8 @@ function App() {
   const t = getTranslator(locale);
 
   const [activeTab, setActiveTab] = useState<MainTab>("chat");
+  const [activeExtMount, setActiveExtMount] = useState<SidebarExtMount | null>(null);
+  const [actionModalMount, setActionModalMount] = useState<SidebarExtMount | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [sidebarWidth, setSidebarWidth] = useState<number>(readSidebarWidth);
@@ -719,6 +740,47 @@ function App() {
   }, [store.authed, settingsState.open, toggleSidebarCollapse, handleCreateSession]);
 
   const items = store.itemsState.sid === store.activeId ? store.itemsState.list : EMPTY_ITEMS;
+  const resolvedTheme = resolveTheme(themePref);
+
+  const trustedExtensions = useMemo(
+    () =>
+      SAFE_MODE
+        ? []
+        : store.extensions.filter(
+            (e) =>
+              e.enabled_default &&
+              (e.trust_status === "builtin" ||
+                e.trust_status === "trusted_gov" ||
+                e.trust_status === "trusted_local") &&
+              e.effective_permissions.includes("ui.panel")
+          ),
+    [store.extensions]
+  );
+
+  const sidebarExtMounts = useMemo<SidebarExtMount[]>(() => {
+    const out: SidebarExtMount[] = [];
+    for (const ext of trustedExtensions) {
+      for (const m of ext.ui_mounts || []) {
+        if (m.slot === "sidebar") {
+          out.push({ key: `${ext.id}:${m.path}`, extId: ext.id, label: m.label || ext.name, path: m.path });
+        }
+      }
+    }
+    return out;
+  }, [trustedExtensions]);
+
+  const sessionActionMounts = useMemo<SidebarExtMount[]>(() => {
+    const out: SidebarExtMount[] = [];
+    for (const ext of trustedExtensions) {
+      for (const m of ext.ui_mounts || []) {
+        if (m.slot === "session_action") {
+          out.push({ key: `${ext.id}:${m.path}`, extId: ext.id, label: m.label || ext.name, path: m.path });
+        }
+      }
+    }
+    return out;
+  }, [trustedExtensions]);
+
   const activeSession = useMemo(
     () => store.sessions.find((s) => s.id === store.activeId) || null,
     [store.sessions, store.activeId]
@@ -834,6 +896,22 @@ function App() {
         />
       ) : (
         <div class="app-frame">
+          {SAFE_MODE && (
+            <div class="safe-mode-bar" role="status">
+              <div class="row gap-1 truncate">
+                <Icon n="alert" s={14} />
+                <span class="truncate">{t("Safe mode active — extension UI panels are disabled.")}</span>
+              </div>
+              <div class="row gap-1">
+                <button type="button" class="btn-ghost btn-xs" onClick={() => openSettings("extensions")}>
+                  {t("Manage extensions")}
+                </button>
+                <a class="btn-ghost btn-xs" href={safeModeUrl(false)}>
+                  {t("Exit safe mode")}
+                </a>
+              </div>
+            </div>
+          )}
           {PROXIED_NODE_ID && (
             <div class={`remote-view-bar${remoteViewIssue ? " is-warn" : ""}`} role="status">
               <div class="remote-view-bar-main truncate">
@@ -867,6 +945,8 @@ function App() {
           <Sidebar
             sessions={store.sessions}
             profiles={store.profiles}
+            extMounts={sidebarExtMounts}
+            activeExtKey={activeExtMount?.key ?? null}
             activeId={store.activeId}
             open={sidebarOpen}
             collapsed={sidebarCollapsed}
@@ -879,8 +959,15 @@ function App() {
             nodeNameById={nodeNameById}
             themePref={themePref}
             searchInputRef={searchInputRef}
-            onSelect={selectSession}
-            onCreate={handleCreateSession}
+            onSelect={(id) => {
+              setActiveExtMount(null);
+              selectSession(id);
+            }}
+            onSelectExt={(m) => setActiveExtMount(m)}
+            onCreate={(pid) => {
+              setActiveExtMount(null);
+              void handleCreateSession(pid);
+            }}
             onDelete={deleteSession}
             onCycleTheme={cycleTheme}
             onOpenSettingsTab={(tab) => openSettings(tab)}
@@ -891,7 +978,36 @@ function App() {
           />
 
           <main class="main">
-            {activeSession ? (
+            {activeExtMount && !SAFE_MODE ? (
+              <div class="ext-panel-shell">
+                <header class="ext-panel-head">
+                  <div class="row gap-1 truncate">
+                    <button
+                      type="button"
+                      class={`btn-icon ${sidebarCollapsed ? "" : "mobile-only"}`}
+                      onClick={openSidebar}
+                    >
+                      <Icon n="sidebar" s={16} />
+                    </button>
+                    <Icon n="bolt" s={14} />
+                    <strong>{activeExtMount.label}</strong>
+                    <span class="mono xs muted">{activeExtMount.extId}</span>
+                  </div>
+                  <button type="button" class="btn-ghost btn-xs" onClick={() => setActiveExtMount(null)}>
+                    {t("Back to session")}
+                  </button>
+                </header>
+                <ExtFrame
+                  key={activeExtMount.key}
+                  extId={activeExtMount.extId}
+                  path={activeExtMount.path}
+                  sessionId={store.activeId}
+                  theme={resolvedTheme}
+                  title={activeExtMount.label}
+                  onToast={showToast}
+                />
+              </div>
+            ) : activeSession ? (
               <>
                 <TopBar
                   session={activeSession}
@@ -905,9 +1021,11 @@ function App() {
                   sidebarCollapsed={sidebarCollapsed}
                   activeTab={activeTab}
                   itemCount={items.length}
+                  sessionActions={sessionActionMounts}
                   hasHiddenError={Boolean(sessionErrKey && !sessionErrVisible && !store.bannerErr)}
                   onReopenError={() => setDismissedErrKey("")}
                   onSelectTab={setActiveTab}
+                  onOpenSessionAction={(m) => setActionModalMount(m)}
                   onOpenSidebar={openSidebar}
                   onPatchSession={patchSession}
                   onForkSession={(sid, opts) => void forkSession(sid, opts)}
@@ -1127,7 +1245,9 @@ function App() {
             open={settingsState.open}
             providers={store.providers}
             models={store.models}
+            extensions={store.extensions}
             sessions={store.sessions}
+            clusterStatus={store.clusterStatus}
             hostClusterStatus={store.hostClusterStatus}
             nodeNameById={nodeNameById}
             mcpRefreshNonce={store.mcpRefreshNonce}
@@ -1153,6 +1273,35 @@ function App() {
             updateCheck={store.updateCheck}
             onClose={() => setChangelogOpen(false)}
           />
+          <ModalDialog
+            open={Boolean(actionModalMount) && !SAFE_MODE}
+            onClose={() => setActionModalMount(null)}
+            ariaLabel={actionModalMount?.label || t("Extension panel")}
+            className="modal modal-compact ext-action-modal"
+          >
+            <div class="modal-head">
+              <div class="row gap-1">
+                <Icon n="bolt" s={14} />
+                <span class="modal-title">{actionModalMount?.label || t("Extension panel")}</span>
+              </div>
+              <button type="button" class="btn-icon btn-xs" onClick={() => setActionModalMount(null)}>
+                <Icon n="x" s={14} />
+              </button>
+            </div>
+            <div class="modal-body" style="padding:0;height:360px;display:flex;flex-direction:column">
+              {actionModalMount && (
+                <ExtFrame
+                  key={`${actionModalMount.key}:${store.activeId || ""}`}
+                  extId={actionModalMount.extId}
+                  path={actionModalMount.path}
+                  sessionId={store.activeId}
+                  theme={resolvedTheme}
+                  title={actionModalMount.label}
+                  onToast={showToast}
+                />
+              )}
+            </div>
+          </ModalDialog>
           <ModalDialog
             open={store.restartState !== "idle"}
             onClose={() => {

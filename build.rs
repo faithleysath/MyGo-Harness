@@ -116,6 +116,8 @@ fn ensure_webui() {
         Path::new("src/webui/index.html"),
         Path::new("src/webui/app.js.gz"),
         Path::new("src/webui/app.css.gz"),
+        Path::new("src/webui/ext-sdk-preact.mjs.gz"),
+        Path::new("src/webui/ext-sdk-sdk.mjs.gz"),
     ];
     let all_present = outputs.iter().all(|p| p.is_file());
     if env::var("MYGO_WEBUI_PREBUILT").as_deref() == Ok("1") {

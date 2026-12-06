@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Graceful Migration</title>
+  <style>
+    :root { --bg:#ffffff; --card:#f5f6f8; --ink:#16181d; --muted:#646c78; --bd:rgba(15,23,42,.12); --acc:#4d6bfe; }
+    [data-theme="dark"] { --bg:#171b23; --card:#1f2430; --ink:#eceef2; --muted:#939ba8; --bd:rgba(255,255,255,.12); --acc:#6b8aff; }
+    * { box-sizing:border-box; }
+    body { margin:0; padding:16px; background:var(--bg); color:var(--ink); font:13.5px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+    .stack { display:flex; flex-direction:column; gap:12px; }
+    label { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--muted); }
+    select, textarea { padding:8px 10px; border-radius:8px; border:1px solid var(--bd); background:var(--card); color:var(--ink); font:inherit; }
+    button { padding:8px 14px; border-radius:8px; border:none; background:var(--acc); color:#fff; font:inherit; font-weight:600; cursor:pointer; }
+    button:disabled { opacity:.5; cursor:default; }
+    .meta { font-size:12px; color:var(--muted); }
+    .msg { padding:8px 10px; border-radius:8px; background:var(--card); border:1px solid var(--bd); font-size:12.5px; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module">
+    import { render, useEffect, useState, html } from "mygo/preact";
+    import { createMyGoExtSdk } from "mygo/sdk";
+
+    const sdk = createMyGoExtSdk();
+
+    function App() {
+      const [sessionId, setSessionId] = useState(sdk.sessionId);
+      const [nodes, setNodes] = useState([]);
+      const [selfNode, setSelfNode] = useState(null);
+      const [target, setTarget] = useState("");
+      const [reason, setReason] = useState("Handing off active work before going offline.");
+      const [busy, setBusy] = useState(false);
+      const [status, setStatus] = useState("");
+
+      useEffect(() => sdk.subscribeSession(setSessionId), []);
+      useEffect(() => sdk.subscribeTheme(() => {}), []);
+
+      useEffect(() => {
+        sdk.api("/nodes").then((data) => {
+          setSelfNode(data.self);
+          const list = [data.self, ...(data.peers || [])];
+          setNodes(list);
+          const firstRemote = (data.peers || []).find((p) => p.online) || data.self;
+          if (firstRemote) setTarget(firstRemote.name || firstRemote.node_id);
+        }).catch((e) => setStatus("Error: " + e.message));
+      }, []);
+
+      const submit = async () => {
+        if (!sessionId || !target) return;
+        setBusy(true);
+        setStatus("");
+        try {
+          const res = await sdk.api("/start", {
+            method: "POST",
+            body: { session_id: sessionId, target_node: target, reason },
+          });
+          setStatus(`Migration ${res.migration_id} triggered -> ${res.target_node}`);
+          sdk.notify(`Migration started -> ${res.target_node}`, "ok");
+        } catch (e) {
+          setStatus("Error: " + e.message);
+          sdk.notify(e.message, "danger");
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      return html`
+        <div class="stack">
+          <div class="meta">
+            Current host: <strong>${selfNode ? selfNode.name : "…"}</strong> · Session: <code>${sessionId || "none"}</code>
+          </div>
+          <label>
+            Target Execution Node
+            <select value=${target} onChange=${(e) => setTarget(e.currentTarget.value)}>
+              ${nodes.map((n) => html`
+                <option key=${n.node_id} value=${n.name || n.node_id}>
+                  ${n.name} (${n.os}/${n.arch}${n.is_self ? ", local" : n.online ? ", online" : ", offline"})
+                </option>
+              `)}
+            </select>
+          </label>
+          <label>
+            Handoff Note / Reason
+            <textarea rows="3" value=${reason} onInput=${(e) => setReason(e.currentTarget.value)}></textarea>
+          </label>
+          <button type="button" disabled=${busy || !sessionId || !target} onClick=${submit}>
+            ${busy ? "Starting…" : "Start Graceful Migration"}
+          </button>
+          ${status ? html`<div class="msg">${status}</div>` : null}
+        </div>
+      `;
+    }
+
+    render(html`<${App} />`, document.getElementById("root"));
+  </script>
+</body>
+</html>

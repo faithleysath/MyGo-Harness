@@ -35,6 +35,27 @@ const jsRaw = Buffer.from(await result.outputs[0].arrayBuffer());
 const jsGz = deterministicGzip(jsRaw);
 writeFileSync(resolve(outDir, "app.js.gz"), jsGz);
 
+// Build zero-build offline extension SDK modules (Preact 11 + hooks + html tag, and MyGo Ext SDK)
+async function buildSdkModule(entryRel, outFile) {
+  const res = await Bun.build({
+    entrypoints: [resolve(here, entryRel)],
+    minify: true,
+    target: "browser",
+    format: "esm",
+  });
+  if (!res.success) {
+    for (const log of res.logs) console.error(log);
+    process.exit(1);
+  }
+  const raw = Buffer.from(await res.outputs[0].arrayBuffer());
+  const gz = deterministicGzip(raw);
+  writeFileSync(resolve(outDir, outFile), gz);
+  return { raw: raw.length, gz: gz.length };
+}
+
+const preactSdk = await buildSdkModule("src/ext-sdk/preact-entry.ts", "ext-sdk-preact.mjs.gz");
+const hostSdk = await buildSdkModule("src/ext-sdk/sdk-entry.ts", "ext-sdk-sdk.mjs.gz");
+
 function minifyCss(css) {
   let out = "";
   let i = 0;
@@ -109,5 +130,5 @@ const html = readFileSync(resolve(here, "src/index.html"), "utf8")
 writeFileSync(resolve(outDir, "index.html"), html, "utf8");
 
 console.log(
-  `Built webui -> index.html: ${html.length} B, app.js: ${jsRaw.length} B (${jsGz.length} B gz), app.css: ${cssRaw.length} B (${cssGz.length} B gz), total embedded: ${html.length + jsGz.length + cssGz.length} B`
+  `Built webui -> index.html: ${html.length} B, app.js: ${jsRaw.length} B (${jsGz.length} B gz), app.css: ${cssRaw.length} B (${cssGz.length} B gz), ext-sdk: ${preactSdk.gz + hostSdk.gz} B gz, total embedded: ${html.length + jsGz.length + cssGz.length + preactSdk.gz + hostSdk.gz} B`
 );

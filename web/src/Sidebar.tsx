@@ -15,9 +15,18 @@ export function clampSidebarWidth(w: number): number {
   return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, Math.round(w)));
 }
 
+export interface SidebarExtMount {
+  key: string;
+  extId: string;
+  label: string;
+  path: string;
+}
+
 export interface SidebarProps {
   sessions: SessionInfo[];
   profiles: ProfileInfo[];
+  extMounts?: SidebarExtMount[];
+  activeExtKey?: string | null;
   activeId: string | null;
   open: boolean;
   collapsed: boolean;
@@ -31,6 +40,7 @@ export interface SidebarProps {
   themePref: ThemePref;
   searchInputRef: RefObject<HTMLInputElement | null>;
   onSelect: (id: string) => void;
+  onSelectExt?: (mount: SidebarExtMount) => void;
   onCreate: (profileId?: string) => void;
   onDelete: (id: string) => void;
   onCycleTheme: () => void;
@@ -44,6 +54,8 @@ export interface SidebarProps {
 export function Sidebar({
   sessions,
   profiles,
+  extMounts,
+  activeExtKey,
   activeId,
   open,
   collapsed,
@@ -57,6 +69,7 @@ export function Sidebar({
   themePref,
   searchInputRef,
   onSelect,
+  onSelectExt,
   onCreate,
   onDelete,
   onCycleTheme,
@@ -571,6 +584,28 @@ export function Sidebar({
               );
             })}
           </div>
+
+          {extMounts && extMounts.length > 0 && (
+            <div class="sidebar-ext-list">
+              <div class="sessions-head">
+                <span class="sessions-label">{t("Extensions")}</span>
+              </div>
+              {extMounts.map((m) => (
+                <button
+                  key={m.key}
+                  type="button"
+                  class={`sidebar-ext-btn ${activeExtKey === m.key ? "active" : ""}`}
+                  onClick={() => {
+                    onSelectExt?.(m);
+                    onClose();
+                  }}
+                >
+                  <Icon n="bolt" s={13} />
+                  <span class="truncate">{m.label}</span>
+                </button>
+              ))}
+            </div>
+          )}
 
           {hasUpdate && updateCheck?.latest && (
             <button

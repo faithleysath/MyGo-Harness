@@ -320,9 +320,30 @@ export function CanvasView({
 
   const cards = graph?.cards ?? [];
   const edges = graph?.edges ?? [];
+  const triggers = graph?.triggers ?? [];
 
   const cardById = useMemo(() => new Map(cards.map((c) => [c.card_id, c])), [cards]);
   const cardByHeadNode = useMemo(() => new Map(cards.map((c) => [c.head_node_id, c])), [cards]);
+
+  // Compute deterministic positions for Canvas v2 external event / cron / service Trigger nodes
+  const triggerLayouts = useMemo(() => {
+    const out: Array<{ trigger: NonNullable<SessionGraphView["triggers"]>[number]; x: number; y: number }> = [];
+    if (triggers.length === 0) return out;
+    let minX = 0;
+    for (const c of cards) {
+      const x = localPos[c.card_id]?.x ?? c.layout.x;
+      if (x < minX) minX = x;
+    }
+    const baseX = Math.round(minX - 280);
+    triggers.forEach((tr, i) => {
+      const firstTarget = tr.target_card_ids.map((id) => cardById.get(id)).find(Boolean);
+      const y = firstTarget
+        ? Math.round((localPos[firstTarget.card_id]?.y ?? firstTarget.layout.y) + i * 24)
+        : i * 110;
+      out.push({ trigger: tr, x: baseX, y });
+    });
+    return out;
+  }, [triggers, cards, cardById, localPos]);
 
   const activeOrderMap = useMemo(() => {
     const m = new Map<string, number>();
@@ -960,7 +981,41 @@ export function CanvasView({
                 class="canvas-edge canvas-edge-preview"
               />
             )}
+            {/* Canvas v2: Dashed trigger edges from external event / cron / service sources to target turn cards */}
+            {triggerLayouts.map(({ trigger, x, y }) =>
+              trigger.target_card_ids.map((tid) => {
+                const target = cardById.get(tid);
+                if (!target) return null;
+                const tp = getPos(target);
+                const x1 = x + 210;
+                const y1 = y + 36;
+                const x2 = tp.x;
+                const y2 = tp.y + 42;
+                const cx = (x1 + x2) / 2;
+                const d = `M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}`;
+                return <path key={`${trigger.id}->${tid}`} d={d} class="canvas-edge edge-trigger" />;
+              })
+            )}
           </svg>
+
+          {/* Canvas v2: External event source / Cron / Service trigger nodes */}
+          {triggerLayouts.map(({ trigger, x, y }) => (
+            <div
+              key={trigger.id}
+              class={`canvas-trigger-card ${trigger.active ? "is-live" : ""}`}
+              style={`transform:translate3d(${x}px,${y}px,0)`}
+            >
+              <div class="row gap-1">
+                <span class={`status-dot ${trigger.active ? "dot-online" : "dot-idle"}`} />
+                <span class="canvas-kind-tag tag-trigger">{t("Trigger")}</span>
+                <span class="mono xs muted">{trigger.kind}</span>
+              </div>
+              <div class="canvas-card-title truncate" title={trigger.label}>{trigger.label}</div>
+              {trigger.event_count > 0 && (
+                <div class="mono xs muted">{trigger.event_count} {t("events")}</div>
+              )}
+            </div>
+          ))}
 
           {/* Layer 2: Virtually-culled HTML cards */}
           {visibleCards.map((card) => {
@@ -1089,6 +1144,16 @@ export function CanvasView({
                       <>
                         {card.char_len != null && <span>{card.char_len} {t("chars")}</span>}
                         {card.attachment_count > 0 && <span>{card.attachment_count} {t("media")}</span>}
+                      </>
+                    )}
+                    {card.kind === "checkpoint" && (
+                      <>
+                        {typeof card.payload?.tokens_before === "number" && (
+                          <span>~{card.payload.tokens_before} tok</span>
+                        )}
+                        {typeof card.payload?.ext_id === "string" && (
+                          <span>{card.payload.ext_id}</span>
+                        )}
                       </>
                     )}
                   </div>
@@ -1576,9 +1641,22 @@ export function CanvasView({
       >
         <div class="modal-head">
           <span class="modal-title">{checkpointCard?.title || t("Checkpoint")}</span>
-          <button type="button" class="btn-icon btn-xs" onClick={() => setCheckpointCard(null)}>
-            <Icon n="x" s={14} />
-          </button>
+          <div class="row gap-1">
+            <button
+              type="button"
+              class="btn-ghost btn-xs"
+              onClick={() => {
+                setCheckpointCard(null);
+                onOpenChat();
+              }}
+            >
+              <Icon n="chat" s={12} />
+              <span>{t("Recall in chat")}</span>
+            </button>
+            <button type="button" class="btn-icon btn-xs" onClick={() => setCheckpointCard(null)}>
+              <Icon n="x" s={14} />
+            </button>
+          </div>
         </div>
         <div class="modal-body">
           <pre class="code-box" style="white-space:pre-wrap;max-height:60vh;overflow:auto">

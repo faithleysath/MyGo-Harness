@@ -1,4 +1,6 @@
 pub mod builtin;
+pub mod drafts;
+pub mod fullstack;
 pub mod registry;
 pub mod runtime;
 pub mod service;
@@ -581,6 +583,8 @@ pub fn routes() -> Router<App> {
             "/extensions/{id}/services/{name}/stop",
             post(http_stop_service),
         )
+        .merge(drafts::routes())
+        .merge(fullstack::routes())
 }
 
 async fn http_list(State(app): State<App>) -> Result<Json<Vec<ExtensionSummary>>> {

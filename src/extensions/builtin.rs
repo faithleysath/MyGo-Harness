@@ -48,7 +48,23 @@ pub const BUILTIN_EXTENSIONS: &[BuiltinExtension] = &[
                 path: "hooks.js",
                 content: include_bytes!("../../extensions/graceful-migration/hooks.js"),
             },
+            BuiltinExtFile {
+                path: "routes.js",
+                content: include_bytes!("../../extensions/graceful-migration/routes.js"),
+            },
+            BuiltinExtFile {
+                path: "ui/index.html",
+                content: include_bytes!("../../extensions/graceful-migration/ui/index.html"),
+            },
         ],
+    },
+    BuiltinExtension {
+        id: "creator-mode",
+        manifest_json: include_str!("../../extensions/creator-mode/manifest.json"),
+        files: &[BuiltinExtFile {
+            path: "tools.js",
+            content: include_bytes!("../../extensions/creator-mode/tools.js"),
+        }],
     },
 ];
 

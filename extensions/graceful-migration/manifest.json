@@ -6,13 +6,25 @@
   "enabled_default": true,
   "entry": {
     "tools": "tools.js",
-    "hooks": "hooks.js"
+    "hooks": "hooks.js",
+    "routes": "routes.js",
+    "ui": "ui/index.html"
   },
   "permissions": [
     "codemode.module",
     "session.emit_event",
     "hooks.lifecycle",
+    "http.routes",
+    "ui.panel",
     "mygo.api"
+  ],
+  "ui_mounts": [
+    {
+      "slot": "session_action",
+      "label": "Migrate Node",
+      "path": "ui/index.html",
+      "icon": "globe"
+    }
   ],
   "config_schema": {}
 }

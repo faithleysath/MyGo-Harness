@@ -40,6 +40,7 @@ import type {
   ComposerDraft,
   DraftDeltaEvent,
   DraftStartedEvent,
+  ExtensionSummary,
   HistoryItem,
   LlmCallInfo,
   MediaKind,
@@ -68,6 +69,7 @@ export interface AppState {
   providers: ProviderInfo[];
   models: ModelInfo[];
   profiles: ProfileInfo[];
+  extensions: ExtensionSummary[];
   sessions: SessionInfo[];
   activeId: string | null;
   clusterStatus: ClusterStatus | null;
@@ -107,6 +109,7 @@ function initialState(): AppState {
     providers: [],
     models: [],
     profiles: [],
+    extensions: [],
     sessions: [],
     activeId: null,
     clusterStatus: null,
@@ -408,12 +411,13 @@ export function notifyServiceRestarting(): void {
 }
 
 export async function loadCatalog(): Promise<void> {
-  const [providers, models, profiles] = await Promise.all([
+  const [providers, models, profiles, extensions] = await Promise.all([
     apiFetch<ProviderInfo[]>("/providers?include_archived=true"),
     apiFetch<ModelInfo[]>("/models?include_archived=true"),
     apiFetch<ProfileInfo[]>("/profiles").catch(() => [] as ProfileInfo[]),
+    apiFetch<ExtensionSummary[]>("/extensions").catch(() => [] as ExtensionSummary[]),
   ]);
-  patchState({ providers, models, profiles });
+  patchState({ providers, models, profiles, extensions });
 }
 
 export function syncGlobal(): void {
@@ -902,8 +906,22 @@ function startGlobal(): void {
         sync.onEvent(name, data as SessionStatusEvent);
       } else if (name === "session.deleted") {
         sync.onEvent(name, data as SessionDeletedEvent);
-      } else if (name === "catalog.updated" || name === "profile.created" || name === "profile.updated" || name === "profile.deleted") {
+      } else if (
+        name === "catalog.updated" ||
+        name === "profile.created" ||
+        name === "profile.updated" ||
+        name === "profile.deleted" ||
+        name === "extension.updated" ||
+        name === "extension.deleted"
+      ) {
         void loadCatalog().catch(() => {});
+      } else if (name === "extension.approval_requested") {
+        void loadCatalog().catch(() => {});
+        const extId =
+          data && typeof data === "object" && typeof (data as { ext_id?: unknown }).ext_id === "string"
+            ? (data as { ext_id: string }).ext_id
+            : "";
+        showToast(`${msg("Extension awaiting approval")}${extId ? `: ${extId}` : ""}`, "default");
       } else if (name === "cluster.updated") {
         void refreshClusterBadge();
       } else if (name === "mcp.updated") {
