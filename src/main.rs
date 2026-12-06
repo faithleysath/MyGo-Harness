@@ -229,6 +229,10 @@ fn daemon_help() {
         "--worker-mode",
         "Enforce a local worker ceiling (no synced data, no session execution, no outbound caps)",
     );
+    s.row(
+        "--allow-db-rollback",
+        "Accept a SQLite database whose WAL mark is behind the local sentinel file",
+    );
     #[cfg(unix)]
     {
         s.row(
@@ -252,6 +256,7 @@ struct DaemonOptions {
     cluster_bind: Option<SocketAddr>,
     cluster_public_addrs: Vec<SocketAddr>,
     cap_ceiling: cluster::gov::LocalCapCeiling,
+    allow_db_rollback: bool,
     #[cfg(unix)]
     unix_socket: Option<PathBuf>,
     #[cfg(unix)]
@@ -447,6 +452,7 @@ impl DaemonOptions {
         let mut cap_ceiling = cluster::gov::LocalCapCeiling::default();
         let mut cap_deny_seen = false;
         let mut worker_mode = false;
+        let mut allow_db_rollback = false;
         #[cfg(unix)]
         let mut unix_socket: Option<PathBuf> = None;
         #[cfg(unix)]
@@ -556,6 +562,15 @@ impl DaemonOptions {
                     worker_mode = true;
                     cap_ceiling.worker_mode = true;
                 }
+                "--allow-db-rollback" if inline.is_none() => {
+                    if allow_db_rollback {
+                        return Err(
+                            "the argument '--allow-db-rollback' cannot be used multiple times"
+                                .into(),
+                        );
+                    }
+                    allow_db_rollback = true;
+                }
                 #[cfg(unix)]
                 "--unix-socket" => {
                     if unix_socket.is_some() {
@@ -601,6 +616,7 @@ impl DaemonOptions {
             cluster_bind,
             cluster_public_addrs,
             cap_ceiling,
+            allow_db_rollback,
             #[cfg(unix)]
             unix_socket,
             #[cfg(unix)]
@@ -719,11 +735,73 @@ async fn bind_tcp(listen: Option<SocketAddr>) -> io::Result<tokio::net::TcpListe
     ))
 }
 
+struct StartedDaemon {
+    app: App,
+    _internal_router: Arc<axum::Router>,
+    _cap_server: Arc<cluster::cap::CapServer>,
+    _exec_server: Arc<cluster::exec::ExecServer>,
+    server: std::pin::Pin<Box<dyn Future<Output = io::Result<()>>>>,
+    signal: std::pin::Pin<Box<dyn Future<Output = io::Result<()>>>>,
+}
+
 async fn serve(
     options: DaemonOptions,
     parent: &mut Option<io::Stdout>,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     observability::mark_started();
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    let pending_update = update::begin_pending_update(Path::new("."))?;
+    let started = match start_daemon_components(options, parent).await {
+        Ok(parts) => {
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            if let Some(pending) = pending_update.as_ref() {
+                update::settle_pending_update(Path::new("."), pending);
+            }
+            parts
+        }
+        Err(err) => {
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            if let Some(pending) = pending_update.as_ref()
+                && pending.attempts >= update::MAX_PENDING_ATTEMPTS
+            {
+                let note = update::rollback_pending_update(Path::new("."), pending);
+                return Err(format!("{err} ({note})").into());
+            }
+            return Err(err);
+        }
+    };
+    let StartedDaemon {
+        app,
+        _internal_router,
+        _cap_server,
+        _exec_server,
+        server,
+        signal,
+    } = started;
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => return Ok(result?),
+        result = signal => result?,
+    }
+    let (workers, http) = tokio::join!(
+        app.shutdown(),
+        tokio::time::timeout(Duration::from_secs(6), server)
+    );
+    app.cluster.shutdown().await;
+    workers?;
+    if let Err(err) = app.db.flush_wal_mark().await {
+        tracing::warn!(%err, "final WAL sentinel mark failed on shutdown");
+    }
+    if let Ok(result) = http {
+        result?;
+    }
+    Ok(())
+}
+
+async fn start_daemon_components(
+    options: DaemonOptions,
+    parent: &mut Option<io::Stdout>,
+) -> std::result::Result<StartedDaemon, Box<dyn std::error::Error>> {
     let generated = options.token.is_none();
     let token = match options.token {
         Some(value) if !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic()) => value,
@@ -760,6 +838,7 @@ async fn serve(
         let presence = cluster::exec::PresenceState::new();
         let db = Db::open(
             Path::new("mygo.sqlite3"),
+            options.allow_db_rollback,
             streams.clone(),
             signal.clone(),
             presence.clone(),
@@ -828,6 +907,10 @@ async fn serve(
         app.discovery.clone(),
         app.stopping.clone(),
     ));
+    app.workers.spawn(store::keep_wal_mark(
+        app.db.clone(),
+        app.stopping.clone(),
+    ));
     let web = webui::routes();
     let docs = listen.ip().is_loopback().then(docs::routes);
     #[cfg(not(windows))]
@@ -870,36 +953,34 @@ async fn serve(
     }
     let tcp_server = axum::serve(listener, tcp_routes)
         .with_graceful_shutdown(app.stopping.clone().cancelled_owned());
-    let server = async {
+    #[cfg(unix)]
+    let unix_net = app.cluster.net.clone();
+    #[cfg(unix)]
+    let unix_stopping = app.stopping.clone();
+    let server: std::pin::Pin<Box<dyn Future<Output = io::Result<()>>>> = Box::pin(async move {
         #[cfg(unix)]
         if let Some((listener, _socket_file)) = unix {
             let unix_server = axum::serve(
                 listener,
                 routes
                     .merge(web)
-                    .merge(socket::runtime_route(listen, token, app.cluster.net.clone())),
+                    .merge(socket::runtime_route(listen, token, unix_net)),
             )
-            .with_graceful_shutdown(app.stopping.clone().cancelled_owned());
+            .with_graceful_shutdown(unix_stopping.cancelled_owned());
             return tokio::try_join!(tcp_server.into_future(), unix_server.into_future())
                 .map(|_| ());
         }
         tcp_server.await
-    };
-    tokio::pin!(server);
-    tokio::select! {
-        result = &mut server => return Ok(result?),
-        result = signal => result?,
-    }
-    let (workers, http) = tokio::join!(
-        app.shutdown(),
-        tokio::time::timeout(Duration::from_secs(6), server)
-    );
-    app.cluster.shutdown().await;
-    workers?;
-    if let Ok(result) = http {
-        result?;
-    }
-    Ok(())
+    });
+    let signal: std::pin::Pin<Box<dyn Future<Output = io::Result<()>>>> = Box::pin(signal);
+    Ok(StartedDaemon {
+        app,
+        _internal_router,
+        _cap_server,
+        _exec_server,
+        server,
+        signal,
+    })
 }
 
 fn shutdown_signal() -> io::Result<impl Future<Output = io::Result<()>>> {

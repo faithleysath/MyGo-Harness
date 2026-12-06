@@ -108,7 +108,7 @@ MyGo Harness 的数据同步建立在**半格律（Semilattice）CRDT** 上—�
 - **`postcard` 二进制帧头、零二次转义直传与统一 2 MiB 分块（`read_session_delta`）**：`mygo/cluster/1` 的 `RpcReq`/`RpcResp`（含 `GovSync`）全部采用紧凑二进制 `postcard` 编码（解码用 `take_from_bytes` 严拒尾部冗余字节）；正文不超过 **1,000,000 字节**时原始 UTF-8 字节紧贴拼入帧体免二次转义，超长正文（上限 32 MiB）与附件走 **2 MiB（`RPC_BODY_MAX`）** 并发分块 + `blob_open` 零整列拷贝直读 + BLAKE3 验哈希。
 - **定点去重与乱序对齐（`apply_session_delta`）**：明确唯一约束 `ON CONFLICT DO NOTHING`，批尾统一做幂等键等价类对账、剪枝叶节点维护与 `ensure_active_head_not_pruned`；遇分支切换或乱序补旧项立即推进 `view_rev`、拦停旧本地 Worker 并向在线 SSE 投递 `session.reset`。
 
-### 4. 全库 29 张表同步边界速查（[schema.sql](../schema.sql) `PRAGMA user_version = 3`）
+### 4. 全库 29 张表同步边界速查（[schema.sql](../schema.sql) `PRAGMA user_version = 4`）
 
 全库共 **29 张表**（外加 `model_catalog` 只读视图，无跨表外键与校验触发器），严格按安全与存储边界分为四档：
 

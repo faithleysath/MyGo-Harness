@@ -13,7 +13,7 @@
 主进程启动后，干活的核心其实只有两条线：
 
 - **网络与调度线**：Tokio 单线程异步运行时（`Builder::new_current_thread()`），接 HTTP、推 SSE、连大模型、做异步 I/O。
-- **独占记账线**：一条名叫 `sqlite` 的专用操作系统线程，手里攥着**全进程唯一一条 SQLite 连接**打开当前工作目录的 `mygo.sqlite3`（Unix 下文件权限 `0600`，预处理语句缓存容量设为 **64**，且热点分页查询统一用 `LIMIT (?+0)` 规避 SQLite 重绑定裸参数触发重复重编译）。外部所有读写都要排进一条容量 **64** 的 `mpsc` 通道（`Db`），由这一个人串行接单。开库时校验 `PRAGMA user_version = 3`（[schema.sql](../schema.sql) 直接内建全部覆盖/局部索引、`attachment_blobs` 内容去重表、`unattached_items` 派生表、后量子治理表 `gov_*`/`local_admin_vault`、持久化 `local_node.hlc_high_water` 高水位与 `sync_hot_sessions` 有界同步热集）。
+- **独占记账线**：一条名叫 `sqlite` 的专用操作系统线程，手里攥着**全进程唯一一条 SQLite 连接**打开当前工作目录的 `mygo.sqlite3`（Unix 下文件权限 `0600`，预处理语句缓存容量设为 **64**，且热点分页查询统一用 `LIMIT (?+0)` 规避 SQLite 重绑定裸参数触发重复重编译）。外部所有读写都要排进一条容量 **64** 的 `mpsc` 通道（`Db`），由这一个人串行接单。开库时校验 `PRAGMA user_version = 4`（[schema.sql](../schema.sql) 直接内建全部覆盖/局部索引、`attachment_blobs` 内容去重表、`unattached_items` 派生表、后量子治理表 `gov_*`/`local_admin_vault`、持久化 `local_node.hlc_high_water`/`wal_mark` 水位与 `sync_hot_sessions` 有界同步热集；遇旧版 `v3` 库会先热备再自动跑幂等迁移 [migrations/0004_wal_mark.sql](../migrations/0004_wal_mark.sql)）。
 
 连接参数故意开了 `PRAGMA journal_mode=WAL`，却又锁死 `PRAGMA locking_mode=EXCLUSIVE`——压根**不搞多读单写连接池**。好处非常实在：
 1. **消灭并发读写锁撕裂**：查改库和内存状态表（`active`、`tasks`、`mcp`、`wake_sequences`）同在一条线程上按序完成，绝不会出现“库里写完了但内存还没记上”的窗口；
@@ -57,6 +57,18 @@
 - **同会话两次点火绝不混批**：如果把同一个 `sid` 的两次 `/run` 塞进同一外层事务，第一笔还没 `publish` 进内存 `s.active`，第二笔进事务就会误以为还没人跑从而起出重复 Worker。因此同会话点火必须拆批；不同会话的点火仍正常拼车，进程进入优雅退出（`self.closing == true`）时则统一拒开并返 `503`。
 - **运行世代 `session_run_gen` 拦截旧 Worker**：每次开跑都会递增 `Store.session_run_gen` 并钉在内存 `Control` 上，Worker 的每笔落库都通过 `Db::write_for_run` 带上 `expected_run_gen`。记账员在 `commit_batch` 核对一致才放行，否则当场拒写返 **`409 Conflict`**。所有错误摘要同时经 `truncate_utf8(..., MAX_STORED_ERROR_SUMMARY_BYTES)` 安全截断在 **8192 字节**内，绝不劈断多字节 UTF-8 字符。
 - **分叉/删除重置世代 `session_reset_gen`**：仅在切换 `active_head` 或删除会话时递增，供后台 `codemode` 任务在 `task_superseded` 里核对。正常重开新回合不会递增它，避免误吞跨回合的后台完工信。
+
+---
+
+## 升级前热备与 WAL 静默回滚哨兵（[src/store/sentinel.rs](../src/store/sentinel.rs)）
+
+既然为了吞吐采用了 `WAL + synchronous=NORMAL`，就得替两类真实事故留好后手：**版本升级跑迁移万一出岔子**，以及**整机断电、磁盘快照还原或误拷贝旧文件把账本悄悄退回了老版本**。MyGo Harness 不引入任何第三方备份库，只靠两道轻量护栏把底兜住：
+
+1. **Schema 迁移前单文件热备（`VACUUM INTO`）**：每当 `Db::open` 发现已初始化库的 `PRAGMA user_version` 落后于当前版本（例如从 `v3` 升 `v4`），在真正开迁移事务之前，先在库同级的 `backups/` 目录（Unix 权限 `0700`）用 SQLite 原生 `VACUUM INTO` 生成一份自包含的一致性快照 `pre-migrate-v{from}-to-v{to}-{ts}.sqlite3`（权限 `0600`），并自动修剪仅保留最新 **3** 份。哪怕迁移半路断电或新版本不合预期，手里始终留着升级前一刻干干净净的单文件备份。
+2. **账本内水印 + 门外封条（`wal_mark` 与 `mygo.sqlite3.mark`）**：这就像每次锁保险柜时，既在里面的账本页角写一个递增序号（`local_node.wal_mark`），锁好门后再在柜门外贴一张写着相同编号和库身份（`db_epoch`）的封条（同目录 `0600` 原子替换的 `mygo.sqlite3.mark`）。
+   - **严格先 `COMMIT` 后贴封条**：只有 SQLite 事务真正提交成功，才把新序号原子写进 `.mark`；这样哪怕进程在两者之间突然崩掉，最多出现“库里比封条新”（正常推进），绝不会制造假告警。
+   - **空闲零写入，忙时低频推进**：除了开库初始化和优雅退出前必定各打一次标外，运行期由后台定时器每 **60 秒**查一次 `conn.total_changes()`——**库没写过就什么也不做**，真有改动才推进 `wal_mark` 并刷封条，对高频写入热路径和空闲待机都是零负担。
+   - **发现倒退立刻保现场并停机**：下次启动时，若 `db_epoch` 相同但库里 `wal_mark < sidecar.mark`（说明账本不知不觉回滚了），程序先把旁边的原始 `mygo.sqlite3-wal` 原样抢救一份到 `backups/rolledback-mark-{expected}.sqlite3-wal`（`0600`），然后**直接报错拒启**——绝不在残缺旧库上接着写新数据把现场彻底踩烂。你核对完现场后，要么还原更新的备份，要么显式带上 **`mygo daemon --allow-db-rollback`** 重启，确认接受当前库状态并将 `wal_mark` 直接跃升到旧封条之上；若检测出 `db_epoch` 完全不同（说明整库被人工替换成另一份库），则记一条警告并重新基线化封条。
 
 ---
 

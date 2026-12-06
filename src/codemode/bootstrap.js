@@ -277,8 +277,9 @@
             mcp: Object.freeze({
                 async servers() { return call('mcp.servers', { node }); },
                 async tools(server, opts) {
-                    const { query, cursor } = typeof opts === 'string' ? { query: opts } : expectOpts(opts, 'mcp.tools');
-                    return call('mcp.tools', { node, server, query, cursor });
+                    const { query, cursor, compact } = typeof opts === 'string' ? { query: opts } : expectOpts(opts, 'mcp.tools');
+                    if (compact !== undefined && typeof compact !== 'boolean') throw new TypeError('compact must be a boolean');
+                    return call('mcp.tools', { node, server, query, cursor, compact });
                 },
                 async call(server, tool, args = {}) { return mcpResult('mcp.call', { node, server, tool, args }); },
                 async resources(server, opts) {

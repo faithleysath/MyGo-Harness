@@ -104,7 +104,7 @@ MyGo Harness 死守一条**最小完备原语原则**：外层只递给模型 `c
 ### 5. 节点内网接口 `node.mygo.request` 与外部工具 `node.mcp.*`
 
 - **节点管理内网接口 `node.mygo.request`（`api.rs` + `io.rs`）**：同时接受 `(path, opts?)` 简写与 `{ path, method, headers, body, timeoutMs, stream }` 对象形式，直接在目标节点通过 `tower::ServiceExt::oneshot` 复用启动时由 `api::bind_routes` 预建并缓存的无环内部路由 `Arc<Router>`（包含 `/system/*` 在内的全量路由，与外部 API 及 `/openapi.json` 严格同源，且 `App` 仅持弱引用不断引用计数环、每次内网请求零路由重建开销；若目标是远端节点则先经 `mygo/cap/1` 送达该节点后再 `oneshot`）。它**不走目标节点外部 Bearer Token 鉴权**，只要求 `path` 是合法的站内相对路径（`/` 开头、非 `//`、无控制字符/空格）。与 `node.http.request` 共用 `prepareRequest`、`{ status, ok, headers, body, text(), json() }` 响应形态以及结构化 `error.code` 与路径 query 脱敏格式；调 SSE 接口时强制传 `stream: true`（否则抛 `EINVAL`）且流读取同样受 `timeoutMs`（`ETIMEDOUT`）约束。内部路由专门挂载了 **`GET /openapi.json`**——模型忘了某个管理接口的字段或路由时，在任意节点调一次 `node.mygo.request('/openapi.json')` 就能当场查完整契约。
-- **外部工具扩展 `node.mcp.*`（8 个接口）**：`node.mcp.servers()` 列出目标节点已启用的服务清单（`[{ id, name, description, shared }]`，含全集群共享与本机私有服务），`node.mcp.tools(server, queryOrOpts?)` 支持直接传查询字符串或 `{ query, cursor }`，配合 `call`、`resources`、`resourceTemplates`、`readResource`、`prompts`、`getPrompt` 覆盖 MCP 全量能力，详见 [第 6 篇](06-mcp-and-oauth.md)。
+- **外部工具扩展 `node.mcp.*`（8 个接口）**：`node.mcp.servers()` 列出目标节点已启用的服务清单（`[{ id, name, description, shared }]`，含全集群共享与本机私有服务），`node.mcp.tools(server, queryOrOpts?)` 支持直接传查询字符串或 `{ query, cursor, compact }`（默认返回 JSON Schema 与实测推导出的输出形状 `observedOutput`，传 `{ compact: true }` 则直接输出紧凑 TypeScript 类型签名），配合 `call`、`resources`、`resourceTemplates`、`readResource`、`prompts`、`getPrompt` 覆盖 MCP 全量能力，详见 [第 6 篇](06-mcp-and-oauth.md)。
 
 ### 6. 会话、任务与基础工具全局（`session` / `task` / `sleep` / `console`）
 

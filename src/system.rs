@@ -473,13 +473,36 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
                 },
             );
 
+            let prev_path = scope
+                .map(|_| update::prev_backup_path(&dest))
+                .transpose();
+            let prev_path = match prev_path {
+                Ok(p) => p,
+                Err(err) => {
+                    bg_app.system.set_status(
+                        &bg_app,
+                        UpdateJobStatus {
+                            phase: "error".into(),
+                            target_version: Some(version),
+                            message: None,
+                            error: Some(err.to_string()),
+                            updated_at: chrono::Utc::now().timestamp_millis(),
+                        },
+                    );
+                    return;
+                }
+            };
+            let dest_for_install = dest.clone();
+            let prev_for_install = prev_path.clone();
+            let installed_for_install = installed_ver.clone();
             let version_for_install = version.clone();
             let install_res = tokio::task::spawn_blocking(move || {
                 update::install_downloaded_binary(
-                    &dest,
-                    &installed_ver,
+                    &dest_for_install,
+                    &installed_for_install,
                     &version_for_install,
                     file,
+                    prev_for_install.as_deref(),
                 )
             })
             .await;
@@ -518,6 +541,33 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
             bg_app.system.clear_cache().await;
 
             if let Some(scope) = scope {
+                let data_dir = bg_app
+                    .db
+                    .db_path()
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                if let Some(prev) = prev_path.as_ref() {
+                    let pending = update::PendingUpdate {
+                        from_version: installed_ver.clone(),
+                        to_version: version.clone(),
+                        dest: dest.clone(),
+                        prev: prev.clone(),
+                        attempts: 0,
+                        created_at: chrono::Utc::now().timestamp_millis(),
+                    };
+                    let dir_for_write = data_dir.clone();
+                    if let Err(err) = tokio::task::spawn_blocking(move || {
+                        update::write_pending_update(&dir_for_write, &pending)
+                    })
+                    .await
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+                    .and_then(|r| r)
+                    {
+                        tracing::warn!(%err, "failed to record pending update marker");
+                    }
+                }
                 bg_app.system.set_status(
                     &bg_app,
                     UpdateJobStatus {
@@ -536,13 +586,31 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
                     .and_then(|r| r)
                 {
                     tracing::error!(%err, "failed to restart service after update");
+                    let rollback_note = if let Some(prev) = prev_path.clone() {
+                        let dest_rb = dest.clone();
+                        let dir_rb = data_dir.clone();
+                        let rb = tokio::task::spawn_blocking(move || {
+                            update::clear_pending_update(&dir_rb);
+                            update::restore_backup(&dest_rb, &prev)
+                        })
+                        .await;
+                        match rb {
+                            Ok(Ok(())) => format!("; rolled back to {installed_ver}"),
+                            Ok(Err(e)) => format!("; rollback failed: {e}"),
+                            Err(e) => format!("; rollback failed: {e}"),
+                        }
+                    } else {
+                        String::new()
+                    };
                     bg_app.system.set_status(
                         &bg_app,
                         UpdateJobStatus {
                             phase: "error".into(),
                             target_version: Some(version),
                             message: None,
-                            error: Some(format!("Update installed, but service restart failed: {err}")),
+                            error: Some(format!(
+                                "Update installed, but service restart failed: {err}{rollback_note}"
+                            )),
                             updated_at: chrono::Utc::now().timestamp_millis(),
                         },
                     );

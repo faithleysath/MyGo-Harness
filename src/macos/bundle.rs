@@ -197,14 +197,43 @@ fn ensure_cli_symlink(link: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn atomic_swap_bundle(staged: &Path, dest: &Path) -> io::Result<()> {
+fn atomic_swap_bundle(staged: &Path, dest: &Path, keep_prev: Option<&Path>) -> io::Result<()> {
     if dest.try_exists()? {
         renameat_with(CWD, staged, CWD, dest, RenameFlags::EXCHANGE)?;
-        // `staged` now points to the previous bundle directory; clean it up best-effort.
-        let _ = fs::remove_dir_all(staged);
+        // `staged` now points to the previous bundle directory.
+        if let Some(prev) = keep_prev {
+            let _ = fs::remove_dir_all(prev);
+            fs::rename(staged, prev)?;
+        } else {
+            let _ = fs::remove_dir_all(staged);
+        }
     } else {
         fs::rename(staged, dest)?;
     }
+    Ok(())
+}
+
+/// Atomically swap a previously saved `.app` bundle backup back into place.
+pub fn restore_bundle_backup(bundle: &Path, prev: &Path) -> io::Result<()> {
+    if !prev.try_exists()? {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("previous app bundle backup missing at {}", prev.display()),
+        ));
+    }
+    if bundle.try_exists()? {
+        renameat_with(CWD, prev, CWD, bundle, RenameFlags::EXCHANGE)?;
+        let _ = fs::remove_dir_all(prev);
+    } else {
+        fs::rename(prev, bundle)?;
+    }
+    let _ = Command::new("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
+        .arg("-f")
+        .arg(bundle)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     Ok(())
 }
 
@@ -214,6 +243,21 @@ pub fn install_bundle_from_binary(
     src_binary: &Path,
     version: &str,
     policy: BundleSignPolicy,
+) -> io::Result<BundleInstallOutcome> {
+    install_bundle_from_binary_with_options(scope, src_binary, version, policy, None, None)
+}
+
+pub type StagedVerifier<'a> = &'a dyn Fn(&Path) -> io::Result<()>;
+
+/// Variant for self-updates that verifies the signed staged executable before swap and optionally
+/// preserves the previous `.app` bundle at `keep_prev` for automatic rollback.
+pub fn install_bundle_from_binary_with_options(
+    scope: Scope,
+    src_binary: &Path,
+    version: &str,
+    policy: BundleSignPolicy,
+    keep_prev: Option<&Path>,
+    verify_staged: Option<StagedVerifier<'_>>,
 ) -> io::Result<BundleInstallOutcome> {
     let apps = apps_dir(scope)?;
     if !apps.try_exists()? {
@@ -321,11 +365,15 @@ pub fn install_bundle_from_binary(
         }
     }
 
+    if let Some(verify) = verify_staged {
+        verify(&staged_bin)?;
+    }
+
     // Move staged bundle alongside `dest` in `apps` so `renameat_with(EXCHANGE)` stays atomic.
     let sibling_stage = apps.join(format!(".MyGo-Harness.app.{}.tmp", std::process::id()));
     let _ = fs::remove_dir_all(&sibling_stage);
     fs::rename(&staged_app, &sibling_stage)?;
-    if let Err(err) = atomic_swap_bundle(&sibling_stage, &dest) {
+    if let Err(err) = atomic_swap_bundle(&sibling_stage, &dest, keep_prev) {
         let _ = fs::remove_dir_all(&sibling_stage);
         return Err(err);
     }

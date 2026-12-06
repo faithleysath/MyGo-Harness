@@ -1,3 +1,6 @@
+mod sentinel;
+pub use sentinel::keep_wal_mark;
+
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
@@ -291,6 +294,8 @@ pub struct PendingWake {
 
 pub struct Store {
     pub conn: Connection,
+    db_path: PathBuf,
+    last_marked_changes: u64,
     pub local_node_id: String,
     pub(crate) hot_sync_pulls: WeakMap<SessionId, ()>,
     pub(crate) pending_stream_sync: HashSet<SessionId>,
@@ -318,6 +323,7 @@ pub struct Store {
 impl Db {
     pub fn open(
         path: &Path,
+        allow_db_rollback: bool,
         streams: Hub,
         sync_tx: Arc<ClusterSignal>,
         presence: Arc<PresenceState>,
@@ -336,14 +342,25 @@ impl Db {
             .query_row("SELECT octet_length('')", [], |r| r.get::<_, i64>(0))
             .is_ok();
         conn.execute_batch("PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
-        let tx = conn.transaction()?;
-        let initialized: bool = tx.query_row(
+        let initialized: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*')",
             [],
             |r| r.get(0),
         )?;
-        let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if !initialized && version == 0 {
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let is_fresh = !initialized && version == 0;
+        let mark_floor = if is_fresh {
+            0
+        } else {
+            validate_schema_version(version)?;
+            let floor = sentinel::check_startup_rollback(&conn, path, version, allow_db_rollback)?;
+            if version < SCHEMA_VERSION {
+                sentinel::backup_before_migration(&conn, path, version, SCHEMA_VERSION)?;
+            }
+            floor
+        };
+        let tx = conn.transaction()?;
+        if is_fresh {
             tx.execute_batch(include_str!("../schema.sql"))?;
         } else {
             migrate_schema(&tx, version)?;
@@ -410,8 +427,14 @@ impl Db {
             )?;
             crate::codemode::ledger::recover(&mut db_tx)?;
         }
+        let (mark_epoch, startup_mark) = sentinel::advance_mark_in_tx(&tx, mark_floor)?;
         tx.commit()?;
+        if let Err(err) = sentinel::write_mark_file(path, &mark_epoch, startup_mark) {
+            tracing::warn!(%err, "failed to write WAL sentinel mark file");
+        }
+        let last_marked_changes = conn.total_changes();
         let db_path = Arc::new(path.to_path_buf());
+        let store_db_path = path.to_path_buf();
         let writer = Arc::new(WriterStats::default());
         let writer_ref = writer.clone();
         let (sender, mut receiver) = mpsc::channel::<Command>(64);
@@ -422,6 +445,8 @@ impl Db {
                 let _entered = runtime.enter();
                 let mut store = Store {
                     conn,
+                    db_path: store_db_path,
+                    last_marked_changes,
                     local_node_id,
                     hot_sync_pulls: WeakMap::default(),
                     pending_stream_sync: HashSet::new(),
@@ -488,6 +513,10 @@ impl Db {
             db_path,
             writer,
         })
+    }
+
+    pub async fn flush_wal_mark(&self) -> Result<()> {
+        self.call(|s| s.flush_wal_mark_if_dirty()).await
     }
 
     pub async fn call<T: Send + 'static>(
@@ -670,6 +699,21 @@ impl Enqueue {
 }
 
 impl Store {
+    pub(crate) fn flush_wal_mark_if_dirty(&mut self) -> Result<()> {
+        if self.conn.total_changes() == self.last_marked_changes {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        let (db_epoch, next_mark) = sentinel::advance_mark_in_tx(&tx, 0)?;
+        tx.commit()?;
+        if let Err(err) = sentinel::write_mark_file(&self.db_path, &db_epoch, next_mark) {
+            tracing::warn!(%err, "failed to update WAL sentinel mark file");
+            return Err(err.into());
+        }
+        self.last_marked_changes = self.conn.total_changes();
+        Ok(())
+    }
+
     pub fn tx(&mut self) -> DbTx<'_> {
         DbTx {
             conn: &self.conn,
@@ -1477,14 +1521,40 @@ pub fn publish_tools(
 }
 
 const BATCH_BYTES: usize = 64 * 1024;
-const SCHEMA_VERSION: i64 = 3;
+const MIN_SUPPORTED_SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
+const MIGRATION_0004_WAL_MARK: &str = include_str!("../migrations/0004_wal_mark.sql");
 
-fn migrate_schema(_conn: &Connection, version: i64) -> Result<()> {
-    if version != SCHEMA_VERSION {
+fn validate_schema_version(version: i64) -> Result<()> {
+    if version > SCHEMA_VERSION {
         return Err(Error::internal(format!(
-            "incompatible database schema version {version} (expected {SCHEMA_VERSION}); remove the old database to initialize the post-quantum cluster schema"
+            "database schema version {version} is newer than supported version {SCHEMA_VERSION}; upgrade mygo before starting"
         )));
     }
+    if version < MIN_SUPPORTED_SCHEMA_VERSION {
+        return Err(Error::internal(format!(
+            "incompatible database schema version {version} (expected {MIN_SUPPORTED_SCHEMA_VERSION}..={SCHEMA_VERSION}); remove the old database to initialize the post-quantum cluster schema"
+        )));
+    }
+    Ok(())
+}
+
+fn migrate_schema(conn: &Connection, mut version: i64) -> Result<()> {
+    validate_schema_version(version)?;
+    if version == 3 {
+        let has_wal_mark: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('local_node') WHERE name='wal_mark')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_wal_mark {
+            conn.execute_batch("PRAGMA user_version = 4;")?;
+        } else {
+            conn.execute_batch(MIGRATION_0004_WAL_MARK)?;
+        }
+        version = 4;
+    }
+    debug_assert_eq!(version, SCHEMA_VERSION);
     Ok(())
 }
 

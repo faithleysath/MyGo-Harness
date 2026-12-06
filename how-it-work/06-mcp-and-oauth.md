@@ -24,7 +24,7 @@ return result.structuredContent ?? result.content
 
 Exa 返回的第一条就是 SQLite 官方发布说明，模型据此答出 2025 年 5 月 29 日、`unistr()` 和 `unistr_quote()`。所有中间查询、筛选和容错全在车间里就地消化完，最后只挑干货交还给外层的 `codemode` 账本。
 
-看懂了表面用法，接下来从底往上把整套 MCP 引擎（`src/mcp/` 下的全部 14 个模块）拆开看透。
+看懂了表面用法，接下来从底往上把整套 MCP 引擎（`src/mcp/` 下的全部 15 个模块）拆开看透。
 
 ---
 
@@ -69,14 +69,16 @@ Exa 返回的第一条就是 SQLite 官方发布说明，模型据此答出 2025
 
 ## 全量能力、内容打包、错误脱敏与体检
 
-### 1. 八个节点 MCP 接口与翻页保护
+### 1. 八个节点 MCP 接口、翻页保护与实测输出形状（[src/mcp/shape.rs](../src/mcp/shape.rs)）
 
 节点句柄上的 `node.mcp` 对象不止能调工具，覆盖 MCP 三大原语的全部 8 个方法（[src/mcp/capabilities.rs](../src/mcp/capabilities.rs)）：
-- `node.mcp.servers()`（返回 `[{ id, name, description, shared }]`）、`node.mcp.tools(server, { query?, cursor? })`、`node.mcp.call(server, tool, args?)`
+- `node.mcp.servers()`（返回 `[{ id, name, description, shared }]`）、`node.mcp.tools(server, { query?, cursor?, compact? })`、`node.mcp.call(server, tool, args?)`
 - `node.mcp.resources(server, { cursor? })`、`node.mcp.resourceTemplates(server, { cursor? })`、`node.mcp.readResource(server, uri)`
 - `node.mcp.prompts(server, { cursor? })`、`node.mcp.getPrompt(server, name, args?)`（参数值要求全是字符串）
 
-其中 `node.mcp.tools` 在宿主层做了一次强防御：单次最多自动翻 **64 页**、单页超过 **4096 个**原始工具直接报错、用哈希集合记下看过的 `cursor`（最大 16 KiB）防止死循环、先按 `allowed_tools` 白名单再按 `query` 模糊过滤。
+其中 `node.mcp.tools` 在宿主层除了做翻页强防御（单次最多自动翻 **64 页**、单页超过 **4096 个**原始工具直接报错、用哈希集合记下看过的 `cursor` 最大 16 KiB 防死循环、先按 `allowed_tools` 白名单再按 `query` 模糊过滤），还针对**“模型看不见远端返回值结构、只能靠猜字段反复试错”**的痛点补了两层无侵入辅助：
+- **原样透传原生 `outputSchema` + 零敏感值实测形状学习（`ObservedCache`）**：很多 MCP 服务压根不提供 `outputSchema`，模型第一次调完拿回一坨 JSON 才能知道里头叫 `items` 还是 `results`。宿主在每次非报错的 `mcp.call` 成功后，顺手从 `structuredContent` 或单个 JSON 对象/数组 `text` 块里只抽**字段名与宽泛类型**（如 `{ id: string, count: number, tags?: string[] }`），绝不记录任何真实值，并在 `Connections` 内存里按 `(server_id, revision, blake3(description, canonical_input_schema))` 绑定缓存（一旦改配置或上游改了工具定义自动作废；严格有界：最大深度 **6**、数组最多采 **5** 项、对象上限 **40** 个字段、动态数据键自动折叠为 `Record<string, T>`、联合类型上限 **4**、单次最多扫 **1000** 个节点、单块文本上限 **256 KiB**、渲染上限 **4 KiB**、最多缓存 **64 个服务 × 128 个工具**）。后续查 `node.mcp.tools` 时会自动附带 `observedOutput: { source: "structuredContent" | "jsonText", type }`；
+- **可选紧凑 TypeScript 视图（`{ compact: true }`）**：默认调用完全保持原有 `{ name, description, inputSchema, outputSchema?, observedOutput? }` 形态不破兼容性；若脚本想省上下文，传入 `{ compact: true }` 后，宿主会把冗长的 `inputSchema` 以及优先级为 `outputSchema` > `observedOutput` 的返回结构折叠成单行 TypeScript 类型（`input`、`output`、`outputSource`），遇到复杂组合关键字（如 `allOf`/`oneOf`/`not`/`$ref`）则保守退回原始 JSON Schema 绝不误导模型。
 
 ### 2. 二进制打包与预算控制（`src/mcp/content.rs`）
 
@@ -91,11 +93,12 @@ Exa 返回的第一条就是 SQLite 官方发布说明，模型据此答出 2025
 外部 MCP 报错绝不瞎处理，分成三层看待：
 1. **工具业务失败（`isError: true`）**：通信正常完成，服务明确说这单业务失败，原因全在 `result.content` 里，交给脚本自己 `if (result.isError)` 决定怎么处理；
 2. **协议报错结构化脱敏**：绝不把远端 JSON-RPC 原始错误原封不动透传给模型——有些服务端会把请求头、Token 或带密钥的 URL 吐进错误详情里。宿主通过结构化清洗 `sanitize_message` 剥离控制字符、折叠空白，对 `Bearer`/`Basic`/`DPoP` 认证令牌、URL 中的用户名密码与查询参数以及 `key=value`/`key:value` 形式的敏感凭据统一替换为 `[redacted]`，再安全截断在 **256 字节**内；在守住凭据底线的同时保留足够的故障诊断线索（空串则回退按错误码映射的标准提示）；
-3. **写操作断线绝不自动重发**：整次操作包在服务配置的 `timeout_ms` 超时里（硬暂停也会立刻取消本地等待）。程序用了一个布尔标志 **`sent`**：只有当 `mcp.call` 确认跳过本地校验并把请求发出去那一刻才把 `sent` 置为 `true`。一旦在这之后遇上超时、断线或响应超限（包括跨节点调用时目标节点在 `mcp.call` 中途失联），MyGo 会明确报错 **`"; result unknown; request was not replayed"`**——比如远端可能已经把工单建好了、只是回信丢在半路，MyGo 绝不会擅自重放请求，提醒模型先去远端核对状态再决定。
+3. **写操作断线绝不自动重发**：整次操作包在服务配置的 `timeout_ms` 超时里（硬暂停也会立刻取消本地等待）。程序用了一个布尔标志 **`sent`**：只有当 `mcp.call` 确认跳过本地校验并把请求发出去那一刻才把 `sent` 置为 `true`。一旦在这之后遇上超时、断线或响应超限（包括跨节点调用时目标节点在 `mcp.call` 中途失联），MyGo 会明确报错 **`"; result unknown; request was not replayed"`**——比如远端可能已经把工单建好了、只是回信丢在半路，MyGo 绝不会擅自重放请求，提醒模型先去远端核对状态再决定；
+4. **60 秒建连失败熔断器（`Connections` 退避表）**：要是某个 MCP 服务端挂了或配置写错了，模型脚本若傻傻连调十次，每次都得干等 `timeout_ms` 超时才报错。因此 `Connections` 里维护了一张最多 **128** 条的纯内存退避表：仅当**建连、握手或建连阶段超时**失败时，记录该 `server_id` 经 `sanitize_text(..., 256)` 脱敏后的错误摘要并挂上 **60 秒**冷却（普通业务报错 `isError: true` 和建连后报错**绝不**触发熔断，且本会话已经握着活跃健康连接时直接走现有连接不受熔断挡路）。冷却期内再发新连会毫秒级快速失败并提示剩余秒数；一旦连上、改配置/OAuth 调 `forget(id)` 或手动点体检就会立刻清退避，过期条目由 `reap_idle` 定期回收。
 
 ### 4. 一键诊断体检 `POST /mcp/servers/{id}/test`（`src/mcp/diagnostics.rs`）
 
-配置完服务（哪怕当前设了 `enabled: false` 还没启用），可以调体检接口试连通。它受全进程信号量 `mcp_probes` 限流（最多 **4 个**同时探测，满额返回 `429`），现开一条不进连接池的短连接，依次走完握手 -> `tools/list` -> `resources/list` + `resources/templates/list` -> `prompts/list`，把协商出的协议版本、每项列表条目数、是否还有下一页以及停在哪一步返回来，最后 `close(1s)` 干净收尾。
+配置完服务（哪怕当前设了 `enabled: false` 还没启用），可以调体检接口试连通。它受全进程信号量 `mcp_probes` 限流（最多 **4 个**同时探测，满额返回 `429`），发起前会**先清除该服务的 60 秒熔断冷却**（方便修完远端马上验活），再现开一条不进连接池的短连接依次走完握手 -> `tools/list` -> `resources/list` + `resources/templates/list` -> `prompts/list`；若握手本身依然失败，会顺手刷新一份新的脱敏熔断记录，最后 `close(1s)` 干净收尾。
 
 ---
 

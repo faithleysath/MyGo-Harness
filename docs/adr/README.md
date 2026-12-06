@@ -13,7 +13,7 @@
 | 编号 | 决策 | 状态 | 一句话取舍 |
 | :--- | :--- | :--- | :--- |
 | [0001](0001-single-thread-tokio-exclusive-sqlite.md) | 单线程 Tokio + 独占 SQLite 记账员 + 顺手拼车 | Accepted | 放弃多线程连接池，换来库与内存态单线原子一致、零锁撕裂与 ~10.5 MiB 常驻内存 |
-| [0002](0002-sqlite-wal-synchronous-normal.md) | SQLite 采用 `WAL + synchronous=NORMAL`（放弃 `fullfsync`） | Accepted | 放弃每步硬件 `F_FULLFSYNC`（4.032 ms → 0.017 ms），换写入热路径 3–4× 提速；进程崩不丢、断电不坏库 |
+| [0002](0002-sqlite-wal-synchronous-normal.md) | SQLite 采用 `WAL + synchronous=NORMAL`（放弃 `fullfsync`） | Accepted | 放弃每步硬件 `F_FULLFSYNC`（4.032 ms → 0.017 ms），换写入热路径 3–4× 提速；配 `wal_mark` 哨兵防静默回滚与迁移前 `VACUUM INTO` 热备 |
 | [0003](0003-append-only-items-context-dag-and-dual-status.md) | 只增流水账 + Git 式上下文 DAG + 推导式断点与双轨状态 | Accepted | 永不改删旧 `items`、不存可变游标/布尔列、运行态不上网，统一软硬暂停、`steer`、崩溃恢复与多端分叉 |
 | [0004](0004-semilattice-crdt-triggerless-schema-and-typeids.md) | 半格律 CRDT、无外键/无触发器 Schema 与带前缀 UUIDv7 TypeID | Accepted | 推翻线性哈希链并放弃跨表外键与校验触发器，换乱序到达无损收敛与无中心协调类型安全主键 |
 | [0005](0005-content-addressed-attachment-blobs.md) | 附件按 BLAKE3 哈希物理去重（`attachment_blobs` + `blob_open`） | Accepted | 留库内并刻意不加 `WITHOUT ROWID` 保流式 `blob_open`，兼得单文件原子性、零重复拷贝与峰值 RSS 降 45% |

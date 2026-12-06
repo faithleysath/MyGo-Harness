@@ -9,12 +9,16 @@ use config::{ReleaseSettings, release_sources};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use rusqlite::{Connection, OpenFlags};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+use serde::{Deserialize, Serialize};
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use std::{
     env,
     ffi::OsString,
-    fs, io,
+    fs,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::{Command, ExitCode},
+    process::{Command, ExitCode, Stdio},
+    time::{Duration, Instant},
 };
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -177,23 +181,93 @@ fn update_lock(dir: &Path) -> io::Result<fs::File> {
 }
 
 fn installed_version(path: &Path) -> io::Result<String> {
+    probe_version_with_timeout(path, Duration::from_secs(5))
+}
+
+fn probe_version_with_timeout(path: &Path, limit: Duration) -> io::Result<String> {
     let mut command = Command::new(path);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     }
-    let output = command.arg("--version").output()?;
-    if !output.status.success() {
-        return Err(io::Error::other(
-            "installed executable failed to report its version",
-        ));
+    let mut child = command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "executable {} timed out reporting --version",
+                    path.display()
+                ),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let mut stdout = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        let _ = out.take(1024).read_to_end(&mut stdout);
     }
-    std::str::from_utf8(&output.stdout)
+    let mut stderr = Vec::new();
+    if let Some(err) = child.stderr.take() {
+        let _ = err.take(1024).read_to_end(&mut stderr);
+    }
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&stderr).trim().to_owned();
+        let suffix = if detail.is_empty() {
+            format!(" ({status})")
+        } else {
+            format!(" ({status}: {detail})")
+        };
+        return Err(io::Error::other(format!(
+            "executable failed to report its version{suffix}"
+        )));
+    }
+    std::str::from_utf8(&stdout)
         .ok()
         .and_then(|s| s.trim().strip_prefix("mygo "))
         .map(str::to_owned)
-        .ok_or_else(|| io::Error::other("invalid installed version"))
+        .ok_or_else(|| io::Error::other("invalid executable version output"))
+}
+
+fn version_matches(reported: &str, expected: &str) -> bool {
+    let rep = reported.trim();
+    let exp = expected.trim();
+    if rep == exp {
+        return true;
+    }
+    if !exp.contains('+')
+        && let Some((base, _)) = rep.split_once('+')
+        && base == exp
+    {
+        return true;
+    }
+    false
+}
+
+fn verify_staged_binary(path: &Path, expected_version: &str) -> io::Result<()> {
+    let reported = probe_version_with_timeout(path, Duration::from_secs(5)).map_err(|err| {
+        io::Error::other(format!(
+            "new binary self-check failed before install: {err}"
+        ))
+    })?;
+    if !version_matches(&reported, expected_version) {
+        return Err(io::Error::other(format!(
+            "new binary self-check version mismatch: expected {expected_version}, got {reported}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -233,6 +307,7 @@ fn extract_dmg_binary(dmg: &Path, dir: &Path) -> io::Result<tempfile::NamedTempF
     let mut src = fs::File::open(mount.path().join("mygo"))?;
     let mut dst = tempfile::Builder::new()
         .prefix(".mygo-update-")
+        .suffix(".exe")
         .tempfile_in(dir)?;
     io::copy(&mut src, dst.as_file_mut())?;
     Ok(dst)
@@ -273,6 +348,7 @@ fn extract_tar_gz_binary(archive: &Path, dir: &Path) -> io::Result<tempfile::Nam
     let mut src = fs::File::open(&path)?;
     let mut dst = tempfile::Builder::new()
         .prefix(".mygo-update-")
+        .suffix(".exe")
         .tempfile_in(dir)?;
     io::copy(&mut src, dst.as_file_mut())?;
     Ok(dst)
@@ -330,6 +406,7 @@ fn extract_zip_binary(archive: &Path, dir: &Path) -> io::Result<tempfile::NamedT
     let mut src = fs::File::open(&path)?;
     let mut dst = tempfile::Builder::new()
         .prefix(".mygo-update-")
+        .suffix(".exe")
         .tempfile_in(dir)?;
     io::copy(&mut src, dst.as_file_mut())?;
     Ok(dst)
@@ -348,11 +425,239 @@ pub(crate) fn work_dir(dest: &Path) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("executable has no parent directory"))
 }
 
+const PENDING_UPDATE_FILE: &str = ".update-pending.json";
+const PENDING_UPDATE_TTL_MS: i64 = 10 * 60 * 1000;
+#[cfg(unix)]
+pub(crate) const MAX_PENDING_ATTEMPTS: u32 = 3;
+#[cfg(windows)]
+pub(crate) const MAX_PENDING_ATTEMPTS: u32 = 1;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PendingUpdate {
+    pub from_version: String,
+    pub to_version: String,
+    pub dest: PathBuf,
+    pub prev: PathBuf,
+    pub attempts: u32,
+    pub created_at: i64,
+}
+
+fn pending_update_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(PENDING_UPDATE_FILE)
+}
+
+pub(crate) fn prev_backup_path(dest: &Path) -> io::Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = crate::macos::bundle::app_bundle_from_executable(dest) {
+        let parent = bundle
+            .parent()
+            .ok_or_else(|| io::Error::other("app bundle has no parent directory"))?;
+        let name = bundle
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("MyGo Harness.app");
+        return Ok(parent.join(format!(".{name}.prev")));
+    }
+    let parent = dest
+        .parent()
+        .ok_or_else(|| io::Error::other("executable has no parent directory"))?;
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("mygo");
+    Ok(parent.join(format!(".{name}.prev")))
+}
+
+fn save_file_backup(dest: &Path, prev: &Path) -> io::Result<()> {
+    if !dest.try_exists()? {
+        return Ok(());
+    }
+    match fs::remove_file(prev) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    #[cfg(unix)]
+    if fs::hard_link(dest, prev).is_ok() {
+        return Ok(());
+    }
+    let dir = prev
+        .parent()
+        .ok_or_else(|| io::Error::other("backup path has no parent directory"))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".mygo-prev-")
+        .tempfile_in(dir)?;
+    let mut src = fs::File::open(dest)?;
+    io::copy(&mut src, tmp.as_file_mut())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o755))?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(prev).map_err(|e| e.error)?;
+    Ok(())
+}
+
+pub(crate) fn restore_backup(dest: &Path, prev: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = crate::macos::bundle::app_bundle_from_executable(dest) {
+        return crate::macos::bundle::restore_bundle_backup(&bundle, prev);
+    }
+    if !prev.try_exists()? {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("previous executable backup missing at {}", prev.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        fs::rename(prev, dest)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        crate::install::replace_binary(prev, dest)
+    }
+}
+
+pub(crate) fn cleanup_backup(prev: &Path) {
+    let Ok(meta) = fs::symlink_metadata(prev) else {
+        return;
+    };
+    if meta.is_dir() {
+        let _ = fs::remove_dir_all(prev);
+    } else {
+        let _ = fs::remove_file(prev);
+    }
+}
+
+pub(crate) fn write_pending_update(data_dir: &Path, pending: &PendingUpdate) -> io::Result<()> {
+    let path = pending_update_path(data_dir);
+    let payload = serde_json::to_vec(pending).map_err(io::Error::other)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".mygo-pending-")
+        .tempfile_in(data_dir)?;
+    tmp.as_file_mut().write_all(&payload)?;
+    tmp.as_file_mut().write_all(b"\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(&path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+pub(crate) fn clear_pending_update(data_dir: &Path) {
+    let _ = fs::remove_file(pending_update_path(data_dir));
+}
+
+pub(crate) fn begin_pending_update(data_dir: &Path) -> io::Result<Option<PendingUpdate>> {
+    let path = pending_update_path(data_dir);
+    let raw = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut pending: PendingUpdate = match serde_json::from_slice(&raw) {
+        Ok(p) => p,
+        Err(_) => {
+            let _ = fs::remove_file(&path);
+            return Ok(None);
+        }
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    if now.saturating_sub(pending.created_at) > PENDING_UPDATE_TTL_MS
+        || !version_matches(crate::VERSION, &pending.to_version)
+    {
+        let _ = fs::remove_file(&path);
+        if !version_matches(crate::VERSION, &pending.to_version) {
+            tracing::info!(
+                running = crate::VERSION,
+                pending_to = %pending.to_version,
+                "clearing stale pending update marker"
+            );
+        } else {
+            cleanup_backup(&pending.prev);
+        }
+        return Ok(None);
+    }
+    pending.attempts = pending.attempts.saturating_add(1);
+    if pending.attempts > MAX_PENDING_ATTEMPTS {
+        let msg = rollback_pending_update(data_dir, &pending);
+        return Err(io::Error::other(msg));
+    }
+    let _ = write_pending_update(data_dir, &pending);
+    Ok(Some(pending))
+}
+
+pub(crate) fn rollback_pending_update(data_dir: &Path, pending: &PendingUpdate) -> String {
+    clear_pending_update(data_dir);
+    match restore_backup(&pending.dest, &pending.prev) {
+        Ok(()) => {
+            tracing::error!(
+                from = %pending.from_version,
+                to = %pending.to_version,
+                dest = %pending.dest.display(),
+                "updated binary failed startup checks; automatically rolled back to previous version"
+            );
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let _ = Command::new(&pending.dest)
+                    .args(["service", "start"])
+                    .creation_flags(
+                        windows_sys::Win32::System::Threading::CREATE_NO_WINDOW
+                            | windows_sys::Win32::System::Threading::DETACHED_PROCESS
+                            | windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP,
+                    )
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
+            format!(
+                "updated version {} failed to start; rolled back to {}",
+                pending.to_version, pending.from_version
+            )
+        }
+        Err(err) => {
+            tracing::error!(
+                %err,
+                from = %pending.from_version,
+                to = %pending.to_version,
+                prev = %pending.prev.display(),
+                "updated binary failed startup checks and automatic rollback failed"
+            );
+            format!(
+                "updated version {} failed to start and rollback from {} failed: {err}",
+                pending.to_version,
+                pending.prev.display()
+            )
+        }
+    }
+}
+
+pub(crate) fn settle_pending_update(data_dir: &Path, pending: &PendingUpdate) {
+    clear_pending_update(data_dir);
+    cleanup_backup(&pending.prev);
+    tracing::info!(
+        from = %pending.from_version,
+        to = %pending.to_version,
+        "self-update verified ready; cleaned up previous backup"
+    );
+}
+
 fn install_extracted_binary(
     dest: &Path,
     dir: &Path,
     version: &str,
     file: tempfile::NamedTempFile,
+    keep_prev: Option<&Path>,
 ) -> io::Result<()> {
     let archive = file.into_temp_path();
     #[cfg(target_os = "macos")]
@@ -371,33 +676,46 @@ fn install_extracted_binary(
             } else {
                 Scope::User
             };
-            crate::macos::bundle::install_bundle_from_binary(
+            let verify = |staged_bin: &Path| verify_staged_binary(staged_bin, version);
+            crate::macos::bundle::install_bundle_from_binary_with_options(
                 scope,
                 extracted.path(),
                 version,
                 crate::macos::bundle::BundleSignPolicy::UpdatePreserve,
+                keep_prev,
+                Some(&verify),
             )?;
         } else {
+            verify_staged_binary(extracted.path(), version)?;
+            if let Some(prev) = keep_prev {
+                save_file_backup(dest, prev)?;
+            }
             extracted.persist(dest).map_err(|e| e.error)?;
         }
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = version;
         use std::os::unix::fs::PermissionsExt;
         let extracted = extract_tar_gz_binary(&archive, dir)?;
         extracted
             .as_file()
             .set_permissions(fs::Permissions::from_mode(0o755))?;
         extracted.as_file().sync_all()?;
+        verify_staged_binary(extracted.path(), version)?;
+        if let Some(prev) = keep_prev {
+            save_file_backup(dest, prev)?;
+        }
         extracted.persist(dest).map_err(|e| e.error)?;
     }
     #[cfg(windows)]
     {
-        let _ = version;
         let extracted = extract_zip_binary(&archive, dir)?;
         extracted.as_file().sync_all()?;
         let temp = extracted.into_temp_path();
+        verify_staged_binary(&temp, version)?;
+        if let Some(prev) = keep_prev {
+            save_file_backup(dest, prev)?;
+        }
         crate::install::replace_binary(&temp, dest)?;
         crate::launcher::notify_updated();
     }
@@ -480,6 +798,7 @@ pub(crate) fn install_downloaded_binary(
     expected_current: &str,
     new_version: &str,
     file: tempfile::NamedTempFile,
+    keep_prev: Option<&Path>,
 ) -> io::Result<()> {
     let dir = work_dir(dest)?;
     let _lock = update_lock(&dir)?;
@@ -488,7 +807,7 @@ pub(crate) fn install_downloaded_binary(
             "installed version changed during download; retry update",
         ));
     }
-    install_extracted_binary(dest, &dir, new_version, file)?;
+    install_extracted_binary(dest, &dir, new_version, file, keep_prev)?;
     Ok(())
 }
 
@@ -538,11 +857,16 @@ pub fn run(scope: Scope, channel: Option<String>, source: Option<String>) -> io:
         ));
     }
     let restart = service::is_installed(scope)? && service::is_running(scope)?;
-    install_extracted_binary(&dest, &dir, &version, file)?;
-    println!("{} mygo {current} to {version} at {}", crate::Style::stdout().good("updated"), dest.display());
+    let prev = restart.then(|| prev_backup_path(&dest)).transpose()?;
+    install_extracted_binary(&dest, &dir, &version, file, prev.as_deref())?;
+    println!(
+        "{} mygo {current} to {version} at {}",
+        crate::Style::stdout().good("updated"),
+        dest.display()
+    );
     if restart {
-        service::run(scope, service::Action::Restart)
-            .and_then(|code| {
+        let restart_and_wait = || {
+            service::run(scope, service::Action::Restart).and_then(|code| {
                 if code == ExitCode::SUCCESS {
                     #[cfg(unix)]
                     {
@@ -556,11 +880,39 @@ pub fn run(scope: Scope, channel: Option<String>, source: Option<String>) -> io:
                     Err(io::Error::other("restart failed"))
                 }
             })
-            .map_err(|e| {
-                io::Error::other(format!(
-                    "mygo {version} installed, service restart failed: {e}"
-                ))
-            })?;
+        };
+        if let Err(err) = restart_and_wait() {
+            if let Some(prev_path) = prev.as_deref() {
+                eprintln!(
+                    "{} mygo {version} failed to become ready ({err}); rolling back to {current}...",
+                    crate::Style::stderr().warning("warning:")
+                );
+                match restore_backup(&dest, prev_path) {
+                    Ok(()) => {
+                        if let Err(rb_err) = restart_and_wait() {
+                            return Err(io::Error::other(format!(
+                                "mygo {version} failed readiness ({err}); restored {current}, but restarting {current} failed: {rb_err}"
+                            )));
+                        }
+                        return Err(io::Error::other(format!(
+                            "mygo {version} failed readiness ({err}); automatically rolled back to {current}"
+                        )));
+                    }
+                    Err(rb_err) => {
+                        return Err(io::Error::other(format!(
+                            "mygo {version} failed readiness ({err}); rollback from {} also failed: {rb_err}",
+                            prev_path.display()
+                        )));
+                    }
+                }
+            }
+            return Err(io::Error::other(format!(
+                "mygo {version} installed, service restart failed: {err}"
+            )));
+        }
+        if let Some(prev_path) = prev.as_deref() {
+            cleanup_backup(prev_path);
+        }
         println!("{}", crate::Style::stdout().good("restarted service"));
     }
     Ok(true)

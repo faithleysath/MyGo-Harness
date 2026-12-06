@@ -18,7 +18,7 @@
 - 只有等子进程真正把 TCP 端口绑稳、把 Unix Socket 建好、拿着独占锁打开了 `mygo.sqlite3`、并起好了 `--js-threads` 条 JS 工人线程（默认 `min(逻辑核数, 4)`），才往管道吐出 `{ listen, socket, token }`；
 - 收到这行就绪回信后，父进程把 PID、监听地址和一次性随机生成的 **64 位十六进制 Bearer Token**（未传 `--token` 时由 `getrandom` 生成 32 字节随机数）打印到终端然后退出；
 - 而**子进程一写出管道，立刻把内存里的 `self.token` 抹成 `None`** 再往 `mygo.log` 写启动日志——并且整个系统**绝不把任何 Token 写进 `tracing` 日志**。哪怕是在 `--foreground` 模式下（没有父进程管道中转），也**只有当 `stderr` 连着交互式终端（`IsTerminal`）时**，才会直接往终端打一次 `TCP Bearer token: ...`；只要被重定向进日志文件或者跑在 `systemd`/`launchd` 托管服务里，随机 Token 就绝不会落入日志或磁盘（而若在启动参数里固定传了 `--token`，则永远不会自动输出）。
-- 万一端口全被占或同目录已经有另一个实例占死了数据库锁，子进程还没来得及还终端就会把错误顺着管道吐回来，父进程当场报错退出。
+- 万一端口全被占、同目录已经有另一个实例占死了数据库锁，或者 `Db::open` 触发了 WAL 回滚哨兵（库内 `wal_mark` 落后于 `mygo.sqlite3.mark`，详见 [第 2 篇](02-storage-and-concurrency.md)——确需接受当前库状态时须显式传 **`--allow-db-rollback`** 启动），子进程还没来得及还终端就会把错误顺着管道吐回来，父进程当场报错退出。
 
 ### 2. TCP 探测、Unix Socket 与集群网络选项（`src/main.rs`、`src/socket.rs`、`src/cluster/net.rs`）
 
@@ -71,9 +71,18 @@
   - 覆盖完整集群生命周期与主权治理：`status`、`self`（改名/备注/DDNS）、`identity`、`init`（以 4×6 网格一次性展示 24 词恢复短语）、`join [TOKEN|-]`、`leave`、`sync`、`ticket`、`grant`、`acl <NODE>`、`revoke <NODE>`、`admin list|prepare`，以及 `root grant-admin|revoke-admin|override`。目标支持按完整 ID、设备名/管理员备注或唯一 ID 前缀解析，时长支持 `10m`/`1h`/`24h`/`7d`/`30d`/`never`，全部子命令支持 `--json`。
   - **零新增依赖的密文安全与管道友好**：故意不提供明文 `--passphrase <VAL>` / `--mnemonic <VAL>` 参数以防泄露进 Shell 历史或 `ps`；交互式终端直接通过已有 `rustix::termios`（Unix）与 `SetConsoleMode`（Windows）+ RAII `EchoGuard` + `Zeroizing` 无回显读入，非 TTY 自动化提供 `--passphrase-stdin` / `--mnemonic-stdin`（并与 `stdin` 传票据做冲突拦截）；`identity`、`ticket`、`grant` 与 `admin prepare` 的 `stdout` 仅输出裸编码串（提示信息全部走 `stderr`），可直接配合 `ssh host "mygo cluster join -"` 管道串联。
 
-### 4. 自更新 `mygo update`（`src/update.rs`、`src/update/release.rs`）
+### 4. 自更新 `mygo update` 与自动回滚（`src/update.rs`、`src/update/release.rs`、`src/system.rs`）
 
-执行 `mygo update` 时，程序直接以只读方式打开本机 SQLite 读取 `release_channel`（`stable` / `prerelease`）与 `release_source`（无需经 HTTP 回环向运行中的 daemon 绕一圈，命令行 `--channel`/`--source` 与环境变量优先级更高），通过懒初始化复用的 HTTP 客户端拉取发布清单、校验 `BLAKE3SUMS` 哈希后原子替换并按需重启服务。
+执行 `mygo update`（或 WebUI 触发 `POST /system/update`）时，程序直接以只读方式打开本机 SQLite 读取 `release_channel`（`stable` / `prerelease`）与 `release_source`（无需经 HTTP 回环向运行中的 daemon 绕一圈，命令行 `--channel`/`--source` 与环境变量优先级更高），通过懒初始化复用的 HTTP 客户端拉取发布清单并校验 `BLAKE3SUMS` 哈希；为了杜绝“下了一个损坏或启动即崩的新包把在线服务一把带走”，替换链路串了三道保险：
+
+1. **换包前 5 秒 `--version` 自检**：解压出临时新二进制后、真正覆盖旧程序之前，先以 **5 秒超时**执行一次 `<staged> --version` 核实退出码为 `0` 且输出版本号匹配目标版本（macOS `.app` 壳模式下会在本机重签后的临时包内二进制上执行自检，通不过当场中止，旧包纹丝不动）。
+2. **保留隐藏同级 `.prev` 备份**：只要本次更新需要重启服务，换包时一律把刚才还在正常运行的旧版本原样留作同级隐藏备份——macOS 经 APFS `RENAME_SWAP` 直接把换下来的旧 `.app` 留为 `.MyGo Harness.app.prev`（保留原签名与 TCC 身份），Linux/裸 Unix 用硬链接或原子拷贝留为 `.<name>.prev`，Windows 拷贝留为 `.<name>.prev`。
+3. **CLI 与 WebUI 双轨启动验收 + 自动回滚**：
+   - **CLI `mygo update`**：换完包立刻重启托管服务并等待就绪探活（`wait_ready`）；一旦重启或探活失败，当场把 `.prev` 还原回去并拉回旧版本，然后返回附带“已自动回滚”说明的错误；探活成功才删除 `.prev`；
+   - **WebUI `POST /system/update`**：守护进程要在原地自我重启，不能等自己退出后再做收尾。因此触发 `trigger_self_restart` 前先在数据目录原子写一份 `0600` 的 **`.update-pending.json`**（记录目标版本、新旧路径、已尝试次数与 **10 分钟** TTL）；若同步拉起失败当场还原。新进程启动时先调用 `begin_pending_update` 递增 `attempts`：
+     - **Unix（`launchd` / `systemd` 自动拉起）**：连续 **3 次**启动没熬到就绪，第 3 次失败后自动把 `.prev` 还原回原位、删掉标记并带非零码退出，下一次服务管理器自动拉起的就是老版本；
+     - **Windows（无外部崩溃重拉守护）**：第 **1 次**启动失败即刻还原 `.prev`，清标记并脱附拉起 `mygo service start` 恢复老版本；
+     - 只要新版本顺利走到 `Ready::announce`，立即调用 `settle_pending_update` 删掉 `.update-pending.json` 与 `.prev`，完成安全落袋。
 
 ---
 

@@ -5,6 +5,7 @@ mod content;
 pub(crate) mod diagnostics;
 pub(crate) mod errors;
 pub(crate) mod oauth;
+mod shape;
 mod stdio;
 pub use config::routes;
 
@@ -56,6 +57,14 @@ fn json_size(value: &Value, limit: usize) -> Option<usize> {
 
 const MAX_CONNECTIONS: usize = 64;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const FAILURE_BACKOFF: Duration = Duration::from_secs(60);
+const MAX_TRACKED_FAILURES: usize = 128;
+
+struct ConnectFailure {
+    at: Instant,
+    revision: i64,
+    reason: String,
+}
 
 #[derive(Default)]
 struct Slot {
@@ -84,11 +93,90 @@ impl Slot {
 pub struct Connections {
     slots: HashMap<(SessionId, McpServerId), (Arc<Slot>, Instant)>,
     configs: std::collections::VecDeque<(McpServerId, Arc<config::Endpoint>, usize)>,
+    failures: HashMap<McpServerId, ConnectFailure>,
+    observed: shape::ObservedCache,
     oauth: oauth::Runtime,
 }
 impl Connections {
     fn oauth(&mut self) -> &mut oauth::Runtime {
         &mut self.oauth
+    }
+    pub(super) fn check_failure(
+        &mut self,
+        id: McpServerId,
+        revision: i64,
+        server_name: &str,
+    ) -> Result<()> {
+        let Some(entry) = self.failures.get(&id) else {
+            return Ok(());
+        };
+        if entry.revision != revision {
+            self.failures.remove(&id);
+            return Ok(());
+        }
+        let elapsed = entry.at.elapsed();
+        if elapsed >= FAILURE_BACKOFF {
+            self.failures.remove(&id);
+            return Ok(());
+        }
+        let age = elapsed.as_secs();
+        let wait = FAILURE_BACKOFF.saturating_sub(elapsed).as_secs().max(1);
+        Err(Error::internal(format!(
+            "MCP server '{server_name}' connection failed {age}s ago: {} (retry in {wait}s or run POST /mcp/servers/{id}/test to retry now)",
+            entry.reason
+        )))
+    }
+    pub(super) fn record_failure(&mut self, id: McpServerId, revision: i64, reason: &str) {
+        let clean = errors::sanitize_text(reason, 256);
+        let msg = if clean.is_empty() {
+            "connection failed".to_owned()
+        } else {
+            clean
+        };
+        if self.failures.len() >= MAX_TRACKED_FAILURES && !self.failures.contains_key(&id) {
+            self.failures
+                .retain(|_, f| f.at.elapsed() < FAILURE_BACKOFF);
+            if self.failures.len() >= MAX_TRACKED_FAILURES
+                && let Some(&oldest) = self
+                    .failures
+                    .iter()
+                    .min_by_key(|(_, f)| f.at)
+                    .map(|(k, _)| k)
+            {
+                self.failures.remove(&oldest);
+            }
+        }
+        self.failures.insert(
+            id,
+            ConnectFailure {
+                at: Instant::now(),
+                revision,
+                reason: msg,
+            },
+        );
+    }
+    pub(super) fn clear_failure(&mut self, id: McpServerId) {
+        self.failures.remove(&id);
+    }
+    fn record_observed_output(
+        &mut self,
+        server_id: McpServerId,
+        revision: i64,
+        tool_name: &str,
+        reply_value: &Value,
+    ) {
+        self.observed
+            .record_tool_result(server_id, revision, tool_name, reply_value);
+    }
+    fn lookup_observed_output(
+        &mut self,
+        server_id: McpServerId,
+        revision: i64,
+        tool_name: &str,
+        fingerprint: [u8; 32],
+    ) -> Option<(&'static str, String)> {
+        self.observed
+            .lookup_for_tool(server_id, revision, tool_name, fingerprint)
     }
     fn acquire(&mut self, sid: SessionId, id: McpServerId) -> Result<Arc<Slot>> {
         let key = (sid, id);
@@ -115,6 +203,8 @@ impl Connections {
     }
     fn forget(&mut self, id: McpServerId) {
         self.configs.retain(|(key, _, _)| *key != id);
+        self.failures.remove(&id);
+        self.observed.forget_server(id);
         self.slots.retain(|(_, server), (slot, _)| {
             if *server == id {
                 slot.retire();
@@ -271,6 +361,9 @@ pub async fn reap_idle(db: Db, stop: CancellationToken) {
                     }
                     last.elapsed() < IDLE_TIMEOUT && slot.available()
                 });
+                s.mcp
+                    .failures
+                    .retain(|_, f| f.at.elapsed() < FAILURE_BACKOFF);
                 Ok(())
             })
             .await
@@ -321,14 +414,29 @@ struct Discovery {
     #[serde(default)]
     query: String,
     cursor: Option<String>,
+    #[serde(default)]
+    compact: bool,
 }
+
+struct DiscoveredTool {
+    name: String,
+    description: Option<String>,
+    input_schema: serde_json::Map<String, Value>,
+    output_schema: Option<serde_json::Map<String, Value>>,
+    fingerprint: [u8; 32],
+}
+
 async fn discover(
+    app: &App,
+    server_id: McpServerId,
+    revision: i64,
     client: &Client,
     slot: &Slot,
     query: Discovery,
     allowed: Option<&BTreeSet<String>>,
 ) -> std::result::Result<Reply, AttemptError> {
     let filter = query.query.to_lowercase();
+    let compact = query.compact;
     let mut cursor = query.cursor;
     let mut seen = HashSet::new();
     let mut count = 0;
@@ -350,7 +458,7 @@ async fn discover(
         if cursor.is_some() && seen.contains(&cursor) {
             return Err("MCP tool list repeated a cursor".to_string().into());
         }
-        let mut tools = Vec::new();
+        let mut matched = Vec::new();
         for tool in raw_tools {
             let Some(name) = tool.get("name").and_then(Value::as_str) else {
                 return Err(McpError::InvalidResponse.into());
@@ -368,9 +476,92 @@ async fn discover(
             let Some(schema) = tool.get("inputSchema").and_then(Value::as_object) else {
                 return Err(McpError::InvalidResponse.into());
             };
-            tools.push(json!({"name":name,"description":description,"inputSchema":schema}));
+            let output_schema = tool
+                .get("outputSchema")
+                .and_then(Value::as_object)
+                .cloned();
+            let fingerprint = shape::tool_fingerprint(description, schema);
+            matched.push(DiscoveredTool {
+                name: name.to_owned(),
+                description: description.map(str::to_owned),
+                input_schema: schema.clone(),
+                output_schema,
+                fingerprint,
+            });
         }
-        if !tools.is_empty() || cursor.is_none() || count >= 4096 {
+        if !matched.is_empty() || cursor.is_none() || count >= 4096 {
+            let lookup_keys: Vec<(String, [u8; 32])> = matched
+                .iter()
+                .map(|t| (t.name.clone(), t.fingerprint))
+                .collect();
+            let observed_map = app
+                .db
+                .call(move |s| {
+                    let mut out = HashMap::new();
+                    for (name, fp) in lookup_keys {
+                        if let Some(obs) =
+                            s.mcp.lookup_observed_output(server_id, revision, &name, fp)
+                        {
+                            out.insert(name, obs);
+                        }
+                    }
+                    Ok(out)
+                })
+                .await
+                .unwrap_or_default();
+
+            let mut tools = Vec::with_capacity(matched.len());
+            for item in matched {
+                let observed = if item.output_schema.is_none() {
+                    observed_map.get(&item.name)
+                } else {
+                    None
+                };
+                if compact {
+                    let mut entry = serde_json::Map::new();
+                    entry.insert("name".into(), Value::String(item.name));
+                    entry.insert(
+                        "description".into(),
+                        item.description.map_or(Value::Null, Value::String),
+                    );
+                    let input_val = Value::Object(item.input_schema);
+                    if let Some(ts) = shape::render_json_schema_ts(&input_val) {
+                        entry.insert("input".into(), Value::String(ts));
+                    } else {
+                        entry.insert("inputSchema".into(), input_val);
+                    }
+                    if let Some(out_schema) = item.output_schema {
+                        let out_val = Value::Object(out_schema);
+                        if let Some(ts) = shape::render_json_schema_ts(&out_val) {
+                            entry.insert("output".into(), Value::String(ts));
+                            entry.insert("outputSource".into(), Value::String("schema".into()));
+                        } else {
+                            entry.insert("outputSchema".into(), out_val);
+                        }
+                    } else if let Some((source, ts)) = observed {
+                        entry.insert("output".into(), Value::String(ts.clone()));
+                        entry.insert("outputSource".into(), Value::String((*source).into()));
+                    }
+                    tools.push(Value::Object(entry));
+                } else {
+                    let mut entry = serde_json::Map::new();
+                    entry.insert("name".into(), Value::String(item.name));
+                    entry.insert(
+                        "description".into(),
+                        item.description.map_or(Value::Null, Value::String),
+                    );
+                    entry.insert("inputSchema".into(), Value::Object(item.input_schema));
+                    if let Some(out_schema) = item.output_schema {
+                        entry.insert("outputSchema".into(), Value::Object(out_schema));
+                    } else if let Some((source, ts)) = observed {
+                        entry.insert(
+                            "observedOutput".into(),
+                            json!({"source": source, "type": ts}),
+                        );
+                    }
+                    tools.push(Value::Object(entry));
+                }
+            }
             let mut reply = json!({"nextCursor":cursor});
             reply["tools"] = Value::Array(tools);
             return Ok(Reply::value(reply));
@@ -420,28 +611,52 @@ pub async fn execute(
             {
                 return Err(Error::bad("MCP tool is not allowed for this service"));
             }
+            let already_connected = s
+                .mcp
+                .slots
+                .get(&(sid, endpoint.id))
+                .is_some_and(|(slot, _)| slot.available() && slot.client.get().is_some());
+            if !already_connected {
+                s.mcp
+                    .check_failure(endpoint.id, endpoint.revision, &name)?;
+            }
             Ok((s.mcp.acquire(sid, endpoint.id)?, endpoint))
         })
         .await
         .map_err(|e| e.to_string())?;
+    let server_id = endpoint.id;
+    let server_revision = endpoint.revision;
     let allowed = endpoint.allowed_tools.as_ref();
     let duration = Duration::from_millis(endpoint.timeout_ms.into());
     let started = Instant::now();
     let mut sent = false;
+    let was_connected = slot.client.get().is_some();
+    let mut connected = was_connected;
+    let mut connect_failed: Option<String> = None;
     let result = timeout(duration, async {
         stage("connecting");
         slot.check()?;
-        let client = slot
+        let client = match slot
             .client
             .get_or_try_init(|| connect(app, (*endpoint).clone()))
-            .await?;
+            .await
+        {
+            Ok(client) => {
+                connected = true;
+                client
+            }
+            Err(err) => {
+                connect_failed = Some(err.clone());
+                return Err(err);
+            }
+        };
         slot.check()?;
         let attempt = match op {
             "mcp.tools" => {
                 stage("discovering");
                 let query = serde_json::from_value(args.clone())
-                    .map_err(|_| "expected string query and cursor")?;
-                discover(client, &slot, query, allowed).await
+                    .map_err(|_| "expected string query, cursor, and optional boolean compact")?;
+                discover(app, server_id, server_revision, client, &slot, query, allowed).await
             }
             _ => {
                 stage(match op {
@@ -472,13 +687,52 @@ pub async fn execute(
     })
     .await
     .unwrap_or_else(|_| {
-        Err(if sent {
+        let msg = if sent {
             "MCP call timed out; result unknown; request was not replayed"
         } else {
             "MCP connection or request timed out"
         }
-        .into())
+        .to_owned();
+        if !connected {
+            connect_failed = Some(msg.clone());
+        }
+        Err(msg)
     });
+    if let Some(reason) = connect_failed {
+        let _ = app
+            .db
+            .call(move |s| {
+                s.mcp.record_failure(server_id, server_revision, &reason);
+                Ok(())
+            })
+            .await;
+    } else {
+        if !was_connected && connected {
+            let _ = app
+                .db
+                .call(move |s| {
+                    s.mcp.clear_failure(server_id);
+                    Ok(())
+                })
+                .await;
+        }
+        if op == "mcp.call"
+            && let Ok(reply) = &result
+            && reply.value["isError"] != true
+            && let Some(tool_name) = tool
+        {
+            let tool_name = tool_name.to_owned();
+            let value = reply.value.clone();
+            let _ = app
+                .db
+                .call(move |s| {
+                    s.mcp
+                        .record_observed_output(server_id, server_revision, &tool_name, &value);
+                    Ok(())
+                })
+                .await;
+        }
+    }
     let status = match &result {
         Ok(v) if v.value["isError"] == true => "tool_error",
         Ok(_) => "ok",

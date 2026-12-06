@@ -327,7 +327,8 @@ CREATE TABLE local_node (
     effective_read_mask INTEGER NOT NULL DEFAULT 0 CHECK (effective_read_mask >= 0),
     hlc_high_water TEXT NOT NULL DEFAULT '',
     release_channel TEXT NOT NULL DEFAULT 'stable' CHECK (release_channel IN ('stable','prerelease')),
-    release_source TEXT NOT NULL DEFAULT ''
+    release_source TEXT NOT NULL DEFAULT '',
+    wal_mark INTEGER NOT NULL DEFAULT 0 CHECK (wal_mark >= 0)
 );
 
 CREATE TABLE local_admin_vault (
@@ -428,4 +429,4 @@ CREATE TABLE sync_hot_sessions (
 CREATE INDEX sync_hot_by_active ON sync_hot_sessions(last_active_at, session_id);
 CREATE INDEX sync_hot_dirty ON sync_hot_sessions(session_id) WHERE dirty = 1;
 
-PRAGMA user_version = 3;
+PRAGMA user_version = 4;
