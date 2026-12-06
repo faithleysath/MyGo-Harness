@@ -63,6 +63,25 @@ pub(super) fn external_event_label(payload: &Value) -> Result<String> {
     }
 }
 
+pub(super) fn content_block_label(payload: &Value) -> Option<String> {
+    payload
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|title| format!("[Context Block: {title}]"))
+}
+
+pub(super) fn checkpoint_text(payload: &Value) -> Result<String> {
+    let summary = payload
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Error::bad("missing summary in checkpoint node"))?;
+    Ok(format!("[Compaction Checkpoint]\n{summary}"))
+}
+
 /// Deterministic cross-protocol call_id normalization for wire replay (never mutates stored items).
 /// Protects strict upstreams (especially Anthropic's `^[a-zA-Z0-9_-]{1,64}$`) when replaying history
 /// produced by third-party gateways with unconventional IDs.
@@ -274,6 +293,23 @@ impl Messages {
         Ok(())
     }
 
+    pub(super) fn append_ephemeral_text(&mut self, page: &mut Page, text: &str) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        if matches!(self.protocol, Protocol::OpenaiChat) {
+            self.close(page);
+            page.json
+                .extend_from_slice(br#",{"role":"user","content":"#);
+            page.value(text)?;
+            page.json.push(b'}');
+        } else {
+            self.block(page, Open::UserBlocks);
+            page.text_block(text)?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn item(
         &mut self,
@@ -297,6 +333,23 @@ impl Messages {
                 };
                 let before = page.json.len();
                 self.user(page, conn, parts(&payload["content"])?, label.as_deref())?;
+                if mark_cache && !chat {
+                    mark_ephemeral_cache(page, before, cache_ttl);
+                }
+            }
+            "content_block" => {
+                let label = content_block_label(payload);
+                let before = page.json.len();
+                self.user(page, conn, parts(&payload["content"])?, label.as_deref())?;
+                if mark_cache && !chat {
+                    mark_ephemeral_cache(page, before, cache_ttl);
+                }
+            }
+            "checkpoint" => {
+                let text = checkpoint_text(payload)?;
+                let content = [serde_json::json!({ "type": "text", "text": text })];
+                let before = page.json.len();
+                self.user(page, conn, &content, None)?;
                 if mark_cache && !chat {
                     mark_ephemeral_cache(page, before, cache_ttl);
                 }

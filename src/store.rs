@@ -1213,7 +1213,7 @@ fn history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryItem> {
 macro_rules! session_sql {
     ($($suffix:literal),+) => { concat!("SELECT id,title,created_at,updated_at,coalesce(local_status,status),reasoning_effort,
                 CASE WHEN local_status IS NOT NULL THEN local_error ELSE last_error END,
-                model_id,active_head,cache_ttl FROM sessions ", $($suffix),+) };
+                model_id,active_head,cache_ttl,profile_id,extensions_json FROM sessions ", $($suffix),+) };
 }
 
 pub fn session(conn: &Connection, sid: SessionId) -> Result<Session> {
@@ -1281,6 +1281,10 @@ pub struct Session {
     pub last_error: String,
     pub model_id: ModelId,
     #[serde(default)]
+    pub profile_id: Option<crate::id::ProfileId>,
+    #[serde(default)]
+    pub extensions: Vec<Value>,
+    #[serde(default)]
     pub active_head: Option<ContextNodeId>,
     #[serde(default)]
     pub branches: Vec<BranchHead>,
@@ -1319,6 +1323,8 @@ impl rusqlite::types::FromSql for SessionStatus {
 }
 
 pub fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
+    let ext_raw: String = row.get(11)?;
+    let extensions: Vec<Value> = serde_json::from_str(&ext_raw).unwrap_or_default();
     Ok(Session {
         id: row.get(0)?,
         title: row.get(1)?,
@@ -1329,6 +1335,8 @@ pub fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         cache_ttl: row.get(9)?,
         last_error: row.get(6)?,
         model_id: row.get(7)?,
+        profile_id: row.get(10)?,
+        extensions,
         active_head: row.get(8)?,
         branches: Vec::new(),
         runner_node_id: None,
@@ -1648,9 +1656,8 @@ pub fn publish_tools(
 }
 
 const BATCH_BYTES: usize = 64 * 1024;
-const MIN_SUPPORTED_SCHEMA_VERSION: i64 = 3;
-const SCHEMA_VERSION: i64 = 4;
-const MIGRATION_0004_WAL_MARK: &str = include_str!("../migrations/0004_wal_mark.sql");
+const MIN_SUPPORTED_SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 5;
 
 fn validate_schema_version(version: i64) -> Result<()> {
     if version > SCHEMA_VERSION {
@@ -1660,27 +1667,14 @@ fn validate_schema_version(version: i64) -> Result<()> {
     }
     if version < MIN_SUPPORTED_SCHEMA_VERSION {
         return Err(Error::internal(format!(
-            "incompatible database schema version {version} (expected {MIN_SUPPORTED_SCHEMA_VERSION}..={SCHEMA_VERSION}); remove the old database to initialize the post-quantum cluster schema"
+            "incompatible database schema version {version} (expected {MIN_SUPPORTED_SCHEMA_VERSION}..={SCHEMA_VERSION}); remove the old database to initialize the v5 context-graph schema"
         )));
     }
     Ok(())
 }
 
-fn migrate_schema(conn: &Connection, mut version: i64) -> Result<()> {
+fn migrate_schema(_conn: &Connection, version: i64) -> Result<()> {
     validate_schema_version(version)?;
-    if version == 3 {
-        let has_wal_mark: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('local_node') WHERE name='wal_mark')",
-            [],
-            |r| r.get(0),
-        )?;
-        if has_wal_mark {
-            conn.execute_batch("PRAGMA user_version = 4;")?;
-        } else {
-            conn.execute_batch(MIGRATION_0004_WAL_MARK)?;
-        }
-        version = 4;
-    }
     debug_assert_eq!(version, SCHEMA_VERSION);
     Ok(())
 }
@@ -1723,7 +1717,7 @@ pub fn history_snapshot(
             if branch {
                 // Drive the join from the ordered context index even when most items are inactive.
                 collect(concat!("SELECT DISTINCT c.item_id FROM active_context c CROSS JOIN items i
-                    ON i.session_id=c.session_id AND i.id=c.item_id WHERE c.session_id=?1",
+                    ON i.session_id=c.session_id AND i.id=c.item_id WHERE c.session_id=?1 AND c.item_id IS NOT NULL",
                     $(" AND c.item_id", $cmp,)? " ORDER BY c.item_id ", $order, " LIMIT (?+0)"), args)?;
                 collect(concat!("SELECT item_id FROM unattached_items WHERE session_id=?1",
                     $(" AND item_id", $cmp,)? " ORDER BY item_id ", $order, " LIMIT (?+0)"), args)?;
@@ -1865,24 +1859,26 @@ pub fn context_snapshot(
     before: Option<i64>,
     tail: bool,
     limit: i64,
-) -> Result<Vec<(i64, ItemId)>> {
-    let mut rows: Vec<(i64, ItemId)> = if tail {
+) -> Result<Vec<(i64, ContextNodeId, Option<ItemId>, String)>> {
+    let mut rows: Vec<(i64, ContextNodeId, Option<ItemId>, String)> = if tail {
         conn.prepare_cached(
-            "SELECT position, item_id FROM active_context WHERE session_id=?1 ORDER BY position DESC LIMIT (?2+0)",
+            "SELECT position, node_id, item_id, kind FROM active_context WHERE session_id=?1 ORDER BY position DESC LIMIT (?2+0)",
         )?
-        .query_map((sid, limit), |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map((sid, limit), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<rusqlite::Result<_>>()?
     } else if let Some(before) = before {
         conn.prepare_cached(
-            "SELECT position, item_id FROM active_context WHERE session_id=?1 AND position<?2 ORDER BY position DESC LIMIT (?3+0)",
+            "SELECT position, node_id, item_id, kind FROM active_context WHERE session_id=?1 AND position<?2 ORDER BY position DESC LIMIT (?3+0)",
         )?
-        .query_map((sid, before, limit), |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map((sid, before, limit), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<rusqlite::Result<_>>()?
     } else {
         conn.prepare_cached(
-            "SELECT position, item_id FROM active_context WHERE session_id=?1 AND position>?2 ORDER BY position ASC LIMIT (?3+0)",
+            "SELECT position, node_id, item_id, kind FROM active_context WHERE session_id=?1 AND position>?2 ORDER BY position ASC LIMIT (?3+0)",
         )?
-        .query_map((sid, after.unwrap_or(0), limit), |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map((sid, after.unwrap_or(0), limit), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
         .collect::<rusqlite::Result<_>>()?
     };
     if tail || before.is_some() {
@@ -1992,11 +1988,35 @@ pub fn history_body(conn: &Connection, db: Db, items: Vec<ItemId>) -> Result<Bod
     })
 }
 
-pub fn context_body(conn: &Connection, db: Db, items: Vec<(i64, ItemId)>) -> Result<Body> {
+pub fn context_body(
+    conn: &Connection,
+    db: Db,
+    items: Vec<(i64, ContextNodeId, Option<ItemId>, String)>,
+) -> Result<Body> {
     stream_json_rows(conn, db, items, |conn, items, offset, overflow| {
-        fill_json_chunk(conn, items, offset, overflow,
-            "SELECT json_object('position',?1,'item_id',id,'llm_call_id',llm_call_id,'created_at',?3,'origin_node_id',origin_node_id,'payload',json(payload))
-             FROM items WHERE id=?2", |&(pos, id)| (pos, id, id.timestamp_ms()))
+        fill_json_chunk(
+            conn,
+            items,
+            offset,
+            overflow,
+            "SELECT json_object(
+                'position',?1,
+                'node_id',n.id,
+                'kind',n.kind,
+                'item_id',i.id,
+                'llm_call_id',i.llm_call_id,
+                'created_at',?4,
+                'origin_node_id',coalesce(i.origin_node_id, n.origin_node_id),
+                'payload',json(CASE WHEN n.kind='message_item' THEN i.payload ELSE n.payload END)
+             )
+             FROM context_nodes n
+             LEFT JOIN items i ON i.id=?3
+             WHERE n.id=?2",
+            |&(pos, nid, iid, _)| {
+                let ts = iid.map_or_else(|| nid.timestamp_ms(), |id| id.timestamp_ms());
+                (pos, nid, iid, ts)
+            },
+        )
     })
 }
 
@@ -2082,15 +2102,20 @@ pub fn fork_session_from_node(
         None => String::new(),
     };
 
-    struct ClonedChainItem {
-        old_item_id: ItemId,
+    struct ClonedGraphNode {
+        old_id: ContextNodeId,
+        parents: Vec<(i64, ContextNodeId)>,
+        depth: i64,
         kind: String,
+        old_item_id: Option<ItemId>,
+        old_turn_group_id: Option<String>,
         payload: String,
-        target_id: Option<ItemId>,
-        codemode_call_item_id: Option<ItemId>,
+        send_to_llm: bool,
+        item: Option<(String, String, Option<ItemId>, Option<ItemId>)>,
+        layout: Option<(f64, f64, bool, String)>,
     }
 
-    let mut chain = Vec::new();
+    let mut cloned_nodes: Vec<ClonedGraphNode> = Vec::new();
     let mut was_settled = false;
     if let Some(head_id) = target_node {
         let exists: bool = conn
@@ -2107,67 +2132,121 @@ pub fn fork_session_from_node(
                 "target branch history is incomplete or pruned; sync before forking",
             ));
         }
-        let expected_depth: i64 = conn
-            .prepare_cached("SELECT depth FROM context_nodes WHERE id=?1 AND session_id=?2")?
-            .query_row(params![head_id, src_sid], |r| r.get(0))?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT c.parent_id, c.depth, i.id, i.kind, i.payload, i.target_id, i.codemode_call_item_id
-             FROM context_nodes c
-             JOIN items i ON i.id = c.item_id AND i.session_id = c.session_id
-             WHERE c.id = ?1 AND c.session_id = ?2",
-        )?;
-        let mut cur = Some(head_id);
-        let mut expect = expected_depth;
-        chain.reserve(usize::try_from(expected_depth).unwrap_or(0).min(1024));
-        while let Some(nid) = cur {
-            let (parent_id, depth, old_item_id, kind, payload, target_id, codemode_call_item_id): (
-                Option<ContextNodeId>,
-                i64,
-                ItemId,
-                String,
-                String,
-                Option<ItemId>,
-                Option<ItemId>,
-            ) = stmt.query_row(params![nid, src_sid], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                ))
-            })?;
-            if depth != expect || expect <= 0 {
-                return Err(Error::conflict("target branch chain is inconsistent"));
-            }
-            chain.push(ClonedChainItem {
-                old_item_id,
-                kind,
-                payload,
-                target_id,
-                codemode_call_item_id,
-            });
-            expect -= 1;
-            cur = parent_id;
-        }
-        chain.reverse();
-
-        let mut open_calls: HashSet<ItemId> = HashSet::new();
-        for item in &chain {
-            if item.kind == "function_call" {
-                open_calls.insert(item.old_item_id);
-            } else if item.kind == "function_call_output"
-                && let Some(target_id) = item.target_id
-            {
-                open_calls.remove(&target_id);
-            }
-        }
-        if !open_calls.is_empty() {
+        if !crate::graph::is_valid_branch_point(conn, src_sid, head_id)? {
             return Err(Error::conflict(
                 "cannot fork inside an incomplete tool call; fork from its result or an adjacent message",
             ));
+        }
+        // Load all nodes, edges, layouts for src_sid and traverse reachable DAG in topological order.
+        let mut raw_nodes: HashMap<
+            ContextNodeId,
+            (Option<ContextNodeId>, i64, String, Option<ItemId>, Option<String>, String, bool),
+        > = HashMap::new();
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, parent_id, depth, kind, item_id, turn_group_id, payload, send_to_llm
+                 FROM context_nodes WHERE session_id=?1",
+            )?;
+            let mut rows = stmt.query([src_sid])?;
+            while let Some(r) = rows.next()? {
+                raw_nodes.insert(
+                    r.get(0)?,
+                    (
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get::<_, i64>(7)? != 0,
+                    ),
+                );
+            }
+        }
+        let mut raw_edges: HashMap<ContextNodeId, Vec<(i64, ContextNodeId)>> = HashMap::new();
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT child_id, ord, parent_id FROM context_edges
+                 WHERE session_id=?1 AND deleted=0
+                 ORDER BY child_id, ord ASC, parent_id ASC",
+            )?;
+            let mut rows = stmt.query([src_sid])?;
+            while let Some(r) = rows.next()? {
+                raw_edges
+                    .entry(r.get(0)?)
+                    .or_default()
+                    .push((r.get(1)?, r.get(2)?));
+            }
+        }
+        let mut raw_layouts: HashMap<ContextNodeId, (f64, f64, bool, String)> = HashMap::new();
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT node_id, x, y, collapsed, color FROM node_layout WHERE session_id=?1",
+            )?;
+            let mut rows = stmt.query([src_sid])?;
+            while let Some(r) = rows.next()? {
+                if let Ok(nid) = r.get::<_, String>(0)?.parse::<ContextNodeId>() {
+                    raw_layouts.insert(nid, (r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0, r.get(4)?));
+                }
+            }
+        }
+        let mut visited: HashSet<ContextNodeId> = HashSet::new();
+        let mut topo: Vec<ContextNodeId> = Vec::new();
+        fn dfs_clone(
+            u: ContextNodeId,
+            raw_nodes: &HashMap<
+                ContextNodeId,
+                (Option<ContextNodeId>, i64, String, Option<ItemId>, Option<String>, String, bool),
+            >,
+            raw_edges: &HashMap<ContextNodeId, Vec<(i64, ContextNodeId)>>,
+            visited: &mut HashSet<ContextNodeId>,
+            topo: &mut Vec<ContextNodeId>,
+        ) {
+            if !visited.insert(u) {
+                return;
+            }
+            if let Some(list) = raw_edges.get(&u)
+                && !list.is_empty()
+            {
+                for &(_, p) in list {
+                    dfs_clone(p, raw_nodes, raw_edges, visited, topo);
+                }
+            } else if let Some((Some(p), ..)) = raw_nodes.get(&u) {
+                dfs_clone(*p, raw_nodes, raw_edges, visited, topo);
+            }
+            topo.push(u);
+        }
+        dfs_clone(head_id, &raw_nodes, &raw_edges, &mut visited, &mut topo);
+
+        let mut item_stmt = conn.prepare_cached(
+            "SELECT kind, payload, target_id, codemode_call_item_id FROM items WHERE id=?1 AND session_id=?2",
+        )?;
+        for nid in topo {
+            let (parent_id, depth, kind, old_item_id, old_turn_group_id, payload, send_to_llm) =
+                raw_nodes.remove(&nid).ok_or_else(|| Error::conflict("missing graph node"))?;
+            let parents = match raw_edges.get(&nid) {
+                Some(list) if !list.is_empty() => list.clone(),
+                _ => parent_id.into_iter().map(|p| (0, p)).collect(),
+            };
+            let item = if let Some(iid) = old_item_id {
+                Some(item_stmt.query_row(params![iid, src_sid], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?)
+            } else {
+                None
+            };
+            cloned_nodes.push(ClonedGraphNode {
+                old_id: nid,
+                parents,
+                depth,
+                kind,
+                old_item_id,
+                old_turn_group_id,
+                payload,
+                send_to_llm,
+                item,
+                layout: raw_layouts.remove(&nid),
+            });
         }
         was_settled = conn
             .prepare_cached("SELECT EXISTS(SELECT 1 FROM turn_settled WHERE context_node_id=?)")?
@@ -2178,9 +2257,10 @@ pub fn fork_session_from_node(
     let now = chrono::Utc::now().timestamp_millis();
     let ts = tx.tick_hlc()?;
     let rev = next_catalog_rev(tx)?;
+    let ext_json = serde_json::to_string(&src.extensions).unwrap_or_else(|_| "[]".into());
     tx.execute(
-        "INSERT INTO sessions(id,title,title_ts,created_at,updated_at,status_ts,model_id,reasoning_effort,cache_ttl,selection_ts,sync_rev)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO sessions(id,title,title_ts,created_at,updated_at,status_ts,model_id,reasoning_effort,cache_ttl,selection_ts,profile_id,extensions_json,extensions_ts,sync_rev)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
             new_sid,
             new_title,
@@ -2192,60 +2272,165 @@ pub fn fork_session_from_node(
             reasoning_effort,
             cache_ttl,
             ts,
+            src.profile_id,
+            ext_json,
+            ts,
             rev
         ],
     )?;
 
-    if chain.is_empty() {
+    if cloned_nodes.is_empty() {
         touch_hot_session(tx, new_sid, now)?;
         tx.stage_catalog();
     } else {
         let scope = session_scope(new_sid);
-        let mut item_map: HashMap<ItemId, ItemId> = HashMap::with_capacity(chain.len());
-        let mut cloned_ids = Vec::with_capacity(chain.len());
-        let mut ins_item = tx.prepare_cached(
-            "INSERT INTO items(id,session_id,kind,payload,target_id,llm_call_id,idempotency_key,codemode_call_item_id,origin_node_id,origin_seq)
-             VALUES(?1,?2,?3,?4,?5,NULL,NULL,?6,?7,?8)",
-        )?;
-        for entry in chain {
-            let new_item_id = ItemId::new()?;
-            let new_target = entry.target_id.and_then(|t| item_map.get(&t).copied());
-            let new_cm = if entry.kind == "function_call_output" {
-                entry.codemode_call_item_id.and(new_target)
+        let mut_scope = crate::cluster::ledger::session_mut_scope(new_sid);
+        let mut item_map: HashMap<ItemId, ItemId> = HashMap::new();
+        let mut node_map: HashMap<ContextNodeId, ContextNodeId> = HashMap::with_capacity(cloned_nodes.len());
+        for entry in &cloned_nodes {
+            node_map.insert(entry.old_id, ContextNodeId::new()?);
+        }
+        for entry in cloned_nodes {
+            let new_nid = node_map[&entry.old_id];
+            let new_item_id = if let (Some(old_iid), Some((ikind, ipayload, itarget, icm))) =
+                (entry.old_item_id, entry.item)
+            {
+                let iid = ItemId::new()?;
+                let new_target = itarget.and_then(|t| item_map.get(&t).copied());
+                let new_cm = if ikind == "function_call_output" {
+                    icm.and(new_target)
+                } else {
+                    icm.map(|c| item_map.get(&c).copied().unwrap_or(c))
+                };
+                let seq = next_origin_seq(tx, &scope, tx.node_id)?;
+                let payload_val: Value = serde_json::from_str(&ipayload)
+                    .map_err(|_| Error::internal("stored item payload is invalid JSON"))?;
+                tx.prepare_cached(
+                    "INSERT INTO items(id,session_id,kind,payload,target_id,llm_call_id,idempotency_key,codemode_call_item_id,origin_node_id,origin_seq)
+                     VALUES(?1,?2,?3,?4,?5,NULL,NULL,?6,?7,?8)",
+                )?
+                .execute(params![
+                    iid,
+                    new_sid,
+                    &ikind,
+                    &ipayload,
+                    new_target,
+                    new_cm,
+                    tx.node_id,
+                    seq
+                ])?;
+                on_item_inserted(tx, new_sid, iid, &ikind, &payload_val, new_target)?;
+                tx.prepare_cached("DELETE FROM unattached_items WHERE session_id=?1 AND item_id=?2")?
+                    .execute(params![new_sid, iid])?;
+                tx.prepare_cached("DELETE FROM pending_inputs WHERE session_id=?1 AND item_id=?2")?
+                    .execute(params![new_sid, iid])?;
+                item_map.insert(old_iid, iid);
+                Some(iid)
             } else {
-                entry
-                    .codemode_call_item_id
-                    .map(|c| item_map.get(&c).copied().unwrap_or(c))
+                None
             };
-            let seq = next_origin_seq(tx, &scope, tx.node_id)?;
-            let payload_val: Value = serde_json::from_str(&entry.payload)
-                .map_err(|_| Error::internal("stored item payload is invalid JSON"))?;
-            ins_item.execute(params![
-                new_item_id,
+
+            let mut node_payload = entry.payload;
+            if entry.kind == "checkpoint"
+                && let Ok(mut v) = serde_json::from_str::<Value>(&node_payload)
+                && let Some(old_kept) = v
+                    .get("kept_from_node_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<ContextNodeId>().ok())
+                && let Some(new_kept) = node_map.get(&old_kept)
+            {
+                v["kept_from_node_id"] = Value::String(new_kept.to_string());
+                node_payload = v.to_string();
+            }
+            if entry.kind == "content_block"
+                && let Ok(v) = serde_json::from_str::<Value>(&node_payload)
+            {
+                let mut att_refs = HashSet::new();
+                crate::cluster::ledger::collect_attachment_ids_from_value(&v, &mut att_refs);
+                for aid in att_refs {
+                    tx.prepare_cached(
+                        "INSERT INTO item_attachments(session_id, item_id, attachment_id)
+                         VALUES(?1, ?2, ?3) ON CONFLICT DO NOTHING",
+                    )?
+                    .execute(params![new_sid, new_nid.as_str(), aid])?;
+                }
+            }
+
+            let new_turn_group = entry.old_turn_group_id.map(|tg| {
+                tg.parse::<ContextNodeId>()
+                    .ok()
+                    .and_then(|old| node_map.get(&old).map(ToString::to_string))
+                    .unwrap_or(tg)
+            });
+            let primary_parent = entry
+                .parents
+                .first()
+                .and_then(|(_, p)| node_map.get(p).copied());
+            let nseq = next_origin_seq(tx, &scope, tx.node_id)?;
+            tx.prepare_cached(
+                "INSERT INTO context_nodes(id,session_id,parent_id,depth,kind,item_id,turn_group_id,payload,send_to_llm,payload_ts,origin_node_id,origin_seq)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            )?
+            .execute(params![
+                new_nid,
                 new_sid,
-                &entry.kind,
-                &entry.payload,
-                new_target,
-                new_cm,
+                primary_parent,
+                entry.depth,
+                entry.kind,
+                new_item_id,
+                new_turn_group,
+                node_payload,
+                i64::from(entry.send_to_llm),
+                ts,
                 tx.node_id,
-                seq
+                nseq
             ])?;
-            on_item_inserted(
-                tx,
-                new_sid,
-                new_item_id,
-                &entry.kind,
-                &payload_val,
-                new_target,
-            )?;
-            item_map.insert(entry.old_item_id, new_item_id);
-            cloned_ids.push(new_item_id);
+            for (ord, old_p) in entry.parents {
+                if let Some(&new_p) = node_map.get(&old_p) {
+                    let eseq = next_origin_seq(tx, &mut_scope, tx.node_id)?;
+                    tx.prepare_cached(
+                        "INSERT INTO context_edges(session_id,child_id,parent_id,ord,deleted,hlc_ts,origin_node_id,origin_seq)
+                         VALUES(?1,?2,?3,?4,0,?5,?6,?7)",
+                    )?
+                    .execute(params![new_sid, new_nid, new_p, ord, ts, tx.node_id, eseq])?;
+                }
+            }
+            if let Some((x, y, collapsed, color)) = entry.layout {
+                let lseq = next_origin_seq(tx, &mut_scope, tx.node_id)?;
+                tx.prepare_cached(
+                    "INSERT INTO node_layout(session_id,node_id,x,y,collapsed,color,hlc_ts,origin_node_id,origin_seq)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                )?
+                .execute(params![
+                    new_sid,
+                    new_nid,
+                    x,
+                    y,
+                    i64::from(collapsed),
+                    color,
+                    ts,
+                    tx.node_id,
+                    lseq
+                ])?;
+            }
         }
-        drop(ins_item);
-        let created_nodes = append_context_items(tx, new_sid, &cloned_ids, Some(now))?;
-        if was_settled && let Some(&tip_node) = created_nodes.last() {
-            mark_turn_settled_node(tx, new_sid, tip_node)?;
+        if let Some(old_head) = target_node
+            && let Some(&new_head) = node_map.get(&old_head)
+        {
+            let rev2 = next_catalog_rev(tx)?;
+            tx.prepare_cached(
+                "UPDATE sessions SET active_head=?2, active_head_ts=?3, sync_rev=?4 WHERE id=?1",
+            )?
+            .execute(params![new_sid, new_head, ts, rev2])?;
+            if was_settled {
+                mark_turn_settled_node(tx, new_sid, new_head)?;
+            }
         }
+        crate::cluster::ledger::rebuild_session_leaves(tx, new_sid)?;
+        crate::cluster::ledger::reconcile_active_context(tx, new_sid)?;
+        touch_hot_session(tx, new_sid, now)?;
+        tx.stage_session(new_sid);
+        tx.stage_catalog();
     }
 
     if let Some((protocol, ref modalities)) = validate_modalities {

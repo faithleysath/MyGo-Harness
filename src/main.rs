@@ -11,6 +11,7 @@ mod daemon;
 mod docs;
 mod events;
 mod exec_cli;
+mod graph;
 mod heap;
 mod id;
 
@@ -29,6 +30,7 @@ mod media;
 mod model;
 mod observability;
 mod pricing;
+mod profiles;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod service;
 #[cfg(unix)]

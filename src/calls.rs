@@ -53,21 +53,28 @@ pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
                 crate::catalog::capability_columns(r, 11),
             ))
         })?;
-    if end > 0 {
+    if !crate::cluster::ledger::session_branch_complete(tx, sid)? {
+        return Err(Error::conflict(
+            "session active branch changed or is incomplete",
+        ));
+    }
+    let wire_head: Option<crate::id::ContextNodeId> = if end > 0 {
         let tip: Option<crate::id::ContextNodeId> = tx
             .prepare_cached(
                 "SELECT node_id FROM active_context WHERE session_id=?1 AND position=?2",
             )?
             .query_row(params![sid, end], |r| r.get(0))
             .optional()?;
-        if tip != head || head.is_none() {
+        if tip.is_none() {
             return Err(Error::conflict(
                 "session active branch changed or is incomplete",
             ));
         }
-    } else if head.is_some() {
-        return Err(Error::conflict("session active context is incomplete"));
-    }
+        tip
+    } else {
+        None
+    };
+    let (system_prompt, system_hash) = crate::graph::effective_system_prompt(tx, sid)?;
     let (available, modalities, efforts, ttls) = capabilities?;
     crate::catalog::check_capabilities(
         model_id,
@@ -140,6 +147,10 @@ pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
         prev_cache_end,
         end,
         head,
+        wire_head,
+        system_prompt,
+        system_hash,
+        ephemeral_tail: None,
     })
 }
 

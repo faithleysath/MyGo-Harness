@@ -87,6 +87,12 @@ impl Prefix for ContextNode {
     const LABEL: &'static str = "ctx";
 }
 
+pub enum Profile {}
+impl Prefix for Profile {
+    const PREFIX: &'static [u8; 3] = b"prf";
+    const LABEL: &'static str = "prf";
+}
+
 pub type ProviderId = Id<Provider>;
 pub type ModelId = Id<Model>;
 pub type McpServerId = Id<McpServer>;
@@ -95,6 +101,7 @@ pub type CallId = Id<Call>;
 pub type AttachmentId = Id<Attachment>;
 pub type ItemId = Id<Item>;
 pub type ContextNodeId = Id<ContextNode>;
+pub type ProfileId = Id<Profile>;
 
 pub struct Id<K: Prefix> {
     bytes: [u8; 30],
@@ -220,10 +227,11 @@ pub(crate) fn observe_id<K: Prefix>(id: Id<K>) {
 
 /// Advances the monotonic UUIDv7 generator past all TypeIDs and cursors already committed in SQLite.
 pub fn seed_from_db(conn: &Connection) -> Result<()> {
-    const QUERIES: [&str; 8] = [
+    const QUERIES: [&str; 9] = [
         "SELECT max(id) FROM llm_providers",
         "SELECT max(id) FROM llm_models",
         "SELECT max(id) FROM mcp_servers",
+        "SELECT max(id) FROM profiles",
         "SELECT max(id) FROM sessions",
         "SELECT max(id) FROM llm_calls",
         "SELECT max(id) FROM attachments",

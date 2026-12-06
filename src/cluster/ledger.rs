@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use crate::{
     Error, Result,
     id::{
-        self, AttachmentId, CallId, ContextNodeId, ItemId, McpServerId, ModelId, ProviderId,
-        SessionId,
+        self, AttachmentId, CallId, ContextNodeId, ItemId, McpServerId, ModelId, ProfileId,
+        ProviderId, SessionId,
     },
     model::Protocol,
     store::{DbTx, SessionStatus, Store, session},
@@ -74,6 +74,10 @@ impl StagedSignals {
 
 pub fn session_scope(sid: SessionId) -> String {
     format!("session:{sid}")
+}
+
+pub fn session_mut_scope(sid: SessionId) -> String {
+    format!("session_mut:{sid}")
 }
 
 #[derive(Default)]
@@ -255,7 +259,7 @@ pub fn read_vector(conn: &Connection, scope: &str) -> Result<BTreeMap<String, i6
 pub struct BranchHead {
     pub head_id: ContextNodeId,
     pub depth: i64,
-    pub last_item_id: ItemId,
+    pub last_item_id: Option<ItemId>,
     pub origin_node_id: String,
 }
 
@@ -380,6 +384,61 @@ pub struct McpServerWire {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProfileWire {
+    pub id: ProfileId,
+    pub name: String,
+    pub name_ts: String,
+    pub description: String,
+    pub description_ts: String,
+    pub model_id: ModelId,
+    pub reasoning_effort: Option<String>,
+    pub cache_ttl: Option<String>,
+    pub selection_ts: String,
+    pub system_blocks_json: String,
+    pub system_blocks_ts: String,
+    pub content_blocks_json: String,
+    pub content_blocks_ts: String,
+    pub extensions_json: String,
+    pub extensions_ts: String,
+    pub deleted: bool,
+    pub deleted_ts: String,
+    pub sync_rev: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExtensionWire {
+    pub id: String,
+    pub content_hash: String,
+    pub manifest_json: String,
+    pub enabled_default: bool,
+    pub pin_node_id: String,
+    pub config_json: String,
+    pub deleted: bool,
+    pub hlc_ts: String,
+    pub sync_rev: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExtensionFileWire {
+    pub ext_id: String,
+    pub path: String,
+    pub content: Vec<u8>,
+    pub deleted: bool,
+    pub hlc_ts: String,
+    pub sync_rev: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExtKvWire {
+    pub ext_id: String,
+    pub key: String,
+    pub value_json: String,
+    pub deleted: bool,
+    pub hlc_ts: String,
+    pub sync_rev: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionWire {
     pub id: SessionId,
     pub title: String,
@@ -393,6 +452,9 @@ pub struct SessionWire {
     pub reasoning_effort: Option<String>,
     pub cache_ttl: Option<String>,
     pub selection_ts: String,
+    pub profile_id: Option<ProfileId>,
+    pub extensions_json: String,
+    pub extensions_ts: String,
     pub active_head: Option<ContextNodeId>,
     pub active_head_ts: String,
     pub deleted: bool,
@@ -457,7 +519,39 @@ pub struct ContextNodeWire {
     pub session_id: SessionId,
     pub parent_id: Option<ContextNodeId>,
     pub depth: i64,
-    pub item_id: ItemId,
+    pub kind: String,
+    pub item_id: Option<ItemId>,
+    pub turn_group_id: Option<String>,
+    pub payload: String,
+    pub send_to_llm: bool,
+    pub payload_ts: String,
+    pub mut_node_id: String,
+    pub mut_seq: i64,
+    pub origin_node_id: String,
+    pub origin_seq: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContextEdgeWire {
+    pub session_id: SessionId,
+    pub child_id: ContextNodeId,
+    pub parent_id: ContextNodeId,
+    pub ord: i64,
+    pub deleted: bool,
+    pub hlc_ts: String,
+    pub origin_node_id: String,
+    pub origin_seq: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NodeLayoutWire {
+    pub session_id: SessionId,
+    pub node_id: String,
+    pub x: f64,
+    pub y: f64,
+    pub collapsed: bool,
+    pub color: String,
+    pub hlc_ts: String,
     pub origin_node_id: String,
     pub origin_seq: i64,
 }
@@ -494,6 +588,10 @@ pub struct CatalogDelta {
     pub providers: Vec<ProviderWire>,
     pub models: Vec<ModelWire>,
     pub mcp_servers: Vec<McpServerWire>,
+    pub profiles: Vec<ProfileWire>,
+    pub extensions: Vec<ExtensionWire>,
+    pub extension_files: Vec<ExtensionFileWire>,
+    pub ext_kv: Vec<ExtKvWire>,
     pub sessions: Vec<SessionWire>,
     pub calls: Vec<LlmCallWire>,
     pub calls_vector: BTreeMap<String, i64>,
@@ -507,10 +605,13 @@ pub struct SessionDelta {
     pub attachments: Vec<AttachmentRef>,
     pub items: Vec<ItemWire>,
     pub context_nodes: Vec<ContextNodeWire>,
+    pub context_edges: Vec<ContextEdgeWire>,
+    pub node_layout: Vec<NodeLayoutWire>,
     pub turn_settled: Vec<TurnSettledWire>,
     pub invalidated_warnings: Vec<InvalidatedWarningWire>,
     pub pruned_context_nodes: Vec<PrunedContextNodeWire>,
     pub advanced_vector: BTreeMap<String, i64>,
+    pub advanced_mut_vector: BTreeMap<String, i64>,
 }
 
 #[derive(Default)]
@@ -726,39 +827,45 @@ fn load_pruned_roots(conn: &Connection, sid: SessionId) -> Result<HashSet<Contex
 fn is_node_pruned_in_map(
     start: ContextNodeId,
     pruned_roots: &HashSet<ContextNodeId>,
-    parent_of: &HashMap<ContextNodeId, Option<ContextNodeId>>,
+    parents_of: &HashMap<ContextNodeId, Vec<ContextNodeId>>,
     memo: &mut HashMap<ContextNodeId, bool>,
 ) -> bool {
-    if let Some(&res) = memo.get(&start) {
-        return res;
-    }
-    if pruned_roots.is_empty() {
-        memo.insert(start, false);
-        return false;
-    }
-    let mut path = Vec::new();
-    let mut cur = Some(start);
-    let mut visited = HashSet::new();
-    let mut result = false;
-    while let Some(nid) = cur {
-        if let Some(&known) = memo.get(&nid) {
-            result = known;
-            break;
+    fn dfs(
+        u: ContextNodeId,
+        pruned_roots: &HashSet<ContextNodeId>,
+        parents_of: &HashMap<ContextNodeId, Vec<ContextNodeId>>,
+        memo: &mut HashMap<ContextNodeId, bool>,
+        visiting: &mut HashSet<ContextNodeId>,
+    ) -> bool {
+        if let Some(&res) = memo.get(&u) {
+            return res;
         }
-        if pruned_roots.contains(&nid) {
-            result = true;
-            break;
+        if pruned_roots.is_empty() {
+            memo.insert(u, false);
+            return false;
         }
-        if !visited.insert(nid) {
-            break;
+        if pruned_roots.contains(&u) {
+            memo.insert(u, true);
+            return true;
         }
-        path.push(nid);
-        cur = parent_of.get(&nid).copied().flatten();
+        if !visiting.insert(u) {
+            return false;
+        }
+        let mut pruned = false;
+        if let Some(ps) = parents_of.get(&u) {
+            for &p in ps {
+                if dfs(p, pruned_roots, parents_of, memo, visiting) {
+                    pruned = true;
+                    break;
+                }
+            }
+        }
+        visiting.remove(&u);
+        memo.insert(u, pruned);
+        pruned
     }
-    for nid in path {
-        memo.insert(nid, result);
-    }
-    result
+    let mut visiting = HashSet::new();
+    dfs(start, pruned_roots, parents_of, memo, &mut visiting)
 }
 
 pub fn is_node_pruned(conn: &Connection, sid: SessionId, head_id: ContextNodeId) -> Result<bool> {
@@ -766,30 +873,46 @@ pub fn is_node_pruned(conn: &Connection, sid: SessionId, head_id: ContextNodeId)
         return Ok(false);
     }
     let pruned_roots = load_pruned_roots(conn, sid)?;
-    let mut stmt =
+    let mut edge_stmt = conn.prepare_cached(
+        "SELECT parent_id FROM context_edges WHERE session_id=?1 AND child_id=?2 AND deleted=0",
+    )?;
+    let mut node_stmt =
         conn.prepare_cached("SELECT parent_id FROM context_nodes WHERE id=?1 AND session_id=?2")?;
-    let mut cur = Some(head_id);
+    let mut queue = std::collections::VecDeque::new();
     let mut visited = HashSet::new();
-    while let Some(nid) = cur {
+    queue.push_back(head_id);
+    while let Some(nid) = queue.pop_front() {
         if pruned_roots.contains(&nid) {
             return Ok(true);
         }
         if !visited.insert(nid) {
-            break;
+            continue;
         }
-        cur = stmt
-            .query_row(params![nid, sid], |r| r.get::<_, Option<ContextNodeId>>(0))
-            .optional()?
-            .flatten();
+        let mut parents: Vec<ContextNodeId> = edge_stmt
+            .query_map(params![sid, nid], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if parents.is_empty()
+            && let Some(p) = node_stmt
+                .query_row(params![nid, sid], |r| r.get::<_, Option<ContextNodeId>>(0))
+                .optional()?
+                .flatten()
+        {
+            parents.push(p);
+        }
+        for p in parents {
+            if !visited.contains(&p) {
+                queue.push_back(p);
+            }
+        }
     }
     Ok(false)
 }
 
-type LeafNode = (ContextNodeId, Option<ContextNodeId>, i64, ItemId, String);
+type LeafNode = (ContextNodeId, Option<ContextNodeId>, i64, Option<ItemId>, String);
 
 struct SessionTopology {
     rows: Vec<LeafNode>,
-    parent_of: HashMap<ContextNodeId, Option<ContextNodeId>>,
+    parents_of: HashMap<ContextNodeId, Vec<ContextNodeId>>,
 }
 
 impl SessionTopology {
@@ -799,14 +922,33 @@ impl SessionTopology {
          FROM context_nodes
          WHERE session_id=?1",
         )?;
-        let rows = stmt
+        let rows: Vec<LeafNode> = stmt
             .query_map([sid], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        let parent_of = rows.iter().map(|(id, p, ..)| (*id, *p)).collect();
-        Ok(Self { rows, parent_of })
+        let mut edges_map: HashMap<ContextNodeId, Vec<ContextNodeId>> = HashMap::new();
+        {
+            let mut estmt = conn.prepare_cached(
+                "SELECT child_id, parent_id FROM context_edges
+                 WHERE session_id=?1 AND deleted=0
+                 ORDER BY child_id, ord ASC, parent_id ASC",
+            )?;
+            let mut erows = estmt.query([sid])?;
+            while let Some(r) = erows.next()? {
+                edges_map.entry(r.get(0)?).or_default().push(r.get(1)?);
+            }
+        }
+        let mut parents_of = HashMap::with_capacity(rows.len());
+        for (id, parent_id, ..) in &rows {
+            let ps = match edges_map.remove(id) {
+                Some(list) if !list.is_empty() => list,
+                _ => parent_id.into_iter().copied().collect(),
+            };
+            parents_of.insert(*id, ps);
+        }
+        Ok(Self { rows, parents_of })
     }
 }
 
@@ -816,14 +958,18 @@ pub fn rebuild_session_leaves(conn: &Connection, sid: SessionId) -> Result<()> {
 
 fn rebuild_leaves_from(conn: &Connection, sid: SessionId, topology: SessionTopology) -> Result<()> {
     let pruned_roots = load_pruned_roots(conn, sid)?;
-    let SessionTopology { rows, parent_of } = topology;
+    let SessionTopology { rows, parents_of } = topology;
     let mut memo: HashMap<ContextNodeId, bool> = HashMap::with_capacity(rows.len());
     let mut parents_with_unpruned_children: HashSet<ContextNodeId> = HashSet::new();
 
-    for (id, parent_id, ..) in &rows {
-        let pruned = is_node_pruned_in_map(*id, &pruned_roots, &parent_of, &mut memo);
-        if !pruned && let Some(pid) = parent_id {
-            parents_with_unpruned_children.insert(*pid);
+    for (id, ..) in &rows {
+        let pruned = is_node_pruned_in_map(*id, &pruned_roots, &parents_of, &mut memo);
+        if !pruned
+            && let Some(ps) = parents_of.get(id)
+        {
+            for &pid in ps {
+                parents_with_unpruned_children.insert(pid);
+            }
         }
     }
 
@@ -920,10 +1066,10 @@ pub fn prune_session_branch(
     }
 
     let topology = SessionTopology::load(conn, sid)?;
-    let parent_of = &topology.parent_of;
+    let parents_of = &topology.parents_of;
 
     let mut protected = HashSet::new();
-    let mut stack_roots: Vec<ContextNodeId> = leaves
+    let mut queue: std::collections::VecDeque<ContextNodeId> = leaves
         .iter()
         .filter(|l| l.head_id != target_head)
         .map(|l| l.head_id)
@@ -931,22 +1077,29 @@ pub fn prune_session_branch(
     if let Some(ah) = cur_sess.active_head
         && ah != target_head
     {
-        stack_roots.push(ah);
+        queue.push_back(ah);
     }
-    for root in stack_roots {
-        let mut cur = Some(root);
-        while let Some(nid) = cur {
-            if !protected.insert(nid) {
-                break;
+    while let Some(nid) = queue.pop_front() {
+        if !protected.insert(nid) {
+            continue;
+        }
+        if let Some(ps) = parents_of.get(&nid) {
+            for &p in ps {
+                if !protected.contains(&p) {
+                    queue.push_back(p);
+                }
             }
-            cur = parent_of.get(&nid).copied().flatten();
         }
     }
 
     let mut prune_root = target_head;
     let mut seen = HashSet::new();
     seen.insert(prune_root);
-    while let Some(Some(parent)) = parent_of.get(&prune_root).copied() {
+    while let Some(ps) = parents_of.get(&prune_root) {
+        if ps.len() != 1 {
+            break;
+        }
+        let parent = ps[0];
         if protected.contains(&parent) || !seen.insert(parent) {
             break;
         }
@@ -968,104 +1121,12 @@ pub fn prune_session_branch(
     Ok(prune_root)
 }
 
-pub fn complete_branch_leaf(tx: &DbTx<'_>, sid: SessionId, head: ContextNodeId) -> Result<bool> {
-    let is_leaf = tx
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM session_leaves WHERE session_id=?1 AND head_id=?2)",
-        )?
-        .query_row(params![sid, head], |r| r.get::<_, bool>(0))?;
-    if !is_leaf {
-        return Ok(false);
-    }
-    let verified = if let Some((session, tip)) = tx.validation_cache.materialized_tip
-        && session == sid
-    {
-        tx.prepare_cached(
-            "SELECT node_id FROM active_context WHERE session_id=?1 ORDER BY position DESC LIMIT 1",
-        )?
-        .query_row([sid], |r| r.get(0))
-        .optional()?
-            == Some(tip)
-    } else {
-        false
-    };
-    branch_complete(tx, sid, head, verified)
-}
-
-fn active_prefix_pruned(conn: &Connection, sid: SessionId, pos: i64) -> Result<bool> {
-    Ok(conn.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM pruned_context_nodes p CROSS JOIN active_context a
-         WHERE p.session_id=?1 AND a.session_id=?1 AND a.node_id=p.context_node_id AND a.position<=?2)",
-    )?.query_row(params![sid,pos], |r| r.get(0))?)
-}
-
 pub fn node_branch_complete(
     conn: &Connection,
     sid: SessionId,
     head_id: ContextNodeId,
 ) -> Result<bool> {
-    branch_complete(conn, sid, head_id, false)
-}
-
-fn branch_complete(
-    conn: &Connection,
-    sid: SessionId,
-    head_id: ContextNodeId,
-    verified: bool,
-) -> Result<bool> {
-    let has_pruned = has_pruned_context_nodes(conn, sid)?;
-    let pruned_roots = if has_pruned {
-        load_pruned_roots(conn, sid)?
-    } else {
-        HashSet::new()
-    };
-    let Some(expected_depth) = conn
-        .prepare_cached("SELECT depth FROM context_nodes WHERE id=?1 AND session_id=?2")?
-        .query_row(params![head_id, sid], |r| r.get::<_, i64>(0))
-        .optional()?
-    else {
-        return Ok(false);
-    };
-    let mut stmt = conn.prepare_cached(
-        "SELECT c.parent_id, c.depth
-         FROM context_nodes c
-         JOIN items i ON i.id = c.item_id AND i.session_id = c.session_id
-         WHERE c.id = ?1 AND c.session_id = ?2",
-    )?;
-    let mut cur = Some(head_id);
-    let mut expect = expected_depth;
-    let mut visited = 0i64;
-    while let Some(nid) = cur {
-        if has_pruned && pruned_roots.contains(&nid) {
-            return Ok(false);
-        }
-        if verified && conn.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM active_context WHERE session_id=?1 AND position=?2 AND node_id=?3)",
-        )?.query_row(params![sid, expect, nid], |r| r.get::<_,bool>(0))? {
-            return Ok(!has_pruned || !active_prefix_pruned(conn, sid, expect)?);
-        }
-        let Some((parent_id, depth)) = stmt
-            .query_row(params![nid, sid], |r| {
-                Ok((r.get::<_, Option<ContextNodeId>>(0)?, r.get::<_, i64>(1)?))
-            })
-            .optional()?
-        else {
-            return Ok(false);
-        };
-        if depth != expect || visited >= expected_depth {
-            return Ok(false);
-        }
-        visited += 1;
-        expect -= 1;
-        if expect == 0 {
-            return Ok(parent_id.is_none() && visited == expected_depth);
-        }
-        if parent_id.is_none() {
-            return Ok(false);
-        }
-        cur = parent_id;
-    }
-    Ok(false)
+    Ok(crate::graph::project_branch(conn, sid, head_id)?.is_some())
 }
 
 pub fn session_branch_complete(conn: &Connection, sid: SessionId) -> Result<bool> {
@@ -1082,29 +1143,6 @@ pub fn session_branch_complete(conn: &Connection, sid: SessionId) -> Result<bool
     let Some(head_id) = active_head else {
         return Ok(true);
     };
-    let Some(target_depth) = conn
-        .prepare_cached("SELECT depth FROM context_nodes WHERE id=?1 AND session_id=?2")?
-        .query_row(params![head_id, sid], |r| r.get::<_, i64>(0))
-        .optional()?
-    else {
-        return Ok(false);
-    };
-    // Fast path: active_context is populated only after verifying a complete root-to-tip chain.
-    let tip: Option<(i64, ContextNodeId)> = conn
-        .prepare_cached(
-            "SELECT position, node_id FROM active_context WHERE session_id=?1 ORDER BY position DESC LIMIT 1",
-        )?
-        .query_row([sid], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?;
-    if let Some((pos, tip_node)) = tip
-        && pos == target_depth
-        && tip_node == head_id
-        && conn
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM active_context WHERE session_id=?1 AND position=1)")?
-            .query_row([sid], |r| r.get::<_, bool>(0))?
-    {
-        return Ok(true);
-    }
     node_branch_complete(conn, sid, head_id)
 }
 
@@ -1145,151 +1183,26 @@ fn reconcile_active_context_inner(
             let deleted = conn
                 .prepare_cached("DELETE FROM active_context WHERE session_id=?")?
                 .execute([sid])?;
-            return Ok(if deleted > 0 {
+            let sys_deleted = conn
+                .prepare_cached("DELETE FROM active_system_blocks WHERE session_id=?")?
+                .execute([sid])?;
+            return Ok(if deleted > 0 || sys_deleted > 0 {
                 ActiveContextChange::Cleared
             } else {
                 ActiveContextChange::Unchanged
             });
         }
     };
-
-    let cur_tip: Option<(i64, ContextNodeId)> = conn
-        .prepare_cached(
-            "SELECT position, node_id FROM active_context
-             WHERE session_id=?1 ORDER BY position DESC LIMIT 1",
-        )?
-        .query_row([sid], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?;
-    let had_rows = cur_tip.is_some();
-    let incomplete = if had_rows {
-        ActiveContextChange::Cleared
-    } else {
-        ActiveContextChange::Incomplete
-    };
-
-    let Some(target_depth) = conn
-        .prepare_cached("SELECT depth FROM context_nodes WHERE id=?1 AND session_id=?2")?
-        .query_row(params![active_head, sid], |r| r.get::<_, i64>(0))
-        .optional()?
-    else {
-        conn.prepare_cached("DELETE FROM active_context WHERE session_id=?")?
-            .execute([sid])?;
-        return Ok(incomplete);
-    };
-
-    let verified_tip = cur_tip.is_some_and(|(_, tip)| *proof == Some((sid, tip)));
-    if cur_tip == Some((target_depth, active_head)) {
-        let pruned = if verified_tip {
-            active_prefix_pruned(conn, sid, target_depth)?
-        } else {
-            is_node_pruned(conn, sid, active_head)?
-        };
-        if !pruned {
-            return Ok(ActiveContextChange::Unchanged);
-        }
-        conn.prepare_cached("DELETE FROM active_context WHERE session_id=?")?
-            .execute([sid])?;
-        return Ok(ActiveContextChange::Cleared);
+    let change = crate::graph::materialize_projection(conn, sid, active_head)?;
+    if matches!(
+        change,
+        ActiveContextChange::Appended(_)
+            | ActiveContextChange::Switched(_)
+            | ActiveContextChange::Unchanged
+    ) {
+        *proof = Some((sid, active_head));
     }
-
-    let has_prunes = has_pruned_context_nodes(conn, sid)?;
-    let mut node = conn.prepare_cached(
-        "SELECT c.parent_id, c.depth, c.item_id FROM context_nodes c
-         JOIN items i ON i.id=c.item_id AND i.session_id=c.session_id
-         WHERE c.id=?1 AND c.session_id=?2",
-    )?;
-    let mut materialized = conn.prepare_cached(
-        "SELECT node_id, item_id FROM active_context WHERE session_id=?1 AND position=?2",
-    )?;
-    let mut tail = Vec::new();
-    let mut cur = Some(active_head);
-    let mut pos = target_depth;
-    let mut prefix = 0;
-    let mut can_reuse = had_rows;
-    let mut pruned = false;
-    while let Some(id) = cur {
-        let Some((parent, depth, item)) = node
-            .query_row(params![id, sid], |r| {
-                Ok((
-                    r.get::<_, Option<ContextNodeId>>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, ItemId>(2)?,
-                ))
-            })
-            .optional()?
-        else {
-            break;
-        };
-        if depth != pos || pos <= 0 || (parent.is_none() != (pos == 1)) {
-            break;
-        }
-        if has_prunes && conn.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM pruned_context_nodes WHERE session_id=?1 AND context_node_id=?2)",
-        )?.query_row(params![sid, id], |r| r.get::<_, bool>(0))? {
-            pruned = true;
-            break;
-        }
-        if can_reuse
-            && cur_tip.is_some_and(|(end, _)| pos <= end)
-            && materialized
-                .query_row(params![sid, pos], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()?
-                == Some((id, item))
-        {
-            // Nodes and items are immutable. On a cold connection (including older databases),
-            // prove every position and edge of the candidate prefix before trusting the projection.
-            let verified = verified_tip
-                || conn.prepare_cached(
-                    "SELECT count(*)=?2 FROM active_context a
-                     JOIN context_nodes n ON n.id=a.node_id AND n.session_id=a.session_id
-                         AND n.depth=a.position AND n.item_id=a.item_id
-                     JOIN items i ON i.id=a.item_id AND i.session_id=a.session_id
-                     LEFT JOIN active_context p ON p.session_id=a.session_id AND p.position=a.position-1
-                     WHERE a.session_id=?1 AND a.position<=?2
-                       AND ((a.position=1 AND n.parent_id IS NULL) OR p.node_id=n.parent_id)",
-                )?.query_row(params![sid, pos], |r| r.get::<_, bool>(0))?;
-            if verified {
-                pruned = has_prunes && active_prefix_pruned(conn, sid, pos)?;
-                prefix = pos;
-                break;
-            }
-            // A hole or a stale row in the old projection requires a complete root-to-tip rebuild.
-            can_reuse = false;
-        }
-        tail.push((pos, id, item));
-        pos -= 1;
-        cur = parent;
-    }
-    if pruned || pos != prefix {
-        // A missing item/edge can hide a prune farther up. Preserve the original empty-view result.
-        let pruned = pruned || (has_prunes && is_node_pruned(conn, sid, active_head)?);
-        conn.prepare_cached("DELETE FROM active_context WHERE session_id=?")?
-            .execute([sid])?;
-        return Ok(if pruned && !had_rows {
-            ActiveContextChange::Unchanged
-        } else {
-            incomplete
-        });
-    }
-
-    let append = cur_tip.is_none_or(|(end, _)| prefix == end);
-    if !append {
-        conn.prepare_cached("DELETE FROM active_context WHERE session_id=?1 AND position>?2")?
-            .execute(params![sid, prefix])?;
-    }
-    let retained = (prefix > 0).then_some(prefix);
-    let mut ins = conn.prepare_cached(
-        "INSERT INTO active_context(session_id, position, node_id, item_id) VALUES(?1, ?2, ?3, ?4)",
-    )?;
-    for (pos, id, item) in tail.into_iter().rev() {
-        ins.execute(params![sid, pos, id, item])?;
-    }
-    *proof = Some((sid, active_head));
-    Ok(if append {
-        ActiveContextChange::Appended(retained)
-    } else {
-        ActiveContextChange::Switched(retained)
-    })
+    Ok(change)
 }
 
 pub fn reconcile_idempotency_key(conn: &Connection, sid: SessionId, key: &str) -> Result<()> {
@@ -1487,16 +1400,18 @@ fn on_context_node_inserted(
     id: ContextNodeId,
     parent_id: Option<ContextNodeId>,
     depth: i64,
-    item_id: ItemId,
+    item_id: Option<ItemId>,
     origin_node_id: &str,
     defer_leaf_rebuild: bool,
     keys: &mut PendingKeys,
 ) -> Result<()> {
-    conn.prepare_cached("DELETE FROM unattached_items WHERE session_id=?1 AND item_id=?2")?
-        .execute(params![sid, item_id])?;
-    if !keys.reconcile(conn, sid, item_id)? {
-        conn.prepare_cached("DELETE FROM pending_inputs WHERE session_id=?1 AND item_id=?2")?
-            .execute(params![sid, item_id])?;
+    if let Some(iid) = item_id {
+        conn.prepare_cached("DELETE FROM unattached_items WHERE session_id=?1 AND item_id=?2")?
+            .execute(params![sid, iid])?;
+        if !keys.reconcile(conn, sid, iid)? {
+            conn.prepare_cached("DELETE FROM pending_inputs WHERE session_id=?1 AND item_id=?2")?
+                .execute(params![sid, iid])?;
+        }
     }
     if defer_leaf_rebuild {
         return Ok(());
@@ -1509,26 +1424,11 @@ fn on_context_node_inserted(
         "INSERT INTO session_leaves(session_id, head_id, depth, last_item_id, origin_node_id)
          SELECT ?1, ?2, ?3, ?4, ?5
          WHERE NOT EXISTS(SELECT 1 FROM context_nodes WHERE session_id=?1 AND parent_id=?2)
+           AND NOT EXISTS(SELECT 1 FROM context_edges WHERE session_id=?1 AND parent_id=?2 AND deleted=0)
          ON CONFLICT(session_id, head_id) DO NOTHING",
     )?
     .execute(params![sid, id, depth, item_id, origin_node_id])?;
     Ok(())
-}
-
-// A live parent leaf remains live when extended unless this ID already has descendants
-// (including an orphan subtree or cycle) or arrived after its own prune record.
-fn extends_live_leaf(
-    conn: &Connection,
-    sid: SessionId,
-    parent: Option<ContextNodeId>,
-    depth: i64,
-    id: ContextNodeId,
-) -> Result<bool> {
-    Ok(conn.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM session_leaves WHERE session_id=?1 AND head_id=?2 AND depth=?3-1)
-            AND NOT EXISTS(SELECT 1 FROM context_nodes WHERE session_id=?1 AND parent_id=?4)
-            AND NOT EXISTS(SELECT 1 FROM pruned_context_nodes WHERE session_id=?1 AND context_node_id=?4)",
-    )?.query_row(params![sid, parent, depth, id], |r| r.get(0))?)
 }
 
 pub fn append_context_items(
@@ -1548,6 +1448,7 @@ pub fn append_context_items_at(
     touch_updated_at: Option<i64>,
 ) -> Result<Vec<ContextNodeId>> {
     let scope = session_scope(sid);
+    let mut_scope = session_mut_scope(sid);
     let mut parent_id: Option<ContextNodeId> = tx
         .prepare_cached("SELECT active_head FROM sessions WHERE id=? AND deleted=0")?
         .query_row([sid], |r| r.get(0))
@@ -1568,22 +1469,34 @@ pub fn append_context_items_at(
         None => 0,
     };
 
-    let has_pruned = has_pruned_context_nodes(tx, sid)?;
-    let mut rebuild = has_pruned && !tx.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM active_context WHERE session_id=?1 AND position=?2 AND node_id=?3)",
-    )?.query_row(params![sid, depth, parent_id], |r| r.get::<_, bool>(0))?;
     let mut created = Vec::with_capacity(item_ids.len());
+    let edge_ts = tx.tick_hlc()?;
     for &item_id in item_ids {
         let cid = ContextNodeId::new()?;
         depth += 1;
         let origin_seq = next_origin_seq(tx, &scope, tx.node_id)?;
+        let turn_group_id = crate::graph::resolve_turn_group_id(tx, sid, parent_id, cid)?;
         tx.prepare_cached(
-            "INSERT INTO context_nodes(id, session_id, parent_id, depth, item_id, origin_node_id, origin_seq)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO context_nodes(id, session_id, parent_id, depth, kind, item_id, turn_group_id, payload, send_to_llm, payload_ts, origin_node_id, origin_seq)
+             VALUES(?1, ?2, ?3, ?4, 'message_item', ?5, ?6, '{}', 1, '', ?7, ?8)",
         )?
-        .execute(params![cid, sid, parent_id, depth, item_id, tx.node_id, origin_seq])?;
-        if has_pruned && !rebuild {
-            rebuild = !extends_live_leaf(tx, sid, parent_id, depth, cid)?;
+        .execute(params![
+            cid,
+            sid,
+            parent_id,
+            depth,
+            item_id,
+            turn_group_id,
+            tx.node_id,
+            origin_seq
+        ])?;
+        if let Some(pid) = parent_id {
+            let eseq = next_origin_seq(tx, &mut_scope, tx.node_id)?;
+            tx.prepare_cached(
+                "INSERT INTO context_edges(session_id, child_id, parent_id, ord, deleted, hlc_ts, origin_node_id, origin_seq)
+                 VALUES(?1, ?2, ?3, 0, 0, ?4, ?5, ?6)",
+            )?
+            .execute(params![sid, cid, pid, edge_ts, tx.node_id, eseq])?;
         }
         on_context_node_inserted(
             tx,
@@ -1591,21 +1504,13 @@ pub fn append_context_items_at(
             cid,
             parent_id,
             depth,
-            item_id,
+            Some(item_id),
             tx.node_id,
-            rebuild,
+            true,
             &mut PendingKeys::Immediate,
         )?;
-        tx.prepare_cached(
-            "INSERT INTO active_context(session_id, position, node_id, item_id)
-             VALUES(?1, ?2, ?3, ?4)",
-        )?
-        .execute(params![sid, depth, cid, item_id])?;
         parent_id = Some(cid);
         created.push(cid);
-    }
-    if rebuild {
-        rebuild_session_leaves(tx, sid)?;
     }
 
     let last_head = *created.last().unwrap();
@@ -1626,6 +1531,8 @@ pub fn append_context_items_at(
         )?
         .execute(params![sid, last_head, ts, rev])?;
     }
+    rebuild_session_leaves(tx, sid)?;
+    reconcile_active_context(tx, sid)?;
     touch_hot_session(
         tx,
         sid,
@@ -1686,7 +1593,8 @@ pub fn tombstone_session(tx: &mut DbTx<'_>, sid: SessionId) -> Result<bool> {
              SET deleted=1, title='', title_ts='', created_at=0, updated_at=0,
                  status='idle', last_error='', status_ts='',
                  local_status=NULL, local_error='',
-                 model_id='', reasoning_effort=NULL, selection_ts='',
+                 model_id='', reasoning_effort=NULL, cache_ttl=NULL, selection_ts='',
+                 profile_id=NULL, extensions_json='[]', extensions_ts='',
                  active_head=NULL, active_head_ts='', sync_rev=?2
              WHERE id=?1",
         )?
@@ -1708,6 +1616,8 @@ fn cleanup_deleted_session_data(tx: &mut DbTx<'_>, sid: SessionId) -> Result<()>
         .execute([sid])?;
     conn.prepare_cached("DELETE FROM active_context WHERE session_id=?")?
         .execute([sid])?;
+    conn.prepare_cached("DELETE FROM active_system_blocks WHERE session_id=?")?
+        .execute([sid])?;
     conn.prepare_cached("DELETE FROM pending_inputs WHERE session_id=?")?
         .execute([sid])?;
     conn.prepare_cached("DELETE FROM session_leaves WHERE session_id=?")?
@@ -1717,6 +1627,10 @@ fn cleanup_deleted_session_data(tx: &mut DbTx<'_>, sid: SessionId) -> Result<()>
     conn.prepare_cached("DELETE FROM invalidated_warnings WHERE session_id=?")?
         .execute([sid])?;
     conn.prepare_cached("DELETE FROM pruned_context_nodes WHERE session_id=?")?
+        .execute([sid])?;
+    conn.prepare_cached("DELETE FROM context_edges WHERE session_id=?")?
+        .execute([sid])?;
+    conn.prepare_cached("DELETE FROM node_layout WHERE session_id=?")?
         .execute([sid])?;
     conn.prepare_cached("DELETE FROM context_nodes WHERE session_id=?")?
         .execute([sid])?;
@@ -1728,8 +1642,8 @@ fn cleanup_deleted_session_data(tx: &mut DbTx<'_>, sid: SessionId) -> Result<()>
         .execute([sid])?;
     conn.prepare_cached("DELETE FROM sync_hot_sessions WHERE session_id=?")?
         .execute([sid])?;
-    conn.prepare_cached("DELETE FROM sync_vectors WHERE scope=?")?
-        .execute([session_scope(sid)])?;
+    conn.prepare_cached("DELETE FROM sync_vectors WHERE scope=?1 OR scope=?2")?
+        .execute(params![session_scope(sid), session_mut_scope(sid)])?;
     Ok(())
 }
 
@@ -2637,10 +2551,252 @@ fn reconcile_context_flags(tx: &mut DbTx<'_>, sid: SessionId) -> Result<(bool, b
     }
 }
 
+pub fn merge_profile_wire(tx: &mut DbTx<'_>, w: &ProfileWire) -> Result<bool> {
+    id::observe_id(w.id);
+    id::observe_id(w.model_id);
+    for ts in [
+        &w.name_ts,
+        &w.description_ts,
+        &w.selection_ts,
+        &w.system_blocks_ts,
+        &w.content_blocks_ts,
+        &w.extensions_ts,
+        &w.deleted_ts,
+    ] {
+        tx.observe_hlc(ts)?;
+    }
+    let conn = tx.conn;
+    let local = conn
+        .prepare_cached(
+            "SELECT name, name_ts, description, description_ts,
+                    model_id, reasoning_effort, cache_ttl, selection_ts,
+                    system_blocks_json, system_blocks_ts,
+                    content_blocks_json, content_blocks_ts,
+                    extensions_json, extensions_ts,
+                    deleted, deleted_ts
+             FROM profiles WHERE id=?1",
+        )?
+        .query_row([w.id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, ModelId>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, String>(10)?,
+                r.get::<_, String>(11)?,
+                r.get::<_, String>(12)?,
+                r.get::<_, String>(13)?,
+                r.get::<_, bool>(14)?,
+                r.get::<_, String>(15)?,
+            ))
+        })
+        .optional()?;
+    let wire_ttl = sanitize_cache_ttl(w.cache_ttl.as_deref());
+    let merged = match local {
+        None => (
+            w.name.clone(),
+            w.name_ts.clone(),
+            w.description.clone(),
+            w.description_ts.clone(),
+            w.model_id,
+            w.reasoning_effort.clone(),
+            wire_ttl,
+            w.selection_ts.clone(),
+            w.system_blocks_json.clone(),
+            w.system_blocks_ts.clone(),
+            w.content_blocks_json.clone(),
+            w.content_blocks_ts.clone(),
+            w.extensions_json.clone(),
+            w.extensions_ts.clone(),
+            w.deleted,
+            w.deleted_ts.clone(),
+        ),
+        Some((
+            mut name,
+            mut name_ts,
+            mut desc,
+            mut desc_ts,
+            mut mid,
+            mut eff,
+            mut ttl,
+            mut sel_ts,
+            mut sb,
+            mut sb_ts,
+            mut cb,
+            mut cb_ts,
+            mut ext,
+            mut ext_ts,
+            mut del,
+            mut del_ts,
+        )) => {
+            let mut changed = false;
+            changed |= lww_take(&mut name, &mut name_ts, w.name.clone(), &w.name_ts);
+            changed |= lww_take(&mut desc, &mut desc_ts, w.description.clone(), &w.description_ts);
+            changed |= lww_take_triple(
+                &mut mid,
+                &mut eff,
+                &mut ttl,
+                &mut sel_ts,
+                w.model_id,
+                w.reasoning_effort.clone(),
+                wire_ttl,
+                &w.selection_ts,
+            );
+            changed |= lww_take(&mut sb, &mut sb_ts, w.system_blocks_json.clone(), &w.system_blocks_ts);
+            changed |= lww_take(&mut cb, &mut cb_ts, w.content_blocks_json.clone(), &w.content_blocks_ts);
+            changed |= lww_take(&mut ext, &mut ext_ts, w.extensions_json.clone(), &w.extensions_ts);
+            changed |= lww_take(&mut del, &mut del_ts, w.deleted, &w.deleted_ts);
+            if !changed {
+                return Ok(false);
+            }
+            (name, name_ts, desc, desc_ts, mid, eff, ttl, sel_ts, sb, sb_ts, cb, cb_ts, ext, ext_ts, del, del_ts)
+        }
+    };
+    let rev = next_catalog_rev(conn)?;
+    conn.prepare_cached(
+        "INSERT INTO profiles(
+            id, name, name_ts, description, description_ts,
+            model_id, reasoning_effort, cache_ttl, selection_ts,
+            system_blocks_json, system_blocks_ts,
+            content_blocks_json, content_blocks_ts,
+            extensions_json, extensions_ts,
+            deleted, deleted_ts, sync_rev
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+         ON CONFLICT(id) DO UPDATE SET
+            name=excluded.name, name_ts=excluded.name_ts,
+            description=excluded.description, description_ts=excluded.description_ts,
+            model_id=excluded.model_id, reasoning_effort=excluded.reasoning_effort,
+            cache_ttl=excluded.cache_ttl, selection_ts=excluded.selection_ts,
+            system_blocks_json=excluded.system_blocks_json, system_blocks_ts=excluded.system_blocks_ts,
+            content_blocks_json=excluded.content_blocks_json, content_blocks_ts=excluded.content_blocks_ts,
+            extensions_json=excluded.extensions_json, extensions_ts=excluded.extensions_ts,
+            deleted=excluded.deleted, deleted_ts=excluded.deleted_ts,
+            sync_rev=excluded.sync_rev",
+    )?
+    .execute(params![
+        w.id,
+        merged.0,
+        merged.1,
+        merged.2,
+        merged.3,
+        merged.4,
+        merged.5,
+        merged.6,
+        merged.7,
+        merged.8,
+        merged.9,
+        merged.10,
+        merged.11,
+        merged.12,
+        merged.13,
+        merged.14,
+        merged.15,
+        rev
+    ])?;
+    Ok(true)
+}
+
+pub fn merge_extension_wire(tx: &mut DbTx<'_>, w: &ExtensionWire) -> Result<bool> {
+    tx.observe_hlc(&w.hlc_ts)?;
+    let conn = tx.conn;
+    let existing: Option<(String, String)> = conn
+        .prepare_cached("SELECT scope, hlc_ts FROM extensions WHERE id=?1")?
+        .query_row([&w.id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    if let Some((scope, cur_ts)) = existing
+        && (scope != "cluster" || w.hlc_ts <= cur_ts)
+    {
+        return Ok(false);
+    }
+    let rev = next_catalog_rev(conn)?;
+    conn.prepare_cached(
+        "INSERT INTO extensions(id, scope, content_hash, manifest_json, enabled_default, pin_node_id, config_json, deleted, hlc_ts, sync_rev)
+         VALUES(?1, 'cluster', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(id) DO UPDATE SET
+            content_hash=excluded.content_hash,
+            manifest_json=excluded.manifest_json,
+            enabled_default=excluded.enabled_default,
+            pin_node_id=excluded.pin_node_id,
+            config_json=excluded.config_json,
+            deleted=excluded.deleted,
+            hlc_ts=excluded.hlc_ts,
+            sync_rev=excluded.sync_rev",
+    )?
+    .execute(params![
+        w.id,
+        w.content_hash,
+        w.manifest_json,
+        w.enabled_default,
+        w.pin_node_id,
+        w.config_json,
+        w.deleted,
+        w.hlc_ts,
+        rev
+    ])?;
+    Ok(true)
+}
+
+pub fn merge_extension_file_wire(tx: &mut DbTx<'_>, w: &ExtensionFileWire) -> Result<bool> {
+    tx.observe_hlc(&w.hlc_ts)?;
+    let conn = tx.conn;
+    let cur_ts: Option<String> = conn
+        .prepare_cached("SELECT hlc_ts FROM extension_files WHERE ext_id=?1 AND path=?2")?
+        .query_row(params![&w.ext_id, &w.path], |r| r.get(0))
+        .optional()?;
+    if cur_ts.as_deref().is_some_and(|t| w.hlc_ts.as_str() <= t) {
+        return Ok(false);
+    }
+    let rev = next_catalog_rev(conn)?;
+    conn.prepare_cached(
+        "INSERT INTO extension_files(ext_id, path, content, deleted, hlc_ts, sync_rev)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(ext_id, path) DO UPDATE SET
+            content=excluded.content,
+            deleted=excluded.deleted,
+            hlc_ts=excluded.hlc_ts,
+            sync_rev=excluded.sync_rev",
+    )?
+    .execute(params![w.ext_id, w.path, w.content, w.deleted, w.hlc_ts, rev])?;
+    Ok(true)
+}
+
+pub fn merge_ext_kv_wire(tx: &mut DbTx<'_>, w: &ExtKvWire) -> Result<bool> {
+    tx.observe_hlc(&w.hlc_ts)?;
+    let conn = tx.conn;
+    let cur_ts: Option<String> = conn
+        .prepare_cached("SELECT hlc_ts FROM ext_kv WHERE ext_id=?1 AND key=?2")?
+        .query_row(params![&w.ext_id, &w.key], |r| r.get(0))
+        .optional()?;
+    if cur_ts.as_deref().is_some_and(|t| w.hlc_ts.as_str() <= t) {
+        return Ok(false);
+    }
+    let rev = next_catalog_rev(conn)?;
+    conn.prepare_cached(
+        "INSERT INTO ext_kv(ext_id, key, value_json, deleted, hlc_ts, sync_rev)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(ext_id, key) DO UPDATE SET
+            value_json=excluded.value_json,
+            deleted=excluded.deleted,
+            hlc_ts=excluded.hlc_ts,
+            sync_rev=excluded.sync_rev",
+    )?
+    .execute(params![w.ext_id, w.key, w.value_json, w.deleted, w.hlc_ts, rev])?;
+    Ok(true)
+}
+
 pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionMergeResult> {
     id::observe_id(w.id);
     if !w.model_id.is_empty() {
         let _ = id::observe_id_str(&w.model_id);
+    }
+    if let Some(pid) = w.profile_id {
+        id::observe_id(pid);
     }
     if let Some(head) = w.active_head {
         id::observe_id(head);
@@ -2649,6 +2805,7 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
         &w.title_ts,
         &w.status_ts,
         &w.selection_ts,
+        &w.extensions_ts,
         &w.active_head_ts,
     ] {
         tx.observe_hlc(ts)?;
@@ -2660,6 +2817,7 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
             "SELECT title, title_ts, created_at, updated_at,
                     status, last_error, status_ts,
                     model_id, reasoning_effort, cache_ttl, selection_ts,
+                    profile_id, extensions_json, extensions_ts,
                     active_head, active_head_ts, deleted
              FROM sessions WHERE id=?",
         )?
@@ -2676,14 +2834,17 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<String>>(9)?,
                 r.get::<_, String>(10)?,
-                r.get::<_, Option<ContextNodeId>>(11)?,
+                r.get::<_, Option<ProfileId>>(11)?,
                 r.get::<_, String>(12)?,
-                r.get::<_, bool>(13)?,
+                r.get::<_, String>(13)?,
+                r.get::<_, Option<ContextNodeId>>(14)?,
+                r.get::<_, String>(15)?,
+                r.get::<_, bool>(16)?,
             ))
         })
         .optional()?;
 
-    if local.as_ref().is_some_and(|r| r.13) {
+    if local.as_ref().is_some_and(|r| r.16) {
         return Ok(SessionMergeResult::Unchanged);
     }
     if w.deleted {
@@ -2692,13 +2853,15 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
             "INSERT INTO sessions(
                 id, title, title_ts, created_at, updated_at,
                 status, last_error, status_ts, model_id, reasoning_effort, cache_ttl, selection_ts,
+                profile_id, extensions_json, extensions_ts,
                 active_head, active_head_ts, deleted, sync_rev
-             ) VALUES(?1,'','',0,0,'idle','','','',NULL,NULL,'',NULL,'',1,?2)
+             ) VALUES(?1,'','',0,0,'idle','','','',NULL,NULL,'',NULL,'[]','',NULL,'',1,?2)
              ON CONFLICT(id) DO UPDATE SET
                 deleted=1, title='', title_ts='', created_at=0, updated_at=0,
                 status='idle', last_error='', status_ts='',
                 local_status=NULL, local_error='',
                 model_id='', reasoning_effort=NULL, cache_ttl=NULL, selection_ts='',
+                profile_id=NULL, extensions_json='[]', extensions_ts='',
                 active_head=NULL, active_head_ts='', sync_rev=excluded.sync_rev",
         )?
         .execute(params![w.id, rev])?;
@@ -2713,6 +2876,11 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
 
     let wire_status = if w.status == "paused" { "paused" } else { "idle" };
     let wire_cache_ttl = sanitize_cache_ttl(w.cache_ttl.as_deref());
+    let wire_exts = if serde_json::from_str::<Value>(&w.extensions_json).is_ok_and(|v| v.is_array()) {
+        w.extensions_json.clone()
+    } else {
+        "[]".to_owned()
+    };
     let bounded_wire_err = crate::calls::truncate_utf8(
         w.last_error.as_str(),
         crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES,
@@ -2735,6 +2903,9 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
         reasoning_effort,
         cache_ttl,
         selection_ts,
+        profile_id,
+        extensions_json,
+        extensions_ts,
         active_head,
         active_head_ts,
         check_context,
@@ -2751,6 +2922,9 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
             w.reasoning_effort.clone(),
             wire_cache_ttl,
             w.selection_ts.clone(),
+            w.profile_id,
+            wire_exts,
+            w.extensions_ts.clone(),
             w.active_head,
             w.active_head_ts.clone(),
             w.active_head.is_some(),
@@ -2767,6 +2941,9 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
             mut reasoning_effort,
             mut cache_ttl,
             mut selection_ts,
+            mut profile_id,
+            mut extensions_json,
+            mut extensions_ts,
             mut active_head,
             mut active_head_ts,
             _,
@@ -2804,6 +2981,16 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
                     &w.selection_ts,
                 );
             }
+            if profile_id.is_none() && w.profile_id.is_some() {
+                profile_id = w.profile_id;
+                changed = true;
+            }
+            changed |= lww_take(
+                &mut extensions_json,
+                &mut extensions_ts,
+                wire_exts,
+                &w.extensions_ts,
+            );
             let head_changed = lww_take(
                 &mut active_head,
                 &mut active_head_ts,
@@ -2825,6 +3012,9 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
                 reasoning_effort,
                 cache_ttl,
                 selection_ts,
+                profile_id,
+                extensions_json,
+                extensions_ts,
                 active_head,
                 active_head_ts,
                 head_changed,
@@ -2837,14 +3027,17 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
         "INSERT INTO sessions(
             id, title, title_ts, created_at, updated_at,
             status, last_error, status_ts, model_id, reasoning_effort, cache_ttl, selection_ts,
+            profile_id, extensions_json, extensions_ts,
             active_head, active_head_ts, deleted, sync_rev
-         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,0,?15)
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,0,?18)
          ON CONFLICT(id) DO UPDATE SET
             title=excluded.title, title_ts=excluded.title_ts,
             created_at=excluded.created_at, updated_at=excluded.updated_at,
             status=excluded.status, last_error=excluded.last_error, status_ts=excluded.status_ts,
             model_id=excluded.model_id, reasoning_effort=excluded.reasoning_effort,
             cache_ttl=excluded.cache_ttl, selection_ts=excluded.selection_ts,
+            profile_id=coalesce(sessions.profile_id, excluded.profile_id),
+            extensions_json=excluded.extensions_json, extensions_ts=excluded.extensions_ts,
             active_head=excluded.active_head, active_head_ts=excluded.active_head_ts,
             sync_rev=excluded.sync_rev",
     )?
@@ -2861,6 +3054,9 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
         reasoning_effort,
         cache_ttl,
         selection_ts,
+        profile_id,
+        extensions_json,
+        extensions_ts,
         active_head,
         active_head_ts,
         rev
@@ -3070,6 +3266,30 @@ pub fn apply_catalog_delta(
                     out.catalog_changed = true;
                 }
             }
+            for p in &delta.profiles {
+                if merge_profile_wire(tx, p)? {
+                    out.changed = true;
+                    out.catalog_changed = true;
+                }
+            }
+            for e in &delta.extensions {
+                if merge_extension_wire(tx, e)? {
+                    out.changed = true;
+                    out.catalog_changed = true;
+                }
+            }
+            for f in &delta.extension_files {
+                if merge_extension_file_wire(tx, f)? {
+                    out.changed = true;
+                    out.catalog_changed = true;
+                }
+            }
+            for kv in &delta.ext_kv {
+                if merge_ext_kv_wire(tx, kv)? {
+                    out.changed = true;
+                    out.catalog_changed = true;
+                }
+            }
         }
         if sender_scopes.secrets_write {
             for s in &delta.mcp_servers {
@@ -3243,6 +3463,15 @@ pub fn apply_session_delta(
             .iter()
             .map(|i| i.origin_node_id.as_str())
             .chain(delta.context_nodes.iter().map(|n| n.origin_node_id.as_str()))
+            .chain(
+                delta
+                    .context_nodes
+                    .iter()
+                    .filter(|n| !n.mut_node_id.is_empty())
+                    .map(|n| n.mut_node_id.as_str()),
+            )
+            .chain(delta.context_edges.iter().map(|e| e.origin_node_id.as_str()))
+            .chain(delta.node_layout.iter().map(|l| l.origin_node_id.as_str()))
             .chain(delta.turn_settled.iter().map(|t| t.origin_node_id.as_str()))
             .chain(
                 delta
@@ -3256,7 +3485,8 @@ pub fn apply_session_delta(
                     .iter()
                     .map(|p| p.origin_node_id.as_str()),
             )
-            .chain(delta.advanced_vector.keys().map(String::as_str));
+            .chain(delta.advanced_vector.keys().map(String::as_str))
+            .chain(delta.advanced_mut_vector.keys().map(String::as_str));
         for origin in origins {
             let allowed = if let Some(&v) = origin_cache.get(origin) {
                 v
@@ -3312,11 +3542,17 @@ pub fn apply_session_delta(
         }
 
         let scope = session_scope(sid);
+        let mut_scope = session_mut_scope(sid);
         let mut content_touched = false;
+        let mut edges_changed = false;
         let mut inserted_nodes = Vec::new();
         let mut pruned_inserted = false;
         let mut prev_max_visible: Option<ItemId> = None;
-        let prev_active_pos: i64 = if !delta.items.is_empty() || !delta.context_nodes.is_empty() || !delta.pruned_context_nodes.is_empty() {
+        let prev_active_pos: i64 = if !delta.items.is_empty()
+            || !delta.context_nodes.is_empty()
+            || !delta.context_edges.is_empty()
+            || !delta.pruned_context_nodes.is_empty()
+        {
             conn.prepare_cached("SELECT coalesce(max(position), -1) FROM active_context WHERE session_id=?1")?
                 .query_row([sid], |r| r.get(0))?
         } else { -1 };
@@ -3412,57 +3648,222 @@ pub fn apply_session_delta(
         for node in &delta.context_nodes {
             id::observe_id(node.id);
             id::observe_id(node.session_id);
-            id::observe_id(node.item_id);
+            if let Some(iid) = node.item_id {
+                id::observe_id(iid);
+            }
             if let Some(p) = node.parent_id {
                 id::observe_id(p);
             }
             if node.session_id != sid {
                 return Err(Error::bad("context_node session mismatch"));
             }
-            if !newly_inserted_items.contains(&node.item_id) {
-                let was_unbranched: bool = conn
+            if !node.payload_ts.is_empty() {
+                tx.observe_hlc(&node.payload_ts)?;
+            }
+            if let Some(iid) = node.item_id
+                && !newly_inserted_items.contains(&iid)
+            {
+                let was_unbranched: bool = tx
                     .prepare_cached(
                         "SELECT EXISTS(SELECT 1 FROM items WHERE id=?1 AND session_id=?2)
                            AND NOT EXISTS(SELECT 1 FROM context_nodes WHERE session_id=?2 AND item_id=?1)",
                     )?
-                    .query_row(params![node.item_id, sid], |r| r.get(0))?;
+                    .query_row(params![iid, sid], |r| r.get(0))?;
                 if was_unbranched {
-                    newly_branched_preexisting.insert(node.item_id);
+                    newly_branched_preexisting.insert(iid);
                 }
             }
-            let ins = conn
-                .prepare_cached(
-                    "INSERT INTO context_nodes(
-                        id, session_id, parent_id, depth, item_id, origin_node_id, origin_seq
-                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                     ON CONFLICT(id) DO NOTHING",
+            let existing_ts: Option<String> = tx
+                .prepare_cached("SELECT payload_ts FROM context_nodes WHERE id=?1 AND session_id=?2")?
+                .query_row(params![node.id, sid], |r| r.get(0))
+                .optional()?;
+            if existing_ts.is_none() {
+                let ins = tx
+                    .prepare_cached(
+                        "INSERT INTO context_nodes(
+                            id, session_id, parent_id, depth, kind, item_id, turn_group_id,
+                            payload, send_to_llm, payload_ts, mut_node_id, mut_seq, origin_node_id, origin_seq
+                         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                         ON CONFLICT(id) DO NOTHING",
+                    )?
+                    .execute(params![
+                        node.id,
+                        sid,
+                        node.parent_id,
+                        node.depth,
+                        &node.kind,
+                        node.item_id,
+                        &node.turn_group_id,
+                        &node.payload,
+                        i64::from(node.send_to_llm),
+                        &node.payload_ts,
+                        &node.mut_node_id,
+                        node.mut_seq,
+                        &node.origin_node_id,
+                        node.origin_seq
+                    ])?;
+                if ins > 0 {
+                    if node.kind == "content_block" {
+                        let mut att_refs = HashSet::new();
+                        collect_attachment_refs_from_item(&node.payload, &mut att_refs);
+                        for aid in att_refs {
+                            tx.prepare_cached(
+                                "INSERT INTO item_attachments(session_id, item_id, attachment_id)
+                                 VALUES(?1, ?2, ?3) ON CONFLICT DO NOTHING",
+                            )?
+                            .execute(params![sid, node.id.as_str(), aid])?;
+                        }
+                    }
+                    on_context_node_inserted(
+                        tx.conn,
+                        sid,
+                        node.id,
+                        node.parent_id,
+                        node.depth,
+                        node.item_id,
+                        &node.origin_node_id,
+                        true,
+                        &mut keys,
+                    )?;
+                    out.changed = true;
+                    content_touched = true;
+                    inserted_nodes.push(node);
+                }
+            } else if let Some(cur_ts) = existing_ts
+                && !node.payload_ts.is_empty()
+                && node.payload_ts > cur_ts
+            {
+                tx.prepare_cached(
+                    "UPDATE context_nodes
+                     SET payload=?3, payload_ts=?4, mut_node_id=?5, mut_seq=?6
+                     WHERE id=?1 AND session_id=?2",
                 )?
                 .execute(params![
                     node.id,
                     sid,
-                    node.parent_id,
-                    node.depth,
-                    node.item_id,
-                    &node.origin_node_id,
-                    node.origin_seq
+                    &node.payload,
+                    &node.payload_ts,
+                    &node.mut_node_id,
+                    node.mut_seq
                 ])?;
-            if ins > 0 {
-                on_context_node_inserted(
-                    conn,
-                    sid,
-                    node.id,
-                    node.parent_id,
-                    node.depth,
-                    node.item_id,
-                    &node.origin_node_id,
-                    true,
-                    &mut keys,
-                )?;
+                if node.kind == "content_block" {
+                    tx.prepare_cached(
+                        "DELETE FROM item_attachments WHERE session_id=?1 AND item_id=?2",
+                    )?
+                    .execute(params![sid, node.id.as_str()])?;
+                    let mut att_refs = HashSet::new();
+                    collect_attachment_refs_from_item(&node.payload, &mut att_refs);
+                    for aid in att_refs {
+                        tx.prepare_cached(
+                            "INSERT INTO item_attachments(session_id, item_id, attachment_id)
+                             VALUES(?1, ?2, ?3) ON CONFLICT DO NOTHING",
+                        )?
+                        .execute(params![sid, node.id.as_str(), aid])?;
+                    }
+                }
+                tx.invalidate_validation(sid);
                 out.changed = true;
                 content_touched = true;
-                inserted_nodes.push(node);
             }
         }
+
+        for edge in &delta.context_edges {
+            id::observe_id(edge.session_id);
+            id::observe_id(edge.child_id);
+            id::observe_id(edge.parent_id);
+            if edge.session_id != sid {
+                return Err(Error::bad("context_edge session mismatch"));
+            }
+            if !edge.hlc_ts.is_empty() {
+                tx.observe_hlc(&edge.hlc_ts)?;
+            }
+            let cur_ts: Option<String> = tx
+                .prepare_cached(
+                    "SELECT hlc_ts FROM context_edges WHERE session_id=?1 AND child_id=?2 AND parent_id=?3",
+                )?
+                .query_row(params![sid, edge.child_id, edge.parent_id], |r| r.get(0))
+                .optional()?;
+            if cur_ts.as_deref().is_none_or(|t| edge.hlc_ts.as_str() > t) {
+                tx.prepare_cached(
+                    "INSERT INTO context_edges(session_id, child_id, parent_id, ord, deleted, hlc_ts, origin_node_id, origin_seq)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(session_id, child_id, parent_id) DO UPDATE SET
+                        ord=excluded.ord,
+                        deleted=excluded.deleted,
+                        hlc_ts=excluded.hlc_ts,
+                        origin_node_id=excluded.origin_node_id,
+                        origin_seq=excluded.origin_seq",
+                )?
+                .execute(params![
+                    sid,
+                    edge.child_id,
+                    edge.parent_id,
+                    edge.ord,
+                    i64::from(edge.deleted),
+                    &edge.hlc_ts,
+                    &edge.origin_node_id,
+                    edge.origin_seq
+                ])?;
+                let primary: Option<ContextNodeId> = tx
+                    .prepare_cached(
+                        "SELECT parent_id FROM context_edges
+                         WHERE session_id=?1 AND child_id=?2 AND deleted=0
+                         ORDER BY ord ASC, parent_id ASC LIMIT 1",
+                    )?
+                    .query_row(params![sid, edge.child_id], |r| r.get(0))
+                    .optional()?;
+                tx.prepare_cached(
+                    "UPDATE context_nodes SET parent_id=?3 WHERE id=?1 AND session_id=?2",
+                )?
+                .execute(params![edge.child_id, sid, primary])?;
+                out.changed = true;
+                content_touched = true;
+                edges_changed = true;
+            }
+        }
+
+        for layout in &delta.node_layout {
+            id::observe_id(layout.session_id);
+            if layout.session_id != sid {
+                return Err(Error::bad("node_layout session mismatch"));
+            }
+            if !layout.hlc_ts.is_empty() {
+                tx.observe_hlc(&layout.hlc_ts)?;
+            }
+            let cur_ts: Option<String> = tx
+                .prepare_cached(
+                    "SELECT hlc_ts FROM node_layout WHERE session_id=?1 AND node_id=?2",
+                )?
+                .query_row(params![sid, &layout.node_id], |r| r.get(0))
+                .optional()?;
+            if cur_ts.as_deref().is_none_or(|t| layout.hlc_ts.as_str() > t) {
+                tx.prepare_cached(
+                    "INSERT INTO node_layout(session_id, node_id, x, y, collapsed, color, hlc_ts, origin_node_id, origin_seq)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(session_id, node_id) DO UPDATE SET
+                        x=excluded.x,
+                        y=excluded.y,
+                        collapsed=excluded.collapsed,
+                        color=excluded.color,
+                        hlc_ts=excluded.hlc_ts,
+                        origin_node_id=excluded.origin_node_id,
+                        origin_seq=excluded.origin_seq",
+                )?
+                .execute(params![
+                    sid,
+                    &layout.node_id,
+                    layout.x,
+                    layout.y,
+                    i64::from(layout.collapsed),
+                    &layout.color,
+                    &layout.hlc_ts,
+                    &layout.origin_node_id,
+                    layout.origin_seq
+                ])?;
+                out.changed = true;
+            }
+        }
+        let conn = tx.conn;
 
         for ts in &delta.turn_settled {
             id::observe_id(ts.context_node_id);
@@ -3553,8 +3954,12 @@ pub fn apply_session_delta(
             }
         }
 
+        for (origin_node_id, &claimed_seq) in &delta.advanced_mut_vector {
+            advance_vector(conn, &mut_scope, origin_node_id, claimed_seq)?;
+        }
+
         let mut extension = None;
-        if pruned_inserted {
+        if pruned_inserted || edges_changed {
             tx.invalidate_validation(sid);
             rebuild_session_leaves(tx, sid)?;
         } else if let (Some(first), Some(last)) = (inserted_nodes.first(), inserted_nodes.last()) {
@@ -3566,7 +3971,7 @@ pub fn apply_session_delta(
                 rebuild_session_leaves(tx, sid)?;
             }
         }
-        if (pruned_inserted || !inserted_nodes.is_empty())
+        if (pruned_inserted || edges_changed || !inserted_nodes.is_empty())
             && (had_pruned || pruned_inserted)
             && ensure_active_head_not_pruned(tx, sid, extension)?
         {
@@ -3584,7 +3989,7 @@ pub fn apply_session_delta(
                 ActiveContextChange::Appended(_) => {
                     let mut appended_stmt = conn.prepare_cached(
                         "SELECT item_id FROM active_context
-                         WHERE session_id=?1 AND position>?2
+                         WHERE session_id=?1 AND position>?2 AND item_id IS NOT NULL
                          ORDER BY position ASC",
                     )?;
                     let appended_ids = appended_stmt
@@ -3645,6 +4050,10 @@ enum CatalogKey {
     Provider(ProviderId),
     Model(ModelId),
     Mcp(McpServerId),
+    Profile(ProfileId),
+    Extension(String),
+    ExtensionFile(String, String),
+    ExtKv(String, String),
     Session(SessionId),
 }
 
@@ -3741,6 +4150,43 @@ fn model_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ModelWire> {
     })
 }
 
+fn profile_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProfileWire> {
+    Ok(ProfileWire {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        name_ts: r.get(2)?,
+        description: r.get(3)?,
+        description_ts: r.get(4)?,
+        model_id: r.get(5)?,
+        reasoning_effort: r.get(6)?,
+        cache_ttl: r.get(7)?,
+        selection_ts: r.get(8)?,
+        system_blocks_json: r.get(9)?,
+        system_blocks_ts: r.get(10)?,
+        content_blocks_json: r.get(11)?,
+        content_blocks_ts: r.get(12)?,
+        extensions_json: r.get(13)?,
+        extensions_ts: r.get(14)?,
+        deleted: r.get(15)?,
+        deleted_ts: r.get(16)?,
+        sync_rev: r.get(17)?,
+    })
+}
+
+fn extension_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExtensionWire> {
+    Ok(ExtensionWire {
+        id: r.get(0)?,
+        content_hash: r.get(1)?,
+        manifest_json: r.get(2)?,
+        enabled_default: r.get(3)?,
+        pin_node_id: r.get(4)?,
+        config_json: r.get(5)?,
+        deleted: r.get(6)?,
+        hlc_ts: r.get(7)?,
+        sync_rev: r.get(8)?,
+    })
+}
+
 fn session_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionWire> {
     Ok(SessionWire {
         id: r.get(0)?,
@@ -3758,10 +4204,13 @@ fn session_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionWire>
         reasoning_effort: r.get(9)?,
         cache_ttl: r.get(10)?,
         selection_ts: r.get(11)?,
-        active_head: r.get(12)?,
-        active_head_ts: r.get(13)?,
-        deleted: r.get(14)?,
-        sync_rev: r.get(15)?,
+        profile_id: r.get(12)?,
+        extensions_json: r.get(13)?,
+        extensions_ts: r.get(14)?,
+        active_head: r.get(15)?,
+        active_head_ts: r.get(16)?,
+        deleted: r.get(17)?,
+        sync_rev: r.get(18)?,
     })
 }
 
@@ -3864,6 +4313,83 @@ pub fn read_catalog_delta(
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         collect_bounded_metas(list, |m| m.sync_rev, &mut metas, &mut safe_ceiling);
+
+        let mut pstmt = conn.prepare_cached(size_sql!(
+            has_octet_length,
+            "SELECT id, sync_rev,
+                    octet_length(name) + octet_length(description)
+                    + octet_length(system_blocks_json) + octet_length(content_blocks_json)
+                    + octet_length(extensions_json) + 512
+             FROM profiles WHERE sync_rev > ?1
+             ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
+        ))?;
+        let plist = pstmt
+            .query_map(params![since_rev, DELTA_PAGE_LIMIT as i64], |r| {
+                let raw_bytes: i64 = r.get(2)?;
+                Ok(CatalogMeta {
+                    sync_rev: r.get(1)?,
+                    est_bytes: usize::try_from(raw_bytes).unwrap_or(512).saturating_mul(2).saturating_add(256),
+                    key: CatalogKey::Profile(r.get(0)?),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        collect_bounded_metas(plist, |m| m.sync_rev, &mut metas, &mut safe_ceiling);
+
+        let mut estmt = conn.prepare_cached(size_sql!(
+            has_octet_length,
+            "SELECT id, sync_rev,
+                    octet_length(manifest_json) + octet_length(config_json) + 384
+             FROM extensions WHERE scope = 'cluster' AND sync_rev > ?1
+             ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
+        ))?;
+        let elist = estmt
+            .query_map(params![since_rev, DELTA_PAGE_LIMIT as i64], |r| {
+                let raw_bytes: i64 = r.get(2)?;
+                Ok(CatalogMeta {
+                    sync_rev: r.get(1)?,
+                    est_bytes: usize::try_from(raw_bytes).unwrap_or(512).saturating_mul(2).saturating_add(256),
+                    key: CatalogKey::Extension(r.get(0)?),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        collect_bounded_metas(elist, |m| m.sync_rev, &mut metas, &mut safe_ceiling);
+
+        let mut fstmt = conn.prepare_cached(
+            "SELECT f.ext_id, f.path, f.sync_rev, length(f.content) + 256
+             FROM extension_files f
+             JOIN extensions e ON e.id = f.ext_id AND e.scope = 'cluster'
+             WHERE f.sync_rev > ?1
+             ORDER BY f.sync_rev ASC, f.ext_id ASC, f.path ASC LIMIT (?2+0)",
+        )?;
+        let flist = fstmt
+            .query_map(params![since_rev, DELTA_PAGE_LIMIT as i64], |r| {
+                let raw_bytes: i64 = r.get(3)?;
+                Ok(CatalogMeta {
+                    sync_rev: r.get(2)?,
+                    est_bytes: usize::try_from(raw_bytes).unwrap_or(512).saturating_add(256),
+                    key: CatalogKey::ExtensionFile(r.get(0)?, r.get(1)?),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        collect_bounded_metas(flist, |m| m.sync_rev, &mut metas, &mut safe_ceiling);
+
+        let mut kvstmt = conn.prepare_cached(size_sql!(
+            has_octet_length,
+            "SELECT ext_id, key, sync_rev, octet_length(value_json) + 256
+             FROM ext_kv WHERE sync_rev > ?1
+             ORDER BY sync_rev ASC, ext_id ASC, key ASC LIMIT (?2+0)"
+        ))?;
+        let kvlist = kvstmt
+            .query_map(params![since_rev, DELTA_PAGE_LIMIT as i64], |r| {
+                let raw_bytes: i64 = r.get(3)?;
+                Ok(CatalogMeta {
+                    sync_rev: r.get(2)?,
+                    est_bytes: usize::try_from(raw_bytes).unwrap_or(256).saturating_mul(2).saturating_add(192),
+                    key: CatalogKey::ExtKv(r.get(0)?, r.get(1)?),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        collect_bounded_metas(kvlist, |m| m.sync_rev, &mut metas, &mut safe_ceiling);
     }
 
     if peer_scopes.secrets_read {
@@ -3939,6 +4465,10 @@ pub fn read_catalog_delta(
     let mut providers = Vec::new();
     let mut models = Vec::new();
     let mut servers = Vec::new();
+    let mut profiles = Vec::new();
+    let mut extensions = Vec::new();
+    let mut ext_files = Vec::new();
+    let mut ext_kvs = Vec::new();
     let mut sessions = Vec::new();
     for (idx, meta) in metas.into_iter().enumerate() {
         if idx > 0 && total_bytes.saturating_add(meta.est_bytes) > MAX_DELTA_BYTES {
@@ -3951,6 +4481,10 @@ pub fn read_catalog_delta(
             CatalogKey::Provider(id) => providers.push(id),
             CatalogKey::Model(id) => models.push(id),
             CatalogKey::Mcp(id) => servers.push(id),
+            CatalogKey::Profile(id) => profiles.push(id),
+            CatalogKey::Extension(id) => extensions.push(id),
+            CatalogKey::ExtensionFile(eid, path) => ext_files.push((eid, path)),
+            CatalogKey::ExtKv(eid, k) => ext_kvs.push((eid, k)),
             CatalogKey::Session(id) => sessions.push(id),
         }
     }
@@ -3990,10 +4524,74 @@ pub fn read_catalog_delta(
             mcp_wire_from_row,
         )?;
     }
+    delta.profiles = page_rows(
+        conn,
+        "SELECT p.id, name, name_ts, description, description_ts,
+                model_id, reasoning_effort, cache_ttl, selection_ts,
+                system_blocks_json, system_blocks_ts,
+                content_blocks_json, content_blocks_ts,
+                extensions_json, extensions_ts,
+                deleted, deleted_ts, sync_rev, j.key
+         FROM json_each(?1) j CROSS JOIN profiles p WHERE p.id=j.value",
+        &profiles,
+        profile_wire_from_row,
+    )?;
+    delta.extensions = page_rows(
+        conn,
+        "SELECT e.id, content_hash, manifest_json, enabled_default, pin_node_id, config_json, deleted, hlc_ts, sync_rev, j.key
+         FROM json_each(?1) j CROSS JOIN extensions e WHERE e.id=j.value AND e.scope='cluster'",
+        &extensions,
+        extension_wire_from_row,
+    )?;
+    if !ext_files.is_empty() {
+        let mut fstmt = conn.prepare_cached(
+            "SELECT ext_id, path, content, deleted, hlc_ts, sync_rev FROM extension_files WHERE ext_id=?1 AND path=?2",
+        )?;
+        for (eid, path) in ext_files {
+            if let Some(row) = fstmt
+                .query_row(params![eid, path], |r| {
+                    Ok(ExtensionFileWire {
+                        ext_id: r.get(0)?,
+                        path: r.get(1)?,
+                        content: r.get(2)?,
+                        deleted: r.get(3)?,
+                        hlc_ts: r.get(4)?,
+                        sync_rev: r.get(5)?,
+                    })
+                })
+                .optional()?
+            {
+                delta.extension_files.push(row);
+            }
+        }
+    }
+    if !ext_kvs.is_empty() {
+        let mut kstmt = conn.prepare_cached(
+            "SELECT ext_id, key, value_json, deleted, hlc_ts, sync_rev FROM ext_kv WHERE ext_id=?1 AND key=?2",
+        )?;
+        for (eid, key) in ext_kvs {
+            if let Some(row) = kstmt
+                .query_row(params![eid, key], |r| {
+                    Ok(ExtKvWire {
+                        ext_id: r.get(0)?,
+                        key: r.get(1)?,
+                        value_json: r.get(2)?,
+                        deleted: r.get(3)?,
+                        hlc_ts: r.get(4)?,
+                        sync_rev: r.get(5)?,
+                    })
+                })
+                .optional()?
+            {
+                delta.ext_kv.push(row);
+            }
+        }
+    }
     delta.sessions = page_rows(
         conn,
         "SELECT sessions.id, title, title_ts, created_at, updated_at,
                 status, last_error, status_ts, model_id, reasoning_effort, cache_ttl, selection_ts,
+                profile_id, extensions_json, extensions_ts,
                 active_head, active_head_ts, deleted, sync_rev, j.key
          FROM json_each(?1) j CROSS JOIN sessions WHERE sessions.id=j.value",
         &sessions,
@@ -4003,6 +4601,10 @@ pub fn read_catalog_delta(
     if delta.providers.is_empty()
         && delta.models.is_empty()
         && delta.mcp_servers.is_empty()
+        && delta.profiles.is_empty()
+        && delta.extensions.is_empty()
+        && delta.extension_files.is_empty()
+        && delta.ext_kv.is_empty()
         && delta.sessions.is_empty()
     {
         delta.next_rev = head_rev;
@@ -4109,7 +4711,7 @@ struct SessionEventMeta {
     key: SessionEventKey,
 }
 
-fn collect_attachment_ids_from_value(val: &Value, out: &mut HashSet<AttachmentId>) {
+pub(crate) fn collect_attachment_ids_from_value(val: &Value, out: &mut HashSet<AttachmentId>) {
     for field in ["content", "output", "summary"] {
         if let Some(arr) = val.get(field).and_then(Value::as_array) {
             for part in arr {
@@ -4135,6 +4737,7 @@ pub fn read_session_delta(
     has_octet_length: bool,
     sid: SessionId,
     remote_vector: &BTreeMap<String, i64>,
+    remote_mut_vector: &BTreeMap<String, i64>,
 ) -> Result<SessionDelta> {
     let deleted: bool = conn
         .prepare_cached("SELECT coalesce((SELECT deleted FROM sessions WHERE id=?), 0)")?
@@ -4147,15 +4750,20 @@ pub fn read_session_delta(
             attachments: Vec::new(),
             items: Vec::new(),
             context_nodes: Vec::new(),
+            context_edges: Vec::new(),
+            node_layout: Vec::new(),
             turn_settled: Vec::new(),
             invalidated_warnings: Vec::new(),
             pruned_context_nodes: Vec::new(),
             advanced_vector: BTreeMap::new(),
+            advanced_mut_vector: BTreeMap::new(),
         });
     }
 
     let scope = session_scope(sid);
+    let mut_scope = session_mut_scope(sid);
     let local_vec = read_vector(conn, &scope)?;
+    let local_mut_vec = read_vector(conn, &mut_scope)?;
     let mut delta = SessionDelta {
         session_id: sid,
         deleted: false,
@@ -4163,20 +4771,27 @@ pub fn read_session_delta(
         attachments: Vec::new(),
         items: Vec::new(),
         context_nodes: Vec::new(),
+        context_edges: Vec::new(),
+        node_layout: Vec::new(),
         turn_settled: Vec::new(),
         invalidated_warnings: Vec::new(),
         pruned_context_nodes: Vec::new(),
         advanced_vector: BTreeMap::new(),
+        advanced_mut_vector: BTreeMap::new(),
     };
     let mut total_bytes = 0usize;
-    if local_vec
+    let append_caught_up = local_vec
         .iter()
-        .all(|(origin, &seq)| seq <= remote_vector.get(origin).copied().unwrap_or(0))
-    {
+        .all(|(origin, &seq)| seq <= remote_vector.get(origin).copied().unwrap_or(0));
+    let mut_caught_up = local_mut_vec
+        .iter()
+        .all(|(origin, &seq)| seq <= remote_mut_vector.get(origin).copied().unwrap_or(0));
+    if append_caught_up && mut_caught_up {
         return Ok(delta);
     }
     let mut inline_bytes = 0usize;
     let mut referenced_attachments = HashSet::new();
+    let mut emitted_node_ids: HashSet<ContextNodeId> = HashSet::new();
 
     let mut item_meta_stmt = conn.prepare_cached(size_sql!(
         has_octet_length,
@@ -4185,12 +4800,13 @@ pub fn read_session_delta(
          WHERE session_id=?1 AND origin_node_id=?2 AND origin_seq>?3
          ORDER BY origin_seq ASC, id ASC LIMIT (?4+0)"
     ))?;
-    let mut node_meta_stmt = conn.prepare_cached(
-        "SELECT id, origin_seq
+    let mut node_meta_stmt = conn.prepare_cached(size_sql!(
+        has_octet_length,
+        "SELECT id, origin_seq, octet_length(payload)
          FROM context_nodes
          WHERE session_id=?1 AND origin_node_id=?2 AND origin_seq>?3
-         ORDER BY origin_seq ASC, id ASC LIMIT (?4+0)",
-    )?;
+         ORDER BY origin_seq ASC, id ASC LIMIT (?4+0)"
+    ))?;
     let mut settled_meta_stmt = conn.prepare_cached(
         "SELECT context_node_id, origin_seq
          FROM turn_settled
@@ -4245,9 +4861,10 @@ pub fn read_session_delta(
                 .query_map(
                     params![sid, &origin_node_id, remote_seq, DELTA_PAGE_LIMIT as i64],
                     |r| {
+                        let plen = usize::try_from(r.get::<_, i64>(2)?).unwrap_or(0);
                         Ok(SessionEventMeta {
                             origin_seq: r.get(1)?,
-                            unpacked_bytes: 256,
+                            unpacked_bytes: plen.saturating_add(384),
                             key: SessionEventKey::ContextNode(r.get(0)?),
                         })
                     },
@@ -4399,9 +5016,10 @@ pub fn read_session_delta(
             }
             delta.items.push(item);
         }
-        delta.context_nodes.extend(page_rows(
+        let loaded_nodes = page_rows(
             conn,
-            "SELECT n.id, session_id, parent_id, depth, item_id, origin_node_id, origin_seq, j.key
+            "SELECT n.id, session_id, parent_id, depth, kind, item_id, turn_group_id,
+                    payload, send_to_llm, payload_ts, mut_node_id, mut_seq, origin_node_id, origin_seq, j.key
              FROM json_each(?1) j CROSS JOIN context_nodes n WHERE n.id=j.value",
             &nodes,
             |r| {
@@ -4410,12 +5028,26 @@ pub fn read_session_delta(
                     session_id: r.get(1)?,
                     parent_id: r.get(2)?,
                     depth: r.get(3)?,
-                    item_id: r.get(4)?,
-                    origin_node_id: r.get(5)?,
-                    origin_seq: r.get(6)?,
+                    kind: r.get(4)?,
+                    item_id: r.get(5)?,
+                    turn_group_id: r.get(6)?,
+                    payload: r.get(7)?,
+                    send_to_llm: r.get::<_, i64>(8)? != 0,
+                    payload_ts: r.get(9)?,
+                    mut_node_id: r.get(10)?,
+                    mut_seq: r.get(11)?,
+                    origin_node_id: r.get(12)?,
+                    origin_seq: r.get(13)?,
                 })
             },
-        )?);
+        )?;
+        for n in loaded_nodes {
+            if n.kind == "content_block" {
+                collect_attachment_refs_from_item(&n.payload, &mut referenced_attachments);
+            }
+            emitted_node_ids.insert(n.id);
+            delta.context_nodes.push(n);
+        }
 
         if !broke_early && safe_ceiling == i64::MAX {
             last_seq = local_max;
@@ -4424,6 +5056,172 @@ pub fn read_session_delta(
         }
         if last_seq > remote_seq {
             delta.advanced_vector.insert(origin_node_id, last_seq);
+        }
+    }
+
+    // Stream mutable graph deltas (edges, layout, and in-place updated graph node payloads)
+    // using `session_mut:{sid}` so frequent canvas drags/edits never violate append-only contiguity.
+    if !mut_caught_up {
+        let mut edge_stmt = conn.prepare_cached(
+            "SELECT child_id, parent_id, ord, deleted, hlc_ts, origin_node_id, origin_seq
+             FROM context_edges
+             WHERE session_id=?1 AND origin_node_id=?2 AND origin_seq>?3
+             ORDER BY origin_seq ASC, child_id ASC, parent_id ASC LIMIT (?4+0)",
+        )?;
+        let mut layout_stmt = conn.prepare_cached(
+            "SELECT node_id, x, y, collapsed, color, hlc_ts, origin_node_id, origin_seq
+             FROM node_layout
+             WHERE session_id=?1 AND origin_node_id=?2 AND origin_seq>?3
+             ORDER BY origin_seq ASC, node_id ASC LIMIT (?4+0)",
+        )?;
+        let mut mut_node_stmt = conn.prepare_cached(
+            "SELECT id, session_id, parent_id, depth, kind, item_id, turn_group_id,
+                    payload, send_to_llm, payload_ts, mut_node_id, mut_seq, origin_node_id, origin_seq
+             FROM context_nodes
+             WHERE session_id=?1 AND mut_node_id=?2 AND mut_seq>?3
+             ORDER BY mut_seq ASC, id ASC LIMIT (?4+0)",
+        )?;
+        for (origin_node_id, local_max) in local_mut_vec {
+            let remote_seq = remote_mut_vector.get(&origin_node_id).copied().unwrap_or(0);
+            if local_max <= remote_seq {
+                continue;
+            }
+            if total_bytes >= MAX_DELTA_BYTES {
+                delta.has_more = true;
+                break;
+            }
+            let mut safe_ceiling = i64::MAX;
+            let edges: Vec<ContextEdgeWire> = edge_stmt
+                .query_map(
+                    params![sid, &origin_node_id, remote_seq, DELTA_PAGE_LIMIT as i64],
+                    |r| {
+                        Ok(ContextEdgeWire {
+                            session_id: sid,
+                            child_id: r.get(0)?,
+                            parent_id: r.get(1)?,
+                            ord: r.get(2)?,
+                            deleted: r.get::<_, i64>(3)? != 0,
+                            hlc_ts: r.get(4)?,
+                            origin_node_id: r.get(5)?,
+                            origin_seq: r.get(6)?,
+                        })
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if edges.len() == DELTA_PAGE_LIMIT
+                && let Some(last) = edges.last()
+            {
+                safe_ceiling = safe_ceiling.min(last.origin_seq);
+            }
+
+            let layouts: Vec<NodeLayoutWire> = layout_stmt
+                .query_map(
+                    params![sid, &origin_node_id, remote_seq, DELTA_PAGE_LIMIT as i64],
+                    |r| {
+                        Ok(NodeLayoutWire {
+                            session_id: sid,
+                            node_id: r.get(0)?,
+                            x: r.get(1)?,
+                            y: r.get(2)?,
+                            collapsed: r.get::<_, i64>(3)? != 0,
+                            color: r.get(4)?,
+                            hlc_ts: r.get(5)?,
+                            origin_node_id: r.get(6)?,
+                            origin_seq: r.get(7)?,
+                        })
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if layouts.len() == DELTA_PAGE_LIMIT
+                && let Some(last) = layouts.last()
+            {
+                safe_ceiling = safe_ceiling.min(last.origin_seq);
+            }
+
+            let mut_nodes: Vec<ContextNodeWire> = mut_node_stmt
+                .query_map(
+                    params![sid, &origin_node_id, remote_seq, DELTA_PAGE_LIMIT as i64],
+                    |r| {
+                        Ok(ContextNodeWire {
+                            id: r.get(0)?,
+                            session_id: r.get(1)?,
+                            parent_id: r.get(2)?,
+                            depth: r.get(3)?,
+                            kind: r.get(4)?,
+                            item_id: r.get(5)?,
+                            turn_group_id: r.get(6)?,
+                            payload: r.get(7)?,
+                            send_to_llm: r.get::<_, i64>(8)? != 0,
+                            payload_ts: r.get(9)?,
+                            mut_node_id: r.get(10)?,
+                            mut_seq: r.get(11)?,
+                            origin_node_id: r.get(12)?,
+                            origin_seq: r.get(13)?,
+                        })
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if mut_nodes.len() == DELTA_PAGE_LIMIT
+                && let Some(last) = mut_nodes.last()
+            {
+                safe_ceiling = safe_ceiling.min(last.mut_seq);
+            }
+
+            enum MutRow {
+                Edge(ContextEdgeWire),
+                Layout(NodeLayoutWire),
+                Node(ContextNodeWire),
+            }
+            let mut combined: Vec<(i64, usize, MutRow)> = Vec::new();
+            for e in edges {
+                if e.origin_seq <= safe_ceiling {
+                    combined.push((e.origin_seq, 192, MutRow::Edge(e)));
+                }
+            }
+            for l in layouts {
+                if l.origin_seq <= safe_ceiling {
+                    combined.push((l.origin_seq, 192, MutRow::Layout(l)));
+                }
+            }
+            for n in mut_nodes {
+                if n.mut_seq <= safe_ceiling {
+                    let sz = n.payload.len().saturating_add(384);
+                    combined.push((n.mut_seq, sz, MutRow::Node(n)));
+                }
+            }
+            combined.sort_by_key(|(seq, _, _)| *seq);
+
+            let mut last_seq = remote_seq;
+            let mut broke_early = false;
+            for (seq, approx, row) in combined {
+                if total_bytes > 0 && total_bytes.saturating_add(approx) > MAX_DELTA_BYTES {
+                    delta.has_more = true;
+                    broke_early = true;
+                    break;
+                }
+                total_bytes += approx;
+                last_seq = last_seq.max(seq);
+                match row {
+                    MutRow::Edge(e) => delta.context_edges.push(e),
+                    MutRow::Layout(l) => delta.node_layout.push(l),
+                    MutRow::Node(n) => {
+                        if n.kind == "content_block" {
+                            collect_attachment_refs_from_item(&n.payload, &mut referenced_attachments);
+                        }
+                        if emitted_node_ids.insert(n.id) {
+                            delta.context_nodes.push(n);
+                        }
+                    }
+                }
+            }
+            if !broke_early && safe_ceiling == i64::MAX {
+                last_seq = local_max;
+            } else if safe_ceiling < i64::MAX {
+                delta.has_more = true;
+            }
+            if last_seq > remote_seq {
+                delta.advanced_mut_vector.insert(origin_node_id, last_seq);
+            }
         }
     }
 

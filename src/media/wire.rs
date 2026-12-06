@@ -15,7 +15,10 @@ use std::{
 
 use super::{
     AttachmentBlob, at_part,
-    messages::{Messages, event_label, external_event_label, mark_cache_suffix, wire_call_id},
+    messages::{
+        Messages, checkpoint_text, content_block_label, event_label, external_event_label,
+        mark_cache_suffix, wire_call_id,
+    },
     parts::parts,
 };
 use crate::{
@@ -53,6 +56,7 @@ struct MemoKey {
     protocol: Protocol,
     provider_id: ProviderId,
     model_key: String,
+    system_hash: [u8; 32],
 }
 
 // Completed pages are immutable. Only the short last page is filled on extension.
@@ -433,6 +437,38 @@ impl Page {
         kind: &str,
         mut payload: Value,
     ) -> Result<()> {
+        if kind == "content_block" {
+            let label = content_block_label(&payload);
+            let parts = payload["content"]
+                .as_array()
+                .ok_or_else(|| Error::bad("missing content_block content"))?;
+            self.json.extend_from_slice(br#"{"content":["#);
+            let mut first = true;
+            if let Some(ref lbl) = label {
+                self.json.extend_from_slice(br#"{"type":"input_text","text":"#);
+                self.value(lbl)?;
+                self.json.push(b'}');
+                first = false;
+            }
+            for (i, part) in parts.iter().enumerate() {
+                if !first {
+                    self.json.push(b',');
+                }
+                first = false;
+                self.part(conn, Protocol::OpenaiResponses, part)
+                    .map_err(|e| at_part(i, e))?;
+            }
+            self.json.extend_from_slice(br#"],"role":"user"}"#);
+            return Ok(());
+        }
+        if kind == "checkpoint" {
+            let text = checkpoint_text(&payload)?;
+            self.json
+                .extend_from_slice(br#"{"content":[{"type":"input_text","text":"#);
+            self.value(&text)?;
+            self.json.extend_from_slice(br#"}],"role":"user"}"#);
+            return Ok(());
+        }
         if kind == "codemode_event" || kind == "external_event" {
             let label = if kind == "codemode_event" {
                 event_label(&payload)?
@@ -515,7 +551,12 @@ impl Page {
     ) -> Result<()> {
         if matches!(
             kind,
-            "user_message" | "function_call_output" | "codemode_event" | "external_event"
+            "user_message"
+                | "function_call_output"
+                | "codemode_event"
+                | "external_event"
+                | "content_block"
+                | "checkpoint"
         ) {
             self.json.push(b','); // the Responses prefix already contains the developer message
             return self.responses_message(conn, kind, row.get(2)?);
@@ -644,10 +685,70 @@ struct History {
     model_key: String,
     cache_ttl: Option<String>,
     prev_cache_end: Option<i64>,
+    ephemeral_tail: Option<Vec<Value>>,
     messages: Messages,
     pos_hashes: Vec<u64>,
     base_hashes: HashPages,
     attachments: AttachmentLookups,
+}
+
+fn extract_ephemeral_text(v: &Value) -> Option<String> {
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    if let Some(obj) = v.as_object() {
+        if let Some(s) = obj.get("text").and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        if let Some(c) = obj.get("content") {
+            if let Some(s) = c.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            } else if let Some(arr) = c.as_array() {
+                let joined: Vec<&str> = arr
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !joined.is_empty() {
+                    return Some(joined.join("\n"));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn append_ephemeral_tail(
+    protocol: Protocol,
+    messages: &mut Messages,
+    page: &mut Page,
+    tail: Option<&[Value]>,
+) -> Result<()> {
+    let Some(items) = tail else {
+        return Ok(());
+    };
+    for item in items {
+        let Some(text) = extract_ephemeral_text(item) else {
+            continue;
+        };
+        if matches!(protocol, Protocol::OpenaiResponses) {
+            page.json
+                .extend_from_slice(br#",{"role":"user","content":[{"type":"input_text","text":"#);
+            page.value(&text)?;
+            page.json.extend_from_slice(br#"}]}"#);
+        } else {
+            messages.append_ephemeral_text(page, &text)?;
+        }
+    }
+    Ok(())
 }
 
 enum CollectOutcome {
@@ -958,7 +1059,13 @@ impl History {
         let mut safe = None;
         let mut page = Page::new(Vec::new(), true);
         let mut stmt = conn.prepare_cached(
-            "SELECT c.position,i.kind,i.payload,i.llm_call_id FROM active_context c JOIN items i ON i.id=c.item_id
+            "SELECT c.position,
+                    CASE c.kind WHEN 'message_item' THEN i.kind ELSE c.kind END,
+                    CASE c.kind WHEN 'message_item' THEN i.payload ELSE n.payload END,
+                    i.llm_call_id
+             FROM active_context c
+             LEFT JOIN items i ON i.id=c.item_id
+             LEFT JOIN context_nodes n ON n.id=c.node_id
              WHERE c.session_id=? AND c.position>? AND c.position<=? ORDER BY c.position LIMIT (?+0)",
         )?;
         loop {
@@ -1039,12 +1146,24 @@ impl History {
         page.attachments = std::mem::take(&mut self.attachments);
         let mut remaining = 256;
         let mut stmt = conn.prepare_cached(
-            "SELECT c.position,i.kind,i.payload,i.llm_call_id FROM active_context c JOIN items i ON i.id=c.item_id
+            "SELECT c.position,
+                    CASE c.kind WHEN 'message_item' THEN i.kind ELSE c.kind END,
+                    CASE c.kind WHEN 'message_item' THEN i.payload ELSE n.payload END,
+                    i.llm_call_id
+             FROM active_context c
+             LEFT JOIN items i ON i.id=c.item_id
+             LEFT JOIN context_nodes n ON n.id=c.node_id
              WHERE c.session_id=? AND c.position>? AND c.position<=? ORDER BY c.position LIMIT (?+0)",
         )?;
         loop {
             if self.after == self.limit() {
                 if self.finish_pass()? {
+                    append_ephemeral_tail(
+                        self.protocol,
+                        &mut self.messages,
+                        &mut page,
+                        self.ephemeral_tail.as_deref(),
+                    )?;
                     self.messages.close(&mut page);
                     page.json.extend_from_slice(b"]}");
                     return Ok((
@@ -1115,6 +1234,8 @@ pub(crate) struct WireRequest {
     pub sid: SessionId,
     pub end: i64,
     pub head: Option<ContextNodeId>,
+    pub system_hash: [u8; 32],
+    pub ephemeral_tail: Option<Vec<Value>>,
     pub prefix: Vec<u8>,
     pub protocol: Protocol,
     pub provider_id: ProviderId,
@@ -1151,6 +1272,13 @@ pub(crate) struct BuiltBody {
 pub(crate) async fn messages_input(db: Db, mut req: WireRequest) -> Result<BuiltBody> {
     let prefix_hash = fnv1a_bytes(&req.prefix);
     if req.end == 0 {
+        if let Some(ref eph) = req.ephemeral_tail {
+            let mut messages = Messages::new(req.protocol);
+            let mut tail = Page::new(Vec::new(), false);
+            append_ephemeral_tail(req.protocol, &mut messages, &mut tail, Some(eph))?;
+            messages.close(&mut tail);
+            req.prefix.extend_from_slice(&tail.json);
+        }
         req.prefix.extend_from_slice(b"]}");
         let bytes = Bytes::from(req.prefix);
         req.stats
@@ -1177,6 +1305,7 @@ pub(crate) async fn messages_input(db: Db, mut req: WireRequest) -> Result<Built
         protocol: req.protocol,
         provider_id: req.provider_id,
         model_key: req.model_key.clone(),
+        system_hash: req.system_hash,
     };
     let candidate = {
         let mut cache = wire_memo().lock().unwrap();
@@ -1187,6 +1316,7 @@ pub(crate) async fn messages_input(db: Db, mut req: WireRequest) -> Result<Built
                     || prev_cache_end.is_none_or(|p| p >= m.end))
         })
     };
+    let ephemeral_tail = req.ephemeral_tail.clone();
     let history = History {
         sid: req.sid,
         end: req.end,
@@ -1198,6 +1328,7 @@ pub(crate) async fn messages_input(db: Db, mut req: WireRequest) -> Result<Built
         model_key: req.model_key,
         cache_ttl: req.cache_ttl.clone(),
         prev_cache_end,
+        ephemeral_tail: req.ephemeral_tail,
         messages: Messages::new(req.protocol),
         pos_hashes: Vec::new(),
         base_hashes: Arc::default(),
@@ -1268,6 +1399,12 @@ pub(crate) async fn messages_input(db: Db, mut req: WireRequest) -> Result<Built
                 wire.push(delta.slice(start..));
             }
             let mut tail = Page::new(Vec::new(), false);
+            append_ephemeral_tail(
+                req.protocol,
+                &mut messages,
+                &mut tail,
+                ephemeral_tail.as_deref(),
+            )?;
             messages.close(&mut tail);
             tail.json.extend_from_slice(b"]}");
             wire.push(tail.json.into());

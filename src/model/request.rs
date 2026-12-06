@@ -5,17 +5,12 @@ use serde_json::{Value, json};
 use super::{INSTRUCTIONS, Input, Protocol};
 use crate::{Error, Result, id::SessionId, media, store::Db, tools};
 
-// Only the model and effort vary between calls. Cache the instructions and tool schemas
-// in wire format so a retry or a long-running tool loop need not reserialize them.
-fn static_fields(protocol: Protocol, cache_ttl: Option<&str>) -> &'static [u8] {
-    static CHAT: OnceLock<Vec<u8>> = OnceLock::new();
-    static MESSAGES_5M: OnceLock<Vec<u8>> = OnceLock::new();
-    static MESSAGES_1H: OnceLock<Vec<u8>> = OnceLock::new();
-    let is_1h = protocol == Protocol::AnthropicMessages && cache_ttl == Some("1h");
+fn tools_prefix(protocol: Protocol) -> &'static [u8] {
+    static CHAT_TOOLS: OnceLock<Vec<u8>> = OnceLock::new();
+    static ANTHROPIC_TOOLS: OnceLock<Vec<u8>> = OnceLock::new();
     let cache = match protocol {
-        Protocol::OpenaiChat => &CHAT,
-        Protocol::AnthropicMessages if is_1h => &MESSAGES_1H,
-        Protocol::AnthropicMessages => &MESSAGES_5M,
+        Protocol::OpenaiChat => &CHAT_TOOLS,
+        Protocol::AnthropicMessages => &ANTHROPIC_TOOLS,
         Protocol::OpenaiResponses => unreachable!(),
     };
     cache.get_or_init(|| {
@@ -37,21 +32,51 @@ fn static_fields(protocol: Protocol, cache_ttl: Option<&str>) -> &'static [u8] {
             .collect();
         let mut bytes = br#","stream":true,"tools":"#.to_vec();
         serde_json::to_writer(&mut bytes, &tools).unwrap();
-        if matches!(protocol, Protocol::OpenaiChat) {
-            bytes.extend_from_slice(br#","stream_options":{"include_usage":true},"messages":["#);
-            let system = json!({"role":"system","content":INSTRUCTIONS});
-            serde_json::to_writer(&mut bytes, &system).unwrap();
+        bytes
+    })
+}
+
+fn append_system_fields(
+    bytes: &mut Vec<u8>,
+    protocol: Protocol,
+    cache_ttl: Option<&str>,
+    system_prompt: &str,
+) {
+    bytes.extend_from_slice(tools_prefix(protocol));
+    if matches!(protocol, Protocol::OpenaiChat) {
+        bytes.extend_from_slice(br#","stream_options":{"include_usage":true},"messages":["#);
+        let system = json!({"role":"system","content":system_prompt});
+        serde_json::to_writer(bytes, &system).unwrap();
+    } else {
+        let is_1h = cache_ttl == Some("1h");
+        bytes.extend_from_slice(br#","system":"#);
+        let cc = if is_1h {
+            json!({"type":"ephemeral","ttl":"1h"})
         } else {
-            bytes.extend_from_slice(br#","system":"#);
-            let cc = if is_1h {
-                json!({"type":"ephemeral","ttl":"1h"})
-            } else {
-                json!({"type":"ephemeral"})
-            };
-            let system = json!([{"type":"text","text":INSTRUCTIONS,"cache_control":cc}]);
-            serde_json::to_writer(&mut bytes, &system).unwrap();
-            bytes.extend_from_slice(br#","messages":["#);
-        }
+            json!({"type":"ephemeral"})
+        };
+        let system = json!([{"type":"text","text":system_prompt,"cache_control":cc}]);
+        serde_json::to_writer(&mut *bytes, &system).unwrap();
+        bytes.extend_from_slice(br#","messages":["#);
+    }
+}
+
+// Only the model and effort vary between calls. Cache the instructions and tool schemas
+// in wire format so a retry or a long-running tool loop need not reserialize them.
+fn static_fields(protocol: Protocol, cache_ttl: Option<&str>) -> &'static [u8] {
+    static CHAT: OnceLock<Vec<u8>> = OnceLock::new();
+    static MESSAGES_5M: OnceLock<Vec<u8>> = OnceLock::new();
+    static MESSAGES_1H: OnceLock<Vec<u8>> = OnceLock::new();
+    let is_1h = protocol == Protocol::AnthropicMessages && cache_ttl == Some("1h");
+    let cache = match protocol {
+        Protocol::OpenaiChat => &CHAT,
+        Protocol::AnthropicMessages if is_1h => &MESSAGES_1H,
+        Protocol::AnthropicMessages => &MESSAGES_5M,
+        Protocol::OpenaiResponses => unreachable!(),
+    };
+    cache.get_or_init(|| {
+        let mut bytes = Vec::new();
+        append_system_fields(&mut bytes, protocol, cache_ttl, INSTRUCTIONS);
         bytes
     })
 }
@@ -147,13 +172,24 @@ pub(super) async fn body(
     }
     let mut prefix = serde_json::to_vec(&fields).map_err(|e| Error::internal(e.to_string()))?;
     prefix.pop(); // The static fields continue the same object and open its messages array.
-    prefix.extend_from_slice(static_fields(protocol, input.cache_ttl.as_deref()));
+    if input.system_prompt == INSTRUCTIONS {
+        prefix.extend_from_slice(static_fields(protocol, input.cache_ttl.as_deref()));
+    } else {
+        append_system_fields(
+            &mut prefix,
+            protocol,
+            input.cache_ttl.as_deref(),
+            &input.system_prompt,
+        );
+    }
     media::messages_input(
         db,
         media::WireRequest {
             sid,
             end: input.end,
-            head: input.head,
+            head: input.wire_head,
+            system_hash: input.system_hash,
+            ephemeral_tail: input.ephemeral_tail.clone(),
             prefix,
             protocol,
             provider_id: input.provider_id,

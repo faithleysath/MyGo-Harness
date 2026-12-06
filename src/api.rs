@@ -2,7 +2,7 @@ use crate::{
     App, Error, ErrorBody, Result, agent,
     cluster::exec::{DeleteGateGuard, WriterTarget},
     events,
-    id::{ContextNodeId, ItemId, ModelId, SessionId},
+    id::{ContextNodeId, ItemId, ModelId, ProfileId, SessionId},
     update::config::ReleaseSettings,
     store::{self, Session, SessionStatus, session},
 };
@@ -77,6 +77,8 @@ pub fn routes(app: App) -> Router {
         )
         .route("/sessions/{sid}/tasks", get(list_tasks))
         .route("/sessions/{sid}/tasks/{tid}", get(get_task).delete(kill_task))
+        .merge(crate::graph::routes())
+        .merge(crate::profiles::routes())
         .merge(crate::cluster::api::routes())
         .merge(crate::catalog::routes())
         .merge(crate::mcp::routes())
@@ -196,35 +198,106 @@ fn extract_title(fields: &mut Map<String, Value>) -> Result<Option<String>> {
     Ok(Some(title.to_owned()))
 }
 
+fn extract_extensions(fields: &mut Map<String, Value>) -> Result<Option<Vec<Value>>> {
+    let Some(value) = fields.remove("extensions") else {
+        return Ok(None);
+    };
+    let arr = value
+        .as_array()
+        .ok_or_else(|| Error::bad("extensions must be a JSON array"))?;
+    if arr.len() > 64 {
+        return Err(Error::bad("at most 64 extensions per session"));
+    }
+    for ext in arr {
+        let valid = ext.as_str().is_some_and(|s| !s.trim().is_empty())
+            || ext
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+        if !valid {
+            return Err(Error::bad(
+                "each extension entry must be a nonempty string id or object with string id",
+            ));
+        }
+    }
+    Ok(Some(arr.clone()))
+}
+
 async fn create_session(
     State(app): State<App>,
     body: Option<Document>,
 ) -> Result<(StatusCode, Json<Session>)> {
     let mut fields = body.map(|x| x.0).unwrap_or_default();
     let title = extract_title(&mut fields)?.unwrap_or_default();
+    let profile_id: Option<ProfileId> = match fields.remove("profile_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| Error::bad("profile_id must be a prf_ ID string"))?;
+            Some(
+                s.parse()
+                    .map_err(|e: String| Error::bad(format!("invalid profile_id: {e}")))?,
+            )
+        }
+    };
+    let explicit_extensions = extract_extensions(&mut fields)?;
     let created = app
         .db
         .write(
             move |conn| {
-                let next = Selection {
-                    model_id: None,
-                    reasoning_effort: None,
-                    cache_ttl: None,
-                }
-                .apply(fields)?;
+                let profile = profile_id
+                    .map(|pid| crate::profiles::get_profile(conn, pid))
+                    .transpose()?;
+                let base_selection = match &profile {
+                    Some(p) => Selection {
+                        model_id: Some(p.model_id),
+                        reasoning_effort: p.reasoning_effort.clone(),
+                        cache_ttl: p.cache_ttl.clone(),
+                    },
+                    None => Selection {
+                        model_id: None,
+                        reasoning_effort: None,
+                        cache_ttl: None,
+                    },
+                };
+                let next = base_selection.apply(fields)?;
                 next.validate(conn)?;
                 let model_id = next
                     .model_id
                     .ok_or_else(|| Error::bad("model_id is required"))?;
+                let extensions = explicit_extensions
+                    .or_else(|| profile.as_ref().map(|p| p.extensions.clone()))
+                    .unwrap_or_default();
+                let extensions_json = serde_json::to_string(&extensions)
+                    .map_err(|e| Error::internal(e.to_string()))?;
                 let id = SessionId::new()?;
                 let now = chrono::Utc::now().timestamp_millis();
                 let ts = conn.tick_hlc()?;
                 let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
                 conn.execute(
-                    "INSERT INTO sessions(id,title,title_ts,created_at,updated_at,status_ts,model_id,reasoning_effort,cache_ttl,selection_ts,sync_rev)
-                     VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    params![id, title, ts, now, now, ts, model_id, next.reasoning_effort, next.cache_ttl, ts, rev],
+                    "INSERT INTO sessions(id,title,title_ts,created_at,updated_at,status_ts,model_id,reasoning_effort,cache_ttl,selection_ts,profile_id,extensions_json,extensions_ts,sync_rev)
+                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    params![
+                        id,
+                        title,
+                        ts,
+                        now,
+                        now,
+                        ts,
+                        model_id,
+                        next.reasoning_effort,
+                        next.cache_ttl,
+                        ts,
+                        profile_id,
+                        extensions_json,
+                        ts,
+                        rev
+                    ],
                 )?;
+                if let Some(ref p) = profile {
+                    crate::profiles::materialize_profile_blocks(conn, id, p)?;
+                }
                 crate::cluster::ledger::touch_hot_session(conn, id, now)?;
                 conn.stage_catalog();
                 session(conn, id)
@@ -280,6 +353,7 @@ pub(crate) async fn patch_session_local(
         || fields.contains_key("reasoning_effort")
         || fields.contains_key("cache_ttl");
     let title = extract_title(&mut fields)?;
+    let extensions_req = extract_extensions(&mut fields)?;
     let active_head_req: Option<crate::id::ContextNodeId> = match fields.remove("active_head") {
         None => None,
         Some(v) => {
@@ -308,9 +382,9 @@ pub(crate) async fn patch_session_local(
                 }
                 let mut switched_branch = false;
                 if let Some(target_head) = active_head_req {
-                    if !crate::cluster::ledger::complete_branch_leaf(conn, sid, target_head)? {
+                    if !crate::graph::is_valid_branch_point(conn, sid, target_head)? {
                         return Err(Error::conflict(
-                            "target active_head must be a complete branch leaf node",
+                            "target active_head must be a complete node without unclosed tool calls",
                         ));
                     }
                     if cur_sess.active_head != Some(target_head) {
@@ -354,6 +428,11 @@ pub(crate) async fn patch_session_local(
                 let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
                 let title_ts = title.as_ref().map(|_| ts.as_str());
                 let sel_ts = has_selection.then(|| ts.as_str());
+                let ext_json = extensions_req
+                    .as_ref()
+                    .map(|e| serde_json::to_string(e).map_err(|err| Error::internal(err.to_string())))
+                    .transpose()?;
+                let ext_ts = ext_json.as_ref().map(|_| ts.as_str());
                 conn.execute(
                     "UPDATE sessions
                      SET model_id=?2,
@@ -362,8 +441,10 @@ pub(crate) async fn patch_session_local(
                          selection_ts=coalesce(?5, selection_ts),
                          title=coalesce(?6, title),
                          title_ts=coalesce(?7, title_ts),
-                         updated_at=max(updated_at, ?8),
-                         sync_rev=?9
+                         extensions_json=coalesce(?8, extensions_json),
+                         extensions_ts=coalesce(?9, extensions_ts),
+                         updated_at=max(updated_at, ?10),
+                         sync_rev=?11
                      WHERE id=?1 AND deleted=0",
                     params![
                         sid,
@@ -373,6 +454,8 @@ pub(crate) async fn patch_session_local(
                         sel_ts,
                         title,
                         title_ts,
+                        ext_json,
+                        ext_ts,
                         now,
                         rev
                     ],
@@ -639,10 +722,14 @@ async fn list_sessions(
 #[serde(deny_unknown_fields)]
 struct Message {
     content: Value,
+    #[serde(default)]
+    parent_ids: Option<Vec<ContextNodeId>>,
 }
 #[derive(Serialize)]
 struct MessageId {
     id: ItemId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node_id: Option<ContextNodeId>,
 }
 
 #[derive(Serialize)]
@@ -659,6 +746,55 @@ async fn enqueue(
     Json(message): Json<Message>,
 ) -> Result<(StatusCode, Json<MessageId>)> {
     let key = parse_idempotency_key(&headers)?;
+    if let Some(parent_ids) = message.parent_ids {
+        if app.exec.presence().known_peer_count() > 0
+            && let WriterTarget::Remote(_) = app.exec.resolve_session_writer(sid, false).await?
+        {
+            return Err(Error::conflict(
+                "session is actively running on another node; pause before branching or merging",
+            ));
+        }
+        let content = message.content;
+        let (id, nid) = app
+            .db
+            .write(
+                move |tx| {
+                    let (id, nid) = crate::graph::enqueue_message_with_parents(
+                        tx,
+                        sid,
+                        content,
+                        &parent_ids,
+                        key,
+                    )?;
+                    Ok((id, nid, session(tx, sid)?))
+                },
+                move |s, (id, nid, updated)| {
+                    crate::codemode::stop_session(s, sid);
+                    let view = s.bump_view_rev(sid);
+                    s.bump_reset_gen(sid);
+                    s.streams
+                        .publish_session(sid, "session.reset", json!({ "view": view }));
+                    s.streams.publish_session(
+                        sid,
+                        "graph.updated",
+                        json!({ "view": view, "node_id": nid }),
+                    );
+                    let sv = s.session_view(updated);
+                    let data = json!(sv);
+                    s.streams.publish_session(sid, "session.updated", data.clone());
+                    s.publish_global("session.updated", data);
+                    Ok((id, nid))
+                },
+            )
+            .await?;
+        return Ok((
+            StatusCode::CREATED,
+            Json(MessageId {
+                id,
+                node_id: Some(nid),
+            }),
+        ));
+    }
     let (status, id) = if app.exec.presence().known_peer_count() == 0 {
         match app.db.enqueue(sid, message.content, key).await? {
             store::Enqueued::Created(id) => (StatusCode::CREATED, id),
@@ -682,7 +818,7 @@ async fn enqueue(
             },
         }
     };
-    Ok((status, Json(MessageId { id })))
+    Ok((status, Json(MessageId { id, node_id: None })))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -950,7 +1086,13 @@ async fn enqueue_external_event(
             },
         )
         .await?;
-    Ok((outcome.0, Json(MessageId { id: outcome.1 })))
+    Ok((
+        outcome.0,
+        Json(MessageId {
+            id: outcome.1,
+            node_id: None,
+        }),
+    ))
 }
 
 #[derive(Deserialize)]

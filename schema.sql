@@ -96,6 +96,30 @@ CREATE TABLE mcp_oauth (
     rejected INTEGER NOT NULL DEFAULT 0 CHECK (rejected IN (0,1))
 );
 
+CREATE TABLE profiles (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    name_ts TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    description_ts TEXT NOT NULL DEFAULT '',
+    model_id TEXT NOT NULL,
+    reasoning_effort TEXT,
+    cache_ttl TEXT CHECK (cache_ttl IS NULL OR cache_ttl IN ('5m','1h')),
+    selection_ts TEXT NOT NULL DEFAULT '',
+    system_blocks_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(system_blocks_json) = 'array'),
+    system_blocks_ts TEXT NOT NULL DEFAULT '',
+    content_blocks_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(content_blocks_json) = 'array'),
+    content_blocks_ts TEXT NOT NULL DEFAULT '',
+    extensions_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(extensions_json) = 'array'),
+    extensions_ts TEXT NOT NULL DEFAULT '',
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0,1)),
+    deleted_ts TEXT NOT NULL DEFAULT '',
+    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0),
+    CHECK (deleted = 1 OR name != '')
+);
+CREATE INDEX profiles_active ON profiles(id) WHERE deleted = 0;
+CREATE INDEX profiles_by_rev ON profiles(sync_rev, id);
+
 CREATE TABLE sessions (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL DEFAULT '',
@@ -111,6 +135,9 @@ CREATE TABLE sessions (
     reasoning_effort TEXT,
     cache_ttl TEXT CHECK (cache_ttl IS NULL OR cache_ttl IN ('5m','1h')),
     selection_ts TEXT NOT NULL DEFAULT '',
+    profile_id TEXT,
+    extensions_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(extensions_json) = 'array'),
+    extensions_ts TEXT NOT NULL DEFAULT '',
     active_head TEXT,
     active_head_ts TEXT NOT NULL DEFAULT '',
     deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0,1)),
@@ -238,18 +265,61 @@ CREATE INDEX codemode_messages ON items(id)
 CREATE INDEX codemode_warnings ON items(codemode_call_item_id, id)
     WHERE kind='codemode_event' AND json_extract(payload,'$.event')='lease_warning';
 
+-- Native multi-parent Context Graph nodes (replaces legacy linear context_nodes)
 CREATE TABLE context_nodes (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
     parent_id TEXT,
     depth INTEGER NOT NULL CHECK (depth > 0),
-    item_id TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'message_item' CHECK (kind IN ('message_item','system_block','content_block','checkpoint','custom')),
+    item_id TEXT,
+    turn_group_id TEXT,
+    payload TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(payload)),
+    send_to_llm INTEGER NOT NULL DEFAULT 1 CHECK (send_to_llm IN (0, 1)),
+    payload_ts TEXT NOT NULL DEFAULT '',
+    mut_node_id TEXT NOT NULL DEFAULT '',
+    mut_seq INTEGER NOT NULL DEFAULT 0 CHECK (mut_seq >= 0),
     origin_node_id TEXT NOT NULL,
-    origin_seq INTEGER NOT NULL CHECK (origin_seq > 0)
+    origin_seq INTEGER NOT NULL CHECK (origin_seq > 0),
+    CHECK ((kind = 'message_item' AND item_id IS NOT NULL) OR (kind != 'message_item' AND item_id IS NULL))
 );
 CREATE INDEX context_nodes_by_parent ON context_nodes(session_id, parent_id);
-CREATE INDEX context_nodes_by_item ON context_nodes(session_id, item_id);
+CREATE INDEX context_nodes_by_item ON context_nodes(session_id, item_id) WHERE item_id IS NOT NULL;
+CREATE INDEX context_nodes_by_kind ON context_nodes(session_id, kind, id);
+CREATE INDEX context_nodes_by_turn ON context_nodes(session_id, turn_group_id, id) WHERE turn_group_id IS NOT NULL;
 CREATE INDEX context_nodes_by_origin ON context_nodes(session_id, origin_node_id, origin_seq, id);
+CREATE INDEX context_nodes_by_mut ON context_nodes(session_id, mut_node_id, mut_seq, id) WHERE mut_seq > 0;
+
+-- Ordered multi-parent DAG edges (ord=0 is primary parent preserving Prompt Cache prefix)
+CREATE TABLE context_edges (
+    session_id TEXT NOT NULL,
+    child_id TEXT NOT NULL,
+    parent_id TEXT NOT NULL,
+    ord INTEGER NOT NULL DEFAULT 0 CHECK (ord >= 0),
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
+    hlc_ts TEXT NOT NULL DEFAULT '',
+    origin_node_id TEXT NOT NULL,
+    origin_seq INTEGER NOT NULL CHECK (origin_seq > 0),
+    PRIMARY KEY (session_id, child_id, parent_id)
+) WITHOUT ROWID;
+CREATE INDEX context_edges_by_child ON context_edges(session_id, child_id, ord, parent_id) WHERE deleted = 0;
+CREATE INDEX context_edges_by_parent ON context_edges(session_id, parent_id) WHERE deleted = 0;
+CREATE INDEX context_edges_by_origin ON context_edges(session_id, origin_node_id, origin_seq, child_id, parent_id);
+
+-- Canvas layout metadata decoupled from ledger history so dragging never invalidates Prompt Cache
+CREATE TABLE node_layout (
+    session_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    x REAL NOT NULL DEFAULT 0,
+    y REAL NOT NULL DEFAULT 0,
+    collapsed INTEGER NOT NULL DEFAULT 0 CHECK (collapsed IN (0, 1)),
+    color TEXT NOT NULL DEFAULT '',
+    hlc_ts TEXT NOT NULL DEFAULT '',
+    origin_node_id TEXT NOT NULL,
+    origin_seq INTEGER NOT NULL CHECK (origin_seq > 0),
+    PRIMARY KEY (session_id, node_id)
+) WITHOUT ROWID;
+CREATE INDEX node_layout_by_origin ON node_layout(session_id, origin_node_id, origin_seq, node_id);
 
 CREATE TABLE turn_settled (
     context_node_id TEXT NOT NULL,
@@ -279,15 +349,25 @@ CREATE TABLE pruned_context_nodes (
 CREATE INDEX pruned_context_nodes_by_origin ON pruned_context_nodes(session_id, origin_node_id, origin_seq);
 CREATE INDEX pruned_context_nodes_by_session ON pruned_context_nodes(session_id, context_node_id);
 
+-- Deterministic materialized linear projection for LLM replay
 CREATE TABLE active_context (
     session_id TEXT NOT NULL,
     position INTEGER NOT NULL CHECK (position > 0),
     node_id TEXT NOT NULL,
-    item_id TEXT NOT NULL,
+    item_id TEXT,
+    kind TEXT NOT NULL DEFAULT 'message_item' CHECK (kind IN ('message_item','content_block','checkpoint')),
     PRIMARY KEY (session_id, position)
 ) WITHOUT ROWID;
-CREATE INDEX active_context_by_item ON active_context(session_id, item_id);
+CREATE INDEX active_context_by_item ON active_context(session_id, item_id) WHERE item_id IS NOT NULL;
 CREATE INDEX active_context_by_node ON active_context(session_id, node_id);
+
+-- Materialized static system blocks attached along the active branch (never hidden by checkpoints)
+CREATE TABLE active_system_blocks (
+    session_id TEXT NOT NULL,
+    position INTEGER NOT NULL CHECK (position > 0),
+    node_id TEXT NOT NULL,
+    PRIMARY KEY (session_id, position)
+) WITHOUT ROWID;
 
 CREATE TABLE unattached_items (
     session_id TEXT NOT NULL,
@@ -307,11 +387,82 @@ CREATE TABLE session_leaves (
     session_id TEXT NOT NULL,
     head_id TEXT NOT NULL,
     depth INTEGER NOT NULL CHECK (depth > 0),
-    last_item_id TEXT NOT NULL,
+    last_item_id TEXT,
     origin_node_id TEXT NOT NULL,
     PRIMARY KEY (session_id, head_id)
 ) WITHOUT ROWID;
 CREATE INDEX session_leaves_by_depth ON session_leaves(session_id, depth DESC, head_id DESC);
+
+-- Progressive QuickJS Extension Registry (local or cluster-synced)
+CREATE TABLE extensions (
+    id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL DEFAULT 'local' CHECK (scope IN ('local','cluster')),
+    content_hash TEXT NOT NULL,
+    manifest_json TEXT NOT NULL CHECK (json_type(manifest_json) = 'object'),
+    enabled_default INTEGER NOT NULL DEFAULT 0 CHECK (enabled_default IN (0, 1)),
+    pin_node_id TEXT NOT NULL DEFAULT '',
+    config_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(config_json) = 'object'),
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
+    hlc_ts TEXT NOT NULL DEFAULT '',
+    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0)
+);
+CREATE INDEX extensions_by_rev ON extensions(sync_rev, id) WHERE scope = 'cluster';
+
+CREATE TABLE extension_files (
+    ext_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    content BLOB NOT NULL,
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
+    hlc_ts TEXT NOT NULL DEFAULT '',
+    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0),
+    PRIMARY KEY (ext_id, path)
+) WITHOUT ROWID;
+CREATE INDEX extension_files_by_rev ON extension_files(sync_rev, ext_id, path);
+
+-- Local-only extension drafts (creator mode & user editing, never synced)
+CREATE TABLE extension_drafts (
+    draft_id TEXT PRIMARY KEY,
+    ext_id TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'local' CHECK (scope IN ('local','cluster')),
+    base_builtin TEXT NOT NULL DEFAULT '',
+    manifest_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(manifest_json) = 'object'),
+    files_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(files_json) = 'object'),
+    status TEXT NOT NULL DEFAULT 'editing' CHECK (status IN ('editing','submitted')),
+    content_hash TEXT NOT NULL DEFAULT '',
+    validation_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(validation_json)),
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+
+-- Local-only per-node extension trust approvals (never synced across cluster)
+CREATE TABLE local_ext_trust (
+    ext_id TEXT PRIMARY KEY,
+    content_hash TEXT NOT NULL,
+    approved_perms_json TEXT NOT NULL CHECK (json_type(approved_perms_json) = 'array'),
+    approved_at INTEGER NOT NULL DEFAULT 0,
+    approved_by TEXT NOT NULL DEFAULT 'local_user'
+);
+
+-- Cluster-wide Admin-signed extension approvals materialized from gov_events
+CREATE TABLE gov_ext_approvals (
+    ext_id TEXT PRIMARY KEY,
+    content_hash TEXT NOT NULL,
+    permissions_json TEXT NOT NULL CHECK (json_type(permissions_json) = 'array'),
+    revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0, 1)),
+    last_hlc_ts TEXT NOT NULL DEFAULT '',
+    last_event_id TEXT NOT NULL DEFAULT ''
+);
+
+-- Cluster-synced LWW CRDT KV store for extensions (isolated from host schema)
+CREATE TABLE ext_kv (
+    ext_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value_json TEXT NOT NULL CHECK (json_valid(value_json)),
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
+    hlc_ts TEXT NOT NULL DEFAULT '',
+    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0),
+    PRIMARY KEY (ext_id, key)
+) WITHOUT ROWID;
+CREATE INDEX ext_kv_by_rev ON ext_kv(sync_rev, ext_id, key);
 
 CREATE TABLE local_node (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -438,4 +589,4 @@ CREATE TABLE sync_hot_sessions (
 CREATE INDEX sync_hot_by_active ON sync_hot_sessions(last_active_at, session_id);
 CREATE INDEX sync_hot_dirty ON sync_hot_sessions(session_id) WHERE dirty = 1;
 
-PRAGMA user_version = 4;
+PRAGMA user_version = 5;

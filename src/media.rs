@@ -867,6 +867,28 @@ fn check_session_after(
             }
         }
     }
+    // Also validate active content_block graph nodes (which may embed multimodal attachments).
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT n.id, n.payload FROM active_context c
+             JOIN context_nodes n ON n.id=c.node_id AND n.session_id=c.session_id
+             WHERE c.session_id=?1 AND c.position>?2 AND c.kind='content_block'
+             ORDER BY c.position",
+        )?;
+        let mut rows = stmt.query((sid, position))?;
+        while let Some(row) = rows.next()? {
+            let nid: crate::id::ContextNodeId = row.get(0)?;
+            let payload: Value = row.get(1)?;
+            if let Err(err) = validate_message(conn, &payload["content"], protocol, modalities) {
+                let status = if err.0 == StatusCode::BAD_REQUEST {
+                    StatusCode::CONFLICT
+                } else {
+                    err.0
+                };
+                return Err(Error(status, format!("content_block {nid}: {err}")));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -958,7 +980,7 @@ fn attachment_reference_reason(
                 c.id IS NULL AND NOT EXISTS(SELECT 1 FROM items w WHERE w.session_id=a.session_id
                                                      AND w.kind='withdrawal' AND w.target_id=a.item_id)
          FROM item_attachments a JOIN sessions s ON s.id=a.session_id AND s.deleted=0
-         LEFT JOIN context_nodes c ON c.session_id=a.session_id AND c.item_id=a.item_id
+         LEFT JOIN context_nodes c ON c.session_id=a.session_id AND (c.item_id=a.item_id OR c.id=a.item_id)
          WHERE a.attachment_id=?1",
     )?;
     let mut rows = stmt.query([id])?;
@@ -1028,7 +1050,7 @@ pub fn missing_session_context_attachments(
          JOIN attachments a INDEXED BY attachments_missing ON a.id = ia.attachment_id AND a.local_present = 0
          WHERE ia.session_id = ?1
            AND (
-             EXISTS (SELECT 1 FROM active_context c WHERE c.session_id = ?1 AND c.item_id = ia.item_id)
+             EXISTS (SELECT 1 FROM active_context c WHERE c.session_id = ?1 AND (c.item_id = ia.item_id OR c.node_id = ia.item_id))
              OR EXISTS (SELECT 1 FROM pending_inputs p WHERE p.session_id = ?1 AND p.item_id = ia.item_id)
            )
          ORDER BY a.id",

@@ -630,7 +630,7 @@ struct ContextBreakdownDiag {
 struct BranchDiag {
     head_id: ContextNodeId,
     depth: i64,
-    last_item_id: ItemId,
+    last_item_id: Option<ItemId>,
     origin_node_id: String,
     is_active: bool,
     lca_node_id: Option<ContextNodeId>,
@@ -809,7 +809,7 @@ async fn session_diagnostics(
                 .collect::<rusqlite::Result<_>>()?;
 
             // Attachment bytes per item in active_context + missing attachments
-            let mut att_by_item: HashMap<ItemId, u64> = HashMap::new();
+            let mut att_by_item: HashMap<String, u64> = HashMap::new();
             let mut seen_atts: HashSet<AttachmentId> = HashSet::new();
             let mut total_attachment_bytes = 0u64;
             let mut missing_attachment_ids = Vec::new();
@@ -817,13 +817,13 @@ async fn session_diagnostics(
                 let mut att_stmt = s.conn.prepare_cached(
                     "SELECT ia.item_id, a.id, a.byte_len, (a.local_present=0)
                      FROM active_context ac
-                     JOIN item_attachments ia ON ia.session_id=ac.session_id AND ia.item_id=ac.item_id
+                     JOIN item_attachments ia ON ia.session_id=ac.session_id AND ia.item_id=coalesce(ac.item_id, ac.node_id)
                      JOIN attachments a ON a.id=ia.attachment_id
                      WHERE ac.session_id=?1",
                 )?;
                 let mut rows = att_stmt.query([sid])?;
                 while let Some(r) = rows.next()? {
-                    let item_id: ItemId = r.get(0)?;
+                    let item_id: String = r.get(0)?;
                     let att_id: AttachmentId = r.get(1)?;
                     let byte_len: i64 = r.get(2)?;
                     let missing: bool = r.get(3)?;
@@ -885,7 +885,7 @@ async fn session_diagnostics(
                         skipped_reasoning.payload_bytes =
                             skipped_reasoning.payload_bytes.saturating_add(bytes);
                     }
-                    let att_bytes = att_by_item.get(&item_id).copied().unwrap_or(0);
+                    let att_bytes = att_by_item.get(item_id.as_str()).copied().unwrap_or(0);
                     let weight = bytes.saturating_add(att_bytes);
                     let qualifies = ranked.len() < 10
                         || ranked

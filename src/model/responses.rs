@@ -16,16 +16,35 @@ pub(super) async fn body(
     stats: Arc<crate::media::RequestBodyStats>,
 ) -> Result<crate::media::BuiltBody> {
     static STATIC_TOOLS_AND_DEV: OnceLock<Vec<u8>> = OnceLock::new();
-    let tools_and_dev = STATIC_TOOLS_AND_DEV.get_or_init(|| {
-        let tools = serde_json::to_string(&tools::strict_definitions())
-            .expect("serialize strict tool definitions");
-        let dev = json!({"role":"developer","content":[{"type":"input_text","text":INSTRUCTIONS}]})
-            .to_string();
-        format!(
-            r#","tools":{tools},"stream":true,"store":false,"include":["reasoning.encrypted_content"],"input":[{dev}"#
-        )
-        .into_bytes()
-    });
+    static STATIC_TOOLS_PREFIX: OnceLock<Vec<u8>> = OnceLock::new();
+    let use_default_sys = input.system_prompt == INSTRUCTIONS;
+    let tools_and_dev: std::borrow::Cow<'_, [u8]> = if use_default_sys {
+        std::borrow::Cow::Borrowed(STATIC_TOOLS_AND_DEV.get_or_init(|| {
+            let tools = serde_json::to_string(&tools::strict_definitions())
+                .expect("serialize strict tool definitions");
+            let dev = json!({"role":"developer","content":[{"type":"input_text","text":INSTRUCTIONS}]})
+                .to_string();
+            format!(
+                r#","tools":{tools},"stream":true,"store":false,"include":["reasoning.encrypted_content"],"input":[{dev}"#
+            )
+            .into_bytes()
+        }))
+    } else {
+        let base = STATIC_TOOLS_PREFIX.get_or_init(|| {
+            let tools = serde_json::to_string(&tools::strict_definitions())
+                .expect("serialize strict tool definitions");
+            format!(
+                r#","tools":{tools},"stream":true,"store":false,"include":["reasoning.encrypted_content"],"input":["#
+            )
+            .into_bytes()
+        });
+        let mut buf = Vec::with_capacity(base.len() + input.system_prompt.len() + 96);
+        buf.extend_from_slice(base);
+        let dev = json!({"role":"developer","content":[{"type":"input_text","text":input.system_prompt}]});
+        serde_json::to_writer(&mut buf, &dev)
+            .map_err(|e| Error::internal(format!("encode developer prompt: {e}")))?;
+        std::borrow::Cow::Owned(buf)
+    };
     let mut prefix = Vec::with_capacity(tools_and_dev.len() + 192);
     prefix.extend_from_slice(b"{\"model\":");
     serde_json::to_writer(&mut prefix, &input.model)
@@ -39,13 +58,15 @@ pub(super) async fn body(
             .map_err(|err| Error::internal(format!("encode effort: {err}")))?;
         prefix.push(b'}');
     }
-    prefix.extend_from_slice(tools_and_dev);
+    prefix.extend_from_slice(&tools_and_dev);
     crate::media::messages_input(
         db,
         crate::media::WireRequest {
             sid,
             end: input.end,
-            head: input.head,
+            head: input.wire_head,
+            system_hash: input.system_hash,
+            ephemeral_tail: input.ephemeral_tail.clone(),
             prefix,
             protocol: Protocol::OpenaiResponses,
             provider_id: input.provider_id,

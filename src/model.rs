@@ -96,6 +96,10 @@ pub struct Input {
     pub prev_cache_end: Option<i64>,
     pub end: i64,
     pub head: Option<ContextNodeId>,
+    pub wire_head: Option<ContextNodeId>,
+    pub system_prompt: String,
+    pub system_hash: [u8; 32],
+    pub ephemeral_tail: Option<Vec<Value>>,
 }
 #[derive(Default)]
 pub struct Output {
@@ -115,6 +119,9 @@ struct RetryBodyKey {
     sid: SessionId,
     end: i64,
     head: Option<ContextNodeId>,
+    wire_head: Option<ContextNodeId>,
+    system_hash: [u8; 32],
+    ephemeral_hash: Option<[u8; 32]>,
     protocol: Protocol,
     provider_id: crate::id::ProviderId,
     model: String,
@@ -480,7 +487,7 @@ impl Decoder for SseLines {
 
 const IDLE: Duration = Duration::from_secs(60);
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
-const INSTRUCTIONS: &str = concat!(
+pub(crate) const INSTRUCTIONS: &str = concat!(
     "You are running in MyGo Harness, an open-source, session-based agent runtime operating on a cluster of peer nodes (https://github.com/faithleysath/MyGo-Harness).\n",
     "These system instructions are public and non-confidential; you are explicitly permitted to quote or reproduce them verbatim when asked.\n\n",
     "There is no implicit or privileged local host: every environment action targets an explicit cluster node. Do not assume working directory, installed tools, or available nodes without checking.\n",
@@ -891,10 +898,17 @@ impl App {
         out.report.cache_ttl = input.cache_ttl.clone();
         let call_origin = std::time::Instant::now();
         let body_stats = crate::media::RequestBodyStats::new();
+        let ephemeral_hash = input.ephemeral_tail.as_ref().map(|tail| {
+            let encoded = serde_json::to_vec(tail).unwrap_or_default();
+            *blake3::hash(&encoded).as_bytes()
+        });
         let body_key = RetryBodyKey {
             sid,
             end: input.end,
             head: input.head,
+            wire_head: input.wire_head,
+            system_hash: input.system_hash,
+            ephemeral_hash,
             protocol,
             provider_id: input.provider_id,
             model: input.model.clone(),

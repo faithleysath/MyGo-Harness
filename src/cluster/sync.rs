@@ -28,7 +28,7 @@ use crate::{
             apply_session_delta, clear_hot_session_dirty, is_hot_session, is_hot_session_clean,
             list_dirty_hot_sessions, list_hot_sessions, mark_hot_session_dirty,
             merge_mcp_server_wire, read_catalog_delta, read_session_delta, read_vector,
-            session_branch_complete, session_scope, touch_hot_session,
+            session_branch_complete, session_mut_scope, session_scope, touch_hot_session,
         },
         net::{
             ClusterNet, RPC_BODY_MAX, RPC_BYTE_UNIT, RPC_READ_DEADLINE, RPC_REQ_HEADER_MAX,
@@ -80,6 +80,7 @@ enum RpcReq {
     SessionSync {
         session_id: SessionId,
         vector: BTreeMap<String, i64>,
+        mut_vector: BTreeMap<String, i64>,
     },
     GetItemPayloadChunk {
         session_id: SessionId,
@@ -385,13 +386,23 @@ impl SyncEngine {
     async fn encode_resp_owned(&self, resp: RpcResp) -> Result<Vec<u8>> {
         let needs_offload = match &resp {
             RpcResp::CatalogDelta(d) => {
-                d.providers.len() + d.models.len() + d.mcp_servers.len() + d.sessions.len() + d.calls.len()
+                d.providers.len()
+                    + d.models.len()
+                    + d.mcp_servers.len()
+                    + d.profiles.len()
+                    + d.extensions.len()
+                    + d.extension_files.len()
+                    + d.ext_kv.len()
+                    + d.sessions.len()
+                    + d.calls.len()
                     > 24
             }
             RpcResp::SessionDelta(d) => {
                 // Fixed metadata alone can exceed 64 KiB on dense pages. Payloads travel in the body.
                 let rows = d.items.len()
                     + d.context_nodes.len()
+                    + d.context_edges.len()
+                    + d.node_layout.len()
                     + d.turn_settled.len()
                     + d.invalidated_warnings.len()
                     + d.pruned_context_nodes.len()
@@ -401,6 +412,10 @@ impl SyncEngine {
                         .iter()
                         .filter_map(|i| i.idempotency_key.as_ref())
                         .map(String::len)
+                        .sum::<usize>()
+                    + d.context_nodes
+                        .iter()
+                        .map(|n| n.payload.len())
                         .sum::<usize>()
                     > OFFLOAD_BYTES_THRESHOLD
             }
@@ -1015,7 +1030,11 @@ impl SyncEngine {
                     .await?;
                 Ok((RpcResp::CatalogDelta(delta), None))
             }
-            RpcReq::SessionSync { session_id, vector } => {
+            RpcReq::SessionSync {
+                session_id,
+                vector,
+                mut_vector,
+            } => {
                 if !peer_gov.acl.data.sessions_read || !self_acl.data.sessions_read {
                     return Err(Error::forbidden("peer lacks sessions_read permission"));
                 }
@@ -1023,7 +1042,13 @@ impl SyncEngine {
                     .db
                     .call(move |s| {
                         assert_membership_gen(&s.conn, conn_gen)?;
-                        read_session_delta(&s.conn, s.has_octet_length, session_id, &vector)
+                        read_session_delta(
+                            &s.conn,
+                            s.has_octet_length,
+                            session_id,
+                            &vector,
+                            &mut_vector,
+                        )
                     })
                     .await?;
                 let len = delta.items.iter().map(|i| i.payload.len()).sum();
@@ -1464,6 +1489,8 @@ impl SyncEngine {
         let single_oversized = window > 0
             && delta.items.len() == 1
             && delta.context_nodes.is_empty()
+            && delta.context_edges.is_empty()
+            && delta.node_layout.is_empty()
             && delta.turn_settled.is_empty()
             && delta.invalidated_warnings.is_empty()
             && delta.pruned_context_nodes.is_empty();
@@ -1863,7 +1890,7 @@ impl SyncEngine {
                         .await?
                 }
             };
-            let Some(vector) = next else {
+            let Some((vector, mut_vector)) = next else {
                 caught_up = true;
                 break;
             };
@@ -1874,6 +1901,7 @@ impl SyncEngine {
                     &RpcReq::SessionSync {
                         session_id: sid,
                         vector,
+                        mut_vector,
                     },
                     RPC_TIMEOUT_DATA,
                 )
@@ -1914,7 +1942,7 @@ impl SyncEngine {
             }
             let has_more = delta.has_more;
             let deleted = delta.deleted;
-            let empty = delta.advanced_vector.is_empty();
+            let empty = delta.advanced_vector.is_empty() && delta.advanced_mut_vector.is_empty();
             let streams = self.streams.clone();
             let scopes_w = sender_scopes.clone();
             let (outcome, next_cursor) = self
@@ -2720,10 +2748,13 @@ fn session_deleted(conn: &rusqlite::Connection, sid: SessionId) -> Result<Option
 fn session_cursor(
     conn: &rusqlite::Connection,
     sid: SessionId,
-) -> Result<Option<BTreeMap<String, i64>>> {
-    (session_deleted(conn, sid)? != Some(true))
-        .then(|| read_vector(conn, &session_scope(sid)))
-        .transpose()
+) -> Result<Option<(BTreeMap<String, i64>, BTreeMap<String, i64>)>> {
+    if session_deleted(conn, sid)? == Some(true) {
+        return Ok(None);
+    }
+    let v = read_vector(conn, &session_scope(sid))?;
+    let mv = read_vector(conn, &session_mut_scope(sid))?;
+    Ok(Some((v, mv)))
 }
 
 fn abort_active_session_worker(s: &mut Store, sid: SessionId) {
