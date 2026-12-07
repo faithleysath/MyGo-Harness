@@ -43,38 +43,9 @@ declare module "preact" {
     switch?: boolean;
   }
 }
-export type MainTab = "chat" | "canvas" | "trace" | "context";
+export type MainTab = "canvas" | "chat" | "trace" | "context";
 export type SseStatus = "open" | "reconnecting";
-export type SessionStatus = "idle" | "running" | "pausing" | "paused";
-
-export interface BranchHead {
-  head_id: string;
-  depth: number;
-  last_item_id: string | null;
-  origin_node_id: string;
-}
-
-export interface ProfileSystemBlock {
-  title: string;
-  text: string;
-}
-
-export interface ProfileContentBlock {
-  title: string;
-  content: ContentBlock[];
-}
-
-export interface ProfileInfo {
-  id: string;
-  name: string;
-  description: string;
-  model_id: string;
-  reasoning_effort: string | null;
-  cache_ttl?: string | null;
-  system_blocks: ProfileSystemBlock[];
-  content_blocks: ProfileContentBlock[];
-  extensions: unknown[];
-}
+export type BranchStatus = "idle" | "running" | "pausing" | "paused";
 
 export interface CardLayoutView {
   x: number;
@@ -84,21 +55,33 @@ export interface CardLayoutView {
   pinned: boolean;
 }
 
+export interface TurnSteerView {
+  kind: "event" | "user" | string;
+  text: string;
+  source?: string;
+}
+
 export interface GraphCardView {
   card_id: string;
-  kind: "turn" | "system_block" | "content_block" | "checkpoint" | "custom" | string;
-  root_node_id: string;
-  head_node_id: string;
+  kind: "turn" | "system_block" | "content_block" | "event_source" | "revert" | "checkpoint" | "custom" | string;
+  root_commit_id: string;
+  head_commit_id: string;
+  commit_ids: string[];
   depth: number;
   created_at: number;
+  attached: boolean;
   title?: string;
   user_preview?: string;
   assistant_preview?: string;
   text_preview?: string;
+  source?: string;
+  target_commit_ids?: string[];
+  target_card_ids?: string[];
+  steers?: TurnSteerView[];
+  is_external_event: boolean;
   char_len?: number;
   step_count: number;
   tool_call_count: number;
-  steer_count: number;
   attachment_count: number;
   model_id?: string;
   total_cost_nano_usd: number;
@@ -110,35 +93,49 @@ export interface GraphCardView {
 export interface GraphEdgeView {
   from_card_id: string;
   to_card_id: string;
-  parent_node_id: string;
-  child_node_id: string;
+  parent_commit_id: string;
+  child_commit_id: string;
   ord: number;
-  edge_kind: "primary" | "secondary" | "system" | "content" | "checkpoint" | string;
+  edge_kind: "primary" | "secondary" | "system" | "content" | "event_source" | "checkpoint" | "revert" | "revert_ref" | string;
 }
 
-export interface GraphTriggerView {
+export interface GraphBranchPointer {
   id: string;
-  kind: "external_event" | "service" | "cron" | string;
-  source: string;
-  label: string;
-  event_count: number;
-  target_card_ids: string[];
-  active: boolean;
+  title: string;
+  head_commit_id: string | null;
+  head_card_id: string | null;
+  status: BranchStatus;
+  model_id: string;
+  runner_node_id?: string | null;
 }
 
-export interface SessionGraphView {
-  session_id: string;
-  active_head: string | null;
-  active_card_id: string | null;
+export interface GlobalGraphView {
+  active_branch_id: string | null;
+  branches: GraphBranchPointer[];
   active_order: string[];
+  active_ancestor_card_ids: string[];
+  reverted_card_ids: string[];
   covered_card_ids: string[];
   cards: GraphCardView[];
   edges: GraphEdgeView[];
-  triggers?: GraphTriggerView[];
+}
+
+export interface GraphSearchResult {
+  type: "branch" | "commit";
+  id: string;
+  card_id?: string;
+  commit_id?: string | null;
+  kind?: string;
+  label: string;
+  sub: string;
+}
+
+export interface GraphSearchResp {
+  results: GraphSearchResult[];
 }
 
 export interface ExtensionUiMount {
-  slot: "sidebar" | "session_action" | "item_card" | string;
+  slot: "sidebar" | "branch_action" | "item_card" | string;
   label: string;
   path: string;
   icon?: string | null;
@@ -151,11 +148,13 @@ export interface ExtensionSummary {
   description: string;
   scope: "local" | "cluster" | string;
   content_hash: string;
+  enabled: boolean;
   enabled_default: boolean;
   pin_node_id: string;
   config: Record<string, unknown>;
   is_builtin: boolean;
-  trust_status: "builtin" | "trusted_gov" | "trusted_local" | "pending_approval" | "hash_changed" | "revoked" | string;
+  has_builtin: boolean;
+  trust_status: "builtin" | "trusted_gov" | "trusted_local" | "pending_approval" | "hash_mismatch" | "revoked" | string;
   requested_permissions: string[];
   effective_permissions: string[];
   entry: {
@@ -170,38 +169,57 @@ export interface ExtensionSummary {
   files: string[];
 }
 
-export interface TurnDetailResp {
-  turn_group_id: string;
-  node_ids: string[];
-  items: HistoryItem[];
+export interface ExtensionFilesResp {
+  ext_id: string;
+  scope: string;
+  content_hash: string;
+  enabled: boolean;
+  is_builtin: boolean;
+  has_builtin: boolean;
+  manifest: Record<string, unknown>;
+  manifest_json: string;
+  files: Record<string, string | { base64: string }>;
 }
 
-export interface SessionInfo {
+export interface TurnDetailCommitRow {
+  commit_id: string;
+  depth: number;
+  commit_kind: string;
+  item_id: string | null;
+  kind: string | null;
+  payload: HistoryPayload | null;
+  llm_call_id: string | null;
+}
+
+export interface TurnDetailResp {
+  turn_id: string;
+  commits: TurnDetailCommitRow[];
+}
+
+export interface BranchInfo {
   id: string;
   title: string;
   created_at: number;
   updated_at: number;
-  status: SessionStatus;
+  status: BranchStatus;
   reasoning_effort: string | null;
   cache_ttl?: string | null;
   last_error: string;
   model_id: string;
-  profile_id?: string | null;
   extensions?: unknown[];
+  head_commit_id: string | null;
   runner_node_id: string | null;
-  active_head?: string | null;
-  branches?: BranchHead[];
 }
 
-export interface SessionStatusEvent {
+export interface BranchStatusEvent {
   id?: string;
-  status: SessionStatus;
+  status: BranchStatus;
   reason?: string;
   updated_at?: number;
   runner_node_id?: string | null;
 }
 
-export interface SessionDeletedEvent {
+export interface BranchDeletedEvent {
   id: string;
 }
 
@@ -302,7 +320,7 @@ export interface PeerConnectionInfo {
 }
 
 export interface PeerWorkload {
-  active_sessions: number;
+  active_branches: number;
   active_tasks: number;
 }
 
@@ -439,7 +457,7 @@ export interface ClusterStatus {
 export interface ClusterSyncSummary {
   peers_queried: number;
   catalog_rows_updated: number;
-  sessions_updated: number;
+  graph_updated: boolean;
 }
 
 export type ProviderProtocol = "openai-responses" | "openai-chat" | "anthropic-messages";
@@ -644,7 +662,7 @@ export interface CallMetrics {
 
 export interface LlmCallInfo {
   id: string;
-  session_id: string | null;
+  branch_id: string | null;
   model_id: string;
   origin_node_id?: string;
   reasoning_effort: string | null;
@@ -716,7 +734,7 @@ export interface HistoryItem {
 
 export interface ContextItem {
   position: number;
-  node_id?: string;
+  commit_id?: string;
   kind?: string;
   item_id: string | null;
   llm_call_id: string | null;
@@ -829,7 +847,7 @@ export interface WriterStatsSnapshot {
 }
 
 export interface ActiveMcpClientView {
-  session_id: string;
+  branch_id: string;
   server_id: string;
   name: string;
   transport: string;
@@ -874,7 +892,8 @@ export interface RuntimeSnapshot {
     user_version: number;
     journal_mode: string;
     rows: {
-      sessions: number;
+      branches: number;
+      commits: number;
       items: number;
       llm_calls: number;
       attachments: number;
@@ -884,14 +903,14 @@ export interface RuntimeSnapshot {
     writer: WriterStatsSnapshot;
   };
   pools: {
-    active_sessions: number;
+    active_branches: number;
     js_threads: number;
     codemode_tasks: { active: number; foreground: number; background: number; limit: number };
     io_slots: { used: number; limit: number };
     uploads: { inflight: number; limit: number; bytes_used: number; bytes_limit: number };
     sse: {
       global_subscribers: number;
-      session_subscribers: number;
+      branch_subscribers: number;
       active_drafts: number;
       active_draft_bytes: number;
       remote_relays: number;
@@ -906,7 +925,6 @@ export interface RuntimeSnapshot {
       inbound_cap_limit: number;
       inbound_exec_used: number;
       inbound_exec_limit: number;
-      hot_sync_sessions: number;
     };
   };
   mcp: {
@@ -959,28 +977,16 @@ export interface CacheBreakDiag {
   idle_ms?: number;
 }
 
-export interface BranchDiag {
-  head_id: string;
-  depth: number;
-  last_item_id: string;
-  origin_node_id: string;
-  is_active: boolean;
-  lca_node_id: string | null;
-  lca_depth: number;
-  ahead: number;
-  behind: number;
-}
-
 export interface SyncVectorEntry {
   node_id: string;
   seq: number;
 }
 
-export interface SessionDiagnostics {
-  session_id: string;
+export interface BranchDiagnostics {
+  branch_id: string;
   model_id: string;
   protocol: string;
-  active_head: string | null;
+  head_commit_id: string | null;
   state_machine: {
     needs_model: boolean;
     view_token: string;
@@ -1000,8 +1006,9 @@ export interface SessionDiagnostics {
     cache_breaks: CacheBreakDiag[];
   };
   dag: {
-    pruned_roots_count: number;
-    branches: BranchDiag[];
+    system_blocks_count: number;
+    event_sources: string[];
+    reverted_count: number;
   };
   sync_vectors: SyncVectorEntry[];
 }
@@ -1064,7 +1071,7 @@ export interface SystemInfo {
   mode: SystemMode;
   can_update: boolean;
   can_restart: boolean;
-  active_sessions: number;
+  active_branches: number;
   update_status: UpdateJobStatus;
 }
 

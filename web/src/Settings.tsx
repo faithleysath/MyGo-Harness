@@ -8,7 +8,7 @@ import { GeneralTab } from "./settings/GeneralTab.tsx";
 import { McpTab } from "./settings/McpTab.tsx";
 import { ModelsTab } from "./settings/ModelsTab.tsx";
 import { UsageTab } from "./settings/UsageTab.tsx";
-import type { ClusterStatus, ExtensionSummary, ModelInfo, ProviderInfo, SessionInfo, SystemInfo, ThemePref, UpdateCheck } from "./types.ts";
+import type { BranchInfo, ClusterStatus, ExtensionSummary, ModelInfo, ProviderInfo, SystemInfo, ThemePref, UpdateCheck } from "./types.ts";
 import { ModalDialog } from "./ui.tsx";
 import type { ToastItem } from "./ui.tsx";
 
@@ -21,7 +21,7 @@ export interface SettingsProps {
   providers: ProviderInfo[];
   models: ModelInfo[];
   extensions: ExtensionSummary[];
-  sessions: SessionInfo[];
+  branches: BranchInfo[];
   clusterStatus?: ClusterStatus | null;
   hostClusterStatus?: ClusterStatus | null;
   nodeNameById?: Map<string, string>;
@@ -33,7 +33,7 @@ export interface SettingsProps {
   updateChecking: boolean;
   updateCheckErr: string;
   initialTab?: SettingsTabId;
-  initialSessionFilter?: string;
+  initialBranchFilter?: string;
   onOpenChangelog: () => void;
   onSetThemePref: (pref: ThemePref) => void;
   onSetLocalePref: (pref: LocalePref) => void;
@@ -49,7 +49,7 @@ export function Settings({
   providers,
   models,
   extensions,
-  sessions,
+  branches,
   clusterStatus,
   hostClusterStatus,
   nodeNameById,
@@ -61,7 +61,7 @@ export function Settings({
   updateChecking,
   updateCheckErr,
   initialTab,
-  initialSessionFilter,
+  initialBranchFilter,
   onOpenChangelog,
   onSetThemePref,
   onSetLocalePref,
@@ -87,14 +87,11 @@ export function Settings({
   }, []);
 
   const hasUpdate = Boolean(updateCheck?.update_available);
-  const hasPendingExt = extensions.some(
-    (e) => e.trust_status === "pending_approval" || e.trust_status === "hash_changed"
-  );
 
   const tabs = [
     { id: "models" as const, label: t("Models & Providers"), icon: "sliders" as const },
     { id: "mcp" as const, label: t("MCP Servers"), icon: "plug" as const },
-    { id: "extensions" as const, label: t("Extensions"), icon: "bolt" as const, dot: hasPendingExt },
+    { id: "extensions" as const, label: t("Extensions"), icon: "bolt" as const },
     { id: "cluster" as const, label: t("Cluster"), icon: "globe" as const },
     { id: "usage" as const, label: t("Usage & Cost"), icon: "chart" as const },
     { id: "general" as const, label: t("General"), icon: "settings" as const, dot: hasUpdate },
@@ -168,9 +165,9 @@ export function Settings({
           {tab === "usage" && (
             <UsageTab
               models={models}
-              sessions={sessions}
+              branches={branches}
               nodeNameById={nodeNameById}
-              initialSessionId={initialSessionFilter}
+              initialBranchId={initialBranchFilter}
             />
           )}
           {tab === "general" && (

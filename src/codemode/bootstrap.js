@@ -1,4 +1,4 @@
-(({ io, emit, detach, close, decode, log, sessionId, taskId }) => {
+(({ io, emit, detach, close, decode, log, branchId, taskId }) => {
     const stringify = JSON.stringify;
     const parse = JSON.parse;
     const objectTag = Object.prototype.toString;
@@ -337,8 +337,8 @@
             async nodes() { return call('cluster.nodes', {}); },
             node(target) { return createNode(target); },
         }),
-        session: Object.freeze({
-            id: sessionId,
+        branch: Object.freeze({
+            id: branchId,
             async emit(value) { return emit(value); },
         }),
         task: Object.freeze({

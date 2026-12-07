@@ -31,7 +31,6 @@ mod media;
 mod model;
 mod observability;
 mod pricing;
-mod profiles;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod service;
 #[cfg(unix)]
@@ -80,6 +79,9 @@ struct Error(StatusCode, String);
 impl Error {
     fn bad(message: impl Into<String>) -> Self {
         Self(StatusCode::BAD_REQUEST, message.into())
+    }
+    fn not_found(message: impl Into<String>) -> Self {
+        Self(StatusCode::NOT_FOUND, message.into())
     }
     fn forbidden(message: impl Into<String>) -> Self {
         Self(StatusCode::FORBIDDEN, message.into())

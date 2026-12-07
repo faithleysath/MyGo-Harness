@@ -165,10 +165,10 @@ async fn execute_orchestration(
                     match id {
                         Some(id) => super::status_from_host(host, id).await.map(Reply::value),
                         None => {
-                            let sid = host.sid;
+                            let bid = host.bid;
                             host.app
                                 .db
-                                .call(move |s| Ok(super::task_list(s, sid)))
+                                .call(move |s| Ok(super::task_list(s, bid)))
                                 .await
                                 .map(Reply::value)
                                 .map_err(|e| HostError::from(e.to_string()))
@@ -209,7 +209,7 @@ async fn execute_orchestration(
 
 pub(crate) async fn execute_ext_op(
     app: &crate::App,
-    sid: Option<crate::id::SessionId>,
+    bid: Option<crate::id::BranchId>,
     op: &str,
     args: &Value,
 ) -> Result<Reply, HostError> {
@@ -217,7 +217,7 @@ pub(crate) async fn execute_ext_op(
         "ext.list" => {
             let val = app
                 .extensions
-                .codemode_list(app, sid)
+                .codemode_list(app, bid)
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
             Ok(Reply::value(val))
@@ -226,7 +226,7 @@ pub(crate) async fn execute_ext_op(
             let id = string(args, "id")?;
             let val = app
                 .extensions
-                .codemode_describe(app, sid, id)
+                .codemode_describe(app, bid, id)
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
             Ok(Reply::value(val))
@@ -241,7 +241,7 @@ pub(crate) async fn execute_ext_op(
                 .unwrap_or_default();
             let val = app
                 .extensions
-                .codemode_call(app, sid, id, method, call_args)
+                .codemode_call(app, bid, id, method, call_args)
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
             Ok(Reply::value(val))
@@ -258,7 +258,7 @@ pub(crate) async fn execute_local_ext_cancellable(
     tokio::select! {
         biased;
         _ = host.cancel.cancelled() => Err("cancelled".into()),
-        res = execute_ext_op(&host.app, Some(host.sid), op, args) => res,
+        res = execute_ext_op(&host.app, Some(host.bid), op, args) => res,
     }
 }
 
@@ -298,7 +298,7 @@ pub(crate) async fn execute_local_mcp_cancellable(
         _ = host.cancel.cancelled() => Err("cancelled".into()),
         result = async {
             let call = McpGuard::start(&host.live, node_name, op, &args);
-            crate::mcp::execute(&host.app, host.sid, host.origin, op, args, |phase| {
+            crate::mcp::execute(&host.app, host.bid, host.origin, op, args, |phase| {
                 call.set_phase(phase);
             })
             .await

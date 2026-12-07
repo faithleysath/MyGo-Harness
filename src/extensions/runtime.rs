@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -9,15 +9,15 @@ use axum::{
     http::{HeaderName, HeaderValue, Method, Request, header},
 };
 use rquickjs::{Context, Ctx, Function, Runtime, Value as JsValue};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::OptionalExtension;
 use serde_json::{Map, Value, json};
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
 
 use crate::{
     App, Error, Result,
-    id::{ContextNodeId, ItemId, SessionId},
-    store::session,
+    id::{BranchId, CommitId, ItemId},
+    store::branch,
 };
 
 use super::{
@@ -119,14 +119,14 @@ const EXT_BOOTSTRAP_JS: &str = r#"
       exec(sql, params) { return callHost('db.exec', { sql: String(sql), params: Array.isArray(params) ? params : [] }); },
       query(sql, params) { return callHost('db.query', { sql: String(sql), params: Array.isArray(params) ? params : [] }); },
     }),
-    session: Object.freeze({
-      id: meta.session_id || null,
-      readNodes(opts) { return callHost('session.readNodes', opts || {}); },
-      readCustomNodes(customType) { return callHost('session.readCustomNodes', { custom_type: customType ?? null }); },
-      readHistory(opts) { return callHost('session.readHistory', opts || {}); },
-      writeCheckpoint(opts) { return callHost('session.writeCheckpoint', opts || {}); },
-      writeCustom(opts) { return callHost('session.writeCustom', opts || {}); },
-      emitEvent(opts) { return callHost('session.emitEvent', opts || {}); },
+    branch: Object.freeze({
+      id: meta.branch_id || null,
+      readCommits(opts) { return callHost('branch.readCommits', opts || {}); },
+      readCustomCommits(customType) { return callHost('branch.readCustomCommits', { custom_type: customType ?? null }); },
+      readHistory(opts) { return callHost('branch.readHistory', opts || {}); },
+      writeCheckpoint(opts) { return callHost('branch.writeCheckpoint', opts || {}); },
+      writeCustom(opts) { return callHost('branch.writeCustom', opts || {}); },
+      emitEvent(opts) { return callHost('branch.emitEvent', opts || {}); },
     }),
     mygo: Object.freeze({
       request(path, opts) {
@@ -357,7 +357,7 @@ impl ExtRunner {
         map.remove(&(ext_id.to_owned(), hook.to_owned()));
     }
 
-    fn record_failure(&self, app: &App, sid: Option<SessionId>, ext_id: &str, hook: &str, err: &str) {
+    fn record_failure(&self, app: &App, bid: Option<BranchId>, ext_id: &str, hook: &str, err: &str) {
         let tripped = {
             let mut map = self.breaker.lock().unwrap();
             let entry = map
@@ -380,8 +380,8 @@ impl ExtRunner {
                 "open_secs": CIRCUIT_OPEN_SECS,
             });
             app.streams.publish_global("extension.circuit_open", notice.clone());
-            if let Some(s) = sid {
-                app.streams.publish_session(s, "extension.circuit_open", notice);
+            if let Some(b) = bid {
+                app.streams.publish_branch(b, "extension.circuit_open", notice);
             }
         }
     }
@@ -429,7 +429,7 @@ impl ExtRunner {
         ext: &LoadedExtension,
         hook_name: &str,
         arg: Value,
-        sid: Option<SessionId>,
+        bid: Option<BranchId>,
         timeout: Duration,
     ) -> Option<Value> {
         let entry_path = ext.manifest.entry.hooks.as_deref()?;
@@ -440,7 +440,7 @@ impl ExtRunner {
             return None;
         }
         match self
-            .invoke_raw(app, ext, entry_path, hook_name, vec![arg], sid, timeout, 0)
+            .invoke_raw(app, ext, entry_path, hook_name, vec![arg], bid, timeout, 0)
             .await
         {
             Ok(v) => {
@@ -448,7 +448,7 @@ impl ExtRunner {
                 if v.is_null() { None } else { Some(v) }
             }
             Err(e) => {
-                self.record_failure(app, sid, &ext.id, hook_name, &e.1);
+                self.record_failure(app, bid, &ext.id, hook_name, &e.1);
                 None
             }
         }
@@ -461,7 +461,7 @@ impl ExtRunner {
         ext: &LoadedExtension,
         method: &str,
         args: Vec<Value>,
-        sid: Option<SessionId>,
+        bid: Option<BranchId>,
     ) -> Result<Value> {
         let entry_path = ext
             .manifest
@@ -481,7 +481,7 @@ impl ExtRunner {
             entry_path,
             method,
             args,
-            sid,
+            bid,
             DEFAULT_TOOL_TIMEOUT,
             0,
         )
@@ -520,7 +520,7 @@ impl ExtRunner {
         entry_path: &str,
         export_name: &str,
         args: Vec<Value>,
-        sid: Option<SessionId>,
+        bid: Option<BranchId>,
         timeout: Duration,
         depth: u8,
     ) -> Result<Value> {
@@ -549,7 +549,7 @@ impl ExtRunner {
                 "os": std::env::consts::OS,
                 "arch": std::env::consts::ARCH,
             },
-            "session_id": sid.map(|s| s.to_string()),
+            "branch_id": bid.map(|b| b.to_string()),
         }))
         .map_err(|e| Error::internal(format!("serialize ext meta failed: {e}")))?;
         let args_json = serde_json::to_string(&args)
@@ -563,7 +563,7 @@ impl ExtRunner {
         let host_ctx = Arc::new(ExtHostContext {
             app: app.clone(),
             ext: ext.clone(),
-            sid,
+            bid,
             scratch: Arc::clone(&app.extensions.scratch),
             private_db: Arc::clone(&app.extensions.private_db),
             depth,
@@ -743,7 +743,7 @@ impl ExtRunner {
 struct ExtHostContext {
     app: App,
     ext: LoadedExtension,
-    sid: Option<SessionId>,
+    bid: Option<BranchId>,
     scratch: Arc<ScratchStore>,
     private_db: Arc<PrivateDbManager>,
     #[allow(dead_code)]
@@ -762,12 +762,12 @@ impl ExtHostContext {
         }
     }
 
-    fn resolve_sid(&self, args: &Value) -> Result<SessionId> {
-        if let Some(s) = args.get("session_id").and_then(Value::as_str) {
-            return s.parse().map_err(|_| Error::bad("invalid session_id"));
+    fn resolve_bid(&self, args: &Value) -> Result<BranchId> {
+        if let Some(s) = args.get("branch_id").and_then(Value::as_str) {
+            return s.parse().map_err(|_| Error::bad("invalid branch_id"));
         }
-        self.sid
-            .ok_or_else(|| Error::bad("session_id is required outside a session context"))
+        self.bid
+            .ok_or_else(|| Error::bad("branch_id is required outside a branch context"))
     }
 }
 
@@ -784,10 +784,10 @@ fn opt_str_vec(args: &Value, field: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn opt_node_id(args: &Value, field: &str) -> Result<Option<ContextNodeId>> {
+fn opt_commit_id(args: &Value, field: &str) -> Result<Option<CommitId>> {
     args.get(field)
         .and_then(Value::as_str)
-        .map(|s| s.parse::<ContextNodeId>())
+        .map(|s| s.parse::<CommitId>())
         .transpose()
         .map_err(|_| Error::bad(format!("invalid {field}")))
 }
@@ -808,7 +808,7 @@ async fn dispatch_host_op(ctx: &ExtHostContext, op: &str, args: Value) -> Result
         op if op.starts_with("scratch.") || op.starts_with("kv.") || op.starts_with("db.") => {
             dispatch_storage_op(ctx, op, args).await
         }
-        op if op.starts_with("session.") => dispatch_session_op(ctx, op, args).await,
+        op if op.starts_with("branch.") => dispatch_branch_op(ctx, op, args).await,
         "mygo.request" => dispatch_mygo_request(ctx, args).await,
         op if op.starts_with("service.") => dispatch_service_op(ctx, op, args).await,
         _ => Err(Error::bad(format!("unknown extension host op: {op}"))),
@@ -819,20 +819,20 @@ async fn dispatch_host_op(ctx: &ExtHostContext, op: &str, args: Value) -> Result
 async fn dispatch_storage_op(ctx: &ExtHostContext, op: &str, args: Value) -> Result<Value> {
     match op {
         "scratch.get" => {
-            let sid = ctx.resolve_sid(&args)?;
+            let bid = ctx.resolve_bid(&args)?;
             let key = req_str(&args, "key", op)?;
-            Ok(ctx.scratch.get(sid, &ctx.ext.id, key).unwrap_or(Value::Null))
+            Ok(ctx.scratch.get(bid, &ctx.ext.id, key).unwrap_or(Value::Null))
         }
         "scratch.set" => {
-            let sid = ctx.resolve_sid(&args)?;
+            let bid = ctx.resolve_bid(&args)?;
             let key = req_str(&args, "key", op)?.to_owned();
             let val = args.get("value").cloned().unwrap_or(Value::Null);
-            ctx.scratch.set(sid, &ctx.ext.id, key, val)?;
+            ctx.scratch.set(bid, &ctx.ext.id, key, val)?;
             Ok(Value::Bool(true))
         }
         "scratch.delete" => {
-            let sid = ctx.resolve_sid(&args)?;
-            ctx.scratch.delete(sid, &ctx.ext.id, req_str(&args, "key", op)?);
+            let bid = ctx.resolve_bid(&args)?;
+            ctx.scratch.delete(bid, &ctx.ext.id, req_str(&args, "key", op)?);
             Ok(Value::Bool(true))
         }
         "kv.get" | "kv.set" | "kv.delete" | "kv.list" => {
@@ -880,120 +880,139 @@ async fn dispatch_storage_op(ctx: &ExtHostContext, op: &str, args: Value) -> Res
 }
 
 #[inline(never)]
-async fn dispatch_session_op(ctx: &ExtHostContext, op: &str, args: Value) -> Result<Value> {
-    let sid = ctx.resolve_sid(&args)?;
+async fn dispatch_branch_op(ctx: &ExtHostContext, op: &str, args: Value) -> Result<Value> {
+    let bid = ctx.resolve_bid(&args)?;
     match op {
-        "session.readNodes" => {
-            ctx.require_perm("session.read_raw")?;
+        "branch.readCommits" => {
+            ctx.require_perm("branch.read_raw")?;
             let include_covered = args.get("include_covered").and_then(Value::as_bool).unwrap_or(false);
-            let head_override = opt_node_id(&args, "head_id")?;
+            let head_override = opt_commit_id(&args, "head_id")?;
             ctx.app
                 .db
-                .call(move |s| read_branch_nodes_light(&s.conn, sid, head_override, include_covered))
+                .call(move |s| read_branch_commits_light(&s.conn, bid, head_override, include_covered))
                 .await
         }
-        "session.readCustomNodes" => {
-            ctx.require_perm("session.read_raw")?;
+        "branch.readCustomCommits" => {
+            ctx.require_perm("branch.read_raw")?;
             let custom_type = args.get("custom_type").and_then(Value::as_str).map(str::to_owned);
             ctx.app
                 .db
-                .call(move |s| read_custom_nodes_light(&s.conn, sid, custom_type.as_deref()))
+                .call(move |s| read_custom_commits_light(&s.conn, bid, custom_type.as_deref()))
                 .await
         }
-        "session.readHistory" => {
-            ctx.require_perm("session.read_raw")?;
+        "branch.readHistory" => {
+            ctx.require_perm("branch.read_raw")?;
             let ids = opt_str_vec(&args, "ids");
             let kinds = opt_str_vec(&args, "kinds");
             let q = args.get("q").and_then(Value::as_str).map(str::to_owned);
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 200) as usize;
-            let all_branches = args.get("all_branches").and_then(Value::as_bool).unwrap_or(true);
+            let all_branches = args.get("all_branches").and_then(Value::as_bool).unwrap_or(false);
             ctx.app
                 .db
-                .call(move |s| read_history_light(&s.conn, sid, &ids, q.as_deref(), &kinds, limit, all_branches))
+                .call(move |s| read_history_light(&s.conn, bid, &ids, q.as_deref(), &kinds, limit, all_branches))
                 .await
         }
-        "session.writeCheckpoint" => {
-            ctx.require_perm("session.write_checkpoint")?;
+        "branch.writeCheckpoint" => {
+            ctx.require_perm("branch.write_checkpoint")?;
             let summary = req_str(&args, "summary", "writeCheckpoint")?.to_owned();
-            let kept_from = args.get("kept_from_node_id").and_then(Value::as_str).map(str::to_owned);
+            let kept_from = args
+                .get("kept_from_commit_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             let tokens_before = args.get("tokens_before").and_then(Value::as_i64);
             let metadata = args.get("metadata").cloned().unwrap_or_else(|| json!({}));
-            let explicit_parent = opt_node_id(&args, "parent_id")?;
+            let explicit_parent = opt_commit_id(&args, "parent_id")?;
             let ext_id = ctx.ext.id.clone();
 
-            let nid = ctx
+            let cid = ctx
                 .app
                 .db
                 .write(
                     move |tx| {
-                        let parent_ids: Vec<_> = explicit_parent.or(session(tx, sid)?.active_head).into_iter().collect();
+                        let parent_ids: Vec<_> = explicit_parent
+                            .or(branch(tx, bid)?.head_commit_id)
+                            .into_iter()
+                            .collect();
                         let mut payload = json!({ "ext_id": ext_id, "summary": summary, "metadata": metadata });
                         if let Some(k) = kept_from {
-                            payload["kept_from_node_id"] = json!(k);
+                            payload["kept_from_commit_id"] = json!(k);
                         }
                         if let Some(tb) = tokens_before {
                             payload["tokens_before"] = json!(tb);
                         }
-                        let nid = crate::graph::insert_graph_node(tx, sid, "checkpoint", &parent_ids, &payload, true, true, None)?;
-                        Ok((nid, session(tx, sid)?))
+                        let cid = crate::graph::insert_commit(
+                            tx,
+                            "checkpoint",
+                            &parent_ids,
+                            &payload,
+                            true,
+                            Some(bid),
+                            None,
+                        )?;
+                        Ok((cid, branch(tx, bid)?))
                     },
-                    move |s, (nid, updated)| {
-                        // Do NOT bump `reset_gen` here: appending a checkpoint onto the current
-                        // active branch does not supersede in-flight codemode tasks on this branch.
-                        let view = s.bump_view_rev(sid);
-                        s.streams.publish_session(sid, "session.reset", json!({ "view": view }));
-                        s.streams.publish_session(
-                            sid,
-                            "graph.updated",
-                            json!({ "view": view, "node_id": nid, "kind": "checkpoint" }),
+                    move |s, (cid, updated)| {
+                        let view = s.bump_view_rev(bid);
+                        s.streams.publish_branch(bid, "branch.reset", json!({ "view": view }));
+                        s.publish_global(
+                            "graph.changed",
+                            json!({ "branch_id": bid, "commit_id": cid, "kind": "checkpoint" }),
                         );
-                        let data = json!(s.session_view(updated));
-                        s.streams.publish_session(sid, "session.updated", data.clone());
-                        s.publish_global("session.updated", data);
-                        Ok(nid)
+                        s.publish_branch_updated(bid, updated);
+                        Ok(cid)
                     },
                 )
                 .await?;
-            Ok(json!({ "id": nid }))
+            Ok(json!({ "id": cid }))
         }
-        "session.writeCustom" => {
-            ctx.require_perm("session.write_custom")?;
+        "branch.writeCustom" => {
+            ctx.require_perm("branch.write_custom")?;
             let custom_type = req_str(&args, "custom_type", "writeCustom")?.to_owned();
             let data = args.get("data").cloned().unwrap_or_else(|| json!({}));
             let canvas_visible = args.get("canvas_visible").and_then(Value::as_bool).unwrap_or(false);
-            let explicit_parent = opt_node_id(&args, "parent_id")?;
+            let explicit_parent = opt_commit_id(&args, "parent_id")?;
             let ext_id = ctx.ext.id.clone();
 
-            let nid = ctx
+            let cid = ctx
                 .app
                 .db
                 .write(
                     move |tx| {
-                        let parent_ids: Vec<_> = explicit_parent.or(session(tx, sid)?.active_head).into_iter().collect();
+                        let parent_ids: Vec<_> = explicit_parent
+                            .or(branch(tx, bid)?.head_commit_id)
+                            .into_iter()
+                            .collect();
                         let payload = json!({
                             "ext_id": ext_id,
                             "custom_type": custom_type,
                             "data": data,
                             "canvas_visible": canvas_visible,
                         });
-                        // Attach onto active_head; custom nodes never alter active_context LLM
-                        // items (zero Prompt Cache impact) while remaining strictly branch-scoped.
-                        crate::graph::insert_graph_node(
-                            tx, sid, "custom", &parent_ids, &payload, false, explicit_parent.is_none(), None,
+                        crate::graph::insert_commit(
+                            tx,
+                            "custom",
+                            &parent_ids,
+                            &payload,
+                            false,
+                            explicit_parent.is_none().then_some(bid),
+                            None,
                         )
                     },
-                    move |s, nid| {
+                    move |s, cid| {
                         if canvas_visible {
-                            s.streams.publish_session(sid, "graph.updated", json!({ "node_id": nid, "kind": "custom" }));
+                            s.publish_global(
+                                "graph.changed",
+                                json!({ "branch_id": bid, "commit_id": cid, "kind": "custom" }),
+                            );
                         }
-                        Ok(nid)
+                        Ok(cid)
                     },
                 )
                 .await?;
-            Ok(json!({ "id": nid }))
+            Ok(json!({ "id": cid }))
         }
-        "session.emitEvent" => {
-            ctx.require_perm("session.emit_event")?;
+        "branch.emitEvent" => {
+            ctx.require_perm("branch.emit_event")?;
             let source = args.get("source").and_then(Value::as_str).unwrap_or(&ctx.ext.id).to_owned();
             let event_type = args.get("event_type").and_then(Value::as_str).unwrap_or("event").to_owned();
             let group_key = args.get("group_key").and_then(Value::as_str).map(str::to_owned);
@@ -1019,27 +1038,27 @@ async fn dispatch_session_op(ctx: &ExtHostContext, op: &str, args: Value) -> Res
                 .app
                 .db
                 .write(
-                    move |tx| crate::store::insert_external_event(tx, sid, input),
+                    move |tx| crate::store::insert_external_event(tx, bid, input),
                     move |s, outcome| {
                         let id = match outcome {
                             crate::store::Enqueued::Created(id) => {
-                                s.item_saved(sid, id)?;
+                                s.item_saved(bid, id)?;
                                 if wake {
-                                    s.wake_waiters(sid);
+                                    s.wake_waiters(bid);
                                     if !s.closing
-                                        && !s.active.contains_key(&sid)
-                                        && s.presence.remote_owner(sid).is_none()
-                                        && session(&s.conn, sid)
-                                            .is_ok_and(|cur| cur.status == crate::store::SessionStatus::Idle)
+                                        && !s.active.contains_key(&bid)
+                                        && s.presence.remote_owner(bid).is_none()
+                                        && branch(&s.conn, bid)
+                                            .is_ok_and(|cur| cur.status == crate::store::BranchStatus::Idle)
                                     {
-                                        if let Some(pending) = s.pending_wakes.get_mut(&sid) {
+                                        if let Some(pending) = s.pending_wakes.get_mut(&bid) {
                                             pending.again = true;
                                         } else {
                                             s.pending_wakes.insert(
-                                                sid,
+                                                bid,
                                                 crate::store::PendingWake { ticket: id, again: false },
                                             );
-                                            app_for_wake.wake(sid, id);
+                                            app_for_wake.wake(bid, id);
                                         }
                                     }
                                 }
@@ -1139,21 +1158,24 @@ async fn dispatch_service_op(ctx: &ExtHostContext, op: &str, args: Value) -> Res
     }
 }
 
-/// Loads attachment metadata (id -> (mime_type, byte_len)) for a session without reading blob bytes.
-fn load_attachment_meta(
+/// Loads attachment metadata `(mime_type, byte_len)` for referenced attachment IDs without reading blob bytes.
+fn load_attachment_meta_for(
     conn: &rusqlite::Connection,
-    sid: SessionId,
+    ids: &HashSet<crate::id::AttachmentId>,
 ) -> Result<HashMap<String, (String, i64)>> {
     let mut map = HashMap::new();
-    let mut stmt = conn.prepare_cached(
-        "SELECT a.id, a.mime_type, a.byte_len
-         FROM attachments a
-         JOIN item_attachments ia ON ia.attachment_id = a.id
-         WHERE ia.session_id = ?1",
-    )?;
-    let mut rows = stmt.query([sid])?;
-    while let Some(r) = rows.next()? {
-        map.insert(r.get::<_, String>(0)?, (r.get::<_, String>(1)?, r.get::<_, i64>(2)?));
+    if ids.is_empty() {
+        return Ok(map);
+    }
+    let mut stmt =
+        conn.prepare_cached("SELECT mime_type, byte_len FROM attachments WHERE id=?1")?;
+    for aid in ids {
+        if let Some((mime, len)) = stmt
+            .query_row([aid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .optional()?
+        {
+            map.insert(aid.to_string(), (mime, len));
+        }
     }
     Ok(map)
 }
@@ -1182,111 +1204,101 @@ fn enrich_light_payload(val: &mut Value, meta: &HashMap<String, (String, i64)>) 
     }
 }
 
-/// Walks the active (or specified) branch in topological primary-parent-first order and returns
-/// lightweight JSON node descriptors (zero binary blobs) for extensions like `compaction`.
-fn read_branch_nodes_light(
+/// Walks the branch in topological primary-parent-first order and returns lightweight JSON
+/// commit descriptors (zero binary blobs) for extensions like `compaction`.
+fn read_branch_commits_light(
     conn: &rusqlite::Connection,
-    sid: SessionId,
-    head_override: Option<ContextNodeId>,
+    bid: BranchId,
+    head_override: Option<CommitId>,
     include_covered: bool,
 ) -> Result<Value> {
-    let sess = session(conn, sid)?;
-    let Some(head_id) = head_override.or(sess.active_head) else {
+    let br = branch(conn, bid)?;
+    let Some(head_id) = head_override.or(br.head_commit_id) else {
         return Ok(Value::Array(vec![]));
     };
-    let att_meta = load_attachment_meta(conn, sid)?;
 
-    let node_ids: Vec<ContextNodeId> = if !include_covered {
-        let Some(proj) = crate::graph::project_branch(conn, sid, head_id)? else {
+    let commit_ids: Vec<CommitId> = if !include_covered {
+        let Some(proj) = crate::graph::project_branch(conn, head_id)? else {
             return Ok(Value::Array(vec![]));
         };
-        proj.entries.into_iter().map(|e| e.node_id()).collect()
+        proj.entries.into_iter().map(|e| e.commit_id()).collect()
     } else {
-        // Full topological order along ancestors of `head_id` including nodes covered by prior checkpoints.
-        crate::graph::branch_ancestor_topo(conn, sid, head_id)?
+        crate::graph::branch_ancestor_topo(conn, head_id)?
     };
-    let mut out = Vec::with_capacity(node_ids.len());
-    for nid in node_ids {
-        if let Some(row) = load_single_light_node(conn, sid, nid, &att_meta)? {
+    let mut out = Vec::with_capacity(commit_ids.len());
+    for cid in commit_ids {
+        if let Some(row) = load_single_light_commit(conn, cid)? {
             out.push(row);
         }
     }
     Ok(Value::Array(out))
 }
 
-fn load_single_light_node(
-    conn: &rusqlite::Connection,
-    sid: SessionId,
-    nid: ContextNodeId,
-    att_meta: &HashMap<String, (String, i64)>,
-) -> Result<Option<Value>> {
+fn load_single_light_commit(conn: &rusqlite::Connection, cid: CommitId) -> Result<Option<Value>> {
     let row: Option<(String, Option<ItemId>, Option<String>, String)> = conn
-        .prepare_cached(
-            "SELECT kind, item_id, turn_group_id, payload
-             FROM context_nodes WHERE id=?1 AND session_id=?2",
-        )?
-        .query_row(params![nid, sid], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })
+        .prepare_cached("SELECT kind, item_id, turn_id, payload FROM commits WHERE id=?1")?
+        .query_row([cid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .optional()?;
-    let Some((kind, item_id, turn_group_id, node_payload_str)) = row else {
+    let Some((kind, item_id, turn_id, payload_str)) = row else {
         return Ok(None);
     };
     if kind == "message_item"
         && let Some(iid) = item_id
     {
         let item_row: Option<(String, Value, Option<ItemId>)> = conn
-            .prepare_cached(
-                "SELECT kind, payload, codemode_call_item_id FROM items WHERE id=?1 AND session_id=?2",
-            )?
-            .query_row(params![iid, sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .prepare_cached("SELECT kind, payload, codemode_call_item_id FROM items WHERE id=?1")?
+            .query_row([iid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()?;
         if let Some((ikind, mut payload, cm_call)) = item_row {
-            enrich_light_payload(&mut payload, att_meta);
+            let mut att_ids = HashSet::new();
+            crate::cluster::ledger::collect_attachment_ids_from_value(&payload, &mut att_ids);
+            let att_meta = load_attachment_meta_for(conn, &att_ids)?;
+            enrich_light_payload(&mut payload, &att_meta);
             return Ok(Some(json!({
-                "node_id": nid,
+                "commit_id": cid,
                 "kind": "message_item",
                 "item_id": iid,
                 "item_kind": ikind,
-                "turn_group_id": turn_group_id,
+                "turn_id": turn_id,
                 "codemode_call_item_id": cm_call,
                 "created_at": iid.timestamp_ms(),
                 "payload": payload,
             })));
         }
     }
-    let mut payload: Value = serde_json::from_str(&node_payload_str).unwrap_or_else(|_| json!({}));
-    enrich_light_payload(&mut payload, att_meta);
+    let mut payload: Value = serde_json::from_str(&payload_str).unwrap_or_else(|_| json!({}));
+    let mut att_ids = HashSet::new();
+    crate::cluster::ledger::collect_attachment_ids_from_value(&payload, &mut att_ids);
+    let att_meta = load_attachment_meta_for(conn, &att_ids)?;
+    enrich_light_payload(&mut payload, &att_meta);
     Ok(Some(json!({
-        "node_id": nid,
+        "commit_id": cid,
         "kind": kind,
         "item_id": Value::Null,
         "item_kind": Value::Null,
-        "turn_group_id": turn_group_id,
-        "created_at": nid.timestamp_ms(),
+        "turn_id": turn_id,
+        "created_at": cid.timestamp_ms(),
         "payload": payload,
     })))
 }
 
-fn read_custom_nodes_light(
+fn read_custom_commits_light(
     conn: &rusqlite::Connection,
-    sid: SessionId,
+    bid: BranchId,
     custom_type: Option<&str>,
 ) -> Result<Value> {
-    let sess = session(conn, sid)?;
-    let Some(head_id) = sess.active_head else {
+    let br = branch(conn, bid)?;
+    let Some(head_id) = br.head_commit_id else {
         return Ok(Value::Array(vec![]));
     };
-    let Some(proj) = crate::graph::project_branch(conn, sid, head_id)? else {
+    let Some(proj) = crate::graph::project_branch(conn, head_id)? else {
         return Ok(Value::Array(vec![]));
     };
     let mut out = Vec::new();
-    let mut stmt = conn.prepare_cached(
-        "SELECT payload FROM context_nodes WHERE id=?1 AND session_id=?2 AND kind='custom'",
-    )?;
-    for nid in proj.custom_nodes {
+    let mut stmt = conn.prepare_cached("SELECT payload FROM commits WHERE id=?1 AND kind='custom'")?;
+    for cid in proj.custom_commits {
         if let Some(raw) = stmt
-            .query_row(params![nid, sid], |r| r.get::<_, String>(0))
+            .query_row([cid], |r| r.get::<_, String>(0))
             .optional()?
         {
             let payload: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
@@ -1296,8 +1308,8 @@ fn read_custom_nodes_light(
                 continue;
             }
             out.push(json!({
-                "node_id": nid,
-                "created_at": nid.timestamp_ms(),
+                "commit_id": cid,
+                "created_at": cid.timestamp_ms(),
                 "payload": payload,
             }));
         }
@@ -1307,25 +1319,23 @@ fn read_custom_nodes_light(
 
 fn read_history_light(
     conn: &rusqlite::Connection,
-    sid: SessionId,
+    bid: BranchId,
     ids: &[String],
     q: Option<&str>,
     kinds: &[String],
     limit: usize,
     all_branches: bool,
 ) -> Result<Value> {
-    let att_meta = load_attachment_meta(conn, sid)?;
     let q_lower = q.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
 
     let mut out = Vec::new();
     if !ids.is_empty() {
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, kind, payload, codemode_call_item_id FROM items WHERE session_id=?1 AND id=?2",
-        )?;
+        let mut stmt =
+            conn.prepare_cached("SELECT id, kind, payload, codemode_call_item_id FROM items WHERE id=?1")?;
         for id_str in ids.iter().take(limit) {
             if let Ok(iid) = id_str.parse::<ItemId>()
                 && let Some((id, kind, mut payload, cm)) = stmt
-                    .query_row(params![sid, iid], |r| {
+                    .query_row([iid], |r| {
                         Ok((
                             r.get::<_, ItemId>(0)?,
                             r.get::<_, String>(1)?,
@@ -1335,6 +1345,9 @@ fn read_history_light(
                     })
                     .optional()?
             {
+                let mut att_ids = HashSet::new();
+                crate::cluster::ledger::collect_attachment_ids_from_value(&payload, &mut att_ids);
+                let att_meta = load_attachment_meta_for(conn, &att_ids)?;
                 enrich_light_payload(&mut payload, &att_meta);
                 out.push(format_history_row(id, kind, payload, cm, &att_meta));
             }
@@ -1343,16 +1356,20 @@ fn read_history_light(
     }
 
     let sql = if all_branches {
-        "SELECT id, kind, payload, codemode_call_item_id FROM items WHERE session_id=?1 ORDER BY id DESC"
+        "SELECT id, kind, payload, codemode_call_item_id FROM items ORDER BY id DESC"
     } else {
         "SELECT i.id, i.kind, i.payload, i.codemode_call_item_id
-         FROM active_context ac
-         JOIN items i ON i.id = ac.item_id AND i.session_id = ac.session_id
-         WHERE ac.session_id = ?1
-         ORDER BY ac.position DESC"
+         FROM branch_context bc
+         JOIN items i ON i.id = bc.item_id
+         WHERE bc.branch_id = ?1
+         ORDER BY bc.position DESC"
     };
     let mut stmt = conn.prepare_cached(sql)?;
-    let mut rows = stmt.query([sid])?;
+    let mut rows = if all_branches {
+        stmt.query([])?
+    } else {
+        stmt.query([bid])?
+    };
     while let Some(r) = rows.next()? {
         let id: ItemId = r.get(0)?;
         let kind: String = r.get(1)?;
@@ -1367,6 +1384,9 @@ fn read_history_light(
             }
         }
         let cm: Option<ItemId> = r.get(3)?;
+        let mut att_ids = HashSet::new();
+        crate::cluster::ledger::collect_attachment_ids_from_value(&payload, &mut att_ids);
+        let att_meta = load_attachment_meta_for(conn, &att_ids)?;
         enrich_light_payload(&mut payload, &att_meta);
         out.push(format_history_row(id, kind, payload, cm, &att_meta));
         if out.len() >= limit {
@@ -1384,7 +1404,7 @@ fn format_history_row(
     cm: Option<ItemId>,
     att_meta: &HashMap<String, (String, i64)>,
 ) -> Value {
-    let mut att_ids = std::collections::HashSet::new();
+    let mut att_ids = HashSet::new();
     crate::cluster::ledger::collect_attachment_ids_from_value(&payload, &mut att_ids);
     let attachments: Vec<Value> = att_ids
         .into_iter()

@@ -1,10 +1,10 @@
-use crate::{Query, Json, 
-    App, Error, ErrorBody, Result, agent,
+use crate::{
+    App, Error, ErrorBody, Json, Query, Result, agent,
     cluster::exec::{DeleteGateGuard, WriterTarget},
     events,
-    id::{ContextNodeId, ItemId, ModelId, ProfileId, SessionId},
+    id::{BranchId, CommitId, ItemId, ModelId},
+    store::{self, Branch, BranchStatus, branch},
     update::config::ReleaseSettings,
-    store::{self, Session, SessionStatus, session},
 };
 use axum::{
     Router,
@@ -58,30 +58,32 @@ pub fn routes(app: App) -> Router {
     let system = crate::system::routes(app.clone());
     Router::new()
         .route("/events", get(events::subscribe_global))
+        .route("/events/ingest", post(ingest_external_event))
         .route(
             "/settings/release",
             get(get_release_settings).put(put_release_settings),
         )
-        .route("/sessions", get(list_sessions).post(create_session))
+        .route("/branches", get(list_branches).post(create_branch))
         .route(
-            "/sessions/{sid}",
-            get(get_session).patch(patch_session).delete(delete_session),
+            "/branches/{bid}",
+            get(get_branch).patch(patch_branch).delete(delete_branch),
         )
-        .route("/sessions/{sid}/fork", post(fork_session))
-        .route("/sessions/{sid}/branches/{head_id}", delete(delete_branch))
-        .route("/sessions/{sid}/messages", post(enqueue).get(messages))
-        .route("/sessions/{sid}/messages/{mid}", delete(withdraw))
-        .route("/sessions/{sid}/run", put(agent::start).delete(agent::pause))
-        .route("/sessions/{sid}/history", get(history))
-        .route("/sessions/{sid}/context", get(context))
+        .route("/branches/{bid}/turns", post(create_turn))
+        .route("/branches/{bid}/messages", post(enqueue).get(messages))
+        .route("/branches/{bid}/messages/{mid}", delete(withdraw))
         .route(
-            "/sessions/{sid}/events",
+            "/branches/{bid}/run",
+            put(agent::start).post(agent::start).delete(agent::pause),
+        )
+        .route("/branches/{bid}/history", get(history))
+        .route("/branches/{bid}/context", get(context))
+        .route(
+            "/branches/{bid}/events",
             get(events::subscribe).post(enqueue_external_event),
         )
-        .route("/sessions/{sid}/tasks", get(list_tasks))
-        .route("/sessions/{sid}/tasks/{tid}", get(get_task).delete(kill_task))
+        .route("/branches/{bid}/tasks", get(list_tasks))
+        .route("/branches/{bid}/tasks/{tid}", get(get_task).delete(kill_task))
         .merge(crate::graph::routes())
-        .merge(crate::profiles::routes())
         .merge(crate::extensions::routes())
         .merge(crate::cluster::api::routes())
         .merge(crate::catalog::routes())
@@ -174,9 +176,9 @@ impl Selection {
     }
 }
 
-pub(crate) async fn sync_session_if_clustered(app: &App, sid: SessionId) -> Result<()> {
+pub(crate) async fn sync_graph_if_clustered(app: &App) -> Result<()> {
     if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.sync_session_on_demand(sid).await?;
+        app.cluster.sync_graph_on_demand().await?;
     }
     Ok(())
 }
@@ -202,8 +204,8 @@ fn parse_opt_id<T: std::str::FromStr<Err = String>>(
     }
 }
 
-fn check_view_token(s: &store::Store, sid: SessionId, expected: Option<&str>) -> Result<String> {
-    let view = s.view_token(sid);
+fn check_view_token(s: &store::Store, bid: BranchId, expected: Option<&str>) -> Result<String> {
+    let view = s.view_token(bid);
     if let Some(exp) = expected
         && exp != view
     {
@@ -233,7 +235,7 @@ fn extract_extensions(fields: &mut Map<String, Value>) -> Result<Option<Vec<Valu
         .as_array()
         .ok_or_else(|| Error::bad("extensions must be a JSON array"))?;
     if arr.len() > 64 {
-        return Err(Error::bad("at most 64 extensions per session"));
+        return Err(Error::bad("at most 64 extensions per branch"));
     }
     for ext in arr {
         let valid = ext.as_str().is_some_and(|s| !s.trim().is_empty())
@@ -250,27 +252,34 @@ fn extract_extensions(fields: &mut Map<String, Value>) -> Result<Option<Vec<Valu
     Ok(Some(arr.clone()))
 }
 
-async fn create_session(
+async fn create_branch(
     State(app): State<App>,
     body: Option<Document>,
-) -> Result<(StatusCode, Json<Session>)> {
+) -> Result<(StatusCode, Json<Branch>)> {
     let mut fields = body.map(|x| x.0).unwrap_or_default();
     let title = extract_title(&mut fields)?.unwrap_or_default();
-    let profile_id: Option<ProfileId> =
-        parse_opt_id(&mut fields, "profile_id", "a prf_ ID string", true)?;
     let explicit_extensions = extract_extensions(&mut fields)?;
+    let head_commit_req: Option<CommitId> =
+        parse_opt_id(&mut fields, "head_commit_id", "a cmt_ ID string", true)?;
+    let from_branch_req: Option<BranchId> =
+        parse_opt_id(&mut fields, "from_branch_id", "a brn_ ID string", true)?;
+
+    if head_commit_req.is_some() || from_branch_req.is_some() {
+        sync_graph_if_clustered(&app).await?;
+    }
+
     let created = app
         .db
         .write(
             move |conn| {
-                let profile = profile_id
-                    .map(|pid| crate::profiles::get_profile(conn, pid))
+                let source_branch = from_branch_req
+                    .map(|fid| branch(conn, fid))
                     .transpose()?;
-                let base_selection = match &profile {
-                    Some(p) => Selection {
-                        model_id: Some(p.model_id),
-                        reasoning_effort: p.reasoning_effort.clone(),
-                        cache_ttl: p.cache_ttl.clone(),
+                let base_selection = match &source_branch {
+                    Some(b) => Selection {
+                        model_id: Some(b.model_id),
+                        reasoning_effort: b.reasoning_effort.clone(),
+                        cache_ttl: b.cache_ttl.clone(),
                     },
                     None => Selection {
                         model_id: None,
@@ -279,22 +288,38 @@ async fn create_session(
                     },
                 };
                 let next = base_selection.apply(fields)?;
-                next.validate(conn)?;
+                let (modalities, protocol) = next.validate(conn)?;
                 let model_id = next
                     .model_id
                     .ok_or_else(|| Error::bad("model_id is required"))?;
                 let extensions = explicit_extensions
-                    .or_else(|| profile.as_ref().map(|p| p.extensions.clone()))
+                    .or_else(|| source_branch.as_ref().map(|b| b.extensions.clone()))
                     .unwrap_or_default();
                 let extensions_json = serde_json::to_string(&extensions)
                     .map_err(|e| Error::internal(e.to_string()))?;
-                let id = SessionId::new()?;
+
+                let head_commit_id = head_commit_req
+                    .or_else(|| source_branch.as_ref().and_then(|b| b.head_commit_id));
+                if let Some(hid) = head_commit_id
+                    && !crate::graph::is_valid_branch_point(conn, hid)?
+                {
+                    return Err(Error::conflict(
+                        "target head_commit_id must be a complete commit without unclosed tool calls",
+                    ));
+                }
+
+                let id = BranchId::new()?;
                 let now = crate::utc::now_ms();
                 let ts = conn.tick_hlc()?;
                 let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
+                let head_ts = if head_commit_id.is_some() {
+                    ts.as_str()
+                } else {
+                    ""
+                };
                 conn.execute(
-                    "INSERT INTO sessions(id,title,title_ts,created_at,updated_at,status_ts,model_id,reasoning_effort,cache_ttl,selection_ts,profile_id,extensions_json,extensions_ts,sync_rev)
-                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO branches(id,title,title_ts,created_at,updated_at,status_ts,model_id,reasoning_effort,cache_ttl,selection_ts,extensions_json,extensions_ts,head_commit_id,head_ts,sync_rev)
+                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     params![
                         id,
                         title,
@@ -306,23 +331,34 @@ async fn create_session(
                         next.reasoning_effort,
                         next.cache_ttl,
                         ts,
-                        profile_id,
                         extensions_json,
                         ts,
+                        head_commit_id,
+                        head_ts,
                         rev
                     ],
                 )?;
-                if let Some(ref p) = profile {
-                    crate::profiles::materialize_profile_blocks(conn, id, p)?;
+                if head_commit_id.is_some() {
+                    crate::cluster::ledger::reconcile_branch_context(conn, id)?;
+                    let end = crate::store::max_context_position(conn, id)?;
+                    crate::media::check_call_input(
+                        conn,
+                        id,
+                        model_id,
+                        protocol,
+                        &modalities,
+                        end,
+                        head_commit_id,
+                    )?;
                 }
-                crate::cluster::ledger::touch_hot_session(conn, id, now)?;
                 conn.stage_catalog();
-                session(conn, id)
+                branch(conn, id)
             },
             |s, created| {
-                let view = s.session_view(created);
+                let view = s.branch_view(created);
                 s.streams
-                    .publish_global_serializable("session.created", &view);
+                    .publish_global_serializable("branch.created", &view);
+                s.publish_global("graph.changed", json!({ "branch_id": view.id }));
                 Ok(view)
             },
         )
@@ -330,85 +366,82 @@ async fn create_session(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
-async fn get_session(State(app): State<App>, Path(sid): Path<SessionId>) -> Result<Json<Session>> {
-    sync_session_if_clustered(&app, sid).await?;
+async fn get_branch(State(app): State<App>, Path(bid): Path<BranchId>) -> Result<Json<Branch>> {
+    sync_graph_if_clustered(&app).await?;
     app.db
-        .call(move |s| Ok(Json(s.session_view(session(&s.conn, sid)?))))
+        .call(move |s| Ok(Json(s.branch_view(branch(&s.conn, bid)?))))
         .await
 }
 
-async fn patch_session(
+async fn patch_branch(
     State(app): State<App>,
-    Path(sid): Path<SessionId>,
+    Path(bid): Path<BranchId>,
     Json(fields): Document,
-) -> Result<Json<Session>> {
+) -> Result<Json<Branch>> {
     if fields.is_empty() {
-        return Err(Error::bad("expected session settings"));
+        return Err(Error::bad("expected branch settings"));
     }
-    let probe_remote = fields.contains_key("active_head");
-    match app.exec.resolve_session_writer(sid, probe_remote).await? {
+    let probe_remote = fields.contains_key("head_commit_id");
+    match app.exec.resolve_branch_writer(bid, probe_remote).await? {
         WriterTarget::Remote(peer_id) => app
             .exec
-            .patch_session_remote(&peer_id, sid, fields)
+            .patch_branch_remote(&peer_id, bid, fields)
             .await
             .map(Json),
-        WriterTarget::Local => patch_session_local(&app, sid, fields).await.map(Json),
+        WriterTarget::Local => patch_branch_local(&app, bid, fields).await.map(Json),
     }
 }
 
-pub(crate) async fn patch_session_local(
+pub(crate) async fn patch_branch_local(
     app: &App,
-    sid: SessionId,
+    bid: BranchId,
     mut fields: Map<String, Value>,
-) -> Result<Session> {
+) -> Result<Branch> {
     if fields.is_empty() {
-        return Err(Error::bad("expected session settings"));
+        return Err(Error::bad("expected branch settings"));
     }
     let has_selection = fields.contains_key("model_id")
         || fields.contains_key("reasoning_effort")
         || fields.contains_key("cache_ttl");
     let title = extract_title(&mut fields)?;
     let extensions_req = extract_extensions(&mut fields)?;
-    let active_head_req: Option<ContextNodeId> =
-        parse_opt_id(&mut fields, "active_head", "a ctx_ ID string", false)?;
+    let head_commit_req: Option<CommitId> =
+        parse_opt_id(&mut fields, "head_commit_id", "a cmt_ ID string", false)?;
     app.db
         .write(
             move |conn| {
-                let cur_sess = session(conn, sid)?;
-                if active_head_req.is_some()
-                    && matches!(
-                        cur_sess.status,
-                        SessionStatus::Running | SessionStatus::Pausing
-                    )
+                let cur_br = branch(conn, bid)?;
+                if head_commit_req.is_some()
+                    && matches!(cur_br.status, BranchStatus::Running | BranchStatus::Pausing)
                 {
                     return Err(Error::conflict(
-                        "pause the session before switching active branch",
+                        "pause the branch before moving head_commit_id",
                     ));
                 }
-                let mut switched_branch = false;
-                if let Some(target_head) = active_head_req {
-                    if !crate::graph::is_valid_branch_point(conn, sid, target_head)? {
+                let mut switched_head = false;
+                if let Some(target_head) = head_commit_req {
+                    if !crate::graph::is_valid_branch_point(conn, target_head)? {
                         return Err(Error::conflict(
-                            "target active_head must be a complete node without unclosed tool calls",
+                            "target head_commit_id must be a complete commit without unclosed tool calls",
                         ));
                     }
-                    if cur_sess.active_head != Some(target_head) {
+                    if cur_br.head_commit_id != Some(target_head) {
                         let ts = conn.tick_hlc()?;
                         conn.execute(
-                            "UPDATE sessions SET active_head=?2, active_head_ts=?3 WHERE id=?1",
-                            params![sid, target_head, ts],
+                            "UPDATE branches SET head_commit_id=?2, head_ts=?3 WHERE id=?1",
+                            params![bid, target_head, ts],
                         )?;
-                        switched_branch = matches!(
-                            crate::cluster::ledger::reconcile_active_context(conn, sid)?,
+                        switched_head = matches!(
+                            crate::cluster::ledger::reconcile_branch_context(conn, bid)?,
                             crate::cluster::ledger::ActiveContextChange::Switched(_)
                                 | crate::cluster::ledger::ActiveContextChange::Cleared
                         );
                     }
                 }
                 let current = Selection {
-                    model_id: Some(cur_sess.model_id),
-                    reasoning_effort: cur_sess.reasoning_effort,
-                    cache_ttl: cur_sess.cache_ttl,
+                    model_id: Some(cur_br.model_id),
+                    reasoning_effort: cur_br.reasoning_effort,
+                    cache_ttl: cur_br.cache_ttl,
                 };
                 let old_id = current.model_id;
                 let next = current.apply(fields)?;
@@ -416,17 +449,17 @@ pub(crate) async fn patch_session_local(
                 let model_id = next
                     .model_id
                     .ok_or_else(|| Error::bad("model_id is required"))?;
-                let head = active_head_req.or(cur_sess.active_head);
-                if next.model_id != old_id || head != cur_sess.active_head {
+                let head = head_commit_req.or(cur_br.head_commit_id);
+                if next.model_id != old_id || head != cur_br.head_commit_id {
                     if next.model_id != old_id {
-                        conn.invalidate_validation(sid);
+                        conn.invalidate_validation(bid);
                     }
                     let (modalities, protocol) = match capabilities {
                         Some(caps) => caps,
                         None => crate::catalog::model_input_modalities(conn, model_id)?,
                     };
-                    let end = crate::store::max_context_position(conn, sid)?;
-                    crate::media::check_call_input(conn, sid, model_id, protocol, &modalities, end, head)?;
+                    let end = crate::store::max_context_position(conn, bid)?;
+                    crate::media::check_call_input(conn, bid, model_id, protocol, &modalities, end, head)?;
                 }
                 let now = crate::utc::now_ms();
                 let ts = conn.tick_hlc()?;
@@ -439,7 +472,7 @@ pub(crate) async fn patch_session_local(
                     .transpose()?;
                 let ext_ts = ext_json.as_ref().map(|_| ts.as_str());
                 conn.execute(
-                    "UPDATE sessions
+                    "UPDATE branches
                      SET model_id=?2,
                          reasoning_effort=?3,
                          cache_ttl=?4,
@@ -452,7 +485,7 @@ pub(crate) async fn patch_session_local(
                          sync_rev=?11
                      WHERE id=?1 AND deleted=0",
                     params![
-                        sid,
+                        bid,
                         model_id,
                         next.reasoning_effort,
                         next.cache_ttl,
@@ -466,184 +499,60 @@ pub(crate) async fn patch_session_local(
                     ],
                 )?;
                 conn.stage_catalog();
-                Ok((session(conn, sid)?, switched_branch))
+                Ok((branch(conn, bid)?, switched_head))
             },
-            move |s, (updated, switched_branch)| {
-                if switched_branch {
-                    crate::codemode::stop_session(s, sid);
-                    let view = s.bump_view_rev(sid);
-                    s.bump_reset_gen(sid);
+            move |s, (updated, switched_head)| {
+                if switched_head {
+                    crate::codemode::stop_branch(s, bid);
+                    let view = s.bump_view_rev(bid);
+                    s.bump_reset_gen(bid);
                     s.streams
-                        .publish_session(sid, "session.reset", json!({ "view": view }));
+                        .publish_branch(bid, "branch.reset", json!({ "view": view }));
                 }
-                Ok(s.publish_session_updated(sid, updated))
+                s.publish_global("graph.changed", json!({ "branch_id": bid }));
+                Ok(s.publish_branch_updated(bid, updated))
             },
         )
         .await
-}
-
-async fn fork_session(
-    State(app): State<App>,
-    Path(sid): Path<SessionId>,
-    body: Option<Document>,
-) -> Result<(StatusCode, Json<Session>)> {
-    let mut fields = body.map(|x| x.0).unwrap_or_default();
-    let title_override = extract_title(&mut fields)?;
-    let from_head_req: Option<ContextNodeId> =
-        parse_opt_id(&mut fields, "from_head", "a ctx_ ID string", true)?;
-    let from_item_req: Option<ItemId> =
-        parse_opt_id(&mut fields, "from_item", "an itm_ ID string", true)?;
-    if from_head_req.is_some() && from_item_req.is_some() {
-        return Err(Error::bad("specify at most one of from_head or from_item"));
-    }
-    let has_model_override = fields.contains_key("model_id")
-        || fields.contains_key("reasoning_effort")
-        || fields.contains_key("cache_ttl");
-    if !fields.is_empty() {
-        if fields.get("model_id").is_some_and(Value::is_null) {
-            return Err(Error::bad("model_id cannot be null"));
-        }
-        let _: Selection = serde_json::from_value(Value::Object(fields.clone()))
-            .map_err(|e| Error::bad(e.to_string()))?;
-    }
-
-    if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.sync_session_on_demand(sid).await?;
-        let need_sync = app
-            .db
-            .call(move |s| {
-                match store::resolve_fork_target_node(
-                    &s.conn,
-                    sid,
-                    from_head_req,
-                    from_item_req,
-                ) {
-                    Ok(Some(h)) => {
-                        Ok(!crate::cluster::ledger::node_branch_complete(&s.conn, sid, h)?)
-                    }
-                    Ok(None) => Ok(false),
-                    Err(_) => Ok(true),
-                }
-            })
-            .await?;
-        if need_sync {
-            let _ = app.cluster.sync.sync_session_best_effort(sid).await;
-        }
-    }
-
-    let created = app
-        .db
-        .write(
-            move |conn| {
-                let target_node = store::resolve_fork_target_node(
-                    conn,
-                    sid,
-                    from_head_req,
-                    from_item_req,
-                )?;
-                let model_override = if has_model_override {
-                    let cur_sess = session(conn, sid)?;
-                    let next = Selection {
-                        model_id: Some(cur_sess.model_id),
-                        reasoning_effort: cur_sess.reasoning_effort,
-                        cache_ttl: cur_sess.cache_ttl,
-                    }
-                    .apply(fields)?;
-                    let mid = next
-                        .model_id
-                        .ok_or_else(|| Error::bad("model_id is required"))?;
-                    Some((mid, next.reasoning_effort, next.cache_ttl))
-                } else {
-                    None
-                };
-                store::fork_session_from_node(
-                    conn,
-                    sid,
-                    target_node,
-                    title_override,
-                    model_override,
-                )
-            },
-            |s, created| {
-                let view = s.session_view(created);
-                s.streams
-                    .publish_global_serializable("session.created", &view);
-                Ok(view)
-            },
-        )
-        .await?;
-    Ok((StatusCode::CREATED, Json(created)))
 }
 
 async fn delete_branch(
     State(app): State<App>,
-    Path((sid, head_id)): Path<(SessionId, ContextNodeId)>,
-) -> Result<Json<Session>> {
-    sync_session_if_clustered(&app, sid).await?;
-    let delete_gate = app.exec.acquire_delete_gate(sid).await?;
-    app.workers
-        .clone()
-        .spawn(finish_delete_branch(app, sid, head_id, delete_gate))
-        .await
-        .map_err(|_| Error::internal("branch delete interrupted; check session state"))?
-}
-
-async fn finish_delete_branch(
-    app: App,
-    sid: SessionId,
-    head_id: ContextNodeId,
-    delete_gate: DeleteGateGuard,
-) -> Result<Json<Session>> {
-    let res = app
-        .db
-        .call(move |s| {
-            let current = session(&s.conn, sid)?;
-            if s.is_session_busy(sid, &current.status) {
-                return Err(Error::conflict(
-                    "pause the session and stop active tasks before deleting a branch",
-                ));
-            }
-            s.transaction(|tx| crate::cluster::ledger::prune_session_branch(tx, sid, head_id))?;
-            let updated = session(&s.conn, sid)?;
-            Ok(s.publish_session_updated(sid, updated))
-        })
-        .await;
-    delete_gate.release_now().await;
-    res.map(Json)
-}
-
-async fn delete_session(
-    State(app): State<App>,
-    Path(sid): Path<SessionId>,
+    Path(bid): Path<BranchId>,
 ) -> Result<StatusCode> {
-    sync_session_if_clustered(&app, sid).await?;
-    let delete_gate = app.exec.acquire_delete_gate(sid).await?;
+    sync_graph_if_clustered(&app).await?;
+    let delete_gate = app.exec.acquire_delete_gate(bid).await?;
     // The SQLite job can outlive its HTTP caller. Keep its grant through commit or rollback.
-    app.extensions.scratch.clear_session(sid);
+    app.extensions.scratch.clear_branch(bid);
     app.workers
         .clone()
-        .spawn(finish_delete(app, sid, delete_gate))
+        .spawn(finish_delete(app, bid, delete_gate))
         .await
-        .map_err(|_| Error::internal("session delete interrupted; check session state"))?
+        .map_err(|_| Error::internal("branch delete interrupted; check branch state"))?
 }
 
-async fn finish_delete(app: App, sid: SessionId, delete_gate: DeleteGateGuard) -> Result<StatusCode> {
+async fn finish_delete(
+    app: App,
+    bid: BranchId,
+    delete_gate: DeleteGateGuard,
+) -> Result<StatusCode> {
     let res = app
         .db
         .call(move |s| {
-            let current = session(&s.conn, sid)?;
-            if s.is_session_busy(sid, &current.status) {
+            let current = branch(&s.conn, bid)?;
+            if s.is_branch_busy(bid, &current.status) {
                 return Err(Error::conflict(
-                    "pause the session and stop active tasks before deleting",
+                    "pause the branch and stop active tasks before deleting",
                 ));
             }
-            s.transaction(|tx| crate::cluster::ledger::tombstone_session(tx, sid))?;
-            s.mcp.forget_session(sid);
-            s.streams.remove_session(sid);
-            s.wake_sequences.remove(&sid);
-            s.bump_run_gen(sid);
-            s.bump_reset_gen(sid);
-            s.publish_global("session.deleted", json!({"id": sid}));
+            s.transaction(|tx| crate::cluster::ledger::tombstone_branch(tx, bid))?;
+            s.mcp.forget_branch(bid);
+            s.streams.remove_branch(bid);
+            s.wake_sequences.remove(&bid);
+            s.bump_run_gen(bid);
+            s.bump_reset_gen(bid);
+            s.publish_global("branch.deleted", json!({ "id": bid }));
+            s.publish_global("graph.changed", json!({ "branch_id": bid }));
             Ok(())
         })
         .await;
@@ -654,8 +563,8 @@ async fn finish_delete(app: App, sid: SessionId, delete_gate: DeleteGateGuard) -
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SessionListPage {
-    after: Option<SessionId>,
+struct BranchListPage {
+    after: Option<BranchId>,
     #[serde(default = "default_limit")]
     limit: i64,
 }
@@ -670,15 +579,15 @@ pub(crate) fn check_limit(limit: i64) -> Result<()> {
     }
 }
 
-async fn list_sessions(
+async fn list_branches(
     State(app): State<App>,
-    Query(page): Query<SessionListPage>,
-) -> Result<Json<Vec<Session>>> {
+    Query(page): Query<BranchListPage>,
+) -> Result<Json<Vec<Branch>>> {
     check_limit(page.limit)?;
     app.db
         .call(move |s| {
-            let after = page.after.as_ref().map_or("", SessionId::as_str);
-            let rows = s.session_page(after, page.limit)?;
+            let after = page.after.as_ref().map_or("", BranchId::as_str);
+            let rows = s.branch_page(after, page.limit)?;
             Ok(Json(rows))
         })
         .await
@@ -686,16 +595,114 @@ async fn list_sessions(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct LayoutPos {
+    x: f64,
+    y: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateTurnRequest {
+    content: Value,
+    #[serde(default)]
+    parent_ids: Option<Vec<CommitId>>,
+    #[serde(default)]
+    extra_parent_ids: Vec<CommitId>,
+    #[serde(default)]
+    layout: Option<LayoutPos>,
+    #[serde(default = "default_true")]
+    auto_run: bool,
+    #[serde(default)]
+    node: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CreateTurnResponse {
+    item_id: ItemId,
+    commit_id: CommitId,
+    branch: Branch,
+}
+
+async fn create_turn(
+    State(app): State<App>,
+    Path(bid): Path<BranchId>,
+    headers: HeaderMap,
+    Json(req): Json<CreateTurnRequest>,
+) -> Result<(StatusCode, Json<CreateTurnResponse>)> {
+    let key = parse_idempotency_key(&headers)?;
+    if app.exec.presence().known_peer_count() > 0
+        && let WriterTarget::Remote(_) = app.exec.resolve_branch_writer(bid, true).await?
+    {
+        return Err(Error::conflict(
+            "branch is actively running on another node; pause before starting a new turn",
+        ));
+    }
+    let layout = req.layout.map(|l| (l.x, l.y));
+    let content = req.content;
+    let explicit_parents = req.parent_ids;
+    let extra_parents = req.extra_parent_ids;
+
+    let (item_id, commit_id, mut updated_branch) = app
+        .db
+        .write(
+            move |tx| {
+                let cur = branch(tx, bid)?;
+                let parents: Vec<CommitId> = match explicit_parents {
+                    Some(p) => p,
+                    None => {
+                        let mut v: Vec<CommitId> = cur.head_commit_id.into_iter().collect();
+                        v.extend(extra_parents);
+                        v
+                    }
+                };
+                let (item_id, commit_id) = crate::graph::enqueue_turn_with_parents(
+                    tx, bid, content, &parents, key, layout,
+                )?;
+                Ok((item_id, commit_id, branch(tx, bid)?))
+            },
+            move |s, (item_id, commit_id, updated)| {
+                let view = s.bump_view_rev(bid);
+                let _ = s.item_saved(bid, item_id);
+                s.streams
+                    .publish_branch(bid, "branch.reset", json!({ "view": view }));
+                s.publish_global(
+                    "graph.changed",
+                    json!({ "branch_id": bid, "commit_id": commit_id }),
+                );
+                let br_view = s.publish_branch_updated(bid, updated);
+                Ok((item_id, commit_id, br_view))
+            },
+        )
+        .await?;
+
+    if req.auto_run {
+        updated_branch = crate::agent::start_branch(&app, bid, req.node).await?;
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateTurnResponse {
+            item_id,
+            commit_id,
+            branch: updated_branch,
+        }),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Message {
     content: Value,
     #[serde(default)]
-    parent_ids: Option<Vec<ContextNodeId>>,
+    parent_ids: Option<Vec<CommitId>>,
+    #[serde(default)]
+    layout: Option<LayoutPos>,
 }
 #[derive(Serialize)]
 struct MessageId {
     id: ItemId,
     #[serde(skip_serializing_if = "Option::is_none")]
-    node_id: Option<ContextNodeId>,
+    commit_id: Option<CommitId>,
 }
 
 #[derive(Serialize)]
@@ -707,46 +714,47 @@ struct QueuedMessage {
 
 async fn enqueue(
     State(app): State<App>,
-    Path(sid): Path<SessionId>,
+    Path(bid): Path<BranchId>,
     headers: HeaderMap,
     Json(message): Json<Message>,
 ) -> Result<(StatusCode, Json<MessageId>)> {
     let key = parse_idempotency_key(&headers)?;
     if let Some(parent_ids) = message.parent_ids {
         if app.exec.presence().known_peer_count() > 0
-            && let WriterTarget::Remote(_) = app.exec.resolve_session_writer(sid, false).await?
+            && let WriterTarget::Remote(_) = app.exec.resolve_branch_writer(bid, false).await?
         {
             return Err(Error::conflict(
-                "session is actively running on another node; pause before branching or merging",
+                "branch is actively running on another node; pause before multi-parent turn creation",
             ));
         }
         let content = message.content;
-        let (id, nid) = app
+        let layout = message.layout.map(|l| (l.x, l.y));
+        let (id, cid) = app
             .db
             .write(
                 move |tx| {
-                    let (id, nid) = crate::graph::enqueue_message_with_parents(
+                    let (id, cid) = crate::graph::enqueue_turn_with_parents(
                         tx,
-                        sid,
+                        bid,
                         content,
                         &parent_ids,
                         key,
+                        layout,
                     )?;
-                    Ok((id, nid, session(tx, sid)?))
+                    Ok((id, cid, branch(tx, bid)?))
                 },
-                move |s, (id, nid, updated)| {
-                    crate::codemode::stop_session(s, sid);
-                    let view = s.bump_view_rev(sid);
-                    s.bump_reset_gen(sid);
+                move |s, (id, cid, updated)| {
+                    crate::codemode::stop_branch(s, bid);
+                    let view = s.bump_view_rev(bid);
+                    s.bump_reset_gen(bid);
                     s.streams
-                        .publish_session(sid, "session.reset", json!({ "view": view }));
-                    s.streams.publish_session(
-                        sid,
-                        "graph.updated",
-                        json!({ "view": view, "node_id": nid }),
+                        .publish_branch(bid, "branch.reset", json!({ "view": view }));
+                    s.publish_global(
+                        "graph.changed",
+                        json!({ "branch_id": bid, "commit_id": cid }),
                     );
-                    s.publish_session_updated(sid, updated);
-                    Ok((id, nid))
+                    s.publish_branch_updated(bid, updated);
+                    Ok((id, cid))
                 },
             )
             .await?;
@@ -754,25 +762,30 @@ async fn enqueue(
             StatusCode::CREATED,
             Json(MessageId {
                 id,
-                node_id: Some(nid),
+                commit_id: Some(cid),
             }),
         ));
     }
     let (created, id) = if app.exec.presence().known_peer_count() > 0
-        && let WriterTarget::Remote(peer_id) = app.exec.resolve_session_writer(sid, false).await?
+        && let WriterTarget::Remote(peer_id) = app.exec.resolve_branch_writer(bid, false).await?
     {
         app.exec
-            .enqueue_remote(&peer_id, sid, message.content, key)
+            .enqueue_remote(&peer_id, bid, message.content, key)
             .await?
     } else {
-        match app.db.enqueue(sid, message.content, key).await? {
+        match app.db.enqueue(bid, message.content, key).await? {
             store::Enqueued::Created(id) => (true, id),
             store::Enqueued::Existing(id) => (false, id),
         }
     };
-    let status = if created { StatusCode::CREATED } else { StatusCode::OK };
-    Ok((status, Json(MessageId { id, node_id: None })))
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(MessageId { id, commit_id: None })))
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Filter {
@@ -792,20 +805,20 @@ macro_rules! messages_sql {
                         CASE
                           WHEN EXISTS(
                             SELECT 1 FROM items k
-                            JOIN context_nodes c ON c.session_id=k.session_id AND c.item_id=k.id
-                            WHERE k.session_id=i.session_id AND k.idempotency_key=i.idempotency_key AND k.kind='user_message'
+                            JOIN commits c ON c.item_id=k.id
+                            WHERE k.branch_id=i.branch_id AND k.idempotency_key=i.idempotency_key AND k.kind='user_message'
                           ) THEN 'included'
                           WHEN EXISTS(
                             SELECT 1 FROM items k INDEXED BY items_by_idempotency
-                            CROSS JOIN items w INDEXED BY items_by_target ON w.session_id=k.session_id AND w.kind='withdrawal' AND w.target_id=k.id
-                            WHERE k.session_id=i.session_id AND k.idempotency_key=i.idempotency_key AND k.kind='user_message'
+                            CROSS JOIN items w INDEXED BY items_by_target ON w.branch_id=k.branch_id AND w.kind='withdrawal' AND w.target_id=k.id
+                            WHERE k.branch_id=i.branch_id AND k.idempotency_key=i.idempotency_key AND k.kind='user_message'
                           ) THEN 'withdrawn'
                           ELSE 'queued'
                         END
                       ELSE
                         CASE
-                          WHEN EXISTS(SELECT 1 FROM context_nodes c WHERE c.session_id=i.session_id AND c.item_id=i.id) THEN 'included'
-                          WHEN EXISTS(SELECT 1 FROM items w INDEXED BY items_by_target WHERE w.session_id=i.session_id AND w.kind='withdrawal' AND w.target_id=i.id) THEN 'withdrawn'
+                          WHEN EXISTS(SELECT 1 FROM commits c WHERE c.item_id=i.id) THEN 'included'
+                          WHEN EXISTS(SELECT 1 FROM items w INDEXED BY items_by_target WHERE w.branch_id=i.branch_id AND w.kind='withdrawal' AND w.target_id=i.id) THEN 'withdrawn'
                           ELSE 'queued'
                         END
                     END AS status
@@ -833,7 +846,7 @@ fn query_messages(
 
 async fn messages(
     State(app): State<App>,
-    Path(sid): Path<SessionId>,
+    Path(bid): Path<BranchId>,
     Query(q): Query<Filter>,
 ) -> Result<Json<Vec<QueuedMessage>>> {
     check_limit(q.limit)?;
@@ -843,33 +856,33 @@ async fn messages(
     ) {
         return Err(Error::bad("unknown message status"));
     }
-    sync_session_if_clustered(&app, sid).await?;
+    sync_graph_if_clustered(&app).await?;
     app.db
         .call(move |s| {
-            session(&s.conn, sid)?;
+            branch(&s.conn, bid)?;
             let after = q.after.as_ref().map_or("", ItemId::as_str);
             let (sql, args): (&str, &[&dyn rusqlite::ToSql]) = if let Some(ref id) = q.id {
                 (
                     messages_sql!(
-                        "WHERE i.id=?1 AND i.session_id=?2 AND i.kind='user_message'
+                        "WHERE i.id=?1 AND i.branch_id=?2 AND i.kind='user_message'
                            AND i.id>?3 AND (?4 IS NULL OR status=?4)"
                     ),
-                    &[id, &sid, &after, &q.status],
+                    &[id, &bid, &after, &q.status],
                 )
             } else {
                 (
                     messages_sql!(
-                        "WHERE i.session_id=?1 AND i.kind='user_message'
+                        "WHERE i.branch_id=?1 AND i.kind='user_message'
                            AND (i.idempotency_key IS NULL OR i.id = (
                              SELECT min(k.id) FROM items k
-                             WHERE k.session_id=i.session_id
+                             WHERE k.branch_id=i.branch_id
                                AND k.idempotency_key=i.idempotency_key
                                AND k.kind='user_message'
                            ))
                            AND i.id>?2 AND (?3 IS NULL OR status=?3)
                          ORDER BY i.id LIMIT (?4+0)"
                     ),
-                    &[&sid, &after, &q.status, &q.limit],
+                    &[&bid, &after, &q.status, &q.limit],
                 )
             };
             let data = query_messages(&s.conn, sql, args)?;
@@ -877,47 +890,54 @@ async fn messages(
         })
         .await
 }
+
 async fn withdraw(
     State(app): State<App>,
-    Path((sid, mid)): Path<(SessionId, ItemId)>,
+    Path((bid, mid)): Path<(BranchId, ItemId)>,
 ) -> Result<StatusCode> {
-    match app.exec.resolve_session_writer(sid, true).await? {
-        WriterTarget::Remote(peer_id) => app.exec.withdraw_remote(&peer_id, sid, mid).await?,
-        WriterTarget::Local => withdraw_local(&app, sid, mid).await?,
+    match app.exec.resolve_branch_writer(bid, true).await? {
+        WriterTarget::Remote(peer_id) => app.exec.withdraw_remote(&peer_id, bid, mid).await?,
+        WriterTarget::Local => withdraw_local(&app, bid, mid).await?,
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(crate) async fn withdraw_local(app: &App, sid: SessionId, mid: ItemId) -> Result<()> {
+pub(crate) async fn withdraw_local(app: &App, bid: BranchId, mid: ItemId) -> Result<()> {
     app.db
         .write(
             move |conn| {
-                let idemp_key: Option<String> = conn.prepare_cached(
-                    "SELECT idempotency_key FROM items WHERE session_id=?1 AND id=?2 AND kind='user_message'",
-                )?.query_row((sid, mid), |r| r.get(0))?;
+                let idemp_key: Option<String> = conn
+                    .prepare_cached(
+                        "SELECT idempotency_key FROM items WHERE branch_id=?1 AND id=?2 AND kind='user_message'",
+                    )?
+                    .query_row((bid, mid), |r| r.get(0))?;
                 let (withdrawn, included) = match idemp_key.as_deref() {
-                    Some(key) => conn.prepare_cached(
-                        "SELECT EXISTS(
-                                SELECT 1 FROM items k INDEXED BY items_by_idempotency
-                                CROSS JOIN items w INDEXED BY items_by_target ON w.session_id=k.session_id AND w.kind='withdrawal' AND w.target_id=k.id
-                                WHERE k.session_id=?1 AND k.idempotency_key=?2 AND k.kind='user_message'
-                            ),
-                            EXISTS(
-                                SELECT 1 FROM items k
-                                JOIN context_nodes c ON c.session_id=k.session_id AND c.item_id=k.id
-                                WHERE k.session_id=?1 AND k.idempotency_key=?2 AND k.kind='user_message'
-                            )",
-                    )?.query_row((sid, key), |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)))?,
-                    None => conn.prepare_cached(
-                        "SELECT EXISTS(SELECT 1 FROM items INDEXED BY items_by_target WHERE session_id=?1 AND kind='withdrawal' AND target_id=?2),
-                                EXISTS(SELECT 1 FROM context_nodes WHERE session_id=?1 AND item_id=?2)",
-                    )?.query_row((sid, mid), |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)))?,
+                    Some(key) => conn
+                        .prepare_cached(
+                            "SELECT EXISTS(
+                                    SELECT 1 FROM items k INDEXED BY items_by_idempotency
+                                    CROSS JOIN items w INDEXED BY items_by_target ON w.branch_id=k.branch_id AND w.kind='withdrawal' AND w.target_id=k.id
+                                    WHERE k.branch_id=?1 AND k.idempotency_key=?2 AND k.kind='user_message'
+                                ),
+                                EXISTS(
+                                    SELECT 1 FROM items k
+                                    JOIN commits c ON c.item_id=k.id
+                                    WHERE k.branch_id=?1 AND k.idempotency_key=?2 AND k.kind='user_message'
+                                )",
+                        )?
+                        .query_row((bid, key), |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)))?,
+                    None => conn
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM items INDEXED BY items_by_target WHERE branch_id=?1 AND kind='withdrawal' AND target_id=?2),
+                                    EXISTS(SELECT 1 FROM commits WHERE item_id=?2)",
+                        )?
+                        .query_row((bid, mid), |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)))?,
                 };
                 if included {
                     return Err(Error::conflict("message already included"));
                 }
                 if !withdrawn {
-                    let id = store::add_item(conn, sid, "withdrawal", &json!({}), Some(mid), None)?;
+                    let id = store::add_item(conn, bid, "withdrawal", &json!({}), Some(mid), None)?;
                     Ok(Some(id))
                 } else {
                     Ok(None)
@@ -925,7 +945,7 @@ pub(crate) async fn withdraw_local(app: &App, sid: SessionId, mid: ItemId) -> Re
             },
             move |s, created| {
                 if let Some(id) = created {
-                    s.item_saved(sid, id)?;
+                    s.item_saved(bid, id)?;
                 }
                 Ok(())
             },
@@ -981,9 +1001,105 @@ fn parse_idempotency_key(headers: &HeaderMap) -> Result<Option<String>> {
     Ok(key)
 }
 
+fn deliver_event_publish(
+    s: &mut store::Store,
+    app: &App,
+    bid: BranchId,
+    outcome: store::Enqueued,
+    wake: bool,
+) -> Result<(bool, ItemId)> {
+    match outcome {
+        store::Enqueued::Created(id) => {
+            s.item_saved(bid, id)?;
+            if wake {
+                s.wake_waiters(bid);
+                if !s.closing
+                    && !s.active.contains_key(&bid)
+                    && s.presence.remote_owner(bid).is_none()
+                    && branch(&s.conn, bid).is_ok_and(|cur| cur.status == BranchStatus::Idle)
+                {
+                    if let Some(pending) = s.pending_wakes.get_mut(&bid) {
+                        pending.again = true;
+                    } else {
+                        s.pending_wakes.insert(
+                            bid,
+                            store::PendingWake {
+                                ticket: id,
+                                again: false,
+                            },
+                        );
+                        app.wake(bid, id);
+                    }
+                }
+            }
+            Ok((true, id))
+        }
+        store::Enqueued::Existing(id) => Ok((false, id)),
+    }
+}
+
+/// Global external event ingestion (`POST /events/ingest`).
+/// Routes the event to every active branch subscribed to `req.source` via `event_source` commits:
+/// - Idle branches wake and start a new Turn card.
+/// - Running branches absorb the event via `pending_inputs` as an intra-turn steer strip (Option A).
+async fn ingest_external_event(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(req): Json<ExternalEventRequest>,
+) -> Result<Json<Value>> {
+    let key = parse_idempotency_key(&headers)?;
+    let source = req.source.trim().to_owned();
+    if source.is_empty() || source.len() > 128 {
+        return Err(Error::bad("source must be 1..=128 bytes"));
+    }
+    let wake = req.wake && req.notify;
+    let base_input = store::ExternalEventInput {
+        source: source.clone(),
+        event_type: req.event_type,
+        group_key: req.group_key,
+        notify: req.notify,
+        metadata: req.metadata,
+        content: req.content,
+        idempotency_key: key,
+    };
+    let source_for_query = source.clone();
+    let app_for_wake = app.clone();
+    let delivered = app
+        .db
+        .write(
+            move |tx| {
+                let bids = crate::graph::branches_subscribed_to_source(tx, &source_for_query)?;
+                let mut results = Vec::with_capacity(bids.len());
+                for bid in bids {
+                    let outcome = store::insert_external_event(tx, bid, base_input.clone())?;
+                    results.push((bid, outcome));
+                }
+                Ok(results)
+            },
+            move |s, results| {
+                let mut out = Vec::with_capacity(results.len());
+                for (bid, outcome) in results {
+                    let (created, id) =
+                        deliver_event_publish(s, &app_for_wake, bid, outcome, wake)?;
+                    out.push(json!({
+                        "branch_id": bid,
+                        "item_id": id,
+                        "created": created,
+                    }));
+                }
+                Ok(out)
+            },
+        )
+        .await?;
+    Ok(Json(json!({
+        "source": source,
+        "delivered": delivered,
+    })))
+}
+
 async fn enqueue_external_event(
     State(app): State<App>,
-    Path(sid): Path<SessionId>,
+    Path(bid): Path<BranchId>,
     headers: HeaderMap,
     Json(req): Json<ExternalEventRequest>,
 ) -> Result<(StatusCode, Json<MessageId>)> {
@@ -999,51 +1115,19 @@ async fn enqueue_external_event(
         idempotency_key: key,
     };
     let app_for_wake = app.clone();
-    let outcome = app
+    let (created, id) = app
         .db
         .write(
-            move |tx| store::insert_external_event(tx, sid, input),
-            move |s, outcome| {
-                let id = match outcome {
-                    store::Enqueued::Created(id) => {
-                        s.item_saved(sid, id)?;
-                        if wake {
-                            s.wake_waiters(sid);
-                            if !s.closing
-                                && !s.active.contains_key(&sid)
-                                && s.presence.remote_owner(sid).is_none()
-                                && session(&s.conn, sid)
-                                    .is_ok_and(|cur| cur.status == SessionStatus::Idle)
-                            {
-                                if let Some(pending) = s.pending_wakes.get_mut(&sid) {
-                                    pending.again = true;
-                                } else {
-                                    s.pending_wakes.insert(
-                                        sid,
-                                        store::PendingWake {
-                                            ticket: id,
-                                            again: false,
-                                        },
-                                    );
-                                    app_for_wake.wake(sid, id);
-                                }
-                            }
-                        }
-                        (StatusCode::CREATED, id)
-                    }
-                    store::Enqueued::Existing(id) => (StatusCode::OK, id),
-                };
-                Ok(id)
-            },
+            move |tx| store::insert_external_event(tx, bid, input),
+            move |s, outcome| deliver_event_publish(s, &app_for_wake, bid, outcome, wake),
         )
         .await?;
-    Ok((
-        outcome.0,
-        Json(MessageId {
-            id: outcome.1,
-            node_id: None,
-        }),
-    ))
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(MessageId { id, commit_id: None })))
 }
 
 #[derive(Deserialize)]
@@ -1085,7 +1169,7 @@ fn json_response(body: axum::body::Body, view: &str) -> Response {
 
 async fn history(
     State(app): State<App>,
-    Path(sid): Path<SessionId>,
+    Path(bid): Path<BranchId>,
     Query(page): Query<HistoryPage>,
 ) -> Result<Response> {
     let parsed_ids: Option<Vec<ItemId>> = if let Some(ref raw) = page.ids {
@@ -1128,20 +1212,20 @@ async fn history(
     let has_filter = page.q.as_deref().is_some_and(|s| !s.trim().is_empty())
         || parsed_kinds.as_ref().is_some_and(|v| !v.is_empty())
         || page.all_branches;
-    sync_session_if_clustered(&app, sid).await?;
+    sync_graph_if_clustered(&app).await?;
     let expected_view = page.view.clone();
     let db = app.db.clone();
     let (body, view) = app
         .db
         .call(move |s| {
-            session(&s.conn, sid)?;
-            let view = check_view_token(s, sid, expected_view.as_deref())?;
+            branch(&s.conn, bid)?;
+            let view = check_view_token(s, bid, expected_view.as_deref())?;
             let items = if let Some(ref ids) = parsed_ids {
-                store::history_by_ids(&s.conn, sid, ids)?
+                store::history_by_ids(&s.conn, bid, ids)?
             } else if has_filter {
                 store::history_search_snapshot(
                     &s.conn,
-                    sid,
+                    bid,
                     page.after,
                     page.before,
                     page.tail,
@@ -1153,7 +1237,7 @@ async fn history(
             } else {
                 store::history_snapshot(
                     &s.conn,
-                    sid,
+                    bid,
                     page.after,
                     page.before,
                     page.tail,
@@ -1168,7 +1252,7 @@ async fn history(
 
 async fn context(
     State(app): State<App>,
-    Path(sid): Path<SessionId>,
+    Path(bid): Path<BranchId>,
     Query(page): Query<ContextPage>,
 ) -> Result<Response> {
     check_page_mode(
@@ -1182,17 +1266,17 @@ async fn context(
             "expected after >= 0, before > 0, and limit 1..200",
         ));
     }
-    sync_session_if_clustered(&app, sid).await?;
+    sync_graph_if_clustered(&app).await?;
     let expected_view = page.view.clone();
     let db = app.db.clone();
     let (body, view) = app
         .db
         .call(move |s| {
-            session(&s.conn, sid)?;
-            let view = check_view_token(s, sid, expected_view.as_deref())?;
+            branch(&s.conn, bid)?;
+            let view = check_view_token(s, bid, expected_view.as_deref())?;
             let items = store::context_snapshot(
                 &s.conn,
-                sid,
+                bid,
                 page.after,
                 page.before,
                 page.tail,
@@ -1213,25 +1297,25 @@ struct ListTasksQuery {
 
 async fn list_tasks(
     State(app): State<App>,
-    Path(sid): Path<SessionId>,
+    Path(bid): Path<BranchId>,
     Query(q): Query<ListTasksQuery>,
 ) -> Result<Json<Value>> {
-    sync_session_if_clustered(&app, sid).await?;
-    app.exec.list_tasks(sid, q.include_output).await.map(Json)
+    sync_graph_if_clustered(&app).await?;
+    app.exec.list_tasks(bid, q.include_output).await.map(Json)
 }
 
 async fn get_task(
     State(app): State<App>,
-    Path((sid, tid)): Path<(SessionId, String)>,
+    Path((bid, tid)): Path<(BranchId, String)>,
 ) -> Result<Json<Value>> {
-    sync_session_if_clustered(&app, sid).await?;
-    app.exec.get_task(sid, tid).await.map(Json)
+    sync_graph_if_clustered(&app).await?;
+    app.exec.get_task(bid, tid).await.map(Json)
 }
 
 async fn kill_task(
     State(app): State<App>,
-    Path((sid, tid)): Path<(SessionId, String)>,
+    Path((bid, tid)): Path<(BranchId, String)>,
 ) -> Result<Json<Value>> {
-    sync_session_if_clustered(&app, sid).await?;
-    app.exec.kill_task(sid, tid).await.map(Json)
+    sync_graph_if_clustered(&app).await?;
+    app.exec.kill_task(bid, tid).await.map(Json)
 }

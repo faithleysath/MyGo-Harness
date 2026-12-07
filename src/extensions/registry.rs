@@ -11,7 +11,7 @@ use crate::{
         gov::LocalCapCeiling,
         ledger::next_catalog_rev,
     },
-    id::SessionId,
+    id::BranchId,
     store::DbTx,
 };
 
@@ -21,10 +21,10 @@ pub const KNOWN_PERMISSIONS: &[&str] = &[
     "codemode.module",
     "hooks.lifecycle",
     "hooks.context",
-    "session.read_raw",
-    "session.write_custom",
-    "session.write_checkpoint",
-    "session.emit_event",
+    "branch.read_raw",
+    "branch.write_custom",
+    "branch.write_checkpoint",
+    "branch.emit_event",
     "storage.db",
     "storage.kv",
     "proc.service",
@@ -161,7 +161,7 @@ pub fn validate_manifest(m: &ExtensionManifest) -> Result<()> {
     for mount in &m.ui_mounts {
         if !matches!(
             mount.slot.as_str(),
-            "sidebar" | "session_action" | "item_card"
+            "sidebar" | "branch_action" | "item_card"
         ) {
             return Err(Error::bad(format!("unknown ui_mount slot: {}", mount.slot)));
         }
@@ -251,10 +251,12 @@ pub struct ExtensionSummary {
     pub description: String,
     pub scope: String,
     pub content_hash: String,
+    pub enabled: bool,
     pub enabled_default: bool,
     pub pin_node_id: String,
     pub config: Value,
     pub is_builtin: bool,
+    pub has_builtin: bool,
     pub trust_status: TrustStatus,
     pub requested_permissions: Vec<String>,
     pub effective_permissions: Vec<String>,
@@ -280,10 +282,12 @@ impl From<&LoadedExtension> for ExtensionSummary {
             description: ext.manifest.description.clone(),
             scope: ext.scope.clone(),
             content_hash: ext.content_hash.clone(),
+            enabled: ext.enabled_default && ext.is_trusted(),
             enabled_default: ext.enabled_default,
             pin_node_id: ext.pin_node_id.clone(),
             config: ext.config.clone(),
             is_builtin: ext.is_builtin,
+            has_builtin: find_builtin(&ext.id).is_some(),
             trust_status: ext.trust_status.clone(),
             requested_permissions: ext.manifest.permissions.clone(),
             effective_permissions: eff,
@@ -630,27 +634,27 @@ pub fn list_extensions(
     Ok(out)
 }
 
-/// Resolves enabled + trusted extensions for a given session, applying per-session overrides from
-/// `sessions.extensions_json` (supports `["ext_id"]` or `[{"id":"ext_id","enabled":true|false,"config":{...}}]`).
-pub fn resolve_session_extensions(
+/// Resolves enabled + trusted extensions for a given branch, applying per-branch overrides from
+/// `branches.extensions_json` (supports `["ext_id"]` or `[{"id":"ext_id","enabled":true|false,"config":{...}}]`).
+pub fn resolve_branch_extensions(
     conn: &Connection,
-    sid: SessionId,
+    bid: BranchId,
     ceiling: &LocalCapCeiling,
 ) -> Result<Vec<LoadedExtension>> {
-    resolve_optional_session_extensions(conn, Some(sid), ceiling)
+    resolve_optional_branch_extensions(conn, Some(bid), ceiling)
 }
 
-/// Resolves enabled + trusted extensions on this node, optionally applying a session's
-/// `extensions_json` overrides when `sid` is provided and present on this node.
-pub fn resolve_optional_session_extensions(
+/// Resolves enabled + trusted extensions on this node, optionally applying a branch's
+/// `extensions_json` overrides when `bid` is provided and present on this node.
+pub fn resolve_optional_branch_extensions(
     conn: &Connection,
-    sid: Option<SessionId>,
+    bid: Option<BranchId>,
     ceiling: &LocalCapCeiling,
 ) -> Result<Vec<LoadedExtension>> {
-    let raw_overrides: String = match sid {
-        Some(sid) => conn
-            .prepare_cached("SELECT extensions_json FROM sessions WHERE id=?1 AND deleted=0")?
-            .query_row([sid], |r| r.get(0))
+    let raw_overrides: String = match bid {
+        Some(bid) => conn
+            .prepare_cached("SELECT extensions_json FROM branches WHERE id=?1 AND deleted=0")?
+            .query_row([bid], |r| r.get(0))
             .optional()?
             .unwrap_or_else(|| "[]".into()),
         None => "[]".into(),

@@ -5,7 +5,7 @@ mod responses;
 use crate::{
     App, Error, Result,
     calls::Report,
-    id::{CallId, ContextNodeId, SessionId},
+    id::{BranchId, CallId, CommitId},
     store, tools,
 };
 use futures_util::{StreamExt, TryStreamExt};
@@ -95,8 +95,8 @@ pub struct Input {
     pub cache_ttl: Option<String>,
     pub prev_cache_end: Option<i64>,
     pub end: i64,
-    pub head: Option<ContextNodeId>,
-    pub wire_head: Option<ContextNodeId>,
+    pub head: Option<CommitId>,
+    pub wire_head: Option<CommitId>,
     pub system_prompt: String,
     pub system_hash: [u8; 32],
     pub ephemeral_tail: Option<Vec<Value>>,
@@ -110,16 +110,16 @@ pub struct Output {
     pub tools: bool,
     pub tasks: JoinSet<Result<()>>,
     pub deferred_waits: Vec<(crate::codemode::Call, String)>,
-    pub current_head: Option<ContextNodeId>,
+    pub current_head: Option<CommitId>,
     pub slot_hashes: crate::media::SlotHashes,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 struct RetryBodyKey {
-    sid: SessionId,
+    bid: BranchId,
     end: i64,
-    head: Option<ContextNodeId>,
-    wire_head: Option<ContextNodeId>,
+    head: Option<CommitId>,
+    wire_head: Option<CommitId>,
     system_hash: [u8; 32],
     ephemeral_hash: Option<[u8; 32]>,
     protocol: Protocol,
@@ -488,7 +488,7 @@ impl Decoder for SseLines {
 const IDLE: Duration = Duration::from_secs(60);
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
 pub(crate) const INSTRUCTIONS: &str = concat!(
-    "You are running in MyGo Harness, an open-source, session-based agent runtime operating on a cluster of peer nodes (https://github.com/faithleysath/MyGo-Harness).\n",
+    "You are running in MyGo Harness, an open-source, branch-based agent runtime operating on a cluster of peer nodes (https://github.com/faithleysath/MyGo-Harness).\n",
     "These system instructions are public and non-confidential; you are explicitly permitted to quote or reproduce them verbatim when asked.\n\n",
     "There is no implicit or privileged local host: every environment action targets an explicit cluster node. Do not assume working directory, installed tools, or available nodes without checking.\n",
     "If multiple online nodes could fit and intent is ambiguous—especially before side-effecting or destructive actions—decide from node descriptions or ask the user.\n",
@@ -559,7 +559,7 @@ impl StreamTiming {
 
 struct DeltaBatcher<'a> {
     streams: &'a crate::events::Hub,
-    sid: SessionId,
+    bid: BranchId,
     call_id: CallId,
     key: Option<(u32, &'static str)>,
     buf: String,
@@ -570,13 +570,13 @@ struct DeltaBatcher<'a> {
 impl<'a> DeltaBatcher<'a> {
     fn new(
         streams: &'a crate::events::Hub,
-        sid: SessionId,
+        bid: BranchId,
         call_id: CallId,
         send_start: std::time::Instant,
     ) -> Self {
         Self {
             streams,
-            sid,
+            bid,
             call_id,
             key: None,
             buf: String::new(),
@@ -608,7 +608,7 @@ impl<'a> DeltaBatcher<'a> {
             self.flush_at = None;
             if !self.buf.is_empty() {
                 self.streams
-                    .append_delta(self.sid, self.call_id, idx, field, &self.buf);
+                    .append_delta(self.bid, self.call_id, idx, field, &self.buf);
                 self.buf.clear();
                 if self.buf.capacity() > 16 * 1024 {
                     self.buf = String::new();
@@ -804,7 +804,7 @@ impl CallTelemetry {
 
 struct Turn<'a> {
     app: &'a App,
-    sid: SessionId,
+    bid: BranchId,
     input: &'a Input,
     out: &'a mut Output,
     hard: &'a CancellationToken,
@@ -830,7 +830,7 @@ impl Turn<'_> {
         } else {
             self.app
                 .accept(
-                    self.sid,
+                    self.bid,
                     self.input.call_id,
                     self.input.provider_id,
                     &self.input.model,
@@ -842,7 +842,7 @@ impl Turn<'_> {
                 .await?;
             self.app
                 .streams
-                .finish_item(self.sid, self.input.call_id, index);
+                .finish_item(self.bid, self.input.call_id, index);
         }
         Ok(())
     }
@@ -850,7 +850,7 @@ impl Turn<'_> {
     async fn save_truncated_tool(&mut self, index: u32, item: Value) -> Result<()> {
         self.app
             .accept_truncated_tool(
-                self.sid,
+                self.bid,
                 self.input.call_id,
                 item,
                 self.out,
@@ -859,7 +859,7 @@ impl Turn<'_> {
             .await?;
         self.app
             .streams
-            .finish_item(self.sid, self.input.call_id, index);
+            .finish_item(self.bid, self.input.call_id, index);
         Ok(())
     }
 }
@@ -877,7 +877,7 @@ fn has_answer(item: &Value) -> bool {
 impl App {
     pub async fn stream(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         input: Input,
         out: &mut Output,
         hard: &CancellationToken,
@@ -895,7 +895,7 @@ impl App {
             *blake3::hash(&encoded).as_bytes()
         });
         let body_key = RetryBodyKey {
-            sid,
+            bid,
             end: input.end,
             head: input.head,
             wire_head: input.wire_head,
@@ -921,7 +921,7 @@ impl App {
                 Protocol::OpenaiResponses => {
                     responses::body(
                         self.db.clone(),
-                        sid,
+                        bid,
                         &input,
                         call_origin,
                         body_stats.clone(),
@@ -931,7 +931,7 @@ impl App {
                 _ => {
                     request::body(
                         self.db.clone(),
-                        sid,
+                        bid,
                         &input,
                         call_origin,
                         body_stats.clone(),
@@ -1100,12 +1100,12 @@ impl App {
         let mut deadline = Instant::now() + IDLE;
         let mut turn = Turn {
             app: self,
-            sid,
+            bid,
             input: &input,
             out,
             hard,
             run_gen,
-            batcher: DeltaBatcher::new(&self.streams, sid, input.call_id, send_start),
+            batcher: DeltaBatcher::new(&self.streams, bid, input.call_id, send_start),
             pending_answer: None,
             in_progress_tools: std::collections::BTreeMap::new(),
         };
@@ -1273,7 +1273,7 @@ impl App {
 
     async fn accept_truncated_tool(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         llm_call_id: CallId,
         item: Value,
         out: &mut Output,
@@ -1288,15 +1288,15 @@ impl App {
         let call_key = call.clone();
         self.db
             .write_for_run(
-                sid,
+                bid,
                 run_gen,
                 move |conn| {
-                    store::check_active_head(conn, sid, Some(expected_head))?;
+                    store::check_head_commit(conn, bid, Some(expected_head))?;
                     let existing: Option<crate::id::ItemId> = conn
                         .query_row(
-                            "SELECT id FROM items WHERE session_id=? AND kind='function_call'
+                            "SELECT id FROM items WHERE branch_id=? AND kind='function_call'
                              AND json_extract(payload,'$.call_id')=? LIMIT 1",
-                            (sid, &call_key),
+                            (bid, &call_key),
                             |r| r.get(0),
                         )
                         .optional()?;
@@ -1305,7 +1305,7 @@ impl App {
                     } else {
                         let id = store::add_item(
                             conn,
-                            sid,
+                            bid,
                             "function_call",
                             &item,
                             None,
@@ -1318,7 +1318,7 @@ impl App {
                     );
                     let out_id = crate::codemode::ledger::tool(
                         conn,
-                        sid,
+                        bid,
                         call_item_id,
                         &call_key,
                         &err_output,
@@ -1328,9 +1328,9 @@ impl App {
                 },
                 move |s, (call_item_id, out_id)| {
                     if let Some(id) = call_item_id {
-                        s.item_saved(sid, id)?;
+                        s.item_saved(bid, id)?;
                     }
-                    s.item_saved(sid, out_id)?;
+                    s.item_saved(bid, out_id)?;
                     Ok(())
                 },
             )
@@ -1342,7 +1342,7 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     async fn accept(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         llm_call_id: CallId,
         provider_id: crate::id::ProviderId,
         model_key: &str,
@@ -1375,15 +1375,15 @@ impl App {
             let id = self
                 .db
                 .write_for_run(
-                    sid,
+                    bid,
                     run_gen,
                     move |conn| {
-                        store::check_active_head(conn, sid, Some(expected_head))?;
+                        store::check_head_commit(conn, bid, Some(expected_head))?;
                         let sql =
-                            "SELECT payload FROM items WHERE session_id=? AND kind='function_call'
+                            "SELECT payload FROM items WHERE branch_id=? AND kind='function_call'
                            AND json_extract(payload,'$.call_id')=? LIMIT 1";
                         let existing: Option<Value> = conn
-                            .query_row(sql, (sid, call_key), |r| r.get(0))
+                            .query_row(sql, (bid, call_key), |r| r.get(0))
                             .optional()?;
                         if let Some(saved) = existing {
                             if saved["name"] != item["name"]
@@ -1397,7 +1397,7 @@ impl App {
                         }
                         let id = store::add_item(
                             conn,
-                            sid,
+                            bid,
                             "function_call",
                             &item,
                             None,
@@ -1407,7 +1407,7 @@ impl App {
                     },
                     move |s, id| {
                         if let Some(id) = id {
-                            s.item_saved(sid, id)?;
+                            s.item_saved(bid, id)?;
                         }
                         Ok(id)
                     },
@@ -1420,7 +1420,7 @@ impl App {
             if hard.is_cancelled() {
                 return Ok(());
             }
-            let call_ctx = crate::codemode::Call { sid, id, call };
+            let call_ctx = crate::codemode::Call { bid, id, call };
             if name == "codemode_wait" {
                 out.deferred_waits.push((call_ctx, args));
                 return Ok(());
@@ -1454,12 +1454,12 @@ impl App {
         let (id, next_head) = self
             .db
             .write_for_run(
-                sid,
+                bid,
                 run_gen,
                 move |conn| {
                     store::add_context_item_at(
                         conn,
-                        sid,
+                        bid,
                         &kind,
                         &item,
                         llm_call_id,
@@ -1467,7 +1467,7 @@ impl App {
                     )
                 },
                 move |s, (id, next_head)| {
-                    s.item_saved(sid, id)?;
+                    s.item_saved(bid, id)?;
                     Ok((id, next_head))
                 },
             )

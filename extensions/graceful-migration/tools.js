@@ -14,7 +14,7 @@ async function prepare(opts = {}) {
     status: "preparing",
   };
   await ext.scratch.set("pending_migration", state);
-  await ext.session.emitEvent({
+  await ext.branch.emitEvent({
     source: "graceful-migration",
     event_type: "prepare",
     group_key: migrationId,

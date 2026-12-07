@@ -16,7 +16,7 @@ async function recall(opts = {}) {
   if (typeof opts.limit === "number" && opts.limit > 0) params.limit = Math.min(opts.limit, 100);
   if (opts.all_branches) params.all_branches = true;
 
-  const items = await ext.session.readHistory(params);
+  const items = await ext.branch.readHistory(params);
   const maxChars = typeof opts.max_chars === "number" ? Math.min(opts.max_chars, 60000) : 60000;
   let usedChars = 0;
   const out = [];
@@ -47,8 +47,8 @@ async function recall(opts = {}) {
 
 async function prune(opts = {}) {
   const op = opts.op || "list";
-  const rawNodes = await ext.session.readNodes({ include_covered: true });
-  const customNodes = await ext.session.readCustomNodes("compaction-prune");
+  const rawNodes = await ext.branch.readCommits({ include_covered: true });
+  const customNodes = await ext.branch.readCustomCommits("compaction-prune");
   const pruneMap = buildPruneMap(customNodes);
 
   // Determine currently compacted prefix boundary
@@ -59,9 +59,9 @@ async function prune(opts = {}) {
       break;
     }
   }
-  const keptFrom = activeCp?.payload?.kept_from_node_id || null;
+  const keptFrom = activeCp?.payload?.kept_from_commit_id || null;
   const msgNodes = rawNodes.filter((n) => n.kind === "message_item");
-  const cutIdx = keptFrom ? msgNodes.findIndex((n) => n.node_id === keptFrom) : -1;
+  const cutIdx = keptFrom ? msgNodes.findIndex((n) => n.commit_id === keptFrom) : -1;
   const compactedByItem = new Map();
   if (cutIdx > 0) {
     for (let i = 0; i < cutIdx; i++) {
@@ -91,7 +91,7 @@ async function prune(opts = {}) {
     for (const [id, text] of pruneMap.entries()) {
       pending.push({ item_id: id, chars: text.length, preview: text.slice(0, 120) });
     }
-    return { active_checkpoint: activeCp?.node_id || null, kept_from_node_id: keptFrom, overrides: pending };
+    return { active_checkpoint: activeCp?.commit_id || null, kept_from_commit_id: keptFrom, overrides: pending };
   }
 
   if (op === "apply") {
@@ -120,7 +120,7 @@ async function prune(opts = {}) {
       accepted.push({ target_item_id: id, text: e.text });
     }
     if (accepted.length > 0) {
-      await ext.session.writeCustom({
+      await ext.branch.writeCustom({
         custom_type: "compaction-prune",
         data: { edits: accepted },
       });
@@ -130,13 +130,13 @@ async function prune(opts = {}) {
 
   if (op === "revert") {
     if (typeof opts.id === "string") {
-      await ext.session.writeCustom({
+      await ext.branch.writeCustom({
         custom_type: "compaction-prune",
         data: { target_item_id: opts.id, text: null },
       });
       return { reverted: opts.id };
     }
-    await ext.session.writeCustom({
+    await ext.branch.writeCustom({
       custom_type: "compaction-prune",
       data: { op: "revert_all" },
     });
@@ -148,8 +148,8 @@ async function prune(opts = {}) {
       return { armed: false, reason: "no active checkpoint yet; run compact() first" };
     }
     // Arm deferred commit so before_settle writes the updated checkpoint without touching the live tail!
-    await ext.scratch.set("prune_commit_armed", { kept_from_node_id: keptFrom, armed_at: Date.now() });
-    return { armed: true, kept_from_node_id: keptFrom, note: "Will commit cleanly at turn settle without invalidating current tail." };
+    await ext.scratch.set("prune_commit_armed", { kept_from_commit_id: keptFrom, armed_at: Date.now() });
+    return { armed: true, kept_from_commit_id: keptFrom, note: "Will commit cleanly at turn settle without invalidating current tail." };
   }
 
   throw new Error(`unknown prune op: ${op}`);

@@ -1,5 +1,4 @@
 pub mod builtin;
-pub mod drafts;
 pub mod fullstack;
 pub mod registry;
 pub mod runtime;
@@ -24,17 +23,17 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use crate::{Query, Json, 
-    App, Error, Result,
+use crate::{
+    App, Error, Json, Query, Result,
     cluster::gov::GovAction,
-    id::SessionId,
-    store::{Db, session},
+    id::BranchId,
+    store::{Db, branch},
 };
 
 use registry::{
     ExtensionManifest, ExtensionSummary, LoadedExtension, decode_file_map, encode_file_value,
-    list_extensions, load_extension, resolve_optional_session_extensions,
-    resolve_session_extensions, scope_sync_rev, upsert_extension, validate_ext_id,
+    list_extensions, load_extension, resolve_branch_extensions, resolve_optional_branch_extensions,
+    scope_sync_rev, upsert_extension, validate_ext_id,
 };
 use runtime::{DEFAULT_HOOK_TIMEOUT, ExtRunner, SANDBOX_HEADER};
 use service::{ServiceManager, StartServiceSpec};
@@ -135,7 +134,7 @@ impl ExtensionManager {
             return;
         };
         for eid in to_stop {
-            tracing::info!(ext_id = %eid, "stopping managed services after extension deletion, revocation, or repin");
+            tracing::info!(ext_id = %eid, "stopping managed services after extension deletion, disable, or repin");
             self.services.stop_ext(&eid);
             self.runner.reset_ext(&eid);
         }
@@ -157,8 +156,6 @@ impl ExtensionManager {
             {
                 continue;
             }
-            // Cluster-scoped cron only runs on its pinned node (if pinned); unpinned cluster
-            // crons do not auto-run everywhere to avoid multi-node duplicate side effects.
             if ext.scope == "cluster" && ext.pin_node_id != local_node_id {
                 continue;
             }
@@ -202,11 +199,11 @@ impl ExtensionManager {
 
     // ─── L1: codemode node.ext bridge ──────────────────────────────────────────
 
-    pub async fn codemode_list(&self, app: &App, sid: Option<SessionId>) -> Result<Value> {
+    pub async fn codemode_list(&self, app: &App, bid: Option<BranchId>) -> Result<Value> {
         let ceiling = app.cluster.net.local_cap_ceiling().clone();
         let exts = app
             .db
-            .call(move |s| resolve_optional_session_extensions(&s.conn, sid, &ceiling))
+            .call(move |s| resolve_optional_branch_extensions(&s.conn, bid, &ceiling))
             .await?;
         let mut out = Vec::new();
         for ext in exts {
@@ -232,10 +229,10 @@ impl ExtensionManager {
     pub async fn codemode_describe(
         &self,
         app: &App,
-        sid: Option<SessionId>,
+        bid: Option<BranchId>,
         ext_id: &str,
     ) -> Result<Value> {
-        let ext = self.find_session_ext(app, sid, ext_id).await?;
+        let ext = self.find_branch_ext(app, bid, ext_id).await?;
         let methods = self
             .runner
             .list_exported_methods(app, &ext)
@@ -256,25 +253,25 @@ impl ExtensionManager {
     pub async fn codemode_call(
         &self,
         app: &App,
-        sid: Option<SessionId>,
+        bid: Option<BranchId>,
         ext_id: &str,
         method: &str,
         args: Vec<Value>,
     ) -> Result<Value> {
-        let ext = self.find_session_ext(app, sid, ext_id).await?;
-        self.runner.call_tool(app, &ext, method, args, sid).await
+        let ext = self.find_branch_ext(app, bid, ext_id).await?;
+        self.runner.call_tool(app, &ext, method, args, bid).await
     }
 
-    async fn find_session_ext(
+    async fn find_branch_ext(
         &self,
         app: &App,
-        sid: Option<SessionId>,
+        bid: Option<BranchId>,
         ext_id: &str,
     ) -> Result<LoadedExtension> {
         let ceiling = app.cluster.net.local_cap_ceiling().clone();
         let exts = app
             .db
-            .call(move |s| resolve_optional_session_extensions(&s.conn, sid, &ceiling))
+            .call(move |s| resolve_optional_branch_extensions(&s.conn, bid, &ceiling))
             .await?;
         let alt = ext_id.replace('_', "-");
         exts.into_iter()
@@ -282,17 +279,17 @@ impl ExtensionManager {
             .ok_or_else(|| {
                 Error(
                     StatusCode::NOT_FOUND,
-                    format!("extension '{ext_id}' is not enabled or trusted on this node"),
+                    format!("extension '{ext_id}' is not enabled on this node"),
                 )
             })
     }
 
     // ─── L2: Lifecycle Hooks ───────────────────────────────────────────────────
 
-    async fn run_session_hooks(
+    async fn run_branch_hooks(
         &self,
         app: &App,
-        sid: SessionId,
+        bid: BranchId,
         perm: &str,
         hook: &str,
         extra: Option<(&str, Value)>,
@@ -301,8 +298,8 @@ impl ExtensionManager {
         let (exts, mut hook_ctx) = app
             .db
             .call(move |s| {
-                let exts = resolve_session_extensions(&s.conn, sid, &ceiling)?;
-                let ctx = build_step_hook_context(&s.conn, sid)?;
+                let exts = resolve_branch_extensions(&s.conn, bid, &ceiling)?;
+                let ctx = build_step_hook_context(&s.conn, bid)?;
                 Ok((exts, ctx))
             })
             .await?;
@@ -316,7 +313,7 @@ impl ExtensionManager {
             }
             if let Some(res) = self
                 .runner
-                .call_hook(app, &ext, hook, hook_ctx.clone(), Some(sid), DEFAULT_HOOK_TIMEOUT)
+                .call_hook(app, &ext, hook, hook_ctx.clone(), Some(bid), DEFAULT_HOOK_TIMEOUT)
                 .await
             {
                 results.push(res);
@@ -325,8 +322,8 @@ impl ExtensionManager {
         Ok(results)
     }
 
-    pub async fn run_before_step(&self, app: &App, sid: SessionId) -> Result<()> {
-        self.run_session_hooks(app, sid, "hooks.lifecycle", "before_step", None)
+    pub async fn run_before_step(&self, app: &App, bid: BranchId) -> Result<()> {
+        self.run_branch_hooks(app, bid, "hooks.lifecycle", "before_step", None)
             .await?;
         Ok(())
     }
@@ -334,13 +331,13 @@ impl ExtensionManager {
     pub async fn run_transform_context(
         &self,
         app: &App,
-        sid: SessionId,
+        bid: BranchId,
         model_key: &str,
     ) -> Result<Option<Vec<Value>>> {
         let results = self
-            .run_session_hooks(
+            .run_branch_hooks(
                 app,
-                sid,
+                bid,
                 "hooks.context",
                 "transform_context",
                 Some(("model", json!(model_key))),
@@ -370,13 +367,13 @@ impl ExtensionManager {
     pub async fn run_on_context_overflow(
         &self,
         app: &App,
-        sid: SessionId,
+        bid: BranchId,
         error_message: &str,
     ) -> Result<bool> {
         let results = self
-            .run_session_hooks(
+            .run_branch_hooks(
                 app,
-                sid,
+                bid,
                 "hooks.lifecycle",
                 "on_context_overflow",
                 Some(("error", json!(error_message))),
@@ -387,9 +384,9 @@ impl ExtensionManager {
             .any(|res| res.get("retry").and_then(Value::as_bool) == Some(true)))
     }
 
-    pub async fn run_before_settle(&self, app: &App, sid: SessionId) -> Result<BeforeSettleOutcome> {
+    pub async fn run_before_settle(&self, app: &App, bid: BranchId) -> Result<BeforeSettleOutcome> {
         let results = self
-            .run_session_hooks(app, sid, "hooks.lifecycle", "before_settle", None)
+            .run_branch_hooks(app, bid, "hooks.lifecycle", "before_settle", None)
             .await?;
         let mut outcome = BeforeSettleOutcome::default();
         for res in results {
@@ -405,13 +402,13 @@ impl ExtensionManager {
         Ok(outcome)
     }
 
-    pub fn spawn_after_turn(&self, app: App, sid: SessionId, summary: Value) {
+    pub fn spawn_after_turn(&self, app: App, bid: BranchId, summary: Value) {
         app.workers.clone().spawn(async move {
             let _ = app
                 .extensions
-                .run_session_hooks(
+                .run_branch_hooks(
                     &app,
-                    sid,
+                    bid,
                     "hooks.lifecycle",
                     "after_turn",
                     Some(("turn", summary)),
@@ -430,10 +427,10 @@ impl ExtensionManager {
         let Some(hooks_entry) = ext.manifest.entry.hooks.as_deref() else {
             return Err(Error::bad(format!("extension {ext_id} has no hooks entry")));
         };
-        let sid_opt = event
-            .get("session_id")
+        let bid_opt = event
+            .get("branch_id")
             .and_then(Value::as_str)
-            .and_then(|s| s.parse::<SessionId>().ok());
+            .and_then(|s| s.parse::<BranchId>().ok());
         self.runner
             .invoke_raw(
                 app,
@@ -441,7 +438,7 @@ impl ExtensionManager {
                 hooks_entry,
                 "on_event",
                 vec![event],
-                sid_opt,
+                bid_opt,
                 DEFAULT_HOOK_TIMEOUT,
                 0,
             )
@@ -464,9 +461,9 @@ pub(super) async fn load_trusted_ext(
     perm: &str,
 ) -> Result<LoadedExtension> {
     let ext = load_ext_or_404(app, ext_id).await?;
-    if !ext.is_trusted() {
+    if !ext.enabled_default || !ext.is_trusted() {
         return Err(Error::forbidden(format!(
-            "extension {ext_id} is not trusted ({:?})",
+            "extension {ext_id} is disabled or not trusted ({:?})",
             ext.trust_status
         )));
     }
@@ -478,8 +475,8 @@ pub(super) async fn load_trusted_ext(
     Ok(ext)
 }
 
-fn build_step_hook_context(conn: &rusqlite::Connection, sid: SessionId) -> Result<Value> {
-    let sess = session(conn, sid)?;
+fn build_step_hook_context(conn: &rusqlite::Connection, bid: BranchId) -> Result<Value> {
+    let br = branch(conn, bid)?;
     let (node_id, node_name): (String, String) = conn.query_row(
         "SELECT node_id, name FROM local_node WHERE id=1",
         [],
@@ -487,43 +484,43 @@ fn build_step_hook_context(conn: &rusqlite::Connection, sid: SessionId) -> Resul
     )?;
     let ctx_window: Option<i64> = conn
         .prepare_cached("SELECT context_window_tokens FROM llm_models WHERE id=?1")?
-        .query_row([sess.model_id], |r| r.get(0))
+        .query_row([br.model_id], |r| r.get(0))
         .optional()?
         .flatten();
     let last_input_tokens: Option<i64> = conn
         .prepare_cached(
             "SELECT coalesce(input_uncached_tokens,0)+coalesce(cache_read_tokens,0)+coalesce(cache_write_tokens,0)
-             FROM llm_calls WHERE session_id=?1 AND status='succeeded' ORDER BY id DESC LIMIT 1",
+             FROM llm_calls WHERE branch_id=?1 AND status='succeeded' ORDER BY id DESC LIMIT 1",
         )?
-        .query_row([sid], |r| r.get(0))
+        .query_row([bid], |r| r.get(0))
         .optional()?;
     let active_chars: i64 = conn
         .prepare_cached(
             "SELECT coalesce(sum(
-                CASE ac.kind
+                CASE bc.kind
                   WHEN 'message_item' THEN coalesce(length(i.payload), 0)
-                  ELSE coalesce(length(cn.payload), 0)
+                  ELSE coalesce(length(c.payload), 0)
                 END
              ), 0)
-             FROM active_context ac
-             LEFT JOIN items i ON i.id = ac.item_id AND i.session_id = ac.session_id
-             LEFT JOIN context_nodes cn ON cn.id = ac.node_id AND cn.session_id = ac.session_id
-             WHERE ac.session_id = ?1",
+             FROM branch_context bc
+             LEFT JOIN items i ON i.id = bc.item_id
+             LEFT JOIN commits c ON c.id = bc.commit_id
+             WHERE bc.branch_id = ?1",
         )?
-        .query_row([sid], |r| r.get(0))?;
+        .query_row([bid], |r| r.get(0))?;
     let active_count: i64 = conn
-        .prepare_cached("SELECT count(*) FROM active_context WHERE session_id=?1")?
-        .query_row([sid], |r| r.get(0))?;
+        .prepare_cached("SELECT count(*) FROM branch_context WHERE branch_id=?1")?
+        .query_row([bid], |r| r.get(0))?;
 
     Ok(json!({
-        "session": {
-            "id": sess.id,
-            "title": sess.title,
-            "status": sess.status,
-            "model_id": sess.model_id,
-            "active_head": sess.active_head,
+        "branch": {
+            "id": br.id,
+            "title": br.title,
+            "status": br.status,
+            "model_id": br.model_id,
+            "head_commit_id": br.head_commit_id,
         },
-        "active_head": sess.active_head,
+        "head_commit_id": br.head_commit_id,
         "execution_node": {
             "node_id": node_id,
             "name": node_name,
@@ -544,7 +541,7 @@ fn build_step_hook_context(conn: &rusqlite::Connection, sid: SessionId) -> Resul
 pub fn reject_if_sandbox(headers: &HeaderMap) -> Result<()> {
     if headers.contains_key(SANDBOX_HEADER) {
         return Err(Error::forbidden(
-            "extension trust approval/revocation cannot be called from inside codemode or an extension sandbox",
+            "extension enable/disable/reset cannot be called from inside codemode or an extension sandbox",
         ));
     }
     Ok(())
@@ -559,9 +556,11 @@ pub fn routes() -> Router<App> {
             "/extensions/{id}",
             get(http_get).patch(http_patch).delete(http_delete),
         )
-        .route("/extensions/{id}/approve", post(http_approve))
-        .route("/extensions/{id}/revoke", post(http_revoke))
+        .route("/extensions/{id}/files", get(http_get_files).put(http_put_files))
+        .route("/extensions/{id}/enable", post(http_enable))
+        .route("/extensions/{id}/disable", post(http_disable))
         .route("/extensions/{id}/pin", post(http_pin))
+        .route("/extensions/{id}/reset", post(http_reset_builtin))
         .route("/extensions/{id}/reset-builtin", post(http_reset_builtin))
         .route("/extensions/{id}/events", post(http_dispatch_event))
         .route("/extensions/{id}/services", get(http_list_services))
@@ -573,7 +572,6 @@ pub fn routes() -> Router<App> {
             "/extensions/{id}/services/{name}/stop",
             post(http_stop_service),
         )
-        .merge(drafts::routes())
         .merge(fullstack::routes())
 }
 
@@ -608,6 +606,126 @@ async fn http_get(
     Ok(Json(val))
 }
 
+async fn http_get_files(
+    State(app): State<App>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>> {
+    validate_ext_id(&id)?;
+    let ext = load_ext_or_404(&app, &id).await?;
+    let files_json: serde_json::Map<String, Value> = ext
+        .files
+        .iter()
+        .map(|(p, bytes)| (p.clone(), encode_file_value(bytes)))
+        .collect();
+    Ok(Json(json!({
+        "ext_id": ext.id,
+        "scope": ext.scope,
+        "content_hash": ext.content_hash,
+        "enabled": ext.enabled_default && ext.is_trusted(),
+        "is_builtin": ext.is_builtin,
+        "has_builtin": builtin::find_builtin(&ext.id).is_some(),
+        "manifest": ext.manifest,
+        "manifest_json": ext.manifest_json,
+        "files": Value::Object(files_json),
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PutFilesReq {
+    #[serde(default)]
+    manifest: Option<Value>,
+    files: BTreeMap<String, Value>,
+}
+
+async fn http_put_files(
+    State(app): State<App>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<PutFilesReq>,
+) -> Result<Json<ExtensionSummary>> {
+    validate_ext_id(&id)?;
+    let from_sandbox = headers.contains_key(SANDBOX_HEADER);
+    let existing = load_ext_or_404(&app, &id).await?;
+    let (manifest, manifest_json) = match req.manifest {
+        Some(m_val) => {
+            let m_json = serde_json::to_string_pretty(&m_val)
+                .map_err(|e| Error::bad(format!("invalid manifest JSON: {e}")))?;
+            let m: ExtensionManifest = serde_json::from_str(&m_json)
+                .map_err(|e| Error::bad(format!("invalid manifest schema: {e}")))?;
+            if m.id != id {
+                return Err(Error::bad("manifest.id must match route extension id"));
+            }
+            (m, m_json)
+        }
+        None => (existing.manifest.clone(), existing.manifest_json.clone()),
+    };
+    let files = decode_file_map(&req.files)?;
+    let scope = existing.scope.clone();
+    let cur_pin = existing.pin_node_id.clone();
+    let cur_cfg_json = serde_json::to_string(&existing.config).unwrap_or_else(|_| "{}".into());
+    // Sandbox edits NEVER stay enabled or trusted. Human edits on a local extension keep its
+    // current enabled state and refresh local trust to the new hash; cluster edits require re-enabling
+    // with Admin PQ signature.
+    let next_enabled = if from_sandbox || scope == "cluster" {
+        false
+    } else {
+        existing.enabled_default
+    };
+    let refresh_local_trust = !from_sandbox && scope == "local" && next_enabled;
+    let ceiling = app.cluster.net.local_cap_ceiling().clone();
+    let eid = id.clone();
+
+    app.extensions.runner.reset_ext(&id);
+    if !next_enabled {
+        app.extensions.services.stop_ext(&id);
+    }
+
+    let summary = app
+        .db
+        .write(
+            move |tx| {
+                let new_hash = upsert_extension(
+                    tx,
+                    &manifest,
+                    &manifest_json,
+                    &files,
+                    &scope,
+                    Some(next_enabled),
+                    Some(&cur_pin),
+                    Some(&cur_cfg_json),
+                )?;
+                if from_sandbox {
+                    tx.prepare_cached("DELETE FROM local_ext_trust WHERE ext_id=?1")?
+                        .execute([&eid])?;
+                } else if refresh_local_trust {
+                    let perms_json = serde_json::to_string(&manifest.permissions)
+                        .unwrap_or_else(|_| "[]".into());
+                    let now = crate::utc::now_ms();
+                    tx.prepare_cached(
+                        "INSERT INTO local_ext_trust(ext_id, content_hash, approved_perms_json, approved_at, approved_by)
+                         VALUES(?1, ?2, ?3, ?4, 'local_user')
+                         ON CONFLICT(ext_id) DO UPDATE SET
+                           content_hash=excluded.content_hash,
+                           approved_perms_json=excluded.approved_perms_json,
+                           approved_at=excluded.approved_at,
+                           approved_by='local_user'",
+                    )?
+                    .execute(params![eid, new_hash, perms_json, now])?;
+                }
+                let loaded = load_extension(tx, &eid, &ceiling)?
+                    .ok_or_else(|| Error::internal("extension vanished after file update"))?;
+                Ok(ExtensionSummary::from(&loaded))
+            },
+            |s, summary| {
+                s.publish_global("extension.updated", json!({ "id": summary.id }));
+                Ok(summary)
+            },
+        )
+        .await?;
+    Ok(Json(summary))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InstallExtReq {
@@ -630,9 +748,11 @@ fn default_local_scope() -> String {
 
 async fn http_install(
     State(app): State<App>,
+    headers: HeaderMap,
     Json(req): Json<InstallExtReq>,
 ) -> Result<(StatusCode, Json<ExtensionSummary>)> {
-    let manifest_json = serde_json::to_string(&req.manifest)
+    let from_sandbox = headers.contains_key(SANDBOX_HEADER);
+    let manifest_json = serde_json::to_string_pretty(&req.manifest)
         .map_err(|e| Error::bad(format!("invalid manifest JSON: {e}")))?;
     let manifest: ExtensionManifest = serde_json::from_str(&manifest_json)
         .map_err(|e| Error::bad(format!("invalid manifest schema: {e}")))?;
@@ -644,22 +764,47 @@ async fn http_install(
         .map_err(|e| Error::bad(format!("invalid config JSON: {e}")))?;
     let ext_id = manifest.id.clone();
     let ceiling = app.cluster.net.local_cap_ceiling().clone();
+    // Sandbox-created extensions are ALWAYS installed disabled & untrusted.
+    let want_enabled = if from_sandbox {
+        false
+    } else {
+        req.enabled_default.unwrap_or(false)
+    };
+    let auto_trust_local = !from_sandbox && req.scope == "local" && want_enabled;
 
     app.extensions.runner.reset_ext(&ext_id);
     let summary = app
         .db
         .write(
             move |tx| {
-                upsert_extension(
+                let hash = upsert_extension(
                     tx,
                     &manifest,
                     &manifest_json,
                     &files,
                     &req.scope,
-                    req.enabled_default,
+                    Some(want_enabled),
                     req.pin_node_id.as_deref(),
                     cfg_json.as_deref(),
                 )?;
+                if from_sandbox {
+                    tx.prepare_cached("DELETE FROM local_ext_trust WHERE ext_id=?1")?
+                        .execute([&ext_id])?;
+                } else if auto_trust_local {
+                    let perms_json = serde_json::to_string(&manifest.permissions)
+                        .unwrap_or_else(|_| "[]".into());
+                    let now = crate::utc::now_ms();
+                    tx.prepare_cached(
+                        "INSERT INTO local_ext_trust(ext_id, content_hash, approved_perms_json, approved_at, approved_by)
+                         VALUES(?1, ?2, ?3, ?4, 'local_user')
+                         ON CONFLICT(ext_id) DO UPDATE SET
+                           content_hash=excluded.content_hash,
+                           approved_perms_json=excluded.approved_perms_json,
+                           approved_at=excluded.approved_at,
+                           approved_by='local_user'",
+                    )?
+                    .execute(params![ext_id, hash, perms_json, now])?;
+                }
                 let loaded = load_extension(tx, &ext_id, &ceiling)?
                     .ok_or_else(|| Error::internal("installed extension missing"))?;
                 Ok(ExtensionSummary::from(&loaded))
@@ -686,10 +831,14 @@ struct PatchExtReq {
 
 async fn http_patch(
     State(app): State<App>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<PatchExtReq>,
 ) -> Result<Json<ExtensionSummary>> {
     validate_ext_id(&id)?;
+    if req.enabled_default == Some(true) {
+        reject_if_sandbox(&headers)?;
+    }
     if let Some(ref c) = req.config
         && !c.is_object()
     {
@@ -708,22 +857,44 @@ async fn http_patch(
         .db
         .write(
             move |tx| {
-                let row: Option<(String, i64, String, String)> = tx
-                    .prepare_cached(
-                        "SELECT scope, enabled_default, pin_node_id, config_json
-                         FROM extensions WHERE id=?1 AND deleted=0",
-                    )?
-                    .query_row([&eid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                    .optional()?;
-                let Some((scope, cur_enabled, cur_pin, cur_cfg)) = row else {
-                    return Err(Error(StatusCode::NOT_FOUND, "extension not found".into()));
-                };
-                let next_enabled = req.enabled_default.unwrap_or(cur_enabled != 0);
-                let next_pin = req.pin_node_id.unwrap_or(cur_pin);
+                let loaded_pre = load_extension(tx, &eid, &ceiling)?
+                    .ok_or_else(|| Error(StatusCode::NOT_FOUND, "extension not found".into()))?;
+                let scope = loaded_pre.scope.clone();
+                let next_enabled = req.enabled_default.unwrap_or(loaded_pre.enabled_default);
+                let next_pin = req
+                    .pin_node_id
+                    .unwrap_or_else(|| loaded_pre.pin_node_id.clone());
+                let cur_cfg = serde_json::to_string(&loaded_pre.config).unwrap_or_else(|_| "{}".into());
                 let next_cfg = match req.config {
                     Some(v) => serde_json::to_string(&v).unwrap_or(cur_cfg),
                     None => cur_cfg,
                 };
+                if next_enabled && !loaded_pre.is_trusted() {
+                    if loaded_pre.content_hash != loaded_pre.actual_hash {
+                        return Err(Error::conflict(
+                            "extension files do not match declared content_hash; refusing enable",
+                        ));
+                    }
+                    if scope == "cluster" {
+                        return Err(Error::bad(
+                            "cluster-scoped extension requires POST /extensions/{id}/enable with admin_passphrase",
+                        ));
+                    }
+                    // Local human toggle OFF -> ON records local trust for current hash.
+                    let perms_json = serde_json::to_string(&loaded_pre.manifest.permissions)
+                        .unwrap_or_else(|_| "[]".into());
+                    let now = crate::utc::now_ms();
+                    tx.prepare_cached(
+                        "INSERT INTO local_ext_trust(ext_id, content_hash, approved_perms_json, approved_at, approved_by)
+                         VALUES(?1, ?2, ?3, ?4, 'local_user')
+                         ON CONFLICT(ext_id) DO UPDATE SET
+                           content_hash=excluded.content_hash,
+                           approved_perms_json=excluded.approved_perms_json,
+                           approved_at=excluded.approved_at,
+                           approved_by='local_user'",
+                    )?
+                    .execute(params![eid, loaded_pre.actual_hash, perms_json, now])?;
+                }
                 let ts = tx.tick_hlc()?;
                 let rev = scope_sync_rev(tx, &scope)?;
                 tx.prepare_cached(
@@ -757,6 +928,198 @@ async fn http_patch(
         app.extensions.services.stop_ext(&id);
     }
     Ok(Json(summary))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct EnableExtReq {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    content_hash: Option<String>,
+    #[serde(default)]
+    permissions: Option<Vec<String>>,
+    #[serde(default)]
+    admin_passphrase: Option<String>,
+}
+
+async fn http_enable(
+    State(app): State<App>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<EnableExtReq>>,
+) -> Result<Json<ExtensionSummary>> {
+    reject_if_sandbox(&headers)?;
+    validate_ext_id(&id)?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let loaded = load_ext_or_404(&app, &id).await?;
+
+    if loaded.content_hash != loaded.actual_hash {
+        return Err(Error::conflict(
+            "extension files do not match declared content_hash; refusing enable",
+        ));
+    }
+    if let Some(ref want_hash) = req.content_hash
+        && want_hash != &loaded.actual_hash
+    {
+        return Err(Error::conflict(
+            "content_hash mismatch: extension changed since review",
+        ));
+    }
+    let perms = req.permissions.unwrap_or_else(|| loaded.manifest.permissions.clone());
+    let mode = req.mode.unwrap_or_else(|| loaded.scope.clone());
+
+    match mode.as_str() {
+        "local" => {
+            let hash = loaded.actual_hash.clone();
+            let perms_json = serde_json::to_string(&perms)
+                .map_err(|e| Error::bad(format!("invalid permissions: {e}")))?;
+            let now = crate::utc::now_ms();
+            let eid2 = id.clone();
+            let scope = loaded.scope.clone();
+            app.db
+                .write(
+                    move |tx| {
+                        tx.prepare_cached(
+                            "INSERT INTO local_ext_trust(ext_id, content_hash, approved_perms_json, approved_at, approved_by)
+                             VALUES(?1, ?2, ?3, ?4, 'local_user')
+                             ON CONFLICT(ext_id) DO UPDATE SET
+                               content_hash=excluded.content_hash,
+                               approved_perms_json=excluded.approved_perms_json,
+                               approved_at=excluded.approved_at,
+                               approved_by='local_user'",
+                        )?
+                        .execute(params![eid2, hash, perms_json, now])?;
+                        let ts = tx.tick_hlc()?;
+                        let rev = scope_sync_rev(tx, &scope)?;
+                        tx.prepare_cached(
+                            "UPDATE extensions SET enabled_default=1, hlc_ts=?2, sync_rev=?3 WHERE id=?1",
+                        )?
+                        .execute(params![eid2, ts, rev])?;
+                        if scope == "cluster" {
+                            tx.stage_catalog();
+                        }
+                        Ok(())
+                    },
+                    |_, ()| Ok(()),
+                )
+                .await?;
+        }
+        "cluster" => {
+            let pass = req
+                .admin_passphrase
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    Error::bad("admin_passphrase is required for cluster-wide extension enable")
+                })?;
+            let action = GovAction::ExtApprove {
+                ext_id: id.clone(),
+                content_hash: loaded.actual_hash.clone(),
+                permissions: perms,
+            };
+            app.cluster
+                .sign_admin_gov_action(Zeroizing::new(pass), action)
+                .await?;
+            let eid2 = id.clone();
+            app.db
+                .write(
+                    move |tx| {
+                        let ts = tx.tick_hlc()?;
+                        let rev = scope_sync_rev(tx, "cluster")?;
+                        tx.prepare_cached(
+                            "UPDATE extensions SET enabled_default=1, hlc_ts=?2, sync_rev=?3 WHERE id=?1",
+                        )?
+                        .execute(params![eid2, ts, rev])?;
+                        tx.stage_catalog();
+                        Ok(())
+                    },
+                    |_, ()| Ok(()),
+                )
+                .await?;
+        }
+        _ => return Err(Error::bad("mode must be 'local' or 'cluster'")),
+    }
+
+    reload_and_publish_state(&app, &id, false).await
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct DisableExtReq {
+    #[serde(default)]
+    revoke_cluster: bool,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    admin_passphrase: Option<String>,
+}
+
+async fn http_disable(
+    State(app): State<App>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<DisableExtReq>>,
+) -> Result<Json<ExtensionSummary>> {
+    reject_if_sandbox(&headers)?;
+    validate_ext_id(&id)?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let loaded = load_ext_or_404(&app, &id).await?;
+
+    if req.revoke_cluster {
+        let pass = req
+            .admin_passphrase
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                Error::bad("admin_passphrase is required to revoke cluster-wide extension trust")
+            })?;
+        let action = GovAction::ExtRevoke {
+            ext_id: id.clone(),
+            content_hash: Some(loaded.actual_hash.clone()),
+            reason: req.reason,
+        };
+        app.cluster
+            .sign_admin_gov_action(Zeroizing::new(pass), action)
+            .await?;
+    }
+
+    let eid = id.clone();
+    let scope = loaded.scope.clone();
+    app.db
+        .write(
+            move |tx| {
+                let ts = tx.tick_hlc()?;
+                let rev = scope_sync_rev(tx, &scope)?;
+                tx.prepare_cached(
+                    "UPDATE extensions SET enabled_default=0, hlc_ts=?2, sync_rev=?3 WHERE id=?1",
+                )?
+                .execute(params![eid, ts, rev])?;
+                if scope == "cluster" {
+                    tx.stage_catalog();
+                }
+                Ok(())
+            },
+            |_, ()| Ok(()),
+        )
+        .await?;
+
+    reload_and_publish_state(&app, &id, true).await
+}
+
+async fn reload_and_publish_state(
+    app: &App,
+    id: &str,
+    stop_services: bool,
+) -> Result<Json<ExtensionSummary>> {
+    if stop_services {
+        app.extensions.services.stop_ext(id);
+    }
+    app.extensions.runner.reset_ext(id);
+    let updated = ExtensionSummary::from(&load_ext_or_404(app, id).await?);
+    app.streams.publish_global(
+        "extension.updated",
+        json!({ "id": id, "enabled": updated.enabled }),
+    );
+    Ok(Json(updated))
 }
 
 #[derive(Deserialize, Default)]
@@ -814,175 +1177,19 @@ async fn http_delete(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ApproveExtReq {
-    #[serde(default = "default_local_scope")]
-    mode: String,
-    #[serde(default)]
-    content_hash: Option<String>,
-    #[serde(default)]
-    permissions: Option<Vec<String>>,
-    #[serde(default)]
-    admin_passphrase: Option<String>,
-}
-
-async fn reload_and_publish_trust(
-    app: &App,
-    id: &str,
-    stop_services: bool,
-) -> Result<Json<ExtensionSummary>> {
-    if stop_services {
-        app.extensions.services.stop_ext(id);
-    }
-    app.extensions.runner.reset_ext(id);
-    let updated = ExtensionSummary::from(&load_ext_or_404(app, id).await?);
-    app.streams
-        .publish_global("extension.updated", json!({ "id": id, "trust": updated.trust_status }));
-    Ok(Json(updated))
-}
-
-async fn http_approve(
-    State(app): State<App>,
-    headers: HeaderMap,
-    AxumPath(id): AxumPath<String>,
-    Json(req): Json<ApproveExtReq>,
-) -> Result<Json<ExtensionSummary>> {
-    reject_if_sandbox(&headers)?;
-    validate_ext_id(&id)?;
-    let loaded = load_ext_or_404(&app, &id).await?;
-
-    if loaded.content_hash != loaded.actual_hash {
-        return Err(Error::conflict(
-            "extension files do not match declared content_hash; refusing approval",
-        ));
-    }
-    if let Some(ref want_hash) = req.content_hash
-        && want_hash != &loaded.actual_hash
-    {
-        return Err(Error::conflict(
-            "content_hash mismatch: extension changed since review",
-        ));
-    }
-    let perms = req.permissions.unwrap_or_else(|| loaded.manifest.permissions.clone());
-
-    match req.mode.as_str() {
-        "local" => {
-            let hash = loaded.actual_hash.clone();
-            let perms_json = serde_json::to_string(&perms)
-                .map_err(|e| Error::bad(format!("invalid permissions: {e}")))?;
-            let now = crate::utc::now_ms();
-            let eid2 = id.clone();
-            app.db
-                .write(
-                    move |tx| {
-                        tx.prepare_cached(
-                            "INSERT INTO local_ext_trust(ext_id, content_hash, approved_perms_json, approved_at, approved_by)
-                             VALUES(?1, ?2, ?3, ?4, 'local_user')
-                             ON CONFLICT(ext_id) DO UPDATE SET
-                               content_hash=excluded.content_hash,
-                               approved_perms_json=excluded.approved_perms_json,
-                               approved_at=excluded.approved_at,
-                               approved_by='local_user'",
-                        )?
-                        .execute(params![eid2, hash, perms_json, now])?;
-                        Ok(())
-                    },
-                    |_, ()| Ok(()),
-                )
-                .await?;
-        }
-        "cluster" => {
-            let pass = req
-                .admin_passphrase
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    Error::bad("admin_passphrase is required for cluster-wide extension approval")
-                })?;
-            let action = GovAction::ExtApprove {
-                ext_id: id.clone(),
-                content_hash: loaded.actual_hash.clone(),
-                permissions: perms,
-            };
-            app.cluster
-                .sign_admin_gov_action(Zeroizing::new(pass), action)
-                .await?;
-        }
-        _ => return Err(Error::bad("mode must be 'local' or 'cluster'")),
-    }
-
-    reload_and_publish_trust(&app, &id, false).await
-}
-
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct RevokeExtReq {
-    #[serde(default = "default_local_scope")]
-    mode: String,
-    #[serde(default)]
-    content_hash: Option<String>,
-    #[serde(default)]
-    reason: String,
-    #[serde(default)]
-    admin_passphrase: Option<String>,
-}
-
-async fn http_revoke(
-    State(app): State<App>,
-    headers: HeaderMap,
-    AxumPath(id): AxumPath<String>,
-    Json(req): Json<RevokeExtReq>,
-) -> Result<Json<ExtensionSummary>> {
-    reject_if_sandbox(&headers)?;
-    validate_ext_id(&id)?;
-
-    match req.mode.as_str() {
-        "local" => {
-            let eid = id.clone();
-            app.db
-                .write(
-                    move |tx| {
-                        tx.prepare_cached("DELETE FROM local_ext_trust WHERE ext_id=?1")?
-                            .execute([&eid])?;
-                        Ok(())
-                    },
-                    |_, ()| Ok(()),
-                )
-                .await?;
-        }
-        "cluster" => {
-            let pass = req
-                .admin_passphrase
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    Error::bad("admin_passphrase is required for cluster-wide extension revocation")
-                })?;
-            let action = GovAction::ExtRevoke {
-                ext_id: id.clone(),
-                content_hash: req.content_hash,
-                reason: req.reason,
-            };
-            app.cluster
-                .sign_admin_gov_action(Zeroizing::new(pass), action)
-                .await?;
-        }
-        _ => return Err(Error::bad("mode must be 'local' or 'cluster'")),
-    }
-
-    reload_and_publish_trust(&app, &id, true).await
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct PinExtReq {
     pin_node_id: String,
 }
 
 async fn http_pin(
     State(app): State<App>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<PinExtReq>,
 ) -> Result<Json<ExtensionSummary>> {
     http_patch(
         State(app),
+        headers,
         AxumPath(id),
         Json(PatchExtReq {
             enabled_default: None,
@@ -1017,6 +1224,7 @@ async fn http_reset_builtin(
             },
         )
         .await?;
+    app.extensions.services.stop_ext(&id);
     app.extensions.runner.reset_ext(&id);
     Ok(Json(summary))
 }

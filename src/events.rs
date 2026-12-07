@@ -1,7 +1,7 @@
 use crate::{
     App, Error, Result,
-    id::{CallId, ItemId, SessionId},
-    store::session,
+    id::{BranchId, CallId, ItemId},
+    store::branch,
 };
 use axum::{
     body::{Body, Bytes},
@@ -31,7 +31,7 @@ const MAX_DRAFT_FIELD_BYTES: usize = 256 * 1024;
 const MAX_RELAY_DRAFT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RELAY_DRAFT_ITEMS: usize = 4096;
 const GLOBAL_CHANNEL_CAPACITY: usize = 256;
-const SESSION_CHANNEL_CAPACITY: usize = 256;
+const BRANCH_CHANNEL_CAPACITY: usize = 256;
 
 #[derive(Clone)]
 pub struct Notice {
@@ -426,30 +426,30 @@ impl RelayUpdate {
     }
 }
 
-struct SessionRelay {
+struct BranchRelay {
     browsers: usize,
     cancel: CancellationToken,
     peer: Option<String>,
     shadow: DraftState,
 }
 
-impl Drop for SessionRelay {
+impl Drop for BranchRelay {
     fn drop(&mut self) {
         self.cancel.cancel();
     }
 }
 
 #[derive(Default)]
-struct SessionStream {
+struct BranchStream {
     tx: Option<broadcast::WeakSender<Notice>>,
     local: DraftState,
-    relay: Option<SessionRelay>,
+    relay: Option<BranchRelay>,
     upstreams: usize,
     next_seq: u64,
     view_changes: u64,
 }
 
-impl SessionStream {
+impl BranchStream {
     fn subscribers(&self) -> usize {
         self.tx
             .as_ref()
@@ -497,9 +497,9 @@ impl SessionStream {
         }
     }
 
-    fn join_relay(&mut self, app: &App, sid: SessionId) -> CancellationToken {
+    fn join_relay(&mut self, app: &App, bid: BranchId) -> CancellationToken {
         let relay = self.relay.get_or_insert_with(|| {
-            let mut runner = app.exec.presence().watch_remote_runner(sid);
+            let mut runner = app.exec.presence().watch_remote_runner(bid);
             let peer = runner.borrow_and_update().clone();
             let cancel = app.stopping.child_token();
             let exec = app.exec.clone();
@@ -507,9 +507,9 @@ impl SessionStream {
             let initial = peer.clone();
             let token = cancel.clone();
             app.workers.spawn(async move {
-                exec.run_event_relay(hub, sid, runner, initial, token).await;
+                exec.run_event_relay(hub, bid, runner, initial, token).await;
             });
-            SessionRelay {
+            BranchRelay {
                 browsers: 0,
                 cancel,
                 peer,
@@ -535,7 +535,7 @@ impl SessionStream {
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct HubStats {
     pub global_subscribers: usize,
-    pub session_subscribers: usize,
+    pub branch_subscribers: usize,
     pub active_drafts: usize,
     pub active_draft_bytes: usize,
     pub lagged_resyncs: u64,
@@ -545,7 +545,7 @@ pub struct HubStats {
 struct HubInner {
     global: broadcast::Sender<Notice>,
     instance_id: String,
-    sessions: Mutex<HashMap<SessionId, Arc<Mutex<SessionStream>>>>,
+    branches: Mutex<HashMap<BranchId, Arc<Mutex<BranchStream>>>>,
     lagged_resyncs: AtomicU64,
     relayed_dedups: AtomicU64,
 }
@@ -562,24 +562,24 @@ impl Hub {
         Ok(Self(Arc::new(HubInner {
             global,
             instance_id,
-            sessions: Mutex::default(),
+            branches: Mutex::default(),
             lagged_resyncs: AtomicU64::new(0),
             relayed_dedups: AtomicU64::new(0),
         })))
     }
 
-    fn with_session<R>(
+    fn with_branch<R>(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         create: bool,
-        f: impl FnOnce(&mut SessionStream) -> R,
+        f: impl FnOnce(&mut BranchStream) -> R,
     ) -> Option<R> {
         let stream = {
-            let mut sessions = self.0.sessions.lock().unwrap();
+            let mut branches = self.0.branches.lock().unwrap();
             if create {
-                sessions.entry(sid).or_default().clone()
+                branches.entry(bid).or_default().clone()
             } else {
-                sessions.get(&sid)?.clone()
+                branches.get(&bid)?.clone()
             }
         };
         let mut state = stream.lock().unwrap();
@@ -594,10 +594,10 @@ impl Hub {
         let retire = idle && state.view_changes == 0;
         drop(state);
         if retire {
-            let mut sessions = self.0.sessions.lock().unwrap();
+            let mut branches = self.0.branches.lock().unwrap();
             // A concurrent publisher or subscriber can have revived (or replaced) this entry.
             if Arc::strong_count(&stream) == 2
-                && sessions.get(&sid).is_some_and(|s| Arc::ptr_eq(s, &stream))
+                && branches.get(&bid).is_some_and(|s| Arc::ptr_eq(s, &stream))
             {
                 let s = stream.lock().unwrap();
                 if s.local.draft.is_none()
@@ -605,7 +605,7 @@ impl Hub {
                     && s.view_changes == 0
                     && s.tx.as_ref().is_none_or(|w| w.strong_count() == 0)
                 {
-                    sessions.remove(&sid);
+                    branches.remove(&bid);
                 }
             }
             drop(stream);
@@ -614,18 +614,18 @@ impl Hub {
     }
 
     pub fn stats(&self) -> HubStats {
-        let ids: Vec<_> = self.0.sessions.lock().unwrap().keys().copied().collect();
+        let ids: Vec<_> = self.0.branches.lock().unwrap().keys().copied().collect();
         let mut stats = HubStats {
             global_subscribers: self.0.global.receiver_count(),
-            session_subscribers: 0,
+            branch_subscribers: 0,
             active_drafts: 0,
             active_draft_bytes: 0,
             lagged_resyncs: self.0.lagged_resyncs.load(Ordering::Relaxed),
             relayed_dedups: self.0.relayed_dedups.load(Ordering::Relaxed),
         };
-        for sid in ids {
-            self.with_session(sid, false, |s| {
-                stats.session_subscribers += s.subscribers();
+        for bid in ids {
+            self.with_branch(bid, false, |s| {
+                stats.branch_subscribers += s.subscribers();
                 stats.active_drafts += usize::from(s.local.draft.is_some());
                 stats.active_draft_bytes += s.local.draft_bytes();
             });
@@ -633,8 +633,8 @@ impl Hub {
         stats
     }
 
-    pub fn session_stats(&self, sid: SessionId) -> (usize, usize) {
-        self.with_session(sid, false, |s| (s.subscribers(), s.local.draft_bytes()))
+    pub fn branch_stats(&self, bid: BranchId) -> (usize, usize) {
+        self.with_branch(bid, false, |s| (s.subscribers(), s.local.draft_bytes()))
             .unwrap_or_default()
     }
 
@@ -670,15 +670,15 @@ impl Hub {
         format!("{}:{}", self.0.instance_id, changes + 1)
     }
 
-    pub fn view_token(&self, sid: SessionId) -> String {
+    pub fn view_token(&self, bid: BranchId) -> String {
         self.view(
-            self.with_session(sid, false, |s| s.view_changes)
+            self.with_branch(bid, false, |s| s.view_changes)
                 .unwrap_or_default(),
         )
     }
 
-    pub fn bump_view_rev(&self, sid: SessionId) -> String {
-        self.with_session(sid, true, |s| {
+    pub fn bump_view_rev(&self, bid: BranchId) -> String {
+        self.with_branch(bid, true, |s| {
             s.view_changes += 1;
             s.local.snapshot = None;
             self.view(s.view_changes)
@@ -686,38 +686,28 @@ impl Hub {
         .unwrap()
     }
 
-    pub fn has_session_subscribers(&self, sid: SessionId) -> bool {
-        self.with_session(sid, false, |s| s.subscribers() > 0)
+    pub fn has_branch_subscribers(&self, bid: BranchId) -> bool {
+        self.with_branch(bid, false, |s| s.subscribers() > 0)
             .unwrap_or(false)
     }
 
-    pub fn subscribed_sessions(&self) -> Vec<SessionId> {
-        self.0
-            .sessions
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|(&sid, state)| (state.lock().unwrap().subscribers() > 0).then_some(sid))
-            .collect()
+    pub fn publish_branch(&self, bid: BranchId, name: &'static str, data: Value) {
+        self.publish_branch_serializable(bid, name, None, &data);
     }
 
-    pub fn publish_session(&self, sid: SessionId, name: &'static str, data: Value) {
-        self.publish_session_serializable(sid, name, None, &data);
-    }
-
-    pub fn publish_session_serializable<T: Serialize>(
+    pub fn publish_branch_serializable<T: Serialize>(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         name: &'static str,
         item_id: Option<ItemId>,
         data: &T,
     ) {
-        self.with_session(sid, false, |s| s.send(name, item_id, data));
+        self.with_branch(bid, false, |s| s.send(name, item_id, data));
     }
 
-    fn subscribe_session(
+    fn subscribe_branch(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         upstream: bool,
         shared: Option<&App>,
     ) -> (
@@ -728,19 +718,19 @@ impl Hub {
         u64,
         Option<CancellationToken>,
     ) {
-        self.with_session(sid, true, |entry| {
+        self.with_branch(bid, true, |entry| {
             let tx = entry
                 .tx
                 .as_ref()
                 .and_then(|w| w.upgrade())
                 .unwrap_or_else(|| {
-                    let (tx, _) = broadcast::channel(SESSION_CHANNEL_CAPACITY);
+                    let (tx, _) = broadcast::channel(BRANCH_CHANNEL_CAPACITY);
                     entry.tx = Some(tx.downgrade());
                     tx
                 });
             let rx = tx.subscribe();
             entry.upstreams += usize::from(upstream);
-            let relay = shared.map(|app| entry.join_relay(app, sid));
+            let relay = shared.map(|app| entry.join_relay(app, bid));
             let snapshot =
                 if relay.is_some() && entry.relay.as_ref().is_some_and(|r| r.peer.is_some()) {
                     entry.current_draft(true).snapshot()
@@ -768,7 +758,7 @@ impl Hub {
 
     pub(crate) fn relay_event(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         cancel: &CancellationToken,
         name: &str,
         data: &str,
@@ -787,7 +777,7 @@ impl Hub {
                 item_id,
                 frame: text_frame(name, data),
             });
-        self.with_session(sid, false, |s| {
+        self.with_branch(bid, false, |s| {
             let Some(relay) = &mut s.relay else {
                 return Ok(());
             };
@@ -810,11 +800,11 @@ impl Hub {
 
     pub(crate) fn reset_relay(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         cancel: &CancellationToken,
         peer: Option<String>,
     ) {
-        self.with_session(sid, false, |s| {
+        self.with_branch(bid, false, |s| {
             let Some(relay) = &mut s.relay else {
                 return;
             };
@@ -826,8 +816,8 @@ impl Hub {
         });
     }
 
-    fn lag_recovery(&self, sid: SessionId, browser: bool) -> (String, Option<Notice>, u64) {
-        self.with_session(sid, false, |s| {
+    fn lag_recovery(&self, bid: BranchId, browser: bool) -> (String, Option<Notice>, u64) {
+        self.with_branch(bid, false, |s| {
             (
                 self.view(s.view_changes),
                 s.current_draft(browser).snapshot(),
@@ -837,8 +827,8 @@ impl Hub {
         .unwrap_or_else(|| (self.view(0), None, 0))
     }
 
-    pub fn start_call(&self, sid: SessionId, llm_call_id: CallId) {
-        self.with_session(sid, true, |entry| {
+    pub fn start_call(&self, bid: BranchId, llm_call_id: CallId) {
+        self.with_branch(bid, true, |entry| {
             entry.local.snapshot = None;
             entry.local.draft = Some(ActiveDraft::new(llm_call_id));
         });
@@ -846,14 +836,14 @@ impl Hub {
 
     pub fn item_started(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         llm_call_id: CallId,
         output_index: u32,
         kind: String,
         name: Option<String>,
         call_id: Option<String>,
     ) {
-        self.with_session(sid, true, |entry| {
+        self.with_branch(bid, true, |entry| {
             if entry.subscribers() > 0 {
                 #[derive(Serialize)]
                 struct Started<'a> {
@@ -884,7 +874,7 @@ impl Hub {
 
     pub fn append_delta(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         llm_call_id: CallId,
         output_index: u32,
         field: &'static str,
@@ -893,7 +883,7 @@ impl Hub {
         if delta.is_empty() {
             return;
         }
-        self.with_session(sid, true, |entry| {
+        self.with_branch(bid, true, |entry| {
             entry.local.append(llm_call_id, output_index, field, delta);
             #[derive(Serialize)]
             struct Delta<'a> {
@@ -915,8 +905,8 @@ impl Hub {
         });
     }
 
-    pub fn finish_item(&self, sid: SessionId, llm_call_id: CallId, output_index: u32) {
-        self.with_session(sid, false, |entry| {
+    pub fn finish_item(&self, bid: BranchId, llm_call_id: CallId, output_index: u32) {
+        self.with_branch(bid, false, |entry| {
             if entry.local.finish(llm_call_id, output_index) && entry.upstreams > 0 {
                 // Saved history has no output index. Mirror the runner's exact removal on QUIC.
                 entry.send(
@@ -928,8 +918,8 @@ impl Hub {
         });
     }
 
-    pub fn clear_call(&self, sid: SessionId, llm_call_id: CallId, emit_clear: bool) {
-        self.with_session(sid, false, |entry| {
+    pub fn clear_call(&self, bid: BranchId, llm_call_id: CallId, emit_clear: bool) {
+        self.with_branch(bid, false, |entry| {
             if let Some(had_items) = entry.local.clear(llm_call_id) {
                 if had_items && emit_clear {
                     entry.send("stream.clear", None, &json!({"llm_call_id":llm_call_id}));
@@ -940,8 +930,8 @@ impl Hub {
         });
     }
 
-    pub fn remove_session(&self, sid: SessionId) {
-        self.0.sessions.lock().unwrap().remove(&sid);
+    pub fn remove_branch(&self, bid: BranchId) {
+        self.0.branches.lock().unwrap().remove(&bid);
     }
 }
 
@@ -975,14 +965,14 @@ pub async fn subscribe_global(State(app): State<App>) -> Response {
     ))
 }
 
-pub enum NextSessionNotice {
+pub enum NextBranchNotice {
     Event(Notice),
     ClusterActive,
     Closed,
 }
 
-pub struct SessionEventStream {
-    sid: SessionId,
+pub struct BranchEventStream {
+    bid: BranchId,
     hub: Hub,
     sender: Option<broadcast::Sender<Notice>>,
     rx: broadcast::Receiver<Notice>,
@@ -993,13 +983,13 @@ pub struct SessionEventStream {
     min_remote_seq: u64,
     relay: Option<CancellationToken>,
     upstream: bool,
-    queued: VecDeque<NextSessionNotice>,
+    queued: VecDeque<NextBranchNotice>,
 }
 
-impl Drop for SessionEventStream {
+impl Drop for BranchEventStream {
     fn drop(&mut self) {
         let sender = self.sender.take();
-        self.hub.with_session(self.sid, false, |s| {
+        self.hub.with_branch(self.bid, false, |s| {
             if self.upstream
                 && let Some(tx) = s.tx.as_ref().and_then(|w| w.upgrade())
                 && sender.as_ref().is_some_and(|ours| tx.same_channel(ours))
@@ -1019,18 +1009,18 @@ impl Drop for SessionEventStream {
     }
 }
 
-impl SessionEventStream {
+impl BranchEventStream {
     fn listen(
         hub: &Hub,
-        sid: SessionId,
+        bid: BranchId,
         initial_payload: String,
         upstream: bool,
         shared: Option<&App>,
     ) -> Self {
         let (sender, rx, initial_snapshot, initial_view, min_seq, relay) =
-            hub.subscribe_session(sid, upstream, shared);
+            hub.subscribe_branch(bid, upstream, shared);
         Self {
-            sid,
+            bid,
             hub: hub.clone(),
             sender: Some(sender),
             rx,
@@ -1045,20 +1035,20 @@ impl SessionEventStream {
         }
     }
 
-    pub async fn open(app: &App, sid: SessionId, upstream: bool) -> Result<Option<Self>> {
+    pub async fn open(app: &App, bid: BranchId, upstream: bool) -> Result<Option<Self>> {
         let shared = (!upstream && app.exec.presence().known_peer_count() > 0).then(|| app.clone());
         app.db
             .call(move |s| {
-                let info = match session(&s.conn, sid) {
+                let info = match branch(&s.conn, bid) {
                     Ok(info) => info,
                     Err(e) if e.0 == axum::http::StatusCode::NOT_FOUND => return Ok(None),
                     Err(e) => return Err(e),
                 };
-                let payload = serde_json::to_string(&s.session_view(info))
+                let payload = serde_json::to_string(&s.branch_view(info))
                     .map_err(|e| Error::internal(e.to_string()))?;
                 Ok(Some(Self::listen(
                     &s.streams,
-                    sid,
+                    bid,
                     payload,
                     upstream,
                     shared.as_ref(),
@@ -1068,8 +1058,8 @@ impl SessionEventStream {
     }
 
     fn enable_relay(&mut self, app: &App) {
-        self.hub.with_session(self.sid, true, |s| {
-            self.relay = Some(s.join_relay(app, self.sid));
+        self.hub.with_branch(self.bid, true, |s| {
+            self.relay = Some(s.join_relay(app, self.bid));
             self.min_remote_seq = s.next_seq;
             if s.relay.as_ref().is_some_and(|r| r.peer.is_some()) {
                 self.initial_snapshot = s.current_draft(true).snapshot();
@@ -1095,7 +1085,7 @@ impl SessionEventStream {
         self.initial_snapshot.take()
     }
 
-    pub async fn next(&mut self, app: &App) -> NextSessionNotice {
+    pub async fn next(&mut self, app: &App) -> NextBranchNotice {
         self.next_inner(&app.stopping, None).await
     }
 
@@ -1103,7 +1093,7 @@ impl SessionEventStream {
         &mut self,
         stopping: &CancellationToken,
         cluster_rx: &mut tokio::sync::watch::Receiver<bool>,
-    ) -> NextSessionNotice {
+    ) -> NextBranchNotice {
         self.next_inner(stopping, Some(cluster_rx)).await
     }
 
@@ -1113,7 +1103,7 @@ impl SessionEventStream {
         &mut self,
         stopping: &CancellationToken,
         mut cluster_rx: Option<&mut tokio::sync::watch::Receiver<bool>>,
-    ) -> NextSessionNotice {
+    ) -> NextBranchNotice {
         loop {
             if let Some(ev) = self.queued.pop_front() {
                 return ev;
@@ -1125,13 +1115,13 @@ impl SessionEventStream {
             let received = match cluster_rx.as_deref_mut() {
                 Some(rx_cluster) => tokio::select! {
                     biased;
-                    _ = stopping.cancelled() => return NextSessionNotice::Closed,
+                    _ = stopping.cancelled() => return NextBranchNotice::Closed,
                     res = rx_cluster.changed() => Incoming::ClusterChanged(res),
                     msg = self.rx.recv() => Incoming::Msg(msg),
                 },
                 None => tokio::select! {
                     biased;
-                    _ = stopping.cancelled() => return NextSessionNotice::Closed,
+                    _ = stopping.cancelled() => return NextBranchNotice::Closed,
                     msg = self.rx.recv() => Incoming::Msg(msg),
                 },
             };
@@ -1141,31 +1131,31 @@ impl SessionEventStream {
                         && res.is_ok()
                         && *rx_cluster.borrow_and_update()
                     {
-                        return NextSessionNotice::ClusterActive;
+                        return NextBranchNotice::ClusterActive;
                     }
                 }
                 Incoming::Msg(Ok(notice)) => {
                     if !self.accepts(&notice) {
                         continue;
                     }
-                    return NextSessionNotice::Event(notice);
+                    return NextBranchNotice::Event(notice);
                 }
                 Incoming::Msg(Err(RecvError::Lagged(_))) => {
                     self.hub.record_lagged();
                     let (view, recovery, draft_seq) =
-                        self.hub.lag_recovery(self.sid, self.relay.is_some());
+                        self.hub.lag_recovery(self.bid, self.relay.is_some());
                     self.min_seq = self.min_seq.max(draft_seq);
                     self.queued.clear();
                     if let Some(notice) = recovery {
-                        self.queued.push_back(NextSessionNotice::Event(notice));
+                        self.queued.push_back(NextBranchNotice::Event(notice));
                     }
                     // Advance rx past pre-recovery messages already covered by resync + recovery
                     // so the ring buffer regains full headroom before returning resync.
-                    for _ in 0..SESSION_CHANNEL_CAPACITY {
+                    for _ in 0..BRANCH_CHANNEL_CAPACITY {
                         match self.rx.try_recv() {
                             Ok(n) if !self.accepts(&n) => continue,
                             Ok(n) => {
-                                self.queued.push_back(NextSessionNotice::Event(n));
+                                self.queued.push_back(NextBranchNotice::Event(n));
                                 break;
                             }
                             Err(
@@ -1177,11 +1167,11 @@ impl SessionEventStream {
                             }
                         }
                     }
-                    return NextSessionNotice::Event(
+                    return NextBranchNotice::Event(
                         Notice::json(0, "resync", None, &json!({"view": view})).unwrap(),
                     );
                 }
-                Incoming::Msg(Err(RecvError::Closed)) => return NextSessionNotice::Closed,
+                Incoming::Msg(Err(RecvError::Closed)) => return NextBranchNotice::Closed,
             }
         }
     }
@@ -1218,108 +1208,106 @@ impl SeenSavedItems {
     }
 }
 
-pub async fn subscribe(State(app): State<App>, Path(sid): Path<SessionId>) -> Result<Response> {
+pub async fn subscribe(State(app): State<App>, Path(bid): Path<BranchId>) -> Result<Response> {
     let multi_node = app.exec.presence().known_peer_count() > 0;
     // Keep interest registered across the initial pull and installation of the live snapshot.
     let initial_subscription = if multi_node {
         let subscription = app
             .db
             .call(move |s| {
-                Ok(SessionEventStream::listen(
+                Ok(BranchEventStream::listen(
                     &s.streams,
-                    sid,
+                    bid,
                     String::new(),
                     false,
                     None,
                 ))
             })
             .await?;
-        app.cluster.sync_session_on_demand(sid).await?;
+        app.cluster.sync_graph_on_demand().await?;
         Some(subscription)
     } else {
         None
     };
-    let local = SessionEventStream::open(&app, sid, false)
+    let local = BranchEventStream::open(&app, bid, false)
         .await?
         .ok_or_else(|| Error::from(rusqlite::Error::QueryReturnedNoRows))?;
     drop(initial_subscription);
     let initial_view = local.initial_view().to_owned();
     let cluster_rx = app.exec.presence().subscribe_cluster_active();
-    enum SessionSsePhase {
+    enum BranchSsePhase {
         SendReady,
         Solo(tokio::sync::watch::Receiver<bool>),
         ActivateCluster,
         Cluster(SeenSavedItems),
         Done,
     }
-    struct SessionSseState {
-        phase: SessionSsePhase,
+    struct BranchSseState {
+        phase: BranchSsePhase,
         app: App,
-        sid: SessionId,
         multi_node: bool,
-        local: SessionEventStream,
+        local: BranchEventStream,
         cluster_rx: Option<tokio::sync::watch::Receiver<bool>>,
     }
     let stream = futures_util::stream::unfold(
-        SessionSseState {
-            phase: SessionSsePhase::SendReady,
+        BranchSseState {
+            phase: BranchSsePhase::SendReady,
             app,
-            sid,
             multi_node,
             local,
             cluster_rx: Some(cluster_rx),
         },
         |mut st| async move {
             loop {
-                match std::mem::replace(&mut st.phase, SessionSsePhase::Done) {
-                    SessionSsePhase::SendReady => {
+                match std::mem::replace(&mut st.phase, BranchSsePhase::Done) {
+                    BranchSsePhase::SendReady => {
                         let frame = text_frame("ready", st.local.initial_payload());
                         let mut crx = st.cluster_rx.take().unwrap();
                         if st.local.relay.is_none()
                             && !st.multi_node
                             && !*crx.borrow_and_update()
                         {
-                            st.phase = SessionSsePhase::Solo(crx);
+                            st.phase = BranchSsePhase::Solo(crx);
                         } else {
                             drop(crx);
-                            st.phase = SessionSsePhase::ActivateCluster;
+                            st.phase = BranchSsePhase::ActivateCluster;
                         }
                         return Some((frame, st));
                     }
-                    SessionSsePhase::Solo(mut crx) => {
+                    BranchSsePhase::Solo(mut crx) => {
                         if let Some(snap) = st.local.take_initial_snapshot() {
-                            st.phase = SessionSsePhase::Solo(crx);
+                            st.phase = BranchSsePhase::Solo(crx);
                             return Some((snap.frame, st));
                         }
                         match st.local.next_or_cluster(&st.app.stopping, &mut crx).await {
-                            NextSessionNotice::Event(notice) => {
-                                st.phase = SessionSsePhase::Solo(crx);
+                            NextBranchNotice::Event(notice) => {
+                                st.phase = BranchSsePhase::Solo(crx);
                                 return Some((notice.frame, st));
                             }
-                            NextSessionNotice::Closed => return None,
-                            NextSessionNotice::ClusterActive => {
+                            NextBranchNotice::Closed => return None,
+                            NextBranchNotice::ClusterActive => {
                                 drop(crx);
-                                st.phase = SessionSsePhase::ActivateCluster;
+                                st.phase = BranchSsePhase::ActivateCluster;
                             }
                         }
                     }
-                    SessionSsePhase::ActivateCluster => {
+                    BranchSsePhase::ActivateCluster => {
                         if !st.multi_node {
-                            let _ = st.app.cluster.sync_session_on_demand(st.sid).await;
+                            let _ = st.app.cluster.sync_graph_on_demand().await;
                         }
                         if st.local.relay.is_none() {
                             st.local.enable_relay(&st.app);
                         }
                         let snap = st.local.take_initial_snapshot();
-                        st.phase = SessionSsePhase::Cluster(SeenSavedItems::new());
+                        st.phase = BranchSsePhase::Cluster(SeenSavedItems::new());
                         if let Some(snap) = snap {
                             return Some((snap.frame, st));
                         }
                     }
-                    SessionSsePhase::Cluster(mut seen) => {
-                        while let NextSessionNotice::Event(notice) = st.local.next(&st.app).await {
+                    BranchSsePhase::Cluster(mut seen) => {
+                        while let NextBranchNotice::Event(notice) = st.local.next(&st.app).await {
                             if seen.accept(&notice) {
-                                st.phase = SessionSsePhase::Cluster(seen);
+                                st.phase = BranchSsePhase::Cluster(seen);
                                 return Some((notice.frame, st));
                             } else if notice.remote {
                                 st.app.streams.record_relayed_dedup();
@@ -1327,7 +1315,7 @@ pub async fn subscribe(State(app): State<App>, Path(sid): Path<SessionId>) -> Re
                         }
                         return None;
                     }
-                    SessionSsePhase::Done => return None,
+                    BranchSsePhase::Done => return None,
                 }
             }
         },

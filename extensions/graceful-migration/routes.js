@@ -31,13 +31,13 @@ async function handle(req) {
 
   if (req.method === "POST" && req.path === "/start") {
     const body = req.body || {};
-    if (!body.session_id || !body.target_node) {
-      return { status: 400, body: { error: "session_id and target_node are required" } };
+    if (!body.branch_id || !body.target_node) {
+      return { status: 400, body: { error: "branch_id and target_node are required" } };
     }
     const migrationId = `mig_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const reason = body.reason || "User requested graceful node handoff from WebUI.";
-    await ext.session.emitEvent({
-      session_id: body.session_id,
+    await ext.branch.emitEvent({
+      branch_id: body.branch_id,
       source: "graceful-migration",
       event_type: "prepare",
       group_key: migrationId,

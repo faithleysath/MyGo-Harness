@@ -21,7 +21,7 @@ const EXIT_SIGINT: u8 = 130;
 const EXIT_SIGTERM: u8 = 143;
 
 pub struct Options {
-    session: Option<String>,
+    branch: Option<String>,
     model: Option<String>,
     reasoning: Option<String>,
     cache_ttl: Option<String>,
@@ -36,14 +36,14 @@ pub struct Options {
 fn help() {
     let s = Style::stdout();
     s.usage("mygo exec [OPTIONS] [PROMPT...]");
-    println!("Run a prompt against a MyGo daemon (new session or attach to an existing one).");
+    println!("Run a prompt against a MyGo daemon (new branch or attach to an existing one).");
     println!("Reads the prompt from positional arguments, '-' or piped stdin.");
     s.section("Options:");
-    s.row("-s, --session <ID>", "Continue or attach to an existing session (ses_...)");
+    s.row("-b, --branch <ID>", "Continue or attach to an existing branch (brn_...)");
     s.row("-m, --model <ID_OR_KEY>", "Model ID (mdl_...) or unique model_key");
     s.row("--reasoning <EFFORT>", "Reasoning effort (e.g. none, low, medium, high)");
     s.row("--cache-ttl <5m|1h>", "Prompt cache TTL (Anthropic models)");
-    s.row("--title <TITLE>", "Session title");
+    s.row("--title <TITLE>", "Branch title");
     s.row("--node <TARGET>", "Target cluster node ID or name for this run");
     s.row("--timeout <SECS>", "Soft-pause and exit 124 after this many seconds");
     s.row("--json", "Emit line-flushed NDJSON events to stdout");
@@ -59,7 +59,7 @@ fn help() {
 pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
     let mut iter = args.peekable();
     let mut options = Options {
-        session: None,
+        branch: None,
         model: None,
         reasoning: None,
         cache_ttl: None,
@@ -114,12 +114,12 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                 help();
                 return Ok(Cli::Exit(ExitCode::SUCCESS));
             }
-            "-s" | "--session" if options.session.is_none() => {
+            "-b" | "--branch" if options.branch.is_none() => {
                 let v = take_val(flag, inline)?;
                 if v.trim().is_empty() {
-                    return Err("--session requires a non-empty session ID".into());
+                    return Err("--branch requires a non-empty branch ID".into());
                 }
-                options.session = Some(v);
+                options.branch = Some(v);
             }
             "-m" | "--model" if options.model.is_none() => {
                 let v = take_val(flag, inline)?;
@@ -384,12 +384,12 @@ impl Options {
                 return Ok(Some(trimmed));
             }
         }
-        if self.session.is_some() {
+        if self.branch.is_some() {
             return Ok(None);
         }
         Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "prompt required (pass arguments, pipe stdin, or attach with --session <ID>)",
+            "prompt required (pass arguments, pipe stdin, or attach with --branch <ID>)",
         ))
     }
 
@@ -512,8 +512,8 @@ impl ApiClient {
         res.bytes().await.map_err(|e| format!("read {method} {path}: {e}"))
     }
 
-    async fn soft_pause(&self, sid: &str) {
-        let path = format!("/sessions/{sid}/run?mode=soft");
+    async fn soft_pause(&self, bid: &str) {
+        let path = format!("/branches/{bid}/run?mode=soft");
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
             self.request(reqwest::Method::DELETE, &path).send(),
@@ -733,11 +733,11 @@ impl HumanPrinter {
     }
 }
 
-fn emit_result(json_out: bool, sid: &str, status: &str, err: Option<&str>, human: Option<&str>, dim: bool) {
+fn emit_result(json_out: bool, bid: &str, status: &str, err: Option<&str>, human: Option<&str>, dim: bool) {
     if json_out {
         let mut obj = Map::new();
         obj.insert("type".into(), json!("result"));
-        obj.insert("session_id".into(), json!(sid));
+        obj.insert("branch_id".into(), json!(bid));
         obj.insert("status".into(), json!(status));
         if let Some(e) = err {
             obj.insert("error".into(), json!(e));
@@ -760,7 +760,7 @@ async fn exec_async(
 ) -> Result<ExitCode, String> {
     let client = ApiClient::new(endpoint, None)?;
 
-    // 1. Create or attach/patch session
+    // 1. Create or attach/patch branch
     let mut fields = Map::new();
     if let Some(ref effort) = options.reasoning {
         fields.insert("reasoning_effort".into(), json!(effort));
@@ -768,7 +768,7 @@ async fn exec_async(
     if let Some(ref ttl) = options.cache_ttl {
         fields.insert("cache_ttl".into(), json!(ttl));
     }
-    let (session, created) = match &options.session {
+    let (branch, created) = match &options.branch {
         None => {
             let model_id = resolve_model_id(&client, options.model.as_deref()).await?;
             fields.insert("model_id".into(), json!(model_id));
@@ -780,51 +780,51 @@ async fn exec_async(
             if !title.is_empty() {
                 fields.insert("title".into(), json!(title));
             }
-            let s = client
-                .send_value(reqwest::Method::POST, "/sessions", Some(&Value::Object(fields)))
+            let b = client
+                .send_value(reqwest::Method::POST, "/branches", Some(&Value::Object(fields)))
                 .await
-                .map_err(|e| format!("create session: {e}"))?;
-            (s, true)
+                .map_err(|e| format!("create branch: {e}"))?;
+            (b, true)
         }
-        Some(sid) => {
+        Some(bid) => {
             if let Some(ref spec) = options.model {
                 fields.insert("model_id".into(), json!(resolve_model_id(&client, Some(spec)).await?));
             }
             if let Some(ref title) = options.title {
                 fields.insert("title".into(), json!(title));
             }
-            let path = format!("/sessions/{sid}");
-            let s = if fields.is_empty() {
+            let path = format!("/branches/{bid}");
+            let b = if fields.is_empty() {
                 client.get_value(&path).await
             } else {
                 client
                     .send_value(reqwest::Method::PATCH, &path, Some(&Value::Object(fields)))
                     .await
             }
-            .map_err(|e| format!("session {sid}: {e}"))?;
-            (s, false)
+            .map_err(|e| format!("branch {bid}: {e}"))?;
+            (b, false)
         }
     };
 
-    let sid = session["id"]
+    let bid = branch["id"]
         .as_str()
-        .ok_or_else(|| "missing session id in response".to_owned())?
+        .ok_or_else(|| "missing branch id in response".to_owned())?
         .to_owned();
-    let model_id = session["model_id"].as_str().unwrap_or("");
+    let model_id = branch["model_id"].as_str().unwrap_or("");
     if options.json {
         emit_json_line(&json!({
-            "type": "session",
-            "session_id": sid,
+            "type": "branch",
+            "branch_id": bid,
             "model_id": model_id,
             "created": created,
         }));
     } else {
-        eprintln!("{} session {sid} ({model_id})", Style::stderr().dim("[mygo]"));
+        eprintln!("{} branch {bid} ({model_id})", Style::stderr().dim("[mygo]"));
     }
 
     // 2. Enqueue prompt message (if provided)
     if let Some(text) = prompt {
-        let msg_path = format!("/sessions/{sid}/messages");
+        let msg_path = format!("/branches/{bid}/messages");
         let payload = json!({"content": [{"type": "text", "text": text}]});
         client
             .send_value(reqwest::Method::POST, &msg_path, Some(&payload))
@@ -833,7 +833,7 @@ async fn exec_async(
     }
 
     // 3. Subscribe to SSE BEFORE triggering PUT /run so fast completions are never missed
-    let events_path = format!("/sessions/{sid}/events");
+    let events_path = format!("/branches/{bid}/events");
     let sse_res = client
         .request(reqwest::Method::GET, &events_path)
         .header("Accept", "text/event-stream")
@@ -844,8 +844,8 @@ async fn exec_async(
         return Err(format!("subscribe events: {}", ApiClient::read_api_error(sse_res).await));
     }
 
-    // 4. Start (or resume) the session run
-    let run_path = format!("/sessions/{sid}/run");
+    // 4. Start (or resume) the branch run
+    let run_path = format!("/branches/{bid}/run");
     let run_body = match &options.node {
         Some(node) => json!({"node": node}),
         None => json!({}),
@@ -857,12 +857,12 @@ async fn exec_async(
 
     match started["status"].as_str() {
         Some("idle") => {
-            emit_result(options.json, &sid, "idle", None, None, false);
+            emit_result(options.json, &bid, "idle", None, None, false);
             return Ok(ExitCode::SUCCESS);
         }
         Some("paused") => {
             let err = started["last_error"].as_str().unwrap_or("");
-            emit_result(options.json, &sid, "paused", Some(err), Some(&format!("session paused: {err}")), false);
+            emit_result(options.json, &bid, "paused", Some(err), Some(&format!("branch paused: {err}")), false);
             return Ok(ExitCode::FAILURE);
         }
         _ => {}
@@ -914,13 +914,13 @@ async fn exec_async(
             Some(Ok(l)) => l,
             Some(Err(e)) => break RunOutcome::StreamError(format!("SSE read error: {e}")),
             None => {
-                // Stream closed cleanly; verify final session status once.
-                let path = format!("/sessions/{sid}");
+                // Stream closed cleanly; verify final branch status once.
+                let path = format!("/branches/{bid}");
                 match client.get_value(&path).await {
-                    Ok(s) => match s["status"].as_str().unwrap_or("") {
+                    Ok(b) => match b["status"].as_str().unwrap_or("") {
                         "idle" => break RunOutcome::Idle,
-                        "paused" => break RunOutcome::Paused(s["last_error"].as_str().unwrap_or("").to_owned()),
-                        st => break RunOutcome::StreamError(format!("event stream closed while session was {st}")),
+                        "paused" => break RunOutcome::Paused(b["last_error"].as_str().unwrap_or("").to_owned()),
+                        st => break RunOutcome::StreamError(format!("event stream closed while branch was {st}")),
                     },
                     Err(e) => break RunOutcome::StreamError(e),
                 }
@@ -940,7 +940,7 @@ async fn exec_async(
             if !options.json
                 && !matches!(
                     event_name,
-                    "session.status" | "item.delta" | "item.started" | "item.saved" | "attempt.retry"
+                    "branch.status" | "item.delta" | "item.started" | "item.saved" | "attempt.retry"
                 )
             {
                 cur_event.clear();
@@ -955,7 +955,7 @@ async fn exec_async(
                 printer.handle_event(event_name, &parsed);
             }
 
-            if event_name == "session.status" {
+            if event_name == "branch.status" {
                 match parsed["status"].as_str() {
                     Some("idle") => break RunOutcome::Idle,
                     Some("paused") => {
@@ -988,32 +988,32 @@ async fn exec_async(
 
     Ok(match outcome {
         RunOutcome::Idle => {
-            emit_result(options.json, &sid, "idle", None, None, false);
+            emit_result(options.json, &bid, "idle", None, None, false);
             ExitCode::SUCCESS
         }
         RunOutcome::Paused(reason) => {
             let human = if reason.is_empty() {
-                "session paused".to_owned()
+                "branch paused".to_owned()
             } else {
-                format!("session paused: {reason}")
+                format!("branch paused: {reason}")
             };
-            emit_result(options.json, &sid, "paused", Some(&reason), Some(&human), false);
+            emit_result(options.json, &bid, "paused", Some(&reason), Some(&human), false);
             ExitCode::FAILURE
         }
         RunOutcome::Timeout => {
-            client.soft_pause(&sid).await;
-            let human = format!("timed out; soft pause requested for {sid}");
-            emit_result(options.json, &sid, "timeout", Some("timed out; soft pause requested"), Some(&human), false);
+            client.soft_pause(&bid).await;
+            let human = format!("timed out; soft pause requested for {bid}");
+            emit_result(options.json, &bid, "timeout", Some("timed out; soft pause requested"), Some(&human), false);
             ExitCode::from(EXIT_TIMEOUT)
         }
         RunOutcome::Interrupted(code) => {
-            client.soft_pause(&sid).await;
-            let human = format!("interrupted; soft pause requested for {sid}");
-            emit_result(options.json, &sid, "interrupted", None, Some(&human), true);
+            client.soft_pause(&bid).await;
+            let human = format!("interrupted; soft pause requested for {bid}");
+            emit_result(options.json, &bid, "interrupted", None, Some(&human), true);
             ExitCode::from(code)
         }
         RunOutcome::StreamError(msg) => {
-            emit_result(options.json, &sid, "error", Some(&msg), Some(&msg), false);
+            emit_result(options.json, &bid, "error", Some(&msg), Some(&msg), false);
             ExitCode::FAILURE
         }
     })

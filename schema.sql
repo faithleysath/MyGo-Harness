@@ -96,31 +96,8 @@ CREATE TABLE mcp_oauth (
     rejected INTEGER NOT NULL DEFAULT 0 CHECK (rejected IN (0,1))
 );
 
-CREATE TABLE profiles (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    name_ts TEXT NOT NULL DEFAULT '',
-    description TEXT NOT NULL DEFAULT '',
-    description_ts TEXT NOT NULL DEFAULT '',
-    model_id TEXT NOT NULL,
-    reasoning_effort TEXT,
-    cache_ttl TEXT CHECK (cache_ttl IS NULL OR cache_ttl IN ('5m','1h')),
-    selection_ts TEXT NOT NULL DEFAULT '',
-    system_blocks_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(system_blocks_json) = 'array'),
-    system_blocks_ts TEXT NOT NULL DEFAULT '',
-    content_blocks_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(content_blocks_json) = 'array'),
-    content_blocks_ts TEXT NOT NULL DEFAULT '',
-    extensions_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(extensions_json) = 'array'),
-    extensions_ts TEXT NOT NULL DEFAULT '',
-    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0,1)),
-    deleted_ts TEXT NOT NULL DEFAULT '',
-    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0),
-    CHECK (deleted = 1 OR name != '')
-);
-CREATE INDEX profiles_active ON profiles(id) WHERE deleted = 0;
-CREATE INDEX profiles_by_rev ON profiles(sync_rev, id);
-
-CREATE TABLE sessions (
+-- First-class execution branches (replaces sessions; multiple branches run concurrently over one global commit DAG)
+CREATE TABLE branches (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL DEFAULT '',
     title_ts TEXT NOT NULL DEFAULT '',
@@ -135,22 +112,22 @@ CREATE TABLE sessions (
     reasoning_effort TEXT,
     cache_ttl TEXT CHECK (cache_ttl IS NULL OR cache_ttl IN ('5m','1h')),
     selection_ts TEXT NOT NULL DEFAULT '',
-    profile_id TEXT,
     extensions_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(extensions_json) = 'array'),
     extensions_ts TEXT NOT NULL DEFAULT '',
-    active_head TEXT,
-    active_head_ts TEXT NOT NULL DEFAULT '',
+    head_commit_id TEXT,
+    head_ts TEXT NOT NULL DEFAULT '',
     deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0,1)),
     sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0),
     CHECK (deleted = 1 OR model_id != '')
 );
-CREATE INDEX sessions_active ON sessions(id) WHERE deleted = 0;
-CREATE INDEX sessions_by_rev ON sessions(sync_rev, id);
-CREATE INDEX sessions_local_active ON sessions(id) WHERE local_status IS NOT NULL;
+CREATE INDEX branches_active ON branches(id) WHERE deleted = 0;
+CREATE INDEX branches_by_rev ON branches(sync_rev, id);
+CREATE INDEX branches_local_active ON branches(id) WHERE local_status IS NOT NULL;
+CREATE INDEX branches_by_head ON branches(head_commit_id) WHERE head_commit_id IS NOT NULL AND deleted = 0;
 
 CREATE TABLE llm_calls (
     id TEXT PRIMARY KEY,
-    session_id TEXT,
+    branch_id TEXT,
     model_id TEXT NOT NULL,
     reasoning_effort TEXT,
     cache_ttl TEXT CHECK (cache_ttl IS NULL OR cache_ttl IN ('5m','1h')),
@@ -180,7 +157,7 @@ CREATE TABLE llm_calls (
     origin_node_id TEXT NOT NULL DEFAULT '',
     origin_seq INTEGER NOT NULL DEFAULT 1 CHECK (origin_seq > 0)
 );
-CREATE INDEX calls_by_session ON llm_calls(session_id, id);
+CREATE INDEX calls_by_branch ON llm_calls(branch_id, id);
 CREATE INDEX calls_by_model ON llm_calls(model_id, id);
 CREATE INDEX calls_by_origin ON llm_calls(origin_node_id, origin_seq, id);
 CREATE INDEX calls_by_started ON llm_calls(started_at, id);
@@ -210,16 +187,16 @@ CREATE TRIGGER attachments_delete_blob AFTER DELETE ON attachments BEGIN
 END;
 
 CREATE TABLE item_attachments (
-    session_id TEXT NOT NULL,
     item_id TEXT NOT NULL,
     attachment_id TEXT NOT NULL,
-    PRIMARY KEY (attachment_id, session_id, item_id)
+    PRIMARY KEY (attachment_id, item_id)
 ) WITHOUT ROWID;
-CREATE INDEX item_attachments_by_session_item ON item_attachments(session_id, item_id, attachment_id);
+CREATE INDEX item_attachments_by_item ON item_attachments(item_id, attachment_id);
 
+-- Global append-only ledger items (branch_id records originating/mailbox branch; committed items are shared globally across branches)
 CREATE TABLE items (
     id TEXT PRIMARY KEY,
-    session_id TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
     kind TEXT NOT NULL,
     payload TEXT NOT NULL CHECK (json_valid(payload)),
     target_id TEXT,
@@ -247,13 +224,13 @@ CREATE TABLE items (
            AND coalesce(json_type(payload,'$.notify'),'') IN ('true','false')
            AND json_type(payload,'$.content') IS 'array'))
 );
-CREATE INDEX items_by_session_id ON items(session_id, id);
-CREATE INDEX items_by_origin ON items(session_id, origin_node_id, origin_seq, id);
+CREATE INDEX items_by_branch_id ON items(branch_id, id);
+CREATE INDEX items_by_origin ON items(origin_node_id, origin_seq, id);
 CREATE INDEX items_by_target ON items(kind, target_id, id) WHERE target_id IS NOT NULL;
 CREATE INDEX items_by_llm_call ON items(llm_call_id) WHERE llm_call_id IS NOT NULL;
-CREATE INDEX items_by_kind ON items(session_id, kind, id);
-CREATE INDEX tools_by_call ON items(session_id, json_extract(payload,'$.call_id')) WHERE kind='function_call';
-CREATE INDEX items_by_idempotency ON items(session_id, idempotency_key, id) WHERE idempotency_key IS NOT NULL;
+CREATE INDEX items_by_kind ON items(branch_id, kind, id);
+CREATE INDEX tools_by_call ON items(branch_id, json_extract(payload,'$.call_id')) WHERE kind='function_call';
+CREATE INDEX items_by_idempotency ON items(branch_id, idempotency_key, id) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX codemode_receipts ON items(codemode_call_item_id)
     WHERE kind='function_call_output' AND codemode_call_item_id IS NOT NULL;
 CREATE INDEX codemode_event_sequence ON items(codemode_call_item_id, json_extract(payload,'$.sequence'))
@@ -265,14 +242,14 @@ CREATE INDEX codemode_messages ON items(id)
 CREATE INDEX codemode_warnings ON items(codemode_call_item_id, id)
     WHERE kind='codemode_event' AND json_extract(payload,'$.event')='lease_warning';
 
--- Native multi-parent Context Graph nodes (replaces legacy linear context_nodes)
-CREATE TABLE context_nodes (
+-- Global immutable Commit DAG (no branch_id ownership; enables arbitrary cross-branch hybridization & reusable blocks)
+CREATE TABLE commits (
     id TEXT PRIMARY KEY,
-    session_id TEXT NOT NULL,
     depth INTEGER NOT NULL CHECK (depth > 0),
-    kind TEXT NOT NULL DEFAULT 'message_item' CHECK (kind IN ('message_item','system_block','content_block','checkpoint','custom')),
+    kind TEXT NOT NULL DEFAULT 'message_item'
+        CHECK (kind IN ('message_item','system_block','content_block','event_source','revert','checkpoint','custom')),
     item_id TEXT,
-    turn_group_id TEXT,
+    turn_id TEXT,
     payload TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(payload)),
     send_to_llm INTEGER NOT NULL DEFAULT 1 CHECK (send_to_llm IN (0, 1)),
     payload_ts TEXT NOT NULL DEFAULT '',
@@ -282,15 +259,14 @@ CREATE TABLE context_nodes (
     origin_seq INTEGER NOT NULL CHECK (origin_seq > 0),
     CHECK ((kind = 'message_item' AND item_id IS NOT NULL) OR (kind != 'message_item' AND item_id IS NULL))
 );
-CREATE INDEX context_nodes_by_item ON context_nodes(session_id, item_id) WHERE item_id IS NOT NULL;
-CREATE INDEX context_nodes_by_kind ON context_nodes(session_id, kind, id);
-CREATE INDEX context_nodes_by_turn ON context_nodes(session_id, turn_group_id, id) WHERE turn_group_id IS NOT NULL;
-CREATE INDEX context_nodes_by_origin ON context_nodes(session_id, origin_node_id, origin_seq, id);
-CREATE INDEX context_nodes_by_mut ON context_nodes(session_id, mut_node_id, mut_seq, id) WHERE mut_seq > 0;
+CREATE INDEX commits_by_item ON commits(item_id) WHERE item_id IS NOT NULL;
+CREATE INDEX commits_by_kind ON commits(kind, id);
+CREATE INDEX commits_by_turn ON commits(turn_id, id) WHERE turn_id IS NOT NULL;
+CREATE INDEX commits_by_origin ON commits(origin_node_id, origin_seq, id);
+CREATE INDEX commits_by_mut ON commits(mut_node_id, mut_seq, id) WHERE mut_seq > 0;
 
--- Ordered multi-parent DAG edges (ord=0 is primary parent preserving Prompt Cache prefix)
-CREATE TABLE context_edges (
-    session_id TEXT NOT NULL,
+-- Global ordered multi-parent DAG edges (ord=0 is primary parent preserving Prompt Cache prefix)
+CREATE TABLE commit_edges (
     child_id TEXT NOT NULL,
     parent_id TEXT NOT NULL,
     ord INTEGER NOT NULL DEFAULT 0 CHECK (ord >= 0),
@@ -298,100 +274,88 @@ CREATE TABLE context_edges (
     hlc_ts TEXT NOT NULL DEFAULT '',
     origin_node_id TEXT NOT NULL,
     origin_seq INTEGER NOT NULL CHECK (origin_seq > 0),
-    PRIMARY KEY (session_id, child_id, parent_id)
+    PRIMARY KEY (child_id, parent_id)
 ) WITHOUT ROWID;
-CREATE INDEX context_edges_by_child ON context_edges(session_id, child_id, ord, parent_id) WHERE deleted = 0;
-CREATE INDEX context_edges_by_parent ON context_edges(session_id, parent_id) WHERE deleted = 0;
-CREATE INDEX context_edges_by_origin ON context_edges(session_id, origin_node_id, origin_seq, child_id, parent_id);
+CREATE INDEX commit_edges_by_child ON commit_edges(child_id, ord, parent_id) WHERE deleted = 0;
+CREATE INDEX commit_edges_by_parent ON commit_edges(parent_id) WHERE deleted = 0;
+CREATE INDEX commit_edges_by_origin ON commit_edges(origin_node_id, origin_seq, child_id, parent_id);
 
--- Canvas layout metadata decoupled from ledger history so dragging never invalidates Prompt Cache
-CREATE TABLE node_layout (
-    session_id TEXT NOT NULL,
-    node_id TEXT NOT NULL,
+-- Global canvas layout metadata decoupled from commit ledger so dragging never invalidates Prompt Cache
+CREATE TABLE commit_layout (
+    commit_id TEXT PRIMARY KEY,
     x REAL NOT NULL DEFAULT 0,
     y REAL NOT NULL DEFAULT 0,
     collapsed INTEGER NOT NULL DEFAULT 0 CHECK (collapsed IN (0, 1)),
     color TEXT NOT NULL DEFAULT '',
     hlc_ts TEXT NOT NULL DEFAULT '',
     origin_node_id TEXT NOT NULL,
-    origin_seq INTEGER NOT NULL CHECK (origin_seq > 0),
-    PRIMARY KEY (session_id, node_id)
+    origin_seq INTEGER NOT NULL CHECK (origin_seq > 0)
 ) WITHOUT ROWID;
-CREATE INDEX node_layout_by_origin ON node_layout(session_id, origin_node_id, origin_seq, node_id);
+CREATE INDEX commit_layout_by_origin ON commit_layout(origin_node_id, origin_seq, commit_id);
 
+-- Global monotonic set of settled turn endpoint commits
 CREATE TABLE turn_settled (
-    context_node_id TEXT NOT NULL,
-    session_id TEXT NOT NULL,
+    commit_id TEXT NOT NULL,
     origin_node_id TEXT NOT NULL,
     origin_seq INTEGER NOT NULL CHECK (origin_seq > 0),
-    PRIMARY KEY (context_node_id, origin_node_id)
+    PRIMARY KEY (commit_id, origin_node_id)
 ) WITHOUT ROWID;
-CREATE INDEX turn_settled_by_origin ON turn_settled(session_id, origin_node_id, origin_seq);
+CREATE INDEX turn_settled_by_origin ON turn_settled(origin_node_id, origin_seq);
 
 CREATE TABLE invalidated_warnings (
     item_id TEXT NOT NULL,
-    session_id TEXT NOT NULL,
     origin_node_id TEXT NOT NULL,
     origin_seq INTEGER NOT NULL CHECK (origin_seq > 0),
     PRIMARY KEY (item_id, origin_node_id)
 ) WITHOUT ROWID;
-CREATE INDEX invalidated_warnings_by_origin ON invalidated_warnings(session_id, origin_node_id, origin_seq);
+CREATE INDEX invalidated_warnings_by_origin ON invalidated_warnings(origin_node_id, origin_seq);
 
-CREATE TABLE pruned_context_nodes (
-    context_node_id TEXT NOT NULL,
-    session_id TEXT NOT NULL,
-    origin_node_id TEXT NOT NULL,
-    origin_seq INTEGER NOT NULL CHECK (origin_seq > 0),
-    PRIMARY KEY (context_node_id, origin_node_id)
-) WITHOUT ROWID;
-CREATE INDEX pruned_context_nodes_by_origin ON pruned_context_nodes(session_id, origin_node_id, origin_seq);
-CREATE INDEX pruned_context_nodes_by_session ON pruned_context_nodes(session_id, context_node_id);
-
--- Deterministic materialized linear projection for LLM replay
-CREATE TABLE active_context (
-    session_id TEXT NOT NULL,
+-- Per-branch deterministic materialized linear projection for LLM replay
+CREATE TABLE branch_context (
+    branch_id TEXT NOT NULL,
     position INTEGER NOT NULL CHECK (position > 0),
-    node_id TEXT NOT NULL,
+    commit_id TEXT NOT NULL,
     item_id TEXT,
     kind TEXT NOT NULL DEFAULT 'message_item' CHECK (kind IN ('message_item','content_block','checkpoint')),
-    PRIMARY KEY (session_id, position)
+    PRIMARY KEY (branch_id, position)
 ) WITHOUT ROWID;
-CREATE INDEX active_context_by_item ON active_context(session_id, item_id) WHERE item_id IS NOT NULL;
-CREATE INDEX active_context_by_node ON active_context(session_id, node_id);
+CREATE INDEX branch_context_by_item ON branch_context(branch_id, item_id) WHERE item_id IS NOT NULL;
+CREATE INDEX branch_context_by_commit ON branch_context(branch_id, commit_id);
 
--- Materialized static system blocks attached along the active branch (never hidden by checkpoints)
-CREATE TABLE active_system_blocks (
-    session_id TEXT NOT NULL,
+-- Per-branch materialized ordered system blocks (collected from anywhere on the branch; never masked by checkpoints)
+CREATE TABLE branch_system_blocks (
+    branch_id TEXT NOT NULL,
     position INTEGER NOT NULL CHECK (position > 0),
-    node_id TEXT NOT NULL,
-    PRIMARY KEY (session_id, position)
+    commit_id TEXT NOT NULL,
+    PRIMARY KEY (branch_id, position)
 ) WITHOUT ROWID;
 
+-- Per-branch materialized active event sources (enables O(1) multi-branch event routing; never masked by checkpoints)
+CREATE TABLE branch_event_sources (
+    branch_id TEXT NOT NULL,
+    position INTEGER NOT NULL CHECK (position > 0),
+    commit_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    PRIMARY KEY (branch_id, position)
+) WITHOUT ROWID;
+CREATE INDEX branch_event_sources_by_source ON branch_event_sources(source, branch_id);
+
+-- Per-branch mailbox tracking (uncommitted/withdrawn inputs & pending queue)
 CREATE TABLE unattached_items (
-    session_id TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
     item_id TEXT NOT NULL,
-    PRIMARY KEY (session_id, item_id)
+    PRIMARY KEY (branch_id, item_id)
 ) WITHOUT ROWID;
 
 CREATE TABLE pending_inputs (
-    session_id TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
     item_id TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('user_message','codemode_event','external_event')),
-    PRIMARY KEY (session_id, item_id)
+    PRIMARY KEY (branch_id, item_id)
 ) WITHOUT ROWID;
-CREATE INDEX pending_inputs_by_kind ON pending_inputs(session_id, kind, item_id);
+CREATE INDEX pending_inputs_by_kind ON pending_inputs(branch_id, kind, item_id);
 
-CREATE TABLE session_leaves (
-    session_id TEXT NOT NULL,
-    head_id TEXT NOT NULL,
-    depth INTEGER NOT NULL CHECK (depth > 0),
-    last_item_id TEXT,
-    origin_node_id TEXT NOT NULL,
-    PRIMARY KEY (session_id, head_id)
-) WITHOUT ROWID;
-CREATE INDEX session_leaves_by_depth ON session_leaves(session_id, depth DESC, head_id DESC);
-
--- Progressive QuickJS Extension Registry (local or cluster-synced)
+-- Progressive QuickJS Extension Registry (SQLite-backed, Enabled/Disabled only, no draft mode)
 CREATE TABLE extensions (
     id TEXT PRIMARY KEY,
     scope TEXT NOT NULL DEFAULT 'local' CHECK (scope IN ('local','cluster')),
@@ -416,20 +380,6 @@ CREATE TABLE extension_files (
     PRIMARY KEY (ext_id, path)
 ) WITHOUT ROWID;
 CREATE INDEX extension_files_by_rev ON extension_files(sync_rev, ext_id, path);
-
--- Local-only extension drafts (creator mode & user editing, never synced)
-CREATE TABLE extension_drafts (
-    draft_id TEXT PRIMARY KEY,
-    ext_id TEXT NOT NULL,
-    scope TEXT NOT NULL DEFAULT 'local' CHECK (scope IN ('local','cluster')),
-    base_builtin TEXT NOT NULL DEFAULT '',
-    manifest_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(manifest_json) = 'object'),
-    files_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(files_json) = 'object'),
-    status TEXT NOT NULL DEFAULT 'editing' CHECK (status IN ('editing','submitted')),
-    content_hash TEXT NOT NULL DEFAULT '',
-    validation_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(validation_json)),
-    updated_at INTEGER NOT NULL DEFAULT 0
-);
 
 -- Local-only per-node extension trust approvals (never synced across cluster)
 CREATE TABLE local_ext_trust (
@@ -579,12 +529,4 @@ CREATE TABLE peer_gov_cursors (
     last_remote_gov_rev INTEGER NOT NULL CHECK (last_remote_gov_rev >= 0)
 ) WITHOUT ROWID;
 
-CREATE TABLE sync_hot_sessions (
-    session_id TEXT PRIMARY KEY,
-    last_active_at INTEGER NOT NULL DEFAULT 0,
-    dirty INTEGER NOT NULL DEFAULT 0 CHECK (dirty IN (0, 1))
-) WITHOUT ROWID;
-CREATE INDEX sync_hot_by_active ON sync_hot_sessions(last_active_at, session_id);
-CREATE INDEX sync_hot_dirty ON sync_hot_sessions(session_id) WHERE dirty = 1;
-
-PRAGMA user_version = 5;
+PRAGMA user_version = 6;

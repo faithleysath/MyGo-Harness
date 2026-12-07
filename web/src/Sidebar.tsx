@@ -4,7 +4,7 @@ import { PROXIED_NODE_ID, formatAbsTime, nodeWebuiUrl } from "./api.ts";
 import { dateGroupLabelLoc, formatRelTimeLoc, statusText, useI18n } from "./i18n.ts";
 import { BrandMark, Icon } from "./Icons.tsx";
 import type { SettingsTabId } from "./Settings.tsx";
-import type { ClusterStatus, ProfileInfo, SessionInfo, SseStatus, ThemePref, UpdateCheck } from "./types.ts";
+import type { BranchInfo, ClusterStatus, SseStatus, ThemePref, UpdateCheck } from "./types.ts";
 import { InlineConfirm } from "./ui.tsx";
 
 export const SIDEBAR_DEFAULT_WIDTH = 256;
@@ -23,8 +23,7 @@ export interface SidebarExtMount {
 }
 
 export interface SidebarProps {
-  sessions: SessionInfo[];
-  profiles: ProfileInfo[];
+  branches: BranchInfo[];
   extMounts?: SidebarExtMount[];
   activeExtKey?: string | null;
   activeId: string | null;
@@ -41,8 +40,9 @@ export interface SidebarProps {
   searchInputRef: RefObject<HTMLInputElement | null>;
   onSelect: (id: string) => void;
   onSelectExt?: (mount: SidebarExtMount) => void;
-  onCreate: (profileId?: string) => void;
+  onCreate: () => void;
   onDelete: (id: string) => void;
+  onOpenGlobalSearch?: () => void;
   onCycleTheme: () => void;
   onOpenSettingsTab: (tab: SettingsTabId) => void;
   onToggleCollapse: () => void;
@@ -52,8 +52,7 @@ export interface SidebarProps {
 }
 
 export function Sidebar({
-  sessions,
-  profiles,
+  branches,
   extMounts,
   activeExtKey,
   activeId,
@@ -72,6 +71,7 @@ export function Sidebar({
   onSelectExt,
   onCreate,
   onDelete,
+  onOpenGlobalSearch,
   onCycleTheme,
   onOpenSettingsTab,
   onToggleCollapse,
@@ -84,29 +84,9 @@ export function Sidebar({
   const [query, setQuery] = useState("");
   const [resizing, setResizing] = useState(false);
   const [viewMenuOpen, setViewMenuOpen] = useState(false);
-  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const asideRef = useRef<HTMLElement>(null);
   const viewSwitcherRef = useRef<HTMLDivElement>(null);
-  const profileMenuRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
-
-  useEffect(() => {
-    if (!profileMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (profileMenuRef.current && !profileMenuRef.current.contains(e.target as Node)) {
-        setProfileMenuOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setProfileMenuOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [profileMenuOpen]);
 
   useEffect(() => {
     if (!viewMenuOpen) return;
@@ -154,15 +134,17 @@ export function Sidebar({
     };
   }, [resizing, onChangeWidth]);
 
-  const sorted = sessions.toSorted(
+  const sorted = branches.toSorted(
     (a, b) => (b.updated_at || 0) - (a.updated_at || 0) || (b.id > a.id ? 1 : b.id < a.id ? -1 : 0)
   );
 
+  const runningCount = branches.filter((b) => b.status === "running" || b.status === "pausing").length;
+
   const q = query.trim().toLowerCase();
   const filtered = q
-    ? sorted.filter((s) => {
-        const title = (s.title || t("Untitled session")).toLowerCase();
-        return title.includes(q) || s.id.toLowerCase().includes(q);
+    ? sorted.filter((b) => {
+        const title = (b.title || t("Untitled branch")).toLowerCase();
+        return title.includes(q) || b.id.toLowerCase().includes(q);
       })
     : sorted;
 
@@ -379,12 +361,12 @@ export function Sidebar({
                 )}
               </div>
             )}
-            <div class="new-session-wrap" ref={profileMenuRef}>
-              <div class={`new-session-row ${profiles.length > 0 ? "has-profiles" : ""}`}>
+            <div class="new-session-wrap">
+              <div class="new-session-row">
                 <button
                   type="button"
                   class="new-session-btn"
-                  title={`${t("New Session")} (Alt+N)`}
+                  title={`${t("New Branch")} (Alt+N)`}
                   onClick={() => {
                     onCreate();
                     onClose();
@@ -392,64 +374,45 @@ export function Sidebar({
                 >
                   <span class="row gap-1 truncate">
                     <Icon n="plus" s={14} />
-                    <span class="truncate">{t("New Session")}</span>
+                    <span class="truncate">{t("New Branch")}</span>
                   </span>
                 </button>
-                {profiles.length > 0 && (
-                  <button
-                    type="button"
-                    class="new-session-profile-btn"
-                    title={t("New session from profile")}
-                    aria-label={t("New session from profile")}
-                    aria-expanded={profileMenuOpen}
-                    onClick={() => setProfileMenuOpen((v) => !v)}
-                  >
-                    <Icon n="chevronDown" s={13} cls={`chev-flip ${profileMenuOpen ? "open" : ""}`} />
-                  </button>
-                )}
               </div>
-              {profileMenuOpen && profiles.length > 0 && (
-                <div class="profile-menu" role="menu">
-                  <button
-                    type="button"
-                    class="profile-menu-item"
-                    onClick={() => {
-                      setProfileMenuOpen(false);
-                      onCreate();
-                      onClose();
-                    }}
-                  >
-                    <span class="truncate">{t("Blank session")}</span>
-                  </button>
-                  {profiles.map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      class="profile-menu-item"
-                      title={p.description || p.name}
-                      onClick={() => {
-                        setProfileMenuOpen(false);
-                        onCreate(p.id);
-                        onClose();
-                      }}
-                    >
-                      <span class="truncate">{p.name}</span>
-                      {p.description && <span class="muted xs truncate">{p.description}</span>}
-                    </button>
-                  ))}
-                </div>
+              {onOpenGlobalSearch && (
+                <button
+                  type="button"
+                  class="side-search-trigger"
+                  title={`${t("Search branches & nodes…")} (⌘K)`}
+                  onClick={() => {
+                    onOpenGlobalSearch();
+                    onClose();
+                  }}
+                >
+                  <span class="row gap-1 truncate">
+                    <Icon n="search" s={13} />
+                    <span class="truncate">{t("Search branches & nodes…")}</span>
+                  </span>
+                  <kbd class="kbd-hint">⌘K</kbd>
+                </button>
               )}
             </div>
           </div>
 
           <div class="sessions-head">
-            <span class="sessions-label">{t("Sessions")}</span>
-            {sessions.length > 0 && (
+            <span class="sessions-label">
+              {t("Branches")}
+              {runningCount > 0 && (
+                <span class="pill pill-running xs" style="margin-left:6px">
+                  {runningCount} {t("running")}
+                </span>
+              )}
+            </span>
+            {branches.length > 0 && (
               <button
                 type="button"
                 class={`btn-icon btn-xs ${searchOpen || query ? "active-icon" : ""}`}
-                title={`${t("Search sessions")} (⌘K)`}
-                aria-label={t("Search sessions")}
+                title={`${t("Filter branches")} (⌘K)`}
+                aria-label={t("Filter branches")}
                 onClick={() => {
                   const next = !(searchOpen || Boolean(query));
                   onSetSearchOpen(next);
@@ -462,7 +425,7 @@ export function Sidebar({
             )}
           </div>
 
-          {(searchOpen || query) && sessions.length > 0 && (
+          {(searchOpen || query) && branches.length > 0 && (
             <div class="search-wrap">
               <div class="search-box">
                 <Icon n="search" s={13} />
@@ -470,7 +433,7 @@ export function Sidebar({
                   ref={searchInputRef}
                   type="text"
                   value={query}
-                  placeholder={t("Filter sessions… (⌘K)")}
+                  placeholder={t("Filter branches…")}
                   onInput={(e) => setQuery(e.currentTarget.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Escape") {
@@ -495,34 +458,34 @@ export function Sidebar({
           )}
 
           <div class="session-list no-scrollbar">
-            {sorted.length === 0 && <div class="empty-hint">{t("No sessions yet.")}</div>}
+            {sorted.length === 0 && <div class="empty-hint">{t("No branches yet.")}</div>}
             {sorted.length > 0 && filtered.length === 0 && (
-              <div class="empty-hint">{t("No matching sessions")}</div>
+              <div class="empty-hint">{t("No matching branches")}</div>
             )}
-            {filtered.map((s) => {
-              const active = s.id === activeId;
-              const busy = s.status === "running" || s.status === "pausing";
-              const occupied = busy || Boolean(s.runner_node_id);
-              const runnerName = s.runner_node_id
-                ? nodeNameById?.get(s.runner_node_id) || s.runner_node_id.slice(0, 8)
+            {filtered.map((b) => {
+              const active = b.id === activeId;
+              const busy = b.status === "running" || b.status === "pausing";
+              const occupied = busy || Boolean(b.runner_node_id);
+              const runnerName = b.runner_node_id
+                ? nodeNameById?.get(b.runner_node_id) || b.runner_node_id.slice(0, 8)
                 : "";
-              const isRemoteRunner = Boolean(runnerName && s.runner_node_id !== selfId);
+              const isRemoteRunner = Boolean(runnerName && b.runner_node_id !== selfId);
               const dotClass =
-                s.status === "paused" && s.last_error ? "dot-error" : `dot-${s.status}`;
-              const confirming = confirmId === s.id;
-              const group = dateGroupLabelLoc(s.updated_at || s.created_at, locale);
+                b.status === "paused" && b.last_error ? "dot-error" : `dot-${b.status}`;
+              const confirming = confirmId === b.id;
+              const group = dateGroupLabelLoc(b.updated_at || b.created_at, locale);
               const showGroup = showGroups && group !== lastGroup;
               lastGroup = group;
               const baseStatus = runnerName
-                ? `${statusText(s.status, locale)} @${runnerName}`
-                : statusText(s.status, locale);
-              const tip = s.last_error
-                ? `${baseStatus}: ${s.last_error}`
-                : `${baseStatus} (${s.id})`;
-              const displayTitle = s.title || t("Untitled session");
+                ? `${statusText(b.status, locale)} @${runnerName}`
+                : statusText(b.status, locale);
+              const tip = b.last_error
+                ? `${baseStatus}: ${b.last_error}`
+                : `${baseStatus} (${b.id})`;
+              const displayTitle = b.title || t("Untitled branch");
 
               return (
-                <div key={s.id}>
+                <div key={b.id}>
                   {showGroup && <div class="session-group-label">{group}</div>}
                   <div class={`session-item ${active ? "active" : ""}`}>
                     <button
@@ -532,12 +495,12 @@ export function Sidebar({
                       aria-current={active ? "page" : undefined}
                       onClick={() => {
                         setConfirmId(null);
-                        onSelect(s.id);
+                        onSelect(b.id);
                         onClose();
                       }}
                     >
                       <span class={`status-dot ${dotClass}`} aria-hidden="true" />
-                      <span class={`session-title ${!s.title ? "muted" : ""}`}>
+                      <span class={`session-title ${!b.title ? "muted" : ""}`}>
                         {displayTitle}
                       </span>
                       {isRemoteRunner ? (
@@ -545,8 +508,8 @@ export function Sidebar({
                           @{runnerName}
                         </span>
                       ) : (
-                        <span class="session-time" title={formatAbsTime(s.updated_at)}>
-                          {formatRelTimeLoc(s.updated_at, locale)}
+                        <span class="session-time" title={formatAbsTime(b.updated_at)}>
+                          {formatRelTimeLoc(b.updated_at, locale)}
                         </span>
                       )}
                     </button>
@@ -559,7 +522,7 @@ export function Sidebar({
                             cancelLabel={t("Cancel")}
                             onConfirm={() => {
                               setConfirmId(null);
-                              onDelete(s.id);
+                              onDelete(b.id);
                             }}
                             onCancel={() => setConfirmId(null)}
                           />
@@ -567,11 +530,11 @@ export function Sidebar({
                           <button
                             type="button"
                             class="session-del"
-                            title={t("Delete session")}
-                            aria-label={t("Delete session")}
+                            title={t("Delete branch")}
+                            aria-label={t("Delete branch")}
                             onClick={(e) => {
                               e.stopPropagation();
-                              setConfirmId(s.id);
+                              setConfirmId(b.id);
                             }}
                           >
                             <Icon n="trash" s={13} />

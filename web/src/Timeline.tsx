@@ -18,6 +18,7 @@ import { BrandMark, Icon } from "./Icons.tsx";
 import { Markdown } from "./markdown.tsx";
 import { CopyBtn, Lightbox } from "./ui.tsx";
 import type {
+  BranchInfo,
   ContentBlock,
   DraftItem,
   HistoryItem,
@@ -26,7 +27,6 @@ import type {
   MediaKind,
   ModelInfo,
   RetryNotice,
-  SessionInfo,
 } from "./types.ts";
 
 export function extractMessageText(blocks: string | ContentBlock[] | undefined): string {
@@ -848,7 +848,7 @@ function AssistantMetaFooter({
 }
 
 export interface TimelineProps {
-  session: SessionInfo | null;
+  branch: BranchInfo | null;
   items: HistoryItem[];
   hasMore: boolean;
   loadingMore: boolean;
@@ -868,7 +868,7 @@ export interface TimelineProps {
 }
 
 export function Timeline({
-  session,
+  branch,
   items,
   hasMore,
   loadingMore,
@@ -891,7 +891,7 @@ export function Timeline({
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const rafRef = useRef(0);
-  const prevSessionIdRef = useRef<string | null>(null);
+  const prevBranchIdRef = useRef<string | null>(null);
   const prevFirstIdRef = useRef<string | null>(null);
   const prevScrollHeightRef = useRef<number>(0);
   const [showJump, setShowJump] = useState(false);
@@ -941,11 +941,11 @@ export function Timeline({
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const sid = session?.id ?? null;
+    const bid = branch?.id ?? null;
     const firstId = items[0]?.id ?? null;
 
-    if (sid !== prevSessionIdRef.current) {
-      prevSessionIdRef.current = sid;
+    if (bid !== prevBranchIdRef.current) {
+      prevBranchIdRef.current = bid;
       prevFirstIdRef.current = firstId;
       prevScrollHeightRef.current = 0;
       stickRef.current = true;
@@ -969,7 +969,7 @@ export function Timeline({
     }
     prevFirstIdRef.current = firstId;
     updateActiveTurn();
-  }, [session?.id, items, retryNotice]);
+  }, [branch?.id, items, retryNotice]);
 
   // Pin scroll bottom during streaming deltas without triggering turn-rail layout reads.
   useLayoutEffect(() => {
@@ -1192,7 +1192,7 @@ export function Timeline({
     [prefixSegments, withdrawn, turnIdxByItemId, queuedIds, callsById, nodeNameById, multiNode, locale, t, onWithdraw, onForkFromItem]
   );
 
-  const isRunning = session?.status === "running" || session?.status === "pausing";
+  const isRunning = branch?.status === "running" || branch?.status === "pausing";
   const showWorking = isRunning && (!draft || draft.items.length === 0) && !retryNotice;
 
   const tailNodes: VNode[] = [];
@@ -1272,7 +1272,7 @@ export function Timeline({
           {items.length === 0 && !draft && !showWorking && (
             <div class="empty-chat">
               <BrandMark size={32} />
-              <h3>{session?.title || t("Untitled session")}</h3>
+              <h3>{branch?.title || t("Untitled branch")}</h3>
               <div class="empty-badges">
                 {activeModel ? (
                   <>
@@ -1323,7 +1323,7 @@ export function Timeline({
                 <i />
                 <i />
               </span>
-              <span>{session?.status === "pausing" ? t("Pausing after current step…") : t("Working…")}</span>
+              <span>{branch?.status === "pausing" ? t("Pausing after current step…") : t("Working…")}</span>
             </div>
           )}
 

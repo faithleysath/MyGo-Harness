@@ -4,28 +4,28 @@ use serde_json::{Value, json};
 use super::output::{Part, Parts};
 use crate::{
     Error, Result,
-    cluster::ledger::{next_origin_seq, on_item_inserted, session_scope, touch_session_body},
-    id::{ItemId, SessionId},
+    cluster::ledger::{GRAPH_SCOPE, next_origin_seq, on_item_inserted, touch_branch_body},
+    id::{BranchId, ItemId},
     media,
     store::DbTx,
 };
 
-pub fn tool_id(conn: &Connection, sid: SessionId, original: ItemId) -> Result<Option<ItemId>> {
+pub fn tool_id(conn: &Connection, bid: BranchId, original: ItemId) -> Result<Option<ItemId>> {
     Ok(conn
         .prepare_cached(
-            "SELECT id FROM items INDEXED BY items_by_target WHERE session_id=? AND kind='function_call_output' AND target_id=? ORDER BY id LIMIT 1",
+            "SELECT id FROM items INDEXED BY items_by_target WHERE branch_id=? AND kind='function_call_output' AND target_id=? ORDER BY id LIMIT 1",
         )?
-        .query_row((sid, original), |r| r.get(0))
+        .query_row((bid, original), |r| r.get(0))
         .optional()?)
 }
 
-pub fn completed_id(conn: &Connection, sid: SessionId, origin: ItemId) -> Result<Option<ItemId>> {
+pub fn completed_id(conn: &Connection, bid: BranchId, origin: ItemId) -> Result<Option<ItemId>> {
     Ok(conn
         .prepare_cached(
-            "SELECT id FROM items WHERE session_id=? AND kind='codemode_event'
+            "SELECT id FROM items WHERE branch_id=? AND kind='codemode_event'
          AND codemode_call_item_id=? AND json_extract(payload,'$.event')='completed'",
         )?
-        .query_row((sid, origin), |r| r.get(0))
+        .query_row((bid, origin), |r| r.get(0))
         .optional()?)
 }
 
@@ -33,14 +33,14 @@ pub fn completed_id(conn: &Connection, sid: SessionId, origin: ItemId) -> Result
 // the returned item ID only after that transaction commits.
 pub fn tool(
     tx: &mut DbTx<'_>,
-    sid: SessionId,
+    bid: BranchId,
     original: ItemId,
     call: &str,
     output: &Value,
     background: bool,
 ) -> Result<ItemId> {
     let delivery = if background { Delivery::Background } else { Delivery::Foreground };
-    write_tool(tx, sid, original, call, output, delivery)
+    write_tool(tx, bid, original, call, output, delivery)
 }
 
 enum Delivery {
@@ -50,22 +50,22 @@ enum Delivery {
 }
 
 pub(super) fn finish_pending(tx: &mut DbTx<'_>, call: &super::Call, output: &Value) -> Result<ItemId> {
-    write_tool(tx, call.sid, call.id, &call.call, output, Delivery::PendingForeground)
+    write_tool(tx, call.bid, call.id, &call.call, output, Delivery::PendingForeground)
 }
 
-fn write_tool(tx: &mut DbTx<'_>, sid: SessionId, original: ItemId, call: &str, output: &Value, delivery: Delivery) -> Result<ItemId> {
+fn write_tool(tx: &mut DbTx<'_>, bid: BranchId, original: ItemId, call: &str, output: &Value, delivery: Delivery) -> Result<ItemId> {
     let background = matches!(delivery, Delivery::Background);
     tx.savepoint("codemode_tool", |tx| {
         if matches!(delivery, Delivery::PendingForeground) {
             // Completion has checked tool_id. Preserve the tombstone's origin
             // sequence before the result, including for cluster replay.
-            invalidate_only(tx, sid, original)?;
-        } else if let Some(id) = tool_id(tx, sid, original)? {
+            invalidate_only(tx, bid, original)?;
+        } else if let Some(id) = tool_id(tx, bid, original)? {
             return Ok(id);
         }
         let id = ItemId::new()?;
         let final_output = if !background
-            && let Some(notice) = crate::store::loop_reminder_for_pending(tx, sid, original, output)?
+            && let Some(notice) = crate::store::loop_reminder_for_pending(tx, bid, original, output)?
         {
             std::borrow::Cow::Owned(crate::store::attach_harness_notice(output, notice))
         } else {
@@ -73,17 +73,17 @@ fn write_tool(tx: &mut DbTx<'_>, sid: SessionId, original: ItemId, call: &str, o
         };
         let payload =
             json!({"type":"function_call_output","call_id":call,"output":final_output.as_ref()});
-        let origin_seq = next_origin_seq(tx, &session_scope(sid), tx.node_id)?;
+        let origin_seq = next_origin_seq(tx, GRAPH_SCOPE, tx.node_id)?;
         let inserted: ItemId = tx
             .prepare_cached(
-                "INSERT INTO items(id,session_id,kind,payload,target_id,codemode_call_item_id,origin_node_id,origin_seq)
-                 SELECT ?6,session_id,'function_call_output',?4,id,?5,?7,?8 FROM items
-                 WHERE session_id=?1 AND id=?2 AND kind='function_call' AND json_extract(payload,'$.call_id')=?3
+                "INSERT INTO items(id,branch_id,kind,payload,target_id,codemode_call_item_id,origin_node_id,origin_seq)
+                 SELECT ?6,branch_id,'function_call_output',?4,id,?5,?7,?8 FROM items
+                 WHERE branch_id=?1 AND id=?2 AND kind='function_call' AND json_extract(payload,'$.call_id')=?3
                  RETURNING id",
             )?
             .query_row(
                 params![
-                    sid,
+                    bid,
                     original,
                     call,
                     payload,
@@ -96,22 +96,22 @@ fn write_tool(tx: &mut DbTx<'_>, sid: SessionId, original: ItemId, call: &str, o
             )?;
         on_item_inserted(
             tx,
-            sid,
+            bid,
             inserted,
             "function_call_output",
             &payload,
             Some(original),
         )?;
         if matches!(delivery, Delivery::Foreground) {
-            invalidate_only(tx, sid, original)?;
+            invalidate_only(tx, bid, original)?;
         }
-        touch_session_body(tx, sid)?;
-        tx.stage_session(sid);
+        touch_branch_body(tx, bid)?;
+        tx.stage_graph();
         Ok(inserted)
     })
 }
 
-fn invalidate_warning_ids(tx: &mut DbTx<'_>, items: &[(SessionId, ItemId)]) -> Result<usize> {
+fn invalidate_warning_ids(tx: &mut DbTx<'_>, items: &[(BranchId, ItemId)]) -> Result<usize> {
     if items.is_empty() {
         return Ok(0);
     }
@@ -119,53 +119,53 @@ fn invalidate_warning_ids(tx: &mut DbTx<'_>, items: &[(SessionId, ItemId)]) -> R
         "SELECT EXISTS(SELECT 1 FROM invalidated_warnings WHERE item_id=?1)",
     )?;
     let mut ins_stmt = tx.prepare_cached(
-        "INSERT INTO invalidated_warnings(item_id, session_id, origin_node_id, origin_seq)
-         VALUES(?1, ?2, ?3, ?4)
+        "INSERT INTO invalidated_warnings(item_id, origin_node_id, origin_seq)
+         VALUES(?1, ?2, ?3)
          ON CONFLICT(item_id, origin_node_id) DO NOTHING",
     )?;
     let mut del_stmt =
-        tx.prepare_cached("DELETE FROM pending_inputs WHERE session_id=?1 AND item_id=?2")?;
+        tx.prepare_cached("DELETE FROM pending_inputs WHERE branch_id=?1 AND item_id=?2")?;
     let mut inserted = 0usize;
     let mut touched = Vec::new();
-    for &(sid, item_id) in items {
+    for &(bid, item_id) in items {
         let already: bool = exists_stmt.query_row([item_id], |r| r.get(0))?;
-        del_stmt.execute(params![sid, item_id])?;
+        del_stmt.execute(params![bid, item_id])?;
         if !already {
-            let origin_seq = next_origin_seq(tx, &session_scope(sid), tx.node_id)?;
-            if ins_stmt.execute(params![item_id, sid, tx.node_id, origin_seq])? > 0 {
+            let origin_seq = next_origin_seq(tx, GRAPH_SCOPE, tx.node_id)?;
+            if ins_stmt.execute(params![item_id, tx.node_id, origin_seq])? > 0 {
                 inserted += 1;
-                if touched.last() != Some(&sid) {
-                    touched.push(sid);
+                if touched.last() != Some(&bid) {
+                    touched.push(bid);
                 }
             }
         }
     }
     drop((exists_stmt, ins_stmt, del_stmt));
-    for sid in touched {
-        touch_session_body(tx, sid)?;
-        tx.stage_session(sid);
+    for bid in touched {
+        touch_branch_body(tx, bid)?;
+        tx.stage_graph();
     }
     Ok(inserted)
 }
 
-fn invalidate_only(tx: &mut DbTx<'_>, sid: SessionId, origin: ItemId) -> Result<usize> {
+fn invalidate_only(tx: &mut DbTx<'_>, bid: BranchId, origin: ItemId) -> Result<usize> {
     let items = {
         let mut stmt = tx.prepare_cached(
             "SELECT i.id FROM pending_inputs p
              JOIN items i ON i.id=p.item_id
-             WHERE p.session_id=?1 AND p.kind='codemode_event'
+             WHERE p.branch_id=?1 AND p.kind='codemode_event'
                AND i.codemode_call_item_id=?2 AND json_extract(i.payload,'$.event')='lease_warning'
              ORDER BY p.item_id",
         )?;
-        stmt.query_map(params![sid, origin], |r| Ok((sid, r.get::<_, ItemId>(0)?)))?
+        stmt.query_map(params![bid, origin], |r| Ok((bid, r.get::<_, ItemId>(0)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     invalidate_warning_ids(tx, &items)
 }
 
-pub fn invalidate(tx: &mut DbTx<'_>, sid: SessionId, origin: ItemId) -> Result<()> {
+pub fn invalidate(tx: &mut DbTx<'_>, bid: BranchId, origin: ItemId) -> Result<()> {
     tx.savepoint("codemode_invalidate", |tx| {
-        invalidate_only(tx, sid, origin)?;
+        invalidate_only(tx, bid, origin)?;
         Ok(())
     })
 }
@@ -178,17 +178,17 @@ pub(super) enum Event<'a> {
 
 pub(super) fn message(
     tx: &mut DbTx<'_>,
-    sid: SessionId,
+    bid: BranchId,
     origin: ItemId,
     parts: Parts<'_>,
 ) -> Result<ItemId> {
-    let (content, modalities) = materialize_checked(tx, sid, parts)?;
-    event(tx, sid, origin, Event::Message(&modalities), &content, true)
+    let (content, modalities) = materialize_checked(tx, bid, parts)?;
+    event(tx, bid, origin, Event::Message(&modalities), &content, true)
 }
 
 pub(super) fn event(
     tx: &mut DbTx<'_>,
-    sid: SessionId,
+    bid: BranchId,
     origin: ItemId,
     event: Event<'_>,
     content: &Value,
@@ -204,9 +204,9 @@ pub(super) fn event(
     }
     tx.savepoint("codemode_event", |tx| {
         if matches!(event, Event::Completed) {
-            invalidate_only(tx, sid, origin)?;
+            invalidate_only(tx, bid, origin)?;
         }
-        if let Some(id) = completed_id(tx, sid, origin)? {
+        if let Some(id) = completed_id(tx, bid, origin)? {
             if kind != "completed" {
                 return Err(Error::conflict("codemode task already completed"));
             }
@@ -215,9 +215,9 @@ pub(super) fn event(
         let background: Option<bool> = tx
             .prepare_cached(
                 "SELECT codemode_call_item_id IS NOT NULL FROM items
-             WHERE session_id=? AND kind='function_call_output' AND target_id=?",
+             WHERE branch_id=? AND kind='function_call_output' AND target_id=?",
             )?
-            .query_row((sid, origin), |row| row.get(0))
+            .query_row((bid, origin), |row| row.get(0))
             .optional()?;
         if background == Some(false) || (kind == "completed" && background.is_none()) {
             return Err(Error::conflict(
@@ -236,32 +236,32 @@ pub(super) fn event(
             .query_row([origin], |r| r.get(0))?;
         let id = ItemId::new()?;
         let payload = json!({"event":kind,"task_id":origin.task_id(),"sequence":sequence,"notify":notify,"content":content});
-        let origin_seq = next_origin_seq(tx, &session_scope(sid), tx.node_id)?;
+        let origin_seq = next_origin_seq(tx, GRAPH_SCOPE, tx.node_id)?;
         let inserted: ItemId = tx
             .prepare_cached(
-                "INSERT INTO items(id,session_id,kind,payload,codemode_call_item_id,origin_node_id,origin_seq)
-                 SELECT ?4,session_id,'codemode_event',?3,id,?5,?6 FROM items
-                 WHERE session_id=?1 AND id=?2 AND kind='function_call' AND json_extract(payload,'$.name')='codemode'
+                "INSERT INTO items(id,branch_id,kind,payload,codemode_call_item_id,origin_node_id,origin_seq)
+                 SELECT ?4,branch_id,'codemode_event',?3,id,?5,?6 FROM items
+                 WHERE branch_id=?1 AND id=?2 AND kind='function_call' AND json_extract(payload,'$.name')='codemode'
                  RETURNING id",
             )?
             .query_row(
-                params![sid, origin, payload, id, tx.node_id, origin_seq],
+                params![bid, origin, payload, id, tx.node_id, origin_seq],
                 |r| r.get(0),
             )?;
-        on_item_inserted(tx, sid, inserted, "codemode_event", &payload, None)?;
-        touch_session_body(tx, sid)?;
-        tx.stage_session(sid);
+        on_item_inserted(tx, bid, inserted, "codemode_event", &payload, None)?;
+        touch_branch_body(tx, bid)?;
+        tx.stage_graph();
         Ok(inserted)
     })
 }
 
-pub fn starting_sibling(conn: &Connection, sid: SessionId, call: ItemId) -> Result<bool> {
+pub fn starting_sibling(conn: &Connection, bid: BranchId, call: ItemId) -> Result<bool> {
     Ok(conn.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM items c INDEXED BY items_by_llm_call WHERE c.session_id=?1 AND c.id!=?2
+        "SELECT EXISTS(SELECT 1 FROM items c INDEXED BY items_by_llm_call WHERE c.branch_id=?1 AND c.id!=?2
          AND c.llm_call_id=(SELECT llm_call_id FROM items WHERE id=?2)
          AND c.kind='function_call' AND json_extract(c.payload,'$.name')='codemode'
          AND NOT EXISTS(SELECT 1 FROM items r INDEXED BY items_by_target WHERE r.kind='function_call_output' AND r.target_id=c.id))",
-    )?.query_row((sid, call), |r| r.get(0))?)
+    )?.query_row((bid, call), |r| r.get(0))?)
 }
 
 pub fn completed_status_view(id: ItemId, summary: &Value, content: &[Value]) -> Value {
@@ -310,24 +310,24 @@ pub fn completed_status_view(id: ItemId, summary: &Value, content: &[Value]) -> 
     info
 }
 
-pub fn task_status(conn: &Connection, sid: SessionId, origin: ItemId, fold_queued: bool) -> Result<Value> {
+pub fn task_status(conn: &Connection, bid: BranchId, origin: ItemId, fold_queued: bool) -> Result<Value> {
     let id = origin.task_id();
     let row: Option<(Option<Value>, Option<Value>, bool)> = conn.prepare_cached(
         "WITH result AS (
            SELECT r.payload AS receipt, e.payload AS event,
                   (?3 AND e.id IS NOT NULL AND EXISTS(
-                      SELECT 1 FROM pending_inputs p WHERE p.session_id=c.session_id AND p.item_id=e.id
+                      SELECT 1 FROM pending_inputs p WHERE p.branch_id=c.branch_id AND p.item_id=e.id
                   )) AS queued
-           FROM items c JOIN sessions s ON s.id=c.session_id
+           FROM items c JOIN branches b ON b.id=c.branch_id
            LEFT JOIN items r ON r.kind='function_call_output' AND r.target_id=c.id AND r.codemode_call_item_id IS NULL
            LEFT JOIN items e ON e.kind='codemode_event' AND e.codemode_call_item_id=c.id AND json_extract(e.payload,'$.event')='completed'
-           WHERE c.session_id=?1 AND c.id=?2 AND s.deleted=0 AND c.kind='function_call' AND json_extract(c.payload,'$.name')='codemode'
+           WHERE c.branch_id=?1 AND c.id=?2 AND b.deleted=0 AND c.kind='function_call' AND json_extract(c.payload,'$.name')='codemode'
          ) SELECT receipt, CASE WHEN queued THEN json_array(json_extract(event,'$.content[0]'))
                                 ELSE json_extract(event,'$.content') END, coalesce(queued,0) FROM result",
-    )?.query_row((sid, origin, fold_queued), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+    )?.query_row((bid, origin, fold_queued), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
     let Some((receipt, content, queued)) = row else {
         return Ok(
-            json!({"id":id,"status":"not_found","error":"unknown codemode task in this session"}),
+            json!({"id":id,"status":"not_found","error":"unknown codemode task in this branch"}),
         );
     };
     let wire = match (receipt, content) {
@@ -360,11 +360,11 @@ pub fn task_status(conn: &Connection, sid: SessionId, origin: ItemId, fold_queue
     Ok(completed_status_view(origin, &summary, parts.get(1..).unwrap_or_default()))
 }
 
-pub fn pending_messages(conn: &Connection, sid: SessionId) -> Result<i64> {
+pub fn pending_messages(conn: &Connection, bid: BranchId) -> Result<i64> {
     Ok(conn
         .prepare_cached(
             "SELECT count(*) FROM pending_inputs p
-             WHERE p.session_id=?1 AND p.kind='codemode_event'
+             WHERE p.branch_id=?1 AND p.kind='codemode_event'
                AND EXISTS (
                    SELECT 1 FROM items i INDEXED BY codemode_messages
                    WHERE i.id=p.item_id
@@ -372,33 +372,33 @@ pub fn pending_messages(conn: &Connection, sid: SessionId) -> Result<i64> {
                      AND json_extract(i.payload,'$.event')='message'
                )",
         )?
-        .query_row([sid], |r| r.get(0))?)
+        .query_row([bid], |r| r.get(0))?)
 }
 
 // An archived model still has a declared input shape. Its queued output survives until
 // a user selects an available model; that selection checks the pending content again.
 fn modalities_and_protocol(
     conn: &Connection,
-    sid: SessionId,
+    bid: BranchId,
 ) -> Result<(Value, crate::model::Protocol)> {
     Ok(conn
         .prepare_cached(
             "SELECT m.input_modalities, p.protocol
-             FROM sessions s
-             JOIN llm_models m ON m.id=s.model_id
+             FROM branches b
+             JOIN llm_models m ON m.id=b.model_id
              JOIN llm_providers p ON p.id=m.provider_id
-             WHERE s.id=?",
+             WHERE b.id=?",
         )?
-        .query_row([sid], |r| Ok((r.get(0)?, r.get(1)?)))?)
+        .query_row([bid], |r| Ok((r.get(0)?, r.get(1)?)))?)
 }
 
-pub(super) fn materialize(tx: &mut DbTx<'_>, sid: SessionId, parts: Parts<'_>) -> Result<Value> {
-    Ok(materialize_checked(tx, sid, parts)?.0)
+pub(super) fn materialize(tx: &mut DbTx<'_>, bid: BranchId, parts: Parts<'_>) -> Result<Value> {
+    Ok(materialize_checked(tx, bid, parts)?.0)
 }
 
 fn materialize_checked(
     tx: &mut DbTx<'_>,
-    sid: SessionId,
+    bid: BranchId,
     parts_in: Parts<'_>,
 ) -> Result<(Value, Value)> {
     if tx.is_autocommit() {
@@ -434,7 +434,7 @@ fn materialize_checked(
             parts.push(block);
         }
         let content = Value::Array(parts);
-        let (modalities, protocol) = modalities_and_protocol(tx, sid)?;
+        let (modalities, protocol) = modalities_and_protocol(tx, bid)?;
         media::check_parts(tx, &content, protocol, &modalities)?;
         Ok((content, modalities))
     })
@@ -445,18 +445,18 @@ pub fn recover(tx: &mut DbTx<'_>) -> Result<()> {
     // Foreground tasks may have emitted lease warnings too. No lease survives a restart.
     let warning_candidates = {
         let mut stmt = tx.prepare(
-            "SELECT p.session_id, p.item_id
+            "SELECT p.branch_id, p.item_id
              FROM pending_inputs p
              JOIN items i ON i.id=p.item_id
-             JOIN sessions s ON s.id=p.session_id
-             WHERE s.deleted=0
+             JOIN branches b ON b.id=p.branch_id
+             WHERE b.deleted=0
                AND p.kind='codemode_event'
                AND json_extract(i.payload,'$.event')='lease_warning'
                AND coalesce(i.origin_node_id, ?1) = ?1
-             ORDER BY p.session_id, p.item_id",
+             ORDER BY p.branch_id, p.item_id",
         )?;
         stmt.query_map([&local_node_id], |r| {
-            Ok((r.get::<_, SessionId>(0)?, r.get::<_, ItemId>(1)?))
+            Ok((r.get::<_, BranchId>(0)?, r.get::<_, ItemId>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
@@ -469,10 +469,10 @@ pub fn recover(tx: &mut DbTx<'_>) -> Result<()> {
 
     let missing = {
         let mut receipts = tx.prepare(
-            "SELECT r.session_id, r.codemode_call_item_id
+            "SELECT r.branch_id, r.codemode_call_item_id
              FROM items r INDEXED BY codemode_receipts
-             JOIN sessions s ON s.id=r.session_id
-             WHERE s.deleted=0
+             JOIN branches b ON b.id=r.branch_id
+             WHERE b.deleted=0
                AND r.kind='function_call_output'
                AND r.codemode_call_item_id IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM items e WHERE e.kind='codemode_event'
@@ -483,36 +483,36 @@ pub fn recover(tx: &mut DbTx<'_>) -> Result<()> {
         )?;
         receipts
             .query_map([&local_node_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<(SessionId, ItemId)>>>()?
+            .collect::<rusqlite::Result<Vec<(BranchId, ItemId)>>>()?
     };
-    for (sid, origin) in missing {
+    for (bid, origin) in missing {
         tx.savepoint("recover_receipt", |tx| {
             let status = json!({"id":origin.task_id(),"status":"interrupted","error":"Daemon restarted; result unknown."});
             let content = json!([{"type":"text","text":status.to_string()}]);
-            event(tx, sid, origin, Event::Completed, &content, true)?;
+            event(tx, bid, origin, Event::Completed, &content, true)?;
             let now = crate::utc::now_ms();
-            tx.set_session_durable_status(sid, "paused", "daemon restarted", now)?;
+            tx.set_branch_durable_status(bid, "paused", "daemon restarted", now)?;
             Ok(())
         })?;
     }
 
     // A crash after committing an event can precede the idle worker's wake-up.
-    let pending_sids = {
+    let pending_bids = {
         let mut stmt = tx.prepare(
-            "SELECT id FROM sessions WHERE coalesce(local_status, status)='idle' AND deleted=0 AND EXISTS (
+            "SELECT id FROM branches WHERE coalesce(local_status, status)='idle' AND deleted=0 AND EXISTS (
                  SELECT 1 FROM pending_inputs p JOIN items i ON i.id=p.item_id
-                 WHERE p.session_id=sessions.id AND p.kind='codemode_event'
+                 WHERE p.branch_id=branches.id AND p.kind='codemode_event'
                    AND coalesce(i.origin_node_id, ?1) = ?1
              )",
         )?;
-        stmt.query_map([&local_node_id], |r| r.get::<_, SessionId>(0))?
+        stmt.query_map([&local_node_id], |r| r.get::<_, BranchId>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for sid in pending_sids {
+    for bid in pending_bids {
         tx.savepoint("recover_pending", |tx| {
             let now = crate::utc::now_ms();
-            tx.set_session_durable_status(
-                sid,
+            tx.set_branch_durable_status(
+                bid,
                 "paused",
                 "daemon restarted with pending codemode events",
                 now,

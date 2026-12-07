@@ -282,14 +282,14 @@ fn check_provider_models(conn: &Connection, id: ProviderId, protocol: Protocol) 
         ) {
             return Err(Error::conflict(format!("model {model_id}: {reason}")));
         }
-        let mut sessions = conn.prepare_cached(
-            "SELECT id FROM sessions WHERE model_id=? AND deleted=0 ORDER BY id",
+        let mut branches = conn.prepare_cached(
+            "SELECT id FROM branches WHERE model_id=? AND deleted=0 ORDER BY id",
         )?;
-        let mut srows = sessions.query([model_id])?;
-        while let Some(srow) = srows.next()? {
-            let sid: crate::id::SessionId = srow.get(0)?;
-            if crate::cluster::ledger::session_branch_complete(conn, sid)? {
-                media::check_session(conn, sid, protocol, &modalities)?;
+        let mut brows = branches.query([model_id])?;
+        while let Some(brow) = brows.next()? {
+            let bid: crate::id::BranchId = brow.get(0)?;
+            if crate::cluster::ledger::branch_complete(conn, bid)? {
+                media::check_branch(conn, bid, protocol, &modalities)?;
             }
         }
     }
@@ -613,18 +613,18 @@ impl Model {
         let protocol: Protocol = conn
             .prepare_cached("SELECT protocol FROM llm_providers WHERE id=?")?
             .query_row([self.provider_id], |r| r.get(0))?;
-        let mut sessions = conn.prepare_cached(
-            "SELECT id,reasoning_effort,cache_ttl FROM sessions WHERE model_id=? AND deleted=0 ORDER BY id",
+        let mut branches = conn.prepare_cached(
+            "SELECT id,reasoning_effort,cache_ttl FROM branches WHERE model_id=? AND deleted=0 ORDER BY id",
         )?;
-        let mut rows = sessions.query([id])?;
+        let mut rows = branches.query([id])?;
         while let Some(row) = rows.next()? {
-            let sid: crate::id::SessionId = row.get(0)?;
+            let bid: crate::id::BranchId = row.get(0)?;
             if fewer_efforts
                 && let Some(e) = row.get::<_, Option<String>>(1)?
                 && !self.reasoning_efforts.contains(&e)
             {
                 return Err(Error::conflict(format!(
-                    "reasoning_effort {e} is in use by session {sid}"
+                    "reasoning_effort {e} is in use by branch {bid}"
                 )));
             }
             if fewer_ttls
@@ -632,16 +632,16 @@ impl Model {
                 && !self.cache_ttls.contains(&t)
             {
                 return Err(Error::conflict(format!(
-                    "cache_ttl {t} is in use by session {sid}"
+                    "cache_ttl {t} is in use by branch {bid}"
                 )));
             }
             if fewer_modalities {
-                if !crate::cluster::ledger::session_branch_complete(conn, sid)? {
+                if !crate::cluster::ledger::branch_complete(conn, bid)? {
                     return Err(Error::conflict(format!(
-                        "session {sid} history is incomplete locally; sync before removing model input modalities"
+                        "branch {bid} commit history is incomplete locally; sync before removing model input modalities"
                     )));
                 }
-                media::check_session(conn, sid, protocol, &modalities)?;
+                media::check_branch(conn, bid, protocol, &modalities)?;
             }
         }
         Ok(())

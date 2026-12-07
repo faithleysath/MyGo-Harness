@@ -29,16 +29,12 @@ macro_rules! model_wire_sql {
     ($from:literal) => { concat!("SELECT llm_models.id,provider_id,model_key,identity_ts,context_window_tokens,context_window_ts,max_output_tokens,max_output_ts,input_modalities,input_modalities_ts,reasoning_efforts,reasoning_efforts_ts,cache_ttls,cache_ttls_ts,pricing,pricing_ts,archived_at,archived_ts,sync_rev", $from) };
 }
 
-macro_rules! profile_wire_sql {
-    ($from:literal) => { concat!("SELECT profiles.id,name,name_ts,description,description_ts,model_id,reasoning_effort,cache_ttl,selection_ts,system_blocks_json,system_blocks_ts,content_blocks_json,content_blocks_ts,extensions_json,extensions_ts,deleted,deleted_ts,sync_rev", $from) };
+macro_rules! branch_wire_sql {
+    ($from:literal) => { concat!("SELECT branches.id,title,title_ts,created_at,updated_at,status,last_error,status_ts,model_id,reasoning_effort,cache_ttl,selection_ts,extensions_json,extensions_ts,head_commit_id,head_ts,deleted,sync_rev", $from) };
 }
 
-macro_rules! session_wire_sql {
-    ($from:literal) => { concat!("SELECT sessions.id,title,title_ts,created_at,updated_at,status,last_error,status_ts,model_id,reasoning_effort,cache_ttl,selection_ts,profile_id,extensions_json,extensions_ts,active_head,active_head_ts,deleted,sync_rev", $from) };
-}
-
-macro_rules! context_node_wire_sql {
-    ($from:literal) => { concat!("SELECT context_nodes.id,session_id,depth,kind,item_id,turn_group_id,payload,send_to_llm,payload_ts,mut_node_id,mut_seq,origin_node_id,origin_seq", $from) };
+macro_rules! commit_wire_sql {
+    ($from:literal) => { concat!("SELECT commits.id,depth,kind,item_id,turn_id,payload,send_to_llm,payload_ts,mut_node_id,mut_seq,origin_node_id,origin_seq", $from) };
 }
 
 macro_rules! size_sql {
@@ -54,12 +50,12 @@ macro_rules! size_sql {
 
 mod catalog;
 mod context;
+mod graph;
 mod hlc;
-mod session;
 mod wire;
 
 pub use catalog::*;
 pub use context::*;
+pub use graph::*;
 pub use hlc::*;
-pub use session::*;
 pub use wire::*;

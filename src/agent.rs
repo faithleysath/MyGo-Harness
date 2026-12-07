@@ -1,8 +1,8 @@
-use crate::{Query, Json, 
+use crate::{Query, Json,
     App, Error, Result, calls,
-    id::{ItemId, SessionId},
+    id::{BranchId, ItemId},
     model::{self, Failure},
-    store::{self, Session, SessionStatus, Store, session},
+    store::{self, Branch, BranchStatus, Store, branch},
 };
 use axum::{
     body::Bytes,
@@ -36,45 +36,49 @@ struct StartRunBody {
     node: Option<String>,
 }
 
-/// 启动或恢复会话
+/// 启动或恢复分支执行
 ///
-/// 会话需要可用模型；没有待处理工作时返回当前会话。
+/// 分支需要可用模型；没有待处理工作时返回当前分支。
+pub async fn start_branch(app: &App, bid: BranchId, node: Option<String>) -> Result<Branch> {
+    if node.is_none() && app.exec.presence().known_peer_count() == 0 {
+        match app.start_local_checked(bid, true).await {
+            Err(err) if crate::cluster::exec::is_membership_changed_err(&err) => {}
+            other => return other,
+        }
+    }
+    app.exec.start_run(app, bid, node).await
+}
+
 pub async fn start(
     State(app): State<App>,
-    Path(sid): Path<SessionId>,
+    Path(bid): Path<BranchId>,
     body: Bytes,
-) -> Result<Json<Session>> {
+) -> Result<Json<Branch>> {
     let req: StartRunBody = if body.is_empty() {
         StartRunBody::default()
     } else {
         serde_json::from_slice(&body).map_err(|e| Error::bad(e.to_string()))?
     };
-    if req.node.is_none() && app.exec.presence().known_peer_count() == 0 {
-        match app.start_local_checked(sid, true).await {
-            Err(err) if crate::cluster::exec::is_membership_changed_err(&err) => {}
-            other => return other.map(Json),
-        }
-    }
-    app.exec.start_run(&app, sid, req.node).await.map(Json)
+    start_branch(&app, bid, req.node).await.map(Json)
 }
 
 impl App {
-    pub fn wake(&self, sid: SessionId, ticket: ItemId) {
+    pub fn wake(&self, bid: BranchId, ticket: ItemId) {
         let app = self.clone();
         self.workers.spawn(async move {
             loop {
-                let result = app.exec.start_wake_run(&app, sid, ticket).await;
+                let result = app.exec.start_wake_run(&app, bid, ticket).await;
                 let stopping = app.stopping.is_cancelled();
                 let again = app.db.call(move |s| {
-                    let Some(pending) = s.pending_wakes.get_mut(&sid).filter(|w| w.ticket == ticket) else { return Ok(false); };
-                    if std::mem::take(&mut pending.again) && !stopping && !s.closing && !s.active.contains_key(&sid)
-                        && s.presence.remote_owner(sid).is_none() && session(&s.conn, sid).is_ok_and(|current| current.status == SessionStatus::Idle) {
+                    let Some(pending) = s.pending_wakes.get_mut(&bid).filter(|w| w.ticket == ticket) else { return Ok(false); };
+                    if std::mem::take(&mut pending.again) && !stopping && !s.closing && !s.active.contains_key(&bid)
+                        && s.presence.remote_owner(bid).is_none() && branch(&s.conn, bid).is_ok_and(|current| current.status == BranchStatus::Idle) {
                         return Ok(true);
                     }
-                    s.pending_wakes.remove(&sid);
-                    s.refresh_local_presence(sid);
+                    s.pending_wakes.remove(&bid);
+                    s.refresh_local_presence(bid);
                     if let Err(e) = result && !stopping {
-                        tracing::error!(%sid, error=%e, "could not start session for a task event");
+                        tracing::error!(%bid, error=%e, "could not start branch for a pending event");
                         let can_sync_pause = !matches!(
                             e.0,
                             axum::http::StatusCode::SERVICE_UNAVAILABLE
@@ -82,25 +86,25 @@ impl App {
                                 | axum::http::StatusCode::CONFLICT
                         );
                         if !s.closing
-                            && session(&s.conn, sid)?.status == SessionStatus::Idle
-                            && store::has_pending(&s.conn, sid)?
+                            && branch(&s.conn, bid)?.status == BranchStatus::Idle
+                            && store::has_pending(&s.conn, bid)?
                         {
                             let msg = crate::calls::truncate_utf8(
                                 &e.to_string(),
                                 crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES,
                             );
                             if can_sync_pause {
-                                s.status(sid, "paused", &msg)?;
-                            } else if s.presence.remote_owner(sid).is_none() {
+                                s.status(bid, "paused", &msg)?;
+                            } else if s.presence.remote_owner(bid).is_none() {
                                 let now = crate::utc::now_ms();
-                                let _ = s.tx().set_session_local_status(sid, "paused", &msg, now);
+                                let _ = s.tx().set_branch_local_status(bid, "paused", &msg, now);
                                 s.refresh_local_presence_with(
-                                    sid,
-                                    SessionStatus::Paused,
+                                    bid,
+                                    BranchStatus::Paused,
                                     &msg,
                                     now,
                                 );
-                                s.notify_status(sid, "paused", &msg, now);
+                                s.notify_status(bid, "paused", &msg, now);
                             }
                         }
                     }
@@ -113,39 +117,39 @@ impl App {
 
     pub async fn start_local_checked(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         verify_standalone: bool,
-    ) -> Result<Session> {
-        self.start_worker_inner(sid, None, verify_standalone).await
+    ) -> Result<Branch> {
+        self.start_worker_inner(bid, None, verify_standalone).await
     }
 
     pub(crate) async fn start_wake_checked(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         ticket: ItemId,
         verify_standalone: bool,
-    ) -> Result<Session> {
-        self.start_worker_inner(sid, Some(ticket), verify_standalone)
+    ) -> Result<Branch> {
+        self.start_worker_inner(bid, Some(ticket), verify_standalone)
             .await
     }
 
     async fn start_worker_inner(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         ticket: Option<ItemId>,
         verify_standalone: bool,
-    ) -> Result<Session> {
+    ) -> Result<Branch> {
         let automatic = ticket.is_some();
-        if automatic && self.exec.presence().remote_owner(sid).is_some() {
+        if automatic && self.exec.presence().remote_owner(bid).is_some() {
             return self
                 .db
-                .call(move |s| Ok(s.session_view(session(&s.conn, sid)?)))
+                .call(move |s| Ok(s.branch_view(branch(&s.conn, bid)?)))
                 .await;
         }
         let worker = self.clone();
         self.db
             .start_write(
-                sid,
+                bid,
                 ticket,
                 move |conn, active| {
                     if verify_standalone {
@@ -156,131 +160,131 @@ impl App {
                         )?;
                         if has_peers {
                             return Err(Error::conflict(
-                                "cluster membership changed while starting session",
+                                "cluster membership changed while starting branch",
                             ));
                         }
                     }
-                    let current = session(conn, sid)?;
+                    let current = branch(conn, bid)?;
                     if automatic
                         && (active
-                            || current.status != SessionStatus::Idle
-                            || !store::has_pending(conn, sid)?)
+                            || current.status != BranchStatus::Idle
+                            || !store::has_pending(conn, bid)?)
                     {
                         return Ok((current, StartEffect::None));
                     }
                     let model_id = current.model_id;
                     let (modalities, _, _, protocol) =
                         crate::catalog::available_capabilities(conn, model_id)?;
-                    if current.status == SessionStatus::Pausing {
-                        return Err(Error::conflict("session is pausing"));
+                    if current.status == BranchStatus::Pausing {
+                        return Err(Error::conflict("branch is pausing"));
                     }
                     if active {
                         return Ok((current, StartEffect::None));
                     }
-                    if !crate::cluster::ledger::session_branch_complete(conn, sid)? {
+                    if !crate::cluster::ledger::branch_complete(conn, bid)? {
                         return Err(Error::conflict(
-                            "session history is incomplete locally; sync before running",
+                            "branch commit history is incomplete locally; sync before running",
                         ));
                     }
-                    let unfinished = store::needs_model(conn, sid)?;
+                    let unfinished = store::needs_model(conn, bid)?;
                     let now = crate::utc::now_ms();
-                    crate::cluster::ledger::touch_hot_session(conn, sid, now)?;
-                    if !unfinished && !store::has_pending(conn, sid)? {
-                        if current.status == SessionStatus::Paused {
-                            conn.set_session_durable_status(sid, "idle", "", now)?;
-                            return Ok((session(conn, sid)?, StartEffect::Idle(now)));
+                    if !unfinished && !store::has_pending(conn, bid)? {
+                        if current.status == BranchStatus::Paused {
+                            conn.set_branch_durable_status(bid, "idle", "", now)?;
+                            return Ok((branch(conn, bid)?, StartEffect::Idle(now)));
                         }
                         return Ok((current, StartEffect::None));
                     }
                     // Validate active context + pending items against the model's protocol BEFORE
-                    // moving pending messages into append-only active_context so unsupported MIME
-                    // types never poison the active branch.
-                    let end = store::max_context_position(conn, sid)?;
+                    // moving pending messages into append-only branch_context so unsupported MIME
+                    // types never poison the branch.
+                    let end = store::max_context_position(conn, bid)?;
                     crate::media::check_call_input(
                         conn,
-                        sid,
+                        bid,
                         model_id,
                         protocol,
                         &modalities,
                         end,
-                        current.active_head,
+                        current.head_commit_id,
                     )?;
                     let recovered = if unfinished {
-                        store::publish_tools(conn, sid, true, None, Some(current.active_head))?.0
+                        store::publish_tools(conn, bid, true, None, Some(current.head_commit_id))?.0
                     } else {
                         Vec::new()
                     };
-                    store::take_pending(conn, sid)?;
-                    conn.set_session_local_status(sid, "running", "", now)?;
-                    Ok((session(conn, sid)?, StartEffect::Worker(recovered, now)))
+                    store::take_pending(conn, bid)?;
+                    conn.set_branch_local_status(bid, "running", "", now)?;
+                    Ok((branch(conn, bid)?, StartEffect::Worker(recovered, now)))
                 },
                 move |s, (current, effect)| {
                     // This committed start observed all earlier notifications. A later
                     // event gets a fresh ticket, even while the cluster gate winds down.
                     if ticket.is_none()
                         || s.pending_wakes
-                            .get(&sid)
+                            .get(&bid)
                             .is_some_and(|w| Some(w.ticket) == ticket)
                     {
-                        s.pending_wakes.remove(&sid);
+                        s.pending_wakes.remove(&bid);
                     }
                     match effect {
                         StartEffect::None => {
                             s.refresh_local_presence_with(
-                                sid,
+                                bid,
                                 current.status.clone(),
                                 &current.last_error,
                                 current.updated_at,
                             );
                         }
                         StartEffect::Idle(updated_at) => {
-                            s.refresh_local_presence_with(sid, SessionStatus::Idle, "", updated_at);
-                            s.notify_status(sid, "idle", "", updated_at);
+                            s.refresh_local_presence_with(bid, BranchStatus::Idle, "", updated_at);
+                            s.notify_status(bid, "idle", "", updated_at);
                         }
                         StartEffect::Worker(recovered, updated_at) => {
                             let notices = recovered
                                 .into_iter()
-                                .try_for_each(|id| s.item_saved(sid, id));
-                            let run_gen = s.bump_run_gen(sid);
+                                .try_for_each(|id| s.item_saved(bid, id));
+                            let run_gen = s.bump_run_gen(bid);
                             let control = Control {
                                 soft: CancellationToken::new(),
                                 hard: CancellationToken::new(),
                                 run_gen,
                             };
-                            s.active.insert(sid, control.clone());
+                            s.active.insert(bid, control.clone());
                             s.refresh_local_presence_with(
-                                sid,
-                                SessionStatus::Running,
+                                bid,
+                                BranchStatus::Running,
                                 "",
                                 updated_at,
                             );
-                            s.notify_status(sid, "running", "", updated_at);
+                            s.notify_status(bid, "running", "", updated_at);
+                            s.publish_global("graph.changed", json!({"branch_id": bid}));
                             let tracker = worker.workers.clone();
                             // A committed start owns a worker even if the client left or a notice failed.
-                            tracker.spawn(worker.run(sid, control));
+                            tracker.spawn(worker.run(bid, control));
                             notices?;
                         }
                     }
-                    Ok(s.session_view(current))
+                    Ok(s.branch_view(current))
                 },
             )
             .await
     }
 }
 
-fn ensure_not_deleted(conn: &rusqlite::Connection, sid: SessionId) -> Result<()> {
+fn ensure_not_deleted(conn: &rusqlite::Connection, bid: BranchId) -> Result<()> {
     if conn
-        .prepare_cached("SELECT deleted FROM sessions WHERE id=?")?
-        .query_row([sid], |r| r.get::<_, bool>(0))?
+        .prepare_cached("SELECT deleted FROM branches WHERE id=?")?
+        .query_row([bid], |r| r.get::<_, bool>(0))?
     {
-        return Err(Error::conflict("session deleted"));
+        return Err(Error::conflict("branch deleted"));
     }
     Ok(())
 }
 
 fn persist_step_state(
     conn: &mut store::DbTx<'_>,
-    sid: SessionId,
+    bid: BranchId,
     state: &str,
     err_override: &str,
 ) -> Result<i64> {
@@ -289,7 +293,7 @@ fn persist_step_state(
         let status_ts = conn.tick_hlc()?;
         let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
         conn.prepare_cached(
-            "UPDATE sessions
+            "UPDATE branches
              SET status=?2,
                  last_error=CASE WHEN ?2='paused' THEN coalesce(nullif(?6,''), nullif(local_error,''), last_error) ELSE '' END,
                  local_status=NULL,
@@ -299,32 +303,33 @@ fn persist_step_state(
                  sync_rev=?5
              WHERE id=?1",
         )?
-        .execute((sid, state, now, status_ts, rev, err_override))?;
+        .execute((bid, state, now, status_ts, rev, err_override))?;
         conn.stage_catalog();
     } else {
-        conn.set_session_local_status(sid, "running", "", now)?;
+        conn.set_branch_local_status(bid, "running", "", now)?;
     }
     Ok(now)
 }
 
 fn finalize_run_state(
     s: &mut Store,
-    sid: SessionId,
+    bid: BranchId,
     run_gen: u64,
     state: &str,
     now: i64,
 ) -> Result<()> {
-    if s.active.get(&sid).is_some_and(|c| c.run_gen == run_gen) {
-        s.active.remove(&sid);
+    if s.active.get(&bid).is_some_and(|c| c.run_gen == run_gen) {
+        s.active.remove(&bid);
     }
     if state == "idle" {
-        s.refresh_local_presence_with(sid, SessionStatus::Idle, "", now);
-        s.notify_status(sid, "idle", "", now);
+        s.refresh_local_presence_with(bid, BranchStatus::Idle, "", now);
+        s.notify_status(bid, "idle", "", now);
     } else {
-        s.refresh_local_presence(sid);
-        let info = session(&s.conn, sid)?;
-        s.notify_status(sid, state, &info.last_error, now);
+        s.refresh_local_presence(bid);
+        let info = branch(&s.conn, bid)?;
+        s.notify_status(bid, state, &info.last_error, now);
     }
+    s.publish_global("graph.changed", json!({"branch_id": bid}));
     Ok(())
 }
 
@@ -346,12 +351,12 @@ async fn finish_fallback_report(
     }
 }
 
-fn pause_failed_run(s: &mut Store, sid: SessionId, control: &Control, problem: Error) -> Result<()> {
-    let Ok(current) = session(&s.conn, sid) else {
+fn pause_failed_run(s: &mut Store, bid: BranchId, control: &Control, problem: Error) -> Result<()> {
+    let Ok(current) = branch(&s.conn, bid) else {
         return Ok(());
     };
-    if current.status == SessionStatus::Paused {
-        s.notify_status(sid, "paused", &current.last_error, current.updated_at);
+    if current.status == BranchStatus::Paused {
+        s.notify_status(bid, "paused", &current.last_error, current.updated_at);
         return Ok(());
     }
     let reason = if control.soft.is_cancelled() {
@@ -359,7 +364,7 @@ fn pause_failed_run(s: &mut Store, sid: SessionId, control: &Control, problem: E
     } else {
         problem.1
     };
-    s.status(sid, "paused", &reason)
+    s.status(bid, "paused", &reason)
 }
 
 #[derive(Deserialize, Default)]
@@ -377,49 +382,49 @@ pub struct Pause {
 }
 pub async fn pause(
     State(app): State<App>,
-    Path(sid): Path<SessionId>,
+    Path(bid): Path<BranchId>,
     Query(q): Query<Pause>,
-) -> Result<Json<Session>> {
+) -> Result<Json<Branch>> {
     app.exec
-        .pause_run(&app, sid, matches!(q.mode, PauseMode::Hard))
+        .pause_run(&app, bid, matches!(q.mode, PauseMode::Hard))
         .await
         .map(Json)
 }
 
 impl App {
-    pub async fn pause_local(&self, sid: SessionId, hard: bool) -> Result<Session> {
+    pub async fn pause_local(&self, bid: BranchId, hard: bool) -> Result<Branch> {
         self.db
             .call(move |s| {
-                let current = session(&s.conn, sid)?;
-                if current.status != SessionStatus::Paused {
-                    request_pause(s, sid, hard, "paused by user")?;
+                let current = branch(&s.conn, bid)?;
+                if current.status != BranchStatus::Paused {
+                    request_pause(s, bid, hard, "paused by user")?;
                 } else if hard {
-                    crate::codemode::stop_session(s, sid);
-                    s.refresh_local_presence(sid);
+                    crate::codemode::stop_branch(s, bid);
+                    s.refresh_local_presence(bid);
                 }
-                Ok(s.session_view(session(&s.conn, sid)?))
+                Ok(s.branch_view(branch(&s.conn, bid)?))
             })
             .await
     }
 }
-fn request_pause(s: &mut Store, sid: SessionId, hard: bool, reason: &str) -> Result<()> {
-    s.pending_wakes.remove(&sid);
-    if let Some(control) = s.active.get(&sid).cloned() {
+fn request_pause(s: &mut Store, bid: BranchId, hard: bool, reason: &str) -> Result<()> {
+    s.pending_wakes.remove(&bid);
+    if let Some(control) = s.active.get(&bid).cloned() {
         if !control.soft.is_cancelled() {
-            s.status(sid, "pausing", reason)?;
+            s.status(bid, "pausing", reason)?;
             control.soft.cancel();
         }
         if hard {
             control.hard.cancel();
-            crate::codemode::stop_session(s, sid);
+            crate::codemode::stop_branch(s, bid);
         }
     } else {
-        s.status(sid, "paused", reason)?;
+        s.status(bid, "paused", reason)?;
         if hard {
-            crate::codemode::stop_session(s, sid);
+            crate::codemode::stop_branch(s, bid);
         }
     }
-    s.wake_waiters(sid);
+    s.wake_waiters(bid);
     Ok(())
 }
 
@@ -429,8 +434,8 @@ impl App {
             .call(|s| {
                 s.closing = true;
                 crate::codemode::shutdown_tasks(s, false)?;
-                for sid in s.active.keys().copied().collect::<Vec<_>>() {
-                    request_pause(s, sid, false, "daemon shutting down")?;
+                for bid in s.active.keys().copied().collect::<Vec<_>>() {
+                    request_pause(s, bid, false, "daemon shutting down")?;
                 }
                 Ok(())
             })
@@ -461,22 +466,22 @@ impl App {
         crate::mcp::close(&self.db).await
     }
 
-    fn spawn_handoff(&self, sid: SessionId, target_node: String) {
+    fn spawn_handoff(&self, bid: BranchId, target_node: String) {
         let app = self.clone();
         self.workers.spawn(async move {
             // Let the settling run frame drop its RunClaim and let PresenceSync propagate
-            // before asking the remote peer to acquire occupancy for this session.
+            // before asking the remote peer to acquire occupancy for this branch.
             let backoffs = [120u64, 250, 450, 800, 1200];
             for (idx, delay_ms) in backoffs.into_iter().enumerate() {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                match app.exec.start_run(&app, sid, Some(target_node.clone())).await {
+                match app.exec.start_run(&app, bid, Some(target_node.clone())).await {
                     Ok(_) => return,
                     Err(e)
                         if e.0 == axum::http::StatusCode::CONFLICT
                             && idx + 1 < backoffs.len() =>
                     {
                         tracing::debug!(
-                            %sid,
+                            %bid,
                             target = %target_node,
                             attempt = idx + 1,
                             error = %e,
@@ -485,7 +490,7 @@ impl App {
                         continue;
                     }
                     Err(e) => {
-                        tracing::warn!(%sid, target = %target_node, error = %e, "graceful migration remote handoff failed");
+                        tracing::warn!(%bid, target = %target_node, error = %e, "graceful migration remote handoff failed");
                         return;
                     }
                 }
@@ -493,28 +498,28 @@ impl App {
         });
     }
 
-    async fn run(self, sid: SessionId, control: Control) {
-        let outcome = self.run_loop(sid, &control).await;
+    async fn run(self, bid: BranchId, control: Control) {
+        let outcome = self.run_loop(bid, &control).await;
         if let Err(problem) = outcome {
             let settled = self
                 .db
                 .call(move |s| {
-                    if s.active.get(&sid).is_none_or(|run| run.run_gen != control.run_gen) {
+                    if s.active.get(&bid).is_none_or(|run| run.run_gen != control.run_gen) {
                         return Ok(());
                     }
-                    s.active.remove(&sid);
-                    let result = pause_failed_run(s, sid, &control, problem);
-                    s.refresh_local_presence(sid);
+                    s.active.remove(&bid);
+                    let result = pause_failed_run(s, bid, &control, problem);
+                    s.refresh_local_presence(bid);
                     result
                 })
                 .await;
             if let Err(err) = settled {
-                tracing::error!(%sid, error = %err, "cannot pause session");
+                tracing::error!(%bid, error = %err, "cannot pause branch");
             }
         }
     }
 
-    async fn run_loop(&self, sid: SessionId, control: &Control) -> Result<()> {
+    async fn run_loop(&self, bid: BranchId, control: &Control) -> Result<()> {
         let mut retries = 0;
         let mut overflow_retries = 0u32;
         let mut attempt = 0u64;
@@ -522,22 +527,22 @@ impl App {
         let mut retry_body: Option<model::CachedBody> = None;
         let run_gen = control.run_gen;
         loop {
-            // Phase 1: ingest pending inputs and verify the session still needs a model call.
+            // Phase 1: ingest pending inputs and verify the branch still needs a model call.
             let soft_pre = control.soft.clone();
             let pre_needed = self
                 .db
                 .write_for_run(
-                    sid,
+                    bid,
                     run_gen,
                     move |conn| {
                         if soft_pre.is_cancelled() {
                             return Err(Error::conflict("paused"));
                         }
-                        ensure_not_deleted(conn, sid)?;
-                        store::take_pending(conn, sid)?;
-                        if !store::needs_model(conn, sid)? {
+                        ensure_not_deleted(conn, bid)?;
+                        store::take_pending(conn, bid)?;
+                        if !store::needs_model(conn, bid)? {
                             let now = crate::utc::now_ms();
-                            conn.set_session_durable_status(sid, "idle", "", now)?;
+                            conn.set_branch_durable_status(bid, "idle", "", now)?;
                             return Ok(Err(now));
                         }
                         Ok(Ok(()))
@@ -545,7 +550,7 @@ impl App {
                     move |s, outcome| match outcome {
                         Ok(()) => Ok(true),
                         Err(now) => {
-                            finalize_run_state(s, sid, run_gen, "idle", now)?;
+                            finalize_run_state(s, bid, run_gen, "idle", now)?;
                             Ok(false)
                         }
                     },
@@ -556,8 +561,8 @@ impl App {
             }
 
             // Phase 2: L2 `before_step` lifecycle hooks (fail-open, outside DB write lock).
-            if let Err(e) = self.extensions.run_before_step(self, sid).await {
-                tracing::warn!(%sid, error = %e, "before_step extension hooks failed");
+            if let Err(e) = self.extensions.run_before_step(self, bid).await {
+                tracing::warn!(%bid, error = %e, "before_step extension hooks failed");
             }
 
             // Phase 3: ingest any events emitted by `before_step` and begin the LLM call.
@@ -569,28 +574,28 @@ impl App {
             let input = self
                 .db
                 .write_for_run(
-                    sid,
+                    bid,
                     run_gen,
                     move |conn| {
                         if soft.is_cancelled() {
                             return Err(Error::conflict("paused"));
                         }
-                        ensure_not_deleted(conn, sid)?;
-                        store::take_pending(conn, sid)?;
+                        ensure_not_deleted(conn, bid)?;
+                        store::take_pending(conn, bid)?;
                         // A queued message can be withdrawn before this worker takes it.
-                        if !store::needs_model(conn, sid)? {
+                        if !store::needs_model(conn, bid)? {
                             let now = crate::utc::now_ms();
-                            conn.set_session_durable_status(sid, "idle", "", now)?;
+                            conn.set_branch_durable_status(bid, "idle", "", now)?;
                             return Ok(BeginOutcome::Idle(now));
                         }
-                        let end = store::max_context_position(conn, sid)?;
-                        let input = calls::begin(conn, sid, end)?;
+                        let end = store::max_context_position(conn, bid)?;
+                        let input = calls::begin(conn, bid, end)?;
                         Ok(BeginOutcome::Input(input))
                     },
                     move |s, outcome| match outcome {
                         BeginOutcome::Input(input) => Ok(Some(input)),
                         BeginOutcome::Idle(now) => {
-                            finalize_run_state(s, sid, run_gen, "idle", now)?;
+                            finalize_run_state(s, bid, run_gen, "idle", now)?;
                             Ok(None)
                         }
                     },
@@ -603,19 +608,19 @@ impl App {
             // Phase 4: L2 `transform_context` hooks (injects ephemeral_tail without breaking cache).
             match self
                 .extensions
-                .run_transform_context(self, sid, &input.model)
+                .run_transform_context(self, bid, &input.model)
                 .await
             {
                 Ok(tail) => input.ephemeral_tail = tail,
                 Err(e) => {
-                    tracing::warn!(%sid, error = %e, "transform_context extension hooks failed");
+                    tracing::warn!(%bid, error = %e, "transform_context extension hooks failed");
                 }
             }
             attempt += 1;
             let call_id = input.call_id;
             let call_started_ms = crate::utc::now_ms();
             let attempt_started = std::time::Instant::now();
-            self.streams.start_call(sid, call_id);
+            self.streams.start_call(bid, call_id);
             let mut output = model::Output {
                 current_head: input.head,
                 ..Default::default()
@@ -627,12 +632,12 @@ impl App {
                 result = async {
                     if has_null_att {
                         self.cluster
-                            .ensure_session_attachments(sid)
+                            .ensure_branch_attachments(bid)
                             .await
                             .map_err(Failure::Fatal)?;
                     }
                     self.stream(
-                        sid,
+                        bid,
                         input,
                         &mut output,
                         &control.hard,
@@ -650,7 +655,7 @@ impl App {
             report.attach_retries(&prior_retries);
             if streamed.is_ok()
                 && let Some(cache_diff) = crate::media::record_cache_diff(
-                    sid,
+                    bid,
                     call_started_ms,
                     finished_at,
                     &output.slot_hashes,
@@ -696,7 +701,7 @@ impl App {
             // Tool writes outlive a transient upstream disconnect. Publish only once all finish.
             while let Some(result) = output.tasks.join_next().await {
                 if let Err(err) = result.unwrap_or_else(|e| Err(Error::internal(e.to_string()))) {
-                    self.streams.clear_call(sid, call_id, true);
+                    self.streams.clear_call(bid, call_id, true);
                     output.tasks.shutdown().await;
                     finish_fallback_report(&self.db, fallback_report, call_id, finished_at).await;
                     return Err(err);
@@ -704,26 +709,26 @@ impl App {
             }
             let interrupted = control.hard.is_cancelled() && output.final_item.is_none();
             if streamed.is_err() || interrupted {
-                self.streams.clear_call(sid, call_id, true);
+                self.streams.clear_call(bid, call_id, true);
             }
             let mut step_head = output.current_head;
             // A call may have reached the store just as the stream was cancelled, before spawn.
             if interrupted || (output.tools && streamed.is_err()) {
                 self.db
                     .call(move |s| {
-                        if s.active.get(&sid).is_none_or(|run| run.run_gen != run_gen) {
+                        if s.active.get(&bid).is_none_or(|run| run.run_gen != run_gen) {
                             return Ok(());
                         }
                         let missing = s.transaction(|tx| {
                             if tx
-                                .prepare_cached("SELECT deleted FROM sessions WHERE id=?")?
-                                .query_row([sid], |r| r.get::<_, bool>(0))?
+                                .prepare_cached("SELECT deleted FROM branches WHERE id=?")?
+                                .query_row([bid], |r| r.get::<_, bool>(0))?
                             {
                                 return Ok(Vec::new());
                             }
                             let (missing, _) = store::publish_tools(
                                 tx,
-                                sid,
+                                bid,
                                 interrupted,
                                 Some(call_id),
                                 Some(step_head),
@@ -731,7 +736,7 @@ impl App {
                             Ok(missing)
                         })?;
                         for id in missing {
-                            s.item_saved(sid, id)?;
+                            s.item_saved(bid, id)?;
                         }
                         Ok(())
                     })
@@ -768,8 +773,8 @@ impl App {
                         elapsed_ms: attempt_elapsed_ms,
                         backoff_ms,
                     });
-                    self.streams.publish_session(
-                        sid,
+                    self.streams.publish_branch(
+                        bid,
                         "attempt.retry",
                         json!({"attempt":attempt,"reason":reason,"backoff_ms":backoff_ms}),
                     );
@@ -786,25 +791,25 @@ impl App {
                     if overflow_retries < 2 && is_context_overflow_error(&err.1) {
                         match self
                             .extensions
-                            .run_on_context_overflow(self, sid, &err.1)
+                            .run_on_context_overflow(self, bid, &err.1)
                             .await
                         {
                             Ok(true) => {
                                 overflow_retries += 1;
                                 retry_body = None;
-                                tracing::info!(%sid, overflow_retries, "extension handled context overflow; retrying step");
+                                tracing::info!(%bid, overflow_retries, "extension handled context overflow; retrying step");
                                 continue;
                             }
                             Ok(false) => {}
                             Err(e) => {
-                                tracing::warn!(%sid, error = %e, "on_context_overflow hook failed");
+                                tracing::warn!(%bid, error = %e, "on_context_overflow hook failed");
                             }
                         }
                     }
                     return Err(err);
                 }
                 Ok(()) if !output.answer && !output.tools => {
-                    self.streams.clear_call(sid, call_id, true);
+                    self.streams.clear_call(bid, call_id, true);
                     return Err(Error::internal(
                         "model completed without an answer or tool call",
                     ));
@@ -822,23 +827,21 @@ impl App {
             let (stopped, committed_state) = match self
                 .db
                 .write_for_run(
-                    sid,
+                    bid,
                     run_gen,
                     move |conn| {
-                        ensure_not_deleted(conn, sid)?;
+                        ensure_not_deleted(conn, bid)?;
                         if tools {
-                            // If a codemode extension attached a custom/checkpoint node onto active_head
+                            // If a codemode extension attached a custom/checkpoint commit onto head_commit_id
                             // during this step, link tool outputs linearly after it to avoid forking.
-                            if let Ok(sess_now) = session(conn, sid)
-                                && let Some(cur_h) = sess_now.active_head
+                            if let Ok(br_now) = branch(conn, bid)
+                                && let Some(cur_h) = br_now.head_commit_id
                                 && Some(cur_h) != step_head
                                 && let Ok(Some(kind)) = conn
-                                    .prepare_cached(
-                                        "SELECT kind FROM context_nodes WHERE id=?1 AND session_id=?2",
-                                    )
+                                    .prepare_cached("SELECT kind FROM commits WHERE id=?1")
                                     .and_then(|mut st| {
                                         rusqlite::OptionalExtension::optional(
-                                            st.query_row(rusqlite::params![cur_h, sid], |r| {
+                                            st.query_row(rusqlite::params![cur_h], |r| {
                                                 r.get::<_, String>(0)
                                             }),
                                         )
@@ -849,7 +852,7 @@ impl App {
                             }
                             let (_, next_head) = store::publish_tools(
                                 conn,
-                                sid,
+                                bid,
                                 false,
                                 Some(call_id),
                                 Some(step_head),
@@ -862,7 +865,7 @@ impl App {
                         let saved = if let Some(item) = output.final_item {
                             let (id, next_head) = store::add_context_item_at(
                                 conn,
-                                sid,
+                                bid,
                                 "assistant_message",
                                 &item,
                                 call_id,
@@ -873,19 +876,15 @@ impl App {
                         } else {
                             None
                         };
-                        if will_settle {
+                        let has_pending = store::has_pending(conn, bid)?;
+                        if will_settle && !has_pending {
                             // Hold status as running while `before_settle` hooks execute outside DB lock.
                             let now = crate::utc::now_ms();
-                            conn.set_session_local_status(sid, "running", "", now)?;
+                            conn.set_branch_local_status(bid, "running", "", now)?;
                             return Ok((saved, "settling", now));
                         }
-                        if !tools
-                            && let Some(h) = step_head
-                        {
-                            crate::cluster::ledger::mark_turn_settled_node(conn, sid, h)?;
-                        }
                         let loop_guard_reason = if tools && !soft.is_cancelled() {
-                            let streak = store::recent_tool_streak(conn, sid)?;
+                            let streak = store::recent_tool_streak(conn, bid)?;
                             let count = streak.repeat.max(streak.error);
                             if count >= store::LOOP_STOP_THRESHOLD {
                                 let kind = match (
@@ -908,14 +907,20 @@ impl App {
                         };
                         let state = if soft.is_cancelled() || loop_guard_reason.is_some() {
                             "paused"
-                        } else if tools || store::has_pending(conn, sid)? {
+                        } else if tools || has_pending {
                             "running"
                         } else {
                             "idle"
                         };
+                        if !tools
+                            && state != "running"
+                            && let Some(h) = step_head
+                        {
+                            crate::cluster::ledger::mark_turn_settled_commit(conn, bid, h)?;
+                        }
                         let now = persist_step_state(
                             conn,
-                            sid,
+                            bid,
                             state,
                             loop_guard_reason.as_deref().unwrap_or(""),
                         )?;
@@ -923,11 +928,13 @@ impl App {
                     },
                     move |s, (saved, state, now)| {
                         if let Some(id) = saved {
-                            s.item_saved(sid, id)?;
+                            s.item_saved(bid, id)?;
                         }
                         let stopped = !matches!(state, "running" | "settling");
                         if stopped {
-                            finalize_run_state(s, sid, run_gen, state, now)?;
+                            finalize_run_state(s, bid, run_gen, state, now)?;
+                        } else {
+                            s.publish_global("graph.changed", json!({"branch_id": bid}));
                         }
                         Ok((stopped, state))
                     },
@@ -941,14 +948,14 @@ impl App {
                 }
             };
             if let Some(idx) = final_output_index {
-                self.streams.finish_item(sid, call_id, idx);
+                self.streams.finish_item(bid, call_id, idx);
             }
-            self.streams.clear_call(sid, call_id, true);
+            self.streams.clear_call(bid, call_id, true);
 
             if committed_state == "settling" {
                 let settle_out = self
                     .extensions
-                    .run_before_settle(self, sid)
+                    .run_before_settle(self, bid)
                     .await
                     .unwrap_or_default();
                 let handoff_target = settle_out.handoff_node.clone();
@@ -957,29 +964,31 @@ impl App {
                 let (fin_stopped, fin_state) = self
                     .db
                     .write_for_run(
-                        sid,
+                        bid,
                         run_gen,
                         move |conn| {
-                            ensure_not_deleted(conn, sid)?;
-                            let cur_sess = session(conn, sid)?;
-                            if let Some(h) = cur_sess.active_head {
-                                crate::cluster::ledger::mark_turn_settled_node(conn, sid, h)?;
-                            }
+                            ensure_not_deleted(conn, bid)?;
+                            let cur_br = branch(conn, bid)?;
                             let state = if soft_fin.is_cancelled() {
                                 "paused"
                             } else if handoff_target.is_some() {
                                 "idle"
-                            } else if continue_req || store::has_pending(conn, sid)? {
+                            } else if continue_req || store::has_pending(conn, bid)? {
                                 "running"
                             } else {
                                 "idle"
                             };
-                            let now = persist_step_state(conn, sid, state, "")?;
+                            if state != "running"
+                                && let Some(h) = cur_br.head_commit_id
+                            {
+                                crate::cluster::ledger::mark_turn_settled_commit(conn, bid, h)?;
+                            }
+                            let now = persist_step_state(conn, bid, state, "")?;
                             Ok((state, now))
                         },
                         move |s, (state, now)| {
                             if state != "running" {
-                                finalize_run_state(s, sid, run_gen, state, now)?;
+                                finalize_run_state(s, bid, run_gen, state, now)?;
                             }
                             Ok((state != "running", state))
                         },
@@ -988,7 +997,7 @@ impl App {
                 if fin_stopped {
                     self.extensions.spawn_after_turn(
                         self.clone(),
-                        sid,
+                        bid,
                         json!({
                             "call_id": call_id,
                             "status": fin_state,
@@ -996,14 +1005,14 @@ impl App {
                         }),
                     );
                     if let Some(target_node) = settle_out.handoff_node {
-                        self.spawn_handoff(sid, target_node);
+                        self.spawn_handoff(bid, target_node);
                     }
                     return Ok(());
                 }
             } else if stopped {
                 self.extensions.spawn_after_turn(
                     self.clone(),
-                    sid,
+                    bid,
                     json!({ "call_id": call_id, "status": committed_state }),
                 );
                 return Ok(());

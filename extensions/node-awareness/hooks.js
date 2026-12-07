@@ -4,7 +4,7 @@ async function before_step(ctx) {
 
   let prev = await ext.scratch.get("last_node");
   if (!prev) {
-    const customs = await ext.session.readCustomNodes("node-awareness");
+    const customs = await ext.branch.readCustomCommits("node-awareness");
     if (customs && customs.length > 0) {
       prev = customs[customs.length - 1].payload?.data || null;
     }
@@ -12,7 +12,7 @@ async function before_step(ctx) {
 
   if (!prev) {
     await ext.scratch.set("last_node", cur);
-    await ext.session.writeCustom({
+    await ext.branch.writeCustom({
       custom_type: "node-awareness",
       data: { node_id: cur.node_id, name: cur.name, os: cur.os, arch: cur.arch },
     });
@@ -21,15 +21,15 @@ async function before_step(ctx) {
 
   if (prev.node_id && prev.node_id !== cur.node_id) {
     await ext.scratch.set("last_node", cur);
-    await ext.session.writeCustom({
+    await ext.branch.writeCustom({
       custom_type: "node-awareness",
       data: { node_id: cur.node_id, name: cur.name, os: cur.os, arch: cur.arch },
     });
-    await ext.session.emitEvent({
+    await ext.branch.emitEvent({
       source: "node-awareness",
       event_type: "node_switched",
       group_key: `${prev.node_id}->${cur.node_id}`,
-      content: `Session execution moved from node "${prev.name || prev.node_id}" (${prev.os || ""}/${prev.arch || ""}) to "${cur.name || cur.node_id}" (${cur.os || ""}/${cur.arch || ""}).`,
+      content: `Branch execution moved from node "${prev.name || prev.node_id}" (${prev.os || ""}/${prev.arch || ""}) to "${cur.name || cur.node_id}" (${cur.os || ""}/${cur.arch || ""}).`,
       metadata: {
         from_node_id: prev.node_id,
         from_name: prev.name,

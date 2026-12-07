@@ -16,20 +16,20 @@ use crate::{
     cluster::{
         WeakMap,
         identity::{ResolvedNode, get_peer, resolve_node_target},
-        ledger::{read_vector, session_branch_complete, session_scope},
+        ledger::{GRAPH_SCOPE, branch_complete, read_vector},
         net::{ClusterNet, FrameReadErr as ReadExecErr, write_framed_chunks},
         sync::SyncEngine,
     },
     events::Hub,
-    id::{AttachmentId, ItemId, McpServerId, SessionId},
+    id::{AttachmentId, BranchId, ItemId, McpServerId},
     media,
-    store::{Db, Session, SessionStatus, session},
+    store::{Branch, BranchStatus, Db, branch},
 };
 use super::{
     EXEC_OP_TIMEOUT, EXEC_PROBE_TIMEOUT, EXEC_RESP_BODY_MAX, EXEC_RESP_HEADER_MAX,
     EXEC_SHORT_TIMEOUT, ExecReq, ExecResp, MAX_EXEC_BYTE_PERMITS, MAX_REMOTE_SSE_SUBS,
     NodePresence, PresenceState, RunClaim,
-    db_get_task, db_kill_task, db_list_tasks, decode_remote_session, read_exec_frame,
+    db_get_task, db_kill_task, db_list_tasks, decode_remote_branch, read_exec_frame,
     wire_error, write_exec_frame,
 };
 
@@ -41,13 +41,13 @@ pub enum WriterTarget {
 
 async fn broadcast_release_claim(
     plane: &Arc<ExecPlane>,
-    sid: SessionId,
+    bid: BranchId,
     peers: Vec<String>,
     holder_node_id: String,
     claim_id: String,
 ) {
     let req = ExecReq::ReleaseClaim {
-        session_id: sid,
+        branch_id: bid,
         holder_node_id,
         claim_id,
     };
@@ -94,7 +94,7 @@ pub struct ExecPlane {
     workers: TaskTracker,
     byte_budget: Arc<Semaphore>,
     outbound_sse: Semaphore,
-    start_locks: WeakMap<SessionId, AsyncMutex<()>>,
+    start_locks: WeakMap<BranchId, AsyncMutex<()>>,
     pending_peer_sync: Mutex<HashSet<String>>,
     acked_seq: Mutex<HashMap<String, u64>>,
     self_weak: OnceLock<Weak<ExecPlane>>,
@@ -102,7 +102,7 @@ pub struct ExecPlane {
 
 pub(crate) fn is_membership_changed_err(err: &Error) -> bool {
     err.0 == axum::http::StatusCode::CONFLICT
-        && err.1 == "cluster membership changed while starting session"
+        && err.1 == "cluster membership changed while starting branch"
 }
 
 impl ExecPlane {
@@ -143,13 +143,13 @@ impl ExecPlane {
         &self.presence
     }
 
-    pub fn remote_runner_id(&self, sid: SessionId) -> Option<String> {
-        self.presence.remote_owner(sid).map(|(id, _)| id)
+    pub fn remote_runner_id(&self, bid: BranchId) -> Option<String> {
+        self.presence.remote_owner(bid).map(|(id, _)| id)
     }
 
-    fn start_lock(&self, sid: SessionId) -> Arc<AsyncMutex<()>> {
+    fn start_lock(&self, bid: BranchId) -> Arc<AsyncMutex<()>> {
         self.start_locks
-            .get_or_insert_with(&sid, || AsyncMutex::new(()))
+            .get_or_insert_with(&bid, || AsyncMutex::new(()))
     }
 
     pub async fn on_peer_connected(&self, peer_id: String) {
@@ -207,9 +207,9 @@ impl ExecPlane {
         let full_snapshot = self.presence.local_snapshot();
         let seq = full_snapshot.seq;
         let mut minimal_snapshot = full_snapshot.clone();
-        minimal_snapshot.sessions.clear();
+        minimal_snapshot.branches.clear();
         let target_ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
-        let can_see_sessions: HashSet<String> = self
+        let can_see_branches: HashSet<String> = self
             .db
             .call(move |s| {
                 let mut set = HashSet::new();
@@ -240,7 +240,7 @@ impl ExecPlane {
             min_frames[usize::from(reply)] = serde_json::to_vec(&min_req).ok().map(Bytes::from);
         }
         futures_util::future::join_all(targets.into_iter().map(|(peer, reply)| {
-            let bytes = if can_see_sessions.contains(&peer) {
+            let bytes = if can_see_branches.contains(&peer) {
                 full_frames[usize::from(reply)].clone()
             } else {
                 min_frames[usize::from(reply)].clone()
@@ -280,7 +280,7 @@ impl ExecPlane {
                     .await
                     .unwrap_or(false);
                 if !peer_can_run {
-                    presence.sessions.clear();
+                    presence.branches.clear();
                 }
                 let changed = self.presence.apply_remote_presence(peer_id, presence);
                 self.publish_presence_changes(changed);
@@ -298,7 +298,7 @@ impl ExecPlane {
         }
     }
 
-    fn publish_presence_changes(&self, changed: Vec<SessionId>) {
+    fn publish_presence_changes(&self, changed: Vec<BranchId>) {
         if changed.is_empty() || self.stopping.is_cancelled() {
             return;
         }
@@ -306,11 +306,11 @@ impl ExecPlane {
         self.workers.spawn(async move {
             let _ = db
                 .call(move |s| {
-                    for sid in changed {
-                        if let Ok(info) = session(&s.conn, sid) {
-                            let view = s.session_view(info);
+                    for bid in changed {
+                        if let Ok(info) = branch(&s.conn, bid) {
+                            let view = s.branch_view(info);
                             s.notify_status(
-                                sid,
+                                bid,
                                 view.status.as_str(),
                                 &view.last_error,
                                 view.updated_at,
@@ -561,18 +561,18 @@ impl ExecPlane {
         }
     }
 
-    async fn probe_online_occupancy(&self, sid: SessionId) -> Result<Option<String>> {
+    async fn probe_online_occupancy(&self, bid: BranchId) -> Result<Option<String>> {
         let local_id = self.presence.local_node_id();
-        if let Some((holder, by_claim)) = self.presence.active_claim_holder_excluding(sid, &local_id)
+        if let Some((holder, by_claim)) = self.presence.active_claim_holder_excluding(bid, &local_id)
         {
             if by_claim {
                 return Err(Error::conflict(format!(
-                    "session run is starting on node {holder}"
+                    "branch run is starting on node {holder}"
                 )));
             }
             return Ok(Some(holder));
         }
-        if let Some((owner, _)) = self.presence.remote_owner(sid) {
+        if let Some((owner, _)) = self.presence.remote_owner(bid) {
             return Ok(Some(owner));
         }
         let online = self.online_exec_run_peers().await;
@@ -580,7 +580,7 @@ impl ExecPlane {
             return Ok(None);
         }
         let req = ExecReq::CheckOccupancy {
-            session_id: sid,
+            branch_id: bid,
             claim: None,
         };
         let replies = futures_util::future::join_all(online.into_iter().map(|peer_id| {
@@ -593,15 +593,13 @@ impl ExecPlane {
             .call(move |s| {
                 let head_ts: Option<String> = s
                     .conn
-                    .prepare_cached(
-                        "SELECT active_head_ts FROM sessions WHERE id=? AND deleted=0",
-                    )?
-                    .query_row([sid], |r| r.get(0))
+                    .prepare_cached("SELECT head_ts FROM branches WHERE id=? AND deleted=0")?
+                    .query_row([bid], |r| r.get(0))
                     .optional()?;
                 let Some(head_ts) = head_ts else {
                     return Ok(None);
                 };
-                let vector = read_vector(&s.conn, &session_scope(sid))?;
+                let vector = read_vector(&s.conn, GRAPH_SCOPE)?;
                 Ok(Some((head_ts, vector)))
             })
             .await?;
@@ -615,24 +613,24 @@ impl ExecPlane {
                 runner_node_id,
                 status,
                 occupied_by_claim,
-                session_deleted,
-                session_active_head_ts,
-                session_vector,
+                branch_deleted,
+                branch_head_ts,
+                graph_vector,
                 ..
             }) = res
             {
-                if session_deleted {
+                if branch_deleted {
                     deleted_peers.push(peer_id);
                     continue;
                 }
                 let is_ahead = match &local_state {
                     Some((local_head_ts, local_vector)) => peer_ahead_of_local(
-                        &session_active_head_ts,
-                        &session_vector,
+                        &branch_head_ts,
+                        &graph_vector,
                         local_head_ts,
                         local_vector,
                     ),
-                    None => !session_active_head_ts.is_empty() || !session_vector.is_empty(),
+                    None => !branch_head_ts.is_empty() || !graph_vector.is_empty(),
                 };
                 if is_ahead {
                     ahead_peers.push(peer_id.clone());
@@ -653,7 +651,7 @@ impl ExecPlane {
             }
         }
         if !deleted_peers.is_empty() {
-            let _ = self.sync.sync_session_strict(sid, &deleted_peers).await;
+            let _ = self.sync.sync_graph_strict(&deleted_peers).await;
             return Err(rusqlite::Error::QueryReturnedNoRows.into());
         }
         if let Some(owner) = best {
@@ -661,11 +659,11 @@ impl ExecPlane {
         }
         if let Some(holder) = starting_holder {
             return Err(Error::conflict(format!(
-                "session run is starting on node {holder}"
+                "branch run is starting on node {holder}"
             )));
         }
         if !ahead_peers.is_empty() {
-            let _ = self.sync.sync_session_strict(sid, &ahead_peers).await;
+            let _ = self.sync.sync_graph_strict(&ahead_peers).await;
         }
         Ok(None)
     }
@@ -673,9 +671,9 @@ impl ExecPlane {
     pub async fn start_run(
         &self,
         app: &App,
-        sid: SessionId,
+        bid: BranchId,
         node: Option<String>,
-    ) -> Result<Session> {
+    ) -> Result<Branch> {
         if let Some(raw_target) = node {
             let trimmed = raw_target.trim();
             if trimmed.is_empty() {
@@ -692,7 +690,7 @@ impl ExecPlane {
                     _ => Error::internal(msg),
                 })?;
             match resolved {
-                ResolvedNode::Local { .. } => self.start_run_local(app, sid).await,
+                ResolvedNode::Local { .. } => self.start_run_local(app, bid).await,
                 ResolvedNode::Remote(peer) => {
                     if !self.net.is_peer_online(&peer.node_id) {
                         return Err(Error(
@@ -701,44 +699,44 @@ impl ExecPlane {
                         ));
                     }
                     let resp = self
-                        .exec_rpc(&peer.node_id, &ExecReq::StartRun { session_id: sid }, EXEC_OP_TIMEOUT)
+                        .exec_rpc(&peer.node_id, &ExecReq::StartRun { branch_id: bid }, EXEC_OP_TIMEOUT)
                         .await?;
-                    decode_remote_session(resp, "StartRun")
+                    decode_remote_branch(resp, "StartRun")
                 }
             }
         } else {
-            self.start_run_local(app, sid).await
+            self.start_run_local(app, bid).await
         }
     }
 
-    pub async fn start_run_local(&self, app: &App, sid: SessionId) -> Result<Session> {
+    pub async fn start_run_local(&self, app: &App, bid: BranchId) -> Result<Branch> {
         if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
-            match app.start_local_checked(sid, true).await {
+            match app.start_local_checked(bid, true).await {
                 Err(err) if is_membership_changed_err(&err) => {}
                 other => return other,
             }
         }
 
-        let lock = self.start_lock(sid);
+        let lock = self.start_lock(bid);
         let _guard = lock.lock().await;
 
         if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
-            match app.start_local_checked(sid, true).await {
+            match app.start_local_checked(bid, true).await {
                 Err(err) if is_membership_changed_err(&err) => {}
                 other => return other,
             }
         }
 
-        // Fast idempotent path if this node already owns an active session worker.
+        // Fast idempotent path if this node already owns an active branch worker.
         let fast_local = self
             .db
             .call(move |s| {
-                if s.active.contains_key(&sid) {
-                    let current = session(&s.conn, sid)?;
-                    if current.status == SessionStatus::Pausing {
-                        return Err(Error::conflict("session is pausing"));
+                if s.active.contains_key(&bid) {
+                    let current = branch(&s.conn, bid)?;
+                    if current.status == BranchStatus::Pausing {
+                        return Err(Error::conflict("branch is pausing"));
                     }
-                    return Ok(Some(s.session_view(current)));
+                    return Ok(Some(s.branch_view(current)));
                 }
                 Ok(None)
             })
@@ -747,18 +745,18 @@ impl ExecPlane {
             return Ok(view);
         }
 
-        // Fast local path when this node already occupies the session (e.g., background tasks).
-        if self.presence.local_owner(sid).is_some() {
+        // Fast local path when this node already occupies the branch (e.g., background tasks).
+        if self.presence.local_owner(bid).is_some() {
             self.validate_pre_probe_preconditions(
-                sid,
+                bid,
                 GatePurpose::Run {
                     require_model_caps: true,
                 },
                 true,
             )
             .await?;
-            self.sync.ensure_session_attachments(sid).await?;
-            let started = app.start_local_checked(sid, false).await?;
+            self.sync.ensure_branch_attachments(bid).await?;
+            let started = app.start_local_checked(bid, false).await?;
             let peers = self.net.online_peer_ids();
             if !peers.is_empty()
                 && let Some(plane) = self.self_weak.get().and_then(Weak::upgrade)
@@ -772,69 +770,68 @@ impl ExecPlane {
 
         let gate = self
             .acquire_connected_gate(
-                sid,
+                bid,
                 GatePurpose::Run {
                     require_model_caps: true,
                 },
             )
             .await?;
-        let started = app.start_local_checked(sid, false).await;
-        self.finish_connected_start(sid, gate, started).await
+        let started = app.start_local_checked(bid, false).await;
+        self.finish_connected_start(bid, gate, started).await
     }
 
     pub async fn start_wake_run(
         &self,
         app: &App,
-        sid: SessionId,
+        bid: BranchId,
         ticket: crate::id::ItemId,
-    ) -> Result<Session> {
+    ) -> Result<Branch> {
         if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
-            match app.start_wake_checked(sid, ticket, true).await {
+            match app.start_wake_checked(bid, ticket, true).await {
                 Err(err) if is_membership_changed_err(&err) => {}
                 other => return other,
             }
         }
 
-        let lock = self.start_lock(sid);
+        let lock = self.start_lock(bid);
         let _guard = lock.lock().await;
 
         if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
-            match app.start_wake_checked(sid, ticket, true).await {
+            match app.start_wake_checked(bid, ticket, true).await {
                 Err(err) if is_membership_changed_err(&err) => {}
                 other => return other,
             }
         }
-        if self.presence.local_owner(sid).is_some() {
-            return app.start_wake_checked(sid, ticket, false).await;
+        if self.presence.local_owner(bid).is_some() {
+            return app.start_wake_checked(bid, ticket, false).await;
         }
 
         let gate = self
             .acquire_connected_gate(
-                sid,
+                bid,
                 GatePurpose::Run {
                     require_model_caps: true,
                 },
             )
             .await?;
-        let started = app.start_wake_checked(sid, ticket, false).await;
-        self.finish_connected_start(sid, gate, started).await
+        let started = app.start_wake_checked(bid, ticket, false).await;
+        self.finish_connected_start(bid, gate, started).await
     }
 
     async fn finish_connected_start(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         mut gate: ConnectedGate,
-        started: Result<Session>,
-    ) -> Result<Session> {
-        let Ok(session) = started else {
+        started: Result<Branch>,
+    ) -> Result<Branch> {
+        let Ok(branch_out) = started else {
             if let Some(cg) = gate.claim_guard.take() {
-                // Local claim releases synchronously on drop; remote ReleaseClaim runs in background.
                 drop(cg);
             }
             return started;
         };
         let should_broadcast =
-            !gate.online_peers.is_empty() && self.presence.local_owner(sid).is_some();
+            !gate.online_peers.is_empty() && self.presence.local_owner(bid).is_some();
         let remote_release = gate
             .claim_guard
             .take()
@@ -853,83 +850,83 @@ impl ExecPlane {
                         plane.broadcast_presence_to(&presence_peers).await;
                     }
                     if let Some((peers, holder_node_id, claim_id)) = remote_release {
-                        broadcast_release_claim(&plane, sid, peers, holder_node_id, claim_id).await;
+                        broadcast_release_claim(&plane, bid, peers, holder_node_id, claim_id).await;
                     }
                 });
             }
         }
-        Ok(session)
+        Ok(branch_out)
     }
 
     async fn validate_pre_probe_preconditions(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         purpose: GatePurpose,
         require_branch_complete: bool,
     ) -> Result<(String, String, BTreeMap<String, i64>)> {
         let presence = self.presence.clone();
         self.db
             .call(move |s| {
-                let current = session(&s.conn, sid)?;
+                let current = branch(&s.conn, bid)?;
                 match purpose {
                     GatePurpose::Delete => {
-                        if s.is_local_busy(sid)
+                        if s.is_local_busy(bid)
                             || matches!(
                                 current.status,
-                                SessionStatus::Running | SessionStatus::Pausing
+                                BranchStatus::Running | BranchStatus::Pausing
                             )
-                            || presence.local_owner(sid).is_some()
-                            || presence.remote_owner(sid).is_some()
+                            || presence.local_owner(bid).is_some()
+                            || presence.remote_owner(bid).is_some()
                         {
                             return Err(Error::conflict(
-                                "pause the session and stop active tasks before deleting",
+                                "pause the branch and stop active tasks before deleting",
                             ));
                         }
                     }
                     GatePurpose::Run { require_model_caps } => {
                         if require_model_caps {
                             crate::catalog::available_capabilities(&s.conn, current.model_id)?;
-                            if current.status == SessionStatus::Pausing {
-                                return Err(Error::conflict("session is pausing"));
+                            if current.status == BranchStatus::Pausing {
+                                return Err(Error::conflict("branch is pausing"));
                             }
                         }
-                        if require_branch_complete && !session_branch_complete(&s.conn, sid)? {
+                        if require_branch_complete && !branch_complete(&s.conn, bid)? {
                             return Err(Error::conflict(
-                                "session branch history is incomplete locally; sync before running",
+                                "branch commit history is incomplete locally; sync before running",
                             ));
                         }
                     }
                 }
                 let head_ts: String = s
                     .conn
-                    .prepare_cached("SELECT active_head_ts FROM sessions WHERE id=? AND deleted=0")?
-                    .query_row([sid], |r| r.get(0))?;
-                let vector = read_vector(&s.conn, &session_scope(sid))?;
+                    .prepare_cached("SELECT head_ts FROM branches WHERE id=? AND deleted=0")?
+                    .query_row([bid], |r| r.get(0))?;
+                let vector = read_vector(&s.conn, GRAPH_SCOPE)?;
                 Ok((s.local_node_id.clone(), head_ts, vector))
             })
             .await
     }
 
-    async fn validate_post_probe_run_ready(&self, sid: SessionId) -> Result<Vec<AttachmentId>> {
+    async fn validate_post_probe_run_ready(&self, bid: BranchId) -> Result<Vec<AttachmentId>> {
         self.db
             .call(move |s| {
-                let current = session(&s.conn, sid)?;
-                if current.status == SessionStatus::Pausing {
-                    return Err(Error::conflict("session is pausing"));
+                let current = branch(&s.conn, bid)?;
+                if current.status == BranchStatus::Pausing {
+                    return Err(Error::conflict("branch is pausing"));
                 }
-                if !session_branch_complete(&s.conn, sid)? {
+                if !branch_complete(&s.conn, bid)? {
                     return Err(Error::conflict(
-                        "session branch history is incomplete locally; sync before running",
+                        "branch commit history is incomplete locally; sync before running",
                     ));
                 }
-                crate::media::missing_session_context_attachments(&s.conn, sid)
+                crate::media::missing_branch_context_attachments(&s.conn, bid)
             })
             .await
     }
 
     async fn acquire_connected_gate(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         purpose: GatePurpose,
     ) -> Result<ConnectedGate> {
         let require_model_caps =
@@ -942,10 +939,10 @@ impl ExecPlane {
             let online = self.online_exec_run_peers().await;
 
             if online.is_empty() {
-                self.validate_pre_probe_preconditions(sid, purpose, true)
+                self.validate_pre_probe_preconditions(bid, purpose, true)
                     .await?;
                 if known_pre > 0 && require_model_caps {
-                    self.sync.ensure_session_attachments(sid).await?;
+                    self.sync.ensure_branch_attachments(bid).await?;
                 }
                 if self.online_exec_run_peers().await.is_empty() {
                     return Ok(ConnectedGate {
@@ -956,26 +953,24 @@ impl ExecPlane {
                 continue;
             }
 
-            // Run on-demand sync BEFORE acquiring the short-lived claim (0 RTT when hot & clean;
-            // pulls dirty/cold/incomplete sessions upfront so slow syncs never burn CLAIM_TTL).
-            // Any unseen remote advance is still caught by CheckOccupancy's vector comparison below.
-            self.sync.sync_session_on_demand(sid).await?;
+            // Run on-demand graph sync BEFORE acquiring the short-lived claim.
+            self.sync.sync_graph_on_demand().await?;
 
-            if self.presence.local_owner(sid).is_some()
-                || self.presence.remote_owner(sid).is_some()
+            if self.presence.local_owner(bid).is_some()
+                || self.presence.remote_owner(bid).is_some()
             {
                 let err_msg = if is_delete {
-                    "pause the session and stop active tasks before deleting".to_owned()
-                } else if let Some((owner_id, _)) = self.presence.remote_owner(sid) {
-                    format!("session is currently occupied on node {owner_id}")
+                    "pause the branch and stop active tasks before deleting".to_owned()
+                } else if let Some((owner_id, _)) = self.presence.remote_owner(bid) {
+                    format!("branch is currently occupied on node {owner_id}")
                 } else {
-                    "session is already occupied on this node".to_owned()
+                    "branch is already occupied on this node".to_owned()
                 };
                 return Err(Error::conflict(err_msg));
             }
 
             let local_id_pre = self.presence.local_node_id();
-            let claim_id = match self.presence.try_acquire_local_claim(sid) {
+            let claim_id = match self.presence.try_acquire_local_claim(bid) {
                 Ok(id) => id,
                 Err((_msg, true)) if !is_delete && attempt + 1 < max_attempts => {
                     sleep_jitter(true).await;
@@ -986,13 +981,13 @@ impl ExecPlane {
             let mut claim_guard = ClaimReleaseGuard::new(
                 self.presence.clone(),
                 self.self_weak.get().and_then(Weak::upgrade),
-                sid,
+                bid,
                 local_id_pre,
                 claim_id.clone(),
             );
 
             let (local_id, local_head_ts, local_vector) =
-                match self.validate_pre_probe_preconditions(sid, purpose, false).await {
+                match self.validate_pre_probe_preconditions(bid, purpose, false).await {
                     Ok(v) => v,
                     Err(err)
                         if attempt == 0
@@ -1000,8 +995,8 @@ impl ExecPlane {
                             && !online.is_empty() =>
                     {
                         claim_guard.release_now().await;
-                        // Model or provider referenced by this session may not have arrived yet.
-                        let _ = self.sync.sync_session_best_effort(sid).await;
+                        // Model or provider referenced by this branch may not have arrived yet.
+                        let _ = self.sync.sync_graph_best_effort().await;
                         continue;
                     }
                     Err(err) => {
@@ -1021,7 +1016,7 @@ impl ExecPlane {
 
             claim_guard.track_peers(&online);
             let req = ExecReq::CheckOccupancy {
-                session_id: sid,
+                branch_id: bid,
                 claim: Some(RunClaim {
                     claim_id: claim_id.clone(),
                     node_id: local_id.clone(),
@@ -1060,18 +1055,18 @@ impl ExecPlane {
                         occupied,
                         runner_node_id,
                         occupied_by_claim,
-                        session_deleted,
-                        session_active_head_ts,
-                        session_vector,
+                        branch_deleted,
+                        branch_head_ts,
+                        graph_vector,
                         ..
                     }) => {
-                        if session_deleted {
+                        if branch_deleted {
                             deleted_peers.push(peer_id);
                             continue;
                         }
                         if peer_ahead_of_local(
-                            &session_active_head_ts,
-                            &session_vector,
+                            &branch_head_ts,
+                            &graph_vector,
                             &local_head_ts,
                             &local_vector,
                         ) {
@@ -1091,10 +1086,10 @@ impl ExecPlane {
                     Ok(_) => {}
                     Err(err) => {
                         if self.net.is_peer_online(&peer_id) {
-                            tracing::warn!(%sid, %peer_id, error = %err, "online peer probe failed during occupancy check");
+                            tracing::warn!(%bid, %peer_id, error = %err, "online peer probe failed during occupancy check");
                             online_probe_errors.push(peer_id);
                         } else {
-                            tracing::debug!(%sid, %peer_id, error = %err, "peer unreachable during occupancy check");
+                            tracing::debug!(%bid, %peer_id, error = %err, "peer unreachable during occupancy check");
                         }
                     }
                 }
@@ -1102,25 +1097,25 @@ impl ExecPlane {
 
             if !deleted_peers.is_empty() {
                 claim_guard.release_now().await;
-                let _ = self.sync.sync_session_strict(sid, &deleted_peers).await;
+                let _ = self.sync.sync_graph_strict(&deleted_peers).await;
                 return Err(rusqlite::Error::QueryReturnedNoRows.into());
             }
             if let Some(holder) = hard_occupied {
                 claim_guard.release_now().await;
                 return Err(Error::conflict(if is_delete {
-                    "pause the session and stop active tasks before deleting".to_owned()
+                    "pause the branch and stop active tasks before deleting".to_owned()
                 } else {
-                    format!("session is currently occupied on node {holder}")
+                    format!("branch is currently occupied on node {holder}")
                 }));
             }
             if !ahead_peers.is_empty() {
                 claim_guard.release_now().await;
-                match self.sync.sync_session_strict(sid, &ahead_peers).await {
+                match self.sync.sync_graph_strict(&ahead_peers).await {
                     Ok(()) => {}
                     Err(err) if err.0 == axum::http::StatusCode::NOT_FOUND => return Err(err),
                     Err(err) if attempt + 1 >= max_attempts => return Err(err),
                     Err(err) => {
-                        tracing::debug!(%sid, error = %err, "strict sync from ahead peers failed; retrying gate");
+                        tracing::debug!(%bid, error = %err, "strict sync from ahead peers failed; retrying gate");
                     }
                 }
                 if attempt + 1 < max_attempts {
@@ -1128,9 +1123,9 @@ impl ExecPlane {
                     continue;
                 }
                 return Err(Error::conflict(if is_delete {
-                    "session state advanced on cluster peers during delete gate; retry"
+                    "branch state advanced on cluster peers during delete gate; retry"
                 } else {
-                    "session state advanced on cluster peers while starting; retry"
+                    "branch state advanced on cluster peers while starting; retry"
                 }));
             }
             if let Some(holder) = retry_by_claim {
@@ -1149,12 +1144,12 @@ impl ExecPlane {
                 }
                 return Err(Error(
                     axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    "timed out verifying session occupancy with online cluster peers; retry".into(),
+                    "timed out verifying branch occupancy with online cluster peers; retry".into(),
                 ));
             }
 
             if matches!(purpose, GatePurpose::Run { .. }) {
-                let missing_atts = match self.validate_post_probe_run_ready(sid).await {
+                let missing_atts = match self.validate_post_probe_run_ready(bid).await {
                     Ok(v) => v,
                     Err(err) => {
                         claim_guard.release_now().await;
@@ -1163,17 +1158,17 @@ impl ExecPlane {
                 };
                 if require_model_caps && !missing_atts.is_empty() {
                     claim_guard.release_now().await;
-                    self.sync.ensure_session_attachments(sid).await?;
+                    self.sync.ensure_branch_attachments(bid).await?;
                     if attempt + 1 < max_attempts {
                         continue;
                     }
                     return Err(Error::conflict(
-                        "attachments fetched; retry starting session",
+                        "attachments fetched; retry starting branch",
                     ));
                 }
             }
 
-            match self.presence.promote_local_claim_to_committing(sid, &claim_id) {
+            match self.presence.promote_local_claim_to_committing(bid, &claim_id) {
                 Ok(()) => {}
                 Err((msg, retryable)) => {
                     claim_guard.release_now().await;
@@ -1198,35 +1193,35 @@ impl ExecPlane {
         }))
     }
 
-    pub async fn pause_run(&self, app: &App, sid: SessionId, hard: bool) -> Result<Session> {
+    pub async fn pause_run(&self, app: &App, bid: BranchId, hard: bool) -> Result<Branch> {
         if self.presence.known_peer_count() == 0 {
-            return app.pause_local(sid, hard).await;
+            return app.pause_local(bid, hard).await;
         }
-        self.sync.sync_session_on_demand(sid).await?;
-        if self.presence.local_owner(sid).is_some() {
-            return app.pause_local(sid, hard).await;
+        self.sync.sync_graph_on_demand().await?;
+        if self.presence.local_owner(bid).is_some() {
+            return app.pause_local(bid, hard).await;
         }
-        let target = match self.presence.remote_owner(sid) {
+        let target = match self.presence.remote_owner(bid) {
             Some((peer_id, _)) => Some(peer_id),
-            None => self.probe_online_occupancy(sid).await?,
+            None => self.probe_online_occupancy(bid).await?,
         };
         if let Some(peer_id) = target {
             if !self.net.is_peer_online(&peer_id) {
                 return Err(Error(
                     axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    format!("session is running on node {peer_id}, which is not directly reachable from this node"),
+                    format!("branch is running on node {peer_id}, which is not directly reachable from this node"),
                 ));
             }
             let resp = self
                 .exec_rpc(
                     &peer_id,
-                    &ExecReq::PauseRun { session_id: sid, hard },
+                    &ExecReq::PauseRun { branch_id: bid, hard },
                     EXEC_SHORT_TIMEOUT,
                 )
                 .await?;
-            return decode_remote_session(resp, "PauseRun");
+            return decode_remote_branch(resp, "PauseRun");
         }
-        app.pause_local(sid, hard).await
+        app.pause_local(bid, hard).await
     }
 
     fn remote_writer_or_unreach(&self, peer_id: String) -> Result<WriterTarget> {
@@ -1234,43 +1229,43 @@ impl ExecPlane {
             Ok(WriterTarget::Remote(peer_id))
         } else {
             Err(Error::conflict(format!(
-                "session is currently occupied on node {peer_id} (not directly reachable)"
+                "branch is currently occupied on node {peer_id} (not directly reachable)"
             )))
         }
     }
 
-    pub async fn resolve_session_writer(
+    pub async fn resolve_branch_writer(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         probe_remote: bool,
     ) -> Result<WriterTarget> {
-        if self.presence.known_peer_count() == 0 || self.presence.local_owner(sid).is_some() {
+        if self.presence.known_peer_count() == 0 || self.presence.local_owner(bid).is_some() {
             return Ok(WriterTarget::Local);
         }
-        if let Some((peer_id, _)) = self.presence.remote_owner(sid) {
+        if let Some((peer_id, _)) = self.presence.remote_owner(bid) {
             return self.remote_writer_or_unreach(peer_id);
         }
         let local_id = self.presence.local_node_id();
-        if let Some((holder, by_claim)) = self.presence.active_claim_holder_excluding(sid, &local_id) {
+        if let Some((holder, by_claim)) = self.presence.active_claim_holder_excluding(bid, &local_id) {
             if by_claim {
-                return Err(Error::conflict(format!("session run is starting on node {holder}")));
+                return Err(Error::conflict(format!("branch run is starting on node {holder}")));
             }
             return self.remote_writer_or_unreach(holder);
         }
         if probe_remote
             && !self.net.online_peer_ids().is_empty()
-            && let Some(peer_id) = self.probe_online_occupancy(sid).await?
+            && let Some(peer_id) = self.probe_online_occupancy(bid).await?
         {
             return self.remote_writer_or_unreach(peer_id);
         }
-        self.sync.sync_session_on_demand(sid).await?;
+        self.sync.sync_graph_on_demand().await?;
         Ok(WriterTarget::Local)
     }
 
     pub async fn enqueue_remote(
         &self,
         peer_id: &str,
-        sid: SessionId,
+        bid: BranchId,
         content: Value,
         key: Option<String>,
     ) -> Result<(bool, ItemId)> {
@@ -1283,7 +1278,7 @@ impl ExecPlane {
             .exec_rpc(
                 peer_id,
                 &ExecReq::EnqueueMessage {
-                    session_id: sid,
+                    branch_id: bid,
                     content,
                     idempotency_key: key,
                     attachments,
@@ -1297,12 +1292,12 @@ impl ExecPlane {
         }
     }
 
-    pub async fn withdraw_remote(&self, peer_id: &str, sid: SessionId, mid: ItemId) -> Result<()> {
+    pub async fn withdraw_remote(&self, peer_id: &str, bid: BranchId, mid: ItemId) -> Result<()> {
         match self
             .exec_rpc(
                 peer_id,
                 &ExecReq::WithdrawMessage {
-                    session_id: sid,
+                    branch_id: bid,
                     message_id: mid,
                 },
                 EXEC_SHORT_TIMEOUT,
@@ -1314,30 +1309,30 @@ impl ExecPlane {
         }
     }
 
-    pub async fn patch_session_remote(
+    pub async fn patch_branch_remote(
         &self,
         peer_id: &str,
-        sid: SessionId,
+        bid: BranchId,
         fields: Map<String, Value>,
-    ) -> Result<Session> {
+    ) -> Result<Branch> {
         let resp = self
             .exec_rpc(
                 peer_id,
-                &ExecReq::PatchSession { session_id: sid, fields },
+                &ExecReq::PatchBranch { branch_id: bid, fields },
                 EXEC_SHORT_TIMEOUT,
             )
             .await?;
-        decode_remote_session(resp, "PatchSession")
+        decode_remote_branch(resp, "PatchBranch")
     }
 
-    pub async fn acquire_delete_gate(&self, sid: SessionId) -> Result<DeleteGateGuard> {
+    pub async fn acquire_delete_gate(&self, bid: BranchId) -> Result<DeleteGateGuard> {
         if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
             return Ok(DeleteGateGuard {
                 guard: None,
                 _lock: None,
             });
         }
-        let lock_guard = self.start_lock(sid).lock_owned().await;
+        let lock_guard = self.start_lock(bid).lock_owned().await;
         if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
             return Ok(DeleteGateGuard {
                 guard: None,
@@ -1345,7 +1340,7 @@ impl ExecPlane {
             });
         }
         let mut gate = self
-            .acquire_connected_gate(sid, GatePurpose::Delete)
+            .acquire_connected_gate(bid, GatePurpose::Delete)
             .await?;
         Ok(DeleteGateGuard {
             guard: gate.claim_guard.take(),
@@ -1353,31 +1348,31 @@ impl ExecPlane {
         })
     }
 
-    fn remote_runner_for_task(&self, sid: SessionId) -> Result<Option<String>> {
-        if self.presence.local_owner(sid).is_some() {
+    fn remote_runner_for_task(&self, bid: BranchId) -> Result<Option<String>> {
+        if self.presence.local_owner(bid).is_some() {
             return Ok(None);
         }
-        let Some(peer_id) = self.remote_runner_id(sid) else {
+        let Some(peer_id) = self.remote_runner_id(bid) else {
             return Ok(None);
         };
         if !self.net.is_peer_online(&peer_id) {
             return Err(Error(
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 format!(
-                    "session is active on node {peer_id}, which is not directly reachable from this node"
+                    "branch is active on node {peer_id}, which is not directly reachable from this node"
                 ),
             ));
         }
         Ok(Some(peer_id))
     }
 
-    pub async fn list_tasks(&self, sid: SessionId, include_output: bool) -> Result<Value> {
-        if let Some(peer_id) = self.remote_runner_for_task(sid)? {
+    pub async fn list_tasks(&self, bid: BranchId, include_output: bool) -> Result<Value> {
+        if let Some(peer_id) = self.remote_runner_for_task(bid)? {
             return match self
                 .exec_rpc(
                     &peer_id,
                     &ExecReq::ListTasks {
-                        session_id: sid,
+                        branch_id: bid,
                         include_output,
                     },
                     EXEC_SHORT_TIMEOUT,
@@ -1388,17 +1383,17 @@ impl ExecPlane {
                 _ => Err(Error::internal("unexpected remote ListTasks response")),
             };
         }
-        db_list_tasks(&self.db, sid, include_output).await
+        db_list_tasks(&self.db, bid, include_output).await
     }
 
-    pub async fn get_task(&self, sid: SessionId, tid: String) -> Result<Value> {
+    pub async fn get_task(&self, bid: BranchId, tid: String) -> Result<Value> {
         ItemId::from_task_id(&tid).map_err(Error::bad)?;
-        if let Some(peer_id) = self.remote_runner_for_task(sid)? {
+        if let Some(peer_id) = self.remote_runner_for_task(bid)? {
             return match self
                 .exec_rpc(
                     &peer_id,
                     &ExecReq::GetTask {
-                        session_id: sid,
+                        branch_id: bid,
                         task_id: tid,
                     },
                     EXEC_SHORT_TIMEOUT,
@@ -1409,17 +1404,17 @@ impl ExecPlane {
                 _ => Err(Error::internal("unexpected remote GetTask response")),
             };
         }
-        db_get_task(&self.db, sid, &tid).await
+        db_get_task(&self.db, bid, &tid).await
     }
 
-    pub async fn kill_task(&self, sid: SessionId, tid: String) -> Result<Value> {
+    pub async fn kill_task(&self, bid: BranchId, tid: String) -> Result<Value> {
         ItemId::from_task_id(&tid).map_err(Error::bad)?;
-        if let Some(peer_id) = self.remote_runner_for_task(sid)? {
+        if let Some(peer_id) = self.remote_runner_for_task(bid)? {
             return match self
                 .exec_rpc(
                     &peer_id,
                     &ExecReq::KillTask {
-                        session_id: sid,
+                        branch_id: bid,
                         task_id: tid,
                     },
                     EXEC_SHORT_TIMEOUT,
@@ -1430,13 +1425,13 @@ impl ExecPlane {
                 _ => Err(Error::internal("unexpected remote KillTask response")),
             };
         }
-        db_kill_task(&self.db, sid, &tid).await
+        db_kill_task(&self.db, bid, &tid).await
     }
 
     pub(crate) async fn run_event_relay(
         &self,
         hub: Hub,
-        sid: SessionId,
+        bid: BranchId,
         mut runner: watch::Receiver<Option<String>>,
         mut peer: Option<String>,
         cancel: CancellationToken,
@@ -1457,21 +1452,21 @@ impl ExecPlane {
                             tokio::time::sleep(Duration::from_millis(250 << (failures - 1).min(3))).await;
                         }
                         let Ok(_slot) = self.outbound_sse.acquire().await else { return; };
-                        self.relay_events(&hub, sid, id, &cancel, &mut failures).await;
+                        self.relay_events(&hub, bid, id, &cancel, &mut failures).await;
                     }
                 }, if peer.is_some() => { failures = failures.saturating_add(1); }
             }
             // Dropping relay_events stops its QUIC receive stream, including while idle.
-            hub.reset_relay(sid, &cancel, peer.clone());
+            hub.reset_relay(bid, &cancel, peer.clone());
         }
         drop(runner);
-        self.presence.prune_session_watcher(sid);
+        self.presence.prune_branch_watcher(bid);
     }
 
     async fn relay_events(
         &self,
         hub: &Hub,
-        sid: SessionId,
+        bid: BranchId,
         peer: &str,
         cancel: &CancellationToken,
         failures: &mut u32,
@@ -1481,7 +1476,7 @@ impl ExecPlane {
         };
         if write_exec_frame(
             &mut send,
-            &ExecReq::SubscribeSessionEvents { session_id: sid },
+            &ExecReq::SubscribeBranchEvents { branch_id: bid },
         )
         .await
         .is_err()
@@ -1505,7 +1500,7 @@ impl ExecPlane {
                     item_id,
                 }) => {
                     if hub
-                        .relay_event(sid, cancel, &event, &data, item_id)
+                        .relay_event(bid, cancel, &event, &data, item_id)
                         .is_err()
                     {
                         break;
@@ -1550,7 +1545,7 @@ fn peer_ahead_of_local(
 struct ClaimReleaseGuard {
     presence: Arc<PresenceState>,
     plane: Option<Arc<ExecPlane>>,
-    sid: SessionId,
+    bid: BranchId,
     holder_node_id: String,
     claim_id: String,
     peers: Vec<String>,
@@ -1561,14 +1556,14 @@ impl ClaimReleaseGuard {
     fn new(
         presence: Arc<PresenceState>,
         plane: Option<Arc<ExecPlane>>,
-        sid: SessionId,
+        bid: BranchId,
         holder_node_id: String,
         claim_id: String,
     ) -> Self {
         Self {
             presence,
             plane,
-            sid,
+            bid,
             holder_node_id,
             claim_id,
             peers: Vec::new(),
@@ -1589,7 +1584,7 @@ impl ClaimReleaseGuard {
             return None;
         }
         self.armed = false;
-        self.presence.release_local_claim(self.sid, &self.claim_id);
+        self.presence.release_local_claim(self.bid, &self.claim_id);
         let peers = std::mem::take(&mut self.peers);
         if peers.is_empty() {
             return None;
@@ -1602,12 +1597,12 @@ impl ClaimReleaseGuard {
     }
 
     async fn release_now(mut self) {
-        let sid = self.sid;
+        let bid = self.bid;
         let plane = self.plane.take();
         if let Some((peers, holder, claim_id)) = self.release_local_and_take_remote()
             && let Some(plane) = plane
         {
-            broadcast_release_claim(&plane, sid, peers, holder, claim_id).await;
+            broadcast_release_claim(&plane, bid, peers, holder, claim_id).await;
         }
     }
 }
@@ -1617,7 +1612,7 @@ impl Drop for ClaimReleaseGuard {
         if !self.armed {
             return;
         }
-        self.presence.release_local_claim(self.sid, &self.claim_id);
+        self.presence.release_local_claim(self.bid, &self.claim_id);
         if self.peers.is_empty() {
             return;
         }
@@ -1625,11 +1620,11 @@ impl Drop for ClaimReleaseGuard {
             return;
         };
         let peers = std::mem::take(&mut self.peers);
-        let sid = self.sid;
+        let bid = self.bid;
         let holder = std::mem::take(&mut self.holder_node_id);
         let claim_id = std::mem::take(&mut self.claim_id);
         plane.workers.clone().spawn(async move {
-            broadcast_release_claim(&plane, sid, peers, holder, claim_id).await;
+            broadcast_release_claim(&plane, bid, peers, holder, claim_id).await;
         });
     }
 }

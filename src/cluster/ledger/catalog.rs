@@ -5,19 +5,16 @@ use serde_json::{Value, json};
 
 use crate::{
     Error, Result,
-    id::{self, CallId, McpServerId, ModelId, ProfileId, ProviderId, SessionId},
+    id::{self, BranchId, CallId, McpServerId, ModelId, ProviderId},
     store::DbTx,
 };
 use super::{
-    ActiveContextChange, CALLS_SCOPE, CatalogDelta, CatalogMergeOutcome, DELTA_PAGE_LIMIT,
-    ExtKvWire, ExtensionFileWire, ExtensionWire, LlmCallWire, MAX_DELTA_BYTES, McpChange,
-    McpOAuthGrantWire, McpServerWire, ModelWire, ProfileWire, ProviderWire,
-    SessionMergeResult, SessionWire,
-    advance_vector, collect_bounded_metas, current_catalog_rev,
-    ensure_active_head_not_pruned, est_wire_bytes, has_pruned_context_nodes,
-    legacy_byte_lengths, lww_take, lww_take_pair, lww_take_triple, mark_hot_session_dirty,
-    next_catalog_rev, page_rows, read_vector, reconcile_active_context, sanitize_cache_ttl,
-    upsert_tombstoned_session,
+    ActiveContextChange, BranchMergeResult, BranchWire, CALLS_SCOPE, CatalogDelta,
+    CatalogMergeOutcome, DELTA_PAGE_LIMIT, ExtKvWire, ExtensionFileWire, ExtensionWire,
+    LlmCallWire, MAX_DELTA_BYTES, McpChange, McpOAuthGrantWire, McpServerWire, ModelWire,
+    ProviderWire, advance_vector, collect_bounded_metas, current_catalog_rev, est_wire_bytes,
+    legacy_byte_lengths, lww_take, lww_take_pair, lww_take_triple, next_catalog_rev, page_rows,
+    read_vector, reconcile_branch_context, sanitize_cache_ttl, upsert_tombstoned_branch,
 };
 
 pub(crate) fn auth_config_fingerprint(transport: &str, config_json: &str) -> String {
@@ -522,78 +519,12 @@ pub fn merge_mcp_server_wire(
     })
 }
 
-fn reconcile_context_flags(tx: &mut DbTx<'_>, sid: SessionId) -> Result<(bool, bool)> {
-    match reconcile_active_context(tx, sid)? {
+fn reconcile_context_flags(tx: &mut DbTx<'_>, bid: BranchId) -> Result<(bool, bool)> {
+    match reconcile_branch_context(tx, bid)? {
         ActiveContextChange::Switched(_) | ActiveContextChange::Cleared => Ok((true, false)),
         ActiveContextChange::Appended(_) => Ok((false, true)),
         ActiveContextChange::Unchanged | ActiveContextChange::Incomplete => Ok((false, false)),
     }
-}
-
-pub fn merge_profile_wire(tx: &mut DbTx<'_>, w: &ProfileWire) -> Result<bool> {
-    id::observe_id(w.id);
-    id::observe_id(w.model_id);
-    observe_hlcs!(
-        tx, &w.name_ts, &w.description_ts, &w.selection_ts,
-        &w.system_blocks_ts, &w.content_blocks_ts, &w.extensions_ts, &w.deleted_ts
-    );
-    let conn = tx.conn;
-    let mut local = conn
-        .prepare_cached(profile_wire_sql!(" FROM profiles WHERE id=?1"))?
-        .query_row([w.id], profile_wire_from_row)
-        .optional()?;
-    let wire_ttl = sanitize_cache_ttl(w.cache_ttl.as_deref());
-    let mut incoming;
-    let merged = match local.as_mut() {
-        None => {
-            incoming = w.clone();
-            incoming.cache_ttl = wire_ttl;
-            &incoming
-        }
-        Some(p) => {
-            let mut changed = lww_take(&mut p.name, &mut p.name_ts, w.name.clone(), &w.name_ts);
-            changed |= lww_take(&mut p.description, &mut p.description_ts, w.description.clone(), &w.description_ts);
-            changed |= lww_take_triple(
-                &mut p.model_id, &mut p.reasoning_effort, &mut p.cache_ttl, &mut p.selection_ts,
-                w.model_id, w.reasoning_effort.clone(), wire_ttl, &w.selection_ts,
-            );
-            changed |= lww_take(&mut p.system_blocks_json, &mut p.system_blocks_ts, w.system_blocks_json.clone(), &w.system_blocks_ts);
-            changed |= lww_take(&mut p.content_blocks_json, &mut p.content_blocks_ts, w.content_blocks_json.clone(), &w.content_blocks_ts);
-            changed |= lww_take(&mut p.extensions_json, &mut p.extensions_ts, w.extensions_json.clone(), &w.extensions_ts);
-            changed |= lww_take(&mut p.deleted, &mut p.deleted_ts, w.deleted, &w.deleted_ts);
-            if !changed {
-                return Ok(false);
-            }
-            &*p
-        }
-    };
-    let rev = next_catalog_rev(conn)?;
-    conn.prepare_cached(
-        "INSERT INTO profiles(
-            id, name, name_ts, description, description_ts,
-            model_id, reasoning_effort, cache_ttl, selection_ts,
-            system_blocks_json, system_blocks_ts, content_blocks_json, content_blocks_ts,
-            extensions_json, extensions_ts, deleted, deleted_ts, sync_rev
-         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
-         ON CONFLICT(id) DO UPDATE SET
-            name=excluded.name, name_ts=excluded.name_ts,
-            description=excluded.description, description_ts=excluded.description_ts,
-            model_id=excluded.model_id, reasoning_effort=excluded.reasoning_effort,
-            cache_ttl=excluded.cache_ttl, selection_ts=excluded.selection_ts,
-            system_blocks_json=excluded.system_blocks_json, system_blocks_ts=excluded.system_blocks_ts,
-            content_blocks_json=excluded.content_blocks_json, content_blocks_ts=excluded.content_blocks_ts,
-            extensions_json=excluded.extensions_json, extensions_ts=excluded.extensions_ts,
-            deleted=excluded.deleted, deleted_ts=excluded.deleted_ts,
-            sync_rev=excluded.sync_rev",
-    )?
-    .execute(params![
-        w.id, merged.name, merged.name_ts, merged.description, merged.description_ts,
-        merged.model_id, merged.reasoning_effort, merged.cache_ttl, merged.selection_ts,
-        merged.system_blocks_json, merged.system_blocks_ts,
-        merged.content_blocks_json, merged.content_blocks_ts,
-        merged.extensions_json, merged.extensions_ts, merged.deleted, merged.deleted_ts, rev
-    ])?;
-    Ok(true)
 }
 
 pub fn merge_extension_wire(tx: &mut DbTx<'_>, w: &ExtensionWire) -> Result<bool> {
@@ -671,44 +602,58 @@ pub fn merge_ext_kv_wire(tx: &mut DbTx<'_>, w: &ExtKvWire) -> Result<bool> {
     )
 }
 
-pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionMergeResult> {
+pub fn merge_branch_wire(tx: &mut DbTx<'_>, w: &BranchWire) -> Result<BranchMergeResult> {
     id::observe_id(w.id);
     if !w.model_id.is_empty() {
         let _ = id::observe_id_str(&w.model_id);
     }
-    if let Some(pid) = w.profile_id {
-        id::observe_id(pid);
-    }
-    if let Some(head) = w.active_head {
+    if let Some(head) = w.head_commit_id {
         id::observe_id(head);
     }
-    observe_hlcs!(tx, &w.title_ts, &w.status_ts, &w.selection_ts, &w.extensions_ts, &w.active_head_ts);
+    observe_hlcs!(
+        tx,
+        &w.title_ts,
+        &w.status_ts,
+        &w.selection_ts,
+        &w.extensions_ts,
+        &w.head_ts
+    );
     let conn = tx.conn;
 
     let mut local = conn
-        .prepare_cached(session_wire_sql!(" FROM sessions WHERE id=?1"))?
-        .query_row([w.id], session_wire_from_row)
+        .prepare_cached(branch_wire_sql!(" FROM branches WHERE id=?1"))?
+        .query_row([w.id], branch_wire_from_row)
         .optional()?;
 
     if local.as_ref().is_some_and(|s| s.deleted) {
-        return Ok(SessionMergeResult::Unchanged);
+        return Ok(BranchMergeResult::Unchanged);
     }
     if w.deleted {
-        upsert_tombstoned_session(tx, w.id)?;
-        return Ok(SessionMergeResult::Updated {
-            deleted: true, branch_switched: false, context_advanced: false, head_rewritten: false,
+        upsert_tombstoned_branch(tx, w.id)?;
+        return Ok(BranchMergeResult::Updated {
+            deleted: true,
+            head_switched: false,
         });
     }
 
-    let wire_status = if w.status == "paused" { "paused" } else { "idle" };
+    let wire_status = if w.status == "paused" {
+        "paused"
+    } else {
+        "idle"
+    };
     let wire_cache_ttl = sanitize_cache_ttl(w.cache_ttl.as_deref());
-    let wire_exts = if serde_json::from_str::<Value>(&w.extensions_json).is_ok_and(|v| v.is_array()) {
+    let wire_exts = if serde_json::from_str::<Value>(&w.extensions_json)
+        .is_ok_and(|v| v.is_array())
+    {
         w.extensions_json.clone()
     } else {
         "[]".to_owned()
     };
     let wire_err = if wire_status == "paused" {
-        crate::calls::truncate_utf8(w.last_error.as_str(), crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES)
+        crate::calls::truncate_utf8(
+            w.last_error.as_str(),
+            crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES,
+        )
     } else {
         String::new()
     };
@@ -721,15 +666,16 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
             incoming.last_error = wire_err;
             incoming.cache_ttl = wire_cache_ttl;
             incoming.extensions_json = wire_exts;
-            (&incoming, w.active_head.is_some())
+            (&incoming, w.head_commit_id.is_some())
         }
         Some(s) => {
             let mut changed = lww_take(&mut s.title, &mut s.title_ts, w.title.clone(), &w.title_ts);
-            let next_created = if s.created_at == 0 || (w.created_at > 0 && w.created_at < s.created_at) {
-                w.created_at
-            } else {
-                s.created_at
-            };
+            let next_created =
+                if s.created_at == 0 || (w.created_at > 0 && w.created_at < s.created_at) {
+                    w.created_at
+                } else {
+                    s.created_at
+                };
             if next_created != s.created_at {
                 s.created_at = next_created;
                 changed = true;
@@ -739,23 +685,39 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
                 changed = true;
             }
             changed |= lww_take_pair(
-                &mut s.status, &mut s.last_error, &mut s.status_ts,
-                wire_status.to_owned(), wire_err, &w.status_ts,
+                &mut s.status,
+                &mut s.last_error,
+                &mut s.status_ts,
+                wire_status.to_owned(),
+                wire_err,
+                &w.status_ts,
             );
             if !w.model_id.is_empty() {
                 changed |= lww_take_triple(
-                    &mut s.model_id, &mut s.reasoning_effort, &mut s.cache_ttl, &mut s.selection_ts,
-                    w.model_id.clone(), w.reasoning_effort.clone(), wire_cache_ttl, &w.selection_ts,
+                    &mut s.model_id,
+                    &mut s.reasoning_effort,
+                    &mut s.cache_ttl,
+                    &mut s.selection_ts,
+                    w.model_id.clone(),
+                    w.reasoning_effort.clone(),
+                    wire_cache_ttl,
+                    &w.selection_ts,
                 );
             }
-            if s.profile_id.is_none() && w.profile_id.is_some() {
-                s.profile_id = w.profile_id;
-                changed = true;
-            }
-            changed |= lww_take(&mut s.extensions_json, &mut s.extensions_ts, wire_exts, &w.extensions_ts);
-            let head_changed = lww_take(&mut s.active_head, &mut s.active_head_ts, w.active_head, &w.active_head_ts);
+            changed |= lww_take(
+                &mut s.extensions_json,
+                &mut s.extensions_ts,
+                wire_exts,
+                &w.extensions_ts,
+            );
+            let head_changed = lww_take(
+                &mut s.head_commit_id,
+                &mut s.head_ts,
+                w.head_commit_id,
+                &w.head_ts,
+            );
             if !(changed || head_changed) {
-                return Ok(SessionMergeResult::Unchanged);
+                return Ok(BranchMergeResult::Unchanged);
             }
             (&*s, head_changed)
         }
@@ -763,38 +725,49 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
 
     let rev = next_catalog_rev(conn)?;
     conn.prepare_cached(
-        "INSERT INTO sessions(
+        "INSERT INTO branches(
             id, title, title_ts, created_at, updated_at,
             status, last_error, status_ts, model_id, reasoning_effort, cache_ttl, selection_ts,
-            profile_id, extensions_json, extensions_ts, active_head, active_head_ts, deleted, sync_rev
-         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,0,?18)
+            extensions_json, extensions_ts, head_commit_id, head_ts, deleted, sync_rev
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,0,?17)
          ON CONFLICT(id) DO UPDATE SET
             title=excluded.title, title_ts=excluded.title_ts,
             created_at=excluded.created_at, updated_at=excluded.updated_at,
             status=excluded.status, last_error=excluded.last_error, status_ts=excluded.status_ts,
             model_id=excluded.model_id, reasoning_effort=excluded.reasoning_effort,
             cache_ttl=excluded.cache_ttl, selection_ts=excluded.selection_ts,
-            profile_id=coalesce(sessions.profile_id, excluded.profile_id),
             extensions_json=excluded.extensions_json, extensions_ts=excluded.extensions_ts,
-            active_head=excluded.active_head, active_head_ts=excluded.active_head_ts,
+            head_commit_id=excluded.head_commit_id, head_ts=excluded.head_ts,
             sync_rev=excluded.sync_rev",
     )?
     .execute(params![
-        w.id, merged.title, merged.title_ts, merged.created_at, merged.updated_at,
-        merged.status, merged.last_error, merged.status_ts,
-        merged.model_id, merged.reasoning_effort, merged.cache_ttl, merged.selection_ts,
-        merged.profile_id, merged.extensions_json, merged.extensions_ts,
-        merged.active_head, merged.active_head_ts, rev
+        w.id,
+        merged.title,
+        merged.title_ts,
+        merged.created_at,
+        merged.updated_at,
+        merged.status,
+        merged.last_error,
+        merged.status_ts,
+        merged.model_id,
+        merged.reasoning_effort,
+        merged.cache_ttl,
+        merged.selection_ts,
+        merged.extensions_json,
+        merged.extensions_ts,
+        merged.head_commit_id,
+        merged.head_ts,
+        rev
     ])?;
 
-    let head_rewritten = check_context && has_pruned_context_nodes(tx, w.id)? && ensure_active_head_not_pruned(tx, w.id)?;
-    let (branch_switched, context_advanced) = if check_context {
+    let (head_switched, _) = if check_context {
         reconcile_context_flags(tx, w.id)?
     } else {
         (false, false)
     };
-    Ok(SessionMergeResult::Updated {
-        deleted: false, branch_switched: branch_switched || head_rewritten, context_advanced, head_rewritten,
+    Ok(BranchMergeResult::Updated {
+        deleted: false,
+        head_switched,
     })
 }
 
@@ -807,54 +780,58 @@ pub fn merge_llm_call_wire(conn: &Connection, w: &LlmCallWire) -> Result<bool> {
 fn merge_llm_call_row(conn: &Connection, w: &LlmCallWire) -> Result<bool> {
     id::observe_id(w.id);
     id::observe_id(w.model_id);
-    if let Some(sid) = w.session_id {
-        id::observe_id(sid);
+    if let Some(bid) = w.branch_id {
+        id::observe_id(bid);
     }
     if let Some(head) = w.input_head {
         id::observe_id(head);
     }
-    if !matches!(w.status.as_str(), "in_flight" | "succeeded" | "failed" | "cancelled" | "interrupted") {
+    if !matches!(
+        w.status.as_str(),
+        "in_flight" | "succeeded" | "failed" | "cancelled" | "interrupted"
+    ) {
         return Err(Error::bad("invalid llm_calls status"));
     }
 
-    let effective_sid = match w.session_id {
-        Some(sid) => {
+    let effective_bid = match w.branch_id {
+        Some(bid) => {
             let deleted: bool = conn
-                .prepare_cached("SELECT coalesce((SELECT deleted FROM sessions WHERE id=?), 0)")?
-                .query_row([sid], |r| r.get(0))?;
-            (!deleted).then_some(sid)
+                .prepare_cached("SELECT coalesce((SELECT deleted FROM branches WHERE id=?), 0)")?
+                .query_row([bid], |r| r.get(0))?;
+            (!deleted).then_some(bid)
         }
         None => None,
     };
 
-    let existing: Option<(Option<SessionId>, String, i64)> = conn
-        .prepare_cached("SELECT session_id, status, origin_seq FROM llm_calls WHERE id=?")?
+    let existing: Option<(Option<BranchId>, String, i64)> = conn
+        .prepare_cached("SELECT branch_id, status, origin_seq FROM llm_calls WHERE id=?")?
         .query_row([w.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
 
-    let (write_sid, write_seq) = match existing {
-        None => (effective_sid, w.origin_seq),
-        Some((cur_sid, cur_status, cur_seq)) => {
+    let (write_bid, write_seq) = match existing {
+        None => (effective_bid, w.origin_seq),
+        Some((cur_bid, cur_status, cur_seq)) => {
             let cur_terminal = cur_status != "in_flight";
             let in_terminal = w.status != "in_flight";
             let upgrade_status = (!cur_terminal && in_terminal)
                 || (cur_terminal && in_terminal && w.origin_seq > cur_seq);
-            let detach_sid = cur_sid.is_some() && effective_sid.is_none();
-            if !upgrade_status && !detach_sid {
+            let detach_bid = cur_bid.is_some() && effective_bid.is_none();
+            if !upgrade_status && !detach_bid {
                 return Ok(false);
             }
             if !upgrade_status {
-                conn.prepare_cached("UPDATE llm_calls SET session_id=NULL WHERE id=?")?
+                conn.prepare_cached("UPDATE llm_calls SET branch_id=NULL WHERE id=?")?
                     .execute([w.id])?;
                 return Ok(true);
             }
-            let next_sid = effective_sid.and(cur_sid);
-            (next_sid, w.origin_seq.max(cur_seq))
+            let next_bid = effective_bid.and(cur_bid);
+            (next_bid, w.origin_seq.max(cur_seq))
         }
     };
 
-    let bounded_err = w.error_summary.as_deref()
-        .map(|s| crate::calls::truncate_utf8(s, crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES));
+    let bounded_err = w.error_summary.as_deref().map(|s| {
+        crate::calls::truncate_utf8(s, crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES)
+    });
     let bounded_usage = crate::calls::clamp_raw_usage_str(w.raw_usage.clone());
     let bounded_resp_id = crate::calls::clamp_response_id(w.upstream_response_id.clone());
     let bounded_metrics = crate::calls::clamp_metrics_str(w.metrics.clone());
@@ -864,7 +841,7 @@ fn merge_llm_call_row(conn: &Connection, w: &LlmCallWire) -> Result<bool> {
 
     conn.prepare_cached(
         "INSERT INTO llm_calls(
-            id, session_id, model_id, reasoning_effort, cache_ttl, input_end_position, input_head,
+            id, branch_id, model_id, reasoning_effort, cache_ttl, input_end_position, input_head,
             started_at, finished_at, status, upstream_response_id, http_status,
             error_summary, raw_usage, input_uncached_tokens, cache_read_tokens,
             cache_write_tokens, cache_write_1h_tokens, output_tokens, pricing_snapshot, cost_nano_usd,
@@ -872,7 +849,7 @@ fn merge_llm_call_row(conn: &Connection, w: &LlmCallWire) -> Result<bool> {
             retry_count, metrics, origin_node_id, origin_seq
          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(id) DO UPDATE SET
-            session_id=excluded.session_id, finished_at=excluded.finished_at, status=excluded.status,
+            branch_id=excluded.branch_id, finished_at=excluded.finished_at, status=excluded.status,
             upstream_response_id=excluded.upstream_response_id, http_status=excluded.http_status,
             error_summary=excluded.error_summary, raw_usage=excluded.raw_usage,
             input_uncached_tokens=excluded.input_uncached_tokens, cache_read_tokens=excluded.cache_read_tokens,
@@ -884,7 +861,7 @@ fn merge_llm_call_row(conn: &Connection, w: &LlmCallWire) -> Result<bool> {
             metrics=excluded.metrics, origin_seq=excluded.origin_seq",
     )?
     .execute(params![
-        w.id, write_sid, w.model_id, &w.reasoning_effort, &cache_ttl, w.input_end_position, w.input_head,
+        w.id, write_bid, w.model_id, &w.reasoning_effort, &cache_ttl, w.input_end_position, w.input_head,
         w.started_at, w.finished_at, &w.status, &bounded_resp_id, w.http_status,
         &bounded_err, &bounded_usage, w.input_uncached_tokens, w.cache_read_tokens,
         w.cache_write_tokens, nn(w.cache_write_1h_tokens), w.output_tokens, &w.pricing_snapshot, w.cost_nano_usd,
@@ -909,15 +886,14 @@ pub fn apply_catalog_delta(
         };
         if sender_scopes.catalog_write || sender_scopes.secrets_write {
             for p in &delta.providers {
-                mark_cat(merge_provider_wire_with_secret_policy(tx, p, sender_scopes.secrets_write)?.0);
+                mark_cat(
+                    merge_provider_wire_with_secret_policy(tx, p, sender_scopes.secrets_write)?.0,
+                );
             }
         }
         if sender_scopes.catalog_write {
             for m in &delta.models {
                 mark_cat(merge_model_wire(tx, m)?.0);
-            }
-            for p in &delta.profiles {
-                mark_cat(merge_profile_wire(tx, p)?);
             }
             for e in &delta.extensions {
                 mark_cat(merge_extension_wire(tx, e)?);
@@ -941,31 +917,23 @@ pub fn apply_catalog_delta(
             }
         }
         if sender_scopes.sessions_write {
-            for sess in &delta.sessions {
-                if !sess.deleted {
-                    mark_hot_session_dirty(tx, sess.id)?;
-                    out.touched_sessions.push(sess.id);
+            for br in &delta.branches {
+                if !br.deleted {
+                    out.resync_graph = true;
                 }
-                match merge_session_wire(tx, sess)? {
-                    SessionMergeResult::Unchanged => {}
-                    SessionMergeResult::Updated {
+                match merge_branch_wire(tx, br)? {
+                    BranchMergeResult::Unchanged => {}
+                    BranchMergeResult::Updated {
                         deleted,
-                        branch_switched,
-                        context_advanced,
-                        head_rewritten,
+                        head_switched,
                     } => {
                         out.changed = true;
-                        if head_rewritten {
-                            out.notify_catalog = true;
-                        }
                         if deleted {
-                            out.deleted_sessions.insert(sess.id);
+                            out.deleted_branches.insert(br.id);
                         } else {
-                            out.changed_sessions.insert(sess.id);
-                            if branch_switched {
-                                out.switched_sessions.insert(sess.id);
-                            } else if context_advanced {
-                                out.resync_sessions.insert(sess.id);
+                            out.changed_branches.insert(br.id);
+                            if head_switched {
+                                out.switched_branches.insert(br.id);
                             }
                         }
                     }
@@ -1016,11 +984,10 @@ enum CatalogKey {
     Provider(ProviderId),
     Model(ModelId),
     Mcp(McpServerId),
-    Profile(ProfileId),
     Extension(String),
     ExtensionFile(String, String),
     ExtKv(String, String),
-    Session(SessionId),
+    Branch(BranchId),
 }
 
 struct CatalogMeta {
@@ -1038,15 +1005,6 @@ fn model_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ModelWire> {
     })
 }
 
-fn profile_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProfileWire> {
-    from_row_fields!(r, ProfileWire {
-        id, name, name_ts, description, description_ts,
-        model_id, reasoning_effort, cache_ttl, selection_ts,
-        system_blocks_json, system_blocks_ts, content_blocks_json, content_blocks_ts,
-        extensions_json, extensions_ts, deleted, deleted_ts, sync_rev
-    })
-}
-
 fn extension_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExtensionWire> {
     from_row_fields!(r, ExtensionWire {
         id, content_hash, manifest_json, enabled_default,
@@ -1054,21 +1012,21 @@ fn extension_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExtensionW
     })
 }
 
-fn session_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionWire> {
-    from_row_fields!(r, SessionWire {
+fn branch_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BranchWire> {
+    from_row_fields!(r, BranchWire {
         id, title, title_ts, created_at, updated_at, status,
         last_error: |r: &rusqlite::Row<'_>, i| Ok(crate::calls::truncate_utf8(
             &r.get::<_, String>(i)?,
             crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES,
         )),
         status_ts, model_id, reasoning_effort, cache_ttl, selection_ts,
-        profile_id, extensions_json, extensions_ts, active_head, active_head_ts, deleted, sync_rev
+        extensions_json, extensions_ts, head_commit_id, head_ts, deleted, sync_rev
     })
 }
 
 fn call_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LlmCallWire> {
     from_row_fields!(r, LlmCallWire {
-        id, session_id, model_id, reasoning_effort, cache_ttl, input_end_position, input_head,
+        id, branch_id, model_id, reasoning_effort, cache_ttl, input_end_position, input_head,
         started_at, finished_at, status,
         upstream_response_id: |r: &rusqlite::Row<'_>, i| Ok(crate::calls::clamp_response_id(r.get(i)?)),
         http_status,
@@ -1172,16 +1130,6 @@ pub fn read_catalog_delta(
         push_cat(
             size_sql!(
                 has_octet_length,
-                "SELECT id, sync_rev, octet_length(name) + octet_length(description)
-                        + octet_length(system_blocks_json) + octet_length(content_blocks_json)
-                        + octet_length(extensions_json) + 512
-                 FROM profiles WHERE sync_rev > ?1 ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
-            ),
-            |r| Ok(CatalogMeta { sync_rev: r.get(1)?, est_bytes: est_wire_bytes(r.get(2)?, 512, 2, 256), key: CatalogKey::Profile(r.get(0)?) }),
-        )?;
-        push_cat(
-            size_sql!(
-                has_octet_length,
                 "SELECT id, sync_rev, octet_length(manifest_json) + octet_length(config_json) + 384
                  FROM extensions WHERE scope = 'cluster' AND sync_rev > ?1 ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
             ),
@@ -1225,10 +1173,10 @@ pub fn read_catalog_delta(
                 has_octet_length,
                 "SELECT id, sync_rev, octet_length(title) + min(octet_length(last_error), ?1)
                         + coalesce(octet_length(reasoning_effort), 0) + 512
-                 FROM sessions WHERE sync_rev > ?2 ORDER BY sync_rev ASC, id ASC LIMIT (?3+0)"
+                 FROM branches WHERE sync_rev > ?2 ORDER BY sync_rev ASC, id ASC LIMIT (?3+0)"
             ),
             params![crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES as i64, since_rev, DELTA_PAGE_LIMIT as i64],
-            |r| Ok(CatalogMeta { sync_rev: r.get(1)?, est_bytes: est_wire_bytes(r.get(2)?, 512, 2, 512), key: CatalogKey::Session(r.get(0)?) }),
+            |r| Ok(CatalogMeta { sync_rev: r.get(1)?, est_bytes: est_wire_bytes(r.get(2)?, 512, 2, 512), key: CatalogKey::Branch(r.get(0)?) }),
             &mut metas,
             &mut safe_ceiling,
         )?;
@@ -1249,11 +1197,10 @@ pub fn read_catalog_delta(
     let mut providers = Vec::new();
     let mut models = Vec::new();
     let mut servers = Vec::new();
-    let mut profiles = Vec::new();
     let mut extensions = Vec::new();
     let mut ext_files = Vec::new();
     let mut ext_kvs = Vec::new();
-    let mut sessions = Vec::new();
+    let mut branches = Vec::new();
     for (idx, meta) in metas.into_iter().enumerate() {
         if idx > 0 && total_bytes.saturating_add(meta.est_bytes) > MAX_DELTA_BYTES {
             delta.has_more = true;
@@ -1265,11 +1212,10 @@ pub fn read_catalog_delta(
             CatalogKey::Provider(id) => providers.push(id),
             CatalogKey::Model(id) => models.push(id),
             CatalogKey::Mcp(id) => servers.push(id),
-            CatalogKey::Profile(id) => profiles.push(id),
             CatalogKey::Extension(id) => extensions.push(id),
             CatalogKey::ExtensionFile(eid, path) => ext_files.push((eid, path)),
             CatalogKey::ExtKv(eid, k) => ext_kvs.push((eid, k)),
-            CatalogKey::Session(id) => sessions.push(id),
+            CatalogKey::Branch(id) => branches.push(id),
         }
     }
     delta.providers = page_rows(
@@ -1303,14 +1249,6 @@ pub fn read_catalog_delta(
             mcp_wire_from_row,
         )?;
     }
-    delta.profiles = page_rows(
-        conn,
-        profile_wire_sql!(
-            ", j.key FROM json_each(?1) j CROSS JOIN profiles WHERE profiles.id=j.value"
-        ),
-        &profiles,
-        profile_wire_from_row,
-    )?;
     delta.extensions = page_rows(
         conn,
         "SELECT e.id, content_hash, manifest_json, enabled_default, pin_node_id, config_json, deleted, hlc_ts, sync_rev, j.key
@@ -1330,23 +1268,22 @@ pub fn read_catalog_delta(
         ext_kvs,
         |r| from_row_fields!(r, ExtKvWire { ext_id, key, value_json, deleted, hlc_ts, sync_rev }),
     )?;
-    delta.sessions = page_rows(
+    delta.branches = page_rows(
         conn,
-        session_wire_sql!(
-            ", j.key FROM json_each(?1) j CROSS JOIN sessions WHERE sessions.id=j.value"
+        branch_wire_sql!(
+            ", j.key FROM json_each(?1) j CROSS JOIN branches WHERE branches.id=j.value"
         ),
-        &sessions,
-        session_wire_from_row,
+        &branches,
+        branch_wire_from_row,
     )?;
 
     if delta.providers.is_empty()
         && delta.models.is_empty()
         && delta.mcp_servers.is_empty()
-        && delta.profiles.is_empty()
         && delta.extensions.is_empty()
         && delta.extension_files.is_empty()
         && delta.ext_kv.is_empty()
-        && delta.sessions.is_empty()
+        && delta.branches.is_empty()
     {
         delta.next_rev = head_rev;
     } else if !delta.has_more && total_rows > 0 {
@@ -1357,7 +1294,6 @@ pub fn read_catalog_delta(
         return Ok(delta);
     }
 
-    // Two-phase bounded llm_calls fetch past remote_calls_vector.
     let local_calls_vec = read_vector(conn, CALLS_SCOPE)?;
     let mut call_meta_stmt = conn.prepare_cached(size_sql!(
         has_octet_length,
@@ -1418,13 +1354,18 @@ pub fn read_catalog_delta(
             last_seq = last_seq.max(seq);
             selected_calls.push(cid);
         }
-        delta.calls.extend(page_rows(conn, "SELECT llm_calls.id, session_id, model_id, reasoning_effort, cache_ttl, input_end_position, input_head,
+        delta.calls.extend(page_rows(
+            conn,
+            "SELECT llm_calls.id, branch_id, model_id, reasoning_effort, cache_ttl, input_end_position, input_head,
                 started_at, finished_at, status, upstream_response_id, http_status,
                 error_summary, raw_usage, input_uncached_tokens, cache_read_tokens,
                 cache_write_tokens, cache_write_1h_tokens, output_tokens, pricing_snapshot, cost_nano_usd,
                 request_bytes, response_bytes, ttfb_ms, ttft_ms, reasoning_tokens,
                 retry_count, metrics, origin_node_id, origin_seq, j.key
-         FROM json_each(?1) j CROSS JOIN llm_calls WHERE llm_calls.id=j.value", &selected_calls, call_wire_from_row)?);
+         FROM json_each(?1) j CROSS JOIN llm_calls WHERE llm_calls.id=j.value",
+            &selected_calls,
+            call_wire_from_row,
+        )?);
         if !broke_early && !saturated {
             last_seq = local_max;
         } else if saturated {

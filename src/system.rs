@@ -233,7 +233,7 @@ struct SystemInfo {
     mode: &'static str,
     can_update: bool,
     can_restart: bool,
-    active_sessions: i64,
+    active_branches: i64,
     update_status: UpdateJobStatus,
 }
 
@@ -278,11 +278,11 @@ async fn get_info(State(app): State<App>) -> Result<Json<SystemInfo>> {
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let (can_update, can_restart) = (false, false);
 
-    let active_sessions: i64 = app
+    let active_branches: i64 = app
         .db
         .call(|s| {
             let count: i64 = s.conn.query_row(
-                "SELECT count(*) FROM sessions WHERE deleted=0 AND status IN ('running', 'pausing')",
+                "SELECT count(*) FROM branches WHERE deleted=0 AND status IN ('running', 'pausing')",
                 [],
                 |r| r.get(0),
             )?;
@@ -299,7 +299,7 @@ async fn get_info(State(app): State<App>) -> Result<Json<SystemInfo>> {
         mode,
         can_update,
         can_restart,
-        active_sessions,
+        active_branches,
         update_status: app.system.current_status(),
     }))
 }

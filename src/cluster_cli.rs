@@ -104,7 +104,7 @@ enum Command {
         yes: bool,
     },
     Sync {
-        session_id: Option<String>,
+        branch_id: Option<String>,
     },
     Ticket {
         acl: AclOverrides,
@@ -233,10 +233,10 @@ fn subcommand_help(cmd: &str) {
             s.row("-y, --yes", "Skip interactive confirmation prompt");
         }
         "sync" => {
-            s.usage("mygo cluster sync [--session <SID>] [--json]");
+            s.usage("mygo cluster sync [--branch <BID>] [--json]");
             println!("Trigger an immediate sync with online peers.");
             s.section("Options:");
-            s.row("-s, --session <SID>", "Also force-sync a specific session ID");
+            s.row("-b, --branch <BID>", "Also ensure attachments for a specific branch ID");
         }
         "ticket" => {
             s.usage("mygo cluster ticket [OPTIONS]");
@@ -717,19 +717,19 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
             Command::Leave { yes }
         }
         "sync" => {
-            let mut session_id = None;
+            let mut branch_id = None;
             scan_args(
                 &mut iter, &mut connect, &mut json_out, None, PosMode::None,
                 |flag, inline, it| {
-                    if matches!(flag, "-s" | "--session") {
-                        session_id = Some(take_val(it, flag, inline)?);
+                    if matches!(flag, "-b" | "--branch") {
+                        branch_id = Some(take_val(it, flag, inline)?);
                         return Ok(true);
                     }
                     Ok(false)
                 },
                 "cluster sync",
             )?;
-            Command::Sync { session_id }
+            Command::Sync { branch_id }
         }
         "ticket" => {
             let mut acl = AclOverrides::default();
@@ -1669,17 +1669,17 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             println!("Left cluster and returned to standalone mode.");
             Ok(())
         }
-        Command::Sync { session_id } => {
-            let body = session_id.map_or_else(|| json!({}), |sid| json!({ "session_id": sid }));
+        Command::Sync { branch_id } => {
+            let body = branch_id.map_or_else(|| json!({}), |bid| json!({ "branch_id": bid }));
             let resp = send_required(&client, reqwest::Method::POST, "/cluster/sync", Some(&body)).await?;
             if json_out {
                 return Ok(print_json(&resp));
             }
             println!(
-                "Synced: {} peer(s) queried, {} catalog row(s) updated, {} session(s) updated.",
+                "Synced: {} peer(s) queried, {} catalog row(s) updated, graph updated: {}.",
                 resp["peers_queried"].as_u64().unwrap_or(0),
                 resp["catalog_rows_updated"].as_u64().unwrap_or(0),
-                resp["sessions_updated"].as_u64().unwrap_or(0)
+                resp["graph_updated"].as_bool().unwrap_or(false)
             );
             Ok(())
         }

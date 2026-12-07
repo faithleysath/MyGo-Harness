@@ -1,4 +1,4 @@
-import type { RuntimeSnapshot, SessionDiagnostics, SseStatus } from "./types.ts";
+import type { BranchDiagnostics, RuntimeSnapshot, SseStatus } from "./types.ts";
 
 const TOKEN_KEY = "mygo_token";
 let hashToken: string | undefined;
@@ -430,8 +430,8 @@ export function getRuntime(signal?: AbortSignal): Promise<RuntimeSnapshot> {
   return apiFetch<RuntimeSnapshot>("/runtime", { signal });
 }
 
-export function getSessionDiagnostics(sid: string, signal?: AbortSignal): Promise<SessionDiagnostics> {
-  return apiFetch<SessionDiagnostics>(`/sessions/${encodeURIComponent(sid)}/diagnostics`, { signal });
+export function getBranchDiagnostics(bid: string, signal?: AbortSignal): Promise<BranchDiagnostics> {
+  return apiFetch<BranchDiagnostics>(`/branches/${encodeURIComponent(bid)}/diagnostics`, { signal });
 }
 
 export function formatAbsTime(ms: number | null | undefined): string {

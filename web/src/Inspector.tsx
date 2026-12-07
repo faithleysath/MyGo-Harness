@@ -8,12 +8,12 @@ import { Icon } from "./Icons.tsx";
 import { ContentBlocks, extractMessageText, extractReasoningText } from "./Timeline.tsx";
 import { CopyBtn, Lightbox } from "./ui.tsx";
 import type {
+  BranchInfo,
   CallsSummary,
   ContentBlock,
   ContextItem,
   HistoryItem,
   HistoryPayload,
-  SessionInfo,
 } from "./types.ts";
 
 const payloadBytesCache = new WeakMap<HistoryPayload, number>();
@@ -385,7 +385,7 @@ export function TraceView({
       kindOrder={TRACE_KIND_ORDER}
       totalCount={items.length}
       searchPlaceholder={t("Filter id, kind, text…")}
-      emptyText={t("No items recorded in this session yet.")}
+      emptyText={t("No items recorded in this branch yet.")}
       hasMore={hasMore}
       loadingMore={loadingMore}
       tail={tail}
@@ -415,7 +415,7 @@ function mergeContext(prev: ContextItem[], incoming: ContextItem[]): ContextItem
 }
 
 export function ContextView({
-  session,
+  branch,
   items,
   summary,
   ctxLimit,
@@ -423,7 +423,7 @@ export function ContextView({
   nodeNameById,
   multiNode,
 }: {
-  session: SessionInfo;
+  branch: BranchInfo;
   items: HistoryItem[];
   summary: CallsSummary | null;
   ctxLimit: number | null | undefined;
@@ -448,14 +448,14 @@ export function ContextView({
 
   const itemsById = useMemo(() => new Map(items.map((it) => [it.id, it])), [items]);
 
-  const catchUp = useCallback(async (sid: string) => {
+  const catchUp = useCallback(async (bid: string) => {
     catchupCtrlRef.current?.abort();
     const ctrl = new AbortController();
     catchupCtrlRef.current = ctrl;
     try {
       while (!ctrl.signal.aborted) {
         const page = await apiFetch<ContextItem[]>(
-          `/sessions/${sid}/context?after=${lastPosRef.current}&limit=200`,
+          `/branches/${bid}/context?after=${lastPosRef.current}&limit=200`,
           { signal: ctrl.signal }
         );
         if (ctrl.signal.aborted) return;
@@ -483,7 +483,7 @@ export function ContextView({
     void (async () => {
       try {
         const page = await apiFetch<ContextItem[]>(
-          `/sessions/${session.id}/context?tail=true&limit=50`,
+          `/branches/${branch.id}/context?tail=true&limit=50`,
           { signal: ctrl.signal }
         );
         if (ctrl.signal.aborted) return;
@@ -492,7 +492,7 @@ export function ContextView({
         lastPosRef.current = page.length ? page[page.length - 1].position : 0;
         loadedRef.current = true;
         if (refreshNonceRef.current !== startNonce) {
-          void catchUp(session.id);
+          void catchUp(branch.id);
         }
       } catch (e) {
         if (!ctrl.signal.aborted) setErr(errorMessage(e));
@@ -505,13 +505,13 @@ export function ContextView({
       moreCtrlRef.current?.abort();
       catchupCtrlRef.current?.abort();
     };
-  }, [session.id, reloadNonce]);
+  }, [branch.id, reloadNonce]);
 
   useEffect(() => {
     if (!loadedRef.current) return;
-    void catchUp(session.id);
+    void catchUp(branch.id);
     return () => catchupCtrlRef.current?.abort();
-  }, [refreshNonce, session.id, catchUp]);
+  }, [refreshNonce, branch.id, catchUp]);
 
   const loadEarlier = useCallback(async () => {
     if (!ctxItems.length || loadingMore) return;
@@ -523,7 +523,7 @@ export function ContextView({
     setErr("");
     try {
       const older = await apiFetch<ContextItem[]>(
-        `/sessions/${session.id}/context?before=${firstPos}&limit=50`,
+        `/branches/${branch.id}/context?before=${firstPos}&limit=50`,
         { signal: ctrl.signal }
       );
       if (ctrl.signal.aborted) return;
@@ -537,7 +537,7 @@ export function ContextView({
         setLoadingMore(false);
       }
     }
-  }, [ctxItems, loadingMore, session.id]);
+  }, [ctxItems, loadingMore, branch.id]);
 
   const rows = useMemo<InspectorRowData[]>(
     () =>
@@ -552,14 +552,14 @@ export function ContextView({
           key: c.position,
           kind,
           payload: c.payload || {},
-          searchText: [`pos #${c.position}`, c.item_id, c.node_id, c.llm_call_id, originLabel].filter(Boolean).join(" "),
+          searchText: [`pos #${c.position}`, c.item_id, c.commit_id, c.llm_call_id, originLabel].filter(Boolean).join(" "),
           badges: (
             <>
               <span class="pill mono">pos #{c.position}</span>
               {c.item_id ? (
                 <span class="muted small mono">item {c.item_id}</span>
-              ) : c.node_id ? (
-                <span class="muted small mono">node {c.node_id}</span>
+              ) : c.commit_id ? (
+                <span class="muted small mono">commit {c.commit_id}</span>
               ) : null}
               <span class={`kind-badge kind-${kind} mono`}>{kind}</span>
               {c.llm_call_id != null && <span class="muted small mono">call {c.llm_call_id}</span>}

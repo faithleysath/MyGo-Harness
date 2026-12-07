@@ -161,13 +161,13 @@ function renderSummary(nodesToCompact, prevRoundCutoffIdx, cfg, pruneMap) {
       flushToolRun();
       const title = n.payload?.title ? ` ${n.payload.title}` : "";
       const txt = formatContentBlocks(n.payload?.content);
-      blocks.push(`[content ${n.node_id}${title}]\n${escapeLineMarkers(truncateHead(txt, 600))}`);
+      blocks.push(`[content ${n.commit_id}${title}]\n${escapeLineMarkers(truncateHead(txt, 600))}`);
       i += 1;
       continue;
     }
 
     const ik = n.item_kind;
-    const iid = n.item_id || n.node_id;
+    const iid = n.item_id || n.commit_id;
     const payload = n.payload || {};
 
     if (ik === "reasoning") {
@@ -327,7 +327,7 @@ function chooseCutPoint(rawNodes, keepRecentTokens, minNodesToCompact) {
   return {
     msgNodes,
     cutIdx,
-    keptFromNodeId: msgNodes[cutIdx].node_id,
+    keptFromCommitId: msgNodes[cutIdx].commit_id,
     nodesToCompact: msgNodes.slice(0, cutIdx),
   };
 }
@@ -337,36 +337,36 @@ async function performCompaction(ext, opts) {
   const keepTokens = opts && typeof opts.keepRecentTokens === "number"
     ? Math.max(0, Math.floor(opts.keepRecentTokens))
     : cfg.keepRecentTokens;
-  const forceBoundaryNodeId = opts && typeof opts.forceKeptFromNodeId === "string"
-    ? opts.forceKeptFromNodeId
+  const forceBoundaryCommitId = opts && typeof opts.forceKeptFromCommitId === "string"
+    ? opts.forceKeptFromCommitId
     : null;
   const minCompact = opts && opts.emergency ? 1 : 2;
 
-  const rawNodes = await ext.session.readNodes({ include_covered: true });
-  const customNodes = await ext.session.readCustomNodes("compaction-prune");
+  const rawNodes = await ext.branch.readCommits({ include_covered: true });
+  const customNodes = await ext.branch.readCustomCommits("compaction-prune");
   const pruneMap = buildPruneMap(customNodes);
 
   // Locate previous checkpoint boundary (if any) so older rounds fold tool calls
-  let prevKeptNodeId = null;
+  let prevKeptCommitId = null;
   for (let i = rawNodes.length - 1; i >= 0; i--) {
     if (rawNodes[i].kind === "checkpoint") {
-      prevKeptNodeId = rawNodes[i].payload?.kept_from_node_id || null;
+      prevKeptCommitId = rawNodes[i].payload?.kept_from_commit_id || null;
       break;
     }
   }
 
   const msgNodes = rawNodes.filter((n) => n.kind === "message_item" || n.kind === "content_block");
   let cutIdx = -1;
-  let keptFromNodeId = null;
+  let keptFromCommitId = null;
   let nodesToCompact = [];
 
-  if (forceBoundaryNodeId) {
-    const idx = msgNodes.findIndex((n) => n.node_id === forceBoundaryNodeId);
+  if (forceBoundaryCommitId) {
+    const idx = msgNodes.findIndex((n) => n.commit_id === forceBoundaryCommitId);
     if (idx <= 0) {
       return { compacted: false, reason: "no compacted prefix to rebuild" };
     }
     cutIdx = idx;
-    keptFromNodeId = forceBoundaryNodeId;
+    keptFromCommitId = forceBoundaryCommitId;
     nodesToCompact = msgNodes.slice(0, cutIdx);
   } else {
     const choice = chooseCutPoint(rawNodes, keepTokens, minCompact);
@@ -374,29 +374,29 @@ async function performCompaction(ext, opts) {
       return { compacted: false, reason: "history too short to compact" };
     }
     cutIdx = choice.cutIdx;
-    keptFromNodeId = choice.keptFromNodeId;
+    keptFromCommitId = choice.keptFromCommitId;
     nodesToCompact = choice.nodesToCompact;
   }
 
   // Cutoff between previous round(s) and newly compacted round
   let prevRoundCutoffIdx = 0;
-  if (prevKeptNodeId) {
-    const prevIdx = nodesToCompact.findIndex((n) => n.node_id === prevKeptNodeId);
+  if (prevKeptCommitId) {
+    const prevIdx = nodesToCompact.findIndex((n) => n.commit_id === prevKeptCommitId);
     if (prevIdx > 0) prevRoundCutoffIdx = prevIdx;
-    else if (forceBoundaryNodeId) prevRoundCutoffIdx = nodesToCompact.length;
+    else if (forceBoundaryCommitId) prevRoundCutoffIdx = nodesToCompact.length;
   }
 
   const tokensBefore = nodesToCompact.reduce((s, n) => s + estimateTokens(n), 0);
   const summary = renderSummary(nodesToCompact, prevRoundCutoffIdx, cfg, pruneMap);
   const tokensAfter = Math.ceil(summary.length / 4);
 
-  const cp = await ext.session.writeCheckpoint({
+  const cp = await ext.branch.writeCheckpoint({
     summary,
-    kept_from_node_id: keptFromNodeId,
+    kept_from_commit_id: keptFromCommitId,
     tokens_before: tokensBefore,
     metadata: {
       ext_id: "compaction",
-      compacted_nodes: nodesToCompact.length,
+      compacted_commits: nodesToCompact.length,
       tokens_after: tokensAfter,
       pruned_entries: pruneMap.size,
       reason: opts?.reason || "manual",
@@ -405,9 +405,9 @@ async function performCompaction(ext, opts) {
 
   return {
     compacted: true,
-    checkpoint_node_id: cp.id,
-    kept_from_node_id: keptFromNodeId,
-    compacted_nodes: nodesToCompact.length,
+    checkpoint_commit_id: cp.id,
+    kept_from_commit_id: keptFromCommitId,
+    compacted_commits: nodesToCompact.length,
     tokens_before: tokensBefore,
     tokens_after: tokensAfter,
     summary_chars: summary.length,

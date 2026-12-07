@@ -10,7 +10,7 @@ use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
-use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock, Semaphore, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
@@ -24,11 +24,9 @@ use crate::{
             upsert_peer_if_gen_with_live,
         },
         ledger::{
-            self, CALLS_SCOPE, CatalogDelta, McpServerWire, SessionDelta, apply_catalog_delta,
-            apply_session_delta, clear_hot_session_dirty, is_hot_session, is_hot_session_clean,
-            list_dirty_hot_sessions, list_hot_sessions, mark_hot_session_dirty,
-            merge_mcp_server_wire, read_catalog_delta, read_session_delta, read_vector,
-            session_branch_complete, session_mut_scope, session_scope, touch_hot_session,
+            self, CALLS_SCOPE, CatalogDelta, GRAPH_MUT_SCOPE, GRAPH_SCOPE, GraphDelta,
+            McpServerWire, apply_catalog_delta, apply_graph_delta, merge_mcp_server_wire,
+            read_catalog_delta, read_graph_delta, read_vector,
         },
         net::{
             ClusterNet, RPC_BODY_MAX, RPC_BYTE_UNIT, RPC_READ_DEADLINE, RPC_REQ_HEADER_MAX,
@@ -38,17 +36,15 @@ use crate::{
         stun::{WitnessEchoReq, WitnessEchoResp, WitnessOpenReq, WitnessOpenResp},
     },
     events::Hub,
-    id::{AttachmentId, ItemId, McpServerId, SessionId},
-    store::{Db, Store, session},
+    id::{AttachmentId, BranchId, ItemId, McpServerId},
+    store::{Db, Store, branch},
 };
 
 const MAX_ITEM_PAYLOAD_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_CHUNK_CONCURRENCY: usize = 4;
-const SESSION_SYNC_WINDOW: usize = 6;
 const MAX_ATT_BYTE_PERMITS: usize = 128 * 1024 * 1024 / RPC_BYTE_UNIT;
 const ATTACHMENT_HASH_BATCH: usize = 64;
 const MAX_ATTACHMENT_PROBES: usize = 8;
-const MAX_INBOUND_QUEUE: usize = 4096;
 const INBOUND_WORKERS: usize = 4;
 const MAX_BLOCKING_CODEC: usize = 4;
 const OFFLOAD_BYTES_THRESHOLD: usize = 64 * 1024;
@@ -72,20 +68,18 @@ enum RpcReq {
     NotifyDirty {
         gov: bool,
         catalog: bool,
-        sessions: Vec<SessionId>,
+        graph: bool,
     },
     CatalogSync {
         peer_db_epoch: String,
         since_rev: i64,
         calls_vector: BTreeMap<String, i64>,
     },
-    SessionSync {
-        session_id: SessionId,
+    GraphSync {
         vector: BTreeMap<String, i64>,
         mut_vector: BTreeMap<String, i64>,
     },
     GetItemPayloadChunk {
-        session_id: SessionId,
         item_id: ItemId,
         offset: u64,
         len: u32,
@@ -134,7 +128,7 @@ enum RpcResp {
     },
     Ack,
     CatalogDelta(CatalogDelta),
-    SessionDelta(SessionDelta),
+    GraphDelta(GraphDelta),
     ItemPayloadChunk,
     AttachmentsAvailable {
         hashes: Vec<[u8; 32]>,
@@ -173,7 +167,7 @@ fn decode_rpc_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 pub struct SyncSummary {
     pub peers_queried: usize,
     pub catalog_rows_updated: usize,
-    pub sessions_updated: usize,
+    pub graph_updated: bool,
 }
 
 pub(crate) struct OAuthRefreshOutcome {
@@ -185,7 +179,7 @@ pub(crate) struct OAuthRefreshOutcome {
 enum InboundWork {
     Gov { mgen: i64, peer_id: String },
     Catalog { mgen: i64, peer_id: String },
-    Session { mgen: i64, sid: SessionId, peer_id: String },
+    Graph { mgen: i64, peer_id: String },
 }
 
 #[derive(Default)]
@@ -194,16 +188,15 @@ struct InboundState {
     gov_fifo: VecDeque<(i64, String)>,
     catalog_peers: HashSet<(i64, String)>,
     catalog_fifo: VecDeque<(i64, String)>,
-    sessions: HashMap<(i64, SessionId), Vec<String>>,
-    session_fifo: VecDeque<(i64, SessionId)>,
-    total_session_entries: usize,
+    graph_peers: HashSet<(i64, String)>,
+    graph_fifo: VecDeque<(i64, String)>,
 }
 
 #[derive(Default)]
 struct RetryState {
     gov_dirty: bool,
     catalog_dirty: bool,
-    sessions: HashSet<SessionId>,
+    graph_dirty: bool,
     attempts: u32,
     due: Option<Instant>,
 }
@@ -275,7 +268,7 @@ pub struct SyncEngine {
     signal: Arc<ClusterSignal>,
     gov_locks: WeakMap<String, AsyncMutex<()>>,
     catalog_locks: WeakMap<String, AsyncMutex<()>>,
-    session_locks: WeakMap<(SessionId, String), AsyncMutex<()>>,
+    graph_locks: WeakMap<String, AsyncMutex<()>>,
     mcp_locks: WeakMap<McpServerId, AsyncMutex<()>>,
     att_locks: WeakMap<[u8; 32], AsyncMutex<()>>,
     att_byte_budget: Arc<Semaphore>,
@@ -287,8 +280,7 @@ pub struct SyncEngine {
     inbound_notify: Notify,
     outbound_retries: Mutex<HashMap<(i64, String), RetryState>>,
     retry_changed: Notify,
-    sync_now_gate: RwLock<()>,
-    manual_session_locks: WeakMap<SessionId, AsyncMutex<()>>,
+    sync_now_gate: AsyncMutex<()>,
     peer_sync: Mutex<HashMap<String, PeerSyncStats>>,
 }
 
@@ -306,7 +298,7 @@ impl SyncEngine {
             signal,
             gov_locks: WeakMap::default(),
             catalog_locks: WeakMap::default(),
-            session_locks: WeakMap::default(),
+            graph_locks: WeakMap::default(),
             mcp_locks: WeakMap::default(),
             att_locks: WeakMap::default(),
             att_byte_budget: Arc::new(Semaphore::new(MAX_ATT_BYTE_PERMITS)),
@@ -318,8 +310,7 @@ impl SyncEngine {
             inbound_notify: Notify::new(),
             outbound_retries: Mutex::default(),
             retry_changed: Notify::new(),
-            sync_now_gate: RwLock::with_max_readers((), SESSION_SYNC_WINDOW as u32),
-            manual_session_locks: WeakMap::default(),
+            sync_now_gate: AsyncMutex::new(()),
             peer_sync: Mutex::default(),
         })
     }
@@ -367,9 +358,8 @@ impl SyncEngine {
         st.gov_fifo.clear();
         st.catalog_peers.clear();
         st.catalog_fifo.clear();
-        st.sessions.clear();
-        st.session_fifo.clear();
-        st.total_session_entries = 0;
+        st.graph_peers.clear();
+        st.graph_fifo.clear();
         drop(st);
         self.outbound_retries.lock().unwrap().clear();
         self.gov_locks.clear();
@@ -400,23 +390,21 @@ impl SyncEngine {
                 d.providers.len()
                     + d.models.len()
                     + d.mcp_servers.len()
-                    + d.profiles.len()
                     + d.extensions.len()
                     + d.extension_files.len()
                     + d.ext_kv.len()
-                    + d.sessions.len()
+                    + d.branches.len()
                     + d.calls.len()
                     > 24
             }
-            RpcResp::SessionDelta(d) => {
+            RpcResp::GraphDelta(d) => {
                 // Fixed metadata alone can exceed 64 KiB on dense pages. Payloads travel in the body.
                 let rows = d.items.len()
-                    + d.context_nodes.len()
-                    + d.context_edges.len()
-                    + d.node_layout.len()
+                    + d.commits.len()
+                    + d.commit_edges.len()
+                    + d.commit_layout.len()
                     + d.turn_settled.len()
                     + d.invalidated_warnings.len()
-                    + d.pruned_context_nodes.len()
                     + d.attachments.len();
                 rows * 128
                     + d.items
@@ -424,7 +412,7 @@ impl SyncEngine {
                         .filter_map(|i| i.idempotency_key.as_ref())
                         .map(String::len)
                         .sum::<usize>()
-                    + d.context_nodes
+                    + d.commits
                         .iter()
                         .map(|n| n.payload.len())
                         .sum::<usize>()
@@ -471,10 +459,10 @@ impl SyncEngine {
                             out_eng.broadcast_peers().await;
                         }
                         if batch.full_sync {
-                            let _ = out_eng.sync_with_peers(None, None).await;
-                        } else if batch.gov || batch.catalog || !batch.sessions.is_empty() {
+                            let _ = out_eng.sync_with_peers(None).await;
+                        } else if batch.gov || batch.catalog || batch.graph {
                             out_eng
-                                .broadcast_dirty(batch.gov, batch.catalog, batch.sessions, None)
+                                .broadcast_dirty(batch.gov, batch.catalog, batch.graph, None)
                                 .await;
                         }
                     }
@@ -499,18 +487,14 @@ impl SyncEngine {
                                 vec![peer],
                                 state.gov_dirty,
                                 state.catalog_dirty,
-                                state.sessions.into_iter().collect(),
+                                state.graph_dirty,
                                 state.attempts,
                             )
                         }).await;
                         if now >= next_anti_entropy {
                             next_anti_entropy = now + ANTI_ENTROPY_INTERVAL;
-                            // Workers or subscribers can release an over-capacity set without another touch.
-                            if let Err(err) = out_eng.db.call(|s| ledger::evict_cold_sync_sessions(s)).await {
-                                tracing::warn!(%err, "hot session eviction failed");
-                            }
                             if !out_eng.net.online_peer_ids().is_empty() {
-                                let _ = out_eng.sync_with_peers(None, None).await;
+                                let _ = out_eng.sync_with_peers(None).await;
                             }
                         }
                     }
@@ -562,7 +546,7 @@ impl SyncEngine {
         peer: String,
         gov: bool,
         catalog: bool,
-        sessions: &[SessionId],
+        graph: bool,
         attempts: u32,
     ) {
         let mut retries = self.outbound_retries.lock().unwrap();
@@ -576,12 +560,7 @@ impl SyncEngine {
         let st = retries.entry((mgen, peer)).or_default();
         st.gov_dirty |= gov;
         st.catalog_dirty |= catalog;
-        for &sid in sessions {
-            if st.sessions.len() >= MAX_INBOUND_QUEUE {
-                break;
-            }
-            st.sessions.insert(sid);
-        }
+        st.graph_dirty |= graph;
         st.attempts = st.attempts.max(attempts + 1).min(5);
         let delay = match st.attempts {
             1 => 1,
@@ -601,7 +580,7 @@ impl SyncEngine {
         from_peer: String,
         gov: bool,
         catalog: bool,
-        sessions: Vec<SessionId>,
+        graph: bool,
     ) {
         if self.net.membership_gen() != mgen {
             return;
@@ -616,20 +595,8 @@ impl SyncEngine {
         if catalog && st.catalog_peers.insert((mgen, from_peer.clone())) {
             st.catalog_fifo.push_back((mgen, from_peer.clone()));
         }
-        for sid in sessions {
-            let key = (mgen, sid);
-            if st.total_session_entries >= MAX_INBOUND_QUEUE {
-                continue;
-            }
-            let is_new = !st.sessions.contains_key(&key);
-            let list = st.sessions.entry(key).or_default();
-            if !list.contains(&from_peer) {
-                list.push(from_peer.clone());
-                st.total_session_entries += 1;
-            }
-            if is_new {
-                st.session_fifo.push_back(key);
-            }
+        if graph && st.graph_peers.insert((mgen, from_peer.clone())) {
+            st.graph_fifo.push_back((mgen, from_peer));
         }
         drop(st);
         self.inbound_notify.notify_waiters();
@@ -645,17 +612,9 @@ impl SyncEngine {
             st.catalog_peers.remove(&(mgen, peer_id.clone()));
             return Some(InboundWork::Catalog { mgen, peer_id });
         }
-        while let Some((mgen, sid)) = st.session_fifo.pop_front() {
-            if let Some(mut peers) = st.sessions.remove(&(mgen, sid))
-                && let Some(peer_id) = peers.pop()
-            {
-                st.total_session_entries = st.total_session_entries.saturating_sub(1);
-                if !peers.is_empty() {
-                    st.sessions.insert((mgen, sid), peers);
-                    st.session_fifo.push_back((mgen, sid));
-                }
-                return Some(InboundWork::Session { mgen, sid, peer_id });
-            }
+        if let Some((mgen, peer_id)) = st.graph_fifo.pop_front() {
+            st.graph_peers.remove(&(mgen, peer_id.clone()));
+            return Some(InboundWork::Graph { mgen, peer_id });
         }
         None
     }
@@ -671,7 +630,7 @@ impl SyncEngine {
                     && inserted > 0
                     && self.net.membership_gen() == cur_mgen
                 {
-                    self.broadcast_dirty(true, false, Vec::new(), Some(&peer_id))
+                    self.broadcast_dirty(true, false, false, Some(&peer_id))
                         .await;
                 }
             }
@@ -679,37 +638,35 @@ impl SyncEngine {
                 if mgen != cur_mgen {
                     return;
                 }
-                if let Ok(summary) = self.sync_with_peers(Some(&peer_id), None).await
-                    && summary.catalog_rows_updated > 0
+                if let Ok(summary) = self.sync_with_peers(Some(&peer_id)).await
+                    && (summary.catalog_rows_updated > 0 || summary.graph_updated)
                     && self.net.membership_gen() == cur_mgen
                 {
-                    self.broadcast_dirty(false, true, Vec::new(), Some(&peer_id))
-                        .await;
+                    self.broadcast_dirty(
+                        false,
+                        summary.catalog_rows_updated > 0,
+                        summary.graph_updated,
+                        Some(&peer_id),
+                    )
+                    .await;
                 }
             }
-            InboundWork::Session { mgen, sid, peer_id } => {
+            InboundWork::Graph { mgen, peer_id } => {
                 if mgen != cur_mgen {
                     return;
                 }
-                let interested = self
+                let _ = self
                     .db
-                    .call(move |s| {
-                        let hot = is_hot_session(&s.conn, sid)?;
-                        if hot {
-                            mark_hot_session_dirty(&s.conn, sid)?;
-                        }
-                        Ok(s.note_session_sync_hint(sid) || hot)
+                    .call(|s| {
+                        s.note_graph_sync_hint(None);
+                        Ok(())
                     })
-                    .await
-                    .unwrap_or(false);
-                if !interested {
-                    return;
-                }
+                    .await;
                 let (_, changed, _) = self
-                    .pull_session_peers(sid, std::slice::from_ref(&peer_id), mgen)
+                    .pull_graph_peers(std::slice::from_ref(&peer_id), mgen)
                     .await;
                 if changed && self.net.membership_gen() == cur_mgen {
-                    self.broadcast_dirty(false, false, vec![sid], Some(&peer_id))
+                    self.broadcast_dirty(false, false, true, Some(&peer_id))
                         .await;
                 }
             }
@@ -725,7 +682,7 @@ impl SyncEngine {
     ) -> Result<(RpcResp, Vec<u8>)> {
         let _slots = if matches!(
             req,
-            RpcReq::SessionSync { .. }
+            RpcReq::GraphSync { .. }
                 | RpcReq::GetItemPayloadChunk { .. }
                 | RpcReq::GetAttachmentChunk { .. }
         ) {
@@ -995,17 +952,13 @@ impl SyncEngine {
                     None,
                 ))
             }
-            RpcReq::NotifyDirty { gov, catalog, sessions } => {
+            RpcReq::NotifyDirty { gov, catalog, graph } => {
                 let peer_can_push_catalog = peer_gov.acl.data.catalog_write
                     || peer_gov.acl.data.secrets_write
                     || peer_gov.acl.data.sessions_write;
                 let want_catalog = catalog && peer_can_push_catalog && self_acl.data.any_read();
-                let want_sessions = if peer_gov.acl.data.sessions_write && self_acl.data.sessions_read {
-                    sessions.into_iter().take(256).collect()
-                } else {
-                    Vec::new()
-                };
-                self.enqueue_inbound_dirty(conn_gen, from_peer.to_owned(), gov, want_catalog, want_sessions);
+                let want_graph = graph && peer_gov.acl.data.sessions_write && self_acl.data.sessions_read;
+                self.enqueue_inbound_dirty(conn_gen, from_peer.to_owned(), gov, want_catalog, want_graph);
                 Ok((RpcResp::Ack, None))
             }
             RpcReq::CatalogSync { peer_db_epoch, since_rev, calls_vector } => {
@@ -1030,22 +983,22 @@ impl SyncEngine {
                     .await?;
                 Ok((RpcResp::CatalogDelta(delta), None))
             }
-            RpcReq::SessionSync { session_id, vector, mut_vector } => {
+            RpcReq::GraphSync { vector, mut_vector } => {
                 require_sessions_read()?;
                 let mut delta = self
                     .db
                     .call(move |s| {
                         assert_membership_gen(&s.conn, conn_gen)?;
-                        read_session_delta(&s.conn, s.has_octet_length, session_id, &vector, &mut_vector)
+                        read_graph_delta(&s.conn, s.has_octet_length, &vector, &mut_vector)
                     })
                     .await?;
                 let mut body = Vec::with_capacity(delta.items.iter().map(|i| i.payload.len()).sum());
                 for item in &mut delta.items {
                     body.extend_from_slice(std::mem::take(&mut item.payload).as_bytes());
                 }
-                Ok((RpcResp::SessionDelta(delta), Some(body)))
+                Ok((RpcResp::GraphDelta(delta), Some(body)))
             }
-            RpcReq::GetItemPayloadChunk { session_id, item_id, offset, len } => {
+            RpcReq::GetItemPayloadChunk { item_id, offset, len } => {
                 require_sessions_read()?;
                 let req_len = usize::try_from(len).unwrap_or(0);
                 if req_len == 0 || req_len > RPC_BODY_MAX || offset > MAX_ITEM_PAYLOAD_BYTES {
@@ -1055,19 +1008,12 @@ impl SyncEngine {
                     .db
                     .call(move |s| {
                         assert_membership_gen(&s.conn, conn_gen)?;
-                        let deleted: bool = s
-                            .conn
-                            .prepare_cached("SELECT coalesce((SELECT deleted FROM sessions WHERE id=?), 0)")?
-                            .query_row([session_id], |r| r.get(0))?;
-                        if deleted {
-                            return Err(rusqlite::Error::QueryReturnedNoRows.into());
-                        }
                         let start = usize::try_from(offset)
                             .map_err(|_| Error::bad("invalid item payload chunk offset"))?;
                         let rowid: i64 = s
                             .conn
-                            .prepare_cached("SELECT rowid FROM items WHERE id=?1 AND session_id=?2")?
-                            .query_row(params![item_id, session_id], |r| r.get(0))?;
+                            .prepare_cached("SELECT rowid FROM items WHERE id=?1")?
+                            .query_row([item_id], |r| r.get(0))?;
                         let blob = s.conn.blob_open(rusqlite::MAIN_DB, "items", "payload", rowid, true)?;
                         let total = blob.len();
                         if start >= total {
@@ -1202,7 +1148,7 @@ impl SyncEngine {
         if let Err(e) = self.exchange_peers_with(peer_id).await {
             tracing::warn!(%peer_id, error = %e, "peer exchange failed");
         }
-        if let Err(e) = self.sync_with_peers(Some(peer_id), None).await {
+        if let Err(e) = self.sync_with_peers(Some(peer_id)).await {
             tracing::warn!(%peer_id, error = %e, "initial peer sync failed");
         }
         Ok(())
@@ -1299,7 +1245,7 @@ impl SyncEngine {
         &self,
         gov: bool,
         catalog: bool,
-        sessions: Vec<SessionId>,
+        graph: bool,
         exclude_peer: Option<&str>,
     ) {
         let mgen = self.net.membership_gen();
@@ -1309,8 +1255,7 @@ impl SyncEngine {
             .into_iter()
             .filter(|id| exclude_peer != Some(id.as_str()))
             .collect();
-        self.send_dirty(mgen, targets, gov, catalog, sessions, 0)
-            .await;
+        self.send_dirty(mgen, targets, gov, catalog, graph, 0).await;
     }
 
     async fn send_dirty(
@@ -1319,14 +1264,12 @@ impl SyncEngine {
         targets: Vec<String>,
         gov: bool,
         catalog: bool,
-        mut sessions: Vec<SessionId>,
+        graph: bool,
         attempts: u32,
     ) {
-        if targets.is_empty() || (!gov && !catalog && sessions.is_empty()) {
+        if targets.is_empty() || (!gov && !catalog && !graph) {
             return;
         }
-        sessions.sort_unstable();
-        sessions.dedup();
 
         // Filter hints per peer's read scopes so Workers only receive `gov` hints.
         let scopes_by_peer: HashMap<String, gov::DataScopes> = self
@@ -1343,57 +1286,40 @@ impl SyncEngine {
             .await
             .unwrap_or_default();
 
-        let sessions = &sessions;
         let scopes_ref = &scopes_by_peer;
         stream::iter(targets)
             .for_each_concurrent(8, |peer| async move {
                 let peer_scopes = scopes_ref.get(&peer).cloned().unwrap_or_default();
                 let send_gov = gov;
                 let send_catalog = catalog && peer_scopes.any_read();
-                let send_sessions: &[SessionId] = if peer_scopes.sessions_read {
-                    sessions.as_slice()
-                } else {
-                    &[]
-                };
-                if !send_gov && !send_catalog && send_sessions.is_empty() {
+                let send_graph = graph && peer_scopes.sessions_read;
+                if !send_gov && !send_catalog && !send_graph {
                     return;
                 }
-                let chunks = send_sessions.len().max(1);
-                for (idx, start) in (0..chunks).step_by(256).enumerate() {
-                    if self.net.membership_gen() != mgen || !self.net.is_peer_online(&peer) {
-                        break;
-                    }
-                    let end = (start + 256).min(send_sessions.len());
-                    let req = RpcReq::NotifyDirty {
-                        gov: send_gov && idx == 0,
-                        catalog: send_catalog && idx == 0,
-                        sessions: send_sessions[start..end].to_vec(),
-                    };
-                    if let Ok(bytes) = encode_rpc(&req).map(Bytes::from)
-                        && self
-                            .rpc_encoded(&peer, mgen, bytes, RPC_TIMEOUT_SHORT)
-                            .await
-                            .is_ok()
-                    {
-                        continue;
-                    }
-                    self.schedule_retry_dirty(
-                        mgen,
-                        peer,
-                        send_gov && idx == 0,
-                        send_catalog && idx == 0,
-                        &send_sessions[start..],
-                        attempts,
-                    );
-                    break;
+                if self.net.membership_gen() != mgen || !self.net.is_peer_online(&peer) {
+                    return;
                 }
+                let req = RpcReq::NotifyDirty {
+                    gov: send_gov,
+                    catalog: send_catalog,
+                    graph: send_graph,
+                };
+                if let Ok(bytes) = encode_rpc(&req).map(Bytes::from)
+                    && self
+                        .rpc_encoded(&peer, mgen, bytes, RPC_TIMEOUT_SHORT)
+                        .await
+                        .is_ok()
+                {
+                    return;
+                }
+                self.schedule_retry_dirty(mgen, peer, send_gov, send_catalog, send_graph, attempts);
             })
             .await;
     }
 
-    fn unpack_session_delta(delta: &mut SessionDelta, mut body: &[u8]) -> Result<u32> {
+    fn unpack_graph_delta(delta: &mut GraphDelta, mut body: &[u8]) -> Result<u32> {
         if body.len() > RPC_BODY_MAX {
-            return Err(Error::bad("SessionDelta body exceeds limit"));
+            return Err(Error::bad("GraphDelta body exceeds limit"));
         }
         let mut staged = body.len() as u64;
         let mut window = 0;
@@ -1404,9 +1330,9 @@ impl SyncEngine {
                 {
                     let (raw, rest) = body
                         .split_at_checked(len as usize)
-                        .ok_or_else(|| Error::bad("truncated SessionDelta inline payload"))?;
+                        .ok_or_else(|| Error::bad("truncated GraphDelta inline payload"))?;
                     item.payload = std::str::from_utf8(raw)
-                        .map_err(|_| Error::bad("SessionDelta inline payload is not UTF-8"))?
+                        .map_err(|_| Error::bad("GraphDelta inline payload is not UTF-8"))?
                         .to_owned();
                     body = rest;
                 }
@@ -1414,23 +1340,22 @@ impl SyncEngine {
                     staged += len;
                     window = window.max(len.min((RPC_BODY_MAX * MAX_CHUNK_CONCURRENCY) as u64));
                 }
-                _ => return Err(Error::bad("invalid SessionDelta item payload metadata")),
+                _ => return Err(Error::bad("invalid GraphDelta item payload metadata")),
             }
         }
         if !body.is_empty() {
-            return Err(Error::bad("trailing bytes in SessionDelta body"));
+            return Err(Error::bad("trailing bytes in GraphDelta body"));
         }
         let single_oversized = window > 0
             && delta.items.len() == 1
-            && delta.context_nodes.is_empty()
-            && delta.context_edges.is_empty()
-            && delta.node_layout.is_empty()
+            && delta.commits.is_empty()
+            && delta.commit_edges.is_empty()
+            && delta.commit_layout.is_empty()
             && delta.turn_settled.is_empty()
-            && delta.invalidated_warnings.is_empty()
-            && delta.pruned_context_nodes.is_empty();
+            && delta.invalidated_warnings.is_empty();
         if staged > ledger::MAX_DELTA_BYTES as u64 && !single_oversized {
             return Err(Error::bad(
-                "SessionDelta unpacked payload exceeds page budget",
+                "GraphDelta unpacked payload exceeds page budget",
             ));
         }
         Ok(if window == 0 {
@@ -1443,7 +1368,6 @@ impl SyncEngine {
     async fn fetch_item_payload(
         &self,
         peer_id: &str,
-        sid: SessionId,
         item_id: ItemId,
         expected_len: u64,
         expected_hash: [u8; 32],
@@ -1466,7 +1390,6 @@ impl SyncEngine {
                     peer_id,
                     expected_mgen,
                     &RpcReq::GetItemPayloadChunk {
-                        session_id: sid,
                         item_id,
                         offset: offset as u64,
                         len: len as u32,
@@ -1506,11 +1429,11 @@ impl SyncEngine {
         &self,
         peer_id: &str,
         expected_mgen: i64,
-        queue_subscribers: bool,
-    ) -> Result<(usize, bool, Vec<SessionId>)> {
+        queue_graph: bool,
+    ) -> Result<(usize, bool, bool)> {
         let started = std::time::Instant::now();
         let res = self
-            .pull_catalog_from_peer_inner(peer_id, expected_mgen, queue_subscribers)
+            .pull_catalog_from_peer_inner(peer_id, expected_mgen, queue_graph)
             .await;
         let dur_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
         match &res {
@@ -1615,7 +1538,7 @@ impl SyncEngine {
                 self.net.wake_dialer();
             }
             if outcome.read_scopes_expanded {
-                self.enqueue_inbound_dirty(expected_mgen, peer_id.to_owned(), false, true, Vec::new());
+                self.enqueue_inbound_dirty(expected_mgen, peer_id.to_owned(), false, true, true);
             }
             if !has_more {
                 break;
@@ -1628,15 +1551,15 @@ impl SyncEngine {
         &self,
         peer_id: &str,
         expected_mgen: i64,
-        queue_subscribers: bool,
-    ) -> Result<(usize, bool, Vec<SessionId>)> {
+        queue_graph: bool,
+    ) -> Result<(usize, bool, bool)> {
         let (self_scopes, sender_scopes) = self.load_peer_sync_scopes(peer_id, expected_mgen).await?;
         if !self_scopes.any_read()
             || (!sender_scopes.catalog_write
                 && !sender_scopes.secrets_write
                 && !sender_scopes.sessions_write)
         {
-            return Ok((0, true, Vec::new()));
+            return Ok((0, true, false));
         }
 
         let lock = self
@@ -1644,7 +1567,7 @@ impl SyncEngine {
             .get_or_insert_with(peer_id, || AsyncMutex::new(()));
         let _guard = lock.lock().await;
         let mut total_rows = 0usize;
-        let mut touched_sessions = Vec::new();
+        let mut need_graph = false;
         let mut caught_up = false;
         let mut prev_cursor: Option<(String, i64)> = None;
         let mut cursor = None;
@@ -1685,7 +1608,10 @@ impl SyncEngine {
             let row_count = delta.providers.len()
                 + delta.models.len()
                 + delta.mcp_servers.len()
-                + delta.sessions.len()
+                + delta.extensions.len()
+                + delta.extension_files.len()
+                + delta.ext_kv.len()
+                + delta.branches.len()
                 + delta.calls.len();
             let same_cursor = row_count == 0 && cur_epoch == stored_epoch && next_rev == since_rev;
             let pid_w = peer_id.to_owned();
@@ -1695,9 +1621,14 @@ impl SyncEngine {
                 .call(move |s| {
                     assert_membership_gen(&s.conn, expected_mgen)?;
                     if same_cursor {
-                        let up_to_date = if delta.calls_vector.is_empty() { true } else {
+                        let up_to_date = if delta.calls_vector.is_empty() {
+                            true
+                        } else {
                             let committed = read_vector(&s.conn, CALLS_SCOPE)?;
-                            delta.calls_vector.iter().all(|(id, seq)| *seq <= committed.get(id).copied().unwrap_or(0))
+                            delta
+                                .calls_vector
+                                .iter()
+                                .all(|(id, seq)| *seq <= committed.get(id).copied().unwrap_or(0))
                         };
                         if up_to_date {
                             let next = has_more.then(|| catalog_cursor(&s.conn, &pid_w)).transpose()?;
@@ -1724,29 +1655,18 @@ impl SyncEngine {
                 .await?;
 
             cursor = next_cursor;
-            if queue_subscribers {
-                let subscribed: Vec<_> = outcome
-                    .touched_sessions
-                    .into_iter()
-                    .filter(|&sid| self.streams.has_session_subscribers(sid))
-                    .collect();
-                if !subscribed.is_empty() {
-                    self.enqueue_inbound_dirty(
-                        expected_mgen,
-                        peer_id.to_owned(),
-                        false,
-                        false,
-                        subscribed,
-                    );
+            if outcome.resync_graph || !outcome.changed_branches.is_empty() {
+                if queue_graph {
+                    self.enqueue_inbound_dirty(expected_mgen, peer_id.to_owned(), false, false, true);
+                } else {
+                    need_graph = true;
                 }
-            } else {
-                touched_sessions.extend(outcome.touched_sessions);
             }
             if outcome.changed {
                 total_rows += row_count;
             }
             if outcome.notify_catalog {
-                self.signal.notify_changes(true, Vec::new());
+                self.signal.notify_changes(true, false);
             }
             if !has_more {
                 caught_up = true;
@@ -1759,12 +1679,11 @@ impl SyncEngine {
             prev_cursor = Some(cur_key);
         }
 
-        Ok((total_rows, caught_up, touched_sessions))
+        Ok((total_rows, caught_up, need_graph))
     }
 
-    async fn pull_session_from_peer(
+    async fn pull_graph_from_peer(
         &self,
-        sid: SessionId,
         peer_id: &str,
         expected_mgen: i64,
     ) -> Result<(bool, bool)> {
@@ -1774,8 +1693,8 @@ impl SyncEngine {
         }
 
         let lock = self
-            .session_locks
-            .get_or_insert_with(&(sid, peer_id.to_owned()), || AsyncMutex::new(()));
+            .graph_locks
+            .get_or_insert_with(peer_id, || AsyncMutex::new(()));
         let _guard = lock.lock().await;
         let mut any_changed = false;
         let mut caught_up = false;
@@ -1786,43 +1705,32 @@ impl SyncEngine {
             if self.net.membership_gen() != expected_mgen {
                 break;
             }
-            let next = match cursor.take() {
+            let (vector, mut_vector) = match cursor.take() {
                 Some(next) => next,
                 None => {
                     self.db
                         .call(move |s| {
                             assert_membership_gen(&s.conn, expected_mgen)?;
-                            session_cursor(&s.conn, sid)
+                            graph_cursor(&s.conn)
                         })
                         .await?
                 }
-            };
-            let Some((vector, mut_vector)) = next else {
-                caught_up = true;
-                break;
             };
             let (resp, body) = self
                 .rpc(
                     peer_id,
                     expected_mgen,
-                    &RpcReq::SessionSync {
-                        session_id: sid,
-                        vector,
-                        mut_vector,
-                    },
+                    &RpcReq::GraphSync { vector, mut_vector },
                     RPC_TIMEOUT_DATA,
                 )
                 .await?;
-            let RpcResp::SessionDelta(mut delta) = resp else {
-                return Err(Error::bad("unexpected SessionSync response"));
+            let RpcResp::GraphDelta(mut delta) = resp else {
+                return Err(Error::bad("unexpected GraphSync response"));
             };
-            if delta.session_id != sid {
-                return Err(Error::bad("SessionDelta session_id mismatch"));
-            }
             if self.net.membership_gen() != expected_mgen {
                 break;
             }
-            let total_oversized_units = Self::unpack_session_delta(&mut delta, &body)?;
+            let total_oversized_units = Self::unpack_graph_delta(&mut delta, &body)?;
             drop(body);
             let page_budget = if total_oversized_units > 0 {
                 Some(self.acquire_staging_budget(total_oversized_units, "item payload").await?)
@@ -1833,12 +1741,11 @@ impl SyncEngine {
                 if let (Some(len), Some(hash)) = (item.payload_len.take(), item.payload_hash.take())
                 {
                     item.payload = self
-                        .fetch_item_payload(peer_id, sid, item.id, len, hash, expected_mgen)
+                        .fetch_item_payload(peer_id, item.id, len, hash, expected_mgen)
                         .await?;
                 }
             }
             let has_more = delta.has_more;
-            let deleted = delta.deleted;
             let empty = delta.advanced_vector.is_empty() && delta.advanced_mut_vector.is_empty();
             let scopes_w = sender_scopes.clone();
             let (outcome, next_cursor) = self
@@ -1846,16 +1753,14 @@ impl SyncEngine {
                 .call(move |s| {
                     assert_membership_gen(&s.conn, expected_mgen)?;
                     let _budget = page_budget;
-                    let outcome = s.tx_silent(|tx| apply_session_delta(tx, &delta, &scopes_w))?;
+                    let outcome = s.tx_silent(|tx| apply_graph_delta(tx, &delta, &scopes_w))?;
                     if outcome.has_null_attachments {
                         s.presence.set_has_null_attachments(true);
                     }
-                    publish_session_merge(s, sid, &outcome)?;
+                    publish_graph_merge(s, &outcome)?;
                     Ok((
                         outcome,
-                        (has_more && !deleted)
-                            .then(|| session_cursor(&s.conn, sid))
-                            .transpose()?,
+                        has_more.then(|| graph_cursor(&s.conn)).transpose()?,
                     ))
                 })
                 .await?;
@@ -1863,10 +1768,7 @@ impl SyncEngine {
             if outcome.changed {
                 any_changed = true;
             }
-            if outcome.catalog_changed {
-                self.signal.notify_changes(true, Vec::new());
-            }
-            if deleted || !has_more {
+            if !has_more {
                 caught_up = true;
                 break;
             }
@@ -1880,9 +1782,9 @@ impl SyncEngine {
         Ok((any_changed, caught_up))
     }
 
-    async fn is_session_deleted_local(&self, sid: SessionId) -> Result<bool> {
+    async fn is_branch_deleted_local(&self, bid: BranchId) -> Result<bool> {
         self.db
-            .call(move |s| Ok(session_deleted(&s.conn, sid)? == Some(true)))
+            .call(move |s| Ok(branch_deleted(&s.conn, bid)? == Some(true)))
             .await
     }
 
@@ -1890,15 +1792,15 @@ impl SyncEngine {
         &self,
         peers: &[String],
         mgen: i64,
-        queue_subscribers: bool,
-    ) -> (usize, usize, Option<Error>, HashSet<SessionId>) {
+        queue_graph: bool,
+    ) -> (usize, usize, Option<Error>, bool) {
         let mut ok_count = 0;
         let mut rows_updated = 0;
         let mut first_err = None;
-        let mut touched_sessions = HashSet::new();
+        let mut need_graph = false;
         let mut pulls = stream::iter(peers.iter().cloned())
             .map(|peer| async move {
-                self.pull_catalog_from_peer(&peer, mgen, queue_subscribers)
+                self.pull_catalog_from_peer(&peer, mgen, queue_graph)
                     .await
                     .map_err(|err| {
                         Error(
@@ -1910,9 +1812,9 @@ impl SyncEngine {
             .buffer_unordered(4);
         while let Some(result) = pulls.next().await {
             match result {
-                Ok((rows, caught_up, touched)) => {
+                Ok((rows, caught_up, wants_graph)) => {
                     rows_updated += rows;
-                    touched_sessions.extend(touched);
+                    need_graph |= wants_graph;
                     ok_count += usize::from(caught_up);
                     if !caught_up {
                         first_err.get_or_insert_with(|| {
@@ -1928,33 +1830,19 @@ impl SyncEngine {
                 }
             }
         }
-        (ok_count, rows_updated, first_err, touched_sessions)
+        (ok_count, rows_updated, first_err, need_graph)
     }
 
-    async fn pull_session_peers(
+    async fn pull_graph_peers(
         &self,
-        sid: SessionId,
         peers: &[String],
         mgen: i64,
     ) -> (usize, bool, Option<Error>) {
         let mut ok_count = 0usize;
         let mut any_changed = false;
-        // The token lives only for this pull. A later catalog merge retires it on the store thread.
-        let (hot_dirty, proof) = match self
+        let proof = match self
             .db
-            .call(move |s| {
-                let dirty = s
-                    .conn
-                    .prepare_cached(
-                        "SELECT 1 FROM sync_hot_sessions WHERE session_id=?1 AND dirty=1",
-                    )?
-                    .exists([sid])?;
-                let pending = dirty || s.pending_stream_sync.contains(&sid);
-                Ok((
-                    dirty,
-                    pending.then(|| s.hot_sync_pulls.get_or_insert_with(&sid, || ())),
-                ))
-            })
+            .call(move |s| Ok(s.graph_sync_pulls.get_or_insert_with(&0u8, || ())))
             .await
         {
             Ok(proof) => proof,
@@ -1966,12 +1854,12 @@ impl SyncEngine {
                 if self.net.membership_gen() != mgen {
                     return Err(Error::conflict("membership generation changed"));
                 }
-                self.pull_session_from_peer(sid, &peer_id, mgen)
+                self.pull_graph_from_peer(&peer_id, mgen)
                     .await
                     .map_err(|err| {
                         Error(
                             StatusCode::SERVICE_UNAVAILABLE,
-                            format!("session sync with peer {peer_id} failed: {}", err.1),
+                            format!("graph sync with peer {peer_id} failed: {}", err.1),
                         )
                     })
             })
@@ -1987,7 +1875,7 @@ impl SyncEngine {
                     if first_err.is_none() {
                         first_err = Some(Error(
                             StatusCode::GATEWAY_TIMEOUT,
-                            "session sync truncated before catching up".into(),
+                            "graph sync truncated before catching up".into(),
                         ));
                     }
                 }
@@ -2001,7 +1889,6 @@ impl SyncEngine {
         if ok_count == peers.len()
             && first_err.is_none()
             && !peers.is_empty()
-            && let Some(proof) = proof
             && self.net.membership_gen() == mgen
             && self
                 .net
@@ -2013,11 +1900,8 @@ impl SyncEngine {
                 .db
                 .call(move |s| {
                     assert_membership_gen(&s.conn, mgen)?;
-                    if Arc::ptr_eq(&proof, &s.hot_sync_pulls.get_or_insert_with(&sid, || ())) {
-                        if hot_dirty {
-                            clear_hot_session_dirty(&s.conn, sid)?;
-                        }
-                        s.pending_stream_sync.remove(&sid);
+                    if Arc::ptr_eq(&proof, &s.graph_sync_pulls.get_or_insert_with(&0u8, || ())) {
+                        s.pending_stream_sync.clear();
                     }
                     Ok(())
                 })
@@ -2027,21 +1911,7 @@ impl SyncEngine {
         (ok_count, any_changed, first_err)
     }
 
-    pub async fn sync_with_peers(
-        &self,
-        specific_peer: Option<&str>,
-        target_session: Option<SessionId>,
-    ) -> Result<SyncSummary> {
-        self.sync_selected_peers(specific_peer, target_session, false)
-            .await
-    }
-
-    async fn sync_selected_peers(
-        &self,
-        specific_peer: Option<&str>,
-        target_session: Option<SessionId>,
-        include_clean_hot: bool,
-    ) -> Result<SyncSummary> {
+    pub async fn sync_with_peers(&self, specific_peer: Option<&str>) -> Result<SyncSummary> {
         let mgen = self.net.membership_gen();
         let peers = match specific_peer {
             Some(p) if self.net.is_peer_online(p) => vec![p.to_owned()],
@@ -2052,7 +1922,7 @@ impl SyncEngine {
             return Ok(SyncSummary {
                 peers_queried: 0,
                 catalog_rows_updated: 0,
-                sessions_updated: 0,
+                graph_updated: false,
             });
         }
 
@@ -2063,86 +1933,37 @@ impl SyncEngine {
             })
             .await;
 
-        let (_, catalog_rows_updated, _, touched) = self
-            .pull_catalog_peers(&peers, mgen, target_session.is_some())
-            .await;
-        let sessions = match target_session {
-            Some(sid) => vec![sid],
-            None => {
-                self.db
-                    .call(move |s| {
-                        let mut sessions = if include_clean_hot {
-                            list_hot_sessions(&s.conn)?
-                        } else {
-                            list_dirty_hot_sessions(&s.conn)?
-                        };
-                        // A catalog cursor can advance even if its subsequent SSE body pull fails or is cancelled.
-                        if !touched.is_empty() || !s.pending_stream_sync.is_empty() {
-                            s.pending_stream_sync = s
-                                .streams
-                                .subscribed_sessions()
-                                .into_iter()
-                                .filter(|sid| {
-                                    touched.contains(sid) || s.pending_stream_sync.contains(sid)
-                                })
-                                .collect();
-                            sessions.extend(&s.pending_stream_sync);
-                            sessions.sort_unstable();
-                            sessions.dedup();
-                        }
-                        Ok(sessions)
-                    })
-                    .await?
-            }
-        };
-
-        let mut pulls = stream::iter(sessions)
-            .map(|sid| self.pull_session_peers(sid, &peers, mgen))
-            .buffer_unordered(SESSION_SYNC_WINDOW);
-        let mut sessions_updated = 0usize;
-        while let Some((_, updated, _)) = pulls.next().await {
-            sessions_updated += usize::from(updated);
-            if self.net.membership_gen() != mgen {
-                break;
-            }
-        }
+        let (_, catalog_rows_updated, _, _) = self.pull_catalog_peers(&peers, mgen, false).await;
+        let (_, graph_updated, _) = self.pull_graph_peers(&peers, mgen).await;
 
         Ok(SyncSummary {
             peers_queried: peers.len(),
             catalog_rows_updated,
-            sessions_updated,
+            graph_updated,
         })
     }
 
-    pub async fn sync_session_strict(&self, sid: SessionId, peers: &[String]) -> Result<()> {
-        self.sync_session_peers(sid, peers, true).await
+    pub async fn sync_graph_strict(&self, peers: &[String]) -> Result<()> {
+        self.sync_graph_peers(peers, true).await
     }
 
-    pub async fn sync_session_best_effort(&self, sid: SessionId) -> Result<()> {
+    pub async fn sync_graph_best_effort(&self) -> Result<()> {
         let peers = self.net.online_peer_ids();
-        self.sync_session_peers(sid, &peers, false).await
+        self.sync_graph_peers(&peers, false).await
     }
 
-    async fn sync_session_peers(
-        &self,
-        sid: SessionId,
-        peers: &[String],
-        strict: bool,
-    ) -> Result<()> {
-        if self.is_session_deleted_local(sid).await? {
-            return Err(rusqlite::Error::QueryReturnedNoRows.into());
-        }
+    async fn sync_graph_peers(&self, peers: &[String], strict: bool) -> Result<()> {
         let mgen = self.net.membership_gen();
         if !peers.is_empty() {
-            let ((_, _, catalog_err, _), (_, _, session_err)) = tokio::join!(
-                self.pull_catalog_peers(peers, mgen, true),
-                self.pull_session_peers(sid, peers, mgen),
+            let ((_, _, catalog_err, _), (_, _, graph_err)) = tokio::join!(
+                self.pull_catalog_peers(peers, mgen, false),
+                self.pull_graph_peers(peers, mgen),
             );
             if strict {
                 if let Some(err) = catalog_err {
                     return Err(err);
                 }
-                if let Some(err) = session_err {
+                if let Some(err) = graph_err {
                     return Err(err);
                 }
             }
@@ -2150,128 +1971,89 @@ impl SyncEngine {
                 return Err(Error::conflict("membership generation changed"));
             }
         }
-        self.db
-            .call(move |s| {
-                if session_deleted(&s.conn, sid)? != Some(false) {
-                    return Err(rusqlite::Error::QueryReturnedNoRows.into());
-                }
-                Ok(())
-            })
-            .await
+        Ok(())
     }
 
-    pub async fn sync_now(&self, session_id: Option<SessionId>) -> Result<SyncSummary> {
-        let Some(sid) = session_id else {
-            let _exclusive = self.sync_now_gate.write().await;
-            return self.sync_selected_peers(None, None, true).await;
-        };
-        let lock = self
-            .manual_session_locks
-            .get_or_insert_with(&sid, || AsyncMutex::new(()));
-        let _session = lock.lock().await;
-        let _gate = self.sync_now_gate.read().await;
-        if self.is_session_deleted_local(sid).await? {
+    pub async fn sync_now(&self, branch_id: Option<BranchId>) -> Result<SyncSummary> {
+        let _exclusive = self.sync_now_gate.lock().await;
+        if let Some(bid) = branch_id
+            && self.is_branch_deleted_local(bid).await?
+        {
             return Err(rusqlite::Error::QueryReturnedNoRows.into());
         }
-
         let mgen = self.net.membership_gen();
         let peers = self.net.online_peer_ids();
-        let (catalog_ok, catalog_rows_updated, first_cat_err, _) =
-            self.pull_catalog_peers(&peers, mgen, true).await;
-        let online = !peers.is_empty();
-        let state_after_cat = self
-            .db
-            .call(move |s| {
-                let row = session_deleted(&s.conn, sid)?;
-                if row == Some(false) {
-                    s.transaction(|tx| {
-                        touch_hot_session(tx, sid, crate::utc::now_ms())?;
-                        if online {
-                            mark_hot_session_dirty(tx, sid)?;
-                        }
-                        Ok(())
-                    })?;
-                    s.hot_sync_pulls.remove(&sid);
+        if peers.is_empty() {
+            if let Some(bid) = branch_id {
+                let state = self.db.call(move |s| branch_deleted(&s.conn, bid)).await?;
+                if state != Some(false) {
+                    return Err(rusqlite::Error::QueryReturnedNoRows.into());
                 }
-                Ok(row)
+            }
+            return Ok(SyncSummary {
+                peers_queried: 0,
+                catalog_rows_updated: 0,
+                graph_updated: false,
+            });
+        }
+
+        stream::iter(peers.iter().cloned())
+            .for_each_concurrent(4, |peer| async move {
+                let _ = self.pull_gov_from_peer(&peer, mgen).await;
             })
-            .await?;
-        match state_after_cat {
-            Some(true) => return Err(rusqlite::Error::QueryReturnedNoRows.into()),
-            None => {
-                if let Some(err) = first_cat_err {
-                    return Err(err);
+            .await;
+
+        let (catalog_ok, catalog_rows_updated, first_cat_err, _) =
+            self.pull_catalog_peers(&peers, mgen, false).await;
+        let (graph_ok, graph_updated, first_graph_err) = self.pull_graph_peers(&peers, mgen).await;
+
+        if let Some(bid) = branch_id {
+            let state = self.db.call(move |s| branch_deleted(&s.conn, bid)).await?;
+            match state {
+                Some(true) => return Err(rusqlite::Error::QueryReturnedNoRows.into()),
+                None => {
+                    if let Some(err) = first_cat_err {
+                        return Err(err);
+                    }
+                    if catalog_ok < peers.len() {
+                        return Err(Error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "unable to reach all cluster peers to verify branch".into(),
+                        ));
+                    }
+                    return Err(rusqlite::Error::QueryReturnedNoRows.into());
                 }
-                if !peers.is_empty() && catalog_ok < peers.len() {
-                    return Err(Error(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "unable to reach all cluster peers to verify session".into(),
-                    ));
+                Some(false) => {
+                    if graph_ok == 0 {
+                        return Err(first_graph_err.unwrap_or_else(|| {
+                            Error(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "failed to sync graph from peers".into(),
+                            )
+                        }));
+                    }
+                    let _ = self.ensure_branch_attachments(bid).await;
                 }
-                return Err(rusqlite::Error::QueryReturnedNoRows.into());
             }
-            Some(false) => {}
         }
 
-        let mut session_updated = false;
-        if !peers.is_empty() {
-            let (session_ok, changed, first_sess_err) =
-                self.pull_session_peers(sid, &peers, mgen).await;
-            session_updated = changed;
-            if session_ok == 0 {
-                return Err(first_sess_err.unwrap_or_else(|| {
-                    Error(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "failed to sync session from peers".into(),
-                    )
-                }));
-            }
-            if self.is_session_deleted_local(sid).await? {
-                return Err(rusqlite::Error::QueryReturnedNoRows.into());
-            }
-        }
-
-        let _ = self.ensure_session_attachments(sid).await;
         Ok(SyncSummary {
             peers_queried: peers.len(),
             catalog_rows_updated,
-            sessions_updated: usize::from(session_updated),
+            graph_updated,
         })
     }
 
-    pub async fn sync_session_on_demand(&self, sid: SessionId) -> Result<()> {
-        let mgen = self.net.membership_gen();
+    pub async fn sync_graph_on_demand(&self) -> Result<()> {
         let peers = self.net.online_peer_ids();
-        let offline = peers.is_empty();
-        let (known, ready) = self
-            .db
-            .call(move |s| {
-                let state = session_deleted(&s.conn, sid)?;
-                if state == Some(true) {
-                    return Err(rusqlite::Error::QueryReturnedNoRows.into());
-                }
-                let known = state.is_some();
-                let ready = offline
-                    || (known
-                        && is_hot_session_clean(&s.conn, sid)?
-                        && session_branch_complete(&s.conn, sid)?);
-                Ok((known, ready))
-            })
-            .await?;
-        if ready {
+        if peers.is_empty() {
             return Ok(());
         }
-        if !known {
-            tokio::join!(
-                self.pull_catalog_peers(&peers, mgen, true),
-                self.pull_session_peers(sid, &peers, mgen),
-            );
-        } else {
-            self.pull_session_peers(sid, &peers, mgen).await;
-        }
-        if self.is_session_deleted_local(sid).await? {
-            return Err(rusqlite::Error::QueryReturnedNoRows.into());
-        }
+        let mgen = self.net.membership_gen();
+        tokio::join!(
+            self.pull_catalog_peers(&peers, mgen, false),
+            self.pull_graph_peers(&peers, mgen),
+        );
         Ok(())
     }
 
@@ -2500,10 +2282,10 @@ impl SyncEngine {
             .await
     }
 
-    pub async fn ensure_session_attachments(&self, sid: SessionId) -> Result<()> {
+    pub async fn ensure_branch_attachments(&self, bid: BranchId) -> Result<()> {
         let missing = self
             .db
-            .call(move |s| crate::media::missing_session_context_attachments(&s.conn, sid))
+            .call(move |s| crate::media::missing_branch_context_attachments(&s.conn, bid))
             .await?;
         for ids in missing.chunks(ATTACHMENT_HASH_BATCH) {
             self.ensure_attachment_batch(ids).await?;
@@ -2665,7 +2447,7 @@ impl SyncEngine {
             })
             .await?;
         if changed && notify_on_change {
-            self.signal.notify_changes(true, Vec::new());
+            self.signal.notify_changes(true, false);
         }
         Ok(changed)
     }
@@ -2685,41 +2467,40 @@ fn catalog_cursor(
     conn: &rusqlite::Connection,
     peer: &str,
 ) -> Result<(String, i64, BTreeMap<String, i64>)> {
-    let (epoch, rev) = conn.prepare_cached("SELECT remote_db_epoch, last_remote_rev FROM peer_catalog_cursors WHERE peer_node_id=?")?
-        .query_row([peer], |r| Ok((r.get(0)?, r.get(1)?))).optional()?.unwrap_or_default();
+    let (epoch, rev) = conn
+        .prepare_cached("SELECT remote_db_epoch, last_remote_rev FROM peer_catalog_cursors WHERE peer_node_id=?")?
+        .query_row([peer], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .unwrap_or_default();
     Ok((epoch, rev, read_vector(conn, CALLS_SCOPE)?))
 }
 
-fn session_deleted(conn: &rusqlite::Connection, sid: SessionId) -> Result<Option<bool>> {
+fn branch_deleted(conn: &rusqlite::Connection, bid: BranchId) -> Result<Option<bool>> {
     Ok(conn
-        .prepare_cached("SELECT deleted FROM sessions WHERE id=?1")?
-        .query_row([sid], |r| r.get(0))
+        .prepare_cached("SELECT deleted FROM branches WHERE id=?1")?
+        .query_row([bid], |r| r.get(0))
         .optional()?)
 }
 
-fn session_cursor(
+fn graph_cursor(
     conn: &rusqlite::Connection,
-    sid: SessionId,
-) -> Result<Option<(BTreeMap<String, i64>, BTreeMap<String, i64>)>> {
-    if session_deleted(conn, sid)? == Some(true) {
-        return Ok(None);
-    }
-    let v = read_vector(conn, &session_scope(sid))?;
-    let mv = read_vector(conn, &session_mut_scope(sid))?;
-    Ok(Some((v, mv)))
+) -> Result<(BTreeMap<String, i64>, BTreeMap<String, i64>)> {
+    let v = read_vector(conn, GRAPH_SCOPE)?;
+    let mv = read_vector(conn, GRAPH_MUT_SCOPE)?;
+    Ok((v, mv))
 }
 
-fn abort_active_session_worker(s: &mut Store, sid: SessionId) {
-    if let Some(ctrl) = s.active.remove(&sid) {
+fn abort_active_branch_worker(s: &mut Store, bid: BranchId) {
+    if let Some(ctrl) = s.active.remove(&bid) {
         ctrl.soft.cancel();
         ctrl.hard.cancel();
     }
-    s.pending_wakes.remove(&sid);
-    crate::codemode::stop_session(s, sid);
-    let _ = s.tx().clear_session_local_status(sid);
-    s.refresh_local_presence(sid);
-    s.bump_run_gen(sid);
-    s.bump_reset_gen(sid);
+    s.pending_wakes.remove(&bid);
+    crate::codemode::stop_branch(s, bid);
+    let _ = s.tx().clear_branch_local_status(bid);
+    s.refresh_local_presence(bid);
+    s.bump_run_gen(bid);
+    s.bump_reset_gen(bid);
 }
 
 fn apply_pex_peers(
@@ -2739,29 +2520,31 @@ fn apply_pex_peers(
     Ok(changed)
 }
 
-fn cleanup_deleted_session(s: &mut Store, sid: SessionId) {
-    abort_active_session_worker(s, sid);
-    s.mcp.forget_session(sid);
-    s.streams.remove_session(sid);
-    s.wake_sequences.remove(&sid);
-    s.publish_global("session.deleted", json!({ "id": sid }));
+fn cleanup_deleted_branch(s: &mut Store, bid: BranchId) {
+    abort_active_branch_worker(s, bid);
+    s.mcp.forget_branch(bid);
+    s.streams.remove_branch(bid);
+    s.wake_sequences.remove(&bid);
+    s.publish_global("branch.deleted", json!({ "id": bid }));
 }
 
-fn publish_session_updated(s: &mut Store, sid: SessionId, also_created: bool) {
-    if let Ok(info) = session(&s.conn, sid) {
-        let data = json!(s.session_view(info));
-        s.streams.publish_session(sid, "session.updated", data.clone());
+fn publish_branch_updated(s: &mut Store, bid: BranchId, also_created: bool) {
+    if let Ok(info) = branch(&s.conn, bid) {
+        let data = json!(s.branch_view(info));
+        s.streams.publish_branch(bid, "branch.updated", data.clone());
         if also_created {
-            s.publish_global("session.created", data.clone());
+            s.publish_global("branch.created", data.clone());
         }
-        s.publish_global("session.updated", data);
+        s.publish_global("branch.updated", data);
     }
 }
 
 fn publish_catalog_merge(s: &mut Store, outcome: &ledger::CatalogMergeOutcome) -> Result<()> {
-    // Every catalog touch invalidates older in-flight proofs, even for identical cover fields.
-    for sid in &outcome.touched_sessions {
-        s.note_session_sync_hint(*sid);
+    if outcome.resync_graph || !outcome.changed_branches.is_empty() {
+        s.note_graph_sync_hint(None);
+        for &bid in &outcome.changed_branches {
+            s.note_graph_sync_hint(Some(bid));
+        }
     }
     if !outcome.revoked_peers.is_empty()
         && let Ok(count) = crate::cluster::identity::count_peers(&s.conn)
@@ -2775,45 +2558,49 @@ fn publish_catalog_merge(s: &mut Store, outcome: &ledger::CatalogMergeOutcome) -
     if outcome.catalog_changed {
         s.publish_global("catalog.updated", json!({}));
     }
-    for &sid in &outcome.deleted_sessions {
-        s.pending_stream_sync.remove(&sid);
-        cleanup_deleted_session(s, sid);
+    let graph_touched = !outcome.deleted_branches.is_empty() || !outcome.changed_branches.is_empty();
+    for &bid in &outcome.deleted_branches {
+        s.pending_stream_sync.remove(&bid);
+        cleanup_deleted_branch(s, bid);
     }
-    for &sid in &outcome.changed_sessions {
-        s.wake_waiters(sid);
-        if outcome.switched_sessions.contains(&sid) {
-            abort_active_session_worker(s, sid);
-            let view = s.bump_view_rev(sid);
-            s.streams.publish_session(sid, "session.reset", json!({ "view": view }));
-        } else if outcome.resync_sessions.contains(&sid) {
-            let view = s.bump_view_rev(sid);
-            s.streams.publish_session(sid, "resync", json!({ "view": view }));
+    for &bid in &outcome.changed_branches {
+        s.wake_waiters(bid);
+        if outcome.switched_branches.contains(&bid) {
+            abort_active_branch_worker(s, bid);
+            let view = s.bump_view_rev(bid);
+            s.streams.publish_branch(bid, "branch.reset", json!({ "view": view }));
         }
-        publish_session_updated(s, sid, true);
+        publish_branch_updated(s, bid, true);
+    }
+    if graph_touched {
+        s.publish_global("graph.changed", json!({}));
     }
     Ok(())
 }
 
-fn publish_session_merge(s: &mut Store, sid: SessionId, outcome: &ledger::SessionMergeOutcome) -> Result<()> {
+fn publish_graph_merge(s: &mut Store, outcome: &ledger::GraphMergeOutcome) -> Result<()> {
     if !outcome.changed {
         return Ok(());
     }
-    if outcome.deleted {
-        cleanup_deleted_session(s, sid);
-        return Ok(());
+    for &bid in &outcome.reset_branches {
+        s.wake_waiters(bid);
+        let view = s.bump_view_rev(bid);
+        s.streams.publish_branch(bid, "branch.reset", json!({ "view": view }));
+        publish_branch_updated(s, bid, false);
     }
-    s.wake_waiters(sid);
-    if outcome.reset_view {
-        let view = s.bump_view_rev(sid);
-        s.streams.publish_session(sid, "session.reset", json!({ "view": view }));
-    } else {
-        if outcome.out_of_order_view {
-            let _ = s.bump_view_rev(sid);
+    for (&bid, items) in &outcome.new_items_by_branch {
+        if outcome.reset_branches.contains(&bid) {
+            continue;
         }
-        for &id in &outcome.new_items {
-            let _ = s.item_saved(sid, id);
+        s.wake_waiters(bid);
+        for &id in items {
+            let _ = s.item_saved(bid, id);
         }
+        publish_branch_updated(s, bid, false);
     }
-    publish_session_updated(s, sid, false);
+    s.publish_global(
+        "graph.changed",
+        json!({ "layout_only": outcome.layout_only }),
+    );
     Ok(())
 }

@@ -5,24 +5,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
-    id::{
-        AttachmentId, CallId, ContextNodeId, ItemId, McpServerId, ModelId, ProfileId,
-        ProviderId, SessionId,
-    },
+    id::{AttachmentId, BranchId, CallId, CommitId, ItemId, McpServerId, ModelId, ProviderId},
     model::Protocol,
 };
 
 pub const MAX_INLINE_ITEM_PAYLOAD_BYTES: usize = 1_000_000;
 pub const MAX_DELTA_BYTES: usize = 1_500_000;
 pub(super) const DELTA_PAGE_LIMIT: usize = 256;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct BranchHead {
-    pub head_id: ContextNodeId,
-    pub depth: i64,
-    pub last_item_id: Option<ItemId>,
-    pub origin_node_id: String,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveContextChange {
@@ -123,28 +112,6 @@ pub struct McpServerWire {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ProfileWire {
-    pub id: ProfileId,
-    pub name: String,
-    pub name_ts: String,
-    pub description: String,
-    pub description_ts: String,
-    pub model_id: ModelId,
-    pub reasoning_effort: Option<String>,
-    pub cache_ttl: Option<String>,
-    pub selection_ts: String,
-    pub system_blocks_json: String,
-    pub system_blocks_ts: String,
-    pub content_blocks_json: String,
-    pub content_blocks_ts: String,
-    pub extensions_json: String,
-    pub extensions_ts: String,
-    pub deleted: bool,
-    pub deleted_ts: String,
-    pub sync_rev: i64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExtensionWire {
     pub id: String,
     pub content_hash: String,
@@ -178,8 +145,8 @@ pub struct ExtKvWire {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SessionWire {
-    pub id: SessionId,
+pub struct BranchWire {
+    pub id: BranchId,
     pub title: String,
     pub title_ts: String,
     pub created_at: i64,
@@ -191,11 +158,10 @@ pub struct SessionWire {
     pub reasoning_effort: Option<String>,
     pub cache_ttl: Option<String>,
     pub selection_ts: String,
-    pub profile_id: Option<ProfileId>,
     pub extensions_json: String,
     pub extensions_ts: String,
-    pub active_head: Option<ContextNodeId>,
-    pub active_head_ts: String,
+    pub head_commit_id: Option<CommitId>,
+    pub head_ts: String,
     pub deleted: bool,
     pub sync_rev: i64,
 }
@@ -203,12 +169,12 @@ pub struct SessionWire {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LlmCallWire {
     pub id: CallId,
-    pub session_id: Option<SessionId>,
+    pub branch_id: Option<BranchId>,
     pub model_id: ModelId,
     pub reasoning_effort: Option<String>,
     pub cache_ttl: Option<String>,
     pub input_end_position: Option<i64>,
-    pub input_head: Option<ContextNodeId>,
+    pub input_head: Option<CommitId>,
     pub started_at: i64,
     pub finished_at: Option<i64>,
     pub status: String,
@@ -237,7 +203,7 @@ pub struct LlmCallWire {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ItemWire {
     pub id: ItemId,
-    pub session_id: SessionId,
+    pub branch_id: BranchId,
     pub kind: String,
     #[serde(skip)]
     pub payload: String,
@@ -253,13 +219,12 @@ pub struct ItemWire {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ContextNodeWire {
-    pub id: ContextNodeId,
-    pub session_id: SessionId,
+pub struct CommitWire {
+    pub id: CommitId,
     pub depth: i64,
     pub kind: String,
     pub item_id: Option<ItemId>,
-    pub turn_group_id: Option<String>,
+    pub turn_id: Option<String>,
     pub payload: String,
     pub send_to_llm: bool,
     pub payload_ts: String,
@@ -270,10 +235,9 @@ pub struct ContextNodeWire {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ContextEdgeWire {
-    pub session_id: SessionId,
-    pub child_id: ContextNodeId,
-    pub parent_id: ContextNodeId,
+pub struct CommitEdgeWire {
+    pub child_id: CommitId,
+    pub parent_id: CommitId,
     pub ord: i64,
     pub deleted: bool,
     pub hlc_ts: String,
@@ -282,9 +246,8 @@ pub struct ContextEdgeWire {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NodeLayoutWire {
-    pub session_id: SessionId,
-    pub node_id: String,
+pub struct CommitLayoutWire {
+    pub commit_id: String,
     pub x: f64,
     pub y: f64,
     pub collapsed: bool,
@@ -296,8 +259,7 @@ pub struct NodeLayoutWire {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TurnSettledWire {
-    pub context_node_id: ContextNodeId,
-    pub session_id: SessionId,
+    pub commit_id: CommitId,
     pub origin_node_id: String,
     pub origin_seq: i64,
 }
@@ -305,15 +267,6 @@ pub struct TurnSettledWire {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InvalidatedWarningWire {
     pub item_id: ItemId,
-    pub session_id: SessionId,
-    pub origin_node_id: String,
-    pub origin_seq: i64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PrunedContextNodeWire {
-    pub context_node_id: ContextNodeId,
-    pub session_id: SessionId,
     pub origin_node_id: String,
     pub origin_seq: i64,
 }
@@ -326,50 +279,26 @@ pub struct CatalogDelta {
     pub providers: Vec<ProviderWire>,
     pub models: Vec<ModelWire>,
     pub mcp_servers: Vec<McpServerWire>,
-    pub profiles: Vec<ProfileWire>,
     pub extensions: Vec<ExtensionWire>,
     pub extension_files: Vec<ExtensionFileWire>,
     pub ext_kv: Vec<ExtKvWire>,
-    pub sessions: Vec<SessionWire>,
+    pub branches: Vec<BranchWire>,
     pub calls: Vec<LlmCallWire>,
     pub calls_vector: BTreeMap<String, i64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SessionDelta {
-    pub session_id: SessionId,
-    pub deleted: bool,
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GraphDelta {
     pub has_more: bool,
     pub attachments: Vec<AttachmentRef>,
     pub items: Vec<ItemWire>,
-    pub context_nodes: Vec<ContextNodeWire>,
-    pub context_edges: Vec<ContextEdgeWire>,
-    pub node_layout: Vec<NodeLayoutWire>,
+    pub commits: Vec<CommitWire>,
+    pub commit_edges: Vec<CommitEdgeWire>,
+    pub commit_layout: Vec<CommitLayoutWire>,
     pub turn_settled: Vec<TurnSettledWire>,
     pub invalidated_warnings: Vec<InvalidatedWarningWire>,
-    pub pruned_context_nodes: Vec<PrunedContextNodeWire>,
     pub advanced_vector: BTreeMap<String, i64>,
     pub advanced_mut_vector: BTreeMap<String, i64>,
-}
-
-impl SessionDelta {
-    pub(super) fn empty(session_id: SessionId, deleted: bool) -> Self {
-        Self {
-            session_id,
-            deleted,
-            has_more: false,
-            attachments: Vec::new(),
-            items: Vec::new(),
-            context_nodes: Vec::new(),
-            context_edges: Vec::new(),
-            node_layout: Vec::new(),
-            turn_settled: Vec::new(),
-            invalidated_warnings: Vec::new(),
-            pruned_context_nodes: Vec::new(),
-            advanced_vector: BTreeMap::new(),
-            advanced_mut_vector: BTreeMap::new(),
-        }
-    }
 }
 
 #[derive(Default)]
@@ -378,32 +307,27 @@ pub struct CatalogMergeOutcome {
     pub catalog_changed: bool,
     pub notify_catalog: bool,
     pub mcp_changes: Vec<McpChange>,
-    pub touched_sessions: Vec<SessionId>,
-    pub changed_sessions: BTreeSet<SessionId>,
-    pub resync_sessions: BTreeSet<SessionId>,
-    pub switched_sessions: BTreeSet<SessionId>,
-    pub deleted_sessions: BTreeSet<SessionId>,
+    pub changed_branches: BTreeSet<BranchId>,
+    pub resync_graph: bool,
+    pub switched_branches: BTreeSet<BranchId>,
+    pub deleted_branches: BTreeSet<BranchId>,
     pub revoked_peers: Vec<String>,
 }
 
 #[derive(Default)]
-pub struct SessionMergeOutcome {
+pub struct GraphMergeOutcome {
     pub changed: bool,
-    pub deleted: bool,
-    pub reset_view: bool,
-    pub out_of_order_view: bool,
-    pub catalog_changed: bool,
-    pub new_items: Vec<ItemId>,
+    pub layout_only: bool,
+    pub reset_branches: BTreeSet<BranchId>,
+    pub new_items_by_branch: BTreeMap<BranchId, Vec<ItemId>>,
     pub has_null_attachments: bool,
 }
 
-pub enum SessionMergeResult {
+pub enum BranchMergeResult {
     Unchanged,
     Updated {
         deleted: bool,
-        branch_switched: bool,
-        context_advanced: bool,
-        head_rewritten: bool,
+        head_switched: bool,
     },
 }
 
@@ -418,8 +342,12 @@ pub(super) fn lww_take<T>(cur_val: &mut T, cur_ts: &mut String, in_val: T, in_ts
 }
 
 pub(super) fn lww_take_pair<A, B>(
-    cur_a: &mut A, cur_b: &mut B, cur_ts: &mut String,
-    in_a: A, in_b: B, in_ts: &str,
+    cur_a: &mut A,
+    cur_b: &mut B,
+    cur_ts: &mut String,
+    in_a: A,
+    in_b: B,
+    in_ts: &str,
 ) -> bool {
     if in_ts > cur_ts.as_str() {
         *cur_a = in_a;
@@ -432,8 +360,14 @@ pub(super) fn lww_take_pair<A, B>(
 }
 
 pub(super) fn lww_take_triple<A, B, C>(
-    cur_a: &mut A, cur_b: &mut B, cur_c: &mut C, cur_ts: &mut String,
-    in_a: A, in_b: B, in_c: C, in_ts: &str,
+    cur_a: &mut A,
+    cur_b: &mut B,
+    cur_c: &mut C,
+    cur_ts: &mut String,
+    in_a: A,
+    in_b: B,
+    in_c: C,
+    in_ts: &str,
 ) -> bool {
     if in_ts > cur_ts.as_str() {
         *cur_a = in_a;
@@ -464,8 +398,6 @@ pub(super) fn collect_bounded_metas<T>(
     out.extend(rows);
 }
 
-// The JSON array parameter keeps every batch the same prepared-statement shape. The ordinal is
-// carried through the PK join so SQLite never has to sort full payloads to restore page order.
 pub(super) fn page_rows<K: Serialize, T>(
     conn: &Connection,
     sql: &str,
@@ -485,8 +417,6 @@ pub(super) fn page_rows<K: Serialize, T>(
     Ok(rows.into_iter().map(|(_, value)| value).collect())
 }
 
-// The compatibility queries use the same page estimates and operate on the same bare columns.
-// Build each old-SQLite statement once. Modern connections prepare the literal unchanged.
 pub(super) fn legacy_byte_lengths(sql: &str) -> String {
     let mut parts = sql.split("octet_length(");
     let mut legacy = parts.next().unwrap_or_default().to_owned();

@@ -17,7 +17,7 @@ async function before_step(ctx) {
     keepRecentTokens: cfg.keepRecentTokens,
     reason: "threshold",
   });
-  return { compacted: res.compacted, checkpoint_node_id: res.checkpoint_node_id || null };
+  return { compacted: res.compacted, checkpoint_commit_id: res.checkpoint_commit_id || null };
 }
 
 async function on_context_overflow(ctx) {
@@ -29,20 +29,20 @@ async function on_context_overflow(ctx) {
     reason: "overflow",
   });
   if (res.compacted) {
-    return { retry: true, checkpoint_node_id: res.checkpoint_node_id };
+    return { retry: true, checkpoint_commit_id: res.checkpoint_commit_id };
   }
   return { retry: false };
 }
 
 async function before_settle(ctx) {
   const armed = await ext.scratch.get("prune_commit_armed");
-  if (!armed || !armed.kept_from_node_id) return {};
+  if (!armed || !armed.kept_from_commit_id) return {};
   await ext.scratch.delete("prune_commit_armed");
   const res = await performCompaction(ext, {
-    forceKeptFromNodeId: armed.kept_from_node_id,
+    forceKeptFromCommitId: armed.kept_from_commit_id,
     reason: "prune_commit",
   });
-  return { committed: res.compacted, checkpoint_node_id: res.checkpoint_node_id || null };
+  return { committed: res.compacted, checkpoint_commit_id: res.checkpoint_commit_id || null };
 }
 
 module.exports = {

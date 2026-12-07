@@ -45,7 +45,7 @@ const CODEMODE_DESCRIPTION: &str = concat!(
     "- await n.proc.exec(program,args,{cwd,env,stdin,timeoutMs}) runs an executable directly on node n (cwd defaults to home and expands ~/; no shell; text/Uint8Array stdin; on Windows nodes .bat/.cmd require cmd.exe), kills its process group on exit, and returns {exit_code,signal,timed_out,stdout,stderr,truncated} (1 MiB head+tail cap per stream; on timeout, kills the process group and returns timed_out: true with captured output).\n\n",
     "MCP (n.mcp):\n",
     "- await n.mcp.servers() lists enabled MCP servers on node n (both cluster-shared and node-local) as [{id,name,description,shared}]. await n.mcp.tools(server,queryOrOpts?) returns {tools,nextCursor} with names, descriptions, inputSchema, optional outputSchema, and observedOutput ({source,type} learned from prior calls when outputSchema is omitted); pass a query string or {query,cursor,compact:true} (compact renders input/output as concise TypeScript types).\n",
-    "- await n.mcp.call(server,tool,args) calls by exact server name/id and tool name with an object on node n (session-isolated) and returns {content,structuredContent?,isError}. Check isError for tool failures; mid-call disconnect fails without replaying.\n",
+    "- await n.mcp.call(server,tool,args) calls by exact server name/id and tool name with an object on node n (branch-isolated) and returns {content,structuredContent?,isError}. Check isError for tool failures; mid-call disconnect fails without replaying.\n",
     "- n.mcp.resources(server,{cursor?}), n.mcp.resourceTemplates(server,{cursor?}) and n.mcp.prompts(server,{cursor?}) return one page under resources, resourceTemplates or prompts plus nextCursor.\n",
     "- await n.mcp.readResource(server,uri) returns {contents:[{uri,mimeType?,content}]}. Expand a template's uriTemplate into a concrete URI first.\n",
     "- await n.mcp.getPrompt(server,name,args?) accepts string argument values and returns {description?,messages:[{role,content}]}.\n",
@@ -53,21 +53,21 @@ const CODEMODE_DESCRIPTION: &str = concat!(
     "- A resource_link has a uri to read explicitly; an embedded resource has resource.content. Return just the blocks or JSON fields you select. Example: return (await n.mcp.getPrompt(server,name)).messages[0].content.\n\n",
     "Extensions (n.ext):\n",
     "- await n.ext.list() lists enabled trusted extensions with codemode tools on node n; await n.ext.describe(id) returns metadata, permissions, exported methods, and config schema.\n",
-    "- await n.ext.<id>.<method>(...args) invokes an extension tool on node n (underscores map to hyphens, e.g. n.ext.creator_mode.listDrafts()). Remote calls respect cluster 'ext' ACL and target node trust/ceiling.\n\n",
-    "Session, Tasks & MyGo (session, task, n.mygo):\n",
-    "- session.id identifies this session; await session.emit(textOrBlocks) queues a separate event in this session (rate-limited: burst 8, 1/s refill, max 128 queued messages per session; nonempty; max 256 KiB text).\n",
+    "- await n.ext.<id>.<method>(...args) invokes an extension tool on node n (underscores map to hyphens, e.g. n.ext.my_ext.run()). Remote calls respect cluster 'ext' ACL and target node trust/ceiling.\n\n",
+    "Branch, Tasks & MyGo (branch, task, n.mygo):\n",
+    "- branch.id identifies this branch; await branch.emit(textOrBlocks) queues a separate event in this branch (rate-limited: burst 8, 1/s refill, max 128 queued messages per branch; nonempty; max 256 KiB text).\n",
     "- task.id identifies this task; await task.detach(value?) detaches the current task to the background early and immediately delivers optional value (max 256 KiB text) to this turn while the script keeps running (use for persistent listeners/services once ready, or immediate background work; keep services running in the foreground of the detached script rather than detaching with '&').\n",
-    "- await task.list() returns active tasks in this session; await task.status(id) returns a live snapshot (console, running_commands, running_mcp_calls, js_memory, io_slots_used/limit, host_calls; unchanged checks collapse repeat text) or final summary (100ms throttle).\n",
+    "- await task.list() returns active tasks in this branch; await task.status(id) returns a live snapshot (console, running_commands, running_mcp_calls, js_memory, io_slots_used/limit, host_calls; unchanged checks collapse repeat text) or final summary (100ms throttle).\n",
     "- await task.kill(id) stops an active task and its managed commands (returns final status if reaped within 3s, else 'stopping'). await task.renew(id, durationSeconds) replaces another live task's remaining lease (1..=86400; initial lease is 2h; cannot renew self).\n",
     "- await n.mygo.request(pathOrOpts,opts?) calls node n's full MyGo HTTP API (no host or token needed; same options/response shape as n.http.request; stream:true is required for SSE endpoints). Read /openapi.json via n.mygo.request('/openapi.json') for all routes and schemas.\n\n",
     "Output:\n",
     "- Return text, JSON-serializable values, or content blocks (256 KiB text budget: foreground returns status 'output_too_large' with a 4 KiB head+tail preview even though the script succeeded, so filter/slice in JS; background truncates head+tail; 52 MiB media budget). Console output (latest 256 KiB) accompanies the result.\n",
-    "- Blocks: {type:'text',text} (nonempty), {type:'image'|'audio'|'video',attachment_id}, or {type:'image'|'audio'|'video',mime_type,data:Uint8Array} (up to 50 MiB, when supported by the session model)."
+    "- Blocks: {type:'text',text} (nonempty), {type:'image'|'audio'|'video',attachment_id}, or {type:'image'|'audio'|'video',mime_type,data:Uint8Array} (up to 50 MiB, when supported by the branch model)."
 );
 
 const CODEMODE_WAIT_DESCRIPTION: &str = concat!(
     "Wait in the current step for active codemode tasks, task events, or user messages without polling. ",
-    "Call with {} (omit trigger_code) to wait for background task results or events; requires pending input or an active task, and returns on queued events, user messages, session pause, all tasks finishing, or a 60-minute limit. ",
+    "Call with {} (omit trigger_code) to wait for background task results or events; requires pending input or an active task, and returns on queued events, user messages, branch pause, all tasks finishing, or a 60-minute limit. ",
     "With trigger_code, race a one-shot async JS script (even with no active tasks) against those events; any competing event cancels the script and discards its output."
 );
 
@@ -76,7 +76,7 @@ const LABEL_PARAM_DESC: &str =
     "Optional short name shown in task lists and lease warnings (up to 256 bytes).";
 const TRIGGER_CODE_PARAM_DESC: &str = concat!(
     "Optional one-shot nonempty async JS body up to 256 KiB (omit when simply waiting for task completion/events). ",
-    "Same runtime as codemode (cluster.nodes/node, task.list/status, session.id, URL, URLSearchParams, atob, btoa, sleep; no session.emit, task.detach, task.kill, or task.renew; task.id is null). ",
+    "Same runtime as codemode (cluster.nodes/node, task.list/status, branch.id, URL, URLSearchParams, atob, btoa, sleep; no branch.emit, task.detach, task.kill, or task.renew; task.id is null). ",
     "Not a periodic callback: returning any value (including null/undefined) or reaching the end wakes immediately with reason 'trigger', return value, and console output—write your own loop to poll a custom condition. ",
     "Keep side-effect-free (never recovered or replayed if interrupted). ",
     "Example: while (true) { const s = await task.status('cm_01h455vb4pex5vsknk084sn02q'); if (s.running_commands?.some(c => /ERR/.test(c.stderr))) return s; await sleep(500); }"

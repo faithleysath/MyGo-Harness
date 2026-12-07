@@ -57,10 +57,10 @@ impl Prefix for McpServer {
     const LABEL: &'static str = "mcp";
 }
 
-pub enum Session {}
-impl Prefix for Session {
-    const PREFIX: &'static [u8; 3] = b"ses";
-    const LABEL: &'static str = "ses";
+pub enum Branch {}
+impl Prefix for Branch {
+    const PREFIX: &'static [u8; 3] = b"brn";
+    const LABEL: &'static str = "brn";
 }
 
 pub enum Call {}
@@ -81,27 +81,20 @@ impl Prefix for Item {
     const LABEL: &'static str = "itm";
 }
 
-pub enum ContextNode {}
-impl Prefix for ContextNode {
-    const PREFIX: &'static [u8; 3] = b"ctx";
-    const LABEL: &'static str = "ctx";
-}
-
-pub enum Profile {}
-impl Prefix for Profile {
-    const PREFIX: &'static [u8; 3] = b"prf";
-    const LABEL: &'static str = "prf";
+pub enum Commit {}
+impl Prefix for Commit {
+    const PREFIX: &'static [u8; 3] = b"cmt";
+    const LABEL: &'static str = "cmt";
 }
 
 pub type ProviderId = Id<Provider>;
 pub type ModelId = Id<Model>;
 pub type McpServerId = Id<McpServer>;
-pub type SessionId = Id<Session>;
+pub type BranchId = Id<Branch>;
 pub type CallId = Id<Call>;
 pub type AttachmentId = Id<Attachment>;
 pub type ItemId = Id<Item>;
-pub type ContextNodeId = Id<ContextNode>;
-pub type ProfileId = Id<Profile>;
+pub type CommitId = Id<Commit>;
 
 pub struct Id<K: Prefix> {
     bytes: [u8; 30],
@@ -227,16 +220,15 @@ pub(crate) fn observe_id<K: Prefix>(id: Id<K>) {
 
 /// Advances the monotonic UUIDv7 generator past all TypeIDs and cursors already committed in SQLite.
 pub fn seed_from_db(conn: &Connection) -> Result<()> {
-    const QUERIES: [&str; 9] = [
+    const QUERIES: [&str; 8] = [
         "SELECT max(id) FROM llm_providers",
         "SELECT max(id) FROM llm_models",
         "SELECT max(id) FROM mcp_servers",
-        "SELECT max(id) FROM profiles",
-        "SELECT max(id) FROM sessions",
+        "SELECT max(id) FROM branches",
         "SELECT max(id) FROM llm_calls",
         "SELECT max(id) FROM attachments",
         "SELECT max(id) FROM items",
-        "SELECT max(id) FROM context_nodes",
+        "SELECT max(id) FROM commits",
     ];
     for sql in QUERIES {
         let max_id: Option<String> = conn.query_row(sql, [], |r| r.get(0))?;

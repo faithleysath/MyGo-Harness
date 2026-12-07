@@ -72,7 +72,7 @@ impl Drafts {
         };
         sink.flush();
         sink.streams
-            .item_started(sink.sid, sink.call_id, index as u32, tag.into(), name, id);
+            .item_started(sink.bid, sink.call_id, index as u32, tag.into(), name, id);
         self.blocks.push(Block {
             kind,
             content: String::new(),

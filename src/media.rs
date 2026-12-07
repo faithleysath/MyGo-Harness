@@ -25,9 +25,9 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
-use crate::{Query, Json, 
+use crate::{Query, Json,
     App, Error, Result,
-    id::{AttachmentId, ModelId, SessionId},
+    id::{AttachmentId, BranchId, CommitId, ModelId},
     store::{Db, DbTx},
 };
 
@@ -749,27 +749,27 @@ pub fn check_event(
     check_parts(conn, content, protocol, modalities)
 }
 
-// In-memory prefix cache for ordered active_context validation, owned by the single-writer Store.
+// In-memory prefix cache for ordered branch_context validation, owned by the single-writer Store.
 // Only ordered context is reusable: queued inputs and unattached tool results are checked on every
-// call. Entries are invalidated on active_context rewrites, session deletion, attachment GC, and
+// call. Entries are invalidated on branch_context rewrites, branch deletion, attachment GC, and
 // savepoint rollbacks.
 #[derive(Default)]
 pub struct ValidationCache {
-    // Last contiguous, item-verified materialization on this connection. Prunes are checked live.
-    pub(crate) materialized_tip: Option<(SessionId, crate::id::ContextNodeId)>,
-    entries: std::collections::HashMap<SessionId, (ModelId, crate::model::Protocol, String, i64)>,
+    // Last contiguous, item-verified materialization on this connection.
+    pub(crate) materialized_tip: Option<(BranchId, CommitId)>,
+    entries: std::collections::HashMap<BranchId, (ModelId, crate::model::Protocol, String, i64)>,
 }
 
 impl ValidationCache {
     pub fn get_prefix(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         model: ModelId,
         protocol: crate::model::Protocol,
         modalities: &str,
         end: i64,
     ) -> i64 {
-        match self.entries.get(&sid) {
+        match self.entries.get(&bid) {
             Some((m, p, mods, pos))
                 if *m == model && *p == protocol && mods == modalities && *pos <= end =>
             {
@@ -781,29 +781,29 @@ impl ValidationCache {
 
     pub fn record(
         &mut self,
-        sid: SessionId,
+        bid: BranchId,
         model: ModelId,
         protocol: crate::model::Protocol,
         modalities: String,
         end: i64,
     ) {
-        if !self.entries.contains_key(&sid) && self.entries.len() >= 256
+        if !self.entries.contains_key(&bid) && self.entries.len() >= 256
             && let Some(evict) = self.entries.keys().next().copied()
         {
             self.entries.remove(&evict);
         }
-        self.entries.insert(sid, (model, protocol, modalities, end));
+        self.entries.insert(bid, (model, protocol, modalities, end));
     }
 
-    pub fn truncate_to(&mut self, sid: SessionId, prefix: i64) {
-        if let Some((_, _, _, end)) = self.entries.get_mut(&sid) {
+    pub fn truncate_to(&mut self, bid: BranchId, prefix: i64) {
+        if let Some((_, _, _, end)) = self.entries.get_mut(&bid) {
             *end = (*end).min(prefix);
         }
     }
 
-    pub fn invalidate(&mut self, sid: SessionId) {
-        self.entries.remove(&sid);
-        if self.materialized_tip.is_some_and(|(id, _)| id == sid) {
+    pub fn invalidate(&mut self, bid: BranchId) {
+        self.entries.remove(&bid);
+        if self.materialized_tip.is_some_and(|(id, _)| id == bid) {
             self.materialized_tip = None;
         }
     }
@@ -816,85 +816,85 @@ impl ValidationCache {
 
 pub fn check_call_input(
     tx: &mut DbTx<'_>,
-    sid: SessionId,
+    bid: BranchId,
     model: ModelId,
     protocol: crate::model::Protocol,
     modalities: &Value,
     end: i64,
-    head: Option<crate::id::ContextNodeId>,
+    head: Option<CommitId>,
 ) -> Result<()> {
     let modalities_key = modalities.to_string();
     let prefix = tx
         .validation_cache
-        .get_prefix(sid, model, protocol, &modalities_key, end);
-    check_session_after(tx, sid, protocol, modalities, prefix, head)?;
+        .get_prefix(bid, model, protocol, &modalities_key, end);
+    check_branch_after(tx, bid, protocol, modalities, prefix, head)?;
     tx.validation_cache
-        .record(sid, model, protocol, modalities_key, end);
+        .record(bid, model, protocol, modalities_key, end);
     Ok(())
 }
 
-pub fn check_session(
+pub fn check_branch(
     conn: &Connection,
-    sid: SessionId,
+    bid: BranchId,
     protocol: crate::model::Protocol,
     modalities: &Value,
 ) -> Result<()> {
-    let active_head: Option<crate::id::ContextNodeId> = conn
-        .prepare_cached("SELECT active_head FROM sessions WHERE id=? AND deleted=0")?
-        .query_row([sid], |r| r.get(0))
+    let head_commit: Option<CommitId> = conn
+        .prepare_cached("SELECT head_commit_id FROM branches WHERE id=? AND deleted=0")?
+        .query_row([bid], |r| r.get(0))
         .optional()?
         .flatten();
-    check_session_after(conn, sid, protocol, modalities, 0, active_head)
+    check_branch_after(conn, bid, protocol, modalities, 0, head_commit)
 }
 
-fn check_session_after(
+fn check_branch_after(
     conn: &Connection,
-    sid: SessionId,
+    bid: BranchId,
     protocol: crate::model::Protocol,
     modalities: &Value,
     position: i64,
-    active_head: Option<crate::id::ContextNodeId>,
+    head_commit: Option<CommitId>,
 ) -> Result<()> {
     // Match context order first, then the tool results publish_tools will append for the
     // active branch, and finally the unwithdrawn queue take_pending will append by id.
     let queries = [
-        "SELECT i.id,i.kind,i.payload FROM active_context c JOIN items i ON i.id=c.item_id
-         WHERE c.session_id=?1 AND c.position>?2 AND i.kind IN ('user_message','codemode_event','external_event','assistant_message','reasoning','function_call_output')
+        "SELECT i.id,i.kind,i.payload FROM branch_context c JOIN items i ON i.id=c.item_id
+         WHERE c.branch_id=?1 AND c.position>?2 AND i.kind IN ('user_message','codemode_event','external_event','assistant_message','reasoning','function_call_output')
          ORDER BY c.position",
-        if active_head.is_some() {
+        if head_commit.is_some() {
             // Retries can share an input head. The call that produced the head is eligible too.
             "WITH eligible(id) AS MATERIALIZED (
                  SELECT id FROM llm_calls WHERE input_head=?2
                  UNION
-                 SELECT lc.id FROM active_context ac INDEXED BY active_context_by_node
+                 SELECT lc.id FROM branch_context ac INDEXED BY branch_context_by_commit
                  CROSS JOIN items ai ON ai.id=ac.item_id
                  CROSS JOIN llm_calls lc ON lc.id=ai.llm_call_id
-                 WHERE ac.session_id=?1 AND ac.node_id=?2
+                 WHERE ac.branch_id=?1 AND ac.commit_id=?2
              )
              SELECT r.id,r.kind,r.payload FROM eligible e
              CROSS JOIN items c INDEXED BY items_by_llm_call ON c.llm_call_id=e.id
              CROSS JOIN items r INDEXED BY items_by_target ON r.target_id=c.id
-             WHERE c.session_id=?1 AND c.kind='function_call'
-               AND r.session_id=c.session_id AND r.kind='function_call_output'
-               AND NOT EXISTS (SELECT 1 FROM context_nodes n WHERE n.session_id=?1 AND n.item_id=c.id)
+             WHERE c.branch_id=?1 AND c.kind='function_call'
+               AND r.branch_id=c.branch_id AND r.kind='function_call_output'
+               AND NOT EXISTS (SELECT 1 FROM commits n WHERE n.item_id=c.id)
              ORDER BY c.id"
         } else {
-            "SELECT r.id,r.kind,r.payload FROM items c JOIN items r ON r.session_id=c.session_id AND r.target_id=c.id AND r.kind='function_call_output'
-             WHERE c.session_id=?1 AND c.kind='function_call'
-               AND NOT EXISTS (SELECT 1 FROM context_nodes n WHERE n.session_id=?1 AND n.item_id=c.id)
+            "SELECT r.id,r.kind,r.payload FROM items c JOIN items r ON r.branch_id=c.branch_id AND r.target_id=c.id AND r.kind='function_call_output'
+             WHERE c.branch_id=?1 AND c.kind='function_call'
+               AND NOT EXISTS (SELECT 1 FROM commits n WHERE n.item_id=c.id)
                AND EXISTS (SELECT 1 FROM llm_calls lc WHERE lc.id=c.llm_call_id AND lc.input_head IS ?2)
              ORDER BY c.id"
         },
         "SELECT i.id,i.kind,i.payload FROM pending_inputs p JOIN items i ON i.id=p.item_id
-         WHERE p.session_id=?1 ORDER BY p.item_id",
+         WHERE p.branch_id=?1 ORDER BY p.item_id",
     ];
     let validator = validation::Validator::new(conn, protocol, modalities);
     for (index, query) in queries.into_iter().enumerate() {
         let mut stmt = conn.prepare_cached(query)?;
         let mut rows = match index {
-            0 => stmt.query((sid, position))?,
-            1 => stmt.query(rusqlite::params![sid, active_head])?,
-            _ => stmt.query([sid])?,
+            0 => stmt.query((bid, position))?,
+            1 => stmt.query(rusqlite::params![bid, head_commit])?,
+            _ => stmt.query([bid])?,
         };
         while let Some(row) = rows.next()? {
             let id: crate::id::ItemId = row.get(0)?;
@@ -924,20 +924,20 @@ fn check_session_after(
             }
         }
     }
-    // Also validate active content_block graph nodes (which may embed multimodal attachments).
+    // Also validate active content_block commits (which may embed multimodal attachments).
     {
         let mut stmt = conn.prepare_cached(
-            "SELECT n.id, n.payload FROM active_context c
-             JOIN context_nodes n ON n.id=c.node_id AND n.session_id=c.session_id
-             WHERE c.session_id=?1 AND c.position>?2 AND c.kind='content_block'
+            "SELECT n.id, n.payload FROM branch_context c
+             JOIN commits n ON n.id=c.commit_id
+             WHERE c.branch_id=?1 AND c.position>?2 AND c.kind='content_block'
              ORDER BY c.position",
         )?;
-        let mut rows = stmt.query((sid, position))?;
+        let mut rows = stmt.query((bid, position))?;
         while let Some(row) = rows.next()? {
-            let nid: crate::id::ContextNodeId = row.get(0)?;
+            let cid: CommitId = row.get(0)?;
             let payload: Value = row.get(1)?;
             if let Err(err) = validate_message(conn, &payload["content"], protocol, modalities) {
-                return Err(bad_to_conflict("content_block", nid, err));
+                return Err(bad_to_conflict("content_block", cid, err));
             }
         }
     }
@@ -1036,30 +1036,31 @@ fn attachment_reference_reason(
     id: AttachmentId,
 ) -> Result<Option<&'static str>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT a.session_id, c.id,
-                EXISTS(SELECT 1 FROM pending_inputs p WHERE p.session_id=a.session_id AND p.item_id=a.item_id),
-                c.id IS NULL AND NOT EXISTS(SELECT 1 FROM items w WHERE w.session_id=a.session_id
-                                                     AND w.kind='withdrawal' AND w.target_id=a.item_id)
-         FROM item_attachments a JOIN sessions s ON s.id=a.session_id AND s.deleted=0
-         LEFT JOIN context_nodes c ON c.session_id=a.session_id AND (c.item_id=a.item_id OR c.id=a.item_id)
-         WHERE a.attachment_id=?1",
+        "SELECT EXISTS(SELECT 1 FROM pending_inputs p WHERE p.item_id = a.item_id),
+                EXISTS(SELECT 1 FROM commits c WHERE c.item_id = a.item_id OR c.id = a.item_id),
+                EXISTS(SELECT 1 FROM items i
+                       JOIN branches b ON b.id = i.branch_id AND b.deleted = 0
+                       WHERE i.id = a.item_id
+                         AND NOT EXISTS(SELECT 1 FROM items w WHERE w.branch_id = i.branch_id
+                                        AND w.kind = 'withdrawal' AND w.target_id = i.id))
+         FROM item_attachments a
+         WHERE a.attachment_id = ?1",
     )?;
     let mut rows = stmt.query([id])?;
     while let Some(row) = rows.next()? {
-        if row.get::<_, bool>(2)? {
+        if row.get::<_, bool>(0)? {
             return Ok(Some(
-                "attachment is still referenced by pending session input",
+                "attachment is still referenced by pending branch input",
             ));
         }
-        if let Some(node) = row.get(1)? {
-            if !crate::cluster::ledger::is_node_pruned(conn, row.get(0)?, node)? {
-                return Ok(Some(
-                    "attachment is still referenced by active session history",
-                ));
-            }
-        } else if row.get::<_, bool>(3)? {
+        if row.get::<_, bool>(1)? {
             return Ok(Some(
-                "attachment is still referenced by an active session item",
+                "attachment is still referenced by a commit in the graph",
+            ));
+        }
+        if row.get::<_, bool>(2)? {
+            return Ok(Some(
+                "attachment is still referenced by an active branch item",
             ));
         }
     }
@@ -1101,23 +1102,20 @@ pub(crate) fn has_missing_attachments(conn: &Connection) -> rusqlite::Result<boo
         .query_row([], |r| r.get(0))
 }
 
-pub fn missing_session_context_attachments(
+pub fn missing_branch_context_attachments(
     conn: &Connection,
-    sid: SessionId,
+    bid: BranchId,
 ) -> Result<Vec<AttachmentId>> {
     let mut stmt = conn.prepare_cached(
         "SELECT DISTINCT a.id
          FROM item_attachments ia
          JOIN attachments a INDEXED BY attachments_missing ON a.id = ia.attachment_id AND a.local_present = 0
-         WHERE ia.session_id = ?1
-           AND (
-             EXISTS (SELECT 1 FROM active_context c WHERE c.session_id = ?1 AND (c.item_id = ia.item_id OR c.node_id = ia.item_id))
-             OR EXISTS (SELECT 1 FROM pending_inputs p WHERE p.session_id = ?1 AND p.item_id = ia.item_id)
-           )
+         WHERE EXISTS (SELECT 1 FROM branch_context c WHERE c.branch_id = ?1 AND (c.item_id = ia.item_id OR c.commit_id = ia.item_id))
+            OR EXISTS (SELECT 1 FROM pending_inputs p WHERE p.branch_id = ?1 AND p.item_id = ia.item_id)
          ORDER BY a.id",
     )?;
     let missing = stmt
-        .query_map([sid], |r| r.get(0))?
+        .query_map([bid], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<AttachmentId>>>()?;
     Ok(missing)
 }

@@ -12,8 +12,8 @@ use crate::{
         net::{FrameReadErr as ReadExecErr, read_json_frame, write_json_frame},
     },
     codemode,
-    id::{ItemId, McpServerId, SessionId},
-    store::{Db, Session, SessionStatus, session},
+    id::{BranchId, ItemId, McpServerId},
+    store::{Branch, BranchStatus, Db, branch},
 };
 
 mod plane;
@@ -23,7 +23,7 @@ mod server;
 pub use plane::{DeleteGateGuard, ExecPlane, WriterTarget};
 pub(crate) use plane::is_membership_changed_err;
 pub use presence::{
-    NodePresence, PeerNetSummary, PeerWorkload, PresenceState, RunClaim, SessionOccupancy,
+    BranchOccupancy, NodePresence, PeerNetSummary, PeerWorkload, PresenceState, RunClaim,
 };
 pub use server::ExecServer;
 
@@ -52,52 +52,52 @@ enum ExecReq {
         want_reply: bool,
     },
     CheckOccupancy {
-        session_id: SessionId,
+        branch_id: BranchId,
         #[serde(default)]
         claim: Option<RunClaim>,
     },
     ReleaseClaim {
-        session_id: SessionId,
+        branch_id: BranchId,
         holder_node_id: String,
         claim_id: String,
     },
     StartRun {
-        session_id: SessionId,
+        branch_id: BranchId,
     },
     PauseRun {
-        session_id: SessionId,
+        branch_id: BranchId,
         hard: bool,
     },
     EnqueueMessage {
-        session_id: SessionId,
+        branch_id: BranchId,
         content: Value,
         idempotency_key: Option<String>,
         #[serde(default)]
         attachments: Vec<AttachmentRef>,
     },
     WithdrawMessage {
-        session_id: SessionId,
+        branch_id: BranchId,
         message_id: ItemId,
     },
-    PatchSession {
-        session_id: SessionId,
+    PatchBranch {
+        branch_id: BranchId,
         fields: Map<String, Value>,
     },
     ListTasks {
-        session_id: SessionId,
+        branch_id: BranchId,
         #[serde(default)]
         include_output: bool,
     },
     GetTask {
-        session_id: SessionId,
+        branch_id: BranchId,
         task_id: String,
     },
     KillTask {
-        session_id: SessionId,
+        branch_id: BranchId,
         task_id: String,
     },
-    SubscribeSessionEvents {
-        session_id: SessionId,
+    SubscribeBranchEvents {
+        branch_id: BranchId,
     },
     OAuthCallback {
         server_id: McpServerId,
@@ -115,19 +115,19 @@ enum ExecResp {
     Occupancy {
         occupied: bool,
         runner_node_id: Option<String>,
-        status: Option<SessionStatus>,
+        status: Option<BranchStatus>,
         active_tasks: usize,
         #[serde(default)]
         occupied_by_claim: bool,
         #[serde(default)]
-        session_deleted: bool,
+        branch_deleted: bool,
         #[serde(default)]
-        session_active_head_ts: String,
+        branch_head_ts: String,
         #[serde(default)]
-        session_vector: BTreeMap<String, i64>,
+        graph_vector: BTreeMap<String, i64>,
     },
-    Session {
-        session: Value,
+    Branch {
+        branch: Value,
     },
     MessageEnqueued {
         id: ItemId,
@@ -188,41 +188,41 @@ fn wire_error(status: u16, message: String) -> Error {
     Error(code, message)
 }
 
-fn decode_remote_session(resp: ExecResp, op: &str) -> Result<Session> {
+fn decode_remote_branch(resp: ExecResp, op: &str) -> Result<Branch> {
     match resp {
-        ExecResp::Session { session } => serde_json::from_value(session)
+        ExecResp::Branch { branch } => serde_json::from_value(branch)
             .map_err(|e| Error::internal(format!("invalid remote {op} reply: {e}"))),
         _ => Err(Error::internal(format!("unexpected remote {op} response"))),
     }
 }
 
-async fn db_list_tasks(db: &Db, sid: SessionId, include_output: bool) -> Result<Value> {
+async fn db_list_tasks(db: &Db, bid: BranchId, include_output: bool) -> Result<Value> {
     db.call(move |s| {
-        session(&s.conn, sid)?;
-        Ok(codemode::session_tasks_snapshot(s, sid, include_output))
+        branch(&s.conn, bid)?;
+        Ok(codemode::branch_tasks_snapshot(s, bid, include_output))
     })
     .await
 }
 
-async fn db_get_task(db: &Db, sid: SessionId, tid: &str) -> Result<Value> {
+async fn db_get_task(db: &Db, bid: BranchId, tid: &str) -> Result<Value> {
     let id = ItemId::from_task_id(tid).map_err(Error::bad)?;
     db.call(move |s| {
-        session(&s.conn, sid)?;
-        codemode::get_task_status(s, sid, id)?.ok_or_else(|| {
+        branch(&s.conn, bid)?;
+        codemode::get_task_status(s, bid, id)?.ok_or_else(|| {
             Error(
                 axum::http::StatusCode::NOT_FOUND,
-                "unknown codemode task in this session".into(),
+                "unknown codemode task in this branch".into(),
             )
         })
     })
     .await
 }
 
-async fn db_kill_task(db: &Db, sid: SessionId, tid: &str) -> Result<Value> {
+async fn db_kill_task(db: &Db, bid: BranchId, tid: &str) -> Result<Value> {
     let id = ItemId::from_task_id(tid).map_err(Error::bad)?;
     db.call(move |s| {
-        session(&s.conn, sid)?;
-        codemode::stop_task(s, sid, id).ok_or_else(|| {
+        branch(&s.conn, bid)?;
+        codemode::stop_task(s, bid, id).ok_or_else(|| {
             Error(axum::http::StatusCode::NOT_FOUND, "task is not active".into())
         })
     })

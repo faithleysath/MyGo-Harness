@@ -165,7 +165,7 @@
         local: "本机",
         online: "在线",
         offline: "离线",
-        noSession: "请先打开一个会话。",
+        noBranch: "请先选择一个分支。",
         started: (node) => `已发起迁移至 ${node}`,
       },
       en: {
@@ -179,13 +179,13 @@
         local: "local",
         online: "online",
         offline: "offline",
-        noSession: "Select a session first.",
+        noBranch: "Select a branch first.",
         started: (node) => `Migration started → ${node}`,
       },
     };
 
     function App() {
-      const [sessionId, setSessionId] = useState(sdk.sessionId);
+      const [branchId, setBranchId] = useState(sdk.branchId || sdk.sessionId);
       const [locale, setLocale] = useState(sdk.locale);
       const [nodes, setNodes] = useState([]);
       const [selfNode, setSelfNode] = useState(null);
@@ -196,7 +196,7 @@
 
       const c = COPY[locale] || COPY.en;
 
-      useEffect(() => sdk.subscribeSession(setSessionId), []);
+      useEffect(() => (sdk.subscribeBranch ? sdk.subscribeBranch(setBranchId) : sdk.subscribeSession(setBranchId)), []);
       useEffect(() => sdk.subscribeTheme(() => {}), []);
       useEffect(() => sdk.subscribeLocale(setLocale), []);
 
@@ -212,13 +212,13 @@
       }, []);
 
       const submit = async () => {
-        if (!sessionId || !target || busy) return;
+        if (!branchId || !target || busy) return;
         setBusy(true);
         setStatus(null);
         try {
           const res = await sdk.api("/start", {
             method: "POST",
-            body: { session_id: sessionId, target_node: target, reason: reason.trim() },
+            body: { branch_id: branchId, target_node: target, reason: reason.trim() },
           });
           const msg = c.started(res.target_node);
           setStatus({ kind: "ok", text: msg });
@@ -269,12 +269,12 @@
             ></textarea>
           </label>
 
-          ${!sessionId ? html`<div class="banner err">${c.noSession}</div>` : null}
+          ${!branchId ? html`<div class="banner err">${c.noBranch}</div>` : null}
           ${status ? html`<div class=${"banner " + status.kind}>${status.text}</div>` : null}
 
           <div class="actions">
             <button type="button" class="btn-ghost" onClick=${() => sdk.close()}>${c.cancel}</button>
-            <button type="submit" class="btn-primary" disabled=${busy || !sessionId || !target}>
+            <button type="submit" class="btn-primary" disabled=${busy || !branchId || !target}>
               ${busy ? c.starting : c.start}
             </button>
           </div>

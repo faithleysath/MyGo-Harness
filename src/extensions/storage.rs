@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     Error, Result,
     cluster::ledger::next_catalog_rev,
-    id::SessionId,
+    id::BranchId,
     store::Db,
 };
 
@@ -21,22 +21,22 @@ const MAX_EXT_DB_ROWS: usize = 10_000;
 const MAX_EXT_DB_BYTES: u64 = 256 * 1024 * 1024;
 const EXT_DB_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Bounded in-memory per-`(SessionId, ext_id)` ephemeral scratchpad KV (`ext.scratch`).
-/// Zero SQLite I/O; reclaimed when a session is deleted or cleared.
+/// Bounded in-memory per-`(BranchId, ext_id)` ephemeral scratchpad KV (`ext.scratch`).
+/// Zero SQLite I/O; reclaimed when a branch is deleted or cleared.
 #[derive(Default)]
 pub struct ScratchStore {
-    buckets: Mutex<HashMap<(SessionId, String), HashMap<String, Value>>>,
+    buckets: Mutex<HashMap<(BranchId, String), HashMap<String, Value>>>,
 }
 
 impl ScratchStore {
-    pub fn get(&self, sid: SessionId, ext_id: &str, key: &str) -> Option<Value> {
+    pub fn get(&self, bid: BranchId, ext_id: &str, key: &str) -> Option<Value> {
         let map = self.buckets.lock().unwrap();
-        map.get(&(sid, ext_id.to_owned()))
+        map.get(&(bid, ext_id.to_owned()))
             .and_then(|b| b.get(key))
             .cloned()
     }
 
-    pub fn set(&self, sid: SessionId, ext_id: &str, key: String, value: Value) -> Result<()> {
+    pub fn set(&self, bid: BranchId, ext_id: &str, key: String, value: Value) -> Result<()> {
         if key.is_empty() || key.len() > 256 {
             return Err(Error::bad("scratch key must be 1..=256 bytes"));
         }
@@ -50,27 +50,27 @@ impl ScratchStore {
             )));
         }
         let mut map = self.buckets.lock().unwrap();
-        let bucket = map.entry((sid, ext_id.to_owned())).or_default();
+        let bucket = map.entry((bid, ext_id.to_owned())).or_default();
         if !bucket.contains_key(&key) && bucket.len() >= MAX_SCRATCH_KEYS_PER_BUCKET {
-            return Err(Error::bad("scratch key limit reached for this session"));
+            return Err(Error::bad("scratch key limit reached for this branch"));
         }
         bucket.insert(key, value);
         Ok(())
     }
 
-    pub fn delete(&self, sid: SessionId, ext_id: &str, key: &str) {
+    pub fn delete(&self, bid: BranchId, ext_id: &str, key: &str) {
         let mut map = self.buckets.lock().unwrap();
-        if let Some(bucket) = map.get_mut(&(sid, ext_id.to_owned())) {
+        if let Some(bucket) = map.get_mut(&(bid, ext_id.to_owned())) {
             bucket.remove(key);
             if bucket.is_empty() {
-                map.remove(&(sid, ext_id.to_owned()));
+                map.remove(&(bid, ext_id.to_owned()));
             }
         }
     }
 
-    pub fn clear_session(&self, sid: SessionId) {
+    pub fn clear_branch(&self, bid: BranchId) {
         let mut map = self.buckets.lock().unwrap();
-        map.retain(|(s, _), _| *s != sid);
+        map.retain(|(b, _), _| *b != bid);
     }
 
     pub fn clear_ext(&self, ext_id: &str) {

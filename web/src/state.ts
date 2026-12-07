@@ -1,15 +1,15 @@
 import { ApiError, errorMessage } from "./api.ts";
 import type {
   ActiveDraft,
+  BranchDeletedEvent,
+  BranchInfo,
+  BranchStatusEvent,
   ComposerAttachment,
   ComposerDraft,
   ContentBlock,
   DraftDeltaEvent,
   DraftStartedEvent,
   HistoryItem,
-  SessionDeletedEvent,
-  SessionInfo,
-  SessionStatusEvent,
   SubmittedComposerSnapshot,
 } from "./types.ts";
 
@@ -140,57 +140,57 @@ export function dropDraftForSaved(
   return { next: items.length ? { ...prev, items } : null, droppedIndex };
 }
 
-export type SessionDeltaPayload = SessionInfo | SessionStatusEvent | SessionDeletedEvent;
+export type BranchDeltaPayload = BranchInfo | BranchStatusEvent | BranchDeletedEvent;
 
-export function applySessionEvent(
-  list: SessionInfo[],
+export function applyBranchEvent(
+  list: BranchInfo[],
   name: string,
-  data: SessionDeltaPayload
-): SessionInfo[] {
-  if (name === "session.created") {
-    const created = data as SessionInfo;
-    return list.some((s) => s.id === created.id) ? list : [...list, created];
+  data: BranchDeltaPayload
+): BranchInfo[] {
+  if (name === "branch.created") {
+    const created = data as BranchInfo;
+    return list.some((b) => b.id === created.id) ? list : [...list, created];
   }
-  if (name === "session.updated") {
-    const updated = data as SessionInfo;
-    return list.map((s) => (s.id === updated.id ? updated : s));
+  if (name === "branch.updated") {
+    const updated = data as BranchInfo;
+    return list.map((b) => (b.id === updated.id ? updated : b));
   }
-  if (name === "session.status") {
-    const st = data as SessionStatusEvent;
-    return list.map((s) =>
-      s.id === st.id
+  if (name === "branch.status") {
+    const st = data as BranchStatusEvent;
+    return list.map((b) =>
+      b.id === st.id
         ? {
-            ...s,
+            ...b,
             status: st.status,
             last_error: st.reason || "",
-            updated_at: st.updated_at ?? s.updated_at,
-            runner_node_id: st.runner_node_id !== undefined ? st.runner_node_id : s.runner_node_id,
+            updated_at: st.updated_at ?? b.updated_at,
+            runner_node_id: st.runner_node_id !== undefined ? st.runner_node_id : b.runner_node_id,
           }
-        : s
+        : b
     );
   }
-  if (name === "session.deleted") {
-    const del = data as SessionDeletedEvent;
-    return list.filter((s) => s.id !== del.id);
+  if (name === "branch.deleted") {
+    const del = data as BranchDeletedEvent;
+    return list.filter((b) => b.id !== del.id);
   }
   return list;
 }
 
-export function applyLocalPatch(list: SessionInfo[], updated: SessionInfo): SessionInfo[] {
-  return list.map((s) => {
-    if (s.id !== updated.id) return s;
+export function applyLocalPatch(list: BranchInfo[], updated: BranchInfo): BranchInfo[] {
+  return list.map((b) => {
+    if (b.id !== updated.id) return b;
     if (
-      typeof s.updated_at === "number" &&
+      typeof b.updated_at === "number" &&
       typeof updated.updated_at === "number" &&
-      updated.updated_at < s.updated_at
+      updated.updated_at < b.updated_at
     ) {
-      return s;
+      return b;
     }
     return updated;
   });
 }
 
-function sameSession(a: SessionInfo, b: SessionInfo): boolean {
+function sameBranch(a: BranchInfo, b: BranchInfo): boolean {
   return (
     a.id === b.id &&
     a.title === b.title &&
@@ -200,6 +200,7 @@ function sameSession(a: SessionInfo, b: SessionInfo): boolean {
     a.cache_ttl === b.cache_ttl &&
     a.last_error === b.last_error &&
     a.updated_at === b.updated_at &&
+    a.head_commit_id === b.head_commit_id &&
     a.runner_node_id === b.runner_node_id
   );
 }
@@ -208,43 +209,43 @@ type TimerId = ReturnType<typeof setTimeout>;
 type ScheduleFn = (fn: () => void, ms: number) => TimerId;
 type CancelScheduleFn = (id: TimerId) => void;
 
-type BufferedSessionEvent =
-  | { kind: "event"; name: string; data: SessionDeltaPayload }
-  | { kind: "local_patch"; data: SessionInfo };
+type BufferedBranchEvent =
+  | { kind: "event"; name: string; data: BranchDeltaPayload }
+  | { kind: "local_patch"; data: BranchInfo };
 
-export interface GlobalSessionSyncOptions {
-  fetchSessions: () => Promise<SessionInfo[]>;
-  fetchSession?: (id: string) => Promise<SessionInfo>;
-  getSession?: (id: string) => SessionInfo | undefined;
-  onSnapshot: (merged: SessionInfo[]) => void;
-  onDelta: (name: string, data: SessionDeltaPayload) => void;
-  onLocalPatchApplied?: (updated: SessionInfo) => void;
+export interface GlobalBranchSyncOptions {
+  fetchBranches: () => Promise<BranchInfo[]>;
+  fetchBranch?: (id: string) => Promise<BranchInfo>;
+  getBranch?: (id: string) => BranchInfo | undefined;
+  onSnapshot: (merged: BranchInfo[]) => void;
+  onDelta: (name: string, data: BranchDeltaPayload) => void;
+  onLocalPatchApplied?: (updated: BranchInfo) => void;
   onDeleted?: (id: string) => void;
   onError?: (msg: string) => void;
   schedule?: ScheduleFn;
   cancelSchedule?: CancelScheduleFn;
 }
 
-export interface GlobalSessionSync {
+export interface GlobalBranchSync {
   sync: () => Promise<void>;
   onEvent: {
-    (name: "session.created" | "session.updated", data: SessionInfo): void;
-    (name: "session.status", data: SessionStatusEvent): void;
-    (name: "session.deleted", data: SessionDeletedEvent): void;
-    (name: string, data: SessionDeltaPayload): void;
+    (name: "branch.created" | "branch.updated", data: BranchInfo): void;
+    (name: "branch.status", data: BranchStatusEvent): void;
+    (name: "branch.deleted", data: BranchDeletedEvent): void;
+    (name: string, data: BranchDeltaPayload): void;
   };
-  onLocalCreated: (session: SessionInfo) => boolean;
-  onLocalPatch: (updated: SessionInfo, baseVersion: number) => boolean;
-  refreshSession: (id: string) => Promise<void>;
-  getSessionVersion: (id: string) => number;
-  touchSession: (id: string | null | undefined) => void;
+  onLocalCreated: (branch: BranchInfo) => boolean;
+  onLocalPatch: (updated: BranchInfo, baseVersion: number) => boolean;
+  refreshBranch: (id: string) => Promise<void>;
+  getBranchVersion: (id: string) => number;
+  touchBranch: (id: string | null | undefined) => void;
   dispose: () => void;
 }
 
-export function createGlobalSessionSync({
-  fetchSessions,
-  fetchSession,
-  getSession,
+export function createGlobalBranchSync({
+  fetchBranches,
+  fetchBranch,
+  getBranch,
   onSnapshot,
   onDelta,
   onLocalPatchApplied,
@@ -252,15 +253,15 @@ export function createGlobalSessionSync({
   onError,
   schedule = setTimeout,
   cancelSchedule = clearTimeout,
-}: GlobalSessionSyncOptions): GlobalSessionSync {
+}: GlobalBranchSyncOptions): GlobalBranchSync {
   let disposed = false;
   let latestSeq = 0;
-  let activeBuffer: { seq: number; events: BufferedSessionEvent[] } | null = null;
+  let activeBuffer: { seq: number; events: BufferedBranchEvent[] } | null = null;
   let retryTimer: TimerId | null = null;
   let retryDelay = 1000;
   let versionCounter = 0;
   let snapshotVersion = 0;
-  const sessionVersions = new Map<string, number>();
+  const branchVersions = new Map<string, number>();
   const deletedIds = new Set<string>();
   const refreshSeqById = new Map<string, number>();
   const refreshRetryTimers = new Map<string, TimerId>();
@@ -283,12 +284,12 @@ export function createGlobalSessionSync({
     refreshRetryDelays.clear();
   };
 
-  const getSessionVersion = (id: string): number =>
-    Math.max(snapshotVersion, sessionVersions.get(id) || 0);
+  const getBranchVersion = (id: string): number =>
+    Math.max(snapshotVersion, branchVersions.get(id) || 0);
 
-  const touchSession = (id: string | null | undefined): void => {
+  const touchBranch = (id: string | null | undefined): void => {
     if (id != null) {
-      sessionVersions.set(id, ++versionCounter);
+      branchVersions.set(id, ++versionCounter);
       clearRefreshRetry(id);
     }
   };
@@ -306,21 +307,21 @@ export function createGlobalSessionSync({
     const mySeq = ++latestSeq;
     activeBuffer = { seq: mySeq, events: [] };
     try {
-      const list = await fetchSessions();
+      const list = await fetchBranches();
       if (disposed || mySeq !== latestSeq) return;
       const buffered = activeBuffer?.seq === mySeq ? activeBuffer.events : [];
       activeBuffer = null;
       retryDelay = 1000;
       snapshotVersion = ++versionCounter;
-      sessionVersions.clear();
+      branchVersions.clear();
       clearAllRefreshRetries();
       let merged = list;
       for (const ev of buffered) {
         if (ev.kind === "local_patch") {
           merged = applyLocalPatch(merged, ev.data);
         } else {
-          if (ev.name === "session.deleted") deletedIds.add((ev.data as SessionDeletedEvent).id);
-          merged = applySessionEvent(merged, ev.name, ev.data);
+          if (ev.name === "branch.deleted") deletedIds.add((ev.data as BranchDeletedEvent).id);
+          merged = applyBranchEvent(merged, ev.name, ev.data);
         }
       }
       onError?.("");
@@ -338,25 +339,25 @@ export function createGlobalSessionSync({
     }
   };
 
-  const onEvent = (name: string, data: SessionDeltaPayload): void => {
+  const onEvent = (name: string, data: BranchDeltaPayload): void => {
     if (disposed) return;
     const id = data?.id;
-    touchSession(id);
-    if (name === "session.deleted" && id != null) {
+    touchBranch(id);
+    if (name === "branch.deleted" && id != null) {
       deletedIds.add(id);
     }
     if (activeBuffer !== null) {
       activeBuffer.events.push({ kind: "event", name, data });
     }
-    if (name === "session.deleted" && id != null) {
+    if (name === "branch.deleted" && id != null) {
       onDeleted?.(id);
     }
     onDelta(name, data);
   };
 
   const runRefresh = async (id: string, isRetry: boolean): Promise<void> => {
-    if (disposed || !fetchSession || deletedIds.has(id)) return;
-    if (getSession && !getSession(id)) return;
+    if (disposed || !fetchBranch || deletedIds.has(id)) return;
+    if (getBranch && !getBranch(id)) return;
     const prevTimer = refreshRetryTimers.get(id);
     if (prevTimer !== undefined) {
       cancelSchedule(prevTimer);
@@ -365,33 +366,33 @@ export function createGlobalSessionSync({
     if (!isRetry) refreshRetryDelays.delete(id);
     const myRefreshSeq = (refreshSeqById.get(id) ?? 0) + 1;
     refreshSeqById.set(id, myRefreshSeq);
-    const startVersion = getSessionVersion(id);
+    const startVersion = getBranchVersion(id);
     try {
-      const fresh = await fetchSession(id);
+      const fresh = await fetchBranch(id);
       if (disposed || deletedIds.has(id)) return;
       if (refreshSeqById.get(id) !== myRefreshSeq) return;
-      if (getSessionVersion(id) !== startVersion) return;
-      if (getSession && !getSession(id)) return;
-      touchSession(id);
+      if (getBranchVersion(id) !== startVersion) return;
+      if (getBranch && !getBranch(id)) return;
+      touchBranch(id);
       if (activeBuffer !== null) {
         activeBuffer.events.push({ kind: "local_patch", data: fresh });
       }
       if (onLocalPatchApplied) onLocalPatchApplied(fresh);
-      else onDelta("session.updated", fresh);
+      else onDelta("branch.updated", fresh);
     } catch (err) {
       if (disposed || refreshSeqById.get(id) !== myRefreshSeq) return;
       const status = (err as { status?: number })?.status;
       if (status === 404) {
         clearRefreshRetry(id);
-        onEvent("session.deleted", { id });
+        onEvent("branch.deleted", { id });
         return;
       }
       const retryable = typeof status !== "number" || status >= 500;
       if (
         !retryable ||
         deletedIds.has(id) ||
-        getSessionVersion(id) !== startVersion ||
-        (getSession && !getSession(id))
+        getBranchVersion(id) !== startVersion ||
+        (getBranch && !getBranch(id))
       ) {
         clearRefreshRetry(id);
         return;
@@ -402,37 +403,37 @@ export function createGlobalSessionSync({
         refreshRetryTimers.delete(id);
         if (disposed || deletedIds.has(id)) return;
         if (refreshSeqById.get(id) !== myRefreshSeq) return;
-        if (getSessionVersion(id) !== startVersion) return;
-        if (getSession && !getSession(id)) return;
+        if (getBranchVersion(id) !== startVersion) return;
+        if (getBranch && !getBranch(id)) return;
         void runRefresh(id, true);
       }, delay);
       refreshRetryTimers.set(id, timer);
     }
   };
 
-  const refreshSession = (id: string): Promise<void> => runRefresh(id, false);
+  const refreshBranch = (id: string): Promise<void> => runRefresh(id, false);
 
-  const onLocalCreated = (session: SessionInfo): boolean => {
-    if (disposed || deletedIds.has(session.id)) return false;
-    onEvent("session.created", session);
+  const onLocalCreated = (branch: BranchInfo): boolean => {
+    if (disposed || deletedIds.has(branch.id)) return false;
+    onEvent("branch.created", branch);
     return true;
   };
 
-  const onLocalPatch = (updated: SessionInfo, baseVersion: number): boolean => {
+  const onLocalPatch = (updated: BranchInfo, baseVersion: number): boolean => {
     if (disposed || deletedIds.has(updated.id)) return false;
-    const existing = getSession?.(updated.id);
-    if (getSession && !existing) return false;
-    if (getSessionVersion(updated.id) === baseVersion) {
-      touchSession(updated.id);
+    const existing = getBranch?.(updated.id);
+    if (getBranch && !existing) return false;
+    if (getBranchVersion(updated.id) === baseVersion) {
+      touchBranch(updated.id);
       if (activeBuffer !== null) {
         activeBuffer.events.push({ kind: "local_patch", data: updated });
       }
       if (onLocalPatchApplied) onLocalPatchApplied(updated);
-      else onDelta("session.updated", updated);
+      else onDelta("branch.updated", updated);
       return true;
     }
-    if (existing && sameSession(existing, updated)) return false;
-    void refreshSession(updated.id);
+    if (existing && sameBranch(existing, updated)) return false;
+    void refreshBranch(updated.id);
     return false;
   };
 
@@ -448,9 +449,9 @@ export function createGlobalSessionSync({
     onEvent,
     onLocalCreated,
     onLocalPatch,
-    refreshSession,
-    getSessionVersion,
-    touchSession,
+    refreshBranch,
+    getBranchVersion,
+    touchBranch,
     dispose,
   };
 }
@@ -460,7 +461,7 @@ export interface HistoryPageResult {
   view: string;
 }
 
-export interface SessionSyncOptions {
+export interface BranchSyncOptions {
   fetchInitial: () => Promise<HistoryPageResult>;
   fetchAfter: (afterId: string, expectedView: string) => Promise<HistoryPageResult>;
   fetchBefore?: (beforeId: string, expectedView: string, signal: AbortSignal) => Promise<HistoryPageResult>;
@@ -474,7 +475,7 @@ export interface SessionSyncOptions {
   cancelSchedule?: CancelScheduleFn;
 }
 
-export interface SessionSync {
+export interface BranchSync {
   loadOlder: (beforeId: string) => Promise<void>;
   start: () => void;
   onReady: (view?: string) => void;
@@ -485,7 +486,7 @@ export interface SessionSync {
   getState: () => { initialLoaded: boolean; syncedThroughId: string; gapOpen: boolean; knownView: string };
 }
 
-export function createSessionSync({
+export function createBranchSync({
   fetchInitial,
   fetchAfter,
   fetchBefore,
@@ -497,7 +498,7 @@ export function createSessionSync({
   onError,
   schedule = setTimeout,
   cancelSchedule = clearTimeout,
-}: SessionSyncOptions): SessionSync {
+}: BranchSyncOptions): BranchSync {
   let disposed = false;
   let initialLoaded = false;
   let syncedThroughId = "";

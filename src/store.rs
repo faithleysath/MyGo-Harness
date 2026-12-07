@@ -25,20 +25,17 @@ use crate::{
     agent::Control,
     cluster::{
         ClusterSignal, WeakMap,
-        exec::{PresenceState, SessionOccupancy},
+        exec::{BranchOccupancy, PresenceState},
         ledger::{
-            AttachmentRef, CALLS_SCOPE, HlcClock, StagedSignals, append_context_items,
-            append_context_items_at, evict_cold_sync_sessions, list_session_leaves,
-            mark_turn_settled_node, merge_attachment_refs, next_catalog_rev, next_origin_seq,
-            node_branch_complete, on_item_inserted, session_scope, touch_hot_session,
-            touch_session_body,
+            AttachmentRef, CALLS_SCOPE, GRAPH_SCOPE, HlcClock, StagedSignals, append_commit_items,
+            append_commit_items_at, merge_attachment_refs, next_catalog_rev, next_origin_seq,
+            on_item_inserted, touch_branch_body,
         },
     },
     events::Hub,
-    id::{CallId, ContextNodeId, ItemId, ModelId, SessionId},
+    id::{BranchId, CallId, CommitId, ItemId, ModelId},
     media::ValidationCache,
 };
-pub use crate::cluster::ledger::BranchHead;
 
 // Explicit write context passed to every mutation on the dedicated SQLite thread.
 // Replaces ambient thread-locals so savepoint rollbacks never leak sync signals or cache proofs.
@@ -75,16 +72,16 @@ impl DbTx<'_> {
         self.staged.stage_catalog();
     }
 
-    pub fn stage_session(&mut self, sid: SessionId) {
-        self.staged.stage_session(sid);
+    pub fn stage_graph(&mut self) {
+        self.staged.stage_graph();
     }
 
     pub fn stage_peers_changed(&mut self) {
         self.staged.stage_peers_changed();
     }
 
-    pub fn invalidate_validation(&mut self, sid: SessionId) {
-        self.validation_cache.invalidate(sid);
+    pub fn invalidate_validation(&mut self, bid: BranchId) {
+        self.validation_cache.invalidate(bid);
     }
 
     pub fn clear_validation_cache(&mut self) {
@@ -126,31 +123,33 @@ impl DbTx<'_> {
         }
     }
 
-    pub fn set_session_durable_status(
+    pub fn set_branch_durable_status(
         &mut self,
-        sid: SessionId,
+        bid: BranchId,
         state: &str,
         reason: &str,
         now: i64,
     ) -> Result<usize> {
         let status_ts = self.tick_hlc()?;
         let rev = next_catalog_rev(self.conn)?;
-        let changed = self.conn.prepare_cached(
-            "UPDATE sessions
-             SET status=?2, last_error=?3, local_status=NULL, local_error='',
-                 updated_at=max(updated_at,?4), status_ts=?5, sync_rev=?6
-             WHERE id=?1 AND deleted=0",
-        )?
-        .execute(params![sid, state, reason, now, status_ts, rev])?;
+        let changed = self
+            .conn
+            .prepare_cached(
+                "UPDATE branches
+                 SET status=?2, last_error=?3, local_status=NULL, local_error='',
+                     updated_at=max(updated_at,?4), status_ts=?5, sync_rev=?6
+                 WHERE id=?1 AND deleted=0",
+            )?
+            .execute(params![bid, state, reason, now, status_ts, rev])?;
         if changed > 0 {
             self.stage_catalog();
         }
         Ok(changed)
     }
 
-    pub fn set_session_local_status(
+    pub fn set_branch_local_status(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         state: &str,
         reason: &str,
         now: i64,
@@ -158,20 +157,20 @@ impl DbTx<'_> {
         Ok(self
             .conn
             .prepare_cached(
-                "UPDATE sessions SET local_status=?2, local_error=?3, updated_at=max(updated_at,?4)
+                "UPDATE branches SET local_status=?2, local_error=?3, updated_at=max(updated_at,?4)
                  WHERE id=?1 AND deleted=0",
             )?
-            .execute(params![sid, state, reason, now])?)
+            .execute(params![bid, state, reason, now])?)
     }
 
-    pub fn clear_session_local_status(&self, sid: SessionId) -> Result<usize> {
+    pub fn clear_branch_local_status(&self, bid: BranchId) -> Result<usize> {
         Ok(self
             .conn
             .prepare_cached(
-                "UPDATE sessions SET local_status=NULL, local_error=''
+                "UPDATE branches SET local_status=NULL, local_error=''
                  WHERE id=?1 AND local_status IS NOT NULL",
             )?
-            .execute([sid])?)
+            .execute([bid])?)
     }
 }
 
@@ -181,22 +180,22 @@ type Acknowledge = Box<dyn FnOnce(&mut Store, &Result<()>)>;
 type ApplyWrite = Box<dyn FnOnce(Result<&mut DbTx<'_>>, bool) -> (bool, Acknowledge) + Send>;
 
 struct Write {
-    start_session: Option<(SessionId, Option<ItemId>)>,
-    expected_run_gen: Option<(SessionId, u64)>,
+    start_branch: Option<(BranchId, Option<ItemId>)>,
+    expected_run_gen: Option<(BranchId, u64)>,
     apply: ApplyWrite,
 }
 
 impl Write {
     fn can_join(&self, batch: &[Write]) -> bool {
-        let starts = batch[0].start_session.is_some();
-        match self.start_session {
+        let starts = batch[0].start_branch.is_some();
+        match self.start_branch {
             None => !starts,
             // A repeated start must observe the worker published by the previous commit.
-            Some((sid, _)) => {
+            Some((bid, _)) => {
                 starts
                     && !batch
                         .iter()
-                        .any(|write| write.start_session.is_some_and(|(id, _)| id == sid))
+                        .any(|write| write.start_branch.is_some_and(|(id, _)| id == bid))
             }
         }
     }
@@ -208,7 +207,7 @@ enum Command {
 }
 
 struct Enqueue {
-    sid: SessionId,
+    bid: BranchId,
     content: Value,
     key: Option<String>,
 }
@@ -297,23 +296,23 @@ pub struct Store {
     db_path: PathBuf,
     last_marked_changes: u64,
     pub local_node_id: String,
-    pub(crate) hot_sync_pulls: WeakMap<SessionId, ()>,
-    pub(crate) pending_stream_sync: HashSet<SessionId>,
+    pub(crate) graph_sync_pulls: WeakMap<u8, ()>,
+    pub(crate) pending_stream_sync: HashSet<BranchId>,
     pub hlc: HlcClock,
     pub staged: StagedSignals,
     pub validation_cache: ValidationCache,
     pub presence: Arc<PresenceState>,
-    pub pending_wakes: HashMap<SessionId, PendingWake>,
-    pub active: HashMap<SessionId, Control>,
+    pub pending_wakes: HashMap<BranchId, PendingWake>,
+    pub active: HashMap<BranchId, Control>,
     pub tasks: HashMap<ItemId, crate::codemode::Task>,
-    pub task_counts: HashMap<SessionId, usize>,
+    pub task_counts: HashMap<BranchId, usize>,
     pub mcp: crate::mcp::Connections,
-    pub wake_sequences: BTreeMap<SessionId, watch::Sender<u64>>,
-    wake_cleanup_after: Option<SessionId>,
+    pub wake_sequences: BTreeMap<BranchId, watch::Sender<u64>>,
+    wake_cleanup_after: Option<BranchId>,
     pub has_octet_length: bool,
     pub runtime_counts: Option<(u64, i64, crate::observability::LogicalCounts)>,
-    pub session_run_gen: HashMap<SessionId, u64>,
-    pub session_reset_gen: HashMap<SessionId, u64>,
+    pub branch_run_gen: HashMap<BranchId, u64>,
+    pub branch_reset_gen: HashMap<BranchId, u64>,
     pub streams: Hub,
     pub sync_tx: Arc<ClusterSignal>,
     pub closing: bool,
@@ -410,21 +409,21 @@ impl Db {
                 )?;
                 db_tx.stage_catalog();
             }
-            let running_sids = {
+            let running_bids = {
                 db_tx
                     .prepare(
-                        "SELECT id FROM sessions INDEXED BY sessions_local_active
+                        "SELECT id FROM branches INDEXED BY branches_local_active
                      WHERE deleted=0 AND local_status IN ('running','pausing') ORDER BY id",
                     )?
-                    .query_map([], |r| r.get::<_, SessionId>(0))?
+                    .query_map([], |r| r.get::<_, BranchId>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?
             };
             let now = crate::utc::now_ms();
-            for sid in running_sids {
-                db_tx.set_session_durable_status(sid, "paused", "daemon restarted", now)?;
+            for bid in running_bids {
+                db_tx.set_branch_durable_status(bid, "paused", "daemon restarted", now)?;
             }
             db_tx.execute(
-                "UPDATE sessions INDEXED BY sessions_local_active SET local_status=NULL, local_error=''
+                "UPDATE branches INDEXED BY branches_local_active SET local_status=NULL, local_error=''
                  WHERE local_status='paused'",
                 [],
             )?;
@@ -451,7 +450,7 @@ impl Db {
                     db_path: store_db_path,
                     last_marked_changes,
                     local_node_id,
-                    hot_sync_pulls: WeakMap::default(),
+                    graph_sync_pulls: WeakMap::default(),
                     pending_stream_sync: HashSet::new(),
                     hlc,
                     staged: StagedSignals::default(),
@@ -466,15 +465,12 @@ impl Db {
                     wake_cleanup_after: None,
                     has_octet_length,
                     runtime_counts: None,
-                    session_run_gen: HashMap::new(),
-                    session_reset_gen: HashMap::new(),
+                    branch_run_gen: HashMap::new(),
+                    branch_reset_gen: HashMap::new(),
                     streams,
                     sync_tx,
                     closing: false,
                 };
-                if let Err(err) = evict_cold_sync_sessions(&store) {
-                    tracing::warn!(%err, "hot session eviction failed on startup");
-                }
                 let mut next = None;
                 let mut batch = Vec::new();
                 while let Some(command) = next.take().or_else(|| receiver.blocking_recv()) {
@@ -535,17 +531,17 @@ impl Db {
 
     pub async fn enqueue(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         content: Value,
         key: Option<String>,
     ) -> Result<Enqueued> {
-        self.enqueue_with_attachments(sid, content, key, Vec::new())
+        self.enqueue_with_attachments(bid, content, key, Vec::new())
             .await
     }
 
     pub async fn enqueue_with_attachments(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         content: Value,
         key: Option<String>,
         attachments: Vec<AttachmentRef>,
@@ -555,12 +551,12 @@ impl Db {
                 if !attachments.is_empty() && merge_attachment_refs(tx, &attachments)? {
                     tx.staged.attachment_presence_changed = true;
                 }
-                Enqueue { sid, content, key }.insert(tx)
+                Enqueue { bid, content, key }.insert(tx)
             },
             move |store, saved| {
                 if let Enqueued::Created(id) = saved {
-                    store.wake_waiters(sid);
-                    store.item_saved(sid, id)?;
+                    store.wake_waiters(bid);
+                    store.item_saved(bid, id)?;
                 }
                 Ok(saved)
             },
@@ -580,14 +576,14 @@ impl Db {
 
     pub async fn write_for_run<T: 'static, R: Send + 'static>(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         expected_run_gen: u64,
         apply: impl FnOnce(&mut DbTx<'_>) -> Result<T> + Send + 'static,
         publish: impl FnOnce(&mut Store, T) -> Result<R> + Send + 'static,
     ) -> Result<R> {
         self.grouped_write(
             None,
-            Some((sid, expected_run_gen)),
+            Some((bid, expected_run_gen)),
             move |tx, _| apply(tx),
             publish,
         )
@@ -596,25 +592,25 @@ impl Db {
 
     pub async fn start_write<T: 'static, R: Send + 'static>(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         ticket: Option<ItemId>,
         apply: impl FnOnce(&mut DbTx<'_>, bool) -> Result<T> + Send + 'static,
         publish: impl FnOnce(&mut Store, T) -> Result<R> + Send + 'static,
     ) -> Result<R> {
-        self.grouped_write(Some((sid, ticket)), None, apply, publish)
+        self.grouped_write(Some((bid, ticket)), None, apply, publish)
             .await
     }
 
     async fn grouped_write<T: 'static, R: Send + 'static>(
         &self,
-        start_session: Option<(SessionId, Option<ItemId>)>,
-        expected_run_gen: Option<(SessionId, u64)>,
+        start_branch: Option<(BranchId, Option<ItemId>)>,
+        expected_run_gen: Option<(BranchId, u64)>,
         apply: impl FnOnce(&mut DbTx<'_>, bool) -> Result<T> + Send + 'static,
         publish: impl FnOnce(&mut Store, T) -> Result<R> + Send + 'static,
     ) -> Result<R> {
         let (send, recv) = oneshot::channel();
         let cmd = Command::Write(Write {
-            start_session,
+            start_branch,
             expected_run_gen,
             apply: Box::new(move |tx, active| {
                 let result = tx.and_then(|tx| apply(tx, active));
@@ -666,10 +662,10 @@ impl Enqueue {
         if let Some(key) = &self.key {
             let mut lookup = tx.prepare_cached(
                 "SELECT id,json_extract(payload,'$.content') FROM items
-                 WHERE session_id=?1 AND idempotency_key=?2 ORDER BY id ASC LIMIT 1",
+                 WHERE branch_id=?1 AND idempotency_key=?2 ORDER BY id ASC LIMIT 1",
             )?;
             if let Some((id, content)) = lookup
-                .query_row((self.sid, key), |row| {
+                .query_row((self.bid, key), |row| {
                     Ok((row.get(0)?, row.get::<_, Value>(1)?))
                 })
                 .optional()?
@@ -683,38 +679,37 @@ impl Enqueue {
             }
         }
         let model_id: ModelId = tx
-            .prepare_cached("SELECT model_id FROM sessions WHERE id=? AND deleted=0")?
-            .query_row([self.sid], |row| row.get(0))?;
+            .prepare_cached("SELECT model_id FROM branches WHERE id=? AND deleted=0")?
+            .query_row([self.bid], |row| row.get(0))?;
         let (modalities, _, _, protocol) = crate::catalog::available_capabilities(tx, model_id)?;
         crate::media::validate_message(tx, &self.content, protocol, &modalities)?;
         let mut payload = json!({"role": "user"});
         payload["content"] = self.content;
-        let id = insert_enqueued_item(tx, self.sid, "user_message", &payload, self.key.as_deref())?;
+        let id = insert_enqueued_item(tx, self.bid, "user_message", &payload, self.key.as_deref())?;
         Ok(Enqueued::Created(id))
     }
 }
 
 fn insert_enqueued_item(
     tx: &mut DbTx<'_>,
-    sid: SessionId,
+    bid: BranchId,
     kind: &str,
     payload: &Value,
     idempotency_key: Option<&str>,
 ) -> Result<ItemId> {
     let id = ItemId::new()?;
-    let seq = next_origin_seq(tx, &session_scope(sid), tx.node_id)?;
+    let seq = next_origin_seq(tx, GRAPH_SCOPE, tx.node_id)?;
     tx.prepare_cached(
-        "INSERT INTO items(id,session_id,kind,payload,idempotency_key,origin_node_id,origin_seq)
+        "INSERT INTO items(id,branch_id,kind,payload,idempotency_key,origin_node_id,origin_seq)
          VALUES(?1,?2,?3,?4,?5,?6,?7)",
     )?
-    .execute(params![id, sid, kind, payload, idempotency_key, tx.node_id, seq])?;
-    on_item_inserted(tx, sid, id, kind, payload, None)?;
+    .execute(params![id, bid, kind, payload, idempotency_key, tx.node_id, seq])?;
+    on_item_inserted(tx, bid, id, kind, payload, None)?;
     let now = crate::utc::now_ms();
     let rev = next_catalog_rev(tx)?;
-    tx.prepare_cached("UPDATE sessions SET updated_at=max(updated_at,?2), sync_rev=?3 WHERE id=?1")?
-        .execute(params![sid, now, rev])?;
-    touch_hot_session(tx, sid, now)?;
-    tx.stage_session(sid);
+    tx.prepare_cached("UPDATE branches SET updated_at=max(updated_at,?2), sync_rev=?3 WHERE id=?1")?
+        .execute(params![bid, now, rev])?;
+    tx.stage_graph();
     tx.stage_catalog();
     Ok(id)
 }
@@ -800,27 +795,26 @@ impl Store {
             })
     }
 
-    pub(crate) fn note_session_sync_hint(&mut self, sid: SessionId) -> bool {
-        self.hot_sync_pulls.remove(&sid);
-        let subscribed = self.streams.has_session_subscribers(sid);
-        if subscribed {
-            self.pending_stream_sync.insert(sid);
+    pub(crate) fn note_graph_sync_hint(&mut self, bid: Option<BranchId>) -> bool {
+        self.graph_sync_pulls.clear();
+        if let Some(bid) = bid {
+            let subscribed = self.streams.has_branch_subscribers(bid);
+            if subscribed {
+                self.pending_stream_sync.insert(bid);
+            }
+            subscribed
+        } else {
+            self.streams.has_global_subscribers()
         }
-        subscribed
     }
 
-    pub fn is_local_busy(&self, sid: SessionId) -> bool {
-        self.active.contains_key(&sid)
-            || self.pending_wakes.contains_key(&sid)
-            || crate::codemode::has_session_tasks(self, sid)
+    pub fn is_local_busy(&self, bid: BranchId) -> bool {
+        self.active.contains_key(&bid)
+            || self.pending_wakes.contains_key(&bid)
+            || crate::codemode::has_branch_tasks(self, bid)
     }
 
     pub fn notify_staged(&self, staged: StagedSignals) {
-        if staged.hot_sessions_touched
-            && let Err(err) = evict_cold_sync_sessions(self)
-        {
-            tracing::warn!(%err, "hot session eviction failed");
-        }
         if staged.attachment_presence_changed {
             self.presence.set_has_null_attachments(
                 crate::media::has_missing_attachments(&self.conn).unwrap_or(true),
@@ -834,40 +828,38 @@ impl Store {
         if staged.gov {
             self.sync_tx.notify_gov();
         }
-        if self.presence.known_peer_count() > 0
-            && (staged.catalog || !staged.sessions.is_empty())
-        {
-            self.sync_tx.notify_changes(staged.catalog, staged.sessions);
+        if self.presence.known_peer_count() > 0 && (staged.catalog || staged.graph) {
+            self.sync_tx.notify_changes(staged.catalog, staged.graph);
         }
     }
 
-    pub fn bump_run_gen(&mut self, sid: SessionId) -> u64 {
-        let next = self.session_run_gen.get(&sid).copied().unwrap_or(0) + 1;
-        self.session_run_gen.insert(sid, next);
+    pub fn bump_run_gen(&mut self, bid: BranchId) -> u64 {
+        let next = self.branch_run_gen.get(&bid).copied().unwrap_or(0) + 1;
+        self.branch_run_gen.insert(bid, next);
         next
     }
 
-    pub fn bump_reset_gen(&mut self, sid: SessionId) -> u64 {
-        let next = self.session_reset_gen.get(&sid).copied().unwrap_or(0) + 1;
-        self.session_reset_gen.insert(sid, next);
+    pub fn bump_reset_gen(&mut self, bid: BranchId) -> u64 {
+        let next = self.branch_reset_gen.get(&bid).copied().unwrap_or(0) + 1;
+        self.branch_reset_gen.insert(bid, next);
         next
     }
 
-    pub fn reset_gen(&self, sid: SessionId) -> u64 {
-        self.session_reset_gen.get(&sid).copied().unwrap_or(0)
+    pub fn reset_gen(&self, bid: BranchId) -> u64 {
+        self.branch_reset_gen.get(&bid).copied().unwrap_or(0)
     }
 
-    pub fn view_token(&self, sid: SessionId) -> String {
-        self.streams.view_token(sid)
+    pub fn view_token(&self, bid: BranchId) -> String {
+        self.streams.view_token(bid)
     }
 
-    pub fn bump_view_rev(&mut self, sid: SessionId) -> String {
-        self.streams.bump_view_rev(sid)
+    pub fn bump_view_rev(&mut self, bid: BranchId) -> String {
+        self.streams.bump_view_rev(bid)
     }
 
     fn commit_batch(&mut self, batch: &mut Vec<Write>) {
         let singleton = batch.len() == 1;
-        let starting = batch[0].start_session.is_some();
+        let starting = batch[0].start_branch.is_some();
         let mut replies = Vec::with_capacity(batch.len());
         let mut pending = batch.drain(..);
         let mut batch_staged = StagedSignals::default();
@@ -884,20 +876,20 @@ impl Store {
             let validation_cache = &mut self.validation_cache;
             let mut tx = self.conn.transaction()?;
             for write in pending.by_ref() {
-                if let Some((sid, expected_gen)) = write.expected_run_gen {
+                if let Some((bid, expected_gen)) = write.expected_run_gen {
                     let valid = active_map
-                        .get(&sid)
+                        .get(&bid)
                         .is_some_and(|run| run.run_gen == expected_gen);
                     if !valid {
                         let (_, reply) = (write.apply)(
-                            Err(Error::conflict("session superseded by cluster update")),
+                            Err(Error::conflict("branch superseded by cluster update")),
                             false,
                         );
                         replies.push(reply);
                         continue;
                     }
                 }
-                let active = write.start_session.is_some_and(|(id, ticket)| {
+                let active = write.start_branch.is_some_and(|(id, ticket)| {
                     active_map.contains_key(&id)
                         || ticket.is_some_and(|t| {
                             self.pending_wakes
@@ -969,8 +961,8 @@ impl Store {
         }
     }
 
-    pub fn wake_waiters(&mut self, sid: SessionId) {
-        if let std::collections::btree_map::Entry::Occupied(entry) = self.wake_sequences.entry(sid)
+    pub fn wake_waiters(&mut self, bid: BranchId) {
+        if let std::collections::btree_map::Entry::Occupied(entry) = self.wake_sequences.entry(bid)
         {
             if entry.get().receiver_count() > 0 {
                 entry.get().send_modify(|sequence| *sequence += 1);
@@ -980,13 +972,13 @@ impl Store {
         }
     }
 
-    pub fn subscribe_wait(&mut self, sid: SessionId) -> watch::Receiver<u64> {
-        if let Some(sender) = self.wake_sequences.get(&sid) {
+    pub fn subscribe_wait(&mut self, bid: BranchId) -> watch::Receiver<u64> {
+        if let Some(sender) = self.wake_sequences.get(&bid) {
             let mut rx = sender.subscribe();
             rx.borrow_and_update();
             return rx;
         }
-        // Advance a bounded sweep even when many unrelated sessions have live waiters.
+        // Advance a bounded sweep even when many unrelated branches have live waiters.
         use std::ops::Bound::{Excluded, Unbounded};
         for _ in 0..4 {
             let from = self.wake_cleanup_after.map_or(Unbounded, Excluded);
@@ -1001,17 +993,17 @@ impl Store {
         }
         let (tx, mut rx) = watch::channel(0);
         rx.borrow_and_update();
-        self.wake_sequences.insert(sid, tx);
+        self.wake_sequences.insert(bid, tx);
         rx
     }
 
-    pub fn item_saved(&self, sid: SessionId, id: ItemId) -> Result<()> {
-        if self.streams.has_session_subscribers(sid) {
+    pub fn item_saved(&self, bid: BranchId, id: ItemId) -> Result<()> {
+        if self.streams.has_branch_subscribers(bid) {
             let mut stmt = self.conn.prepare_cached(
                 "SELECT id,kind,payload,target_id,llm_call_id,origin_node_id FROM items WHERE id=?",
             )?;
-            self.streams.publish_session_serializable(
-                sid,
+            self.streams.publish_branch_serializable(
+                bid,
                 "item.saved",
                 Some(id),
                 &stmt.query_row([id], history_row)?,
@@ -1028,109 +1020,106 @@ impl Store {
         self.hlc.drift_ms()
     }
 
-    pub fn status(&mut self, sid: SessionId, state: &str, reason: &str) -> Result<()> {
+    pub fn status(&mut self, bid: BranchId, state: &str, reason: &str) -> Result<()> {
         let reason_bounded =
             crate::calls::truncate_utf8(reason, crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES);
         let reason = reason_bounded.as_str();
         let now = crate::utc::now_ms();
         self.tx().savepoint("store_status", |tx| {
             if matches!(state, "idle" | "paused") {
-                tx.set_session_durable_status(sid, state, reason, now)?;
+                tx.set_branch_durable_status(bid, state, reason, now)?;
             } else {
-                tx.set_session_local_status(sid, state, reason, now)?;
+                tx.set_branch_local_status(bid, state, reason, now)?;
             }
             Ok(())
         })?;
         let status_enum = match state {
-            "running" => SessionStatus::Running,
-            "pausing" => SessionStatus::Pausing,
-            "paused" => SessionStatus::Paused,
-            _ => SessionStatus::Idle,
+            "running" => BranchStatus::Running,
+            "pausing" => BranchStatus::Pausing,
+            "paused" => BranchStatus::Paused,
+            _ => BranchStatus::Idle,
         };
-        self.refresh_local_presence_with(sid, status_enum, reason, now);
-        self.notify_status(sid, state, reason, now);
+        self.refresh_local_presence_with(bid, status_enum, reason, now);
+        self.notify_status(bid, state, reason, now);
         Ok(())
     }
 
-    pub fn effective_runner_node_id(&self, sid: SessionId) -> Option<Cow<'_, str>> {
-        if self.is_local_busy(sid) {
+    pub fn effective_runner_node_id(&self, bid: BranchId) -> Option<Cow<'_, str>> {
+        if self.is_local_busy(bid) {
             return Some(Cow::Borrowed(&self.local_node_id));
         }
         if self.presence.known_peer_count() == 0 {
             return None;
         }
-        self.presence.remote_owner(sid).map(|(id, _)| Cow::Owned(id))
+        self.presence.remote_owner(bid).map(|(id, _)| Cow::Owned(id))
     }
 
-    pub fn session_view(&self, mut s: Session) -> Session {
-        if let Ok(branches) = list_session_leaves(&self.conn, s.id) {
-            s.branches = branches;
-        }
-        self.session_presence(&mut s);
-        s
+    pub fn branch_view(&self, mut b: Branch) -> Branch {
+        self.branch_presence(&mut b);
+        b
     }
 
-    pub fn publish_session_updated(&self, sid: SessionId, updated: Session) -> Session {
-        let view = self.session_view(updated);
+    pub fn publish_branch_updated(&self, bid: BranchId, updated: Branch) -> Branch {
+        let view = self.branch_view(updated);
         let data = json!(view);
-        self.streams.publish_session(sid, "session.updated", data.clone());
-        self.publish_global("session.updated", data);
+        self.streams.publish_branch(bid, "branch.updated", data.clone());
+        self.publish_global("branch.updated", data);
         view
     }
 
-    pub fn is_session_busy(&self, sid: SessionId, status: &SessionStatus) -> bool {
-        self.is_local_busy(sid)
-            || matches!(status, SessionStatus::Running | SessionStatus::Pausing)
-            || self.presence.local_owner(sid).is_some()
-            || self.presence.remote_owner(sid).is_some()
+    pub fn is_branch_busy(&self, bid: BranchId, status: &BranchStatus) -> bool {
+        self.is_local_busy(bid)
+            || matches!(status, BranchStatus::Running | BranchStatus::Pausing)
+            || self.presence.local_owner(bid).is_some()
+            || self.presence.remote_owner(bid).is_some()
     }
 
-    fn session_presence(&self, s: &mut Session) {
-        if self.is_local_busy(s.id) {
-            s.runner_node_id = Some(self.local_node_id.clone());
+    fn branch_presence(&self, b: &mut Branch) {
+        if self.is_local_busy(b.id) {
+            b.runner_node_id = Some(self.local_node_id.clone());
         } else if self.presence.known_peer_count() > 0
-            && let Some((peer_id, occ)) = self.presence.remote_owner(s.id)
+            && let Some((peer_id, occ)) = self.presence.remote_owner(b.id)
         {
-            s.runner_node_id = Some(peer_id);
-            if matches!(occ.status, SessionStatus::Running | SessionStatus::Pausing) {
-                let is_pausing = occ.status == SessionStatus::Pausing;
-                s.status = occ.status;
-                s.updated_at = s.updated_at.max(occ.updated_at);
+            b.runner_node_id = Some(peer_id);
+            if matches!(occ.status, BranchStatus::Running | BranchStatus::Pausing) {
+                let is_pausing = occ.status == BranchStatus::Pausing;
+                b.status = occ.status;
+                b.updated_at = b.updated_at.max(occ.updated_at);
                 if is_pausing {
-                    s.last_error = occ.reason;
+                    b.last_error = occ.reason;
                 } else {
-                    s.last_error.clear();
+                    b.last_error.clear();
                 }
             }
         } else {
-            s.runner_node_id = None;
+            b.runner_node_id = None;
         }
     }
 
-    pub fn refresh_local_presence(&self, sid: SessionId) {
+    pub fn refresh_local_presence(&self, bid: BranchId) {
         if self.presence.known_peer_count() == 0 && !self.presence.has_any_local_state() {
             return;
         }
-        self.force_refresh_local_presence(sid);
+        self.force_refresh_local_presence(bid);
     }
 
     fn set_local_presence_inner(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         active: bool,
         active_tasks: usize,
-        status: SessionStatus,
+        status: BranchStatus,
         reason: String,
         updated_at: i64,
     ) {
         self.presence.set_local(
-            sid,
-            Some(SessionOccupancy {
-                session_id: sid,
+            bid,
+            Some(BranchOccupancy {
+                branch_id: bid,
                 status: if active
-                    && !matches!(status, SessionStatus::Running | SessionStatus::Pausing)
+                    && !matches!(status, BranchStatus::Running | BranchStatus::Pausing)
                 {
-                    SessionStatus::Running
+                    BranchStatus::Running
                 } else {
                     status
                 },
@@ -1141,16 +1130,16 @@ impl Store {
         );
     }
 
-    pub fn force_refresh_local_presence(&self, sid: SessionId) {
-        let active = self.active.contains_key(&sid) || self.pending_wakes.contains_key(&sid);
-        let active_tasks = crate::codemode::count_session_tasks(self, sid);
+    pub fn force_refresh_local_presence(&self, bid: BranchId) {
+        let active = self.active.contains_key(&bid) || self.pending_wakes.contains_key(&bid);
+        let active_tasks = crate::codemode::count_branch_tasks(self, bid);
         if !active && active_tasks == 0 {
-            self.presence.set_local(sid, None);
+            self.presence.set_local(bid, None);
             return;
         }
-        match session(&self.conn, sid) {
+        match branch(&self.conn, bid) {
             Ok(info) => self.set_local_presence_inner(
-                sid,
+                bid,
                 active,
                 active_tasks,
                 info.status,
@@ -1158,29 +1147,29 @@ impl Store {
                 info.updated_at,
             ),
             Err(_) => {
-                self.presence.set_local(sid, None);
+                self.presence.set_local(bid, None);
             }
         }
     }
 
     pub fn refresh_local_presence_with(
         &self,
-        sid: SessionId,
-        status: SessionStatus,
+        bid: BranchId,
+        status: BranchStatus,
         reason: &str,
         updated_at: i64,
     ) {
         if self.presence.known_peer_count() == 0 && !self.presence.has_any_local_state() {
             return;
         }
-        let active = self.active.contains_key(&sid) || self.pending_wakes.contains_key(&sid);
-        let active_tasks = crate::codemode::count_session_tasks(self, sid);
+        let active = self.active.contains_key(&bid) || self.pending_wakes.contains_key(&bid);
+        let active_tasks = crate::codemode::count_branch_tasks(self, bid);
         if !active && active_tasks == 0 {
-            self.presence.set_local(sid, None);
+            self.presence.set_local(bid, None);
             return;
         }
         self.set_local_presence_inner(
-            sid,
+            bid,
             active,
             active_tasks,
             status,
@@ -1189,10 +1178,10 @@ impl Store {
         );
     }
 
-    pub fn notify_status(&self, sid: SessionId, state: &str, reason: &str, updated_at: i64) {
-        let has_session = self.streams.has_session_subscribers(sid);
+    pub fn notify_status(&self, bid: BranchId, state: &str, reason: &str, updated_at: i64) {
+        let has_branch = self.streams.has_branch_subscribers(bid);
         let has_global = self.streams.has_global_subscribers();
-        if !has_session && !has_global {
+        if !has_branch && !has_global {
             return;
         }
         #[derive(serde::Serialize)]
@@ -1204,18 +1193,18 @@ impl Store {
         }
         #[derive(serde::Serialize)]
         struct GlobalStatusNotice<'a> {
-            id: SessionId,
+            id: BranchId,
             status: &'a str,
             reason: &'a str,
             updated_at: i64,
             runner_node_id: Option<&'a str>,
         }
-        let runner_node_id = self.effective_runner_node_id(sid);
+        let runner_node_id = self.effective_runner_node_id(bid);
         let runner_ref = runner_node_id.as_deref();
-        if has_session {
-            self.streams.publish_session_serializable(
-                sid,
-                "session.status",
+        if has_branch {
+            self.streams.publish_branch_serializable(
+                bid,
+                "branch.status",
                 None,
                 &StatusNotice {
                     status: state,
@@ -1227,9 +1216,9 @@ impl Store {
         }
         if has_global {
             self.streams.publish_global_serializable(
-                "session.status",
+                "branch.status",
                 &GlobalStatusNotice {
-                    id: sid,
+                    id: bid,
                     status: state,
                     reason,
                     updated_at,
@@ -1264,98 +1253,71 @@ fn history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryItem> {
     })
 }
 
-macro_rules! session_sql {
+macro_rules! branch_sql {
     ($($suffix:literal),+) => { concat!("SELECT id,title,created_at,updated_at,coalesce(local_status,status),reasoning_effort,
                 CASE WHEN local_status IS NOT NULL THEN local_error ELSE last_error END,
-                model_id,active_head,cache_ttl,profile_id,extensions_json FROM sessions ", $($suffix),+) };
+                model_id,head_commit_id,cache_ttl,extensions_json FROM branches ", $($suffix),+) };
 }
 
-pub fn session(conn: &Connection, sid: SessionId) -> Result<Session> {
+pub fn branch(conn: &Connection, bid: BranchId) -> Result<Branch> {
     Ok(conn
-        .prepare_cached(session_sql!("WHERE id=? AND deleted=0"))?
-        .query_row([sid], session_row)?)
+        .prepare_cached(branch_sql!("WHERE id=? AND deleted=0"))?
+        .query_row([bid], branch_row)?)
+}
+
+pub fn list_branches(conn: &Connection) -> Result<Vec<Branch>> {
+    Ok(conn
+        .prepare_cached(branch_sql!("WHERE deleted=0 ORDER BY updated_at DESC, id DESC"))?
+        .query_map([], branch_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 impl Store {
-    pub fn session_page(&self, after: &str, limit: i64) -> Result<Vec<Session>> {
-        let mut sessions = self
+    pub fn branch_page(&self, after: &str, limit: i64) -> Result<Vec<Branch>> {
+        let mut branches = self
             .conn
-            .prepare_cached(session_sql!(
+            .prepare_cached(branch_sql!(
                 "WHERE deleted=0 AND id>? ORDER BY id LIMIT (?+0)"
             ))?
-            .query_map((after, limit), session_row)?
+            .query_map((after, limit), branch_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        if sessions.is_empty() {
-            return Ok(sessions);
+        for b in &mut branches {
+            self.branch_presence(b);
         }
-        let ids: Vec<_> = sessions.iter().map(|s| s.id).collect();
-        let mut load = || -> rusqlite::Result<()> {
-            // Sort full leaf rows together, as in list_session_leaves.
-            let mut stmt = self.conn.prepare_cached(
-                "SELECT head_id,depth,last_item_id,origin_node_id,session_id FROM session_leaves
-                 WHERE session_id IN (SELECT value FROM json_each(?1)) ORDER BY session_id,+depth DESC,head_id DESC",
-            )?;
-            let mut leaves = stmt.query([json!(ids)])?;
-            let mut page = sessions.iter_mut().peekable();
-            while let Some(row) = leaves.next()? {
-                let sid: SessionId = row.get(4)?;
-                while page.peek().is_some_and(|s| s.id < sid) {
-                    page.next();
-                }
-                if let Some(s) = page.peek_mut()
-                    && s.id == sid
-                {
-                    s.branches
-                        .push(crate::cluster::ledger::branch_head_row(row)?);
-                }
-            }
-            Ok(())
-        };
-        let loaded = load().is_ok();
-        for s in &mut sessions {
-            if !loaded {
-                s.branches = list_session_leaves(&self.conn, s.id).unwrap_or_default();
-            }
-            self.session_presence(s);
-        }
-        Ok(sessions)
+        Ok(branches)
     }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-pub struct Session {
-    pub id: SessionId,
+pub struct Branch {
+    pub id: BranchId,
     pub title: String,
     pub created_at: i64,
     pub updated_at: i64,
-    pub status: SessionStatus,
+    pub status: BranchStatus,
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub cache_ttl: Option<String>,
     pub last_error: String,
     pub model_id: ModelId,
     #[serde(default)]
-    pub profile_id: Option<crate::id::ProfileId>,
-    #[serde(default)]
     pub extensions: Vec<Value>,
     #[serde(default)]
-    pub active_head: Option<ContextNodeId>,
-    #[serde(default)]
-    pub branches: Vec<BranchHead>,
+    pub head_commit_id: Option<CommitId>,
     #[serde(default)]
     pub runner_node_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum SessionStatus {
+pub enum BranchStatus {
     Idle,
     Running,
     Pausing,
     Paused,
 }
 
-impl SessionStatus {
+impl BranchStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Idle => "idle",
@@ -1366,7 +1328,7 @@ impl SessionStatus {
     }
 }
 
-impl rusqlite::types::FromSql for SessionStatus {
+impl rusqlite::types::FromSql for BranchStatus {
     fn column_result(value: ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
         use serde::{Deserialize, de::value::StrDeserializer};
         Self::deserialize(StrDeserializer::<serde::de::value::Error>::new(
@@ -1376,10 +1338,10 @@ impl rusqlite::types::FromSql for SessionStatus {
     }
 }
 
-pub fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
-    let ext_raw: String = row.get(11)?;
+pub fn branch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Branch> {
+    let ext_raw: String = row.get(10)?;
     let extensions: Vec<Value> = serde_json::from_str(&ext_raw).unwrap_or_default();
-    Ok(Session {
+    Ok(Branch {
         id: row.get(0)?,
         title: row.get(1)?,
         created_at: row.get(2)?,
@@ -1389,43 +1351,41 @@ pub fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         cache_ttl: row.get(9)?,
         last_error: row.get(6)?,
         model_id: row.get(7)?,
-        profile_id: row.get(10)?,
         extensions,
-        active_head: row.get(8)?,
-        branches: Vec::new(),
+        head_commit_id: row.get(8)?,
         runner_node_id: None,
     })
 }
 
-pub fn needs_model(conn: &Connection, sid: SessionId) -> Result<bool> {
-    let active_head: Option<ContextNodeId> = conn
-        .prepare_cached("SELECT active_head FROM sessions WHERE id=? AND deleted=0")?
-        .query_row([sid], |r| r.get(0))
+pub fn needs_model(conn: &Connection, bid: BranchId) -> Result<bool> {
+    let head_commit: Option<CommitId> = conn
+        .prepare_cached("SELECT head_commit_id FROM branches WHERE id=? AND deleted=0")?
+        .query_row([bid], |r| r.get(0))
         .optional()?
         .flatten();
-    let Some(head_id) = active_head else {
+    let Some(head_id) = head_commit else {
         return Ok(false);
     };
     let settled: bool = conn
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM turn_settled WHERE context_node_id=?)")?
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM turn_settled WHERE commit_id=?)")?
         .query_row([head_id], |r| r.get(0))?;
     Ok(!settled)
 }
 
-pub fn has_pending(conn: &Connection, sid: SessionId) -> Result<bool> {
+pub fn has_pending(conn: &Connection, bid: BranchId) -> Result<bool> {
     Ok(conn
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM pending_inputs WHERE session_id=?)")?
-        .query_row([sid], |r| r.get(0))?)
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM pending_inputs WHERE branch_id=?)")?
+        .query_row([bid], |r| r.get(0))?)
 }
 
-pub fn pending_reason(conn: &Connection, sid: SessionId) -> Result<Option<&'static str>> {
+pub fn pending_reason(conn: &Connection, bid: BranchId) -> Result<Option<&'static str>> {
     let (user, task_event, ext_event): (bool, bool, bool) = conn
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM pending_inputs WHERE session_id=?1 AND kind='user_message'),
-                    EXISTS(SELECT 1 FROM pending_inputs WHERE session_id=?1 AND kind='codemode_event'),
-                    EXISTS(SELECT 1 FROM pending_inputs WHERE session_id=?1 AND kind='external_event')",
+            "SELECT EXISTS(SELECT 1 FROM pending_inputs WHERE branch_id=?1 AND kind='user_message'),
+                    EXISTS(SELECT 1 FROM pending_inputs WHERE branch_id=?1 AND kind='codemode_event'),
+                    EXISTS(SELECT 1 FROM pending_inputs WHERE branch_id=?1 AND kind='external_event')",
         )?
-        .query_row([sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        .query_row([bid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     match (user, task_event, ext_event) {
         (false, false, false) => Ok(None),
         (true, false, false) => Ok(Some("user_message")),
@@ -1435,6 +1395,7 @@ pub fn pending_reason(conn: &Connection, sid: SessionId) -> Result<Option<&'stat
     }
 }
 
+#[derive(Clone)]
 pub struct ExternalEventInput {
     pub source: String,
     pub event_type: String,
@@ -1449,7 +1410,7 @@ pub const MAX_PENDING_EXTERNAL_EVENTS: i64 = 128;
 
 pub fn insert_external_event(
     tx: &mut DbTx<'_>,
-    sid: SessionId,
+    bid: BranchId,
     input: ExternalEventInput,
 ) -> Result<Enqueued> {
     if input.source.trim().is_empty()
@@ -1505,11 +1466,11 @@ pub fn insert_external_event(
     if let Some(ref key) = input.idempotency_key {
         let mut lookup = tx.prepare_cached(
             "SELECT id, payload FROM items
-             WHERE session_id=?1 AND idempotency_key=?2 AND kind='external_event'
+             WHERE branch_id=?1 AND idempotency_key=?2 AND kind='external_event'
              ORDER BY id ASC LIMIT 1",
         )?;
         if let Some((id, existing)) = lookup
-            .query_row((sid, key), |r| Ok((r.get::<_, ItemId>(0)?, r.get::<_, Value>(1)?)))
+            .query_row((bid, key), |r| Ok((r.get::<_, ItemId>(0)?, r.get::<_, Value>(1)?)))
             .optional()?
         {
             if existing != payload {
@@ -1522,27 +1483,27 @@ pub fn insert_external_event(
     }
 
     let model_id: ModelId = tx
-        .prepare_cached("SELECT model_id FROM sessions WHERE id=? AND deleted=0")?
-        .query_row([sid], |r| r.get(0))?;
+        .prepare_cached("SELECT model_id FROM branches WHERE id=? AND deleted=0")?
+        .query_row([bid], |r| r.get(0))?;
     let (modalities, _, _, protocol) = crate::catalog::available_capabilities(tx, model_id)?;
     crate::media::check_event(tx, &payload["content"], protocol, &modalities)?;
 
     if input.notify {
         let queued: i64 = tx
             .prepare_cached(
-                "SELECT count(*) FROM pending_inputs WHERE session_id=?1 AND kind='external_event'",
+                "SELECT count(*) FROM pending_inputs WHERE branch_id=?1 AND kind='external_event'",
             )?
-            .query_row([sid], |r| r.get(0))?;
+            .query_row([bid], |r| r.get(0))?;
         if queued >= MAX_PENDING_EXTERNAL_EVENTS {
             return Err(Error::conflict(
-                "backpressure: pending external event limit reached for this session",
+                "backpressure: pending external event limit reached for this branch",
             ));
         }
     }
 
     let id = insert_enqueued_item(
         tx,
-        sid,
+        bid,
         "external_event",
         &payload,
         input.idempotency_key.as_deref(),
@@ -1550,76 +1511,76 @@ pub fn insert_external_event(
     Ok(Enqueued::Created(id))
 }
 
-pub fn max_context_position(conn: &Connection, sid: SessionId) -> Result<i64> {
+pub fn max_context_position(conn: &Connection, bid: BranchId) -> Result<i64> {
     Ok(conn
-        .prepare_cached("SELECT coalesce(max(position),0) FROM active_context WHERE session_id=?")?
-        .query_row([sid], |r| r.get(0))?)
+        .prepare_cached("SELECT coalesce(max(position),0) FROM branch_context WHERE branch_id=?")?
+        .query_row([bid], |r| r.get(0))?)
 }
 
-pub fn take_pending(tx: &mut DbTx<'_>, sid: SessionId) -> Result<()> {
+pub fn take_pending(tx: &mut DbTx<'_>, bid: BranchId) -> Result<()> {
     let ids = {
         let mut stmt = tx.prepare_cached(
-            "SELECT item_id FROM pending_inputs WHERE session_id=?1 ORDER BY item_id",
+            "SELECT item_id FROM pending_inputs WHERE branch_id=?1 ORDER BY item_id",
         )?;
-        stmt.query_map([sid], |r| r.get::<_, ItemId>(0))?
+        stmt.query_map([bid], |r| r.get::<_, ItemId>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     if !ids.is_empty() {
-        append_context_items(tx, sid, &ids, None)?;
+        append_commit_items(tx, bid, &ids, None)?;
     }
     Ok(())
 }
 
 pub fn add_item(
     tx: &mut DbTx<'_>,
-    sid: SessionId,
+    bid: BranchId,
     kind: &str,
     payload: &Value,
     target: Option<ItemId>,
     llm_call_id: Option<CallId>,
 ) -> Result<ItemId> {
     let id = ItemId::new()?;
-    let seq = next_origin_seq(tx, &session_scope(sid), tx.node_id)?;
+    let seq = next_origin_seq(tx, GRAPH_SCOPE, tx.node_id)?;
     tx.prepare_cached(
-        "INSERT INTO items(id,session_id,kind,payload,target_id,llm_call_id,origin_node_id,origin_seq)
+        "INSERT INTO items(id,branch_id,kind,payload,target_id,llm_call_id,origin_node_id,origin_seq)
          VALUES(?,?,?,?,?,?,?,?)",
     )?
-    .execute(params![id, sid, kind, payload, target, llm_call_id, tx.node_id, seq])?;
-    on_item_inserted(tx, sid, id, kind, payload, target)?;
-    touch_session_body(tx, sid)?;
-    tx.stage_session(sid);
+    .execute(params![id, bid, kind, payload, target, llm_call_id, tx.node_id, seq])?;
+    on_item_inserted(tx, bid, id, kind, payload, target)?;
+    touch_branch_body(tx, bid)?;
+    tx.stage_graph();
     Ok(id)
 }
 
-pub fn check_active_head(
+pub fn check_head_commit(
     conn: &Connection,
-    sid: SessionId,
-    expected_head: Option<Option<ContextNodeId>>,
-) -> Result<Option<ContextNodeId>> {
-    let cur: Option<ContextNodeId> = conn
-        .prepare_cached("SELECT active_head FROM sessions WHERE id=? AND deleted=0")?
-        .query_row([sid], |r| r.get(0))?;
+    bid: BranchId,
+    expected_head: Option<Option<CommitId>>,
+) -> Result<Option<CommitId>> {
+    let cur: Option<CommitId> = conn
+        .prepare_cached("SELECT head_commit_id FROM branches WHERE id=? AND deleted=0")?
+        .query_row([bid], |r| r.get(0))?;
     if let Some(expected) = expected_head
         && cur != expected
     {
-        return Err(Error::conflict("session branch changed during execution"));
+        return Err(Error::conflict("branch head changed during execution"));
     }
     Ok(cur)
 }
 
 pub fn add_context_item_at(
     tx: &mut DbTx<'_>,
-    sid: SessionId,
+    bid: BranchId,
     kind: &str,
     item: &Value,
     call_id: CallId,
-    expected_head: Option<Option<ContextNodeId>>,
-) -> Result<(ItemId, Option<ContextNodeId>)> {
+    expected_head: Option<Option<CommitId>>,
+) -> Result<(ItemId, Option<CommitId>)> {
     if expected_head.is_some() {
-        check_active_head(tx, sid, expected_head)?;
+        check_head_commit(tx, bid, expected_head)?;
     }
-    let id = add_item(tx, sid, kind, item, None, Some(call_id))?;
-    let created = append_context_items_at(tx, sid, &[id], expected_head, None)?;
+    let id = add_item(tx, bid, kind, item, None, Some(call_id))?;
+    let created = append_commit_items_at(tx, bid, &[id], expected_head, None)?;
     Ok((id, created.last().copied()))
 }
 
@@ -1627,45 +1588,45 @@ pub fn add_context_item_at(
 // (crash recovery). Never pulls unpublished tool calls from another DAG branch.
 pub fn publish_tools(
     tx: &mut DbTx<'_>,
-    sid: SessionId,
+    bid: BranchId,
     recovering: bool,
     filter_call_id: Option<CallId>,
-    expected_head: Option<Option<ContextNodeId>>,
-) -> Result<(Vec<ItemId>, Option<ContextNodeId>)> {
+    expected_head: Option<Option<CommitId>>,
+) -> Result<(Vec<ItemId>, Option<CommitId>)> {
     let mut recovered = Vec::new();
     let mut to_append = Vec::new();
-    let cur_head = check_active_head(tx, sid, expected_head)?;
+    let cur_head = check_head_commit(tx, bid, expected_head)?;
     let sql = if filter_call_id.is_some() {
         "SELECT c.id, json_extract(c.payload,'$.call_id'),
                 (SELECT r.id FROM items r INDEXED BY items_by_target
-                 WHERE r.session_id=c.session_id AND r.kind='function_call_output' AND r.target_id=c.id
+                 WHERE r.branch_id=c.branch_id AND r.kind='function_call_output' AND r.target_id=c.id
                  ORDER BY r.id LIMIT 1)
          FROM items c INDEXED BY items_by_llm_call
-         WHERE c.session_id=?1 AND c.kind='function_call' AND c.llm_call_id=?2
-           AND NOT EXISTS(SELECT 1 FROM context_nodes n WHERE n.session_id=?1 AND n.item_id=c.id)
+         WHERE c.branch_id=?1 AND c.kind='function_call' AND c.llm_call_id=?2
+           AND NOT EXISTS(SELECT 1 FROM commits n WHERE n.item_id=c.id)
          ORDER BY c.id"
     } else {
         "SELECT c.id, json_extract(c.payload,'$.call_id'),
                 (SELECT r.id FROM items r INDEXED BY items_by_target
-                 WHERE r.session_id=c.session_id AND r.kind='function_call_output' AND r.target_id=c.id
+                 WHERE r.branch_id=c.branch_id AND r.kind='function_call_output' AND r.target_id=c.id
                  ORDER BY r.id LIMIT 1)
          FROM items c
-         WHERE c.session_id=?1 AND c.kind='function_call'
-           AND NOT EXISTS(SELECT 1 FROM context_nodes n WHERE n.session_id=?1 AND n.item_id=c.id)
+         WHERE c.branch_id=?1 AND c.kind='function_call'
+           AND NOT EXISTS(SELECT 1 FROM commits n WHERE n.item_id=c.id)
            AND EXISTS(SELECT 1 FROM llm_calls lc WHERE lc.id=c.llm_call_id
                       AND (lc.input_head IS ?2 OR (?2 IS NOT NULL AND EXISTS(
-                          SELECT 1 FROM active_context ac JOIN items ai ON ai.id=ac.item_id
-                          WHERE ac.session_id=?1 AND ac.node_id=?2 AND ai.llm_call_id=lc.id))))
+                          SELECT 1 FROM branch_context ac JOIN items ai ON ai.id=ac.item_id
+                          WHERE ac.branch_id=?1 AND ac.commit_id=?2 AND ai.llm_call_id=lc.id))))
          ORDER BY c.id"
     };
     let key = filter_call_id
         .as_ref()
         .map(CallId::as_str)
-        .or_else(|| cur_head.as_ref().map(ContextNodeId::as_str));
+        .or_else(|| cur_head.as_ref().map(CommitId::as_str));
     let mut results = Vec::new();
     {
         let mut stmt = tx.prepare_cached(sql)?;
-        let mut rows = stmt.query((sid, key))?;
+        let mut rows = stmt.query((bid, key))?;
         while let Some(row) = rows.next()? {
             let id = row.get::<_, ItemId>(0)?;
             let call = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
@@ -1686,20 +1647,20 @@ pub fn publish_tools(
             Ok(id) => id,
             Err((tool, call)) => {
                 let payload = json!({"type":"function_call_output","call_id":call,"output":"Execution interrupted; result unknown."});
-                let id = add_item(tx, sid, "function_call_output", &payload, Some(tool), None)?;
+                let id = add_item(tx, bid, "function_call_output", &payload, Some(tool), None)?;
                 recovered.push(id);
                 id
             }
         };
         to_append.push(id);
     }
-    let created = append_context_items_at(tx, sid, &to_append, expected_head, None)?;
+    let created = append_commit_items_at(tx, bid, &to_append, expected_head, None)?;
     Ok((recovered, created.last().copied().or(cur_head)))
 }
 
 const BATCH_BYTES: usize = 64 * 1024;
-const MIN_SUPPORTED_SCHEMA_VERSION: i64 = 5;
-const SCHEMA_VERSION: i64 = 5;
+const MIN_SUPPORTED_SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 6;
 
 fn validate_schema_version(version: i64) -> Result<()> {
     if version > SCHEMA_VERSION {
@@ -1709,7 +1670,7 @@ fn validate_schema_version(version: i64) -> Result<()> {
     }
     if version < MIN_SUPPORTED_SCHEMA_VERSION {
         return Err(Error::internal(format!(
-            "incompatible database schema version {version} (expected {MIN_SUPPORTED_SCHEMA_VERSION}..={SCHEMA_VERSION}); remove the old database to initialize the v5 context-graph schema"
+            "incompatible database schema version {version} (expected {MIN_SUPPORTED_SCHEMA_VERSION}..={SCHEMA_VERSION}); remove the old database to initialize the v6 commit-branch schema"
         )));
     }
     Ok(())
@@ -1721,29 +1682,15 @@ fn migrate_schema(_conn: &Connection, version: i64) -> Result<()> {
     Ok(())
 }
 
-fn has_inactive_branch(conn: &Connection, sid: SessionId) -> Result<bool> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT EXISTS(
-                SELECT 1 FROM session_leaves l
-                WHERE l.session_id=?1 AND l.head_id != coalesce((SELECT active_head FROM sessions WHERE id=?1), '')
-             ) OR EXISTS(
-                SELECT 1 FROM pruned_context_nodes p WHERE p.session_id=?1
-             )",
-        )?
-        .query_row([sid], |r| r.get(0))?)
-}
-
-// Capture the visible IDs together so a branch switch cannot mix pages while streaming.
+// Capture the visible IDs together so a branch update cannot mix pages while streaming.
 pub fn history_snapshot(
     conn: &Connection,
-    sid: SessionId,
+    bid: BranchId,
     after: Option<ItemId>,
     before: Option<ItemId>,
     tail: bool,
     limit: i64,
 ) -> Result<Vec<ItemId>> {
-    let branch = has_inactive_branch(conn, sid)?;
     let mut ids = Vec::<ItemId>::new();
     let mut collect = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> rusqlite::Result<()> {
         let mut stmt = conn.prepare_cached(sql)?;
@@ -1756,49 +1703,39 @@ pub fn history_snapshot(
     macro_rules! page {
         ($order:literal, $args:expr $(, $cmp:literal)?) => {{
             let args = $args;
-            if branch {
-                // Drive the join from the ordered context index even when most items are inactive.
-                collect(concat!("SELECT DISTINCT c.item_id FROM active_context c CROSS JOIN items i
-                    ON i.session_id=c.session_id AND i.id=c.item_id WHERE c.session_id=?1 AND c.item_id IS NOT NULL",
-                    $(" AND c.item_id", $cmp,)? " ORDER BY c.item_id ", $order, " LIMIT (?+0)"), args)?;
-                collect(concat!("SELECT item_id FROM unattached_items WHERE session_id=?1",
-                    $(" AND item_id", $cmp,)? " ORDER BY item_id ", $order, " LIMIT (?+0)"), args)?;
-            } else {
-                collect(concat!("SELECT id FROM items WHERE session_id=?1",
-                    $(" AND id", $cmp,)? " ORDER BY id ", $order, " LIMIT (?+0)"), args)?;
-            }
+            collect(concat!("SELECT DISTINCT c.item_id FROM branch_context c
+                WHERE c.branch_id=?1 AND c.item_id IS NOT NULL",
+                $(" AND c.item_id", $cmp,)? " ORDER BY c.item_id ", $order, " LIMIT (?+0)"), args)?;
+            collect(concat!("SELECT item_id FROM unattached_items WHERE branch_id=?1",
+                $(" AND item_id", $cmp,)? " ORDER BY item_id ", $order, " LIMIT (?+0)"), args)?;
         }};
     }
     if tail {
-        page!("DESC", params![sid, limit]);
+        page!("DESC", params![bid, limit]);
     } else if let Some(before) = before {
-        page!("DESC", params![sid, before, limit], "<?2");
+        page!("DESC", params![bid, before, limit], "<?2");
     } else {
         page!(
             "ASC",
-            params![sid, after.as_ref().map_or("", ItemId::as_str), limit],
+            params![bid, after.as_ref().map_or("", ItemId::as_str), limit],
             ">?2"
         );
     }
     let descending = tail || before.is_some();
-    if branch {
-        ids.sort_unstable();
-        ids.dedup();
-        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-        if descending {
-            ids.drain(..ids.len().saturating_sub(limit));
-        } else {
-            ids.truncate(limit);
-        }
-    } else if descending {
-        ids.reverse();
+    ids.sort_unstable();
+    ids.dedup();
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    if descending {
+        ids.drain(..ids.len().saturating_sub(limit));
+    } else {
+        ids.truncate(limit);
     }
     Ok(ids)
 }
 
 pub fn history_by_ids(
     conn: &Connection,
-    sid: SessionId,
+    bid: BranchId,
     ids: &[ItemId],
 ) -> Result<Vec<ItemId>> {
     if ids.is_empty() {
@@ -1806,10 +1743,15 @@ pub fn history_by_ids(
     }
     let mut found = Vec::with_capacity(ids.len());
     let mut seen = HashSet::with_capacity(ids.len());
-    let mut stmt =
-        conn.prepare_cached("SELECT 1 FROM items WHERE session_id=?1 AND id=?2 LIMIT 1")?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT 1 FROM items i
+         WHERE i.id=?2
+           AND (i.branch_id=?1
+                OR EXISTS(SELECT 1 FROM branch_context c WHERE c.branch_id=?1 AND c.item_id=i.id))
+         LIMIT 1",
+    )?;
     for &id in ids {
-        if seen.insert(id) && stmt.query_row((sid, id), |_| Ok(())).optional()?.is_some() {
+        if seen.insert(id) && stmt.query_row((bid, id), |_| Ok(())).optional()?.is_some() {
             found.push(id);
         }
     }
@@ -1818,7 +1760,7 @@ pub fn history_by_ids(
 
 pub fn history_search_snapshot(
     conn: &Connection,
-    sid: SessionId,
+    bid: BranchId,
     after: Option<ItemId>,
     before: Option<ItemId>,
     tail: bool,
@@ -1833,32 +1775,39 @@ pub fn history_search_snapshot(
         .map(str::to_lowercase)
         .filter(|s| !s.is_empty())
         .collect();
-    let branch_scoped = !all_branches && has_inactive_branch(conn, sid)?;
     let descending = tail || before.is_some();
     let order = if descending { "DESC" } else { "ASC" };
-    let mut sql = String::from("SELECT i.id, i.kind, i.payload FROM items i WHERE i.session_id=?1");
-    if branch_scoped {
+    let mut sql = String::from("SELECT i.id, i.kind, i.payload FROM items i WHERE 1=1");
+    if !all_branches {
         sql.push_str(
-            " AND (EXISTS(SELECT 1 FROM active_context c WHERE c.session_id=i.session_id AND c.item_id=i.id)
-                   OR EXISTS(SELECT 1 FROM unattached_items u WHERE u.session_id=i.session_id AND u.item_id=i.id))",
+            " AND (EXISTS(SELECT 1 FROM branch_context c WHERE c.branch_id=?1 AND c.item_id=i.id)
+                   OR EXISTS(SELECT 1 FROM unattached_items u WHERE u.branch_id=?1 AND u.item_id=i.id))",
         );
     }
     if before.is_some() {
-        sql.push_str(" AND i.id<?2");
+        sql.push_str(if all_branches { " AND i.id<?1" } else { " AND i.id<?2" });
     } else if after.is_some() {
-        sql.push_str(" AND i.id>?2");
+        sql.push_str(if all_branches { " AND i.id>?1" } else { " AND i.id>?2" });
     }
     sql.push_str(" ORDER BY i.id ");
     sql.push_str(order);
 
     let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
     let mut stmt = conn.prepare(&sql)?;
-    let mut rows = if let Some(b) = before {
-        stmt.query(params![sid, b])?
+    let mut rows = if all_branches {
+        if let Some(b) = before {
+            stmt.query(params![b])?
+        } else if let Some(a) = after {
+            stmt.query(params![a])?
+        } else {
+            stmt.query([])?
+        }
+    } else if let Some(b) = before {
+        stmt.query(params![bid, b])?
     } else if let Some(a) = after {
-        stmt.query(params![sid, a])?
+        stmt.query(params![bid, a])?
     } else {
-        stmt.query(params![sid])?
+        stmt.query(params![bid])?
     };
 
     let mut matched = Vec::new();
@@ -1896,30 +1845,30 @@ pub fn history_search_snapshot(
 
 pub fn context_snapshot(
     conn: &Connection,
-    sid: SessionId,
+    bid: BranchId,
     after: Option<i64>,
     before: Option<i64>,
     tail: bool,
     limit: i64,
-) -> Result<Vec<(i64, ContextNodeId, Option<ItemId>, String)>> {
+) -> Result<Vec<(i64, CommitId, Option<ItemId>, String)>> {
     let map_row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
     let mut rows = if tail {
         conn.prepare_cached(
-            "SELECT position, node_id, item_id, kind FROM active_context WHERE session_id=?1 ORDER BY position DESC LIMIT (?2+0)",
+            "SELECT position, commit_id, item_id, kind FROM branch_context WHERE branch_id=?1 ORDER BY position DESC LIMIT (?2+0)",
         )?
-        .query_map((sid, limit), map_row)?
+        .query_map((bid, limit), map_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?
     } else if let Some(before) = before {
         conn.prepare_cached(
-            "SELECT position, node_id, item_id, kind FROM active_context WHERE session_id=?1 AND position<?2 ORDER BY position DESC LIMIT (?3+0)",
+            "SELECT position, commit_id, item_id, kind FROM branch_context WHERE branch_id=?1 AND position<?2 ORDER BY position DESC LIMIT (?3+0)",
         )?
-        .query_map((sid, before, limit), map_row)?
+        .query_map((bid, before, limit), map_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?
     } else {
         conn.prepare_cached(
-            "SELECT position, node_id, item_id, kind FROM active_context WHERE session_id=?1 AND position>?2 ORDER BY position ASC LIMIT (?3+0)",
+            "SELECT position, commit_id, item_id, kind FROM branch_context WHERE branch_id=?1 AND position>?2 ORDER BY position ASC LIMIT (?3+0)",
         )?
-        .query_map((sid, after.unwrap_or(0), limit), map_row)?
+        .query_map((bid, after.unwrap_or(0), limit), map_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
     if tail || before.is_some() {
@@ -2051,7 +2000,7 @@ pub fn history_body(conn: &Connection, db: Db, items: Vec<ItemId>) -> Result<Bod
 pub fn context_body(
     conn: &Connection,
     db: Db,
-    items: Vec<(i64, ContextNodeId, Option<ItemId>, String)>,
+    items: Vec<(i64, CommitId, Option<ItemId>, String)>,
 ) -> Result<Body> {
     stream_json_rows(conn, db, items, |conn, items, offset, overflow| {
         fill_json_chunk(
@@ -2061,7 +2010,7 @@ pub fn context_body(
             overflow,
             "SELECT json_object(
                 'position',?1,
-                'node_id',n.id,
+                'commit_id',n.id,
                 'kind',n.kind,
                 'item_id',i.id,
                 'llm_call_id',i.llm_call_id,
@@ -2069,372 +2018,19 @@ pub fn context_body(
                 'origin_node_id',coalesce(i.origin_node_id, n.origin_node_id),
                 'payload',json(CASE WHEN n.kind='message_item' THEN i.payload ELSE n.payload END)
              )
-             FROM context_nodes n
+             FROM commits n
              LEFT JOIN items i ON i.id=?3
              WHERE n.id=?2",
-            |&(pos, nid, iid, _)| {
-                let ts = iid.map_or_else(|| nid.timestamp_ms(), |id| id.timestamp_ms());
-                (pos, nid, iid, ts)
+            |&(pos, cid, iid, _)| {
+                let ts = iid.map_or_else(|| cid.timestamp_ms(), |id| id.timestamp_ms());
+                (pos, cid, iid, ts)
             },
         )
     })
 }
 
-pub fn resolve_fork_target_node(
-    conn: &Connection,
-    sid: SessionId,
-    from_head: Option<ContextNodeId>,
-    from_item: Option<ItemId>,
-) -> Result<Option<ContextNodeId>> {
-    let cur = session(conn, sid)?;
-    if let Some(head) = from_head {
-        return Ok(Some(head));
-    }
-    let Some(item_id) = from_item else {
-        return Ok(cur.active_head);
-    };
-    let active_node: Option<ContextNodeId> = conn
-        .prepare_cached(
-            "SELECT node_id FROM active_context
-             WHERE session_id=?1 AND item_id=?2
-             ORDER BY position DESC LIMIT 1",
-        )?
-        .query_row(params![sid, item_id], |r| r.get(0))
-        .optional()?;
-    if let Some(node) = active_node {
-        return Ok(Some(node));
-    }
-    let item_exists: bool = conn
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM items WHERE id=?1 AND session_id=?2)")?
-        .query_row(params![item_id, sid], |r| r.get(0))?;
-    if item_exists {
-        Err(Error::conflict("item is not in the active branch context"))
-    } else {
-        Err(Error(axum::http::StatusCode::NOT_FOUND, "item not found".into()))
-    }
-}
-
-fn truncate_utf8_with_suffix(prefix: &str, suffix: &str, max_bytes: usize) -> String {
-    let budget = max_bytes.saturating_sub(suffix.len());
-    let head = crate::calls::truncate_utf8(prefix, budget);
-    format!("{head}{suffix}")
-}
-
-pub fn fork_session_from_node(
-    tx: &mut DbTx<'_>,
-    src_sid: SessionId,
-    target_node: Option<ContextNodeId>,
-    title_override: Option<String>,
-    model_override: Option<(ModelId, Option<String>, Option<String>)>,
-) -> Result<Session> {
-    let conn = tx.conn;
-    let src = session(conn, src_sid)?;
-    let (model_id, reasoning_effort, cache_ttl, validate_modalities) = match model_override {
-        Some((mid, eff, ttl)) => {
-            let (modalities, protocol) = crate::catalog::validate_model_selection(
-                conn,
-                mid,
-                eff.as_deref(),
-                ttl.as_deref(),
-            )?;
-            (mid, eff, ttl, Some((protocol, modalities)))
-        }
-        None => (src.model_id, src.reasoning_effort, src.cache_ttl, None),
-    };
-
-    let new_title = match title_override {
-        Some(t) => t,
-        None if !src.title.is_empty() => truncate_utf8_with_suffix(&src.title, " (fork)", 256),
-        None => String::new(),
-    };
-
-    struct ClonedGraphNode {
-        old_id: ContextNodeId,
-        parents: Vec<(i64, ContextNodeId)>,
-        depth: i64,
-        kind: String,
-        old_item_id: Option<ItemId>,
-        old_turn_group_id: Option<String>,
-        payload: String,
-        send_to_llm: bool,
-        item: Option<(String, String, Option<ItemId>, Option<ItemId>)>,
-        layout: Option<(f64, f64, bool, String)>,
-    }
-
-    let mut cloned_nodes: Vec<ClonedGraphNode> = Vec::new();
-    let mut was_settled = false;
-    if let Some(head_id) = target_node {
-        let exists: bool = conn
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM context_nodes WHERE id=?1 AND session_id=?2)")?
-            .query_row(params![head_id, src_sid], |r| r.get(0))?;
-        if !exists {
-            return Err(Error(
-                axum::http::StatusCode::NOT_FOUND,
-                "target branch node not found".into(),
-            ));
-        }
-        if !node_branch_complete(conn, src_sid, head_id)? {
-            return Err(Error::conflict(
-                "target branch history is incomplete or pruned; sync before forking",
-            ));
-        }
-        if !crate::graph::is_valid_branch_point(conn, src_sid, head_id)? {
-            return Err(Error::conflict(
-                "cannot fork inside an incomplete tool call; fork from its result or an adjacent message",
-            ));
-        }
-        // Load all nodes, edges, layouts for src_sid and traverse reachable DAG in topological order.
-        let mut graph = crate::graph::LoadedGraph::load(conn, src_sid)?;
-        let mut raw_layouts: HashMap<ContextNodeId, (f64, f64, bool, String)> = HashMap::new();
-        {
-            let mut stmt = conn.prepare_cached(
-                "SELECT node_id, x, y, collapsed, color FROM node_layout WHERE session_id=?1",
-            )?;
-            let mut rows = stmt.query([src_sid])?;
-            while let Some(r) = rows.next()? {
-                if let Ok(nid) = r.get::<_, String>(0)?.parse::<ContextNodeId>() {
-                    raw_layouts.insert(nid, (r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0, r.get(4)?));
-                }
-            }
-        }
-        let mut visited: HashSet<ContextNodeId> = HashSet::new();
-        let mut topo: Vec<ContextNodeId> = Vec::new();
-        fn dfs_clone(
-            u: ContextNodeId,
-            raw_edges: &HashMap<ContextNodeId, Vec<(i64, ContextNodeId)>>,
-            visited: &mut HashSet<ContextNodeId>,
-            topo: &mut Vec<ContextNodeId>,
-        ) {
-            if !visited.insert(u) {
-                return;
-            }
-            if let Some(list) = raw_edges.get(&u) {
-                for &(_, p) in list {
-                    dfs_clone(p, raw_edges, visited, topo);
-                }
-            }
-            topo.push(u);
-        }
-        dfs_clone(head_id, &graph.edges, &mut visited, &mut topo);
-
-        let mut item_stmt = conn.prepare_cached(
-            "SELECT kind, payload, target_id, codemode_call_item_id FROM items WHERE id=?1 AND session_id=?2",
-        )?;
-        for nid in topo {
-            let node = graph
-                .nodes
-                .remove(&nid)
-                .ok_or_else(|| Error::conflict("missing graph node"))?;
-            let parents = graph.edges.get(&nid).cloned().unwrap_or_default();
-            let item = if let Some(iid) = node.item_id {
-                Some(item_stmt.query_row(params![iid, src_sid], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })?)
-            } else {
-                None
-            };
-            cloned_nodes.push(ClonedGraphNode {
-                old_id: nid,
-                parents,
-                depth: node.depth,
-                kind: node.kind,
-                old_item_id: node.item_id,
-                old_turn_group_id: node.turn_group_id,
-                payload: node.payload,
-                send_to_llm: node.send_to_llm,
-                item,
-                layout: raw_layouts.remove(&nid),
-            });
-        }
-        was_settled = conn
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM turn_settled WHERE context_node_id=?)")?
-            .query_row([head_id], |r| r.get(0))?;
-    }
-
-    let new_sid = SessionId::new()?;
-    let now = crate::utc::now_ms();
-    let ts = tx.tick_hlc()?;
-    let rev = next_catalog_rev(tx)?;
-    let ext_json = serde_json::to_string(&src.extensions).unwrap_or_else(|_| "[]".into());
-    tx.execute(
-        "INSERT INTO sessions(id,title,title_ts,created_at,updated_at,status_ts,model_id,reasoning_effort,cache_ttl,selection_ts,profile_id,extensions_json,extensions_ts,sync_rev)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        params![
-            new_sid,
-            new_title,
-            ts,
-            now,
-            now,
-            ts,
-            model_id,
-            reasoning_effort,
-            cache_ttl,
-            ts,
-            src.profile_id,
-            ext_json,
-            ts,
-            rev
-        ],
-    )?;
-
-    if cloned_nodes.is_empty() {
-        touch_hot_session(tx, new_sid, now)?;
-        tx.stage_catalog();
-    } else {
-        let scope = session_scope(new_sid);
-        let mut_scope = crate::cluster::ledger::session_mut_scope(new_sid);
-        let mut item_map: HashMap<ItemId, ItemId> = HashMap::new();
-        let mut node_map: HashMap<ContextNodeId, ContextNodeId> = HashMap::with_capacity(cloned_nodes.len());
-        for entry in &cloned_nodes {
-            node_map.insert(entry.old_id, ContextNodeId::new()?);
-        }
-        for entry in cloned_nodes {
-            let new_nid = node_map[&entry.old_id];
-            let new_item_id = if let (Some(old_iid), Some((ikind, ipayload, itarget, icm))) =
-                (entry.old_item_id, entry.item)
-            {
-                let iid = ItemId::new()?;
-                let new_target = itarget.and_then(|t| item_map.get(&t).copied());
-                let new_cm = if ikind == "function_call_output" {
-                    icm.and(new_target)
-                } else {
-                    icm.map(|c| item_map.get(&c).copied().unwrap_or(c))
-                };
-                let seq = next_origin_seq(tx, &scope, tx.node_id)?;
-                let payload_val: Value = serde_json::from_str(&ipayload)
-                    .map_err(|_| Error::internal("stored item payload is invalid JSON"))?;
-                tx.prepare_cached(
-                    "INSERT INTO items(id,session_id,kind,payload,target_id,llm_call_id,idempotency_key,codemode_call_item_id,origin_node_id,origin_seq)
-                     VALUES(?1,?2,?3,?4,?5,NULL,NULL,?6,?7,?8)",
-                )?
-                .execute(params![
-                    iid,
-                    new_sid,
-                    &ikind,
-                    &ipayload,
-                    new_target,
-                    new_cm,
-                    tx.node_id,
-                    seq
-                ])?;
-                on_item_inserted(tx, new_sid, iid, &ikind, &payload_val, new_target)?;
-                tx.prepare_cached("DELETE FROM unattached_items WHERE session_id=?1 AND item_id=?2")?
-                    .execute(params![new_sid, iid])?;
-                tx.prepare_cached("DELETE FROM pending_inputs WHERE session_id=?1 AND item_id=?2")?
-                    .execute(params![new_sid, iid])?;
-                item_map.insert(old_iid, iid);
-                Some(iid)
-            } else {
-                None
-            };
-
-            let mut node_payload = entry.payload;
-            if entry.kind == "checkpoint"
-                && let Ok(mut v) = serde_json::from_str::<Value>(&node_payload)
-                && let Some(old_kept) = v
-                    .get("kept_from_node_id")
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.parse::<ContextNodeId>().ok())
-                && let Some(new_kept) = node_map.get(&old_kept)
-            {
-                v["kept_from_node_id"] = Value::String(new_kept.to_string());
-                node_payload = v.to_string();
-            }
-            if entry.kind == "content_block"
-                && let Ok(v) = serde_json::from_str::<Value>(&node_payload)
-            {
-                let mut att_refs = HashSet::new();
-                crate::cluster::ledger::collect_attachment_ids_from_value(&v, &mut att_refs);
-                for aid in att_refs {
-                    tx.prepare_cached(
-                        "INSERT INTO item_attachments(session_id, item_id, attachment_id)
-                         VALUES(?1, ?2, ?3) ON CONFLICT DO NOTHING",
-                    )?
-                    .execute(params![new_sid, new_nid.as_str(), aid])?;
-                }
-            }
-
-            let new_turn_group = entry.old_turn_group_id.map(|tg| {
-                tg.parse::<ContextNodeId>()
-                    .ok()
-                    .and_then(|old| node_map.get(&old).map(ToString::to_string))
-                    .unwrap_or(tg)
-            });
-            let nseq = next_origin_seq(tx, &scope, tx.node_id)?;
-            tx.prepare_cached(
-                "INSERT INTO context_nodes(id,session_id,depth,kind,item_id,turn_group_id,payload,send_to_llm,payload_ts,origin_node_id,origin_seq)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            )?
-            .execute(params![
-                new_nid,
-                new_sid,
-                entry.depth,
-                entry.kind,
-                new_item_id,
-                new_turn_group,
-                node_payload,
-                i64::from(entry.send_to_llm),
-                ts,
-                tx.node_id,
-                nseq
-            ])?;
-            for (ord, old_p) in entry.parents {
-                if let Some(&new_p) = node_map.get(&old_p) {
-                    let eseq = next_origin_seq(tx, &mut_scope, tx.node_id)?;
-                    tx.prepare_cached(
-                        "INSERT INTO context_edges(session_id,child_id,parent_id,ord,deleted,hlc_ts,origin_node_id,origin_seq)
-                         VALUES(?1,?2,?3,?4,0,?5,?6,?7)",
-                    )?
-                    .execute(params![new_sid, new_nid, new_p, ord, ts, tx.node_id, eseq])?;
-                }
-            }
-            if let Some((x, y, collapsed, color)) = entry.layout {
-                let lseq = next_origin_seq(tx, &mut_scope, tx.node_id)?;
-                tx.prepare_cached(
-                    "INSERT INTO node_layout(session_id,node_id,x,y,collapsed,color,hlc_ts,origin_node_id,origin_seq)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                )?
-                .execute(params![
-                    new_sid,
-                    new_nid,
-                    x,
-                    y,
-                    i64::from(collapsed),
-                    color,
-                    ts,
-                    tx.node_id,
-                    lseq
-                ])?;
-            }
-        }
-        if let Some(old_head) = target_node
-            && let Some(&new_head) = node_map.get(&old_head)
-        {
-            let rev2 = next_catalog_rev(tx)?;
-            tx.prepare_cached(
-                "UPDATE sessions SET active_head=?2, active_head_ts=?3, sync_rev=?4 WHERE id=?1",
-            )?
-            .execute(params![new_sid, new_head, ts, rev2])?;
-            if was_settled {
-                mark_turn_settled_node(tx, new_sid, new_head)?;
-            }
-        }
-        crate::cluster::ledger::rebuild_session_leaves(tx, new_sid)?;
-        crate::cluster::ledger::reconcile_active_context(tx, new_sid)?;
-        touch_hot_session(tx, new_sid, now)?;
-        tx.stage_session(new_sid);
-        tx.stage_catalog();
-    }
-
-    if let Some((protocol, ref modalities)) = validate_modalities {
-        crate::media::check_session(tx, new_sid, protocol, modalities)?;
-    }
-
-    session(tx, new_sid)
-}
-
 pub const LOOP_REMINDER_3: &str = "You have hit 3 consecutive repeated or failing tool steps. Pause, inspect the actual failure or state carefully, and try a genuinely different approach instead of repeating the same step.";
-pub const LOOP_REMINDER_5: &str = "You have hit 5 consecutive repeated or failing tool steps. Stop retrying the same pattern—either diagnose the root cause with a different method or report the blocker clearly to the user. The harness will automatically pause this session after 8 consecutive repeated or failing steps.";
+pub const LOOP_REMINDER_5: &str = "You have hit 5 consecutive repeated or failing tool steps. Stop retrying the same pattern—either diagnose the root cause with a different method or report the blocker clearly to the user. The harness will automatically pause this branch after 8 consecutive repeated or failing steps.";
 pub const LOOP_STOP_THRESHOLD: usize = 8;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2538,7 +2134,7 @@ fn compute_loop_streak(steps_newest_first: &[ToolStepSummary]) -> LoopStreak {
 
 /// Returns recent contiguous tool steps (newest first) since the last user message,
 /// task event, or pure-text assistant turn on the active branch.
-fn recent_tool_steps(conn: &Connection, sid: SessionId) -> Result<Vec<ToolStepSummary>> {
+fn recent_tool_steps(conn: &Connection, bid: BranchId) -> Result<Vec<ToolStepSummary>> {
     struct RowItem {
         id: ItemId,
         kind: String,
@@ -2547,14 +2143,14 @@ fn recent_tool_steps(conn: &Connection, sid: SessionId) -> Result<Vec<ToolStepSu
     }
     let mut stmt = conn.prepare_cached(
         "SELECT i.id, i.kind, i.target_id, i.llm_call_id
-         FROM active_context ac
+         FROM branch_context ac
          JOIN items i ON i.id = ac.item_id
-         WHERE ac.session_id = ?1
+         WHERE ac.branch_id = ?1
          ORDER BY ac.position DESC
          LIMIT 128",
     )?;
     let mut rows = stmt
-        .query_map([sid], |r| {
+        .query_map([bid], |r| {
             Ok(RowItem {
                 id: r.get(0)?,
                 kind: r.get(1)?,
@@ -2650,8 +2246,8 @@ fn recent_tool_steps(conn: &Connection, sid: SessionId) -> Result<Vec<ToolStepSu
     Ok(steps)
 }
 
-pub fn recent_tool_streak(conn: &Connection, sid: SessionId) -> Result<LoopStreak> {
-    let steps = recent_tool_steps(conn, sid)?;
+pub fn recent_tool_streak(conn: &Connection, bid: BranchId) -> Result<LoopStreak> {
+    let steps = recent_tool_steps(conn, bid)?;
     Ok(compute_loop_streak(&steps))
 }
 
@@ -2661,7 +2257,7 @@ pub fn recent_tool_streak(conn: &Connection, sid: SessionId) -> Result<LoopStrea
 /// into sibling results.
 pub fn loop_reminder_for_pending(
     conn: &Connection,
-    sid: SessionId,
+    bid: BranchId,
     original: ItemId,
     output: &Value,
 ) -> Result<Option<&'static str>> {
@@ -2669,9 +2265,9 @@ pub fn loop_reminder_for_pending(
         .prepare_cached(
             "SELECT llm_call_id, coalesce(json_extract(payload,'$.name'),''), coalesce(json_extract(payload,'$.arguments'),'')
              FROM items
-             WHERE session_id=?1 AND id=?2 AND kind='function_call'",
+             WHERE branch_id=?1 AND id=?2 AND kind='function_call'",
         )?
-        .query_row((sid, original), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_row((bid, original), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
     let Some((llm_call_id, name, arguments)) = row else {
         return Ok(None);
@@ -2679,10 +2275,10 @@ pub fn loop_reminder_for_pending(
     let pending_step = if let Some(cid) = llm_call_id {
         let waiting: bool = conn.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM items c INDEXED BY items_by_llm_call
-             WHERE c.llm_call_id=?2 AND c.session_id=?1 AND c.kind='function_call' AND c.id!=?3
+             WHERE c.llm_call_id=?2 AND c.branch_id=?1 AND c.kind='function_call' AND c.id!=?3
                AND NOT EXISTS(SELECT 1 FROM items r INDEXED BY items_by_target
-                    WHERE r.kind='function_call_output' AND r.target_id=c.id AND r.session_id=c.session_id))",
-        )?.query_row((sid, cid, original), |r| r.get(0))?;
+                    WHERE r.kind='function_call_output' AND r.target_id=c.id AND r.branch_id=c.branch_id))",
+        )?.query_row((bid, cid, original), |r| r.get(0))?;
         if waiting {
             return Ok(None);
         }
@@ -2691,14 +2287,14 @@ pub fn loop_reminder_for_pending(
                     coalesce(json_extract(c.payload,'$.name'),''),
                     coalesce(json_extract(c.payload,'$.arguments'),''),
                     (SELECT r.payload FROM items r INDEXED BY items_by_target
-                     WHERE r.session_id=c.session_id AND r.kind='function_call_output' AND r.target_id=c.id
+                     WHERE r.branch_id=c.branch_id AND r.kind='function_call_output' AND r.target_id=c.id
                      ORDER BY r.id LIMIT 1)
              FROM items c INDEXED BY items_by_llm_call
-             WHERE c.session_id=?1 AND c.llm_call_id=?2 AND c.kind='function_call'
+             WHERE c.branch_id=?1 AND c.llm_call_id=?2 AND c.kind='function_call'
              ORDER BY c.id",
         )?;
         let siblings = stmt
-            .query_map((sid, cid), |r| {
+            .query_map((bid, cid), |r| {
                 Ok((
                     r.get::<_, ItemId>(0)?,
                     r.get::<_, String>(1)?,
@@ -2735,7 +2331,7 @@ pub fn loop_reminder_for_pending(
     let Some(pending_step) = pending_step else {
         return Ok(None);
     };
-    let mut steps = recent_tool_steps(conn, sid)?;
+    let mut steps = recent_tool_steps(conn, bid)?;
     steps.insert(0, pending_step);
     let streak = compute_loop_streak(&steps);
     let count = streak.repeat.max(streak.error);

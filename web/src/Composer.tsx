@@ -7,7 +7,7 @@ import {
   formatCost,
   formatDuration,
   formatTokens,
-  getSessionDiagnostics,
+  getBranchDiagnostics,
   totalCallTokens,
   totalInputTokens,
 } from "./api.ts";
@@ -16,12 +16,12 @@ import { Icon } from "./Icons.tsx";
 import { CopyBtn } from "./ui.tsx";
 import type {
   ActiveTask,
+  BranchDiagnostics,
+  BranchInfo,
   CallsSummary,
   ComposerDraft,
   ModelInfo,
   ProviderInfo,
-  SessionDiagnostics,
-  SessionInfo,
 } from "./types.ts";
 import { MenuSelect, useImeGuard } from "./ui.tsx";
 import type { MenuSelectOption } from "./ui.tsx";
@@ -41,7 +41,7 @@ export interface ClusterNodeOption {
 }
 
 export interface ComposerProps {
-  session: SessionInfo;
+  branch: BranchInfo;
   providers: ProviderInfo[];
   models: ModelInfo[];
   draft: ComposerDraft;
@@ -56,25 +56,25 @@ export interface ComposerProps {
   hostNodeId?: string;
   nodeNameById?: Map<string, string>;
   runNode?: string;
-  onChangeRunNode?: (sid: string, node: string) => void;
-  onChangeText: (sid: string, text: string) => void;
-  onUploadFiles: (sid: string, files: FileList | null) => void;
-  onRemoveAttachment: (sid: string, aid: string) => void;
-  onSubmit: (sid: string, startRun: boolean) => void;
+  onChangeRunNode?: (bid: string, node: string) => void;
+  onChangeText: (bid: string, text: string) => void;
+  onUploadFiles: (bid: string, files: FileList | null) => void;
+  onRemoveAttachment: (bid: string, aid: string) => void;
+  onSubmit: (bid: string, startRun: boolean) => void;
   onPause: (mode: "soft" | "hard") => void;
   onKillTask: (tid: string) => void;
-  onPatchSession: (
-    sid: string,
-    patch: Partial<Pick<SessionInfo, "model_id" | "reasoning_effort" | "cache_ttl">>
+  onPatchBranch: (
+    bid: string,
+    patch: Partial<Pick<BranchInfo, "model_id" | "reasoning_effort" | "cache_ttl">>
   ) => void;
-  onOpenUsage: (sid: string) => void;
+  onOpenUsage: (bid: string) => void;
   onOpenModels?: () => void;
 }
 
 const RING_CIRCUMFERENCE = 2 * Math.PI * 5.5;
 
 export function Composer({
-  session,
+  branch,
   providers,
   models,
   draft,
@@ -96,14 +96,14 @@ export function Composer({
   onSubmit,
   onPause,
   onKillTask,
-  onPatchSession,
+  onPatchBranch,
   onOpenUsage,
   onOpenModels,
 }: ComposerProps) {
   const { t } = useI18n();
   const [dragging, setDragging] = useState(false);
   const [diagOpen, setDiagOpen] = useState(false);
-  const [diag, setDiag] = useState<SessionDiagnostics | null>(null);
+  const [diag, setDiag] = useState<BranchDiagnostics | null>(null);
   const [diagLoading, setDiagLoading] = useState(false);
   const [diagErr, setDiagErr] = useState("");
   const dragDepthRef = useRef(0);
@@ -113,7 +113,7 @@ export function Composer({
   const diagAnchorRef = useRef<HTMLDivElement>(null);
   const ime = useImeGuard();
 
-  const running = session.status === "running" || session.status === "pausing";
+  const running = branch.status === "running" || branch.status === "pausing";
   const text = draft.text || "";
   const attachments = draft.attachments || [];
   const error = draft.error || "";
@@ -128,7 +128,7 @@ export function Composer({
     () => providers.filter((p) => !p.archived_at),
     [providers]
   );
-  const currentModel = models.find((m) => m.id === session.model_id);
+  const currentModel = models.find((m) => m.id === branch.model_id);
   const efforts = currentModel?.reasoning_efforts || [];
   const cacheTtls = currentModel?.cache_ttls || [];
   const ctxLimit = currentModel?.context_window_tokens;
@@ -147,14 +147,14 @@ export function Composer({
     setDiagOpen(false);
     setDiag(null);
     setDiagErr("");
-  }, [session.id]);
+  }, [branch.id]);
 
   useEffect(() => {
     if (!diagOpen) return;
     const ctrl = new AbortController();
     setDiagLoading(true);
     setDiagErr("");
-    getSessionDiagnostics(session.id, ctrl.signal)
+    getBranchDiagnostics(branch.id, ctrl.signal)
       .then((res) => {
         if (!ctrl.signal.aborted) setDiag(res);
       })
@@ -179,7 +179,7 @@ export function Composer({
       document.removeEventListener("mousedown", onDown);
       document.removeEventListener("keydown", onKey);
     };
-  }, [diagOpen, session.id]);
+  }, [diagOpen, branch.id]);
 
   useEffect(() => {
     if (!tasksOpen) return;
@@ -204,7 +204,7 @@ export function Composer({
     if (!el) return;
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
-  }, [session.id, text]);
+  }, [branch.id, text]);
 
   const nodeOptions = useMemo<MenuSelectOption[]>(
     () =>
@@ -224,12 +224,12 @@ export function Composer({
     [clusterNodes, hostNodeId, t]
   );
 
-  const selectedNodeValue = session.runner_node_id
-    ? session.runner_node_id === clusterNodes.find((n) => n.isSelf)?.id
+  const selectedNodeValue = branch.runner_node_id
+    ? branch.runner_node_id === clusterNodes.find((n) => n.isSelf)?.id
       ? ""
-      : session.runner_node_id
+      : branch.runner_node_id
     : runNode;
-  const nodeLocked = running || Boolean(session.runner_node_id);
+  const nodeLocked = running || Boolean(branch.runner_node_id);
 
   const modelOptions = useMemo<MenuSelectOption[]>(() => {
     const provById = new Map(activeProviders.map((p) => [p.id, p.name]));
@@ -275,7 +275,7 @@ export function Composer({
     [efforts, t]
   );
 
-  const effortValue = session.reasoning_effort ?? "";
+  const effortValue = branch.reasoning_effort ?? "";
   const effortIncompatible =
     Boolean(effortValue) && efforts.length > 0 && !efforts.includes(effortValue);
 
@@ -286,7 +286,7 @@ export function Composer({
     ],
     [cacheTtls, t]
   );
-  const cacheTtlValue = session.cache_ttl ?? "";
+  const cacheTtlValue = branch.cache_ttl ?? "";
   const cacheTtlIncompatible =
     Boolean(cacheTtlValue) && cacheTtls.length > 0 && !cacheTtls.includes(cacheTtlValue);
 
@@ -294,13 +294,13 @@ export function Composer({
     if (ime.isImeEnter(e)) return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      if (hasPayload && !busy) onSubmit(session.id, !running);
+      if (hasPayload && !busy) onSubmit(branch.id, !running);
     }
   };
 
   const onPaste = (e: TargetedClipboardEvent<HTMLTextAreaElement>) => {
     const files = e.clipboardData?.files;
-    if (files?.length) onUploadFiles(session.id, files);
+    if (files?.length) onUploadFiles(branch.id, files);
   };
 
   const onDragEnter = (e: TargetedDragEvent<HTMLDivElement>) => {
@@ -321,7 +321,7 @@ export function Composer({
     e.preventDefault();
     dragDepthRef.current = 0;
     setDragging(false);
-    if (e.dataTransfer?.files?.length) onUploadFiles(session.id, e.dataTransfer.files);
+    if (e.dataTransfer?.files?.length) onUploadFiles(branch.id, e.dataTransfer.files);
   };
 
   const primaryTask = tasks[0];
@@ -485,7 +485,7 @@ export function Composer({
                 <button
                   type="button"
                   aria-label={`Remove ${a.name}`}
-                  onClick={() => onRemoveAttachment(session.id, a.id)}
+                  onClick={() => onRemoveAttachment(branch.id, a.id)}
                 >
                   <Icon n="x" s={12} />
                 </button>
@@ -501,12 +501,12 @@ export function Composer({
           value={text}
           placeholder={
             running
-              ? t("Steer running session (queues for next step)…")
+              ? t("Steer running branch (queues for next step)…")
               : t("Message MyGo… (Enter to send, Shift+Enter for newline)")
           }
           onCompositionStart={ime.onCompositionStart}
           onCompositionEnd={ime.onCompositionEnd}
-          onInput={(e) => onChangeText(session.id, e.currentTarget.value)}
+          onInput={(e) => onChangeText(branch.id, e.currentTarget.value)}
           onKeyDown={onKeyDown}
           onPaste={onPaste}
         />
@@ -520,7 +520,7 @@ export function Composer({
               multiple
               hidden
               onChange={(e) => {
-                onUploadFiles(session.id, e.currentTarget.files);
+                onUploadFiles(branch.id, e.currentTarget.files);
                 e.currentTarget.value = "";
               }}
             />
@@ -547,7 +547,7 @@ export function Composer({
                 class="composer-chip-btn"
                 disabled={busy}
                 title={t("Add message to queue without starting a run")}
-                onClick={() => onSubmit(session.id, false)}
+                onClick={() => onSubmit(branch.id, false)}
               >
                 {sending ? t("Sending…") : t("Queue")}
               </button>
@@ -558,12 +558,12 @@ export function Composer({
                 <button
                   type="button"
                   class="composer-chip-btn"
-                  disabled={session.status === "pausing"}
+                  disabled={branch.status === "pausing"}
                   title={t("Pause after the current step finishes")}
                   onClick={() => onPause("soft")}
                 >
                   <Icon n="pause" s={12} />
-                  <span>{session.status === "pausing" ? t("Pausing…") : t("Pause")}</span>
+                  <span>{branch.status === "pausing" ? t("Pausing…") : t("Pause")}</span>
                 </button>
                 {hasPayload && (
                   <button
@@ -592,7 +592,7 @@ export function Composer({
                 title={nodeLocked ? t("Locked while running") : t("Execution Node")}
                 ariaLabel={t("Execution Node")}
                 emptyText={t("No options")}
-                onChange={(val) => onChangeRunNode?.(session.id, val)}
+                onChange={(val) => onChangeRunNode?.(branch.id, val)}
               />
             )}
 
@@ -600,11 +600,11 @@ export function Composer({
               compact
               placement="top"
               align="right"
-              value={session.model_id}
+              value={branch.model_id}
               options={modelOptions}
               placeholder={t("No available models")}
-              title={t("Session Model")}
-              ariaLabel={t("Session Model")}
+              title={t("Branch Model")}
+              ariaLabel={t("Branch Model")}
               searchable={availableModels.length > 5}
               searchPlaceholder={t("Filter models…")}
               emptyText={t("No available models")}
@@ -615,7 +615,7 @@ export function Composer({
               }
               onChange={(val) => {
                 if (!val) return;
-                onPatchSession(session.id, { model_id: val, reasoning_effort: null, cache_ttl: null });
+                onPatchBranch(branch.id, { model_id: val, reasoning_effort: null, cache_ttl: null });
               }}
             />
 
@@ -633,7 +633,7 @@ export function Composer({
                 title={t("Reasoning Effort")}
                 ariaLabel={t("Reasoning Effort")}
                 emptyText={t("No options")}
-                onChange={(val) => onPatchSession(session.id, { reasoning_effort: val || null })}
+                onChange={(val) => onPatchBranch(branch.id, { reasoning_effort: val || null })}
               />
             )}
 
@@ -651,7 +651,7 @@ export function Composer({
                 title={t("Cache TTL")}
                 ariaLabel={t("Cache TTL")}
                 emptyText={t("No options")}
-                onChange={(val) => onPatchSession(session.id, { cache_ttl: val || null })}
+                onChange={(val) => onPatchBranch(branch.id, { cache_ttl: val || null })}
               />
             )}
 
@@ -672,7 +672,7 @@ export function Composer({
                 disabled={busy}
                 title={t("Queue message for the next step")}
                 aria-label={t("Steer")}
-                onClick={() => onSubmit(session.id, false)}
+                onClick={() => onSubmit(branch.id, false)}
               >
                 <Icon n="arrowUp" />
               </button>
@@ -683,7 +683,7 @@ export function Composer({
                 disabled={busy}
                 title={t("Send & Run")}
                 aria-label={t("Send & Run")}
-                onClick={() => onSubmit(session.id, true)}
+                onClick={() => onSubmit(branch.id, true)}
               >
                 <Icon n="arrowUp" />
               </button>
@@ -691,10 +691,10 @@ export function Composer({
               <button
                 type="button"
                 class="send-circle"
-                disabled={busy || (session.status !== "paused" && queuedCount === 0)}
-                title={session.status === "paused" ? t("Resume") : t("Run")}
-                aria-label={session.status === "paused" ? t("Resume") : t("Run")}
-                onClick={() => onSubmit(session.id, true)}
+                disabled={busy || (branch.status !== "paused" && queuedCount === 0)}
+                title={branch.status === "paused" ? t("Resume") : t("Run")}
+                aria-label={branch.status === "paused" ? t("Resume") : t("Run")}
+                onClick={() => onSubmit(branch.id, true)}
               >
                 <Icon n="play" s={13} />
               </button>
@@ -817,8 +817,14 @@ export function Composer({
                     <div class="meta-inline mono xs muted">
                       <span>needs_model:{diag.state_machine.needs_model ? "yes" : "no"}</span>
                       <span>subs:{diag.state_machine.active_subscribers}</span>
-                      {diag.dag.pruned_roots_count > 0 && (
-                        <span>{t("pruned")}:{diag.dag.pruned_roots_count}</span>
+                      {diag.dag.system_blocks_count > 0 && (
+                        <span>sys:{diag.dag.system_blocks_count}</span>
+                      )}
+                      {diag.dag.event_sources.length > 0 && (
+                        <span>src:{diag.dag.event_sources.length}</span>
+                      )}
+                      {diag.dag.reverted_count > 0 && (
+                        <span>rev:{diag.dag.reverted_count}</span>
                       )}
                       <span>sync_vec:{diag.sync_vectors.length}</span>
                     </div>
@@ -859,7 +865,7 @@ export function Composer({
           )}
 
           <div class="telemetry-bar-wrap">
-            <button type="button" class="telemetry-bar" onClick={() => onOpenUsage(session.id)}>
+            <button type="button" class="telemetry-bar" onClick={() => onOpenUsage(branch.id)}>
               <span>{summary.call_count} {t("calls")}</span>
               <span class="meta-div" aria-hidden="true" />
               <span class="row gap-1">

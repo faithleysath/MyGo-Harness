@@ -23,7 +23,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    id::{AttachmentId, CallId, ContextNodeId, ProviderId, SessionId},
+    id::{AttachmentId, BranchId, CallId, CommitId, ProviderId},
     model::Protocol,
     store::Db,
 };
@@ -31,10 +31,10 @@ use crate::{
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-const MAX_MEMO_SESSIONS: usize = 64;
+const MAX_MEMO_BRANCHES: usize = 64;
 const MAX_MEMO_TOTAL_BYTES: usize = 16 * 1024 * 1024;
-const MAX_MEMO_SESSION_BYTES: usize = 2 * 1024 * 1024;
-const MAX_SLOT_SESSIONS: usize = 256;
+const MAX_MEMO_BRANCH_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SLOT_BRANCHES: usize = 256;
 
 #[inline]
 fn fnv1a_extend(mut hash: u64, bytes: &[u8]) -> u64 {
@@ -52,7 +52,7 @@ fn fnv1a_bytes(bytes: &[u8]) -> u64 {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct MemoKey {
-    sid: SessionId,
+    bid: BranchId,
     protocol: Protocol,
     provider_id: ProviderId,
     model_key: String,
@@ -177,7 +177,7 @@ impl SlotHashes {
 }
 
 struct MemoEntry {
-    head: ContextNodeId,
+    head: CommitId,
     end: i64,
     chunks: Vec<Bytes>,
     len: usize,
@@ -212,7 +212,7 @@ impl MemoEntry {
     }
 
     fn cache(mut self, key: MemoKey) {
-        if !self.pos_hashes.cached() || self.chunks.len() > 2 * MAX_MEMO_SESSION_BYTES / TEXT_PAGE {
+        if !self.pos_hashes.cached() || self.chunks.len() > 2 * MAX_MEMO_BRANCH_BYTES / TEXT_PAGE {
             return;
         }
         let bytes = size_of::<Self>()
@@ -228,7 +228,7 @@ impl MemoEntry {
         cache.clock = cache.clock.wrapping_add(1);
         let clock = cache.clock;
         cache.entries.insert(key, (clock, Arc::new(self)));
-        if cache.entries.len() > MAX_MEMO_SESSIONS {
+        if cache.entries.len() > MAX_MEMO_BRANCHES {
             cache.evict_one();
         }
     }
@@ -247,7 +247,7 @@ impl MemoEntry {
 struct WireMemoCache {
     clock: u64,
     entries: HashMap<MemoKey, (u64, Arc<MemoEntry>)>,
-    last: HashMap<SessionId, (u64, i64, SlotHashes, Permit)>,
+    last: HashMap<BranchId, (u64, i64, SlotHashes, Permit)>,
 }
 
 impl WireMemoCache {
@@ -261,13 +261,13 @@ impl WireMemoCache {
     fn evict_one(&mut self) -> bool {
         let memo = self.entries.iter().min_by_key(|(_, (ts, _))| ts);
         let last = self.last.iter().min_by_key(|(_, (ts, ..))| ts);
-        if let Some((sid, (ts, ..))) = last
-            && (self.last.len() > MAX_SLOT_SESSIONS
-                || (self.entries.len() <= MAX_MEMO_SESSIONS
+        if let Some((bid, (ts, ..))) = last
+            && (self.last.len() > MAX_SLOT_BRANCHES
+                || (self.entries.len() <= MAX_MEMO_BRANCHES
                     && memo.is_none_or(|(_, (m, _))| ts < m)))
         {
-            let sid = *sid;
-            self.last.remove(&sid);
+            let bid = *bid;
+            self.last.remove(&bid);
         } else if let Some((key, _)) = memo {
             let key = key.clone();
             self.entries.remove(&key);
@@ -284,7 +284,7 @@ fn wire_memo() -> &'static Mutex<WireMemoCache> {
 }
 
 pub(crate) fn record_cache_diff(
-    sid: SessionId,
+    bid: BranchId,
     started_at: i64,
     finished_at: i64,
     slots: &SlotHashes,
@@ -293,18 +293,18 @@ pub(crate) fn record_cache_diff(
     let permit = slots
         .pages
         .cached()
-        .then(|| reserve(size_of::<(SessionId, u64, i64, SlotHashes, Permit)>()))
+        .then(|| reserve(size_of::<(BranchId, u64, i64, SlotHashes, Permit)>()))
         .flatten();
     let prev = {
         let mut cache = wire_memo().lock().unwrap();
         cache.clock = cache.clock.wrapping_add(1);
         let clock = cache.clock;
-        let prev = cache.last.remove(&sid);
+        let prev = cache.last.remove(&bid);
         if let Some(permit) = permit {
             cache
                 .last
-                .insert(sid, (clock, finished_at, slots.clone(), permit));
-            if cache.last.len() > MAX_SLOT_SESSIONS {
+                .insert(bid, (clock, finished_at, slots.clone(), permit));
+            if cache.last.len() > MAX_SLOT_BRANCHES {
                 cache.evict_one();
             }
         }
@@ -673,9 +673,9 @@ impl Lookahead {
 }
 
 struct History {
-    sid: SessionId,
+    bid: BranchId,
     end: i64,
-    head: Option<ContextNodeId>,
+    head: Option<CommitId>,
     after: i64,
     pass: Pass,
     protocol: Protocol,
@@ -1004,15 +1004,15 @@ impl History {
     }
 
     fn verify_head(&self, conn: &Connection) -> Result<()> {
-        let cur: Option<ContextNodeId> = conn
+        let cur: Option<CommitId> = conn
             .prepare_cached(
-                "SELECT node_id FROM active_context WHERE session_id=?1 AND position=?2",
+                "SELECT commit_id FROM branch_context WHERE branch_id=?1 AND position=?2",
             )?
-            .query_row((self.sid, self.end), |r| r.get(0))
+            .query_row((self.bid, self.end), |r| r.get(0))
             .optional()?;
         if cur != self.head {
             return Err(Error::conflict(
-                "session branch changed while streaming model input",
+                "branch changed while streaming model input",
             ));
         }
         Ok(())
@@ -1025,11 +1025,11 @@ impl History {
     ) -> Result<CollectOutcome> {
         self.verify_head(conn)?;
         let base = if let Some(memo) = candidate {
-            let at_memo: Option<ContextNodeId> = conn
+            let at_memo: Option<CommitId> = conn
                 .prepare_cached(
-                    "SELECT node_id FROM active_context WHERE session_id=?1 AND position=?2",
+                    "SELECT commit_id FROM branch_context WHERE branch_id=?1 AND position=?2",
                 )?
-                .query_row((self.sid, memo.end), |r| r.get(0))
+                .query_row((self.bid, memo.end), |r| r.get(0))
                 .optional()?;
             if at_memo == Some(memo.head) {
                 self.after = memo.end;
@@ -1052,20 +1052,20 @@ impl History {
                     CASE c.kind WHEN 'message_item' THEN i.kind ELSE c.kind END,
                     CASE c.kind WHEN 'message_item' THEN i.payload ELSE n.payload END,
                     i.llm_call_id
-             FROM active_context c
+             FROM branch_context c
              LEFT JOIN items i ON i.id=c.item_id
-             LEFT JOIN context_nodes n ON n.id=c.node_id
-             WHERE c.session_id=? AND c.position>? AND c.position<=? ORDER BY c.position LIMIT (?+0)",
+             LEFT JOIN commits n ON n.id=c.commit_id
+             WHERE c.branch_id=? AND c.position>? AND c.position<=? ORDER BY c.position LIMIT (?+0)",
         )?;
         loop {
-            if !page.blobs.is_empty() || base_len + page.json.len() >= MAX_MEMO_SESSION_BYTES {
+            if !page.blobs.is_empty() || base_len + page.json.len() >= MAX_MEMO_BRANCH_BYTES {
                 // Publish only a complete, media-free Items boundary, never the middle of a tool turn.
                 let checkpoint = if let Some((end, bytes, messages)) = safe {
                     let head = conn
                         .prepare_cached(
-                            "SELECT node_id FROM active_context WHERE session_id=? AND position=?",
+                            "SELECT commit_id FROM branch_context WHERE branch_id=? AND position=?",
                         )?
-                        .query_row((self.sid, end), |r| r.get(0))?;
+                        .query_row((self.bid, end), |r| r.get(0))?;
                     let (delta, cached) = freeze(page.json[..bytes].to_vec());
                     cached.then(|| MemoEntry {
                         head,
@@ -1106,14 +1106,14 @@ impl History {
             }
             let batch_end = self.after.saturating_add(256);
             let mut peek = Lookahead::Empty;
-            let mut rows = stmt.query((self.sid, self.after, self.limit(), 256i64))?;
+            let mut rows = stmt.query((self.bid, self.after, self.limit(), 256i64))?;
             let mut row = rows
                 .next()?
                 .ok_or_else(|| Error::internal("missing row in saved history"))?;
             loop {
-                if !self.row(&mut page, conn, row, &mut peek, batch_end, MAX_MEMO_SESSION_BYTES - base_len)?
+                if !self.row(&mut page, conn, row, &mut peek, batch_end, MAX_MEMO_BRANCH_BYTES - base_len)?
                     || !page.blobs.is_empty()
-                    || base_len + page.json.len() >= MAX_MEMO_SESSION_BYTES
+                    || base_len + page.json.len() >= MAX_MEMO_BRANCH_BYTES
                 {
                     break;
                 }
@@ -1139,10 +1139,10 @@ impl History {
                     CASE c.kind WHEN 'message_item' THEN i.kind ELSE c.kind END,
                     CASE c.kind WHEN 'message_item' THEN i.payload ELSE n.payload END,
                     i.llm_call_id
-             FROM active_context c
+             FROM branch_context c
              LEFT JOIN items i ON i.id=c.item_id
-             LEFT JOIN context_nodes n ON n.id=c.node_id
-             WHERE c.session_id=? AND c.position>? AND c.position<=? ORDER BY c.position LIMIT (?+0)",
+             LEFT JOIN commits n ON n.id=c.commit_id
+             WHERE c.branch_id=? AND c.position>? AND c.position<=? ORDER BY c.position LIMIT (?+0)",
         )?;
         loop {
             if self.after == self.limit() {
@@ -1169,7 +1169,7 @@ impl History {
             }
             let batch_end = self.after.saturating_add(remaining);
             let mut peek = Lookahead::Empty;
-            let mut rows = stmt.query((self.sid, self.after, self.limit(), remaining))?;
+            let mut rows = stmt.query((self.bid, self.after, self.limit(), remaining))?;
             let mut row = rows
                 .next()?
                 .ok_or_else(|| Error::internal("missing row in saved history"))?;
@@ -1220,9 +1220,9 @@ impl RequestBodyStats {
 }
 
 pub(crate) struct WireRequest {
-    pub sid: SessionId,
+    pub bid: BranchId,
     pub end: i64,
-    pub head: Option<ContextNodeId>,
+    pub head: Option<CommitId>,
     pub system_hash: [u8; 32],
     pub ephemeral_tail: Option<Vec<Value>>,
     pub prefix: Vec<u8>,
@@ -1290,7 +1290,7 @@ pub(crate) async fn messages_input(db: Db, mut req: WireRequest) -> Result<Built
     }
     let prev_cache_end = req.prev_cache_end.filter(|&p| p > 0 && p < req.end);
     let memo_key = MemoKey {
-        sid: req.sid,
+        bid: req.bid,
         protocol: req.protocol,
         provider_id: req.provider_id,
         model_key: req.model_key.clone(),
@@ -1307,7 +1307,7 @@ pub(crate) async fn messages_input(db: Db, mut req: WireRequest) -> Result<Built
     };
     let ephemeral_tail = req.ephemeral_tail.clone();
     let history = History {
-        sid: req.sid,
+        bid: req.bid,
         end: req.end,
         head: req.head,
         after: 0,

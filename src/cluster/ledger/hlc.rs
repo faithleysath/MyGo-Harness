@@ -1,10 +1,12 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use rusqlite::{Connection, params};
 
-use crate::{Error, Result, id::SessionId};
+use crate::{Error, Result};
 
 pub const CALLS_SCOPE: &str = "calls";
+pub const GRAPH_SCOPE: &str = "graph";
+pub const GRAPH_MUT_SCOPE: &str = "graph_mut";
 
 // Strict upper bound for HLC physical wall milliseconds (~36M years), preventing u64 saturation.
 pub const MAX_HLC_WALL_MS: u64 = 1u64 << 60;
@@ -13,10 +15,9 @@ pub const MAX_HLC_WALL_MS: u64 = 1u64 << 60;
 pub struct StagedSignals {
     pub gov: bool,
     pub catalog: bool,
-    pub sessions: HashSet<SessionId>,
+    pub graph: bool,
     pub peers_changed: bool,
     pub attachment_presence_changed: bool,
-    pub hot_sessions_touched: bool,
 }
 
 impl StagedSignals {
@@ -28,8 +29,8 @@ impl StagedSignals {
         self.catalog = true;
     }
 
-    pub fn stage_session(&mut self, sid: SessionId) {
-        self.sessions.insert(sid);
+    pub fn stage_graph(&mut self) {
+        self.graph = true;
     }
 
     pub fn stage_peers_changed(&mut self) {
@@ -39,10 +40,9 @@ impl StagedSignals {
     pub fn merge(&mut self, other: Self) {
         self.gov |= other.gov;
         self.catalog |= other.catalog;
+        self.graph |= other.graph;
         self.peers_changed |= other.peers_changed;
         self.attachment_presence_changed |= other.attachment_presence_changed;
-        self.hot_sessions_touched |= other.hot_sessions_touched;
-        self.sessions.extend(other.sessions);
     }
 
     pub fn take(&mut self) -> Self {
@@ -52,19 +52,10 @@ impl StagedSignals {
     pub fn clear(&mut self) {
         self.gov = false;
         self.catalog = false;
-        self.sessions.clear();
+        self.graph = false;
         self.peers_changed = false;
         self.attachment_presence_changed = false;
-        self.hot_sessions_touched = false;
     }
-}
-
-pub fn session_scope(sid: SessionId) -> String {
-    format!("session:{sid}")
-}
-
-pub fn session_mut_scope(sid: SessionId) -> String {
-    format!("session_mut:{sid}")
 }
 
 #[derive(Default)]
@@ -98,8 +89,6 @@ fn parse_hlc(ts: &str) -> Option<(u64, u32)> {
     }
     let wall_ms = u64::from_str_radix(&ts[..16], 16).ok()?;
     let logical = u32::from_str_radix(&ts[17..25], 16).ok()?;
-    // Reject wall_ms at/above MAX_HLC_WALL_MS and the final slot before MAX_HLC_WALL_MS so a
-    // strictly monotonic successor is always representable.
     if !hlc_in_bounds(wall_ms, logical) {
         return None;
     }
@@ -179,7 +168,6 @@ impl HlcClock {
         Ok(())
     }
 
-    // Keep the clock monotonic, but retry its disk write after a rollback.
     pub fn invalidate_persisted(&mut self) {
         self.persisted = false;
     }
@@ -205,7 +193,9 @@ pub fn current_catalog_rev(conn: &Connection) -> Result<i64> {
 
 pub fn next_catalog_rev(conn: &Connection) -> Result<i64> {
     Ok(conn
-        .prepare_cached("UPDATE local_node SET catalog_rev = catalog_rev + 1 WHERE id=1 RETURNING catalog_rev")?
+        .prepare_cached(
+            "UPDATE local_node SET catalog_rev = catalog_rev + 1 WHERE id=1 RETURNING catalog_rev",
+        )?
         .query_row([], |r| r.get(0))?)
 }
 

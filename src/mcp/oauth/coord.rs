@@ -144,7 +144,7 @@ pub(crate) async fn handle_refresh_rpc(
                     .merge_mcp_wire(server_id, conn_gen, w.clone(), notify)
                     .await?;
                 if !changed && notify {
-                    sync.signal().notify_changes(true, Vec::new());
+                    sync.signal().notify_changes(true, false);
                 }
             }
             return Ok(res);
@@ -156,7 +156,7 @@ pub(crate) async fn handle_refresh_rpc(
     if coord.status == OAuthRefreshStatus::Refreshed
         || coord.status == OAuthRefreshStatus::ReauthRequired
     {
-        sync.signal().notify_changes(true, Vec::new());
+        sync.signal().notify_changes(true, false);
     }
     Ok(OAuthRefreshOutcome {
         status: coord.status,

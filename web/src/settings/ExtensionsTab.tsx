@@ -1,9 +1,10 @@
-import { useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
+import type { TargetedKeyboardEvent } from "preact";
 import { apiFetch, errorMessage } from "../api.ts";
 import { SAFE_MODE, safeModeUrl } from "../ExtHost.tsx";
 import { useI18n } from "../i18n.ts";
 import { Icon } from "../Icons.tsx";
-import type { ClusterStatus, ExtensionSummary } from "../types.ts";
+import type { ClusterStatus, ExtensionFilesResp, ExtensionSummary } from "../types.ts";
 import { ActionMenu, InlineConfirm, MenuSelect } from "../ui.tsx";
 import type { ActionMenuItem, MenuSelectOption, ToastItem } from "../ui.tsx";
 
@@ -11,25 +12,384 @@ type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;
 
 const BUILTIN_COPY: Record<string, { zh: { name: string; desc: string }; en: { name: string; desc: string } }> = {
   compaction: {
-    zh: { name: "上下文压缩", desc: "零额外模型调用的确定性历史压缩、原文回查与分支修剪。" },
-    en: { name: "Deterministic Compaction", desc: "Zero-LLM history compaction, lossless recall, and branch-safe pruning." },
+    zh: { name: "上下文压缩", desc: "零额外模型调用的确定性历史压缩、原文回查与检查点生成。" },
+    en: { name: "Deterministic Compaction", desc: "Zero-LLM history compaction, lossless recall, and checkpoint creation." },
   },
   "node-awareness": {
     zh: { name: "节点感知", desc: "向模型注入当前执行节点信息，跨机切换自动记录事件。" },
     en: { name: "Node Awareness", desc: "Injects execution node metadata and logs cross-node handoffs." },
   },
   "graceful-migration": {
-    zh: { name: "会话迁移", desc: "将运行中的会话与工作区平滑交接至另一集群节点。" },
-    en: { name: "Graceful Migration", desc: "Hands off active sessions and workspaces cleanly to another node." },
+    zh: { name: "分支迁移", desc: "将运行中的分支与工作区平滑交接至另一集群节点。" },
+    en: { name: "Graceful Migration", desc: "Hands off active branches and workspaces cleanly to another node." },
   },
   "creator-mode": {
-    zh: { name: "创造模式", desc: "支持 Agent 创建并静态校验扩展草稿，经审批后热加载。" },
-    en: { name: "Creator Mode", desc: "Lets the agent author and validate extension drafts for approval." },
+    zh: { name: "创造模式", desc: "支持 Agent 在 SQLite 中编写与更新扩展代码，启用操作仍由人类确认。" },
+    en: { name: "Creator Mode", desc: "Lets the agent author and update SQLite extensions while humans control enabling." },
   },
 };
 
-function isPendingTrust(status: string): boolean {
-  return status === "pending_approval" || status === "hash_changed";
+const MANIFEST_TAB = "manifest.json";
+
+interface FileEntry {
+  kind: "text";
+  content: string;
+}
+interface BinaryFileEntry {
+  kind: "binary";
+  base64: string;
+}
+type EditorFileEntry = FileEntry | BinaryFileEntry;
+
+function formatByteLen(s: string): string {
+  const n = new TextEncoder().encode(s).length;
+  if (n < 1024) return `${n} B`;
+  return `${(n / 1024).toFixed(1)} KB`;
+}
+
+function ExtensionCodeEditor({
+  ext,
+  onSaved,
+  onToast,
+}: {
+  ext: ExtensionSummary;
+  onSaved: () => Promise<void>;
+  onToast?: ToastFn;
+}) {
+  const { t } = useI18n();
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState("");
+  const [manifestText, setManifestText] = useState("");
+  const [origManifest, setOrigManifest] = useState("");
+  const [files, setFiles] = useState<Record<string, EditorFileEntry>>({});
+  const [origFiles, setOrigFiles] = useState<Record<string, EditorFileEntry>>({});
+  const [activeFile, setActiveFile] = useState<string>(MANIFEST_TAB);
+  const [addingFile, setAddingFile] = useState(false);
+  const [newFilePath, setNewFilePath] = useState("");
+  const [confirmDelFile, setConfirmDelFile] = useState<string | null>(null);
+
+  const loadFiles = useCallback(async () => {
+    setLoading(true);
+    setErr("");
+    try {
+      const resp = await apiFetch<ExtensionFilesResp>(`/extensions/${encodeURIComponent(ext.id)}/files`);
+      let prettyManifest = resp.manifest_json || "";
+      try {
+        prettyManifest = JSON.stringify(JSON.parse(prettyManifest || JSON.stringify(resp.manifest)), null, 2);
+      } catch {
+        if (!prettyManifest) prettyManifest = JSON.stringify(resp.manifest, null, 2);
+      }
+      const parsed: Record<string, EditorFileEntry> = {};
+      for (const [k, v] of Object.entries(resp.files || {})) {
+        if (typeof v === "string") {
+          parsed[k] = { kind: "text", content: v };
+        } else if (v && typeof v === "object" && "base64" in v) {
+          parsed[k] = { kind: "binary", base64: String(v.base64) };
+        }
+      }
+      setManifestText(prettyManifest);
+      setOrigManifest(prettyManifest);
+      setFiles(parsed);
+      setOrigFiles(parsed);
+      setActiveFile((cur) => (cur === MANIFEST_TAB || cur in parsed ? cur : MANIFEST_TAB));
+    } catch (e) {
+      setErr(errorMessage(e));
+    } finally {
+      setLoading(false);
+    }
+  }, [ext.id]);
+
+  useEffect(() => {
+    void loadFiles();
+  }, [loadFiles, ext.content_hash]);
+
+  const fileNames = useMemo(() => [MANIFEST_TAB, ...Object.keys(files).sort()], [files]);
+
+  const isDirty = useMemo(() => {
+    if (manifestText !== origManifest) return true;
+    const keysA = Object.keys(files).sort();
+    const keysB = Object.keys(origFiles).sort();
+    if (keysA.length !== keysB.length) return true;
+    for (let i = 0; i < keysA.length; i += 1) {
+      const k = keysA[i];
+      if (k !== keysB[i]) return true;
+      const a = files[k];
+      const b = origFiles[k];
+      if (a.kind !== b.kind) return true;
+      if (a.kind === "text" && b.kind === "text" && a.content !== b.content) return true;
+      if (a.kind === "binary" && b.kind === "binary" && a.base64 !== b.base64) return true;
+    }
+    return false;
+  }, [manifestText, origManifest, files, origFiles]);
+
+  const activeEntry: EditorFileEntry | null =
+    activeFile === MANIFEST_TAB ? { kind: "text", content: manifestText } : files[activeFile] || null;
+
+  const updateActiveText = (next: string) => {
+    if (activeFile === MANIFEST_TAB) {
+      setManifestText(next);
+    } else {
+      setFiles((prev) => ({ ...prev, [activeFile]: { kind: "text", content: next } }));
+    }
+  };
+
+  const handleSave = async () => {
+    if (saving) return;
+    setErr("");
+    let parsedManifest: Record<string, unknown>;
+    try {
+      const raw = JSON.parse(manifestText);
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new Error(t("manifest.json must be a JSON object"));
+      }
+      parsedManifest = raw as Record<string, unknown>;
+    } catch (e) {
+      setErr(`${t("Invalid manifest.json")}: ${errorMessage(e)}`);
+      setActiveFile(MANIFEST_TAB);
+      return;
+    }
+
+    const outFiles: Record<string, string | { base64: string }> = {};
+    for (const [k, v] of Object.entries(files)) {
+      outFiles[k] = v.kind === "text" ? v.content : { base64: v.base64 };
+    }
+
+    setSaving(true);
+    try {
+      await apiFetch<ExtensionSummary>(`/extensions/${encodeURIComponent(ext.id)}/files`, {
+        method: "PUT",
+        body: { manifest: parsedManifest, files: outFiles },
+      });
+      await onSaved();
+      onToast?.(
+        ext.scope === "cluster"
+          ? t("Code saved (cluster extension disabled until re-enabled with admin signature)")
+          : t("Extension code saved"),
+        "ok"
+      );
+      await loadFiles();
+    } catch (e) {
+      setErr(errorMessage(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleEditorKeyDown = (e: TargetedKeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      if (isDirty) void handleSave();
+      return;
+    }
+    if (e.key === "Tab") {
+      e.preventDefault();
+      const ta = e.currentTarget;
+      const start = ta.selectionStart;
+      const end = ta.selectionEnd;
+      const val = ta.value;
+      const next = `${val.slice(0, start)}  ${val.slice(end)}`;
+      updateActiveText(next);
+      requestAnimationFrame(() => {
+        ta.selectionStart = ta.selectionEnd = start + 2;
+      });
+    }
+  };
+
+  const handleAddFile = () => {
+    const clean = newFilePath.trim().replace(/^\/+/, "");
+    if (!clean || clean === MANIFEST_TAB || clean.includes("..")) {
+      setErr(t("Enter a valid relative file path (e.g. tools.js or ui/panel.html)"));
+      return;
+    }
+    if (clean in files) {
+      setActiveFile(clean);
+      setAddingFile(false);
+      setNewFilePath("");
+      return;
+    }
+    setFiles((prev) => ({ ...prev, [clean]: { kind: "text", content: "" } }));
+    setActiveFile(clean);
+    setAddingFile(false);
+    setNewFilePath("");
+    setErr("");
+  };
+
+  const handleDeleteFile = (path: string) => {
+    setFiles((prev) => {
+      const next = { ...prev };
+      delete next[path];
+      return next;
+    });
+    if (activeFile === path) setActiveFile(MANIFEST_TAB);
+    setConfirmDelFile(null);
+  };
+
+  if (loading) {
+    return <div class="ext-code-shell muted small">{t("Loading extension source…")}</div>;
+  }
+
+  const activeText = activeEntry?.kind === "text" ? activeEntry.content : "";
+  const lineCount = activeEntry?.kind === "text" ? activeText.split("\n").length : 0;
+
+  return (
+    <div class="ext-code-shell">
+      <div class="ext-code-bar">
+        <div class="ext-file-tabs no-scrollbar" role="tablist">
+          {fileNames.map((fname) => {
+            const fileDirty =
+              fname === MANIFEST_TAB
+                ? manifestText !== origManifest
+                : (() => {
+                    const a = files[fname];
+                    const b = origFiles[fname];
+                    if (!a || !b || a.kind !== b.kind) return true;
+                    return a.kind === "text" && b.kind === "text"
+                      ? a.content !== b.content
+                      : a.kind === "binary" && b.kind === "binary" && a.base64 !== b.base64;
+                  })();
+            return (
+              <button
+                key={fname}
+                type="button"
+                role="tab"
+                aria-selected={activeFile === fname}
+                class={`ext-file-tab mono ${activeFile === fname ? "active" : ""}`}
+                onClick={() => {
+                  setActiveFile(fname);
+                  setConfirmDelFile(null);
+                }}
+              >
+                <span>{fname}</span>
+                {fileDirty && <span class="ext-dirty-dot" aria-label={t("Unsaved changes")} />}
+              </button>
+            );
+          })}
+          {addingFile ? (
+            <div class="ext-new-file-inline">
+              <input
+                type="text"
+                class="mono xs"
+                placeholder="tools.js"
+                value={newFilePath}
+                autoFocus
+                onInput={(e) => setNewFilePath(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleAddFile();
+                  } else if (e.key === "Escape") {
+                    setAddingFile(false);
+                    setNewFilePath("");
+                  }
+                }}
+              />
+              <button type="button" class="btn-primary btn-xs" onClick={handleAddFile}>
+                {t("Add")}
+              </button>
+              <button
+                type="button"
+                class="btn-icon btn-xs"
+                onClick={() => {
+                  setAddingFile(false);
+                  setNewFilePath("");
+                }}
+              >
+                <Icon n="x" s={12} />
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              class="btn-icon btn-xs"
+              title={t("New file")}
+              aria-label={t("New file")}
+              onClick={() => setAddingFile(true)}
+            >
+              <Icon n="plus" s={12} />
+            </button>
+          )}
+        </div>
+
+        <div class="row gap-1" style="flex-shrink:0">
+          {activeFile !== MANIFEST_TAB &&
+            (confirmDelFile === activeFile ? (
+              <InlineConfirm
+                confirmLabel={t("Delete")}
+                cancelLabel={t("Cancel")}
+                onConfirm={() => handleDeleteFile(activeFile)}
+                onCancel={() => setConfirmDelFile(null)}
+              />
+            ) : (
+              <button
+                type="button"
+                class="btn-icon btn-xs"
+                title={t("Delete file")}
+                aria-label={t("Delete file")}
+                onClick={() => setConfirmDelFile(activeFile)}
+              >
+                <Icon n="trash" s={12} />
+              </button>
+            ))}
+          {isDirty && (
+            <button
+              type="button"
+              class="btn-ghost btn-xs"
+              disabled={saving}
+              onClick={() => {
+                setManifestText(origManifest);
+                setFiles(origFiles);
+                setErr("");
+              }}
+            >
+              {t("Discard")}
+            </button>
+          )}
+          <button
+            type="button"
+            class="btn-primary btn-xs"
+            disabled={!isDirty || saving}
+            onClick={() => void handleSave()}
+          >
+            <Icon n="check" s={12} />
+            <span>{saving ? t("Saving…") : t("Save")}</span>
+          </button>
+        </div>
+      </div>
+
+      {err && <div class="err-inline small" style="margin:6px 8px 0">{err}</div>}
+
+      {activeEntry?.kind === "binary" ? (
+        <div class="ext-binary-notice muted small">
+          <Icon n="fileText" s={16} />
+          <span>
+            {t("Binary file")} ({Math.round((activeEntry.base64.length * 3) / 4)} B) —{" "}
+            {t("binary assets are preserved as-is when saving.")}
+          </span>
+        </div>
+      ) : (
+        <textarea
+          class="ext-code-textarea mono"
+          spellcheck={false}
+          wrap="off"
+          value={activeText}
+          aria-label={activeFile}
+          onInput={(e) => updateActiveText(e.currentTarget.value)}
+          onKeyDown={handleEditorKeyDown}
+        />
+      )}
+
+      <div class="ext-code-foot mono xs muted">
+        <span>{activeFile}</span>
+        {activeEntry?.kind === "text" && (
+          <span>
+            {lineCount} {t("lines")} · {formatByteLen(activeText)}
+          </span>
+        )}
+        <span style="margin-left:auto">⌘S {t("to save")}</span>
+      </div>
+    </div>
+  );
 }
 
 export function ExtensionsTab({
@@ -46,9 +406,15 @@ export function ExtensionsTab({
   const { locale, t } = useI18n();
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmDelId, setConfirmDelId] = useState<string | null>(null);
-  const [clusterApproveId, setClusterApproveId] = useState<string | null>(null);
+  const [clusterEnableId, setClusterEnableId] = useState<string | null>(null);
   const [adminPass, setAdminPass] = useState("");
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [codeOpenIds, setCodeOpenIds] = useState<Record<string, boolean>>({});
+  const [creating, setCreating] = useState(false);
+  const [newExtId, setNewExtId] = useState("");
+  const [newExtName, setNewExtName] = useState("");
+  const [newExtDesc, setNewExtDesc] = useState("");
+  const [createErr, setCreateErr] = useState("");
 
   const isClusterAdmin = Boolean(clusterStatus?.self.is_active_admin);
   const nodeOptions: MenuSelectOption[] = clusterStatus
@@ -83,40 +449,89 @@ export function ExtensionsTab({
     }
   };
 
-  const toggleExpand = (id: string, current: boolean) => {
-    setExpandedIds((prev) => ({ ...prev, [id]: !current }));
+  const handleToggleEnabled = (ext: ExtensionSummary, nextEnabled: boolean) => {
+    if (!nextEnabled) {
+      void runAction(
+        ext.id,
+        async () => {
+          await apiFetch(`/extensions/${encodeURIComponent(ext.id)}/disable`, {
+            method: "POST",
+            body: {},
+          });
+        },
+        t("Extension disabled")
+      );
+      return;
+    }
+
+    if (ext.scope === "cluster" && ext.trust_status !== "trusted_gov") {
+      if (!isClusterAdmin) {
+        onToast?.(t("Cluster-scoped extensions require an active cluster admin to enable."), "danger");
+        return;
+      }
+      setClusterEnableId(ext.id);
+      setAdminPass("");
+      return;
+    }
+
+    void runAction(
+      ext.id,
+      async () => {
+        await apiFetch(`/extensions/${encodeURIComponent(ext.id)}/enable`, {
+          method: "POST",
+          body: { mode: "local", content_hash: ext.content_hash },
+        });
+      },
+      t("Extension enabled")
+    );
   };
 
-  const trustBadge = (ext: ExtensionSummary) => {
-    switch (ext.trust_status) {
-      case "builtin":
-        return <span class="pill">{t("Built-in extension")}</span>;
-      case "trusted_gov":
-        return <span class="pill pill-running">{t("Trusted (Cluster)")}</span>;
-      case "trusted_local":
-        return <span class="pill pill-idle">{t("Trusted (Local)")}</span>;
-      case "pending_approval":
-        return <span class="pill pill-paused">{t("Pending approval")}</span>;
-      case "hash_changed":
-        return <span class="pill pill-error">{t("Hash changed")}</span>;
-      case "revoked":
-        return <span class="pill pill-error">{t("Trust revoked")}</span>;
-      default:
-        return <span class="pill">{ext.trust_status}</span>;
+  const handleCreateExtension = async (e: Event) => {
+    e.preventDefault();
+    const id = newExtId.trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9_-]{1,62}$/.test(id)) {
+      setCreateErr(t("ID must be 2–63 lowercase letters, digits, hyphens, or underscores."));
+      return;
+    }
+    setCreateErr("");
+    setBusyId("__create__");
+    try {
+      const manifest = {
+        id,
+        version: "0.1.0",
+        name: newExtName.trim() || id,
+        description: newExtDesc.trim(),
+        permissions: ["codemode.module"],
+        entry: { tools: "tools.js" },
+      };
+      const starterJs = `export async function hello(name = "world") {\n  return { message: \`Hello, \${name}!\` };\n}\n`;
+      await apiFetch<ExtensionSummary>("/extensions", {
+        method: "POST",
+        body: {
+          manifest,
+          files: { "tools.js": starterJs },
+          scope: "local",
+          enabled_default: false,
+        },
+      });
+      await onRefresh();
+      setCreating(false);
+      setNewExtId("");
+      setNewExtName("");
+      setNewExtDesc("");
+      setCodeOpenIds((prev) => ({ ...prev, [id]: true }));
+      onToast?.(t("Extension created (disabled by default)"), "ok");
+    } catch (err) {
+      setCreateErr(errorMessage(err));
+    } finally {
+      setBusyId(null);
     }
   };
 
-  const pendingExts = extensions.filter((e) => isPendingTrust(e.trust_status));
-  const normalExts = extensions.filter((e) => !isPendingTrust(e.trust_status));
-
-  const renderRow = (ext: ExtensionSummary, defaultExpanded: boolean) => {
+  const renderRow = (ext: ExtensionSummary) => {
     const busy = busyId === ext.id;
-    const trusted =
-      ext.trust_status === "builtin" ||
-      ext.trust_status === "trusted_gov" ||
-      ext.trust_status === "trusted_local";
-    const needsApprove = isPendingTrust(ext.trust_status) || ext.trust_status === "revoked";
-    const isExpanded = expandedIds[ext.id] ?? defaultExpanded;
+    const isExpanded = Boolean(expandedIds[ext.id]);
+    const isCodeOpen = Boolean(codeOpenIds[ext.id]);
     const builtinMeta = BUILTIN_COPY[ext.id]?.[locale];
     const displayName = builtinMeta?.name || ext.name || ext.id;
     const displayDesc = builtinMeta?.desc || ext.description;
@@ -125,57 +540,17 @@ export function ExtensionsTab({
 
     const menuItems: ActionMenuItem[] = [
       {
+        label: isCodeOpen ? t("Close code editor") : t("View / Edit code"),
+        icon: "fileText",
+        onClick: () => setCodeOpenIds((prev) => ({ ...prev, [ext.id]: !isCodeOpen })),
+      },
+      {
         label: isExpanded ? t("Hide details") : t("Details"),
         icon: "expand",
-        onClick: () => toggleExpand(ext.id, isExpanded),
+        onClick: () => setExpandedIds((prev) => ({ ...prev, [ext.id]: !isExpanded })),
       },
     ];
-    if (isClusterAdmin && ext.scope === "cluster" && ext.trust_status !== "trusted_gov") {
-      menuItems.push({
-        label: t("Approve cluster"),
-        icon: "key",
-        disabled: busy,
-        onClick: () => {
-          setClusterApproveId(ext.id);
-          setAdminPass("");
-        },
-      });
-    }
-    menuItems.push({
-      label: t("Fork as draft"),
-      icon: "gitBranch",
-      disabled: busy,
-      onClick: () =>
-        void runAction(
-          ext.id,
-          async () => {
-            await apiFetch("/extensions/drafts", {
-              method: "POST",
-              body: { from_ext_id: ext.id, ext_id: ext.id },
-            });
-          },
-          t("Draft created from extension")
-        ),
-    });
-    if (trusted && !ext.is_builtin) {
-      menuItems.push({
-        label: t("Revoke trust"),
-        icon: "shield",
-        disabled: busy,
-        onClick: () =>
-          void runAction(
-            ext.id,
-            async () => {
-              await apiFetch(`/extensions/${encodeURIComponent(ext.id)}/revoke`, {
-                method: "POST",
-                body: { mode: "local" },
-              });
-            },
-            t("Extension revoked")
-          ),
-      });
-    }
-    if (ext.id in BUILTIN_COPY && !ext.is_builtin) {
+    if (ext.has_builtin) {
       menuItems.push({
         label: t("Reset to built-in"),
         icon: "rotateCw",
@@ -184,7 +559,7 @@ export function ExtensionsTab({
           void runAction(
             ext.id,
             async () => {
-              await apiFetch(`/extensions/${encodeURIComponent(ext.id)}/reset-builtin`, {
+              await apiFetch(`/extensions/${encodeURIComponent(ext.id)}/reset`, {
                 method: "POST",
               });
             },
@@ -192,7 +567,7 @@ export function ExtensionsTab({
           ),
       });
     }
-    if (!ext.is_builtin) {
+    if (!ext.has_builtin) {
       menuItems.push({
         label: t("Delete"),
         icon: "trash",
@@ -211,58 +586,44 @@ export function ExtensionsTab({
                 type="button"
                 class="ext-name-btn"
                 aria-expanded={isExpanded}
-                onClick={() => toggleExpand(ext.id, isExpanded)}
+                onClick={() => setExpandedIds((prev) => ({ ...prev, [ext.id]: !isExpanded }))}
               >
                 <span>{displayName}</span>
                 <Icon n="chevronDown" s={12} cls={`chev-flip ${isExpanded ? "open" : ""}`} />
               </button>
               <span class="mono xs muted">v{ext.version}</span>
-              {trustBadge(ext)}
+              <span class={`pill ${ext.enabled ? "pill-running" : ""}`}>
+                {ext.enabled ? t("Enabled") : t("Disabled")}
+              </span>
+              {ext.has_builtin && (
+                <span class="pill">
+                  {ext.is_builtin ? t("Built-in") : t("Built-in (modified)")}
+                </span>
+              )}
               {ext.scope === "cluster" && <span class="pill">{t("Cluster")}</span>}
             </div>
             {displayDesc && <div class="muted small ext-desc">{displayDesc}</div>}
           </div>
 
           <div class="ext-row-actions">
-            {needsApprove && (
-              <button
-                type="button"
-                class="btn-primary btn-xs"
-                disabled={busy}
-                onClick={() =>
-                  void runAction(
-                    ext.id,
-                    async () => {
-                      await apiFetch(`/extensions/${encodeURIComponent(ext.id)}/approve`, {
-                        method: "POST",
-                        body: { mode: "local", content_hash: ext.content_hash },
-                      });
-                    },
-                    t("Extension approved")
-                  )
-                }
-              >
-                <Icon n="check" s={12} />
-                <span>{t("Approve locally")}</span>
-              </button>
-            )}
+            <button
+              type="button"
+              class={isCodeOpen ? "btn-primary btn-xs" : "btn-ghost btn-xs"}
+              onClick={() => setCodeOpenIds((prev) => ({ ...prev, [ext.id]: !isCodeOpen }))}
+            >
+              <Icon n="fileText" s={12} />
+              <span>{t("Code")}</span>
+            </button>
 
-            <label class="ui-switch" title={ext.enabled_default ? t("Enabled") : t("Disable")}>
+            <label class="ui-switch" title={ext.enabled ? t("Enabled") : t("Disabled")}>
               <input
                 type="checkbox"
                 switch
                 role="switch"
                 aria-label={displayName}
-                checked={ext.enabled_default}
+                checked={ext.enabled}
                 disabled={busy}
-                onChange={(e) =>
-                  void runAction(ext.id, async () => {
-                    await apiFetch(`/extensions/${encodeURIComponent(ext.id)}`, {
-                      method: "PATCH",
-                      body: { enabled_default: e.currentTarget.checked },
-                    });
-                  })
-                }
+                onChange={(e) => handleToggleEnabled(ext, e.currentTarget.checked)}
               />
               <span class="ui-switch-track" aria-hidden="true" />
             </label>
@@ -292,7 +653,7 @@ export function ExtensionsTab({
           </div>
         </div>
 
-        {clusterApproveId === ext.id && (
+        {clusterEnableId === ext.id && (
           <form
             class="ext-admin-form"
             onSubmit={(e) => {
@@ -301,7 +662,7 @@ export function ExtensionsTab({
               void runAction(
                 ext.id,
                 async () => {
-                  await apiFetch(`/extensions/${encodeURIComponent(ext.id)}/approve`, {
+                  await apiFetch(`/extensions/${encodeURIComponent(ext.id)}/enable`, {
                     method: "POST",
                     body: {
                       mode: "cluster",
@@ -309,10 +670,10 @@ export function ExtensionsTab({
                       admin_passphrase: adminPass,
                     },
                   });
-                  setClusterApproveId(null);
+                  setClusterEnableId(null);
                   setAdminPass("");
                 },
-                t("Extension approved")
+                t("Extension enabled")
               );
             }}
           >
@@ -325,13 +686,13 @@ export function ExtensionsTab({
               onInput={(e) => setAdminPass(e.currentTarget.value)}
             />
             <button type="submit" class="btn-primary btn-xs" disabled={busy || !adminPass}>
-              {t("Approve")}
+              {t("Enable")}
             </button>
             <button
               type="button"
               class="btn-ghost btn-xs"
               onClick={() => {
-                setClusterApproveId(null);
+                setClusterEnableId(null);
                 setAdminPass("");
               }}
             >
@@ -388,32 +749,34 @@ export function ExtensionsTab({
             )}
           </div>
         )}
+
+        {isCodeOpen && (
+          <ExtensionCodeEditor ext={ext} onSaved={onRefresh} onToast={onToast} />
+        )}
       </div>
     );
   };
 
   return (
     <div class="tab-stack">
-      {pendingExts.length > 0 && (
-        <div class="panel ext-pending-panel">
-          <div class="panel-head">
-            <div class="row gap-1">
-              <Icon n="alert" s={14} />
-              <h4>{t("Awaiting approval")}</h4>
-              <span class="mono muted xs">({pendingExts.length})</span>
-            </div>
-          </div>
-          <div class="item-list">{pendingExts.map((ext) => renderRow(ext, true))}</div>
-        </div>
-      )}
-
       <div class="panel">
         <div class="panel-head">
           <div class="row gap-1">
-            <h4>{t("Installed extensions")}</h4>
-            <span class="mono muted xs">({normalExts.length})</span>
+            <h4>{t("Extensions")}</h4>
+            <span class="mono muted xs">({extensions.length})</span>
           </div>
           <div class="row gap-1">
+            <button
+              type="button"
+              class={creating ? "btn-ghost btn-xs" : "btn-primary btn-xs"}
+              onClick={() => {
+                setCreating((v) => !v);
+                setCreateErr("");
+              }}
+            >
+              <Icon n={creating ? "x" : "plus"} s={12} />
+              <span>{creating ? t("Cancel") : t("New extension")}</span>
+            </button>
             <a class="btn-ghost btn-xs" href={safeModeUrl(!SAFE_MODE)}>
               <Icon n="shield" s={12} />
               <span>{SAFE_MODE ? t("Exit safe mode") : t("Enter safe mode")}</span>
@@ -430,10 +793,58 @@ export function ExtensionsTab({
           </div>
         </div>
 
-        {normalExts.length === 0 ? (
+        {creating && (
+          <form class="form-box" style="margin-bottom:10px" onSubmit={handleCreateExtension}>
+            <div class="grid-2">
+              <label class="field">
+                <span>{t("Extension ID")}</span>
+                <input
+                  type="text"
+                  class="mono"
+                  placeholder="my-extension"
+                  value={newExtId}
+                  onInput={(e) => setNewExtId(e.currentTarget.value)}
+                />
+              </label>
+              <label class="field">
+                <span>{t("Display name")}</span>
+                <input
+                  type="text"
+                  placeholder={t("Optional")}
+                  value={newExtName}
+                  onInput={(e) => setNewExtName(e.currentTarget.value)}
+                />
+              </label>
+            </div>
+            <label class="field">
+              <span>{t("Description")}</span>
+              <input
+                type="text"
+                placeholder={t("What does this extension do?")}
+                value={newExtDesc}
+                onInput={(e) => setNewExtDesc(e.currentTarget.value)}
+              />
+            </label>
+            {createErr && <div class="err-inline small">{createErr}</div>}
+            <div class="row gap-1">
+              <button
+                type="submit"
+                class="btn-primary btn-xs"
+                disabled={busyId === "__create__" || !newExtId.trim()}
+              >
+                {busyId === "__create__" ? t("Creating…") : t("Create")}
+              </button>
+              <button type="button" class="btn-ghost btn-xs" onClick={() => setCreating(false)}>
+                {t("Cancel")}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {extensions.length === 0 ? (
           <div class="muted small">{t("No extensions installed.")}</div>
         ) : (
-          <div class="item-list">{normalExts.map((ext) => renderRow(ext, false))}</div>
+          <div class="item-list">{extensions.map((ext) => renderRow(ext))}</div>
         )}
       </div>
     </div>

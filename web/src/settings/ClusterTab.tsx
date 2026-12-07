@@ -350,7 +350,7 @@ export function ClusterTab({
     runBusy("sync", async () => {
       const res = await apiFetch<ClusterSyncSummary>("/cluster/sync", { method: "POST", body: {} });
       onToast?.(
-        `${t("Synced:")} ${res.peers_queried} ${t("peers queried")}, ${res.catalog_rows_updated} ${t("catalog updated")}, ${res.sessions_updated} ${t("sessions updated")}`,
+        `${t("Synced:")} ${res.peers_queried} ${t("peers queried")}, ${res.catalog_rows_updated} ${t("catalog updated")}${res.graph_updated ? `, ${t("graph updated")}` : ""}`,
         "ok"
       );
     });

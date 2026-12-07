@@ -34,8 +34,8 @@ const DEFAULT_NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
 
 use crate::{
     App, Error, Result,
-    id::{ItemId, SessionId},
-    store::{SessionStatus, Store, pending_reason, session},
+    id::{BranchId, ItemId},
+    store::{BranchStatus, Store, branch, pending_reason},
     tools::Script,
 };
 use crate::utc;
@@ -68,14 +68,14 @@ const LEASE: Duration = Duration::from_secs(7200);
 const WARNINGS: [Duration; 2] = [Duration::from_secs(3600), Duration::from_secs(900)];
 const KILL_WAIT: Duration = Duration::from_secs(3);
 const MAX_TASKS: usize = 256;
-const MAX_SESSION_TASKS: usize = 32;
-const FOREGROUND_RESERVE_SESSION: usize = 2;
+const MAX_BRANCH_TASKS: usize = 32;
+const FOREGROUND_RESERVE_BRANCH: usize = 2;
 const FOREGROUND_RESERVE_GLOBAL: usize = 16;
 
 pub struct Engine {
     pool: vm::Pool,
     home_dir: Option<PathBuf>,
-    vm_counts: Mutex<HashMap<SessionId, usize>>,
+    vm_counts: Mutex<HashMap<BranchId, usize>>,
     client: reqwest::Client,
 }
 impl Engine {
@@ -202,23 +202,23 @@ impl Outcome {
 // even if a hard pause has already released the step that submitted it.
 struct VmSlot {
     engine: Arc<Engine>,
-    sid: SessionId,
+    bid: BranchId,
     _worker: TaskTrackerToken,
 }
 impl VmSlot {
-    fn reserve(app: &App, sid: SessionId) -> std::result::Result<Self, String> {
+    fn reserve(app: &App, bid: BranchId) -> std::result::Result<Self, String> {
         let max_global = MAX_TASKS + FOREGROUND_RESERVE_GLOBAL;
-        let max_session = MAX_SESSION_TASKS + FOREGROUND_RESERVE_SESSION;
+        let max_branch = MAX_BRANCH_TASKS + FOREGROUND_RESERVE_BRANCH;
         let mut counts = app.codemode.vm_counts.lock().unwrap();
         if counts.values().sum::<usize>() >= max_global
-            || counts.get(&sid).copied().unwrap_or(0) >= max_session
+            || counts.get(&bid).copied().unwrap_or(0) >= max_branch
         {
             return Err("task capacity reached".into());
         }
-        *counts.entry(sid).or_default() += 1;
+        *counts.entry(bid).or_default() += 1;
         Ok(Self {
             engine: app.codemode.clone(),
-            sid,
+            bid,
             _worker: app.workers.token(),
         })
     }
@@ -226,10 +226,10 @@ impl VmSlot {
 impl Drop for VmSlot {
     fn drop(&mut self) {
         let mut counts = self.engine.vm_counts.lock().unwrap();
-        let count = counts.get_mut(&self.sid).expect("reserved VM slot");
+        let count = counts.get_mut(&self.bid).expect("reserved VM slot");
         *count -= 1;
         if *count == 0 {
-            counts.remove(&self.sid);
+            counts.remove(&self.bid);
         }
     }
 }
@@ -246,7 +246,7 @@ pub struct Job {
 pub struct Host {
     pub(crate) live: Arc<Mutex<LiveState>>,
     pub(crate) app: App,
-    pub(crate) sid: SessionId,
+    pub(crate) bid: BranchId,
     pub(crate) origin: ItemId,
     trigger: bool,
     last_task_query: Arc<tokio::sync::Mutex<Option<Instant>>>,
@@ -268,7 +268,7 @@ impl Host {
             live: Arc::default(),
             app: app.clone(),
             client: app.codemode.client.clone(),
-            sid: call.sid,
+            bid: call.bid,
             origin: call.id,
             trigger,
             last_task_query: Arc::default(),
@@ -291,12 +291,12 @@ impl Host {
     }
     pub async fn emit(&self, blocks: Blocks) -> std::result::Result<ItemId, String> {
         if self.trigger {
-            return Err("session.emit is not available in trigger_code; return from trigger_code to finish waiting".into());
+            return Err("branch.emit is not available in trigger_code; return from trigger_code to finish waiting".into());
         }
         if blocks.text_bytes() > output::MAX_TEXT_BYTES {
             return Err("event text exceeds 256 KiB limit".into());
         }
-        let sid = self.sid;
+        let bid = self.bid;
         let origin = self.origin;
         let worker = self.app.clone();
         self.app
@@ -309,13 +309,13 @@ impl Host {
                 if task.reason.is_some() || task.expired() || task.cancel.is_cancelled() {
                     return Err(Error::conflict("task stopped or expired"));
                 }
-                if task_superseded(&s.conn, s.reset_gen(sid), task)? {
-                    return Err(Error::conflict("session superseded or conflicted"));
+                if task_superseded(&s.conn, s.reset_gen(bid), task)? {
+                    return Err(Error::conflict("branch superseded or conflicted"));
                 }
                 if blocks.is_empty() {
                     return Err(Error::bad("empty event"));
                 }
-                emit_task_event(s, &worker, sid, origin, &blocks)
+                emit_task_event(s, &worker, bid, origin, &blocks)
             })
             .await
             .map_err(|e| e.to_string())
@@ -327,7 +327,7 @@ impl Host {
         if blocks.text_bytes() > output::MAX_TEXT_BYTES {
             return Err("detach value text exceeds 256 KiB limit".into());
         }
-        let sid = self.sid;
+        let bid = self.bid;
         let origin = self.origin;
         let worker = self.app.clone();
         self.app
@@ -345,8 +345,8 @@ impl Host {
                 {
                     return Err(Error::conflict("task stopped or expired"));
                 }
-                if task_superseded(&s.conn, s.reset_gen(sid), task)? {
-                    return Err(Error::conflict("session superseded or conflicted"));
+                if task_superseded(&s.conn, s.reset_gen(bid), task)? {
+                    return Err(Error::conflict("branch superseded or conflicted"));
                 }
                 if task.background {
                     let mut reply = json!({
@@ -356,24 +356,24 @@ impl Host {
                     });
                     if !blocks.is_empty() {
                         reply["event_id"] =
-                            json!(emit_task_event(s, &worker, sid, origin, &blocks)?);
+                            json!(emit_task_event(s, &worker, bid, origin, &blocks)?);
                     }
                     return Ok(reply);
                 }
-                let (bg_total, bg_session) = background_task_counts(s, sid);
-                if bg_total >= MAX_TASKS || bg_session >= MAX_SESSION_TASKS {
+                let (bg_total, bg_branch) = background_task_counts(s, bid);
+                if bg_total >= MAX_TASKS || bg_branch >= MAX_BRANCH_TASKS {
                     return Err(Error::conflict("background task capacity reached"));
                 }
                 let receipt_summary = task.receipt_summary();
                 let origin_call = task.origin.clone();
                 let saved = s.transaction(|tx| {
-                    if ledger::tool_id(tx, sid, origin)?.is_some() {
+                    if ledger::tool_id(tx, bid, origin)?.is_some() {
                         return Err(Error::conflict("task call already settled"));
                     }
                     let output = if blocks.is_empty() {
                         Value::String(receipt_summary.to_string())
                     } else {
-                        let materialized = ledger::materialize(tx, sid, blocks.view())?;
+                        let materialized = ledger::materialize(tx, bid, blocks.view())?;
                         let Value::Array(parts) = materialized else {
                             return Err(Error::internal("expected codemode result blocks"));
                         };
@@ -385,7 +385,7 @@ impl Host {
                 task.background = true;
                 task.delivered();
                 task.changed.notify_one();
-                notice(s, sid, saved);
+                notice(s, bid, saved);
                 Ok(json!({
                     "id": origin.task_id(),
                     "status": "background",
@@ -399,24 +399,24 @@ impl Host {
 
 #[derive(Clone)]
 pub struct Call {
-    pub sid: SessionId,
+    pub bid: BranchId,
     pub id: ItemId,
     pub call: String,
 }
 impl Call {
     fn save(&self, tx: &mut crate::store::DbTx<'_>, output: &Value, background: bool) -> Result<ItemId> {
-        ledger::tool(tx, self.sid, self.id, &self.call, output, background)
+        ledger::tool(tx, self.bid, self.id, &self.call, output, background)
     }
     pub fn reply(&self, store: &mut Store, body: Value) -> Result<()> {
         let id = self.save(&mut store.tx(), &Value::String(body.to_string()), false)?;
-        notice(store, self.sid, id);
+        notice(store, self.bid, id);
         Ok(())
     }
 }
 fn emit_task_event(
     s: &mut Store,
     worker: &App,
-    sid: SessionId,
+    bid: BranchId,
     origin: ItemId,
     blocks: &Blocks,
 ) -> Result<ItemId> {
@@ -424,63 +424,63 @@ fn emit_task_event(
     let now = Instant::now();
     // Burst of eight events; regain one token every second.
     let tokens = (task.tokens + now.duration_since(task.refilled).as_secs_f64()).min(8.0);
-    if tokens < 1.0 || ledger::pending_messages(&s.conn, sid)? >= 128 {
+    if tokens < 1.0 || ledger::pending_messages(&s.conn, bid)? >= 128 {
         return Err(Error::conflict(
-            "backpressure: event rate or session queue limit reached",
+            "backpressure: event rate or branch queue limit reached",
         ));
     }
-    let id = s.transaction(|tx| ledger::message(tx, sid, origin, blocks.view()))?;
+    let id = s.transaction(|tx| ledger::message(tx, bid, origin, blocks.view()))?;
     let task = s.tasks.get_mut(&origin).expect("task checked above");
     task.tokens = tokens - 1.0;
     task.refilled = now;
-    event_saved(s, worker, sid, id, true);
+    event_saved(s, worker, bid, id, true);
     Ok(id)
 }
 
-fn background_task_counts(s: &Store, sid: SessionId) -> (usize, usize) {
+fn background_task_counts(s: &Store, bid: BranchId) -> (usize, usize) {
     let mut total = 0;
-    let mut session = 0;
+    let mut branch_count = 0;
     for t in s.tasks.values().filter(|t| t.background) {
         total += 1;
-        if t.origin.sid == sid {
-            session += 1;
+        if t.origin.bid == bid {
+            branch_count += 1;
         }
     }
-    (total, session)
+    (total, branch_count)
 }
 
-fn notify_if_idle(s: &Store, sid: SessionId) {
-    if !s.active.contains_key(&sid)
-        && !s.pending_wakes.contains_key(&sid)
-        && !has_session_tasks(s, sid)
-        && let Ok(info) = session(&s.conn, sid)
+fn notify_if_idle(s: &Store, bid: BranchId) {
+    if !s.active.contains_key(&bid)
+        && !s.pending_wakes.contains_key(&bid)
+        && !has_branch_tasks(s, bid)
+        && let Ok(info) = branch(&s.conn, bid)
     {
-        s.notify_status(sid, info.status.as_str(), &info.last_error, info.updated_at);
+        s.notify_status(bid, info.status.as_str(), &info.last_error, info.updated_at);
     }
 }
 
-fn notice(s: &mut Store, sid: SessionId, id: ItemId) {
-    s.wake_waiters(sid);
-    if let Err(e) = s.item_saved(sid, id) {
-        tracing::warn!(%sid, %id, error=%e, "item notification failed after commit");
+fn notice(s: &mut Store, bid: BranchId, id: ItemId) {
+    s.wake_waiters(bid);
+    if let Err(e) = s.item_saved(bid, id) {
+        tracing::warn!(%bid, %id, error=%e, "item notification failed after commit");
     }
 }
-fn event_saved(s: &mut Store, app: &App, sid: SessionId, id: ItemId, notify: bool) {
-    notice(s, sid, id);
+fn event_saved(s: &mut Store, app: &App, bid: BranchId, id: ItemId, notify: bool) {
+    notice(s, bid, id);
     if notify
         && !s.closing
-        && !s.active.contains_key(&sid)
-        && s.presence.remote_owner(sid).is_none()
+        && !s.active.contains_key(&bid)
+        && s.presence.remote_owner(bid).is_none()
     {
-        match s.pending_wakes.entry(sid) {
+        match s.pending_wakes.entry(bid) {
             std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().again = true,
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(crate::store::PendingWake {
                     ticket: id,
                     again: false,
                 });
-                s.refresh_local_presence(sid);
-                app.wake(sid, id);
+                s.refresh_local_presence(bid);
+                app.wake(bid, id);
             }
         }
     }
@@ -494,7 +494,7 @@ pub struct Task {
     last_status_fingerprint: Option<ProgressFingerprint>,
     live: Arc<Mutex<LiveState>>,
     origin: Call,
-    session_reset_gen: u64,
+    branch_reset_gen: u64,
     label: String,
     created: Instant,
     started_at: i64,
@@ -547,7 +547,7 @@ impl Task {
         body["delivery"] = json!("background");
         body["status"] = json!("background");
         body["message"] = json!(
-            "Do independent work while this task runs. Call codemode_wait with {} to wait for its events or result in this turn (do not poll in another codemode call), or end your turn to hand control back—future task events and completion automatically wake an idle session."
+            "Do independent work while this task runs. Call codemode_wait with {} to wait for its events or result in this turn (do not poll in another codemode call), or end your turn to hand control back—future task events and completion automatically wake an idle branch."
         );
         body
     }
@@ -577,22 +577,22 @@ impl Task {
     }
 }
 
-pub fn stop_session(s: &mut Store, sid: SessionId) {
-    for t in s.tasks.values_mut().filter(|t| t.origin.sid == sid) {
+pub fn stop_branch(s: &mut Store, bid: BranchId) {
+    for t in s.tasks.values_mut().filter(|t| t.origin.bid == bid) {
         t.stop("killed");
     }
 }
 
-pub fn has_session_tasks(s: &Store, sid: SessionId) -> bool {
-    s.task_counts.contains_key(&sid)
+pub fn has_branch_tasks(s: &Store, bid: BranchId) -> bool {
+    s.task_counts.contains_key(&bid)
 }
 
-pub fn count_session_tasks(s: &Store, sid: SessionId) -> usize {
-    s.task_counts.get(&sid).copied().unwrap_or(0)
+pub fn count_branch_tasks(s: &Store, bid: BranchId) -> usize {
+    s.task_counts.get(&bid).copied().unwrap_or(0)
 }
 
-pub fn session_tasks_snapshot(s: &Store, sid: SessionId, include_output: bool) -> Value {
-    let mut tasks: Vec<_> = s.tasks.values().filter(|t| t.origin.sid == sid).collect();
+pub fn branch_tasks_snapshot(s: &Store, bid: BranchId, include_output: bool) -> Value {
+    let mut tasks: Vec<_> = s.tasks.values().filter(|t| t.origin.bid == bid).collect();
     tasks.sort_unstable_by_key(|t| t.origin.id);
     Value::Array(
         tasks
@@ -609,8 +609,8 @@ pub fn session_tasks_snapshot(s: &Store, sid: SessionId, include_output: bool) -
     )
 }
 
-pub fn get_task_status(s: &Store, sid: SessionId, id: ItemId) -> Result<Option<Value>> {
-    let val = full_status(s, sid, id)?;
+pub fn get_task_status(s: &Store, bid: BranchId, id: ItemId) -> Result<Option<Value>> {
+    let val = full_status(s, bid, id)?;
     if val.get("status").and_then(Value::as_str) == Some("not_found") {
         Ok(None)
     } else {
@@ -618,8 +618,8 @@ pub fn get_task_status(s: &Store, sid: SessionId, id: ItemId) -> Result<Option<V
     }
 }
 
-pub fn stop_task(s: &mut Store, sid: SessionId, id: ItemId) -> Option<Value> {
-    let task = s.tasks.get_mut(&id).filter(|t| t.origin.sid == sid)?;
+pub fn stop_task(s: &mut Store, bid: BranchId, id: ItemId) -> Option<Value> {
+    let task = s.tasks.get_mut(&id).filter(|t| t.origin.bid == bid)?;
     task.stop(if task.expired() { "expired" } else { "killed" });
     Some(json!({"id": id.task_id(), "status": "stopping"}))
 }
@@ -629,52 +629,52 @@ pub fn shutdown_tasks(s: &mut Store, hard: bool) -> Result<()> {
         if t.background || hard {
             t.stop("interrupted");
             if t.background {
-                paused.insert(t.origin.sid);
+                paused.insert(t.origin.bid);
             }
         }
         t.changed.notify_one();
     }
-    for sid in paused {
-        if session(&s.conn, sid)?.status == SessionStatus::Idle {
-            s.status(sid, "paused", "background task interrupted by shutdown")?;
+    for bid in paused {
+        if branch(&s.conn, bid)?.status == BranchStatus::Idle {
+            s.status(bid, "paused", "background task interrupted by shutdown")?;
         }
     }
     Ok(())
 }
 
-fn task_list(s: &Store, sid: SessionId) -> Value {
-    session_tasks_snapshot(s, sid, false)
+fn task_list(s: &Store, bid: BranchId) -> Value {
+    branch_tasks_snapshot(s, bid, false)
 }
 
-fn full_status(s: &Store, sid: SessionId, id: ItemId) -> Result<Value> {
-    if let Some(task) = owned(s, sid, id) {
+fn full_status(s: &Store, bid: BranchId, id: ItemId) -> Result<Value> {
+    if let Some(task) = owned(s, bid, id) {
         let mut info = task.info();
         let snapshot = task.live.lock().unwrap().snapshot();
         snapshot.write(&mut info, true);
         Ok(info)
     } else {
-        ledger::task_status(&s.conn, sid, id, false)
+        ledger::task_status(&s.conn, bid, id, false)
     }
 }
 
-fn owned(s: &Store, sid: SessionId, id: ItemId) -> Option<&Task> {
-    s.tasks.get(&id).filter(|t| t.origin.sid == sid)
+fn owned(s: &Store, bid: BranchId, id: ItemId) -> Option<&Task> {
+    s.tasks.get(&id).filter(|t| t.origin.bid == bid)
 }
 
 pub(super) async fn status_from_host(
     host: &Host,
     id: ItemId,
 ) -> std::result::Result<Value, HostError> {
-    let sid = host.sid;
+    let bid = host.bid;
     let trigger = host.trigger;
     host.app
         .db
         .call(move |s| {
             if trigger {
-                return full_status(s, sid, id);
+                return full_status(s, bid, id);
             }
-            let Some(task) = owned(s, sid, id) else {
-                return ledger::task_status(&s.conn, sid, id, true);
+            let Some(task) = owned(s, bid, id) else {
+                return ledger::task_status(&s.conn, bid, id, true);
             };
             let mut info = task.info();
             let live = task.live.lock().unwrap();
@@ -730,14 +730,14 @@ impl Wait {
         if self.hard.is_cancelled() {
             return Ok(WaitPoll::Done);
         }
-        let sid = self.call.sid;
+        let bid = self.call.bid;
         let waited_ms = self.start.elapsed().as_millis();
         let control = s
             .active
-            .get(&sid)
+            .get(&bid)
             .filter(|c| !s.closing && !c.soft.is_cancelled());
         let reply = if let Some(control) = control {
-            if let Some(reason) = pending_reason(&s.conn, sid)? {
+            if let Some(reason) = pending_reason(&s.conn, bid)? {
                 let message = match reason {
                     "task_event" => "Queued task event(s) will be delivered in the next step.",
                     "user_message" => "Queued user message(s) will be delivered in the next step.",
@@ -750,12 +750,12 @@ impl Wait {
                     "message": message,
                 })
             } else {
-                let active = count_session_tasks(s, sid);
-                let has_tasks = active > 0 || ledger::starting_sibling(&s.conn, sid, self.call.id)?;
+                let active = count_branch_tasks(s, bid);
+                let has_tasks = active > 0 || ledger::starting_sibling(&s.conn, bid, self.call.id)?;
                 if !has_tasks && had_tasks == Some(true) {
                     json!({"status":"woke", "reason":"no_active_tasks", "waited_ms":waited_ms})
                 } else if !has_tasks && !self.has_trigger {
-                    json!({"status":"error", "error":"no active codemode tasks in this session"})
+                    json!({"status":"error", "error":"no active codemode tasks in this branch"})
                 } else if self.start.elapsed() >= WAIT_LIMIT {
                     json!({"status":"timeout", "waited_ms":waited_ms, "active_tasks":active})
                 } else if let Some(outcome) = outcome {
@@ -764,14 +764,14 @@ impl Wait {
                 } else {
                     let soft = control.soft.clone();
                     return Ok(WaitPoll::Listen {
-                        wake: s.subscribe_wait(sid),
+                        wake: s.subscribe_wait(bid),
                         soft,
                         had_tasks: had_tasks.unwrap_or(has_tasks),
                     });
                 }
             }
         } else {
-            json!({"status":"interrupted", "reason":"session pausing", "waited_ms":waited_ms})
+            json!({"status":"interrupted", "reason":"branch pausing", "waited_ms":waited_ms})
         };
         if running {
             return Ok(WaitPoll::Cancel(reply));
@@ -781,7 +781,7 @@ impl Wait {
     }
 
     fn save_trigger(&self, s: &mut Store, outcome: Outcome) -> Result<()> {
-        let sid = self.call.sid;
+        let bid = self.call.bid;
         let waited_ms = self.start.elapsed().as_millis();
         let id = s.transaction(|tx| {
             let too_large =
@@ -791,7 +791,7 @@ impl Wait {
             } else {
                 outcome.output.view()
             };
-            let (parts, error) = match ledger::materialize(tx, sid, parts_in) {
+            let (parts, error) = match ledger::materialize(tx, bid, parts_in) {
                 Ok(Value::Array(parts)) => (parts, outcome.error),
                 Ok(_) => return Err(Error::internal("expected codemode result blocks")),
                 Err(e) if e.0.is_client_error() => (Vec::new(), Some(e.1)),
@@ -815,7 +815,7 @@ impl Wait {
             let content = pack_output(summary, parts);
             self.call.save(tx, &content, false)
         })?;
-        notice(s, sid, id);
+        notice(s, bid, id);
         Ok(())
     }
 
@@ -826,7 +826,7 @@ impl Wait {
         cancel: CancellationToken,
     ) -> std::result::Result<oneshot::Receiver<Outcome>, String> {
         let (_, lease) = watch::channel(self.start + WAIT_LIMIT);
-        let slot = VmSlot::reserve(app, self.call.sid)?;
+        let slot = VmSlot::reserve(app, self.call.bid)?;
         let host = Host::new(app, &self.call, lease, cancel.clone(), true);
         let (done, finish) = oneshot::channel();
         app.codemode.pool.submit(Job {
@@ -937,19 +937,19 @@ pub(super) async fn renew_from_host(
     if !(1..=86400).contains(&seconds) {
         return Err("durationSeconds must be between 1 and 86400".into());
     }
-    let sid = host.sid;
+    let bid = host.bid;
     host.app
         .db
         .call(move |s| {
-            let Some(task) = owned(s, sid, id) else {
+            let Some(task) = owned(s, bid, id) else {
                 return Ok(json!({"id": id.task_id(), "status": "not_active"}));
             };
             let now = Instant::now();
             if s.closing || task.reason.is_some() || now >= *task.deadline.borrow() {
                 return Ok(json!({"status": "error", "error": "task is stopping or expired"}));
             }
-            if task_superseded(&s.conn, s.reset_gen(sid), task)? {
-                return Err(Error::conflict("session superseded"));
+            if task_superseded(&s.conn, s.reset_gen(bid), task)? {
+                return Err(Error::conflict("branch superseded"));
             }
             let duration = Duration::from_secs(seconds.into());
             let expires_ms = task
@@ -959,7 +959,7 @@ pub(super) async fn renew_from_host(
                 "id": id.task_id(), "status": "renewed",
                 "expires_at": utc::format_rfc3339_ms(expires_ms), "remaining_seconds": seconds
             });
-            s.transaction(|tx| ledger::invalidate(tx, sid, id))?;
+            s.transaction(|tx| ledger::invalidate(tx, bid, id))?;
             s.tasks.get_mut(&id).unwrap().lease(now, duration);
             Ok(response)
         })
@@ -974,14 +974,14 @@ pub(super) async fn kill_from_host(
     if host.trigger {
         return Err("task.kill is not available in trigger_code".into());
     }
-    let sid = host.sid;
+    let bid = host.bid;
     let self_kill = id == host.origin;
     let (tx, rx) = oneshot::channel();
     let immediate = host
         .app
         .db
         .call(move |s| {
-            let Some(task) = s.tasks.get_mut(&id).filter(|t| t.origin.sid == sid) else {
+            let Some(task) = s.tasks.get_mut(&id).filter(|t| t.origin.bid == bid) else {
                 return Ok(Some(json!({"id": id.task_id(), "status": "not_active"})));
             };
             if task.reason.is_some() || self_kill {
@@ -1028,22 +1028,22 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
         }
         let deleted: bool = s
             .conn
-            .prepare_cached("SELECT coalesce((SELECT deleted FROM sessions WHERE id=?), 1)")?
-            .query_row([call.sid], |r| r.get(0))?;
+            .prepare_cached("SELECT coalesce((SELECT deleted FROM branches WHERE id=?), 1)")?
+            .query_row([call.bid], |r| r.get(0))?;
         if deleted {
             return call.reply(
                 s,
-                json!({"status":"error","error":"session deleted or missing"}),
+                json!({"status":"error","error":"branch deleted or missing"}),
             );
         }
-        let session_reset_gen = s.reset_gen(call.sid);
+        let branch_reset_gen = s.reset_gen(call.bid);
         let now = Instant::now();
         let (deadline, lease) = watch::channel(now + LEASE);
         let cancel = CancellationToken::new();
         let id = call.id;
-        let sid = call.sid;
+        let bid = call.bid;
         let changed = Arc::new(Notify::new());
-        let slot = match VmSlot::reserve(&app, sid) {
+        let slot = match VmSlot::reserve(&app, bid) {
             Ok(slot) => slot,
             Err(error) => return call.reply(s, json!({"status":"error","error":error})),
         };
@@ -1052,7 +1052,7 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
             last_status_fingerprint: None,
             live: host.live.clone(),
             origin: call,
-            session_reset_gen,
+            branch_reset_gen,
             label: script.label,
             created: now,
             started_at: utc::now_ms(),
@@ -1071,10 +1071,10 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
         };
         let (done, finish) = oneshot::channel();
         if s.tasks.insert(id, task).is_none() {
-            *s.task_counts.entry(sid).or_default() += 1;
+            *s.task_counts.entry(bid).or_default() += 1;
         }
-        s.refresh_local_presence(sid);
-        s.wake_waiters(sid);
+        s.refresh_local_presence(bid);
+        s.wake_waiters(bid);
         let submitted = app.codemode.pool.submit(Job {
             _slot: slot,
             code: script.code,
@@ -1093,18 +1093,18 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
 }
 
 fn task_superseded(conn: &Connection, reset_gen: u64, task: &Task) -> Result<bool> {
-    if reset_gen != task.session_reset_gen {
+    if reset_gen != task.branch_reset_gen {
         return Ok(true);
     }
     let deleted: bool = conn
-        .prepare_cached("SELECT coalesce((SELECT deleted FROM sessions WHERE id=?), 1)")?
-        .query_row([task.origin.sid], |r| r.get(0))?;
+        .prepare_cached("SELECT coalesce((SELECT deleted FROM branches WHERE id=?), 1)")?
+        .query_row([task.origin.bid], |r| r.get(0))?;
     Ok(deleted)
 }
 
 fn tick(s: &mut Store, app: &App, id: ItemId) -> Result<Option<Instant>> {
-    let sid = s.tasks[&id].origin.sid;
-    let cur_gen = s.reset_gen(sid);
+    let bid = s.tasks[&id].origin.bid;
+    let cur_gen = s.reset_gen(bid);
     if task_superseded(&s.conn, cur_gen, &s.tasks[&id])? {
         s.tasks.get_mut(&id).unwrap().stop("superseded");
         return Ok(None);
@@ -1124,8 +1124,8 @@ fn tick(s: &mut Store, app: &App, id: ItemId) -> Result<Option<Instant>> {
         task.can_detach(s.closing) && now >= task.created + FRONT_WAIT
     };
     if can_detach {
-        let (bg_total, bg_session) = background_task_counts(s, sid);
-        if bg_total >= MAX_TASKS || bg_session >= MAX_SESSION_TASKS {
+        let (bg_total, bg_branch) = background_task_counts(s, bid);
+        if bg_total >= MAX_TASKS || bg_branch >= MAX_BRANCH_TASKS {
             let task = s.tasks.get_mut(&id).unwrap();
             task.stop_error = Some("task capacity reached");
             task.stop("failed");
@@ -1137,7 +1137,7 @@ fn tick(s: &mut Store, app: &App, id: ItemId) -> Result<Option<Instant>> {
         let task = s.tasks.get_mut(&id).unwrap();
         task.background = true;
         task.delivered();
-        notice(s, sid, saved);
+        notice(s, bid, saved);
     }
     let task = s.tasks.get_mut(&id).unwrap();
     if task.expired() {
@@ -1160,14 +1160,14 @@ fn tick(s: &mut Store, app: &App, id: ItemId) -> Result<Option<Instant>> {
         let content = json!([{"type":"text","text":info.to_string()}]);
         let saved = ledger::event(
             &mut s.tx(),
-            sid,
+            bid,
             id,
             ledger::Event::LeaseWarning,
             &content,
             true,
         )?;
         s.tasks.get_mut(&id).unwrap().warning += crossed;
-        event_saved(s, app, sid, saved, true);
+        event_saved(s, app, bid, saved, true);
     }
     Ok(s.tasks[&id].next_timer(s.closing))
 }
@@ -1232,26 +1232,26 @@ fn pack_output(summary: Value, mut parts: Vec<Value>) -> Value {
 
 fn remove_task(s: &mut Store, id: ItemId) -> Task {
     let task = s.tasks.remove(&id).unwrap();
-    let sid = task.origin.sid;
-    let count = s.task_counts.get_mut(&sid).expect("registered task count");
+    let bid = task.origin.bid;
+    let count = s.task_counts.get_mut(&bid).expect("registered task count");
     *count -= 1;
     if *count == 0 {
-        s.task_counts.remove(&sid);
+        s.task_counts.remove(&bid);
     }
     task
 }
 
 fn complete(s: &mut Store, app: &App, id: ItemId, result: &Outcome) -> Result<()> {
-    let (sid, cur_gen) = {
+    let (bid, cur_gen) = {
         let task = &s.tasks[&id];
-        (task.origin.sid, s.reset_gen(task.origin.sid))
+        (task.origin.bid, s.reset_gen(task.origin.bid))
     };
     let superseded = task_superseded(&s.conn, cur_gen, &s.tasks[&id])?;
     if superseded {
         let mut task = remove_task(s, id);
-        s.refresh_local_presence(sid);
-        notify_if_idle(s, sid);
-        s.wake_waiters(sid);
+        s.refresh_local_presence(bid);
+        notify_if_idle(s, bid);
+        s.wake_waiters(bid);
         task.delivered();
         if let Some(k) = task.kill {
             let _ = k
@@ -1300,7 +1300,7 @@ fn complete(s: &mut Store, app: &App, id: ItemId, result: &Outcome) -> Result<()
         };
         s.transaction(|tx| {
             // A hard pause can settle the original call while the VM is still being reclaimed.
-            let original_pending = !background && ledger::tool_id(tx, sid, id)?.is_none();
+            let original_pending = !background && ledger::tool_id(tx, bid, id)?.is_none();
             let mut summary = json!({
                 "id": id.task_id(),
                 "status": status,
@@ -1315,7 +1315,7 @@ fn complete(s: &mut Store, app: &App, id: ItemId, result: &Outcome) -> Result<()
             let materialized = if !result.output.is_empty()
                 && (background || original_pending || has_kill)
             {
-                ledger::materialize(tx, sid, parts)
+                ledger::materialize(tx, bid, parts)
             } else {
                 Ok(Value::Array(Vec::new()))
             };
@@ -1345,26 +1345,26 @@ fn complete(s: &mut Store, app: &App, id: ItemId, result: &Outcome) -> Result<()
             let content = pack_output(summary, parts);
             if background {
                 let notify = !has_kill;
-                let completed = ledger::event(tx, sid, id, ledger::Event::Completed, &content, notify)?;
+                let completed = ledger::event(tx, bid, id, ledger::Event::Completed, &content, notify)?;
                 saved.push((completed, notify));
             } else if original_pending {
                 saved.push((ledger::finish_pending(tx, &origin, &content)?, false));
             } else {
-                ledger::invalidate(tx, sid, id)?;
+                ledger::invalidate(tx, bid, id)?;
             }
             Ok((kill_reply, saved))
         })?
     };
     let mut task = remove_task(s, id);
-    s.wake_waiters(sid);
+    s.wake_waiters(bid);
     task.delivered();
     if let Some(k) = task.kill {
         let _ = k.reply.send(kill_reply.expect("kill_reply built"));
     }
     for (item, wake) in saved {
-        event_saved(s, app, sid, item, wake);
+        event_saved(s, app, bid, item, wake);
     }
-    s.refresh_local_presence(sid);
-    notify_if_idle(s, sid);
+    s.refresh_local_presence(bid);
+    notify_if_idle(s, bid);
     Ok(())
 }

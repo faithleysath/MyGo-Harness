@@ -2,8 +2,8 @@
   "id": "graceful-migration",
   "version": "1.0.0",
   "name": "Graceful Migration",
-  "description": "Coordinates safe workspace handoff from one cluster node to another before seamlessly resuming the session on the target node.",
-  "enabled_default": true,
+  "description": "Coordinates safe workspace handoff from one cluster node to another before seamlessly resuming the branch on the target node.",
+  "enabled_default": false,
   "entry": {
     "tools": "tools.js",
     "hooks": "hooks.js",
@@ -12,7 +12,7 @@
   },
   "permissions": [
     "codemode.module",
-    "session.emit_event",
+    "branch.emit_event",
     "hooks.lifecycle",
     "http.routes",
     "ui.panel",
@@ -20,7 +20,7 @@
   ],
   "ui_mounts": [
     {
-      "slot": "session_action",
+      "slot": "branch_action",
       "label": "Migrate Node",
       "path": "ui/index.html",
       "icon": "globe"

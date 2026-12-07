@@ -1,6 +1,6 @@
-use crate::{Query, Json, 
+use crate::{Query, Json,
     App, Error, Result,
-    id::{CallId, ModelId, SessionId},
+    id::{BranchId, CallId, CommitId, ModelId},
     media,
     model::Input,
     pricing,
@@ -15,8 +15,8 @@ use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-// Called inside the transaction which pins the session's input prefix.
-pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
+// Called inside the transaction which pins the branch's input prefix.
+pub fn begin(tx: &mut DbTx<'_>, bid: BranchId, end: i64) -> Result<Input> {
     let (
         model_id,
         provider_id,
@@ -32,11 +32,11 @@ pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
         capabilities,
     ) = tx
         .prepare_cached(
-            "SELECT m.id,m.provider_id,m.model_key,p.base_url,p.api_key,s.reasoning_effort,s.cache_ttl,m.pricing,s.active_head,p.protocol,m.max_output_tokens,
+            "SELECT m.id,m.provider_id,m.model_key,p.base_url,p.api_key,b.reasoning_effort,b.cache_ttl,m.pricing,b.head_commit_id,p.protocol,m.max_output_tokens,
                     m.archived_at IS NULL AND p.archived_at IS NULL,m.input_modalities,m.reasoning_efforts,m.cache_ttls
-             FROM sessions s JOIN llm_models m ON m.id=s.model_id JOIN llm_providers p ON p.id=m.provider_id WHERE s.id=? AND s.deleted=0",
+             FROM branches b JOIN llm_models m ON m.id=b.model_id JOIN llm_providers p ON p.id=m.provider_id WHERE b.id=? AND b.deleted=0",
         )?
-        .query_row([sid], |r| {
+        .query_row([bid], |r| {
             Ok((
                 r.get::<_, ModelId>(0)?,
                 r.get::<_, crate::id::ProviderId>(1)?,
@@ -46,34 +46,34 @@ pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, Option<String>>(6)?,
                 pricing::compiled_book(r, 7)?,
-                r.get::<_, Option<crate::id::ContextNodeId>>(8)?,
+                r.get::<_, Option<CommitId>>(8)?,
                 r.get(9)?,
                 r.get(10)?,
                 crate::catalog::capability_columns(r, 11),
             ))
         })?;
-    if !crate::cluster::ledger::session_branch_complete(tx, sid)? {
+    if !crate::cluster::ledger::branch_complete(tx, bid)? {
         return Err(Error::conflict(
-            "session active branch changed or is incomplete",
+            "branch commit history changed or is incomplete",
         ));
     }
-    let wire_head: Option<crate::id::ContextNodeId> = if end > 0 {
-        let tip: Option<crate::id::ContextNodeId> = tx
+    let wire_head: Option<CommitId> = if end > 0 {
+        let tip: Option<CommitId> = tx
             .prepare_cached(
-                "SELECT node_id FROM active_context WHERE session_id=?1 AND position=?2",
+                "SELECT commit_id FROM branch_context WHERE branch_id=?1 AND position=?2",
             )?
-            .query_row(params![sid, end], |r| r.get(0))
+            .query_row(params![bid, end], |r| r.get(0))
             .optional()?;
         if tip.is_none() {
             return Err(Error::conflict(
-                "session active branch changed or is incomplete",
+                "branch context changed or is incomplete",
             ));
         }
         tip
     } else {
         None
     };
-    let (system_prompt, system_hash) = crate::graph::effective_system_prompt(tx, sid)?;
+    let (system_prompt, system_hash) = crate::graph::effective_system_prompt(tx, bid)?;
     let (available, modalities, efforts, ttls) = capabilities?;
     crate::catalog::check_capabilities(
         model_id,
@@ -83,16 +83,16 @@ pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
         &ttls,
         protocol,
     )?;
-    media::check_call_input(tx, sid, model_id, protocol, &modalities, end, head)?;
+    media::check_call_input(tx, bid, model_id, protocol, &modalities, end, head)?;
     let prev_cache_end = if protocol == crate::model::Protocol::AnthropicMessages && end > 1 {
         tx.prepare_cached(
             "SELECT lc.input_end_position
              FROM llm_calls lc
-             JOIN active_context ac
-               ON ac.session_id = lc.session_id
+             JOIN branch_context ac
+               ON ac.branch_id = lc.branch_id
               AND ac.position = lc.input_end_position
-              AND (lc.input_head IS NULL OR ac.node_id = lc.input_head)
-             WHERE lc.session_id = ?1
+              AND (lc.input_head IS NULL OR ac.commit_id = lc.input_head)
+             WHERE lc.branch_id = ?1
                AND lc.status = 'succeeded'
                AND lc.input_end_position IS NOT NULL
                AND lc.input_end_position > 0
@@ -100,7 +100,7 @@ pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
              ORDER BY lc.id DESC
              LIMIT 1",
         )?
-        .query_row(params![sid, end], |r| r.get::<_, i64>(0))
+        .query_row(params![bid, end], |r| r.get::<_, i64>(0))
         .optional()?
     } else {
         None
@@ -116,12 +116,12 @@ pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
         tx.node_id,
     )?;
     tx.prepare_cached(
-        "INSERT INTO llm_calls(id,session_id,model_id,reasoning_effort,cache_ttl,input_end_position,input_head,started_at,status,pricing_snapshot,origin_node_id,origin_seq)
+        "INSERT INTO llm_calls(id,branch_id,model_id,reasoning_effort,cache_ttl,input_end_position,input_head,started_at,status,pricing_snapshot,origin_node_id,origin_seq)
          VALUES(?,?,?,?,?,?,?,?,'in_flight',?,?,?)",
     )?
     .execute(params![
         call_id,
-        sid,
+        bid,
         model_id,
         effort,
         cache_ttl,
@@ -386,7 +386,7 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Value> {
 
     Ok(json!({
         "id": r.get::<_, CallId>("id")?,
-        "session_id": r.get::<_, Option<SessionId>>("session_id")?,
+        "branch_id": r.get::<_, Option<BranchId>>("branch_id")?,
         "model_id": r.get::<_, ModelId>("model_id")?,
         "origin_node_id": r.get::<_, String>("origin_node_id")?,
         "reasoning_effort": r.get::<_, Option<String>>("reasoning_effort")?,
@@ -438,7 +438,7 @@ fn check_time_range(since: Option<i64>, until: Option<i64>) -> Result<()> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Filter {
-    session_id: Option<SessionId>,
+    branch_id: Option<BranchId>,
     model_id: Option<ModelId>,
     after: Option<CallId>,
     limit: Option<i64>,
@@ -508,12 +508,12 @@ macro_rules! call_query {
                 }
             };
         }
-        match ($q.session_id.is_some(), $q.model_id.is_some()) {
+        match ($q.branch_id.is_some(), $q.model_id.is_some()) {
             (true, true) => scoped!(
-                " AND session_id=?1 AND model_id=?2",
-                "INDEXED BY calls_by_session"
+                " AND branch_id=?1 AND model_id=?2",
+                "INDEXED BY calls_by_branch"
             ),
-            (true, false) => scoped!(" AND session_id=?1", "INDEXED BY calls_by_session"),
+            (true, false) => scoped!(" AND branch_id=?1", "INDEXED BY calls_by_branch"),
             (false, true) => scoped!(" AND model_id=?2", "INDEXED BY calls_by_model"),
             (false, false) if $small => times!("", "INDEXED BY calls_by_started", "started_at"),
             (false, false) => times!("", "", "+started_at"),
@@ -522,7 +522,7 @@ macro_rules! call_query {
 }
 
 fn bind_filters(stmt: &mut rusqlite::Statement<'_>, q: &SummaryFilter) -> rusqlite::Result<()> {
-    if let Some(v) = &q.session_id {
+    if let Some(v) = &q.branch_id {
         stmt.raw_bind_parameter(1, v)?;
     }
     if let Some(v) = &q.model_id {
@@ -575,9 +575,9 @@ async fn list(State(app): State<App>, Query(q): Query<Filter>) -> Result<Json<Ve
                 sql.push(')');
                 let mut bind: Vec<&dyn rusqlite::ToSql> =
                     ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
-                if let Some(sid) = &q.session_id {
-                    sql.push_str(" AND session_id=?");
-                    bind.push(sid);
+                if let Some(bid) = &q.branch_id {
+                    sql.push_str(" AND branch_id=?");
+                    bind.push(bid);
                 }
                 if let Some(mid) = &q.model_id {
                     sql.push_str(" AND model_id=?");
@@ -599,7 +599,7 @@ async fn list(State(app): State<App>, Query(q): Query<Filter>) -> Result<Json<Ve
     app.db
         .call(move |s| {
             let filters = SummaryFilter {
-                session_id: q.session_id,
+                branch_id: q.branch_id,
                 model_id: q.model_id,
                 since: q.since,
                 until: q.until,
@@ -639,7 +639,7 @@ async fn one(State(app): State<App>, Path(id): Path<CallId>) -> Result<Json<Valu
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SummaryFilter {
-    session_id: Option<SessionId>,
+    branch_id: Option<BranchId>,
     model_id: Option<ModelId>,
     since: Option<i64>,
     until: Option<i64>,

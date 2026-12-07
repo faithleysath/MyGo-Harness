@@ -185,9 +185,9 @@ function SoftwareUpdatesPanel({
                   onConfirm={() => void handleRestart()}
                   onCancel={() => setConfirmRestart(false)}
                 >
-                  {systemInfo.active_sessions > 0 && (
+                  {systemInfo.active_branches > 0 && (
                     <span class="small muted">
-                      {systemInfo.active_sessions} {t("running")}
+                      {systemInfo.active_branches} {t("running")}
                     </span>
                   )}
                 </InlineConfirm>
@@ -450,7 +450,7 @@ function RuntimePanel() {
               DB {formatBytesCompact(rt.storage.db_bytes)} + WAL {formatBytesCompact(rt.storage.wal_bytes)}
             </span>
             <span>
-              {rt.pools.active_sessions} {t("sessions")} · {rt.pools.codemode_tasks.active} {t("tasks")}
+              {rt.pools.active_branches} {t("branches")} · {rt.pools.codemode_tasks.active} {t("tasks")}
             </span>
           </div>
 
@@ -495,7 +495,7 @@ function RuntimePanel() {
                   />
                   <Kv
                     label="Rows"
-                    value={`S:${rt.storage.rows.sessions} I:${rt.storage.rows.items} C:${rt.storage.rows.llm_calls} A:${rt.storage.rows.attachments}`}
+                    value={`B:${rt.storage.rows.branches} G:${rt.storage.rows.commits} I:${rt.storage.rows.items} C:${rt.storage.rows.llm_calls} A:${rt.storage.rows.attachments}`}
                   />
                   <Kv
                     label="Attachments"
@@ -541,7 +541,7 @@ function RuntimePanel() {
                   />
                 </div>
                 <div class="meta-inline mono xs muted" style="padding-top:4px">
-                  <span>{t("SSE streams")}: global {rt.pools.sse.global_subscribers} · sess {rt.pools.sse.session_subscribers} · drafts {rt.pools.sse.active_drafts} ({formatBytesCompact(rt.pools.sse.active_draft_bytes)})</span>
+                  <span>{t("SSE streams")}: global {rt.pools.sse.global_subscribers} · branch {rt.pools.sse.branch_subscribers} · drafts {rt.pools.sse.active_drafts} ({formatBytesCompact(rt.pools.sse.active_draft_bytes)})</span>
                   <span>{t("lagged")}: {rt.pools.sse.lagged_resyncs}</span>
                   <span>{t("dedups")}: {rt.pools.sse.relayed_dedups}</span>
                 </div>
@@ -568,7 +568,7 @@ function RuntimePanel() {
                       </thead>
                       <tbody>
                         {rt.mcp.active_clients.map((mc) => (
-                          <tr key={`${mc.session_id}-${mc.server_id}`}>
+                          <tr key={`${mc.branch_id}-${mc.server_id}`}>
                             <td>{mc.name}</td>
                             <td>{mc.transport}</td>
                             <td>{mc.pid ?? "—"}</td>

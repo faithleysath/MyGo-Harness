@@ -10,13 +10,13 @@ use crate::{
     App, Error, Result,
     cluster::{
         WeakMap,
-        ledger::{AttachmentRef, read_vector, session_scope},
+        ledger::{AttachmentRef, GRAPH_SCOPE, read_vector},
         net::FrameReadErr as ReadExecErr,
     },
     codemode,
-    events::{NextSessionNotice, SessionEventStream},
-    id::{ItemId, SessionId},
-    store::{self, Session, session},
+    events::{BranchEventStream, NextBranchNotice},
+    id::{BranchId, ItemId},
+    store::{self, Branch, branch},
 };
 use super::{
     EXEC_REQ_BODY_MAX, EXEC_REQ_HEADER_MAX, EXEC_REQ_READ_TIMEOUT, ExecReq, ExecResp,
@@ -156,13 +156,13 @@ impl ExecServer {
                 want_reply,
             } => {
                 if !peer_acl.exec.run {
-                    presence.sessions.clear();
+                    presence.branches.clear();
                 }
                 self.app.exec.apply_remote_presence(&from_peer, presence);
                 let resp = if want_reply {
                     let mut reply_presence = self.app.exec.presence().local_snapshot();
                     if !peer_acl.data.sessions_read && !peer_acl.exec.control {
-                        reply_presence.sessions.clear();
+                        reply_presence.branches.clear();
                     }
                     ExecResp::Presence {
                         presence: reply_presence,
@@ -172,18 +172,18 @@ impl ExecServer {
                 };
                 Self::send_reply(&mut send, &resp).await;
             }
-            ExecReq::CheckOccupancy { session_id, claim } => {
+            ExecReq::CheckOccupancy { branch_id, claim } => {
                 if !peer_acl.exec.run && !peer_acl.exec.control {
                     Self::send_err(&mut send, 403, "peer lacks exec permission").await;
                     return;
                 }
                 let resp = self
-                    .handle_check_occupancy(&from_peer, session_id, claim)
+                    .handle_check_occupancy(&from_peer, branch_id, claim)
                     .await;
                 Self::send_reply(&mut send, &resp).await;
             }
             ExecReq::ReleaseClaim {
-                session_id,
+                branch_id,
                 holder_node_id,
                 claim_id,
             } => {
@@ -194,10 +194,10 @@ impl ExecServer {
                 self.app
                     .exec
                     .presence()
-                    .release_remote_claim(session_id, &holder_node_id, &claim_id);
+                    .release_remote_claim(branch_id, &holder_node_id, &claim_id);
                 Self::send_reply(&mut send, &ExecResp::Ack).await;
             }
-            ExecReq::StartRun { session_id } => {
+            ExecReq::StartRun { branch_id } => {
                 if !peer_acl.exec.control {
                     Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
                     return;
@@ -206,25 +206,25 @@ impl ExecServer {
                     Self::send_err(&mut send, 403, "target node lacks exec.run permission").await;
                     return;
                 }
-                let res = self.app.exec.start_run_local(&self.app, session_id).await;
-                Self::send_result(&mut send, res, |session| ExecResp::Session {
-                    session: json!(session),
+                let res = self.app.exec.start_run_local(&self.app, branch_id).await;
+                Self::send_result(&mut send, res, |branch| ExecResp::Branch {
+                    branch: json!(branch),
                 })
                 .await;
             }
-            ExecReq::PauseRun { session_id, hard } => {
+            ExecReq::PauseRun { branch_id, hard } => {
                 if !peer_acl.exec.control {
                     Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
                     return;
                 }
-                let res = self.handle_pause_local(session_id, hard).await;
-                Self::send_result(&mut send, res, |session| ExecResp::Session {
-                    session: json!(session),
+                let res = self.handle_pause_local(branch_id, hard).await;
+                Self::send_result(&mut send, res, |branch| ExecResp::Branch {
+                    branch: json!(branch),
                 })
                 .await;
             }
             ExecReq::EnqueueMessage {
-                session_id,
+                branch_id,
                 content,
                 idempotency_key,
                 attachments,
@@ -234,7 +234,7 @@ impl ExecServer {
                     return;
                 }
                 let res = self
-                    .handle_enqueue_local(session_id, content, idempotency_key, attachments)
+                    .handle_enqueue_local(branch_id, content, idempotency_key, attachments)
                     .await;
                 Self::send_result(&mut send, res, |(created, id)| ExecResp::MessageEnqueued {
                     id,
@@ -243,61 +243,55 @@ impl ExecServer {
                 .await;
             }
             ExecReq::WithdrawMessage {
-                session_id,
+                branch_id,
                 message_id,
             } => {
                 if !peer_acl.exec.control {
                     Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
                     return;
                 }
-                let res = self.handle_withdraw_local(session_id, message_id).await;
+                let res = self.handle_withdraw_local(branch_id, message_id).await;
                 Self::send_result(&mut send, res, |()| ExecResp::Ack).await;
             }
-            ExecReq::PatchSession { session_id, fields } => {
+            ExecReq::PatchBranch { branch_id, fields } => {
                 if !peer_acl.exec.control {
                     Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
                     return;
                 }
-                let res = self.handle_patch_local(session_id, fields).await;
-                Self::send_result(&mut send, res, |session| ExecResp::Session {
-                    session: json!(session),
+                let res = self.handle_patch_local(branch_id, fields).await;
+                Self::send_result(&mut send, res, |branch| ExecResp::Branch {
+                    branch: json!(branch),
                 })
                 .await;
             }
             ExecReq::ListTasks {
-                session_id,
+                branch_id,
                 include_output,
             } => {
                 if !peer_acl.exec.control && !peer_acl.data.sessions_read {
-                    Self::send_err(&mut send, 403, "peer lacks session read/control permission").await;
+                    Self::send_err(&mut send, 403, "peer lacks branch read/control permission").await;
                     return;
                 }
-                let res = db_list_tasks(&self.app.db, session_id, include_output).await;
+                let res = db_list_tasks(&self.app.db, branch_id, include_output).await;
                 Self::send_result(&mut send, res, |tasks| ExecResp::Tasks { tasks }).await;
             }
-            ExecReq::GetTask {
-                session_id,
-                task_id,
-            } => {
+            ExecReq::GetTask { branch_id, task_id } => {
                 if !peer_acl.exec.control && !peer_acl.data.sessions_read {
-                    Self::send_err(&mut send, 403, "peer lacks session read/control permission").await;
+                    Self::send_err(&mut send, 403, "peer lacks branch read/control permission").await;
                     return;
                 }
-                let res = db_get_task(&self.app.db, session_id, &task_id).await;
+                let res = db_get_task(&self.app.db, branch_id, &task_id).await;
                 Self::send_result(&mut send, res, |task| ExecResp::Task { task }).await;
             }
-            ExecReq::KillTask {
-                session_id,
-                task_id,
-            } => {
+            ExecReq::KillTask { branch_id, task_id } => {
                 if !peer_acl.exec.control {
                     Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
                     return;
                 }
-                let res = db_kill_task(&self.app.db, session_id, &task_id).await;
+                let res = db_kill_task(&self.app.db, branch_id, &task_id).await;
                 Self::send_result(&mut send, res, |result| ExecResp::TaskKilled { result }).await;
             }
-            ExecReq::SubscribeSessionEvents { session_id } => {
+            ExecReq::SubscribeBranchEvents { branch_id } => {
                 if !peer_acl.data.sessions_read && !peer_acl.exec.control {
                     Self::send_err(&mut send, 403, "peer lacks sessions_read permission").await;
                     return;
@@ -314,7 +308,7 @@ impl ExecServer {
                 // Long-lived SSE streams use their own semaphores and must not hold short-RPC permits.
                 drop(peer_permit);
                 drop(global_permit);
-                self.handle_subscribe_events(session_id, send, peer_cancel)
+                self.handle_subscribe_events(branch_id, send, peer_cancel)
                     .await;
             }
             ExecReq::OAuthCallback { server_id, url } => {
@@ -331,7 +325,7 @@ impl ExecServer {
     async fn handle_check_occupancy(
         &self,
         from_peer: &str,
-        sid: SessionId,
+        bid: BranchId,
         claim: Option<RunClaim>,
     ) -> ExecResp {
         if let Some(ref c) = claim
@@ -352,48 +346,48 @@ impl ExecServer {
             .app
             .db
             .call(move |s| {
-                let sess_row: Option<(bool, String)> = s
+                let row: Option<(bool, String)> = s
                     .conn
-                    .prepare_cached("SELECT deleted, active_head_ts FROM sessions WHERE id=?")?
-                    .query_row([sid], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .prepare_cached("SELECT deleted, head_ts FROM branches WHERE id=?")?
+                    .query_row([bid], |r| Ok((r.get(0)?, r.get(1)?)))
                     .optional()?;
-                let (session_deleted, session_active_head_ts) = match sess_row {
+                let (branch_deleted, branch_head_ts) = match row {
                     Some((true, _)) => (true, String::new()),
                     Some((false, ts)) => (false, ts),
                     None => (false, String::new()),
                 };
-                if session_deleted {
+                if branch_deleted {
                     return Ok(ExecResp::Occupancy {
                         occupied: false,
                         runner_node_id: None,
                         status: None,
                         active_tasks: 0,
                         occupied_by_claim: false,
-                        session_deleted: true,
-                        session_active_head_ts: String::new(),
-                        session_vector: BTreeMap::new(),
+                        branch_deleted: true,
+                        branch_head_ts: String::new(),
+                        graph_vector: BTreeMap::new(),
                     });
                 }
-                let session_vector = read_vector(&s.conn, &session_scope(sid))?;
-                let local_occ = presence.local_owner(sid);
-                let local_active_tasks = codemode::count_session_tasks(s, sid);
+                let graph_vector = read_vector(&s.conn, GRAPH_SCOPE)?;
+                let local_occ = presence.local_owner(bid);
+                let local_active_tasks = codemode::count_branch_tasks(s, bid);
                 let (occupied, runner_node_id, status, active_tasks, occupied_by_claim) =
-                    if s.is_local_busy(sid) || local_occ.is_some() {
+                    if s.is_local_busy(bid) || local_occ.is_some() {
                         let status = local_occ
                             .map(|o| o.status)
-                            .or_else(|| session(&s.conn, sid).ok().map(|r| r.status));
+                            .or_else(|| branch(&s.conn, bid).ok().map(|r| r.status));
                         (true, Some(s.local_node_id.clone()), status, local_active_tasks, false)
-                    } else if let Some((owner_id, remote_occ)) = presence.remote_owner(sid)
+                    } else if let Some((owner_id, remote_occ)) = presence.remote_owner(bid)
                         && owner_id != claim_owner
                     {
                         (true, Some(owner_id), Some(remote_occ.status), remote_occ.active_tasks, false)
                     } else if let Some(ref c) = claim {
-                        match presence.check_or_register_remote_claim(sid, c) {
+                        match presence.check_or_register_remote_claim(bid, c) {
                             Err((holder, by_claim)) => (true, Some(holder), None, 0, by_claim),
                             Ok(()) => (false, None, None, 0, false),
                         }
                     } else if let Some((holder, by_claim)) =
-                        presence.active_claim_holder_excluding(sid, &claim_owner)
+                        presence.active_claim_holder_excluding(bid, &claim_owner)
                     {
                         (true, Some(holder), None, 0, by_claim)
                     } else {
@@ -405,9 +399,9 @@ impl ExecServer {
                     status,
                     active_tasks,
                     occupied_by_claim,
-                    session_deleted: false,
-                    session_active_head_ts,
-                    session_vector,
+                    branch_deleted: false,
+                    branch_head_ts,
+                    graph_vector,
                 })
             })
             .await;
@@ -415,32 +409,32 @@ impl ExecServer {
         res.unwrap_or_else(Self::to_wire_err)
     }
 
-    async fn prepare_local_write(&self, sid: SessionId) -> Result<()> {
-        if let Some((owner_id, _)) = self.app.exec.presence().remote_owner(sid) {
+    async fn prepare_local_write(&self, bid: BranchId) -> Result<()> {
+        if let Some((owner_id, _)) = self.app.exec.presence().remote_owner(bid) {
             return Err(Error::conflict(format!(
-                "session is currently occupied on node {owner_id}"
+                "branch is currently occupied on node {owner_id}"
             )));
         }
-        self.app.cluster.sync_session_on_demand(sid).await
+        self.app.cluster.sync_graph_on_demand().await
     }
 
-    async fn handle_pause_local(&self, sid: SessionId, hard: bool) -> Result<Session> {
-        self.prepare_local_write(sid).await?;
-        self.app.pause_local(sid, hard).await
+    async fn handle_pause_local(&self, bid: BranchId, hard: bool) -> Result<Branch> {
+        self.prepare_local_write(bid).await?;
+        self.app.pause_local(bid, hard).await
     }
 
     async fn handle_enqueue_local(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         content: Value,
         key: Option<String>,
         attachments: Vec<AttachmentRef>,
     ) -> Result<(bool, ItemId)> {
-        self.prepare_local_write(sid).await?;
+        self.prepare_local_write(bid).await?;
         match self
             .app
             .db
-            .enqueue_with_attachments(sid, content, key, attachments)
+            .enqueue_with_attachments(bid, content, key, attachments)
             .await?
         {
             store::Enqueued::Created(id) => Ok((true, id)),
@@ -448,27 +442,27 @@ impl ExecServer {
         }
     }
 
-    async fn handle_withdraw_local(&self, sid: SessionId, mid: ItemId) -> Result<()> {
-        self.prepare_local_write(sid).await?;
-        crate::api::withdraw_local(&self.app, sid, mid).await
+    async fn handle_withdraw_local(&self, bid: BranchId, mid: ItemId) -> Result<()> {
+        self.prepare_local_write(bid).await?;
+        crate::api::withdraw_local(&self.app, bid, mid).await
     }
 
     async fn handle_patch_local(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         fields: Map<String, Value>,
-    ) -> Result<Session> {
-        self.prepare_local_write(sid).await?;
-        crate::api::patch_session_local(&self.app, sid, fields).await
+    ) -> Result<Branch> {
+        self.prepare_local_write(bid).await?;
+        crate::api::patch_branch_local(&self.app, bid, fields).await
     }
 
     async fn handle_subscribe_events(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         mut send: SendStream,
         peer_cancel: CancellationToken,
     ) {
-        let mut stream = match SessionEventStream::open(&self.app, sid, true).await {
+        let mut stream = match BranchEventStream::open(&self.app, bid, true).await {
             Ok(Some(s)) => s,
             Ok(None) => {
                 Self::send_err(&mut send, 404, "not found").await;
@@ -502,7 +496,7 @@ impl ExecServer {
                 ev = stream.next(&self.app) => ev,
             };
             match next {
-                NextSessionNotice::Event(notice) => {
+                NextBranchNotice::Event(notice) => {
                     if write_exec_frame(
                         &mut send,
                         &ExecResp::SseEvent {
@@ -517,8 +511,8 @@ impl ExecServer {
                         return;
                     }
                 }
-                NextSessionNotice::ClusterActive => continue,
-                NextSessionNotice::Closed => {
+                NextBranchNotice::ClusterActive => continue,
+                NextBranchNotice::Closed => {
                     let _ = write_exec_frame(&mut send, &ExecResp::SseEnd).await;
                     let _ = send.finish();
                     return;

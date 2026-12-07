@@ -26,7 +26,7 @@ use crate::{
         HostError, McpGuard, RemoteCommandProgress, Reply, Stream, StreamResource, files,
         io::{self as cm_io, BODY_LIMIT},
     },
-    id::{ItemId, SessionId},
+    id::{BranchId, ItemId},
 };
 
 const CAP_REQ_HEADER_MAX: usize = 512 * 1024;
@@ -110,7 +110,7 @@ enum CapReq {
         method: String,
         args: Value,
         has_data: bool,
-        sid: Option<String>,
+        bid: Option<String>,
         origin: Option<String>,
     },
     FsReadStream {
@@ -598,14 +598,14 @@ impl CapServer {
                 method,
                 args,
                 has_data,
-                sid,
+                bid,
                 origin,
             } => {
                 self.handle_call(
                     method,
                     args,
                     has_data.then_some(req_body),
-                    sid,
+                    bid,
                     origin,
                     caller_sessions_r,
                     send,
@@ -676,7 +676,7 @@ impl CapServer {
         method: String,
         args: Value,
         data: Option<PermittedBytes>,
-        sid: Option<String>,
+        bid: Option<String>,
         origin: Option<String>,
         caller_sessions_r: bool,
         mut send: SendStream,
@@ -710,7 +710,7 @@ impl CapServer {
                 | "mcp.prompts"
                 | "mcp.getPrompt"
         ) {
-            self.handle_mcp_call(&method, args, sid, origin, &mut send, &call_cancel)
+            self.handle_mcp_call(&method, args, bid, origin, &mut send, &call_cancel)
                 .await
         } else if matches!(method.as_str(), "http.request" | "mygo.request") {
             tokio::select! {
@@ -726,15 +726,15 @@ impl CapServer {
                 } => res,
             }
         } else if matches!(method.as_str(), "ext.list" | "ext.describe" | "ext.call") {
-            let parsed_sid = if caller_sessions_r {
-                sid.as_deref().and_then(|s| s.parse::<SessionId>().ok())
+            let parsed_bid = if caller_sessions_r {
+                bid.as_deref().and_then(|s| s.parse::<BranchId>().ok())
             } else {
                 None
             };
             tokio::select! {
                 biased;
                 _ = call_cancel.cancelled() => Err("cancelled".into()),
-                res = cm_io::execute_ext_op(&self.app, parsed_sid, &method, &args) => res,
+                res = cm_io::execute_ext_op(&self.app, parsed_bid, &method, &args) => res,
             }
         } else {
             Err(format!("unsupported remote capability operation {method}").into())
@@ -886,16 +886,16 @@ impl CapServer {
         &self,
         method: &str,
         args: Value,
-        sid: Option<String>,
+        bid: Option<String>,
         origin: Option<String>,
         send: &mut SendStream,
         call_cancel: &CancellationToken,
     ) -> std::result::Result<Reply, HostError> {
-        let sid: SessionId = sid
+        let bid: BranchId = bid
             .as_deref()
-            .ok_or_else(|| HostError::from("missing session id for mcp operation"))?
+            .ok_or_else(|| HostError::from("missing branch id for mcp operation"))?
             .parse()
-            .map_err(|_| HostError::from("invalid session id for mcp operation"))?;
+            .map_err(|_| HostError::from("invalid branch id for mcp operation"))?;
         let origin: ItemId = origin
             .as_deref()
             .ok_or_else(|| HostError::from("missing origin id for mcp operation"))?
@@ -903,7 +903,7 @@ impl CapServer {
             .map_err(|_| HostError::from("invalid origin id for mcp operation"))?;
 
         let (phase_tx, mut phase_rx) = mpsc::unbounded_channel::<&'static str>();
-        let fut = crate::mcp::execute(&self.app, sid, origin, method, args, |phase| {
+        let fut = crate::mcp::execute(&self.app, bid, origin, method, args, |phase| {
             let _ = phase_tx.send(phase);
         });
         tokio::pin!(fut);
@@ -1432,8 +1432,8 @@ async fn execute_remote_simple_call(
         method: op.to_owned(),
         args,
         has_data: data.is_some(),
-        sid: if op.starts_with("ext.") {
-            Some(host.sid.to_string())
+        bid: if op.starts_with("ext.") {
+            Some(host.bid.to_string())
         } else {
             None
         },
@@ -1497,7 +1497,7 @@ async fn execute_remote_mcp(
         method: op.to_owned(),
         args,
         has_data: false,
-        sid: Some(host.sid.as_str().to_owned()),
+        bid: Some(host.bid.as_str().to_owned()),
         origin: Some(host.origin.as_str().to_owned()),
     };
     if let Err(e) = write_cap_frame(&mut send, &req, None).await {
@@ -1580,7 +1580,7 @@ async fn execute_remote_proc(
         method: "proc.exec".to_owned(),
         args,
         has_data: stdin.is_some(),
-        sid: None,
+        bid: None,
         origin: None,
     };
     let (_conn, peer_cancel, mut send, mut recv) = open_and_send_cap(

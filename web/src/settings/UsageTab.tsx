@@ -12,7 +12,7 @@ import {
 import { CallTelemetryDetail } from "../CallTelemetry.tsx";
 import { formatRelTimeLoc, statusText, useI18n } from "../i18n.ts";
 import { Icon } from "../Icons.tsx";
-import type { CallsSummary, LlmCallInfo, ModelInfo, SessionInfo } from "../types.ts";
+import type { BranchInfo, CallsSummary, LlmCallInfo, ModelInfo } from "../types.ts";
 import { MenuSelect } from "../ui.tsx";
 import type { MenuSelectOption } from "../ui.tsx";
 
@@ -31,41 +31,41 @@ function sinceForRange(range: TimeRange): number | null {
 
 export function UsageTab({
   models,
-  sessions,
+  branches,
   nodeNameById,
-  initialSessionId,
+  initialBranchId,
 }: {
   models: ModelInfo[];
-  sessions: SessionInfo[];
+  branches: BranchInfo[];
   nodeNameById?: Map<string, string>;
-  initialSessionId?: string;
+  initialBranchId?: string;
 }) {
   const { locale, t } = useI18n();
   const [summary, setSummary] = useState<CallsSummary | null>(null);
   const [calls, setCalls] = useState<LlmCallInfo[]>([]);
-  const [sessionId, setSessionId] = useState(initialSessionId || "");
+  const [branchId, setBranchId] = useState(initialBranchId || "");
   const [range, setRange] = useState<TimeRange>("all");
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState("");
 
   const modelsById = useMemo(() => new Map(models.map((m) => [m.id, m])), [models]);
-  const sessionsById = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions]);
+  const branchesById = useMemo(() => new Map(branches.map((b) => [b.id, b])), [branches]);
 
-  const load = async (after = "", append = false, sidOverride?: string, rangeOverride?: TimeRange) => {
+  const load = async (after = "", append = false, bidOverride?: string, rangeOverride?: TimeRange) => {
     setErr("");
     setLoading(true);
-    const sid = (sidOverride !== undefined ? sidOverride : sessionId).trim();
+    const bid = (bidOverride !== undefined ? bidOverride : branchId).trim();
     const activeRange = rangeOverride !== undefined ? rangeOverride : range;
     const since = sinceForRange(activeRange);
 
     const sumParams = new URLSearchParams();
-    if (sid) sumParams.set("session_id", sid);
+    if (bid) sumParams.set("branch_id", bid);
     if (since != null) sumParams.set("since", String(since));
     const sumQ = sumParams.toString() ? `?${sumParams.toString()}` : "";
 
     const params = new URLSearchParams({ limit: "50" });
-    if (sid) params.set("session_id", sid);
+    if (bid) params.set("branch_id", bid);
     if (since != null) params.set("since", String(since));
     if (after) params.set("after", after);
     try {
@@ -83,22 +83,22 @@ export function UsageTab({
   };
 
   useEffect(() => {
-    void load("", false, initialSessionId || "", "all");
+    void load("", false, initialBranchId || "", "all");
   }, []);
 
   const totalInput = totalInputTokens(summary);
   const cacheRate = totalInput > 0 && summary ? Math.round((summary.cache_read_tokens / totalInput) * 100) : 0;
 
-  const sessionOptions = useMemo<MenuSelectOption[]>(
+  const branchOptions = useMemo<MenuSelectOption[]>(
     () => [
-      { value: "", label: t("All sessions") },
-      ...sessions.map((s) => ({
-        value: s.id,
-        label: s.title || t("Untitled session"),
-        sublabel: s.id.slice(0, 14),
+      { value: "", label: t("All branches") },
+      ...branches.map((b) => ({
+        value: b.id,
+        label: b.title || t("Untitled branch"),
+        sublabel: b.id.slice(0, 14),
       })),
     ],
-    [sessions, t]
+    [branches, t]
   );
 
   return (
@@ -111,14 +111,14 @@ export function UsageTab({
           align="left"
           searchable
           allowCustomValue
-          searchPlaceholder={t("Filter or paste session ID…")}
-          emptyText={t("No matching sessions")}
-          value={sessionId}
-          fallbackLabel={sessionId || undefined}
-          options={sessionOptions}
-          ariaLabel={t("Sessions")}
+          searchPlaceholder={t("Filter or paste branch ID…")}
+          emptyText={t("No matching branches")}
+          value={branchId}
+          fallbackLabel={branchId || undefined}
+          options={branchOptions}
+          ariaLabel={t("Branches")}
           onChange={(val) => {
-            setSessionId(val);
+            setBranchId(val);
             void load("", false, val);
           }}
         />
@@ -229,7 +229,7 @@ export function UsageTab({
         )}
         {calls.map((c) => {
           const model = modelsById.get(c.model_id);
-          const sess = c.session_id != null ? sessionsById.get(c.session_id) : undefined;
+          const br = c.branch_id != null ? branchesById.get(c.branch_id) : undefined;
           const durMs =
             c.duration_ms ?? (c.finished_at != null ? Math.max(0, c.finished_at - c.started_at) : null);
           const expanded = expandedId === c.id;
@@ -250,7 +250,7 @@ export function UsageTab({
                     )}
                   </div>
                   <div class="meta-inline muted">
-                    <span class="truncate">{c.session_id != null ? (sess?.title || t("Untitled session")) : t("deleted")}</span>
+                    <span class="truncate">{c.branch_id != null ? (br?.title || t("Untitled branch")) : t("deleted")}</span>
                     {c.ttft_ms != null && <span class="mono">TTFT {formatDuration(c.ttft_ms)}</span>}
                     {c.net_tps != null && c.net_tps > 0 && <span class="mono">{formatTps(c.net_tps)}</span>}
                     {durMs != null && <span class="mono">{formatDuration(durMs)}</span>}

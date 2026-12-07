@@ -12,7 +12,7 @@ pub use config::routes;
 use crate::{
     App, Error, Result,
     codemode::Reply,
-    id::{ItemId, McpServerId, SessionId},
+    id::{BranchId, ItemId, McpServerId},
     store::Db,
 };
 use capabilities::AttemptError;
@@ -91,7 +91,7 @@ impl Slot {
 // An in-flight operation retains its Arc while a replacement can open a fresh connection.
 #[derive(Default)]
 pub struct Connections {
-    slots: HashMap<(SessionId, McpServerId), (Arc<Slot>, Instant)>,
+    slots: HashMap<(BranchId, McpServerId), (Arc<Slot>, Instant)>,
     configs: std::collections::VecDeque<(McpServerId, Arc<config::Endpoint>, usize)>,
     failures: HashMap<McpServerId, ConnectFailure>,
     observed: shape::ObservedCache,
@@ -178,8 +178,8 @@ impl Connections {
         self.observed
             .lookup_for_tool(server_id, revision, tool_name, fingerprint)
     }
-    fn acquire(&mut self, sid: SessionId, id: McpServerId) -> Result<Arc<Slot>> {
-        let key = (sid, id);
+    fn acquire(&mut self, bid: BranchId, id: McpServerId) -> Result<Arc<Slot>> {
+        let key = (bid, id);
         let now = Instant::now();
         if let Some((slot, touched)) = self.slots.get_mut(&key)
             && slot.available()
@@ -221,9 +221,9 @@ impl Connections {
             self.forget(change.id);
         }
     }
-    pub fn forget_session(&mut self, sid: SessionId) {
-        self.slots.retain(|(session, _), (slot, _)| {
-            if *session == sid {
+    pub fn forget_branch(&mut self, bid: BranchId) {
+        self.slots.retain(|(branch, _), (slot, _)| {
+            if *branch == bid {
                 slot.retire();
                 return false;
             }
@@ -283,7 +283,7 @@ impl Connections {
             };
             servers.insert(server_id, (name, transport, status, expires));
         }
-        for (&(sid, server_id), (slot, touched)) in &self.slots {
+        for (&(bid, server_id), (slot, touched)) in &self.slots {
             if !slot.available() {
                 continue;
             }
@@ -295,7 +295,7 @@ impl Connections {
             let connected = slot.client.get().is_some();
             let inflight_calls = Arc::strong_count(slot).saturating_sub(1);
             out.push(ActiveMcpClientView {
-                session_id: sid,
+                branch_id: bid,
                 server_id,
                 name,
                 transport,
@@ -307,14 +307,14 @@ impl Connections {
                 oauth_expires_at,
             });
         }
-        out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.session_id.cmp(&b.session_id)));
+        out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.branch_id.cmp(&b.branch_id)));
         Ok(out)
     }
 }
 
 #[derive(serde::Serialize)]
 pub struct ActiveMcpClientView {
-    pub session_id: SessionId,
+    pub branch_id: BranchId,
     pub server_id: McpServerId,
     pub name: String,
     pub transport: String,
@@ -573,7 +573,7 @@ async fn discover(
 
 pub async fn execute(
     app: &App,
-    sid: SessionId,
+    bid: BranchId,
     origin: ItemId,
     op: &str,
     args: Value,
@@ -614,13 +614,13 @@ pub async fn execute(
             let already_connected = s
                 .mcp
                 .slots
-                .get(&(sid, endpoint.id))
+                .get(&(bid, endpoint.id))
                 .is_some_and(|(slot, _)| slot.available() && slot.client.get().is_some());
             if !already_connected {
                 s.mcp
                     .check_failure(endpoint.id, endpoint.revision, &name)?;
             }
-            Ok((s.mcp.acquire(sid, endpoint.id)?, endpoint))
+            Ok((s.mcp.acquire(bid, endpoint.id)?, endpoint))
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -739,7 +739,7 @@ pub async fn execute(
         Err(_) => "error",
     };
     tracing::info!(
-        %sid,
+        %bid,
         %origin,
         server,
         tool = tool.unwrap_or(""),

@@ -18,22 +18,25 @@ import {
 import { tr } from "./i18n.ts";
 import type { Locale, Msg } from "./i18n.ts";
 import {
+  applyBranchEvent,
   applyDraftDelta,
   applyDraftStarted,
   applyLocalPatch,
-  applySessionEvent,
   buildContentBlocks,
-  createGlobalSessionSync,
-  createSessionSync,
+  createBranchSync,
+  createGlobalBranchSync,
   dropDraftForSaved,
   emptyComposer,
   mergeItems,
   reconcileSubmittedComposer,
 } from "./state.ts";
-import type { GlobalSessionSync, SessionSync } from "./state.ts";
+import type { BranchSync, GlobalBranchSync } from "./state.ts";
 import type {
   ActiveDraft,
   ActiveTask,
+  BranchDeletedEvent,
+  BranchInfo,
+  BranchStatusEvent,
   CallsSummary,
   ClusterStatus,
   ComposerAttachment,
@@ -45,12 +48,8 @@ import type {
   LlmCallInfo,
   MediaKind,
   ModelInfo,
-  ProfileInfo,
   ProviderInfo,
   RetryNotice,
-  SessionDeletedEvent,
-  SessionInfo,
-  SessionStatusEvent,
   SseStatus,
   SubmittedComposerSnapshot,
   SystemInfo,
@@ -68,15 +67,14 @@ export interface AppState {
   authed: boolean | null;
   providers: ProviderInfo[];
   models: ModelInfo[];
-  profiles: ProfileInfo[];
   extensions: ExtensionSummary[];
-  sessions: SessionInfo[];
+  branches: BranchInfo[];
   activeId: string | null;
   clusterStatus: ClusterStatus | null;
   hostClusterStatus: ClusterStatus | null;
-  runNodeBySid: Record<string, string>;
+  runNodeByBid: Record<string, string>;
   mcpRefreshNonce: number;
-  itemsState: { sid: string | null; list: HistoryItem[] };
+  itemsState: { bid: string | null; list: HistoryItem[] };
   hasMore: boolean;
   loadingMore: boolean;
   queuedIds: Set<string>;
@@ -93,8 +91,8 @@ export interface AppState {
   bannerErr: string;
   toasts: ToastItem[];
   composers: Record<string, ComposerDraft>;
-  uploadingBySid: Record<string, number>;
-  sendingBySid: Record<string, boolean>;
+  uploadingByBid: Record<string, number>;
+  sendingByBid: Record<string, boolean>;
   systemInfo: SystemInfo | null;
   updateCheck: UpdateCheck | null;
   updateChecking: boolean;
@@ -108,15 +106,14 @@ function initialState(): AppState {
     authed: null,
     providers: [],
     models: [],
-    profiles: [],
     extensions: [],
-    sessions: [],
+    branches: [],
     activeId: null,
     clusterStatus: null,
     hostClusterStatus: null,
-    runNodeBySid: {},
+    runNodeByBid: {},
     mcpRefreshNonce: 0,
-    itemsState: { sid: null, list: EMPTY_ITEMS },
+    itemsState: { bid: null, list: EMPTY_ITEMS },
     hasMore: false,
     loadingMore: false,
     queuedIds: new Set(),
@@ -133,8 +130,8 @@ function initialState(): AppState {
     bannerErr: "",
     toasts: [],
     composers: {},
-    uploadingBySid: {},
-    sendingBySid: {},
+    uploadingByBid: {},
+    sendingByBid: {},
     systemInfo: null,
     updateCheck: null,
     updateChecking: false,
@@ -148,11 +145,11 @@ let state: AppState = initialState();
 const listeners = new Set<() => void>();
 let currentLocale: Locale = "zh";
 
-let globalSync: GlobalSessionSync | null = null;
+let globalSync: GlobalBranchSync | null = null;
 let globalStop: (() => void) | null = null;
-let sessionSync: SessionSync | null = null;
-let sessionStop: (() => void) | null = null;
-let sessionEpoch = 0;
+let branchSync: BranchSync | null = null;
+let branchStop: (() => void) | null = null;
+let branchEpoch = 0;
 
 const inFlightCallIds = new Set<string>();
 const failedCallIds = new Set<string>();
@@ -290,29 +287,29 @@ function cleanupComposer(sid: string): void {
 }
 
 function syncTaskPolling(): void {
-  const sid = state.activeId;
-  const activeSession = sid ? state.sessions.find((s) => s.id === sid) : undefined;
+  const bid = state.activeId;
+  const activeBranch = bid ? state.branches.find((b) => b.id === bid) : undefined;
   const shouldPoll =
-    Boolean(state.authed && sid) &&
+    Boolean(state.authed && bid) &&
     (state.tasks.length > 0 ||
-      activeSession?.status === "running" ||
-      activeSession?.status === "pausing" ||
-      Boolean(activeSession?.runner_node_id));
+      activeBranch?.status === "running" ||
+      activeBranch?.status === "pausing" ||
+      Boolean(activeBranch?.runner_node_id));
 
-  const nextKey = shouldPoll && sid ? `${sid}:${state.tasksOpen ? 1 : 0}` : "";
+  const nextKey = shouldPoll && bid ? `${bid}:${state.tasksOpen ? 1 : 0}` : "";
   if (nextKey === taskPollKey) return;
   if (taskPollTimer !== null) {
     clearInterval(taskPollTimer);
     taskPollTimer = null;
   }
   taskPollKey = nextKey;
-  if (!shouldPoll || !sid) return;
+  if (!shouldPoll || !bid) return;
 
   const query = state.tasksOpen ? "?include_output=true" : "";
   taskPollTimer = setInterval(() => {
-    apiFetch<ActiveTask[]>(`/sessions/${sid}/tasks${query}`)
+    apiFetch<ActiveTask[]>(`/branches/${bid}/tasks${query}`)
       .then((list) => {
-        if (state.activeId === sid) {
+        if (state.activeId === bid) {
           patchState({ tasks: list });
           syncTaskPolling();
         }
@@ -451,25 +448,28 @@ export function notifyServiceRestarting(): void {
 }
 
 export async function loadCatalog(): Promise<void> {
-  const [providers, models, profiles, extensions] = await Promise.all([
+  const [providers, models, extensions] = await Promise.all([
     apiFetch<ProviderInfo[]>("/providers?include_archived=true"),
     apiFetch<ModelInfo[]>("/models?include_archived=true"),
-    apiFetch<ProfileInfo[]>("/profiles").catch(() => [] as ProfileInfo[]),
     apiFetch<ExtensionSummary[]>("/extensions").catch(() => [] as ExtensionSummary[]),
   ]);
-  patchState({ providers, models, profiles, extensions });
+  patchState({ providers, models, extensions });
+}
+
+export function bumpGraphRefresh(): void {
+  patchState((cur) => ({ graphRefreshNonce: cur.graphRefreshNonce + 1 }));
 }
 
 export function syncGlobal(): void {
   void globalSync?.sync();
 }
 
-async function fetchAllSessions(): Promise<SessionInfo[]> {
-  const all: SessionInfo[] = [];
+async function fetchAllBranches(): Promise<BranchInfo[]> {
+  const all: BranchInfo[] = [];
   let after = "";
   while (true) {
     const q = after ? `after=${encodeURIComponent(after)}&limit=200` : "limit=200";
-    const page = await apiFetch<SessionInfo[]>(`/sessions?${q}`);
+    const page = await apiFetch<BranchInfo[]>(`/branches?${q}`);
     all.push(...page);
     if (page.length < 200) break;
     after = page[page.length - 1].id;
@@ -478,12 +478,12 @@ async function fetchAllSessions(): Promise<SessionInfo[]> {
 }
 
 async function syncVisibleCalls(
-  sid: string,
+  bid: string,
   list: HistoryItem[],
   retryFailed = false,
-  epoch = sessionEpoch
+  epoch = branchEpoch
 ): Promise<void> {
-  if (sessionEpoch !== epoch || state.activeId !== sid) return;
+  if (branchEpoch !== epoch || state.activeId !== bid) return;
   if (retryFailed) failedCallIds.clear();
 
   const missing: string[] = [];
@@ -505,15 +505,15 @@ async function syncVisibleCalls(
   const fetched: LlmCallInfo[] = [];
   try {
     for (let i = 0; i < missing.length; i += CALL_BATCH_SIZE) {
-      if (sessionEpoch !== epoch || state.activeId !== sid) return;
+      if (branchEpoch !== epoch || state.activeId !== bid) return;
       const chunk = missing.slice(i, i + CALL_BATCH_SIZE);
       const params = new URLSearchParams({
-        session_id: sid,
+        branch_id: bid,
         ids: chunk.join(","),
       });
       try {
         const batch = await apiFetch<LlmCallInfo[]>(`/calls?${params.toString()}`);
-        if (sessionEpoch !== epoch || state.activeId !== sid) return;
+        if (branchEpoch !== epoch || state.activeId !== bid) return;
         const found = new Set<string>();
         for (const call of batch) {
           fetched.push(call);
@@ -523,43 +523,43 @@ async function syncVisibleCalls(
           if (!found.has(id)) failedCallIds.add(id);
         }
       } catch {
-        if (sessionEpoch === epoch && state.activeId === sid) {
+        if (branchEpoch === epoch && state.activeId === bid) {
           for (const id of chunk) failedCallIds.add(id);
         }
       }
     }
   } finally {
-    if (sessionEpoch === epoch && state.activeId === sid) {
+    if (branchEpoch === epoch && state.activeId === bid) {
       for (const id of missing) inFlightCallIds.delete(id);
     }
   }
 
-  if (sessionEpoch !== epoch || state.activeId !== sid || fetched.length === 0) return;
+  if (branchEpoch !== epoch || state.activeId !== bid || fetched.length === 0) return;
   const next = new Map(state.callsById);
   for (const c of fetched) next.set(c.id, c);
   patchState({ callsById: next });
 }
 
-function stopActiveSession(): void {
-  sessionStop?.();
-  sessionStop = null;
-  sessionSync?.dispose();
-  sessionSync = null;
+function stopActiveBranch(): void {
+  branchStop?.();
+  branchStop = null;
+  branchSync?.dispose();
+  branchSync = null;
 }
 
-function startActiveSession(sid: string | null): void {
-  stopActiveSession();
-  const epoch = ++sessionEpoch;
+function startActiveBranch(bid: string | null): void {
+  stopActiveBranch();
+  const epoch = ++branchEpoch;
   inFlightCallIds.clear();
   failedCallIds.clear();
 
-  if (!state.authed || !sid) {
+  if (!state.authed || !bid) {
     setDraft(null, true);
     patchState({
       loadingMore: false,
       tasksOpen: false,
       callsById: new Map(),
-      itemsState: { sid: null, list: EMPTY_ITEMS },
+      itemsState: { bid: null, list: EMPTY_ITEMS },
       retryNotice: null,
       queuedIds: new Set(),
       tasks: [],
@@ -575,7 +575,7 @@ function startActiveSession(sid: string | null): void {
     loadingMore: false,
     tasksOpen: false,
     callsById: new Map(),
-    itemsState: { sid, list: EMPTY_ITEMS },
+    itemsState: { bid, list: EMPTY_ITEMS },
     retryNotice: null,
     queuedIds: new Set(),
     tasks: [],
@@ -590,7 +590,7 @@ function startActiveSession(sid: string | null): void {
   let sidecarAgain = false;
 
   const triggerSidecars = (): void => {
-    if (disposed || sessionEpoch !== epoch) return;
+    if (disposed || branchEpoch !== epoch) return;
     if (sidecarInFlight) {
       sidecarAgain = true;
       return;
@@ -599,11 +599,11 @@ function startActiveSession(sid: string | null): void {
     void (async () => {
       try {
         const [queued, sum, tlist] = await Promise.all([
-          apiFetch<HistoryItem[]>(`/sessions/${sid}/messages?status=queued&limit=200`),
-          apiFetch<CallsSummary>(`/calls/summary?session_id=${encodeURIComponent(sid)}`),
-          apiFetch<ActiveTask[]>(`/sessions/${sid}/tasks${state.tasksOpen ? "?include_output=true" : ""}`),
+          apiFetch<HistoryItem[]>(`/branches/${bid}/messages?status=queued&limit=200`),
+          apiFetch<CallsSummary>(`/calls/summary?branch_id=${encodeURIComponent(bid)}`),
+          apiFetch<ActiveTask[]>(`/branches/${bid}/tasks${state.tasksOpen ? "?include_output=true" : ""}`),
         ]);
-        if (disposed || sessionEpoch !== epoch || state.activeId !== sid) return;
+        if (disposed || branchEpoch !== epoch || state.activeId !== bid) return;
         patchState((cur) => ({
           queuedIds: new Set(queued.map((m) => m.id)),
           summary: sum,
@@ -612,12 +612,12 @@ function startActiveSession(sid: string | null): void {
           graphRefreshNonce: cur.graphRefreshNonce + 1,
         }));
         syncTaskPolling();
-        const visible = state.itemsState.sid === sid ? state.itemsState.list : EMPTY_ITEMS;
-        void syncVisibleCalls(sid, visible, true, epoch);
+        const visible = state.itemsState.bid === bid ? state.itemsState.list : EMPTY_ITEMS;
+        void syncVisibleCalls(bid, visible, true, epoch);
       } catch {
       } finally {
         sidecarInFlight = false;
-        if (sidecarAgain && !disposed && sessionEpoch === epoch) {
+        if (sidecarAgain && !disposed && branchEpoch === epoch) {
           sidecarAgain = false;
           triggerSidecars();
         }
@@ -634,61 +634,61 @@ function startActiveSession(sid: string | null): void {
     return { items: data, view: headers.get("X-History-View") || "" };
   };
 
-  const sync = createSessionSync({
-    fetchInitial: () => fetchHistoryPage(`/sessions/${sid}/history?tail=true&limit=50`),
+  const sync = createBranchSync({
+    fetchInitial: () => fetchHistoryPage(`/branches/${bid}/history?tail=true&limit=50`),
     fetchAfter: (afterId, expectedView) => {
       const params = new URLSearchParams({ limit: "200", view: expectedView });
       if (afterId) params.set("after", afterId);
-      return fetchHistoryPage(`/sessions/${sid}/history?${params.toString()}`);
+      return fetchHistoryPage(`/branches/${bid}/history?${params.toString()}`);
     },
     fetchBefore: (beforeId, expectedView, signal) => {
       const params = new URLSearchParams({ before: beforeId, limit: "50", view: expectedView });
-      return fetchHistoryPage(`/sessions/${sid}/history?${params.toString()}`, signal);
+      return fetchHistoryPage(`/branches/${bid}/history?${params.toString()}`, signal);
     },
     onLoadingOlder: (loadingMore) => {
-      if (state.activeId === sid && sessionEpoch === epoch) patchState({ loadingMore });
+      if (state.activeId === bid && branchEpoch === epoch) patchState({ loadingMore });
     },
     onItems: (page) => {
-      if (state.activeId !== sid || sessionEpoch !== epoch) return;
-      const curList = state.itemsState.sid === sid ? state.itemsState.list : EMPTY_ITEMS;
+      if (state.activeId !== bid || branchEpoch !== epoch) return;
+      const curList = state.itemsState.bid === bid ? state.itemsState.list : EMPTY_ITEMS;
       const nextList = mergeItems(curList, page);
-      patchState({ itemsState: { sid, list: nextList } });
-      void syncVisibleCalls(sid, nextList, false, epoch);
+      patchState({ itemsState: { bid, list: nextList } });
+      void syncVisibleCalls(bid, nextList, false, epoch);
     },
     onReplaceItems: (hist) => {
-      if (state.activeId !== sid || sessionEpoch !== epoch) return;
-      patchState({ itemsState: { sid, list: hist } });
-      void syncVisibleCalls(sid, hist, false, epoch);
+      if (state.activeId !== bid || branchEpoch !== epoch) return;
+      patchState({ itemsState: { bid, list: hist } });
+      void syncVisibleCalls(bid, hist, false, epoch);
     },
     onHasMore: (hasMore) => {
-      if (state.activeId === sid && sessionEpoch === epoch) patchState({ hasMore });
+      if (state.activeId === bid && branchEpoch === epoch) patchState({ hasMore });
     },
     onSidecars: triggerSidecars,
     onError: (err) => {
-      if (state.activeId === sid && sessionEpoch === epoch) patchState({ bannerErr: err });
+      if (state.activeId === bid && branchEpoch === epoch) patchState({ bannerErr: err });
     },
   });
-  sessionSync = sync;
+  branchSync = sync;
   sync.start();
 
   let sseView = "";
   const ctrl = new AbortController();
-  connectSse(`/sessions/${sid}/events`, {
+  connectSse(`/branches/${bid}/events`, {
     signal: ctrl.signal,
     onOpen: (view) => {
       sseView = view;
     },
     onStatus: (sseStatus) => {
-      if (state.activeId === sid && sessionEpoch === epoch) patchState({ sseStatus });
+      if (state.activeId === bid && branchEpoch === epoch) patchState({ sseStatus });
     },
     onEvent: (name, data) => {
-      if (state.activeId !== sid || sessionEpoch !== epoch) return;
+      if (state.activeId !== bid || branchEpoch !== epoch) return;
       if (name === "ready") {
-        const sess = data as SessionInfo;
-        globalSync?.touchSession(sid);
+        const br = data as BranchInfo;
+        globalSync?.touchBranch(bid);
         setDraft(null, true);
         patchState((cur) => ({
-          sessions: cur.sessions.map((s) => (s.id === sess.id ? sess : s)),
+          branches: cur.branches.map((b) => (b.id === br.id ? br : b)),
           retryNotice: null,
         }));
         syncTaskPolling();
@@ -746,42 +746,42 @@ function startActiveSession(sid: string | null): void {
         } else {
           triggerSidecars();
         }
-      } else if (name === "session.status") {
-        const ev = data as SessionStatusEvent;
+      } else if (name === "branch.status") {
+        const ev = data as BranchStatusEvent;
         if (ev.status === "idle" || ev.status === "paused") {
           if (draftState?.llm_call_id != null) {
             rememberBounded(closedCalls, draftState.llm_call_id, MAX_CLOSED_CALLS);
           }
           setDraft(null, true);
         }
-        globalSync?.touchSession(sid);
+        globalSync?.touchBranch(bid);
         patchState((cur) => ({
           retryNotice: null,
-          sessions: cur.sessions.map((s) =>
-            s.id === sid
+          branches: cur.branches.map((b) =>
+            b.id === bid
               ? {
-                  ...s,
+                  ...b,
                   status: ev.status,
                   last_error: ev.reason || "",
-                  updated_at: ev.updated_at ?? s.updated_at,
-                  runner_node_id: ev.runner_node_id !== undefined ? ev.runner_node_id : s.runner_node_id,
+                  updated_at: ev.updated_at ?? b.updated_at,
+                  runner_node_id: ev.runner_node_id !== undefined ? ev.runner_node_id : b.runner_node_id,
                 }
-              : s
+              : b
           ),
         }));
         syncTaskPolling();
         triggerSidecars();
-      } else if (name === "graph.updated" || name === "graph.layout") {
+      } else if (name === "graph.changed") {
         patchState((cur) => ({ graphRefreshNonce: cur.graphRefreshNonce + 1 }));
-      } else if (name === "session.updated") {
-        const updated = data as SessionInfo;
-        globalSync?.touchSession(sid);
+      } else if (name === "branch.updated") {
+        const updated = data as BranchInfo;
+        globalSync?.touchBranch(bid);
         patchState((cur) => ({
-          sessions: cur.sessions.map((s) => (s.id === updated.id ? updated : s)),
+          branches: cur.branches.map((b) => (b.id === updated.id ? updated : b)),
           graphRefreshNonce: cur.graphRefreshNonce + 1,
         }));
         syncTaskPolling();
-      } else if (name === "session.reset") {
+      } else if (name === "branch.reset") {
         closedCalls.clear();
         closedItems.clear();
         setDraft(null, true);
@@ -789,13 +789,13 @@ function startActiveSession(sid: string | null): void {
           retryNotice: null,
           graphRefreshNonce: cur.graphRefreshNonce + 1,
         }));
-        globalSync?.touchSession(sid);
-        apiFetch<SessionInfo>(`/sessions/${sid}`)
-          .then((sess) => {
-            if (state.activeId === sid && sessionEpoch === epoch) {
-              globalSync?.touchSession(sid);
+        globalSync?.touchBranch(bid);
+        apiFetch<BranchInfo>(`/branches/${bid}`)
+          .then((br) => {
+            if (state.activeId === bid && branchEpoch === epoch) {
+              globalSync?.touchBranch(bid);
               patchState((cur) => ({
-                sessions: cur.sessions.map((s) => (s.id === sess.id ? sess : s)),
+                branches: cur.branches.map((b) => (b.id === br.id ? br : b)),
               }));
               syncTaskPolling();
             }
@@ -808,13 +808,13 @@ function startActiveSession(sid: string | null): void {
           data && typeof data === "object" && typeof (data as { view?: unknown }).view === "string"
             ? (data as { view: string }).view
             : undefined;
-        globalSync?.touchSession(sid);
-        apiFetch<SessionInfo>(`/sessions/${sid}`)
-          .then((sess) => {
-            if (state.activeId === sid && sessionEpoch === epoch) {
-              globalSync?.touchSession(sid);
+        globalSync?.touchBranch(bid);
+        apiFetch<BranchInfo>(`/branches/${bid}`)
+          .then((br) => {
+            if (state.activeId === bid && branchEpoch === epoch) {
+              globalSync?.touchBranch(bid);
               patchState((cur) => ({
-                sessions: cur.sessions.map((s) => (s.id === sess.id ? sess : s)),
+                branches: cur.branches.map((b) => (b.id === br.id ? br : b)),
               }));
               syncTaskPolling();
             }
@@ -825,21 +825,21 @@ function startActiveSession(sid: string | null): void {
     },
   });
 
-  sessionStop = () => {
+  branchStop = () => {
     disposed = true;
     ctrl.abort();
   };
 }
 
-export function selectSession(sid: string | null): void {
-  if (sid) {
+export function selectBranch(bid: string | null): void {
+  if (bid) {
     try {
-      localStorage.setItem(scopedStorageKey("mygo_sid"), String(sid));
+      localStorage.setItem(scopedStorageKey("mygo_bid"), String(bid));
     } catch {}
   }
-  if (state.activeId === sid) return;
-  patchState({ activeId: sid });
-  startActiveSession(sid);
+  if (state.activeId === bid) return;
+  patchState({ activeId: bid });
+  startActiveBranch(bid);
 }
 
 function stopGlobal(): void {
@@ -847,7 +847,7 @@ function stopGlobal(): void {
   globalStop = null;
   globalSync?.dispose();
   globalSync = null;
-  stopActiveSession();
+  stopActiveBranch();
   if (taskPollTimer !== null) {
     clearInterval(taskPollTimer);
     taskPollTimer = null;
@@ -873,13 +873,13 @@ function startGlobal(): void {
   window.addEventListener("focus", onFocus);
   document.addEventListener("visibilitychange", onFocus);
 
-  const sync = createGlobalSessionSync({
-    fetchSessions: fetchAllSessions,
-    fetchSession: (id) => apiFetch<SessionInfo>(`/sessions/${id}`),
-    getSession: (id) => state.sessions.find((s) => s.id === id),
+  const sync = createGlobalBranchSync({
+    fetchBranches: fetchAllBranches,
+    fetchBranch: (id) => apiFetch<BranchInfo>(`/branches/${id}`),
+    getBranch: (id) => state.branches.find((b) => b.id === id),
     onSnapshot: (merged) => {
       if (!alive) return;
-      patchState({ sessions: merged });
+      patchState((cur) => ({ branches: merged, graphRefreshNonce: cur.graphRefreshNonce + 1 }));
       syncTaskPolling();
       if (!selectedInitial) {
         if (state.activeId != null) {
@@ -887,35 +887,41 @@ function startGlobal(): void {
         } else {
           let saved: string | null = null;
           try {
-            saved = localStorage.getItem(scopedStorageKey("mygo_sid"));
+            saved = localStorage.getItem(scopedStorageKey("mygo_bid"));
           } catch {}
           const chosen =
-            merged.find((s) => s.id === saved) ||
+            merged.find((b) => b.id === saved) ||
             merged.toSorted((a, b) => b.updated_at - a.updated_at)[0];
           if (chosen) {
             selectedInitial = true;
-            selectSession(chosen.id);
+            selectBranch(chosen.id);
           }
         }
-      } else if (state.activeId != null && !merged.some((s) => s.id === state.activeId)) {
+      } else if (state.activeId != null && !merged.some((b) => b.id === state.activeId)) {
         cleanupComposer(state.activeId);
-        selectSession(null);
+        selectBranch(null);
       }
     },
     onLocalPatchApplied: (updated) => {
       if (!alive) return;
-      patchState((cur) => ({ sessions: applyLocalPatch(cur.sessions, updated) }));
+      patchState((cur) => ({
+        branches: applyLocalPatch(cur.branches, updated),
+        graphRefreshNonce: cur.graphRefreshNonce + 1,
+      }));
       syncTaskPolling();
     },
     onDelta: (name, data) => {
       if (!alive) return;
-      patchState((cur) => ({ sessions: applySessionEvent(cur.sessions, name, data) }));
+      patchState((cur) => ({
+        branches: applyBranchEvent(cur.branches, name, data),
+        graphRefreshNonce: cur.graphRefreshNonce + 1,
+      }));
       syncTaskPolling();
     },
     onDeleted: (id) => {
       if (!alive) return;
       cleanupComposer(id);
-      if (state.activeId === id) selectSession(null);
+      if (state.activeId === id) selectBranch(null);
     },
     onError: (err) => {
       if (alive) setBannerErr(err);
@@ -937,28 +943,20 @@ function startGlobal(): void {
       if (name === "ready" || name === "resync") {
         void sync.sync();
         void refreshClusterBadge();
-      } else if (name === "session.created" || name === "session.updated") {
-        sync.onEvent(name, data as SessionInfo);
-      } else if (name === "session.status") {
-        sync.onEvent(name, data as SessionStatusEvent);
-      } else if (name === "session.deleted") {
-        sync.onEvent(name, data as SessionDeletedEvent);
+      } else if (name === "branch.created" || name === "branch.updated") {
+        sync.onEvent(name, data as BranchInfo);
+      } else if (name === "branch.status") {
+        sync.onEvent(name, data as BranchStatusEvent);
+      } else if (name === "branch.deleted") {
+        sync.onEvent(name, data as BranchDeletedEvent);
+      } else if (name === "graph.changed") {
+        patchState((cur) => ({ graphRefreshNonce: cur.graphRefreshNonce + 1 }));
       } else if (
         name === "catalog.updated" ||
-        name === "profile.created" ||
-        name === "profile.updated" ||
-        name === "profile.deleted" ||
         name === "extension.updated" ||
         name === "extension.deleted"
       ) {
         void loadCatalog().catch(() => {});
-      } else if (name === "extension.approval_requested") {
-        void loadCatalog().catch(() => {});
-        const extId =
-          data && typeof data === "object" && typeof (data as { ext_id?: unknown }).ext_id === "string"
-            ? (data as { ext_id: string }).ext_id
-            : "";
-        showToast(`${msg("Extension awaiting approval")}${extId ? `: ${extId}` : ""}`, "default");
       } else if (name === "cluster.updated") {
         void refreshClusterBadge();
       } else if (name === "mcp.updated") {
@@ -977,7 +975,7 @@ function startGlobal(): void {
     },
   });
 
-  if (state.activeId) startActiveSession(state.activeId);
+  if (state.activeId) startActiveBranch(state.activeId);
 
   globalStop = () => {
     alive = false;
@@ -997,7 +995,7 @@ export function setAuthed(authed: boolean): void {
     stopGlobal();
     setDraft(null, true);
     patchState({
-      itemsState: { sid: null, list: EMPTY_ITEMS },
+      itemsState: { bid: null, list: EMPTY_ITEMS },
       retryNotice: null,
       queuedIds: new Set(),
       tasks: [],
@@ -1057,21 +1055,21 @@ export function initAuth(): void {
     });
 }
 
-export function onChangeRunNode(sid: string, node: string): void {
-  const next = { ...state.runNodeBySid };
-  if (node) next[sid] = node;
-  else delete next[sid];
-  patchState({ runNodeBySid: next });
+export function onChangeRunNode(bid: string, node: string): void {
+  const next = { ...state.runNodeByBid };
+  if (node) next[bid] = node;
+  else delete next[bid];
+  patchState({ runNodeByBid: next });
 }
 
 export function onToggleTasksOpen(open: boolean): void {
   patchState({ tasksOpen: open });
   syncTaskPolling();
-  const sid = state.activeId;
-  if (open && sid) {
-    apiFetch<ActiveTask[]>(`/sessions/${sid}/tasks?include_output=true`)
+  const bid = state.activeId;
+  if (open && bid) {
+    apiFetch<ActiveTask[]>(`/branches/${bid}/tasks?include_output=true`)
       .then((list) => {
-        if (state.activeId === sid) {
+        if (state.activeId === bid) {
           patchState({ tasks: list });
           syncTaskPolling();
         }
@@ -1080,17 +1078,35 @@ export function onToggleTasksOpen(open: boolean): void {
   }
 }
 
-export async function createSession(profileId?: string): Promise<"ok" | "no_models" | "error"> {
+export interface CreateBranchOpts {
+  title?: string;
+  model_id?: string;
+  reasoning_effort?: string | null;
+  cache_ttl?: string | null;
+  head_commit_id?: string | null;
+  from_branch_id?: string | null;
+  select?: boolean;
+}
+
+export async function createBranch(
+  opts?: CreateBranchOpts
+): Promise<{ status: "ok"; branch: BranchInfo } | { status: "no_models" | "error" }> {
   setBannerErr("");
   try {
     const body: Record<string, unknown> = {};
-    if (profileId) {
-      body.profile_id = profileId;
-    } else {
+    if (opts?.title) body.title = opts.title;
+    if (opts?.head_commit_id) body.head_commit_id = opts.head_commit_id;
+    if (opts?.from_branch_id) body.from_branch_id = opts.from_branch_id;
+
+    if (opts?.model_id) {
+      body.model_id = opts.model_id;
+      if (opts.reasoning_effort !== undefined) body.reasoning_effort = opts.reasoning_effort;
+      if (opts.cache_ttl !== undefined) body.cache_ttl = opts.cache_ttl;
+    } else if (!opts?.from_branch_id) {
       const available = state.models.filter((x) => !x.archived_at && !x.provider_archived_at);
       if (available.length === 0) {
-        setBannerErr(msg("Add an active model before creating a session."));
-        return "no_models";
+        setBannerErr(msg("Add an active model before creating a branch."));
+        return { status: "no_models" };
       }
       let savedModelId: string | null = null;
       let savedEffort: string | null = null;
@@ -1110,47 +1126,48 @@ export async function createSession(profileId?: string): Promise<"ok" | "no_mode
         body.cache_ttl = savedCacheTtl;
       }
     }
-    const s = await apiFetch<SessionInfo>("/sessions", { method: "POST", body });
+
+    const br = await apiFetch<BranchInfo>("/branches", { method: "POST", body });
     try {
-      localStorage.setItem(scopedStorageKey("mygo_last_model_id"), s.model_id);
-      if (s.reasoning_effort) localStorage.setItem(scopedStorageKey("mygo_last_reasoning_effort"), s.reasoning_effort);
-      if (s.cache_ttl) localStorage.setItem(scopedStorageKey("mygo_last_cache_ttl"), s.cache_ttl);
+      localStorage.setItem(scopedStorageKey("mygo_last_model_id"), br.model_id);
+      if (br.reasoning_effort) localStorage.setItem(scopedStorageKey("mygo_last_reasoning_effort"), br.reasoning_effort);
+      if (br.cache_ttl) localStorage.setItem(scopedStorageKey("mygo_last_cache_ttl"), br.cache_ttl);
     } catch {}
     const added = globalSync
-      ? globalSync.onLocalCreated(s)
-      : (patchState((cur) => ({ sessions: applySessionEvent(cur.sessions, "session.created", s) })), true);
-    if (added) selectSession(s.id);
-    return "ok";
+      ? globalSync.onLocalCreated(br)
+      : (patchState((cur) => ({ branches: applyBranchEvent(cur.branches, "branch.created", br) })), true);
+    if (added && opts?.select !== false) selectBranch(br.id);
+    return { status: "ok", branch: br };
   } catch (e) {
     setBannerErr(errorMessage(e));
-    return "error";
+    return { status: "error" };
   }
 }
 
-export async function deleteSession(sid: string): Promise<void> {
+export async function deleteBranch(bid: string): Promise<void> {
   setBannerErr("");
   try {
-    await apiFetch(`/sessions/${sid}`, { method: "DELETE" });
+    await apiFetch(`/branches/${bid}`, { method: "DELETE" });
     if (globalSync) {
-      globalSync.onEvent("session.deleted", { id: sid });
+      globalSync.onEvent("branch.deleted", { id: bid });
     } else {
-      cleanupComposer(sid);
-      patchState((cur) => ({ sessions: applySessionEvent(cur.sessions, "session.deleted", { id: sid }) }));
-      if (state.activeId === sid) selectSession(null);
+      cleanupComposer(bid);
+      patchState((cur) => ({ branches: applyBranchEvent(cur.branches, "branch.deleted", { id: bid }) }));
+      if (state.activeId === bid) selectBranch(null);
     }
   } catch (e) {
     setBannerErr(errorMessage(e));
   }
 }
 
-export async function patchSession(
-  sid: string,
-  patch: Partial<Pick<SessionInfo, "title" | "model_id" | "reasoning_effort" | "cache_ttl" | "active_head">>
+export async function patchBranch(
+  bid: string,
+  patch: Partial<Pick<BranchInfo, "title" | "model_id" | "reasoning_effort" | "cache_ttl" | "head_commit_id">>
 ): Promise<void> {
   setBannerErr("");
-  const baseVersion = globalSync?.getSessionVersion(sid) ?? 0;
+  const baseVersion = globalSync?.getBranchVersion(bid) ?? 0;
   try {
-    const updated = await apiFetch<SessionInfo>(`/sessions/${sid}`, { method: "PATCH", body: patch });
+    const updated = await apiFetch<BranchInfo>(`/branches/${bid}`, { method: "PATCH", body: patch });
     if (patch.model_id !== undefined || patch.reasoning_effort !== undefined || patch.cache_ttl !== undefined) {
       try {
         localStorage.setItem(scopedStorageKey("mygo_last_model_id"), updated.model_id);
@@ -1167,91 +1184,52 @@ export async function patchSession(
       } catch {}
     }
     if (globalSync) globalSync.onLocalPatch(updated, baseVersion);
-    else patchState((cur) => ({ sessions: applyLocalPatch(cur.sessions, updated) }));
-    if (patch.active_head !== undefined && sid === state.activeId) {
-      sessionSync?.onReset();
+    else patchState((cur) => ({ branches: applyLocalPatch(cur.branches, updated) }));
+    if (patch.head_commit_id !== undefined && bid === state.activeId) {
+      branchSync?.onReset();
     }
-  } catch (e) {
-    setBannerErr(errorMessage(e));
-  }
-}
-
-export async function forkSession(sid: string, opts?: { from_head?: string; from_item?: string }): Promise<void> {
-  setBannerErr("");
-  try {
-    const created = await apiFetch<SessionInfo>(`/sessions/${sid}/fork`, {
-      method: "POST",
-      body: opts ?? {},
-    });
-    const added = globalSync
-      ? globalSync.onLocalCreated(created)
-      : (patchState((cur) => ({ sessions: applySessionEvent(cur.sessions, "session.created", created) })), true);
-    if (added) {
-      selectSession(created.id);
-      showToast(msg("Forked into new session"), "ok");
-    }
-  } catch (e) {
-    setBannerErr(errorMessage(e));
-  }
-}
-
-export function forkActiveFromItem(itemId: string): void {
-  const sid = state.activeId;
-  if (sid) void forkSession(sid, { from_item: itemId });
-}
-
-export async function deleteBranch(sid: string, headId: string): Promise<void> {
-  setBannerErr("");
-  const baseVersion = globalSync?.getSessionVersion(sid) ?? 0;
-  try {
-    const updated = await apiFetch<SessionInfo>(`/sessions/${sid}/branches/${headId}`, {
-      method: "DELETE",
-    });
-    if (globalSync) globalSync.onLocalPatch(updated, baseVersion);
-    else patchState((cur) => ({ sessions: applyLocalPatch(cur.sessions, updated) }));
-    showToast(msg("Branch deleted"));
   } catch (e) {
     setBannerErr(errorMessage(e));
   }
 }
 
 export async function loadMore(): Promise<void> {
-  const sid = state.activeId;
-  if (sid && state.itemsState.sid === sid && state.itemsState.list.length) {
-    await sessionSync?.loadOlder(state.itemsState.list[0].id);
+  const bid = state.activeId;
+  if (bid && state.itemsState.bid === bid && state.itemsState.list.length) {
+    await branchSync?.loadOlder(state.itemsState.list[0].id);
   }
 }
 
 export function withdrawActiveMsg(mid: string): void {
-  const sid = state.activeId;
-  if (!sid) return;
-  void apiFetch(`/sessions/${sid}/messages/${mid}`, { method: "DELETE" })
+  const bid = state.activeId;
+  if (!bid) return;
+  void apiFetch(`/branches/${bid}/messages/${mid}`, { method: "DELETE" })
     .then(() => showToast(msg("Message withdrawn")))
     .catch((e) => setBannerErr(errorMessage(e)));
 }
 
-export function resumeSession(sid: string): void {
-  const targetNode = state.runNodeBySid[sid];
-  void apiFetch(`/sessions/${sid}/run`, {
+export function resumeBranch(bid: string): void {
+  const targetNode = state.runNodeByBid[bid];
+  void apiFetch(`/branches/${bid}/run`, {
     method: "PUT",
     ...(targetNode ? { body: { node: targetNode } } : {}),
   }).catch((e) => setBannerErr(errorMessage(e)));
 }
 
-export function pauseSession(sid: string, mode: "soft" | "hard"): void {
-  void apiFetch(`/sessions/${sid}/run?mode=${mode}`, { method: "DELETE" }).catch((e) =>
+export function pauseBranch(bid: string, mode: "soft" | "hard"): void {
+  void apiFetch(`/branches/${bid}/run?mode=${mode}`, { method: "DELETE" }).catch((e) =>
     setBannerErr(errorMessage(e))
   );
 }
 
-export function killTask(sid: string, tid: string): void {
-  void apiFetch(`/sessions/${sid}/tasks/${tid}`, { method: "DELETE" }).catch((e) =>
+export function killTask(bid: string, tid: string): void {
+  void apiFetch(`/branches/${bid}/tasks/${tid}`, { method: "DELETE" }).catch((e) =>
     setBannerErr(errorMessage(e))
   );
 }
 
-export function onChangeText(sid: string, text: string): void {
-  updateComposer(sid, (c) => ({
+export function onChangeText(bid: string, text: string): void {
+  updateComposer(bid, (c) => ({
     ...c,
     text,
     version: (c.version ?? 0) + 1,
@@ -1261,8 +1239,8 @@ export function onChangeText(sid: string, text: string): void {
   }));
 }
 
-export function onRemoveAttachment(sid: string, aid: string): void {
-  updateComposer(sid, (c) => {
+export function onRemoveAttachment(bid: string, aid: string): void {
+  updateComposer(bid, (c) => {
     const target = c.attachments.find((a) => a.id === aid);
     if (target?.preview) URL.revokeObjectURL(target.preview);
     return {
@@ -1275,18 +1253,18 @@ export function onRemoveAttachment(sid: string, aid: string): void {
   });
 }
 
-export async function onUploadFiles(targetSid: string, files: FileList | null): Promise<void> {
+export async function onUploadFiles(targetBid: string, files: FileList | null): Promise<void> {
   const list = Array.from(files || []).filter((f) => /^(image|audio|video)\//.test(f.type));
   if (!list.length) {
-    updateComposer(targetSid, (c) => ({
+    updateComposer(targetBid, (c) => ({
       ...c,
       error: msg("Only image, audio, or video files are supported."),
     }));
     return;
   }
-  updateComposer(targetSid, (c) => ({ ...c, error: "" }));
+  updateComposer(targetBid, (c) => ({ ...c, error: "" }));
   patchState((cur) => ({
-    uploadingBySid: { ...cur.uploadingBySid, [targetSid]: (cur.uploadingBySid[targetSid] || 0) + 1 },
+    uploadingByBid: { ...cur.uploadingByBid, [targetBid]: (cur.uploadingByBid[targetBid] || 0) + 1 },
   }));
   try {
     for (const file of list) {
@@ -1297,11 +1275,11 @@ export async function onUploadFiles(targetSid: string, files: FileList | null): 
       });
       const kind = file.type.split("/")[0] as MediaKind;
       const preview = kind === "image" ? URL.createObjectURL(file) : null;
-      if (!state.sessions.some((s) => s.id === targetSid)) {
+      if (!state.branches.some((b) => b.id === targetBid)) {
         if (preview) URL.revokeObjectURL(preview);
         return;
       }
-      updateComposer(targetSid, (c) => ({
+      updateComposer(targetBid, (c) => ({
         ...c,
         version: (c.version ?? 0) + 1,
         pending: null,
@@ -1312,41 +1290,41 @@ export async function onUploadFiles(targetSid: string, files: FileList | null): 
       }));
     }
   } catch (e) {
-    updateComposer(targetSid, (c) => ({ ...c, error: errorMessage(e) }));
+    updateComposer(targetBid, (c) => ({ ...c, error: errorMessage(e) }));
   } finally {
     patchState((cur) => {
-      const nextCount = (cur.uploadingBySid[targetSid] || 1) - 1;
+      const nextCount = (cur.uploadingByBid[targetBid] || 1) - 1;
       if (nextCount <= 0) {
-        const copy = { ...cur.uploadingBySid };
-        delete copy[targetSid];
-        return { uploadingBySid: copy };
+        const copy = { ...cur.uploadingByBid };
+        delete copy[targetBid];
+        return { uploadingByBid: copy };
       }
-      return { uploadingBySid: { ...cur.uploadingBySid, [targetSid]: nextCount } };
+      return { uploadingByBid: { ...cur.uploadingByBid, [targetBid]: nextCount } };
     });
   }
 }
 
-export async function onSubmitComposer(targetSid: string, startRun: boolean): Promise<void> {
-  if (state.sendingBySid[targetSid]) return;
-  const cur = state.composers[targetSid] || emptyComposer();
+export async function onSubmitComposer(targetBid: string, startRun: boolean): Promise<void> {
+  if (state.sendingByBid[targetBid]) return;
+  const cur = state.composers[targetBid] || emptyComposer();
   const content = buildContentBlocks(cur);
 
   if (content.length === 0) {
     if (!startRun) return;
-    patchState((s) => ({ sendingBySid: { ...s.sendingBySid, [targetSid]: true } }));
-    updateComposer(targetSid, (c) => ({ ...c, error: "" }));
-    const targetNode = state.runNodeBySid[targetSid];
+    patchState((s) => ({ sendingByBid: { ...s.sendingByBid, [targetBid]: true } }));
+    updateComposer(targetBid, (c) => ({ ...c, error: "" }));
+    const targetNode = state.runNodeByBid[targetBid];
     try {
-      await apiFetch(`/sessions/${targetSid}/run`, {
+      await apiFetch(`/branches/${targetBid}/run`, {
         method: "PUT",
         ...(targetNode ? { body: { node: targetNode } } : {}),
       });
     } catch (e) {
-      if (state.sessions.some((s) => s.id === targetSid)) {
-        updateComposer(targetSid, (c) => ({ ...c, error: errorMessage(e) }));
+      if (state.branches.some((b) => b.id === targetBid)) {
+        updateComposer(targetBid, (c) => ({ ...c, error: errorMessage(e) }));
       }
     } finally {
-      patchState((s) => ({ sendingBySid: { ...s.sendingBySid, [targetSid]: false } }));
+      patchState((s) => ({ sendingByBid: { ...s.sendingByBid, [targetBid]: false } }));
     }
     return;
   }
@@ -1359,12 +1337,12 @@ export async function onSubmitComposer(targetSid: string, startRun: boolean): Pr
     textVersion: cur.textVersion ?? 0,
     attachmentIds: new Set(cur.attachments.map((a) => a.id)),
   };
-  updateComposer(targetSid, (c) => ({ ...c, pending: { key, contentJson }, error: "" }));
-  patchState((s) => ({ sendingBySid: { ...s.sendingBySid, [targetSid]: true } }));
+  updateComposer(targetBid, (c) => ({ ...c, pending: { key, contentJson }, error: "" }));
+  patchState((s) => ({ sendingByBid: { ...s.sendingByBid, [targetBid]: true } }));
 
   try {
     try {
-      await apiFetch(`/sessions/${targetSid}/messages`, {
+      await apiFetch(`/branches/${targetBid}/messages`, {
         method: "POST",
         headers: { "Idempotency-Key": key },
         body: { content },
@@ -1372,8 +1350,8 @@ export async function onSubmitComposer(targetSid: string, startRun: boolean): Pr
     } catch (e) {
       const status = e instanceof ApiError ? e.status : 0;
       const clientRejected = status >= 400 && status < 500;
-      if (!state.sessions.some((s) => s.id === targetSid)) return;
-      updateComposer(targetSid, (c) => ({
+      if (!state.branches.some((b) => b.id === targetBid)) return;
+      updateComposer(targetBid, (c) => ({
         ...c,
         pending: clientRejected && c.pending?.key === key ? null : c.pending,
         error: errorMessage(e),
@@ -1381,29 +1359,29 @@ export async function onSubmitComposer(targetSid: string, startRun: boolean): Pr
       return;
     }
 
-    if (!state.sessions.some((s) => s.id === targetSid)) return;
-    updateComposer(targetSid, (c) => {
+    if (!state.branches.some((b) => b.id === targetBid)) return;
+    updateComposer(targetBid, (c) => {
       const { next, removed } = reconcileSubmittedComposer(c, submitted);
       revokeAttachments(removed);
       return next;
     });
 
     if (startRun) {
-      const targetNode = state.runNodeBySid[targetSid];
+      const targetNode = state.runNodeByBid[targetBid];
       try {
-        await apiFetch(`/sessions/${targetSid}/run`, {
+        await apiFetch(`/branches/${targetBid}/run`, {
           method: "PUT",
           ...(targetNode ? { body: { node: targetNode } } : {}),
         });
       } catch (e) {
-        if (!state.sessions.some((s) => s.id === targetSid)) return;
-        updateComposer(targetSid, (c) => ({
+        if (!state.branches.some((b) => b.id === targetBid)) return;
+        updateComposer(targetBid, (c) => ({
           ...c,
           error: `${msg("Message queued, but failed to start run:")} ${errorMessage(e)}`,
         }));
       }
     }
   } finally {
-    patchState((s) => ({ sendingBySid: { ...s.sendingBySid, [targetSid]: false } }));
+    patchState((s) => ({ sendingByBid: { ...s.sendingByBid, [targetBid]: false } }));
   }
 }

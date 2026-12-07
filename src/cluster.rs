@@ -18,7 +18,7 @@ pub const DEFAULT_P2P_PORT_ATTEMPTS: u16 = 50;
 
 use std::{
     borrow::Borrow,
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     net::SocketAddr,
     ops::Bound::{Excluded, Unbounded},
     sync::{Arc, Mutex, Weak},
@@ -50,11 +50,10 @@ use crate::{
         net::ActiveTicket,
     },
     events::Hub,
-    id::{AttachmentId, SessionId},
+    id::{AttachmentId, BranchId},
     store::Db,
 };
 
-const MAX_STAGED_SESSIONS: usize = 4096;
 const DEFAULT_TICKET_TTL_SECS: i64 = 600;
 const MIN_TICKET_TTL_SECS: i64 = 30;
 const MAX_TICKET_TTL_SECS: i64 = 3600;
@@ -134,7 +133,7 @@ impl<K: Ord + Clone, V> WeakMap<K, V> {
 struct SignalState {
     gov: bool,
     catalog: bool,
-    sessions: HashSet<SessionId>,
+    graph: bool,
     self_meta: bool,
     full_sync: bool,
 }
@@ -143,7 +142,7 @@ struct SignalState {
 pub struct DirtyBatch {
     pub gov: bool,
     pub catalog: bool,
-    pub sessions: Vec<SessionId>,
+    pub graph: bool,
     pub self_meta: bool,
     pub full_sync: bool,
 }
@@ -172,9 +171,8 @@ impl ClusterSignal {
         self.notify.notify_one();
     }
 
-    pub fn notify_changes(&self, catalog: bool, sessions: impl IntoIterator<Item = SessionId>) {
-        let mut sessions = sessions.into_iter().peekable();
-        if !catalog && sessions.peek().is_none() {
+    pub fn notify_changes(&self, catalog: bool, graph: bool) {
+        if !catalog && !graph {
             return;
         }
         {
@@ -182,15 +180,8 @@ impl ClusterSignal {
             if catalog {
                 st.catalog = true;
             }
-            if !st.full_sync {
-                for sid in sessions {
-                    st.sessions.insert(sid);
-                    if st.sessions.len() > MAX_STAGED_SESSIONS {
-                        st.sessions.clear();
-                        st.full_sync = true;
-                        break;
-                    }
-                }
+            if graph {
+                st.graph = true;
             }
         }
         self.notify.notify_one();
@@ -206,7 +197,7 @@ impl ClusterSignal {
         DirtyBatch {
             gov: std::mem::take(&mut st.gov),
             catalog: std::mem::take(&mut st.catalog),
-            sessions: st.sessions.drain().collect(),
+            graph: std::mem::take(&mut st.graph),
             self_meta: std::mem::take(&mut st.self_meta),
             full_sync: std::mem::take(&mut st.full_sync),
         }
@@ -1285,15 +1276,15 @@ impl Cluster {
             .map_err(|e| Error::internal(format!("leave task aborted: {e}")))?
     }
 
-    pub async fn sync_session_on_demand(&self, sid: SessionId) -> Result<()> {
-        self.sync.sync_session_on_demand(sid).await
+    pub async fn sync_graph_on_demand(&self) -> Result<()> {
+        self.sync.sync_graph_on_demand().await
     }
 
     pub async fn ensure_attachment_data(&self, id: AttachmentId) -> Result<()> {
         self.sync.ensure_attachment_data(id).await
     }
 
-    pub async fn ensure_session_attachments(&self, sid: SessionId) -> Result<()> {
-        self.sync.ensure_session_attachments(sid).await
+    pub async fn ensure_branch_attachments(&self, bid: BranchId) -> Result<()> {
+        self.sync.ensure_branch_attachments(bid).await
     }
 }

@@ -11,17 +11,17 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
 
 use crate::{
-    id::SessionId,
-    store::SessionStatus,
+    id::BranchId,
+    store::BranchStatus,
 };
 
 const CLAIM_TTL: Duration = Duration::from_secs(10);
-const MAX_PRESENCE_SESSIONS_PER_NODE: usize = 256;
+const MAX_PRESENCE_BRANCHES_PER_NODE: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionOccupancy {
-    pub session_id: SessionId,
-    pub status: SessionStatus,
+pub struct BranchOccupancy {
+    pub branch_id: BranchId,
+    pub status: BranchStatus,
     #[serde(default)]
     pub reason: String,
     pub active_tasks: usize,
@@ -42,7 +42,7 @@ pub struct PeerNetSummary {
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct PeerWorkload {
-    pub active_sessions: usize,
+    pub active_branches: usize,
     pub active_tasks: usize,
 }
 
@@ -51,7 +51,7 @@ pub struct NodePresence {
     pub instance_id: u64,
     pub seq: u64,
     #[serde(default)]
-    pub sessions: Vec<SessionOccupancy>,
+    pub branches: Vec<BranchOccupancy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<PeerNetSummary>,
 }
@@ -79,12 +79,12 @@ struct PresenceInner {
     local_node_name: String,
     instance_id: u64,
     local_seq: u64,
-    local: HashMap<SessionId, SessionOccupancy>,
+    local: HashMap<BranchId, BranchOccupancy>,
     local_net: Option<PeerNetSummary>,
     remote: HashMap<String, NodePresence>,
-    local_claims: HashMap<SessionId, LocalClaim>,
-    remote_claims: HashMap<SessionId, RemoteClaim>,
-    session_watchers: HashMap<SessionId, watch::Sender<Option<String>>>,
+    local_claims: HashMap<BranchId, LocalClaim>,
+    remote_claims: HashMap<BranchId, RemoteClaim>,
+    branch_watchers: HashMap<BranchId, watch::Sender<Option<String>>>,
 }
 
 pub struct PresenceState {
@@ -119,7 +119,7 @@ impl PresenceState {
                 remote: HashMap::new(),
                 local_claims: HashMap::new(),
                 remote_claims: HashMap::new(),
-                session_watchers: HashMap::new(),
+                branch_watchers: HashMap::new(),
             }),
             local_changed: Notify::new(),
         })
@@ -177,30 +177,30 @@ impl PresenceState {
 
     fn remote_owner_locked(
         inner: &PresenceInner,
-        sid: SessionId,
-    ) -> Option<(&String, &SessionOccupancy)> {
+        bid: BranchId,
+    ) -> Option<(&String, &BranchOccupancy)> {
         inner
             .remote
             .iter()
             .filter_map(|(id, p)| {
                 let i = p
-                    .sessions
-                    .binary_search_by_key(&sid, |s| s.session_id)
+                    .branches
+                    .binary_search_by_key(&bid, |b| b.branch_id)
                     .ok()?;
-                Some((id, &p.sessions[i]))
+                Some((id, &p.branches[i]))
             })
             .min_by_key(|(id, _)| *id)
     }
 
-    fn notify_watcher_locked(inner: &mut PresenceInner, sid: SessionId) {
-        let Some(tx) = inner.session_watchers.get(&sid) else {
+    fn notify_watcher_locked(inner: &mut PresenceInner, bid: BranchId) {
+        let Some(tx) = inner.branch_watchers.get(&bid) else {
             return;
         };
         if tx.receiver_count() == 0 {
-            inner.session_watchers.remove(&sid);
+            inner.branch_watchers.remove(&bid);
             return;
         }
-        let next = Self::remote_owner_locked(inner, sid).map(|(id, _)| id.clone());
+        let next = Self::remote_owner_locked(inner, bid).map(|(id, _)| id.clone());
         tx.send_if_modified(|cur| {
             if *cur == next {
                 return false;
@@ -218,17 +218,17 @@ impl PresenceState {
         inner.remote_claims.retain(|_, c| now < c.expires_at);
     }
 
-    pub fn set_local(&self, sid: SessionId, next: Option<SessionOccupancy>) -> bool {
+    pub fn set_local(&self, bid: BranchId, next: Option<BranchOccupancy>) -> bool {
         let changed = {
             let mut inner = self.inner.lock().unwrap();
-            let unchanged = inner.local.get(&sid) == next.as_ref();
+            let unchanged = inner.local.get(&bid) == next.as_ref();
             if !unchanged {
                 match next {
                     Some(occ) => {
-                        inner.local.insert(sid, occ);
+                        inner.local.insert(bid, occ);
                     }
                     None => {
-                        inner.local.remove(&sid);
+                        inner.local.remove(&bid);
                     }
                 }
                 inner.local_seq = inner.local_seq.saturating_add(1);
@@ -244,18 +244,18 @@ impl PresenceState {
         changed
     }
 
-    pub fn local_owner(&self, sid: SessionId) -> Option<SessionOccupancy> {
-        self.inner.lock().unwrap().local.get(&sid).cloned()
+    pub fn local_owner(&self, bid: BranchId) -> Option<BranchOccupancy> {
+        self.inner.lock().unwrap().local.get(&bid).cloned()
     }
 
-    pub fn remote_owner(&self, sid: SessionId) -> Option<(String, SessionOccupancy)> {
+    pub fn remote_owner(&self, bid: BranchId) -> Option<(String, BranchOccupancy)> {
         let inner = self.inner.lock().unwrap();
-        Self::remote_owner_locked(&inner, sid).map(|(id, occ)| (id.clone(), occ.clone()))
+        Self::remote_owner_locked(&inner, bid).map(|(id, occ)| (id.clone(), occ.clone()))
     }
 
     pub fn active_claim_holder_excluding(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         exclude_node_id: &str,
     ) -> Option<(String, bool)> {
         let now = Instant::now();
@@ -263,11 +263,11 @@ impl PresenceState {
         Self::prune_expired_claims_locked(&mut inner, now);
         let local_id = inner.local_node_id.clone();
         if local_id != exclude_node_id
-            && let Some(c) = inner.local_claims.get(&sid)
+            && let Some(c) = inner.local_claims.get(&bid)
         {
             return Some((local_id, !c.committing));
         }
-        if let Some(rc) = inner.remote_claims.get(&sid)
+        if let Some(rc) = inner.remote_claims.get(&bid)
             && rc.node_id != exclude_node_id
         {
             return Some((rc.node_id.clone(), true));
@@ -308,25 +308,25 @@ impl PresenceState {
             return PeerWorkload::default();
         };
         PeerWorkload {
-            active_sessions: p.sessions.len(),
-            active_tasks: p.sessions.iter().map(|s| s.active_tasks).sum(),
+            active_branches: p.branches.len(),
+            active_tasks: p.branches.iter().map(|b| b.active_tasks).sum(),
         }
     }
 
     pub fn local_snapshot(&self) -> NodePresence {
         let inner = self.inner.lock().unwrap();
-        let mut sessions: Vec<SessionOccupancy> = inner.local.values().cloned().collect();
-        sessions.sort_by_key(|o| o.session_id);
-        sessions.truncate(MAX_PRESENCE_SESSIONS_PER_NODE);
+        let mut branches: Vec<BranchOccupancy> = inner.local.values().cloned().collect();
+        branches.sort_by_key(|o| o.branch_id);
+        branches.truncate(MAX_PRESENCE_BRANCHES_PER_NODE);
         NodePresence {
             instance_id: inner.instance_id,
             seq: inner.local_seq,
-            sessions,
+            branches,
             net: inner.local_net.clone(),
         }
     }
 
-    pub fn apply_remote_presence(&self, from_peer: &str, mut incoming: NodePresence) -> Vec<SessionId> {
+    pub fn apply_remote_presence(&self, from_peer: &str, mut incoming: NodePresence) -> Vec<BranchId> {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
         Self::prune_expired_claims_locked(&mut inner, now);
@@ -340,9 +340,9 @@ impl PresenceState {
         {
             return Vec::new();
         }
-        incoming.sessions.sort_by_key(|o| o.session_id);
-        incoming.sessions.dedup_by_key(|o| o.session_id);
-        incoming.sessions.truncate(MAX_PRESENCE_SESSIONS_PER_NODE);
+        incoming.branches.sort_by_key(|o| o.branch_id);
+        incoming.branches.dedup_by_key(|o| o.branch_id);
+        incoming.branches.truncate(MAX_PRESENCE_BRANCHES_PER_NODE);
         if let Some(net) = incoming.net.as_mut() {
             let normalize_nat = |value: &mut String| {
                 if !matches!(value.as_str(), "cone" | "symmetric" | "unknown") {
@@ -366,90 +366,90 @@ impl PresenceState {
         let old = inner
             .remote
             .get(from_peer)
-            .map_or(&[][..], |p| p.sessions.as_slice());
+            .map_or(&[][..], |p| p.branches.as_slice());
         let mut prev = old.iter().peekable();
-        let mut next = incoming.sessions.iter().peekable();
+        let mut next = incoming.branches.iter().peekable();
         let mut changed = Vec::new();
         while let (Some(a), Some(b)) = (prev.peek(), next.peek()) {
-            match a.session_id.cmp(&b.session_id) {
+            match a.branch_id.cmp(&b.branch_id) {
                 std::cmp::Ordering::Less => {
-                    changed.push(a.session_id);
+                    changed.push(a.branch_id);
                     prev.next();
                 }
                 std::cmp::Ordering::Greater => {
-                    changed.push(b.session_id);
+                    changed.push(b.branch_id);
                     next.next();
                 }
                 std::cmp::Ordering::Equal => {
                     if a != b {
-                        changed.push(a.session_id);
+                        changed.push(a.branch_id);
                     }
                     prev.next();
                     next.next();
                 }
             }
         }
-        changed.extend(prev.chain(next).map(|s| s.session_id));
+        changed.extend(prev.chain(next).map(|b| b.branch_id));
         inner.remote.insert(from_peer.to_owned(), incoming);
-        for &sid in &changed {
-            Self::notify_watcher_locked(&mut inner, sid);
+        for &bid in &changed {
+            Self::notify_watcher_locked(&mut inner, bid);
         }
         changed
     }
 
-    pub fn clear_peer(&self, peer_id: &str) -> Vec<SessionId> {
+    pub fn clear_peer(&self, peer_id: &str) -> Vec<BranchId> {
         let mut inner = self.inner.lock().unwrap();
         inner.remote_claims.retain(|_, rc| rc.node_id != peer_id);
         let Some(removed) = inner.remote.remove(peer_id) else {
             return Vec::new();
         };
-        let changed: Vec<SessionId> = removed.sessions.into_iter().map(|o| o.session_id).collect();
-        for &sid in &changed {
-            Self::notify_watcher_locked(&mut inner, sid);
+        let changed: Vec<BranchId> = removed.branches.into_iter().map(|o| o.branch_id).collect();
+        for &bid in &changed {
+            Self::notify_watcher_locked(&mut inner, bid);
         }
         changed
     }
 
-    pub fn clear_all_remote(&self) -> Vec<SessionId> {
+    pub fn clear_all_remote(&self) -> Vec<BranchId> {
         let mut inner = self.inner.lock().unwrap();
         inner.remote_claims.clear();
         let mut affected = HashSet::new();
         for np in inner.remote.drain().map(|(_, v)| v) {
-            for occ in np.sessions {
-                affected.insert(occ.session_id);
+            for occ in np.branches {
+                affected.insert(occ.branch_id);
             }
         }
-        let changed: Vec<SessionId> = affected.into_iter().collect();
-        for &sid in &changed {
-            Self::notify_watcher_locked(&mut inner, sid);
+        let changed: Vec<BranchId> = affected.into_iter().collect();
+        for &bid in &changed {
+            Self::notify_watcher_locked(&mut inner, bid);
         }
         changed
     }
 
-    pub fn try_acquire_local_claim(&self, sid: SessionId) -> std::result::Result<String, (String, bool)> {
+    pub fn try_acquire_local_claim(&self, bid: BranchId) -> std::result::Result<String, (String, bool)> {
         let mut bytes = [0u8; 16];
         getrandom::fill(&mut bytes).map_err(|_| ("entropy unavailable".to_owned(), false))?;
         let claim_id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
         Self::prune_expired_claims_locked(&mut inner, now);
-        if inner.local.contains_key(&sid) {
-            return Err(("session is already occupied on this node".to_owned(), false));
+        if inner.local.contains_key(&bid) {
+            return Err(("branch is already occupied on this node".to_owned(), false));
         }
-        if inner.local_claims.contains_key(&sid) {
+        if inner.local_claims.contains_key(&bid) {
             return Err((
-                "session run is already starting on this node".to_owned(),
+                "branch run is already starting on this node".to_owned(),
                 true,
             ));
         }
-        if let Some(rc) = inner.remote_claims.get(&sid) {
+        if let Some(rc) = inner.remote_claims.get(&bid) {
             return Err((
-                format!("session is currently occupied on node {}", rc.node_id),
+                format!("branch is currently occupied on node {}", rc.node_id),
                 true,
             ));
         }
         inner.local_claims.insert(
-            sid,
+            bid,
             LocalClaim {
                 claim_id: claim_id.clone(),
                 committing: false,
@@ -461,66 +461,66 @@ impl PresenceState {
 
     pub fn promote_local_claim_to_committing(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         claim_id: &str,
     ) -> std::result::Result<(), (String, bool)> {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
         Self::prune_expired_claims_locked(&mut inner, now);
-        if let Some(rc) = inner.remote_claims.get(&sid) {
+        if let Some(rc) = inner.remote_claims.get(&bid) {
             return Err((
-                format!("session is currently occupied on node {}", rc.node_id),
+                format!("branch is currently occupied on node {}", rc.node_id),
                 true,
             ));
         }
-        let Some(local) = inner.local_claims.get_mut(&sid) else {
-            return Err(("session run claim expired; retry".to_owned(), true));
+        let Some(local) = inner.local_claims.get_mut(&bid) else {
+            return Err(("branch run claim expired; retry".to_owned(), true));
         };
         if local.claim_id != claim_id {
-            return Err(("session run claim superseded; retry".to_owned(), true));
+            return Err(("branch run claim superseded; retry".to_owned(), true));
         }
         local.committing = true;
         local.expires_at = now + CLAIM_TTL;
         Ok(())
     }
 
-    pub fn release_local_claim(&self, sid: SessionId, claim_id: &str) {
+    pub fn release_local_claim(&self, bid: BranchId, claim_id: &str) {
         let mut inner = self.inner.lock().unwrap();
         if inner
             .local_claims
-            .get(&sid)
+            .get(&bid)
             .is_some_and(|c| c.claim_id == claim_id)
         {
-            inner.local_claims.remove(&sid);
+            inner.local_claims.remove(&bid);
         }
     }
 
     pub fn check_or_register_remote_claim(
         &self,
-        sid: SessionId,
+        bid: BranchId,
         claim: &RunClaim,
     ) -> std::result::Result<(), (String, bool)> {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
         Self::prune_expired_claims_locked(&mut inner, now);
         let local_id = inner.local_node_id.clone();
-        if inner.local.contains_key(&sid) {
+        if inner.local.contains_key(&bid) {
             return Err((local_id, false));
         }
-        if let Some(lc) = inner.local_claims.get(&sid) {
+        if let Some(lc) = inner.local_claims.get(&bid) {
             if lc.committing || claim.node_id >= local_id {
                 return Err((local_id, !lc.committing));
             }
             // Local probing claim yields to smaller node_id on simultaneous probe tie-break.
-            inner.local_claims.remove(&sid);
+            inner.local_claims.remove(&bid);
         }
-        if let Some(rc) = inner.remote_claims.get(&sid)
+        if let Some(rc) = inner.remote_claims.get(&bid)
             && (rc.node_id != claim.node_id || rc.claim_id != claim.claim_id)
         {
             return Err((rc.node_id.clone(), true));
         }
         inner.remote_claims.insert(
-            sid,
+            bid,
             RemoteClaim {
                 claim_id: claim.claim_id.clone(),
                 node_id: claim.node_id.clone(),
@@ -530,42 +530,42 @@ impl PresenceState {
         Ok(())
     }
 
-    pub fn release_remote_claim(&self, sid: SessionId, holder_node_id: &str, claim_id: &str) {
+    pub fn release_remote_claim(&self, bid: BranchId, holder_node_id: &str, claim_id: &str) {
         let mut inner = self.inner.lock().unwrap();
         if inner
             .remote_claims
-            .get(&sid)
+            .get(&bid)
             .is_some_and(|rc| rc.node_id == holder_node_id && rc.claim_id == claim_id)
         {
-            inner.remote_claims.remove(&sid);
+            inner.remote_claims.remove(&bid);
         }
     }
 
-    pub fn watch_remote_runner(&self, sid: SessionId) -> watch::Receiver<Option<String>> {
+    pub fn watch_remote_runner(&self, bid: BranchId) -> watch::Receiver<Option<String>> {
         let mut inner = self.inner.lock().unwrap();
         inner
-            .session_watchers
+            .branch_watchers
             .retain(|_, tx| tx.receiver_count() > 0);
-        if let Some(tx) = inner.session_watchers.get(&sid) {
+        if let Some(tx) = inner.branch_watchers.get(&bid) {
             let mut rx = tx.subscribe();
             rx.borrow_and_update();
             return rx;
         }
-        let initial = Self::remote_owner_locked(&inner, sid).map(|(id, _)| id.clone());
+        let initial = Self::remote_owner_locked(&inner, bid).map(|(id, _)| id.clone());
         let (tx, mut rx) = watch::channel(initial);
         rx.borrow_and_update();
-        inner.session_watchers.insert(sid, tx);
+        inner.branch_watchers.insert(bid, tx);
         rx
     }
 
-    pub(super) fn prune_session_watcher(&self, sid: SessionId) {
+    pub(super) fn prune_branch_watcher(&self, bid: BranchId) {
         let mut inner = self.inner.lock().unwrap();
         if inner
-            .session_watchers
-            .get(&sid)
+            .branch_watchers
+            .get(&bid)
             .is_some_and(|tx| tx.receiver_count() == 0)
         {
-            inner.session_watchers.remove(&sid);
+            inner.branch_watchers.remove(&bid);
         }
     }
 }

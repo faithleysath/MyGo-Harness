@@ -25,7 +25,7 @@ use crate::{Json,
         },
         sync::SyncSummary,
     },
-    id::SessionId,
+    id::BranchId,
 };
 
 pub fn routes() -> Router<App> {
@@ -706,15 +706,15 @@ async fn root_override_node(
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct SyncBody {
-    session_id: Option<SessionId>,
+    branch_id: Option<BranchId>,
 }
 
 async fn sync_now(
     State(app): State<App>,
     body: Option<Json<SyncBody>>,
 ) -> Result<Json<SyncSummary>> {
-    let sid = body.and_then(|b| b.0.session_id);
-    let summary = app.cluster.sync.sync_now(sid).await?;
+    let bid = body.and_then(|b| b.0.branch_id);
+    let summary = app.cluster.sync.sync_now(bid).await?;
     Ok(Json(summary))
 }
 

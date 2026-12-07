@@ -9,40 +9,39 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::{Json, 
-    App, Error, Result,
+use crate::{
+    App, Error, Json, Query, Result,
     cluster::{
         exec::WriterTarget,
         ledger::{
-            ActiveContextChange, index_content_block_attachments_value, next_catalog_rev,
-            next_origin_seq, on_item_inserted, rebuild_session_leaves, session_mut_scope,
-            session_scope, touch_hot_session, touch_session_body,
+            ActiveContextChange, GRAPH_MUT_SCOPE, GRAPH_SCOPE, advance_branch_head,
+            index_content_block_attachments_value, next_origin_seq, on_item_inserted,
         },
     },
-    id::{ContextNodeId, ItemId, SessionId},
-    store::{self, DbTx, SessionStatus, session},
+    id::{BranchId, CommitId, ItemId},
+    store::{self, BranchStatus, DbTx, branch},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActiveEntry {
     MessageItem {
-        node_id: ContextNodeId,
+        commit_id: CommitId,
         item_id: ItemId,
     },
     ContentBlock {
-        node_id: ContextNodeId,
+        commit_id: CommitId,
     },
     Checkpoint {
-        node_id: ContextNodeId,
+        commit_id: CommitId,
     },
 }
 
 impl ActiveEntry {
-    pub fn node_id(&self) -> ContextNodeId {
+    pub fn commit_id(&self) -> CommitId {
         match *self {
-            Self::MessageItem { node_id, .. }
-            | Self::ContentBlock { node_id }
-            | Self::Checkpoint { node_id } => node_id,
+            Self::MessageItem { commit_id, .. }
+            | Self::ContentBlock { commit_id }
+            | Self::Checkpoint { commit_id } => commit_id,
         }
     }
 
@@ -65,62 +64,63 @@ impl ActiveEntry {
 #[derive(Clone, Debug)]
 pub struct BranchProjection {
     pub entries: Vec<ActiveEntry>,
-    pub system_blocks: Vec<ContextNodeId>,
-    pub custom_nodes: Vec<ContextNodeId>,
+    pub system_blocks: Vec<CommitId>,
+    pub event_sources: Vec<(CommitId, String)>,
+    pub custom_commits: Vec<CommitId>,
     #[allow(dead_code)]
-    pub active_checkpoint: Option<ContextNodeId>,
-    pub covered_nodes: HashSet<ContextNodeId>,
+    pub active_checkpoint: Option<CommitId>,
+    pub reverted_commits: HashSet<CommitId>,
+    pub covered_commits: HashSet<CommitId>,
+    pub ancestor_commits: HashSet<CommitId>,
 }
 
 #[derive(Clone)]
-pub(crate) struct RawGraphNode {
+pub(crate) struct RawCommit {
     pub(crate) depth: i64,
     pub(crate) kind: String,
     pub(crate) item_id: Option<ItemId>,
-    pub(crate) turn_group_id: Option<String>,
+    pub(crate) turn_id: Option<String>,
     pub(crate) payload: String,
     pub(crate) send_to_llm: bool,
 }
 
 pub(crate) struct LoadedGraph {
-    pub(crate) nodes: HashMap<ContextNodeId, RawGraphNode>,
-    pub(crate) edges: HashMap<ContextNodeId, Vec<(i64, ContextNodeId)>>,
-    pub(crate) pruned: HashSet<ContextNodeId>,
+    pub(crate) commits: HashMap<CommitId, RawCommit>,
+    pub(crate) edges: HashMap<CommitId, Vec<(i64, CommitId)>>,
 }
 
 impl LoadedGraph {
-    pub(crate) fn load(conn: &Connection, sid: SessionId) -> Result<Self> {
-        let mut nodes = HashMap::new();
+    pub(crate) fn load(conn: &Connection) -> Result<Self> {
+        let mut commits = HashMap::new();
         {
             let mut stmt = conn.prepare_cached(
-                "SELECT id, depth, kind, item_id, turn_group_id, payload, send_to_llm
-                 FROM context_nodes WHERE session_id=?1",
+                "SELECT id, depth, kind, item_id, turn_id, payload, send_to_llm FROM commits",
             )?;
-            let mut rows = stmt.query([sid])?;
+            let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {
-                let id: ContextNodeId = r.get(0)?;
-                nodes.insert(
+                let id: CommitId = r.get(0)?;
+                commits.insert(
                     id,
-                    RawGraphNode {
+                    RawCommit {
                         depth: r.get(1)?,
                         kind: r.get(2)?,
                         item_id: r.get(3)?,
-                        turn_group_id: r.get(4)?,
+                        turn_id: r.get(4)?,
                         payload: r.get(5)?,
                         send_to_llm: r.get::<_, i64>(6)? != 0,
                     },
                 );
             }
         }
-        let mut edges: HashMap<ContextNodeId, Vec<(i64, ContextNodeId)>> = HashMap::new();
+        let mut edges: HashMap<CommitId, Vec<(i64, CommitId)>> = HashMap::new();
         {
             let mut stmt = conn.prepare_cached(
                 "SELECT child_id, ord, parent_id
-                 FROM context_edges
-                 WHERE session_id=?1 AND deleted=0
+                 FROM commit_edges
+                 WHERE deleted=0
                  ORDER BY child_id, ord ASC, parent_id ASC",
             )?;
-            let mut rows = stmt.query([sid])?;
+            let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {
                 edges
                     .entry(r.get(0)?)
@@ -128,24 +128,10 @@ impl LoadedGraph {
                     .push((r.get(1)?, r.get(2)?));
             }
         }
-        let mut pruned = HashSet::new();
-        {
-            let mut stmt = conn.prepare_cached(
-                "SELECT context_node_id FROM pruned_context_nodes WHERE session_id=?1",
-            )?;
-            let mut rows = stmt.query([sid])?;
-            while let Some(r) = rows.next()? {
-                pruned.insert(r.get(0)?);
-            }
-        }
-        Ok(Self {
-            nodes,
-            edges,
-            pruned,
-        })
+        Ok(Self { commits, edges })
     }
 
-    fn parents_of(&self, id: ContextNodeId) -> Vec<ContextNodeId> {
+    pub(crate) fn parents_of(&self, id: CommitId) -> Vec<CommitId> {
         self.edges
             .get(&id)
             .map(|list| list.iter().map(|(_, p)| *p).collect())
@@ -153,37 +139,58 @@ impl LoadedGraph {
     }
 }
 
-/// Deterministically projects the multi-parent DAG rooted at `head_id` into:
-/// - `system_blocks`: ordered static system prompt blocks (never masked by checkpoints)
-/// - `entries`: primary-parent-first (ord=0) post-order DFS with common-ancestor deduplication
-///   and active checkpoint masking
-/// - `custom_nodes`: branch-scoped custom entries in causal order (never sent to LLM)
+fn parse_revert_targets(payload: &str) -> Vec<CommitId> {
+    let Ok(val) = serde_json::from_str::<Value>(payload) else {
+        return Vec::new();
+    };
+    val.get("target_commit_ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter_map(|s| s.parse::<CommitId>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_event_source_key(payload: &str) -> Option<String> {
+    let val = serde_json::from_str::<Value>(payload).ok()?;
+    let src = val.get("source").and_then(Value::as_str)?.trim();
+    (!src.is_empty()).then(|| src.to_owned())
+}
+
+/// Deterministically projects the global multi-parent Commit DAG rooted at `head_id`:
+/// - Primary-parent-first (`ord=0`) DFS post-order preserves Prompt Cache prefix & deduplicates shared ancestors.
+/// - Reverse-topo `revert` resolution cancels target commits (supporting revert-of-revert).
+/// - `system_block` and `event_source` commits are collected in topological order from anywhere in the DAG
+///   and are NEVER masked by historical compaction checkpoints (only removable via `revert`).
+/// - Latest unreverted `checkpoint` masks earlier ordinary `message_item` and `content_block` commits.
 ///
-/// Returns `Ok(None)` if any reachable node is missing, pruned, cyclic, or references a missing item.
-pub fn project_branch(
+/// Returns `Ok(None)` if any reachable commit is missing, cyclic, or references a missing item.
+pub fn project_branch(conn: &Connection, head_id: CommitId) -> Result<Option<BranchProjection>> {
+    let graph = LoadedGraph::load(conn)?;
+    project_branch_loaded(conn, &graph, head_id)
+}
+
+pub(crate) fn project_branch_loaded(
     conn: &Connection,
-    sid: SessionId,
-    head_id: ContextNodeId,
+    graph: &LoadedGraph,
+    head_id: CommitId,
 ) -> Result<Option<BranchProjection>> {
-    let graph = LoadedGraph::load(conn, sid)?;
-    if !graph.nodes.contains_key(&head_id) || graph.pruned.contains(&head_id) {
+    if !graph.commits.contains_key(&head_id) {
         return Ok(None);
     }
 
-    // Pass 1: validate reachability, acyclicity, and item presence; collect topological order
-    // (primary-parent-first DFS post-order) so we can identify the latest active checkpoint.
-    let mut state: HashMap<ContextNodeId, u8> = HashMap::new(); // 1 = visiting, 2 = done
-    let mut topo: Vec<ContextNodeId> = Vec::new();
-    let mut item_exists = conn.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM items WHERE id=?1 AND session_id=?2)",
-    )?;
+    let mut state: HashMap<CommitId, u8> = HashMap::new(); // 1 = visiting, 2 = done
+    let mut topo: Vec<CommitId> = Vec::new();
+    let mut item_exists = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM items WHERE id=?1)")?;
 
     fn dfs_validate(
-        u: ContextNodeId,
-        sid: SessionId,
+        u: CommitId,
         graph: &LoadedGraph,
-        state: &mut HashMap<ContextNodeId, u8>,
-        topo: &mut Vec<ContextNodeId>,
+        state: &mut HashMap<CommitId, u8>,
+        topo: &mut Vec<CommitId>,
         item_exists: &mut rusqlite::CachedStatement<'_>,
     ) -> Result<bool> {
         match state.get(&u).copied() {
@@ -191,24 +198,21 @@ pub fn project_branch(
             Some(1) => return Ok(false), // cycle
             _ => {}
         }
-        if graph.pruned.contains(&u) {
-            return Ok(false);
-        }
-        let Some(node) = graph.nodes.get(&u) else {
+        let Some(node) = graph.commits.get(&u) else {
             return Ok(false);
         };
         if node.kind == "message_item" {
             let Some(iid) = node.item_id else {
                 return Ok(false);
             };
-            let ok: bool = item_exists.query_row(params![iid, sid], |r| r.get(0))?;
+            let ok: bool = item_exists.query_row([iid], |r| r.get(0))?;
             if !ok {
                 return Ok(false);
             }
         }
         state.insert(u, 1);
         for p in graph.parents_of(u) {
-            if !dfs_validate(p, sid, graph, state, topo, item_exists)? {
+            if !dfs_validate(p, graph, state, topo, item_exists)? {
                 return Ok(false);
             }
         }
@@ -217,30 +221,46 @@ pub fn project_branch(
         Ok(true)
     }
 
-    if !dfs_validate(head_id, sid, &graph, &mut state, &mut topo, &mut item_exists)? {
+    if !dfs_validate(head_id, graph, &mut state, &mut topo, &mut item_exists)? {
         return Ok(None);
     }
     drop(item_exists);
 
-    // Latest checkpoint along the reachable topological order (closest to active_head).
+    let ancestor_commits: HashSet<CommitId> = state.keys().copied().collect();
+
+    // Reverse topological pass: active unreverted `revert` commits cancel their targets.
+    let mut reverted_commits: HashSet<CommitId> = HashSet::new();
+    for &cid in topo.iter().rev() {
+        if reverted_commits.contains(&cid) {
+            continue;
+        }
+        let node = &graph.commits[&cid];
+        if node.kind == "revert" {
+            for tid in parse_revert_targets(&node.payload) {
+                reverted_commits.insert(tid);
+            }
+        }
+    }
+
+    // Latest unreverted checkpoint along the branch.
     let active_checkpoint = topo
         .iter()
         .rev()
         .copied()
-        .find(|id| graph.nodes[id].kind == "checkpoint");
+        .find(|id| !reverted_commits.contains(id) && graph.commits[id].kind == "checkpoint");
 
-    // Determine masked ancestors covered by `active_checkpoint`.
-    // Static `system_block` nodes are never masked by historical compaction checkpoints.
-    let mut covered_nodes = HashSet::new();
-    let mut insert_checkpoint_before: Option<ContextNodeId> = None;
+    // Ancestors masked by `active_checkpoint` (never hides `system_block` or `event_source`).
+    let mut covered_commits = HashSet::new();
+    let mut insert_checkpoint_before: Option<CommitId> = None;
     if let Some(cp_id) = active_checkpoint {
-        let cp_payload: Value = serde_json::from_str(&graph.nodes[&cp_id].payload)
-            .unwrap_or_else(|_| json!({}));
+        let cp_payload: Value =
+            serde_json::from_str(&graph.commits[&cp_id].payload).unwrap_or_else(|_| json!({}));
         let kept_from = cp_payload
-            .get("kept_from_node_id")
+            .get("kept_from_commit_id")
+            .or_else(|| cp_payload.get("kept_from_node_id"))
             .and_then(Value::as_str)
-            .and_then(|s| s.parse::<ContextNodeId>().ok())
-            .filter(|k| state.contains_key(k));
+            .and_then(|s| s.parse::<CommitId>().ok())
+            .filter(|k| ancestor_commits.contains(k));
 
         let mask_anchor = match kept_from {
             Some(k) => {
@@ -249,11 +269,11 @@ pub fn project_branch(
             }
             None => cp_id,
         };
-        let mut queue: VecDeque<ContextNodeId> = graph.parents_of(mask_anchor).into();
+        let mut queue: VecDeque<CommitId> = graph.parents_of(mask_anchor).into();
         while let Some(cur) = queue.pop_front() {
-            if covered_nodes.insert(cur) {
+            if covered_commits.insert(cur) {
                 for p in graph.parents_of(cur) {
-                    if !covered_nodes.contains(&p) {
+                    if !covered_commits.contains(&p) {
                         queue.push_back(p);
                     }
                 }
@@ -261,32 +281,46 @@ pub fn project_branch(
         }
     }
 
-    // Pass 2: build materialized projection in primary-parent-first post-order.
     let mut entries = Vec::with_capacity(topo.len());
     let mut system_blocks = Vec::new();
-    let mut custom_nodes = Vec::new();
+    let mut event_sources = Vec::new();
+    let mut custom_commits = Vec::new();
     let mut checkpoint_emitted = false;
 
-    for nid in topo {
-        let node = &graph.nodes[&nid];
-        if node.kind == "system_block" {
-            if node.send_to_llm {
-                system_blocks.push(nid);
+    for cid in topo {
+        if reverted_commits.contains(&cid) {
+            continue;
+        }
+        let node = &graph.commits[&cid];
+        match node.kind.as_str() {
+            "revert" => continue,
+            "system_block" => {
+                if node.send_to_llm {
+                    system_blocks.push(cid);
+                }
+                continue;
             }
-            continue;
+            "event_source" => {
+                if let Some(src) = parse_event_source_key(&node.payload) {
+                    event_sources.push((cid, src));
+                }
+                continue;
+            }
+            "custom" => {
+                custom_commits.push(cid);
+                continue;
+            }
+            _ => {}
         }
-        if node.kind == "custom" {
-            custom_nodes.push(nid);
-            continue;
-        }
+
         if let Some(cp_id) = active_checkpoint
             && !checkpoint_emitted
-            && insert_checkpoint_before == Some(nid)
+            && insert_checkpoint_before == Some(cid)
         {
-            entries.push(ActiveEntry::Checkpoint { node_id: cp_id });
+            entries.push(ActiveEntry::Checkpoint { commit_id: cp_id });
             checkpoint_emitted = true;
         }
-        if covered_nodes.contains(&nid) {
+        if covered_commits.contains(&cid) {
             continue;
         }
         match node.kind.as_str() {
@@ -295,19 +329,19 @@ pub fn project_branch(
                     && let Some(item_id) = node.item_id
                 {
                     entries.push(ActiveEntry::MessageItem {
-                        node_id: nid,
+                        commit_id: cid,
                         item_id,
                     });
                 }
             }
             "content_block" => {
                 if node.send_to_llm {
-                    entries.push(ActiveEntry::ContentBlock { node_id: nid });
+                    entries.push(ActiveEntry::ContentBlock { commit_id: cid });
                 }
             }
             "checkpoint" => {
-                if active_checkpoint == Some(nid) && !checkpoint_emitted {
-                    entries.push(ActiveEntry::Checkpoint { node_id: nid });
+                if active_checkpoint == Some(cid) && !checkpoint_emitted {
+                    entries.push(ActiveEntry::Checkpoint { commit_id: cid });
                     checkpoint_emitted = true;
                 }
             }
@@ -318,46 +352,58 @@ pub fn project_branch(
     if let Some(cp_id) = active_checkpoint
         && !checkpoint_emitted
     {
-        entries.push(ActiveEntry::Checkpoint { node_id: cp_id });
+        entries.push(ActiveEntry::Checkpoint { commit_id: cp_id });
     }
 
     Ok(Some(BranchProjection {
         entries,
         system_blocks,
-        custom_nodes,
+        event_sources,
+        custom_commits,
         active_checkpoint,
-        covered_nodes,
+        reverted_commits,
+        covered_commits,
+        ancestor_commits,
     }))
 }
 
 pub fn materialize_projection(
     conn: &Connection,
-    sid: SessionId,
-    head_id: ContextNodeId,
+    bid: BranchId,
+    head_id: CommitId,
 ) -> Result<ActiveContextChange> {
-    let old_entries: Vec<(i64, ContextNodeId, Option<ItemId>, String)> = {
+    let old_entries: Vec<(i64, CommitId, Option<ItemId>, String)> = {
         let mut stmt = conn.prepare_cached(
-            "SELECT position, node_id, item_id, kind FROM active_context
-             WHERE session_id=?1 ORDER BY position ASC",
+            "SELECT position, commit_id, item_id, kind FROM branch_context
+             WHERE branch_id=?1 ORDER BY position ASC",
         )?;
-        stmt.query_map([sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        stmt.query_map([bid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    let old_sys: Vec<ContextNodeId> = {
+    let old_sys: Vec<CommitId> = {
         let mut stmt = conn.prepare_cached(
-            "SELECT node_id FROM active_system_blocks WHERE session_id=?1 ORDER BY position ASC",
+            "SELECT commit_id FROM branch_system_blocks WHERE branch_id=?1 ORDER BY position ASC",
         )?;
-        stmt.query_map([sid], |r| r.get(0))?
+        stmt.query_map([bid], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let old_sources: Vec<(CommitId, String)> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT commit_id, source FROM branch_event_sources WHERE branch_id=?1 ORDER BY position ASC",
+        )?;
+        stmt.query_map([bid], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
 
-    let Some(proj) = project_branch(conn, sid, head_id)? else {
+    let Some(proj) = project_branch(conn, head_id)? else {
         let deleted = conn
-            .prepare_cached("DELETE FROM active_context WHERE session_id=?1")?
-            .execute([sid])?;
-        conn.prepare_cached("DELETE FROM active_system_blocks WHERE session_id=?1")?
-            .execute([sid])?;
-        return Ok(if deleted > 0 || !old_sys.is_empty() {
+            .prepare_cached("DELETE FROM branch_context WHERE branch_id=?1")?
+            .execute([bid])?;
+        conn.prepare_cached("DELETE FROM branch_system_blocks WHERE branch_id=?1")?
+            .execute([bid])?;
+        conn.prepare_cached("DELETE FROM branch_event_sources WHERE branch_id=?1")?
+            .execute([bid])?;
+        return Ok(if deleted > 0 || !old_sys.is_empty() || !old_sources.is_empty() {
             ActiveContextChange::Cleared
         } else {
             ActiveContextChange::Incomplete
@@ -365,44 +411,56 @@ pub fn materialize_projection(
     };
 
     let sys_changed = old_sys != proj.system_blocks;
+    let src_changed = old_sources != proj.event_sources;
     let mut common = 0usize;
     for (old, new) in old_entries.iter().zip(proj.entries.iter()) {
-        if old.1 == new.node_id() && old.2 == new.item_id() && old.3 == new.kind_str() {
+        if old.1 == new.commit_id() && old.2 == new.item_id() && old.3 == new.kind_str() {
             common += 1;
         } else {
             break;
         }
     }
 
-    if !sys_changed && common == old_entries.len() && common == proj.entries.len() {
+    if !sys_changed && !src_changed && common == old_entries.len() && common == proj.entries.len() {
         return Ok(ActiveContextChange::Unchanged);
     }
 
     if sys_changed {
-        conn.prepare_cached("DELETE FROM active_system_blocks WHERE session_id=?1")?
-            .execute([sid])?;
+        conn.prepare_cached("DELETE FROM branch_system_blocks WHERE branch_id=?1")?
+            .execute([bid])?;
         let mut ins_sys = conn.prepare_cached(
-            "INSERT INTO active_system_blocks(session_id, position, node_id) VALUES(?1, ?2, ?3)",
+            "INSERT INTO branch_system_blocks(branch_id, position, commit_id) VALUES(?1, ?2, ?3)",
         )?;
-        for (i, nid) in proj.system_blocks.iter().enumerate() {
-            ins_sys.execute(params![sid, (i + 1) as i64, nid])?;
+        for (i, cid) in proj.system_blocks.iter().enumerate() {
+            ins_sys.execute(params![bid, (i + 1) as i64, cid])?;
+        }
+    }
+
+    if src_changed {
+        conn.prepare_cached("DELETE FROM branch_event_sources WHERE branch_id=?1")?
+            .execute([bid])?;
+        let mut ins_src = conn.prepare_cached(
+            "INSERT INTO branch_event_sources(branch_id, position, commit_id, source) VALUES(?1, ?2, ?3, ?4)",
+        )?;
+        for (i, (cid, src)) in proj.event_sources.iter().enumerate() {
+            ins_src.execute(params![bid, (i + 1) as i64, cid, src])?;
         }
     }
 
     let is_pure_append = !sys_changed && common == old_entries.len();
     if !is_pure_append {
-        conn.prepare_cached("DELETE FROM active_context WHERE session_id=?1 AND position>?2")?
-            .execute(params![sid, common as i64])?;
+        conn.prepare_cached("DELETE FROM branch_context WHERE branch_id=?1 AND position>?2")?
+            .execute(params![bid, common as i64])?;
     }
     let mut ins = conn.prepare_cached(
-        "INSERT INTO active_context(session_id, position, node_id, item_id, kind)
+        "INSERT INTO branch_context(branch_id, position, commit_id, item_id, kind)
          VALUES(?1, ?2, ?3, ?4, ?5)",
     )?;
     for (i, entry) in proj.entries.iter().enumerate().skip(common) {
         ins.execute(params![
-            sid,
+            bid,
             (i + 1) as i64,
-            entry.node_id(),
+            entry.commit_id(),
             entry.item_id(),
             entry.kind_str()
         ])?;
@@ -413,30 +471,27 @@ pub fn materialize_projection(
     } else {
         (common > 0).then_some(common as i64)
     };
-    Ok(if is_pure_append {
+    Ok(if is_pure_append && !src_changed {
+        ActiveContextChange::Appended(retained)
+    } else if is_pure_append {
         ActiveContextChange::Appended(retained)
     } else {
         ActiveContextChange::Switched(retained)
     })
 }
 
-/// Returns all reachable non-pruned ancestors of `head_id` in primary-parent-first post-order
-/// (including nodes masked by previous checkpoints), used by compaction/extension inspectors.
-pub fn branch_ancestor_topo(
-    conn: &Connection,
-    sid: SessionId,
-    head_id: ContextNodeId,
-) -> Result<Vec<ContextNodeId>> {
-    let graph = LoadedGraph::load(conn, sid)?;
-    let mut state: HashMap<ContextNodeId, u8> = HashMap::new();
-    let mut topo: Vec<ContextNodeId> = Vec::new();
+/// Returns all reachable ancestors of `head_id` in primary-parent-first post-order.
+pub fn branch_ancestor_topo(conn: &Connection, head_id: CommitId) -> Result<Vec<CommitId>> {
+    let graph = LoadedGraph::load(conn)?;
+    let mut state: HashMap<CommitId, u8> = HashMap::new();
+    let mut topo: Vec<CommitId> = Vec::new();
     fn dfs(
-        u: ContextNodeId,
+        u: CommitId,
         graph: &LoadedGraph,
-        state: &mut HashMap<ContextNodeId, u8>,
-        topo: &mut Vec<ContextNodeId>,
+        state: &mut HashMap<CommitId, u8>,
+        topo: &mut Vec<CommitId>,
     ) {
-        if state.contains_key(&u) || graph.pruned.contains(&u) || !graph.nodes.contains_key(&u) {
+        if state.contains_key(&u) || !graph.commits.contains_key(&u) {
             return;
         }
         state.insert(u, 1);
@@ -450,17 +505,16 @@ pub fn branch_ancestor_topo(
     Ok(topo)
 }
 
-/// Checks whether adding edge `parent_id -> child_id` creates a cycle in the session DAG.
+/// Checks whether adding edge `parent_id -> child_id` creates a cycle in the global Commit DAG.
 pub fn would_create_cycle(
     conn: &Connection,
-    sid: SessionId,
-    child_id: ContextNodeId,
-    parent_id: ContextNodeId,
+    child_id: CommitId,
+    parent_id: CommitId,
 ) -> Result<bool> {
     if child_id == parent_id {
         return Ok(true);
     }
-    let graph = LoadedGraph::load(conn, sid)?;
+    let graph = LoadedGraph::load(conn)?;
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
     queue.push_back(parent_id);
@@ -480,24 +534,71 @@ pub fn would_create_cycle(
     Ok(false)
 }
 
-/// Validates that `node_id` is a complete branch point with no dangling unclosed `function_call`s,
-/// allowing in-place branching/merging from any historical complete step or turn boundary.
-pub fn is_valid_branch_point(
-    conn: &Connection,
-    sid: SessionId,
-    node_id: ContextNodeId,
-) -> Result<bool> {
-    let Some(proj) = project_branch(conn, sid, node_id)? else {
+/// Returns true if `commit_id` is reachable from ANY active (non-deleted) branch or has active children.
+pub fn is_commit_attached(conn: &Connection, commit_id: CommitId) -> Result<bool> {
+    let has_child: bool = conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM commit_edges WHERE parent_id=?1 AND deleted=0)")?
+        .query_row([commit_id], |r| r.get(0))?;
+    if has_child {
+        return Ok(true);
+    }
+    let is_head: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM branches WHERE deleted=0 AND head_commit_id=?1)",
+        )?
+        .query_row([commit_id], |r| r.get(0))?;
+    if is_head {
+        return Ok(true);
+    }
+    let in_ctx: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM branch_context WHERE commit_id=?1)
+                 OR EXISTS(SELECT 1 FROM branch_system_blocks WHERE commit_id=?1)
+                 OR EXISTS(SELECT 1 FROM branch_event_sources WHERE commit_id=?1)",
+        )?
+        .query_row([commit_id], |r| r.get(0))?;
+    if in_ctx {
+        return Ok(true);
+    }
+    // Check reachability from any active branch (covers reverted/covered commits too).
+    let heads: Vec<CommitId> = conn
+        .prepare_cached("SELECT head_commit_id FROM branches WHERE deleted=0 AND head_commit_id IS NOT NULL")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if heads.is_empty() {
+        return Ok(false);
+    }
+    let graph = LoadedGraph::load(conn)?;
+    let mut visited = HashSet::new();
+    let mut queue: VecDeque<CommitId> = heads.into();
+    while let Some(cur) = queue.pop_front() {
+        if cur == commit_id {
+            return Ok(true);
+        }
+        if !visited.insert(cur) {
+            continue;
+        }
+        for p in graph.parents_of(cur) {
+            if !visited.contains(&p) {
+                queue.push_back(p);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Validates that `commit_id` has no dangling unclosed `function_call`s.
+pub fn is_valid_branch_point(conn: &Connection, commit_id: CommitId) -> Result<bool> {
+    let Some(proj) = project_branch(conn, commit_id)? else {
         return Ok(false);
     };
-    let mut stmt = conn.prepare_cached(
-        "SELECT kind, json_extract(payload, '$.call_id') FROM items WHERE id=?1 AND session_id=?2",
-    )?;
+    let mut stmt = conn
+        .prepare_cached("SELECT kind, json_extract(payload, '$.call_id') FROM items WHERE id=?1")?;
     let mut open_calls: HashSet<String> = HashSet::new();
     for entry in proj.entries {
         if let ActiveEntry::MessageItem { item_id, .. } = entry
             && let Some((kind, call_id)) = stmt
-                .query_row(params![item_id, sid], |r| {
+                .query_row([item_id], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
                 })
                 .optional()?
@@ -520,50 +621,46 @@ pub fn is_valid_branch_point(
     Ok(open_calls.is_empty())
 }
 
-/// Computes the deterministic turn_group_id for a newly appended message node.
-/// Starting a new turn (after root, settled node, or non-message node) creates a fresh turn group
-/// anchored at the new node's own ID; intra-turn steps/tools/steers inherit the active turn group.
-pub fn resolve_turn_group_id(
+/// Computes the deterministic `turn_id` for a newly appended `message_item` commit.
+/// Starting a new turn (after root, settled commit, or non-message commit) creates a fresh `turn_id`
+/// anchored at the new commit's ID; intra-turn steps/tools/steers (including Option A mid-run
+/// external events) inherit the active `turn_id`.
+pub fn resolve_turn_id(
     conn: &Connection,
-    sid: SessionId,
-    parent_id: Option<ContextNodeId>,
-    new_node_id: ContextNodeId,
+    parent_id: Option<CommitId>,
+    new_commit_id: CommitId,
 ) -> Result<String> {
     let Some(pid) = parent_id else {
-        return Ok(new_node_id.to_string());
+        return Ok(new_commit_id.to_string());
     };
     let settled: bool = conn
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM turn_settled WHERE context_node_id=?1)")?
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM turn_settled WHERE commit_id=?1)")?
         .query_row([pid], |r| r.get(0))?;
     if settled {
-        return Ok(new_node_id.to_string());
+        return Ok(new_commit_id.to_string());
     }
     let parent_row: Option<(String, Option<String>)> = conn
-        .prepare_cached(
-            "SELECT kind, turn_group_id FROM context_nodes WHERE id=?1 AND session_id=?2",
-        )?
-        .query_row(params![pid, sid], |r| Ok((r.get(0)?, r.get(1)?)))
+        .prepare_cached("SELECT kind, turn_id FROM commits WHERE id=?1")?
+        .query_row([pid], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     match parent_row {
-        Some((kind, Some(tg))) if kind == "message_item" && !tg.is_empty() => Ok(tg),
-        _ => Ok(new_node_id.to_string()),
+        Some((kind, Some(tid))) if kind == "message_item" && !tid.is_empty() => Ok(tid),
+        _ => Ok(new_commit_id.to_string()),
     }
 }
 
-/// Builds the session's effective static system prompt:
-///   host INSTRUCTIONS + materialized active_system_blocks + enabled trusted extensions' static prompts.
-/// Never runs dynamic extension code; extensions may only supply static manifest strings.
-pub fn effective_system_prompt(conn: &Connection, sid: SessionId) -> Result<(String, [u8; 32])> {
+/// Builds the branch's effective static system prompt:
+///   host INSTRUCTIONS + ordered `branch_system_blocks` + enabled trusted extensions' static prompts.
+pub fn effective_system_prompt(conn: &Connection, bid: BranchId) -> Result<(String, [u8; 32])> {
     let mut out = String::from(crate::model::INSTRUCTIONS);
 
-    // 1. Static system_block nodes along active branch
     {
         let mut stmt = conn.prepare_cached(
-            "SELECT n.payload FROM active_system_blocks b
-             JOIN context_nodes n ON n.id=b.node_id AND n.session_id=b.session_id
-             WHERE b.session_id=?1 ORDER BY b.position ASC",
+            "SELECT c.payload FROM branch_system_blocks b
+             JOIN commits c ON c.id=b.commit_id
+             WHERE b.branch_id=?1 ORDER BY b.position ASC",
         )?;
-        let mut rows = stmt.query([sid])?;
+        let mut rows = stmt.query([bid])?;
         while let Some(r) = rows.next()? {
             let payload: Value = r.get(0)?;
             let text = payload
@@ -588,10 +685,9 @@ pub fn effective_system_prompt(conn: &Connection, sid: SessionId) -> Result<(Str
         }
     }
 
-    // 2. Static manifest system prompts of enabled trusted extensions on this session
-    let exts = crate::extensions::registry::resolve_session_extensions(
+    let exts = crate::extensions::registry::resolve_branch_extensions(
         conn,
-        sid,
+        bid,
         &crate::cluster::gov::LocalCapCeiling::default(),
     )?;
     for ext in exts {
@@ -608,20 +704,33 @@ pub fn effective_system_prompt(conn: &Connection, sid: SessionId) -> Result<(Str
     Ok((out, hash))
 }
 
-fn validate_block_payload(
+fn validate_commit_payload(
     conn: &Connection,
-    model_id: crate::id::ModelId,
     kind: &str,
     payload: &Value,
+    model_id: Option<crate::id::ModelId>,
 ) -> Result<()> {
     match kind {
         "content_block" => {
-            let (modalities, _, _, protocol) =
-                crate::catalog::available_capabilities(conn, model_id)?;
-            let content = payload
-                .get("content")
-                .ok_or_else(|| Error::bad("content_block requires payload.content"))?;
-            crate::media::validate_message(conn, content, protocol, &modalities)?;
+            if let Some(content) = payload.get("content") {
+                if let Some(mid) = model_id {
+                    let (modalities, _, _, protocol) =
+                        crate::catalog::available_capabilities(conn, mid)?;
+                    crate::media::validate_message(conn, content, protocol, &modalities)?;
+                } else if !(content.is_string() || content.is_array()) {
+                    return Err(Error::bad("content_block payload.content must be string or array"));
+                }
+            } else if let Some(text) = payload.get("text").and_then(Value::as_str) {
+                if text.trim().is_empty() || text.len() > 256 * 1024 {
+                    return Err(Error::bad(
+                        "content_block text must be nonempty and at most 256 KiB",
+                    ));
+                }
+            } else {
+                return Err(Error::bad(
+                    "content_block requires payload.content or payload.text",
+                ));
+            }
         }
         "system_block" => {
             let text = payload
@@ -632,6 +741,34 @@ fn validate_block_payload(
                 return Err(Error::bad(
                     "system_block text must be nonempty and at most 256 KiB",
                 ));
+            }
+        }
+        "event_source" => {
+            let src = payload
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if src.is_empty() || src.len() > 128 {
+                return Err(Error::bad(
+                    "event_source requires nonempty payload.source (<= 128 chars)",
+                ));
+            }
+        }
+        "revert" => {
+            let arr = payload
+                .get("target_commit_ids")
+                .and_then(Value::as_array)
+                .ok_or_else(|| Error::bad("revert requires payload.target_commit_ids array"))?;
+            if arr.is_empty() || arr.len() > 256 {
+                return Err(Error::bad("revert target_commit_ids must have 1..=256 entries"));
+            }
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| Error::bad("revert target_commit_ids must be cmt_ strings"))?;
+                s.parse::<CommitId>()
+                    .map_err(|e| Error::bad(format!("invalid target commit id: {e}")))?;
             }
         }
         "checkpoint" => {
@@ -648,62 +785,102 @@ fn validate_block_payload(
     Ok(())
 }
 
+fn normalize_content_block_payload(payload: &Value) -> Value {
+    let mut obj = payload.as_object().cloned().unwrap_or_default();
+    if !obj.contains_key("content")
+        && let Some(text) = obj.get("text").and_then(Value::as_str)
+    {
+        obj.insert(
+            "content".into(),
+            json!([{ "type": "text", "text": text }]),
+        );
+    }
+    Value::Object(obj)
+}
+
 fn insert_parent_edges(
     tx: &mut DbTx<'_>,
-    sid: SessionId,
-    child_id: ContextNodeId,
-    parents: &[ContextNodeId],
+    child_id: CommitId,
+    parents: &[CommitId],
     ts: &str,
 ) -> Result<()> {
-    let mut_scope = session_mut_scope(sid);
     for (ord, pid) in parents.iter().enumerate() {
-        let eseq = next_origin_seq(tx, &mut_scope, tx.node_id)?;
+        let eseq = next_origin_seq(tx, GRAPH_MUT_SCOPE, tx.node_id)?;
         tx.prepare_cached(
-            "INSERT INTO context_edges(session_id, child_id, parent_id, ord, deleted, hlc_ts, origin_node_id, origin_seq)
-             VALUES(?1, ?2, ?3, ?4, 0, ?5, ?6, ?7)",
+            "INSERT INTO commit_edges(child_id, parent_id, ord, deleted, hlc_ts, origin_node_id, origin_seq)
+             VALUES(?1, ?2, ?3, 0, ?4, ?5, ?6)",
         )?
-        .execute(params![sid, child_id, pid, ord as i64, ts, tx.node_id, eseq])?;
+        .execute(params![child_id, pid, ord as i64, ts, tx.node_id, eseq])?;
     }
     Ok(())
 }
 
-fn set_session_active_head_row(
+pub fn upsert_commit_layout(
     tx: &mut DbTx<'_>,
-    sid: SessionId,
-    nid: ContextNodeId,
-    ts: &str,
-    now: i64,
+    commit_id: &str,
+    x: f64,
+    y: f64,
+    collapsed: Option<bool>,
+    color: Option<&str>,
 ) -> Result<()> {
-    let rev = next_catalog_rev(tx)?;
+    let ts = tx.tick_hlc()?;
+    let lseq = next_origin_seq(tx, GRAPH_MUT_SCOPE, tx.node_id)?;
+    let (cur_col, cur_color): (bool, String) = tx
+        .prepare_cached("SELECT collapsed, color FROM commit_layout WHERE commit_id=?1")?
+        .query_row([commit_id], |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?)))
+        .optional()?
+        .unwrap_or((false, String::new()));
+    let next_col = collapsed.unwrap_or(cur_col);
+    let next_color = color.unwrap_or(&cur_color);
     tx.prepare_cached(
-        "UPDATE sessions SET active_head=?2, active_head_ts=?3, updated_at=max(updated_at,?4), sync_rev=?5
-         WHERE id=?1 AND deleted=0",
+        "INSERT INTO commit_layout(commit_id, x, y, collapsed, color, hlc_ts, origin_node_id, origin_seq)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(commit_id) DO UPDATE SET
+            x=excluded.x, y=excluded.y, collapsed=excluded.collapsed, color=excluded.color,
+            hlc_ts=excluded.hlc_ts, origin_node_id=excluded.origin_node_id, origin_seq=excluded.origin_seq",
     )?
-    .execute(params![sid, nid, ts, now, rev])?;
+    .execute(params![
+        commit_id,
+        x,
+        y,
+        i64::from(next_col),
+        next_color,
+        ts,
+        tx.node_id,
+        lseq
+    ])?;
+    tx.stage_graph();
     Ok(())
 }
 
-/// Inserts a non-message graph node (`system_block`, `content_block`, `checkpoint`, `custom`)
-/// with optional ordered parent edges and optional initial layout.
+/// Inserts a non-message commit (`system_block`, `content_block`, `event_source`, `revert`, `checkpoint`, `custom`)
+/// into the global Commit DAG, optionally advancing `advance_branch_id`'s head.
 #[allow(clippy::too_many_arguments)]
-pub fn insert_graph_node(
+pub fn insert_commit(
     tx: &mut DbTx<'_>,
-    sid: SessionId,
     kind: &str,
-    parent_ids: &[ContextNodeId],
-    payload: &Value,
+    parent_ids: &[CommitId],
+    raw_payload: &Value,
     send_to_llm: bool,
-    set_active_head: bool,
+    advance_branch_id: Option<BranchId>,
     layout: Option<(f64, f64)>,
-) -> Result<ContextNodeId> {
+) -> Result<CommitId> {
     if !matches!(
         kind,
-        "system_block" | "content_block" | "checkpoint" | "custom"
+        "system_block" | "content_block" | "event_source" | "revert" | "checkpoint" | "custom"
     ) {
-        return Err(Error::bad(format!("invalid graph node kind {kind}")));
+        return Err(Error::bad(format!("invalid commit kind {kind}")));
     }
-    let cur_sess = session(tx, sid)?;
-    validate_block_payload(tx, cur_sess.model_id, kind, payload)?;
+    let payload = if kind == "content_block" {
+        normalize_content_block_payload(raw_payload)
+    } else {
+        raw_payload.clone()
+    };
+    let model_id = match advance_branch_id {
+        Some(bid) => Some(branch(tx, bid)?.model_id),
+        None => None,
+    };
+    validate_commit_payload(tx, kind, &payload, model_id)?;
 
     let mut dedup_parents = Vec::with_capacity(parent_ids.len());
     let mut seen = HashSet::new();
@@ -713,31 +890,32 @@ pub fn insert_graph_node(
             continue;
         }
         let d: Option<i64> = tx
-            .prepare_cached("SELECT depth FROM context_nodes WHERE id=?1 AND session_id=?2")?
-            .query_row(params![pid, sid], |r| r.get(0))
+            .prepare_cached("SELECT depth FROM commits WHERE id=?1")?
+            .query_row([pid], |r| r.get(0))
             .optional()?;
         let Some(d) = d else {
-            return Err(Error::bad(format!("parent node {pid} not found in session")));
+            return Err(Error::bad(format!("parent commit {pid} not found")));
         };
         max_depth = max_depth.max(d);
         dedup_parents.push(pid);
     }
 
-    let scope = session_scope(sid);
-    let mut_scope = session_mut_scope(sid);
-    let nid = ContextNodeId::new()?;
+    let cid = CommitId::new()?;
     let depth = max_depth + 1;
     let ts = tx.tick_hlc()?;
-    let seq = next_origin_seq(tx, &scope, tx.node_id)?;
-    let send_flag = if kind == "custom" { 0 } else { i64::from(send_to_llm) };
+    let seq = next_origin_seq(tx, GRAPH_SCOPE, tx.node_id)?;
+    let send_flag = if matches!(kind, "custom" | "revert" | "event_source") {
+        0
+    } else {
+        i64::from(send_to_llm)
+    };
 
     tx.prepare_cached(
-        "INSERT INTO context_nodes(id, session_id, depth, kind, item_id, turn_group_id, payload, send_to_llm, payload_ts, origin_node_id, origin_seq)
-         VALUES(?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO commits(id, depth, kind, item_id, turn_id, payload, send_to_llm, payload_ts, origin_node_id, origin_seq)
+         VALUES(?1, ?2, ?3, NULL, NULL, ?4, ?5, ?6, ?7, ?8)",
     )?
     .execute(params![
-        nid,
-        sid,
+        cid,
         depth,
         kind,
         payload,
@@ -747,81 +925,56 @@ pub fn insert_graph_node(
         seq
     ])?;
 
-    insert_parent_edges(tx, sid, nid, &dedup_parents, &ts)?;
+    insert_parent_edges(tx, cid, &dedup_parents, &ts)?;
 
     if let Some((x, y)) = layout {
-        let lseq = next_origin_seq(tx, &mut_scope, tx.node_id)?;
-        tx.prepare_cached(
-            "INSERT INTO node_layout(session_id, node_id, x, y, collapsed, color, hlc_ts, origin_node_id, origin_seq)
-             VALUES(?1, ?2, ?3, ?4, 0, '', ?5, ?6, ?7)
-             ON CONFLICT(session_id, node_id) DO UPDATE SET x=excluded.x, y=excluded.y, hlc_ts=excluded.hlc_ts, origin_node_id=excluded.origin_node_id, origin_seq=excluded.origin_seq",
-        )?
-        .execute(params![sid, nid, x, y, ts, tx.node_id, lseq])?;
+        upsert_commit_layout(tx, cid.as_str(), x, y, None, None)?;
     }
 
     if kind == "content_block" {
-        // Track attachment references so cluster sync knows which blobs belong to this session.
-        index_content_block_attachments_value(tx.conn, sid, nid, payload, false)?;
+        index_content_block_attachments_value(tx.conn, cid, &payload, false)?;
     }
 
-    // Non-conversation checkpoints/custom/blocks attached as active head inherit their primary
-    // parent's settled state (roots with no parent start settled) so inserting a checkpoint or
-    // custom metadata mid-step never falsely marks an in-flight turn as settled, while idle
-    // branches stay idle.
-    if set_active_head {
+    // Non-conversation commits inherit their primary parent's settled state (roots start settled)
+    // so appending a block/event_source/revert/checkpoint on an idle branch leaves it idle.
+    if let Some(bid) = advance_branch_id {
         let should_settle = match dedup_parents.first().copied() {
             None => true,
             Some(pid) => tx
-                .prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM turn_settled WHERE context_node_id=?1)",
-                )?
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM turn_settled WHERE commit_id=?1)")?
                 .query_row([pid], |r| r.get::<_, bool>(0))?,
         };
         if should_settle {
-            let sseq = next_origin_seq(tx, &scope, tx.node_id)?;
+            let sseq = next_origin_seq(tx, GRAPH_SCOPE, tx.node_id)?;
             tx.prepare_cached(
-                "INSERT INTO turn_settled(context_node_id, session_id, origin_node_id, origin_seq)
-                 VALUES(?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+                "INSERT INTO turn_settled(commit_id, origin_node_id, origin_seq)
+                 VALUES(?1, ?2, ?3) ON CONFLICT DO NOTHING",
             )?
-            .execute(params![nid, sid, tx.node_id, sseq])?;
+            .execute(params![cid, tx.node_id, sseq])?;
         }
-        let now = crate::utc::now_ms();
-        set_session_active_head_row(tx, sid, nid, &ts, now)?;
-        tx.stage_catalog();
+        advance_branch_head(tx, bid, cid, Some(crate::utc::now_ms()))?;
+    } else {
+        tx.stage_graph();
     }
 
-    rebuild_session_leaves(tx, sid)?;
-    crate::cluster::ledger::reconcile_active_context(tx, sid)?;
-    touch_session_body(tx, sid)?;
-    touch_hot_session(tx, sid, crate::utc::now_ms())?;
-    tx.stage_session(sid);
-    Ok(nid)
+    Ok(cid)
 }
 
-fn assert_session_paused(conn: &Connection, sid: SessionId, msg: &str) -> Result<store::Session> {
-    let cur = session(conn, sid)?;
-    if matches!(cur.status, SessionStatus::Running | SessionStatus::Pausing) {
-        return Err(Error::conflict(msg));
-    }
-    Ok(cur)
-}
-
-/// Inserts a user message directly attached to explicit `parent_ids` (in-place branching or
-/// multi-parent merge) and updates `active_head` to the new node ready for model execution.
-pub fn enqueue_message_with_parents(
+/// Inserts a new user message attached to explicit ordered `parent_ids` on an idle branch
+/// (continuing with extra parents like an isolated `content_block`, or starting a forked/merged branch).
+pub fn enqueue_turn_with_parents(
     tx: &mut DbTx<'_>,
-    sid: SessionId,
+    bid: BranchId,
     content: Value,
-    parent_ids: &[ContextNodeId],
+    parent_ids: &[CommitId],
     idempotency_key: Option<String>,
-) -> Result<(ItemId, ContextNodeId)> {
-    let cur = assert_session_paused(
-        tx,
-        sid,
-        "pause the session before branching or merging from explicit parents",
-    )?;
-    if parent_ids.is_empty() {
-        return Err(Error::bad("parent_ids must be nonempty when provided"));
+    layout: Option<(f64, f64)>,
+) -> Result<(ItemId, CommitId)> {
+    let cur = branch(tx, bid)?;
+    if matches!(cur.status, BranchStatus::Running | BranchStatus::Pausing) {
+        return Err(Error::conflict(
+            "pause the branch before starting a multi-parent turn",
+        ));
     }
 
     let mut dedup_parents = Vec::with_capacity(parent_ids.len());
@@ -831,14 +984,14 @@ pub fn enqueue_message_with_parents(
         if !seen.insert(pid) {
             continue;
         }
-        if !is_valid_branch_point(tx, sid, pid)? {
+        if !is_valid_branch_point(tx, pid)? {
             return Err(Error::conflict(format!(
-                "parent node {pid} is incomplete or has unclosed tool calls"
+                "parent commit {pid} is incomplete or has unclosed tool calls"
             )));
         }
         let d: i64 = tx
-            .prepare_cached("SELECT depth FROM context_nodes WHERE id=?1 AND session_id=?2")?
-            .query_row(params![pid, sid], |r| r.get(0))?;
+            .prepare_cached("SELECT depth FROM commits WHERE id=?1")?
+            .query_row([pid], |r| r.get(0))?;
         max_depth = max_depth.max(d);
         dedup_parents.push(pid);
     }
@@ -846,71 +999,166 @@ pub fn enqueue_message_with_parents(
     let (modalities, _, _, protocol) = crate::catalog::available_capabilities(tx, cur.model_id)?;
     crate::media::validate_message(tx, &content, protocol, &modalities)?;
 
-    let scope = session_scope(sid);
     let item_id = ItemId::new()?;
-    let iseq = next_origin_seq(tx, &scope, tx.node_id)?;
+    let iseq = next_origin_seq(tx, GRAPH_SCOPE, tx.node_id)?;
     let payload = json!({"role": "user", "content": content});
     tx.prepare_cached(
-        "INSERT INTO items(id, session_id, kind, payload, idempotency_key, origin_node_id, origin_seq)
+        "INSERT INTO items(id, branch_id, kind, payload, idempotency_key, origin_node_id, origin_seq)
          VALUES(?1, ?2, 'user_message', ?3, ?4, ?5, ?6)",
     )?
-    .execute(params![item_id, sid, payload, idempotency_key, tx.node_id, iseq])?;
-    on_item_inserted(tx, sid, item_id, "user_message", &payload, None)?;
+    .execute(params![item_id, bid, payload, idempotency_key, tx.node_id, iseq])?;
+    on_item_inserted(tx, bid, item_id, "user_message", &payload, None)?;
 
-    let nid = ContextNodeId::new()?;
+    let cid = CommitId::new()?;
     let depth = max_depth + 1;
     let ts = tx.tick_hlc()?;
-    let nseq = next_origin_seq(tx, &scope, tx.node_id)?;
-    let turn_group_id = nid.to_string();
+    let cseq = next_origin_seq(tx, GRAPH_SCOPE, tx.node_id)?;
+    let turn_id = cid.to_string();
 
     tx.prepare_cached(
-        "INSERT INTO context_nodes(id, session_id, depth, kind, item_id, turn_group_id, payload, send_to_llm, payload_ts, origin_node_id, origin_seq)
-         VALUES(?1, ?2, ?3, 'message_item', ?4, ?5, '{}', 1, '', ?6, ?7)",
+        "INSERT INTO commits(id, depth, kind, item_id, turn_id, payload, send_to_llm, payload_ts, origin_node_id, origin_seq)
+         VALUES(?1, ?2, 'message_item', ?3, ?4, '{}', 1, '', ?5, ?6)",
     )?
-    .execute(params![
-        nid,
-        sid,
-        depth,
-        item_id,
-        turn_group_id,
-        tx.node_id,
-        nseq
-    ])?;
+    .execute(params![cid, depth, item_id, turn_id, tx.node_id, cseq])?;
 
-    insert_parent_edges(tx, sid, nid, &dedup_parents, &ts)?;
+    insert_parent_edges(tx, cid, &dedup_parents, &ts)?;
+    if let Some((x, y)) = layout {
+        upsert_commit_layout(tx, cid.as_str(), x, y, None, None)?;
+    }
 
-    // Remove item from pending/unattached now that it is placed in the graph.
-    tx.prepare_cached("DELETE FROM unattached_items WHERE session_id=?1 AND item_id=?2")?
-        .execute(params![sid, item_id])?;
-    tx.prepare_cached("DELETE FROM pending_inputs WHERE session_id=?1 AND item_id=?2")?
-        .execute(params![sid, item_id])?;
+    tx.prepare_cached("DELETE FROM unattached_items WHERE branch_id=?1 AND item_id=?2")?
+        .execute(params![bid, item_id])?;
+    tx.prepare_cached("DELETE FROM pending_inputs WHERE branch_id=?1 AND item_id=?2")?
+        .execute(params![bid, item_id])?;
 
     let now = crate::utc::now_ms();
-    set_session_active_head_row(tx, sid, nid, &ts, now)?;
+    advance_branch_head(tx, bid, cid, Some(now))?;
 
-    rebuild_session_leaves(tx, sid)?;
-    crate::cluster::ledger::reconcile_active_context(tx, sid)?;
-    let end = store::max_context_position(tx, sid)?;
-    crate::media::check_call_input(tx, sid, cur.model_id, protocol, &modalities, end, Some(nid))?;
+    let end = store::max_context_position(tx, bid)?;
+    crate::media::check_call_input(tx, bid, cur.model_id, protocol, &modalities, end, Some(cid))?;
+    Ok((item_id, cid))
+}
 
-    touch_session_body(tx, sid)?;
-    touch_hot_session(tx, sid, now)?;
-    tx.stage_session(sid);
-    tx.stage_catalog();
-    Ok((item_id, nid))
+/// Reclaims unreachable orphan commits & items from deleted branches while preserving
+/// all commits reachable from active branches and standalone parentless resource blocks.
+pub fn run_orphan_gc(tx: &mut DbTx<'_>) -> Result<usize> {
+    let graph = LoadedGraph::load(tx.conn)?;
+    let heads: Vec<CommitId> = tx
+        .prepare_cached(
+            "SELECT head_commit_id FROM branches WHERE deleted=0 AND head_commit_id IS NOT NULL",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut reachable: HashSet<CommitId> = HashSet::new();
+    let mut queue: VecDeque<CommitId> = heads.into();
+    while let Some(cur) = queue.pop_front() {
+        if !reachable.insert(cur) {
+            continue;
+        }
+        for p in graph.parents_of(cur) {
+            if !reachable.contains(&p) {
+                queue.push_back(p);
+            }
+        }
+    }
+    // Preserve standalone parentless resource blocks (reusable library blocks on the canvas)
+    for (&cid, raw) in &graph.commits {
+        if matches!(
+            raw.kind.as_str(),
+            "system_block" | "content_block" | "event_source"
+        ) && graph.parents_of(cid).is_empty()
+        {
+            reachable.insert(cid);
+        }
+    }
+
+    let orphans: Vec<(CommitId, Option<ItemId>)> = graph
+        .commits
+        .iter()
+        .filter(|(cid, _)| !reachable.contains(cid))
+        .map(|(&cid, raw)| (cid, raw.item_id))
+        .collect();
+
+    if orphans.is_empty() {
+        return Ok(0);
+    }
+
+    for &(cid, item_id) in &orphans {
+        tx.prepare_cached("DELETE FROM commit_edges WHERE child_id=?1 OR parent_id=?1")?
+            .execute([cid])?;
+        tx.prepare_cached("DELETE FROM commit_layout WHERE commit_id=?1")?
+            .execute([cid.as_str()])?;
+        tx.prepare_cached("DELETE FROM turn_settled WHERE commit_id=?1")?
+            .execute([cid])?;
+        tx.prepare_cached("DELETE FROM item_attachments WHERE item_id=?1")?
+            .execute([cid.as_str()])?;
+        tx.prepare_cached("DELETE FROM commits WHERE id=?1")?
+            .execute([cid])?;
+        if let Some(iid) = item_id {
+            let still_used: bool = tx
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM commits WHERE item_id=?1)
+                       OR EXISTS(SELECT 1 FROM pending_inputs WHERE item_id=?1)",
+                )?
+                .query_row([iid], |r| r.get(0))?;
+            if !still_used {
+                tx.prepare_cached("DELETE FROM item_attachments WHERE item_id=?1")?
+                    .execute([iid])?;
+                tx.prepare_cached("DELETE FROM invalidated_warnings WHERE item_id=?1")?
+                    .execute([iid])?;
+                tx.prepare_cached("DELETE FROM items WHERE id=?1")?
+                    .execute([iid])?;
+            }
+        }
+    }
+    Ok(orphans.len())
+}
+
+// =============================================================================
+// HTTP API Routes & View Serialization
+// =============================================================================
+
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route("/graph", get(get_graph))
+        .route("/graph/turns/{turn_id}", get(get_turn_detail))
+        .route("/graph/layout", patch(patch_layout).put(patch_layout))
+        .route("/graph/search", get(search_graph))
+        .route("/graph/gc", post(post_gc))
+        .route("/commits", post(create_commit))
+        .route("/commits/{cid}", patch(update_commit).delete(delete_commit))
+        .route("/commits/edges", put(put_edge).delete(delete_edge))
+        .route("/branches/{bid}/revert", post(revert_on_branch))
+        .route("/branches/{bid}/replace-commit", post(replace_commit_on_branch))
+        .route("/branches/{bid}/compact", post(compact_branch))
+}
+
+#[derive(Deserialize)]
+struct GraphQuery {
+    #[serde(default)]
+    branch_id: Option<BranchId>,
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CreateNodeReq {
+struct CreateCommitReq {
     kind: String,
     #[serde(default)]
-    parent_ids: Vec<ContextNodeId>,
+    parent_ids: Vec<CommitId>,
     payload: Value,
     #[serde(default = "default_true")]
     send_to_llm: bool,
     #[serde(default)]
-    set_active_head: bool,
+    advance_branch_id: Option<BranchId>,
     #[serde(default)]
     x: Option<f64>,
     #[serde(default)]
@@ -921,34 +1169,27 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Serialize)]
-struct NodeResp {
-    id: ContextNodeId,
-    session_id: SessionId,
-    kind: String,
-    payload: Value,
-    send_to_llm: bool,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct UpdateNodeReq {
+struct UpdateCommitReq {
     payload: Value,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EdgeReq {
-    parent_id: ContextNodeId,
-    child_id: ContextNodeId,
+    parent_id: CommitId,
+    child_id: CommitId,
     #[serde(default)]
     ord: Option<i64>,
+    #[serde(default)]
+    advance_branch_id: Option<BranchId>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LayoutEntryReq {
-    node_id: String,
+    commit_id: String,
     x: f64,
     y: f64,
     #[serde(default)]
@@ -960,26 +1201,53 @@ struct LayoutEntryReq {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LayoutPatchReq {
-    nodes: Vec<LayoutEntryReq>,
+    layouts: Vec<LayoutEntryReq>,
 }
 
-pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/sessions/{sid}/graph", get(get_graph))
-        .route(
-            "/sessions/{sid}/graph/turns/{turn_group_id}",
-            get(get_turn_detail),
-        )
-        .route("/sessions/{sid}/graph/nodes", post(create_node))
-        .route(
-            "/sessions/{sid}/graph/nodes/{nid}",
-            patch(update_node).delete(delete_node),
-        )
-        .route(
-            "/sessions/{sid}/graph/edges",
-            put(put_edge).delete(delete_edge),
-        )
-        .route("/sessions/{sid}/graph/layout", patch(patch_layout))
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevertReq {
+    target_commit_ids: Vec<CommitId>,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    x: Option<f64>,
+    #[serde(default)]
+    y: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplaceCommitReq {
+    target_commit_id: CommitId,
+    payload: Value,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    x: Option<f64>,
+    #[serde(default)]
+    y: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompactReq {
+    #[serde(default)]
+    keep_recent_turns: Option<usize>,
+    #[serde(default)]
+    x: Option<f64>,
+    #[serde(default)]
+    y: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct CommitResp {
+    id: CommitId,
+    kind: String,
+    payload: Value,
+    send_to_llm: bool,
 }
 
 #[derive(Serialize)]
@@ -992,13 +1260,23 @@ struct CardLayoutView {
 }
 
 #[derive(Serialize)]
+struct TurnSteerView {
+    kind: String,
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+}
+
+#[derive(Serialize)]
 struct GraphCardView {
     card_id: String,
     kind: String,
-    root_node_id: ContextNodeId,
-    head_node_id: ContextNodeId,
+    root_commit_id: CommitId,
+    head_commit_id: CommitId,
+    commit_ids: Vec<CommitId>,
     depth: i64,
     created_at: i64,
+    attached: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1008,10 +1286,18 @@ struct GraphCardView {
     #[serde(skip_serializing_if = "Option::is_none")]
     text_preview: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    target_commit_ids: Vec<CommitId>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    target_card_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    steers: Vec<TurnSteerView>,
+    is_external_event: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     char_len: Option<usize>,
     step_count: usize,
     tool_call_count: usize,
-    steer_count: usize,
     attachment_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     model_id: Option<String>,
@@ -1026,33 +1312,34 @@ struct GraphCardView {
 struct GraphEdgeView {
     from_card_id: String,
     to_card_id: String,
-    parent_node_id: ContextNodeId,
-    child_node_id: ContextNodeId,
+    parent_commit_id: CommitId,
+    child_commit_id: CommitId,
     ord: i64,
     edge_kind: String,
 }
 
 #[derive(Serialize)]
-struct GraphTriggerView {
-    id: String,
-    kind: String,
-    source: String,
-    label: String,
-    event_count: usize,
-    target_card_ids: Vec<String>,
-    active: bool,
+struct GraphBranchPointer {
+    id: BranchId,
+    title: String,
+    head_commit_id: Option<CommitId>,
+    head_card_id: Option<String>,
+    status: BranchStatus,
+    model_id: crate::id::ModelId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runner_node_id: Option<String>,
 }
 
 #[derive(Serialize)]
-struct SessionGraphView {
-    session_id: SessionId,
-    active_head: Option<ContextNodeId>,
-    active_card_id: Option<String>,
+struct GlobalGraphView {
+    active_branch_id: Option<BranchId>,
+    branches: Vec<GraphBranchPointer>,
     active_order: Vec<String>,
+    active_ancestor_card_ids: Vec<String>,
+    reverted_card_ids: Vec<String>,
     covered_card_ids: Vec<String>,
     cards: Vec<GraphCardView>,
     edges: Vec<GraphEdgeView>,
-    triggers: Vec<GraphTriggerView>,
 }
 
 fn preview_chars(s: &str, max_chars: usize) -> String {
@@ -1120,72 +1407,59 @@ fn layout_view(stored: Option<&(f64, f64, bool, String)>) -> CardLayoutView {
 
 async fn get_graph(
     State(app): State<App>,
-    Path(sid): Path<SessionId>,
-) -> Result<Json<SessionGraphView>> {
-    crate::api::sync_session_if_clustered(&app, sid).await?;
-    let running_services = app.extensions.services.list(None);
-    let ceiling = app.cluster.net.local_cap_ceiling().clone();
+    Query(q): Query<GraphQuery>,
+) -> Result<Json<GlobalGraphView>> {
+    crate::api::sync_graph_if_clustered(&app).await?;
     let view = app
         .db
-        .call(move |s| build_session_graph_view(&s.conn, sid, &running_services, &ceiling))
+        .call(move |s| build_global_graph_view(s, q.branch_id))
         .await?;
     Ok(Json(view))
 }
 
-fn build_session_graph_view(
-    conn: &Connection,
-    sid: SessionId,
-    running_services: &[crate::extensions::service::ServiceStatusView],
-    ceiling: &crate::cluster::gov::LocalCapCeiling,
-) -> Result<SessionGraphView> {
-    let sess = session(conn, sid)?;
-    let LoadedGraph {
-        nodes,
-        edges: raw_edges,
-        pruned: pruned_roots,
-    } = LoadedGraph::load(conn, sid)?;
+fn build_global_graph_view(
+    store: &store::Store,
+    requested_branch_id: Option<BranchId>,
+) -> Result<GlobalGraphView> {
+    let conn = &store.conn;
+    let graph = LoadedGraph::load(conn)?;
+    let branches_list: Vec<store::Branch> = store::list_branches(conn)?
+        .into_iter()
+        .map(|b| store.branch_view(b))
+        .collect();
+    let active_branch = requested_branch_id
+        .and_then(|id| branches_list.iter().find(|b| b.id == id))
+        .or_else(|| branches_list.first());
+    let active_branch_id = active_branch.map(|b| b.id);
 
-    let parents_of = |nid: ContextNodeId| -> Vec<(i64, ContextNodeId)> {
-        raw_edges.get(&nid).cloned().unwrap_or_default()
-    };
-
-    // Determine pruned nodes (any node with a pruned ancestor) so deleted branches stay hidden.
-    let mut pruned_memo: HashMap<ContextNodeId, bool> = HashMap::with_capacity(nodes.len());
-    if !pruned_roots.is_empty() {
-        let mut all_ids: Vec<ContextNodeId> = nodes.keys().copied().collect();
-        all_ids.sort();
-        for nid in all_ids {
-            let mut stack = vec![nid];
-            let mut visited = HashSet::new();
-            let mut is_p = false;
-            while let Some(cur) = stack.pop() {
-                if let Some(&known) = pruned_memo.get(&cur) {
-                    if known {
-                        is_p = true;
-                        break;
-                    }
-                    continue;
-                }
-                if pruned_roots.contains(&cur) {
-                    is_p = true;
-                    break;
-                }
-                if !visited.insert(cur) {
-                    continue;
-                }
-                for (_, p) in parents_of(cur) {
-                    stack.push(p);
+    // Compute set of all commits reachable from any non-deleted branch (or having children)
+    let mut attached_commits: HashSet<CommitId> = HashSet::new();
+    {
+        let mut q: VecDeque<CommitId> = branches_list
+            .iter()
+            .filter_map(|b| b.head_commit_id)
+            .collect();
+        while let Some(cur) = q.pop_front() {
+            if !attached_commits.insert(cur) {
+                continue;
+            }
+            for p in graph.parents_of(cur) {
+                if !attached_commits.contains(&p) {
+                    q.push_back(p);
                 }
             }
-            pruned_memo.insert(nid, is_p);
+        }
+        for ps in graph.edges.values() {
+            for &(_, p) in ps {
+                attached_commits.insert(p);
+            }
         }
     }
 
-    let mut settled_set: HashSet<ContextNodeId> = HashSet::new();
+    let mut settled_set: HashSet<CommitId> = HashSet::new();
     {
-        let mut stmt =
-            conn.prepare_cached("SELECT context_node_id FROM turn_settled WHERE session_id=?1")?;
-        let mut rows = stmt.query([sid])?;
+        let mut stmt = conn.prepare_cached("SELECT commit_id FROM turn_settled")?;
+        let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             settled_set.insert(r.get(0)?);
         }
@@ -1193,10 +1467,9 @@ fn build_session_graph_view(
 
     let mut layouts: HashMap<String, (f64, f64, bool, String)> = HashMap::new();
     {
-        let mut stmt = conn.prepare_cached(
-            "SELECT node_id, x, y, collapsed, color FROM node_layout WHERE session_id=?1",
-        )?;
-        let mut rows = stmt.query([sid])?;
+        let mut stmt =
+            conn.prepare_cached("SELECT commit_id, x, y, collapsed, color FROM commit_layout")?;
+        let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             layouts.insert(
                 r.get(0)?,
@@ -1205,133 +1478,174 @@ fn build_session_graph_view(
         }
     }
 
-    // Group visible nodes into cards.
-    let mut node_to_card: HashMap<ContextNodeId, String> = HashMap::new();
-    let mut turn_groups: HashMap<String, Vec<ContextNodeId>> = HashMap::new();
-    let mut standalone_nodes: Vec<ContextNodeId> = Vec::new();
+    let mut commit_to_card: HashMap<CommitId, String> = HashMap::new();
+    let mut turn_groups: HashMap<String, Vec<CommitId>> = HashMap::new();
+    let mut standalone_commits: Vec<CommitId> = Vec::new();
 
-    for (nid, node) in &nodes {
-        if pruned_memo.get(nid).copied().unwrap_or(false) {
-            continue;
-        }
-        match node.kind.as_str() {
+    for (&cid, raw) in &graph.commits {
+        match raw.kind.as_str() {
             "message_item" => {
-                let gid = node
-                    .turn_group_id
+                let tid = raw
+                    .turn_id
                     .as_deref()
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
-                    .unwrap_or_else(|| nid.to_string());
-                node_to_card.insert(*nid, gid.clone());
-                turn_groups.entry(gid).or_default().push(*nid);
+                    .unwrap_or_else(|| cid.to_string());
+                commit_to_card.insert(cid, tid.clone());
+                turn_groups.entry(tid).or_default().push(cid);
             }
-            "system_block" | "content_block" | "checkpoint" => {
-                let cid = nid.to_string();
-                node_to_card.insert(*nid, cid);
-                standalone_nodes.push(*nid);
+            "system_block" | "content_block" | "event_source" | "revert" | "checkpoint" => {
+                let card_id = cid.to_string();
+                commit_to_card.insert(cid, card_id);
+                standalone_commits.push(cid);
             }
             "custom" => {
-                let val: Value = serde_json::from_str(&node.payload).unwrap_or(Value::Null);
+                let val: Value = serde_json::from_str(&raw.payload).unwrap_or(Value::Null);
                 if val.get("canvas_visible").and_then(Value::as_bool) == Some(true) {
-                    let cid = nid.to_string();
-                    node_to_card.insert(*nid, cid);
-                    standalone_nodes.push(*nid);
+                    let card_id = cid.to_string();
+                    commit_to_card.insert(cid, card_id);
+                    standalone_commits.push(cid);
                 }
             }
             _ => {}
         }
     }
 
-    // Preload item metadata and llm_calls costs for turn aggregation in bounded SQL queries.
     let mut item_info: HashMap<ItemId, (String, Value, Option<crate::id::CallId>)> = HashMap::new();
     {
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, kind, payload, llm_call_id FROM items WHERE session_id=?1",
-        )?;
-        let mut rows = stmt.query([sid])?;
+        let mut stmt = conn.prepare_cached("SELECT id, kind, payload, llm_call_id FROM items")?;
+        let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             item_info.insert(r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?));
         }
     }
     let mut call_info: HashMap<crate::id::CallId, (String, i64)> = HashMap::new();
     {
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, model_id, coalesce(cost_nano_usd, 0) FROM llm_calls WHERE session_id=?1",
-        )?;
-        let mut rows = stmt.query([sid])?;
+        let mut stmt =
+            conn.prepare_cached("SELECT id, model_id, coalesce(cost_nano_usd, 0) FROM llm_calls")?;
+        let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             call_info.insert(r.get(0)?, (r.get(1)?, r.get(2)?));
         }
     }
     let mut att_counts: HashMap<String, usize> = HashMap::new();
     {
-        let mut stmt = conn.prepare_cached(
-            "SELECT item_id, count(*) FROM item_attachments WHERE session_id=?1 GROUP BY item_id",
-        )?;
-        let mut rows = stmt.query([sid])?;
+        let mut stmt =
+            conn.prepare_cached("SELECT item_id, count(*) FROM item_attachments GROUP BY item_id")?;
+        let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let cnt: i64 = r.get(1)?;
             att_counts.insert(r.get(0)?, usize::try_from(cnt).unwrap_or(0));
         }
     }
 
-    let mut cards: Vec<GraphCardView> = Vec::with_capacity(turn_groups.len() + standalone_nodes.len());
+    // Track running/paused branch statuses per head commit
+    let mut head_status: HashMap<CommitId, BranchStatus> = HashMap::new();
+    for br in &branches_list {
+        if let Some(h) = br.head_commit_id {
+            let entry = head_status.entry(h).or_insert_with(|| br.status.clone());
+            if matches!(br.status, BranchStatus::Running | BranchStatus::Pausing) {
+                *entry = br.status.clone();
+            }
+        }
+    }
 
-    // Build QA turn cards
-    let mut turn_entries: Vec<(String, Vec<ContextNodeId>)> = turn_groups.into_iter().collect();
+    let mut cards: Vec<GraphCardView> =
+        Vec::with_capacity(turn_groups.len() + standalone_commits.len());
+
+    // Build Turn Cards
+    let mut turn_entries: Vec<(String, Vec<CommitId>)> = turn_groups.into_iter().collect();
     turn_entries.sort_by(|a, b| a.0.cmp(&b.0));
-    for (gid, mut nids) in turn_entries {
-        nids.sort_by_key(|nid| (nodes[nid].depth, *nid));
-        let root_node_id = nids[0];
-        let head_node_id = *nids.last().unwrap();
-        let depth = nodes[&head_node_id].depth;
+    for (tid, mut cids) in turn_entries {
+        cids.sort_by_key(|cid| (graph.commits[cid].depth, *cid));
+        let root_commit_id = cids[0];
+        let head_commit_id = *cids.last().unwrap();
+        let depth = graph.commits[&head_commit_id].depth;
+        let attached = cids.iter().any(|c| attached_commits.contains(c));
 
         let mut user_preview: Option<String> = None;
         let mut assistant_preview: Option<String> = None;
-        let mut user_msg_count = 0usize;
+        let mut steers: Vec<TurnSteerView> = Vec::new();
+        let mut is_external_event = false;
+        let mut event_source: Option<String> = None;
         let mut tool_call_count = 0usize;
         let mut attachment_count = 0usize;
         let mut seen_calls: HashSet<crate::id::CallId> = HashSet::new();
         let mut last_model: Option<String> = None;
         let mut total_cost = 0i64;
+        let mut seen_primary_input = false;
 
-        for nid in &nids {
-            let Some(iid) = nodes[nid].item_id else {
+        for &cid in &cids {
+            let Some(iid) = graph.commits[&cid].item_id else {
                 continue;
             };
             attachment_count += att_counts.get(iid.as_str()).copied().unwrap_or(0);
             let Some((ikind, payload, call_id)) = item_info.get(&iid) else {
                 continue;
             };
-            if let Some(cid) = call_id
-                && seen_calls.insert(*cid)
-                && let Some((mid, cost)) = call_info.get(cid)
+            if let Some(call_id) = call_id
+                && seen_calls.insert(*call_id)
+                && let Some((mid, cost)) = call_info.get(call_id)
             {
                 last_model = Some(mid.clone());
                 total_cost = total_cost.saturating_add(*cost);
             }
             match ikind.as_str() {
                 "user_message" => {
-                    user_msg_count += 1;
-                    if user_preview.is_none() {
-                        let (txt, _) = extract_preview_from_content(&payload["content"], 240);
+                    let (txt, _) = extract_preview_from_content(&payload["content"], 240);
+                    if !seen_primary_input {
+                        seen_primary_input = true;
                         if !txt.is_empty() {
                             user_preview = Some(txt);
                         }
+                    } else if !txt.is_empty() {
+                        steers.push(TurnSteerView {
+                            kind: "user".into(),
+                            text: txt,
+                            source: None,
+                        });
                     }
                 }
                 "external_event" => {
-                    if user_preview.is_none() {
-                        let src = payload.get("source").and_then(Value::as_str).unwrap_or("event");
-                        let ev = payload.get("event_type").and_then(Value::as_str).unwrap_or("");
-                        let (txt, _) = extract_preview_from_content(&payload["content"], 200);
-                        user_preview = Some(format!("[{src}/{ev}] {txt}"));
+                    let src = payload
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .unwrap_or("event");
+                    let ev = payload
+                        .get("event_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let (txt, _) = extract_preview_from_content(&payload["content"], 200);
+                    let formatted = if ev.is_empty() {
+                        format!("[{src}] {txt}")
+                    } else {
+                        format!("[{src}/{ev}] {txt}")
+                    };
+                    if !seen_primary_input {
+                        seen_primary_input = true;
+                        is_external_event = true;
+                        event_source = Some(src.to_owned());
+                        user_preview = Some(formatted);
+                    } else {
+                        // Option A: mid-run external event absorbed into the active Turn as an inline steer!
+                        steers.push(TurnSteerView {
+                            kind: "event".into(),
+                            text: formatted,
+                            source: Some(src.to_owned()),
+                        });
                     }
                 }
                 "codemode_event" => {
-                    if user_preview.is_none() {
-                        let (txt, _) = extract_preview_from_content(&payload["content"], 200);
+                    let (txt, _) = extract_preview_from_content(&payload["content"], 200);
+                    if !seen_primary_input {
+                        seen_primary_input = true;
                         user_preview = Some(format!("[codemode] {txt}"));
+                    } else if !txt.is_empty() {
+                        steers.push(TurnSteerView {
+                            kind: "event".into(),
+                            text: format!("[codemode] {txt}"),
+                            source: Some("codemode".into()),
+                        });
                     }
                 }
                 "assistant_message" => {
@@ -1340,22 +1654,16 @@ fn build_session_graph_view(
                         assistant_preview = Some(txt);
                     }
                 }
-                "function_call" => {
-                    tool_call_count += 1;
-                }
+                "function_call" => tool_call_count += 1,
                 _ => {}
             }
         }
-        let status = if sess.active_head == Some(head_node_id)
-            && matches!(sess.status, SessionStatus::Running | SessionStatus::Pausing)
-        {
-            "running"
-        } else if sess.active_head == Some(head_node_id) && sess.status == SessionStatus::Paused {
-            "paused"
-        } else if settled_set.contains(&head_node_id) {
-            "settled"
-        } else {
-            "pending"
+
+        let status = match head_status.get(&head_commit_id) {
+            Some(BranchStatus::Running | BranchStatus::Pausing) => "running",
+            Some(BranchStatus::Paused) => "paused",
+            _ if settled_set.contains(&head_commit_id) => "settled",
+            _ => "pending",
         };
         let step_count = if !seen_calls.is_empty() {
             seen_calls.len()
@@ -1366,25 +1674,32 @@ fn build_session_graph_view(
         };
         let layout = layout_view(
             layouts
-                .get(&gid)
-                .or_else(|| layouts.get(root_node_id.as_str()))
-                .or_else(|| layouts.get(head_node_id.as_str())),
+                .get(&tid)
+                .or_else(|| layouts.get(root_commit_id.as_str()))
+                .or_else(|| layouts.get(head_commit_id.as_str())),
         );
+        let title = user_preview.as_deref().map(|s| preview_chars(s, 28));
         cards.push(GraphCardView {
-            card_id: gid,
+            card_id: tid,
             kind: "turn".into(),
-            root_node_id,
-            head_node_id,
+            root_commit_id,
+            head_commit_id,
+            commit_ids: cids,
             depth,
-            created_at: root_node_id.timestamp_ms(),
-            title: None,
+            created_at: root_commit_id.timestamp_ms(),
+            attached,
+            title,
             user_preview,
             assistant_preview,
             text_preview: None,
+            source: event_source,
+            target_commit_ids: Vec::new(),
+            target_card_ids: Vec::new(),
+            steers,
+            is_external_event,
             char_len: None,
             step_count,
             tool_call_count,
-            steer_count: user_msg_count.saturating_sub(1),
             attachment_count,
             model_id: last_model,
             total_cost_nano_usd: total_cost,
@@ -1394,107 +1709,129 @@ fn build_session_graph_view(
         });
     }
 
-    // Build standalone cards (`system_block`, `content_block`, `checkpoint`, visible `custom`)
-    standalone_nodes.sort_by_key(|nid| (nodes[nid].depth, *nid));
-    for nid in standalone_nodes {
-        let node = &nodes[&nid];
-        let payload_val: Value = serde_json::from_str(&node.payload).unwrap_or_else(|_| json!({}));
-        let (title, text_preview, char_len, att_cnt) = match node.kind.as_str() {
+    // Build Standalone Commit Cards (system_block, content_block, event_source, revert, checkpoint, custom)
+    standalone_commits.sort_by_key(|cid| (graph.commits[cid].depth, *cid));
+    for cid in standalone_commits {
+        let raw = &graph.commits[&cid];
+        let payload: Value = serde_json::from_str(&raw.payload).unwrap_or_else(|_| json!({}));
+        let title = payload
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let source = if raw.kind == "event_source" {
+            payload
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let target_commit_ids = if raw.kind == "revert" {
+            parse_revert_targets(&raw.payload)
+        } else {
+            Vec::new()
+        };
+        let mut target_card_ids = Vec::new();
+        let mut seen_tcards = HashSet::new();
+        for tid in &target_commit_ids {
+            if let Some(tc) = commit_to_card.get(tid)
+                && seen_tcards.insert(tc.clone())
+            {
+                target_card_ids.push(tc.clone());
+            }
+        }
+        let (text_preview, char_len, media_cnt) = match raw.kind.as_str() {
             "system_block" => {
-                let title = payload_val
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let txt = payload_val.get("text").and_then(Value::as_str).unwrap_or("");
-                (
-                    title,
-                    Some(preview_chars(txt, 360)),
-                    Some(txt.chars().count()),
-                    0,
-                )
+                let t = payload.get("text").and_then(Value::as_str).unwrap_or("");
+                (Some(preview_chars(t, 280)), Some(t.chars().count()), 0)
             }
             "content_block" => {
-                let title = payload_val
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let (prev, media) = extract_preview_from_content(&payload_val["content"], 360);
-                let total_len = payload_val["content"].to_string().chars().count();
-                (title, Some(prev), Some(total_len), media)
+                if let Some(content) = payload.get("content") {
+                    let (p, m) = extract_preview_from_content(content, 280);
+                    let len = payload
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(|s| s.chars().count())
+                        .unwrap_or_else(|| p.chars().count());
+                    (Some(p), Some(len), m)
+                } else {
+                    let t = payload.get("text").and_then(Value::as_str).unwrap_or("");
+                    (Some(preview_chars(t, 280)), Some(t.chars().count()), 0)
+                }
             }
-            "checkpoint" => {
-                let title = payload_val
-                    .get("ext_id")
-                    .and_then(Value::as_str)
-                    .map(|e| format!("Checkpoint ({e})"))
-                    .or_else(|| Some("Checkpoint".into()));
-                let summary = payload_val
-                    .get("summary")
+            "event_source" => {
+                let desc = payload
+                    .get("description")
+                    .or_else(|| payload.get("text"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                (
-                    title,
-                    Some(preview_chars(summary, 360)),
-                    Some(summary.chars().count()),
-                    0,
-                )
+                (Some(preview_chars(desc, 220)), Some(desc.chars().count()), 0)
+            }
+            "revert" => {
+                let reason = payload.get("reason").and_then(Value::as_str).unwrap_or("");
+                (Some(preview_chars(reason, 220)), None, 0)
+            }
+            "checkpoint" => {
+                let s = payload.get("summary").and_then(Value::as_str).unwrap_or("");
+                (Some(preview_chars(s, 300)), Some(s.chars().count()), 0)
             }
             _ => {
-                let title = payload_val
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                let prev = payload_val
+                let s = payload
                     .get("summary")
-                    .or_else(|| payload_val.get("text"))
+                    .or_else(|| payload.get("text"))
                     .and_then(Value::as_str)
-                    .map(|s| preview_chars(s, 300));
-                (title, prev, None, 0)
+                    .unwrap_or("");
+                (Some(preview_chars(s, 220)), Some(s.chars().count()), 0)
             }
         };
-        let cid = nid.to_string();
-        let layout = layout_view(layouts.get(&cid));
+        let card_id = cid.to_string();
+        let layout = layout_view(layouts.get(&card_id));
+        let att_count = att_counts.get(&card_id).copied().unwrap_or(0).max(media_cnt);
         cards.push(GraphCardView {
-            card_id: cid,
-            kind: node.kind.clone(),
-            root_node_id: nid,
-            head_node_id: nid,
-            depth: node.depth,
-            created_at: nid.timestamp_ms(),
+            card_id,
+            kind: raw.kind.clone(),
+            root_commit_id: cid,
+            head_commit_id: cid,
+            commit_ids: vec![cid],
+            depth: raw.depth,
+            created_at: cid.timestamp_ms(),
+            attached: attached_commits.contains(&cid),
             title,
             user_preview: None,
             assistant_preview: None,
             text_preview,
+            source,
+            target_commit_ids,
+            target_card_ids,
+            steers: Vec::new(),
+            is_external_event: false,
             char_len,
             step_count: 0,
             tool_call_count: 0,
-            steer_count: 0,
-            attachment_count: att_cnt,
+            attachment_count: att_count,
             model_id: None,
             total_cost_nano_usd: 0,
-            status: if node.send_to_llm {
-                "active".into()
-            } else {
-                "muted".into()
-            },
-            payload: Some(payload_val),
+            status: "settled".into(),
+            payload: Some(payload),
             layout,
         });
     }
 
-    // Build inter-card directed edges
+    // Deduplicated card-to-card edges preserving ord
     let mut edges: Vec<GraphEdgeView> = Vec::new();
     let mut seen_edges: HashSet<(String, String)> = HashSet::new();
-    let mut card_nodes: Vec<ContextNodeId> = node_to_card.keys().copied().collect();
-    card_nodes.sort_by_key(|nid| (nodes[nid].depth, *nid));
-    for child_nid in card_nodes {
-        let to_card = &node_to_card[&child_nid];
-        for (ord, parent_nid) in parents_of(child_nid) {
-            let Some(from_card) = node_to_card.get(&parent_nid) else {
+    let mut edge_children: Vec<CommitId> = graph.edges.keys().copied().collect();
+    edge_children.sort();
+    for child_cid in edge_children {
+        let Some(to_card) = commit_to_card.get(&child_cid) else {
+            continue;
+        };
+        for &(ord, parent_cid) in graph.edges.get(&child_cid).into_iter().flatten() {
+            let Some(from_card) = commit_to_card.get(&parent_cid) else {
                 continue;
             };
             if from_card == to_card {
@@ -1503,10 +1840,15 @@ fn build_session_graph_view(
             if !seen_edges.insert((from_card.clone(), to_card.clone())) {
                 continue;
             }
-            let parent_kind = nodes.get(&parent_nid).map(|n| n.kind.as_str()).unwrap_or("");
-            let edge_kind = match parent_kind {
+            let pkind = graph
+                .commits
+                .get(&parent_cid)
+                .map(|c| c.kind.as_str())
+                .unwrap_or("message_item");
+            let edge_kind = match pkind {
                 "system_block" => "system",
                 "content_block" => "content",
+                "event_source" => "event_source",
                 "checkpoint" => "checkpoint",
                 _ if ord == 0 => "primary",
                 _ => "secondary",
@@ -1514,292 +1856,602 @@ fn build_session_graph_view(
             edges.push(GraphEdgeView {
                 from_card_id: from_card.clone(),
                 to_card_id: to_card.clone(),
-                parent_node_id: parent_nid,
-                child_node_id: child_nid,
+                parent_commit_id: parent_cid,
+                child_commit_id: child_cid,
                 ord,
                 edge_kind: edge_kind.into(),
             });
         }
     }
 
-    // Deterministic layered auto-layout for any cards without persisted coordinates
-    assign_default_layout(&mut cards, &edges);
-
-    // Active path projection for highlighting & linear order badges (#1, #2, ...)
-    let mut active_order: Vec<String> = Vec::new();
-    let mut active_seen: HashSet<String> = HashSet::new();
-    let mut covered_card_ids: Vec<String> = Vec::new();
-    let mut covered_seen: HashSet<String> = HashSet::new();
-    if let Some(head) = sess.active_head
-        && let Some(proj) = project_branch(conn, sid, head)?
-    {
-        for nid in proj.system_blocks {
-            if let Some(cid) = node_to_card.get(&nid)
-                && active_seen.insert(cid.clone())
-            {
-                active_order.push(cid.clone());
-            }
-        }
-        for entry in proj.entries {
-            if let Some(cid) = node_to_card.get(&entry.node_id())
-                && active_seen.insert(cid.clone())
-            {
-                active_order.push(cid.clone());
-            }
-        }
-        for nid in proj.covered_nodes {
-            if let Some(cid) = node_to_card.get(&nid)
-                && !active_seen.contains(cid)
-                && covered_seen.insert(cid.clone())
-            {
-                covered_card_ids.push(cid.clone());
-            }
-        }
-    }
-    let active_card_id = sess
-        .active_head
-        .and_then(|h| node_to_card.get(&h).cloned());
-
-    // Canvas v2: collect external event source triggers, running managed services, and enabled crons.
-    let mut triggers: Vec<GraphTriggerView> = Vec::new();
-    let mut ext_source_targets: HashMap<String, (usize, Vec<String>)> = HashMap::new();
-    for (nid, node) in &nodes {
-        if node.kind != "message_item" {
+    // Synthetic dotted reference arcs from `revert` cards back to each reverted target card
+    let mut seen_rev_arcs: HashSet<(String, String)> = HashSet::new();
+    for card in &cards {
+        if card.kind != "revert" {
             continue;
         }
-        let Some(iid) = node.item_id else { continue; };
-        let Some((ikind, payload, _)) = item_info.get(&iid) else { continue; };
-        if ikind == "external_event"
-            && let Some(card_id) = node_to_card.get(nid)
-        {
-            let src = payload
-                .get("source")
-                .and_then(Value::as_str)
-                .unwrap_or("external")
-                .to_owned();
-            let entry = ext_source_targets.entry(src).or_insert_with(|| (0, Vec::new()));
-            entry.0 += 1;
-            if !entry.1.contains(card_id) {
-                entry.1.push(card_id.clone());
-            }
-        }
-    }
-    let mut sorted_sources: Vec<(String, (usize, Vec<String>))> =
-        ext_source_targets.into_iter().collect();
-    sorted_sources.sort_by(|a, b| a.0.cmp(&b.0));
-    for (src, (cnt, targets)) in sorted_sources {
-        let svc_active = running_services
+        for (&target_cid, target_card_id) in card
+            .target_commit_ids
             .iter()
-            .any(|s| s.ext_id == src && s.running);
-        triggers.push(GraphTriggerView {
-            id: format!("trig:event:{src}"),
-            kind: if svc_active { "service".into() } else { "external_event".into() },
-            source: src.clone(),
-            label: src,
-            event_count: cnt,
-            target_card_ids: targets,
-            active: svc_active,
-        });
-    }
-    // Add active running services or enabled cron sources not already represented
-    if let Ok(session_exts) =
-        crate::extensions::registry::resolve_session_extensions(conn, sid, ceiling)
-    {
-        for ext in session_exts {
-            for c in &ext.manifest.crons {
-                let tid = format!("trig:cron:{}:{}", ext.id, c.name);
-                triggers.push(GraphTriggerView {
-                    id: tid,
-                    kind: "cron".into(),
-                    source: ext.id.clone(),
-                    label: format!("{}/{} ({}s)", ext.id, c.name, c.interval_secs),
-                    event_count: 0,
-                    target_card_ids: active_card_id.iter().cloned().collect(),
-                    active: true,
+            .zip(card.target_card_ids.iter())
+        {
+            if target_card_id == &card.card_id {
+                continue;
+            }
+            if seen_rev_arcs.insert((card.card_id.clone(), target_card_id.clone())) {
+                edges.push(GraphEdgeView {
+                    from_card_id: card.card_id.clone(),
+                    to_card_id: target_card_id.clone(),
+                    parent_commit_id: card.head_commit_id,
+                    child_commit_id: target_cid,
+                    ord: 0,
+                    edge_kind: "revert_ref".into(),
                 });
             }
         }
     }
 
-    Ok(SessionGraphView {
-        session_id: sid,
-        active_head: sess.active_head,
-        active_card_id,
+    // Active branch projection overlays (active order, ancestors, reverted, covered)
+    let mut active_order = Vec::new();
+    let mut active_ancestor_card_ids = Vec::new();
+    let mut reverted_card_ids = Vec::new();
+    let mut covered_card_ids = Vec::new();
+    if let Some(head_id) = active_branch.and_then(|b| b.head_commit_id)
+        && let Some(proj) = project_branch_loaded(conn, &graph, head_id)?
+    {
+        let mut seen_ord = HashSet::new();
+        for entry in &proj.entries {
+            if let Some(card_id) = commit_to_card.get(&entry.commit_id())
+                && seen_ord.insert(card_id.clone())
+            {
+                active_order.push(card_id.clone());
+            }
+        }
+        let mut seen_anc = HashSet::new();
+        for cid in &proj.ancestor_commits {
+            if let Some(card_id) = commit_to_card.get(cid)
+                && seen_anc.insert(card_id.clone())
+            {
+                active_ancestor_card_ids.push(card_id.clone());
+            }
+        }
+        let mut seen_rev = HashSet::new();
+        for cid in &proj.reverted_commits {
+            if let Some(card_id) = commit_to_card.get(cid)
+                && seen_rev.insert(card_id.clone())
+            {
+                reverted_card_ids.push(card_id.clone());
+            }
+        }
+        let mut seen_cov = HashSet::new();
+        for cid in &proj.covered_commits {
+            if let Some(raw) = graph.commits.get(cid)
+                && !matches!(raw.kind.as_str(), "system_block" | "event_source" | "revert")
+                && let Some(card_id) = commit_to_card.get(cid)
+                && seen_cov.insert(card_id.clone())
+            {
+                covered_card_ids.push(card_id.clone());
+            }
+        }
+    }
+
+    let branch_ptrs = branches_list
+        .into_iter()
+        .map(|b| {
+            let head_card_id = b
+                .head_commit_id
+                .and_then(|cid| commit_to_card.get(&cid).cloned());
+            GraphBranchPointer {
+                id: b.id,
+                title: b.title,
+                head_commit_id: b.head_commit_id,
+                head_card_id,
+                status: b.status,
+                model_id: b.model_id,
+                runner_node_id: b.runner_node_id,
+            }
+        })
+        .collect();
+
+    Ok(GlobalGraphView {
+        active_branch_id,
+        branches: branch_ptrs,
         active_order,
+        active_ancestor_card_ids,
+        reverted_card_ids,
         covered_card_ids,
         cards,
         edges,
-        triggers,
     })
-}
-
-fn assign_default_layout(cards: &mut [GraphCardView], edges: &[GraphEdgeView]) {
-    if cards.iter().all(|c| c.layout.pinned) {
-        return;
-    }
-    let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
-    for e in edges {
-        parents
-            .entry(e.to_card_id.as_str())
-            .or_default()
-            .push(e.from_card_id.as_str());
-    }
-    let mut layer: HashMap<String, usize> = HashMap::new();
-    // Compute topological layer = max(parent layer) + 1
-    let mut changed = true;
-    let mut guard = 0usize;
-    while changed && guard < cards.len() + 4 {
-        changed = false;
-        guard += 1;
-        for c in cards.iter() {
-            let want = parents
-                .get(c.card_id.as_str())
-                .map(|ps| {
-                    ps.iter()
-                        .filter_map(|p| layer.get(*p))
-                        .max()
-                        .map_or(0, |m| m + 1)
-                })
-                .unwrap_or(0);
-            if layer.get(&c.card_id).copied().unwrap_or(0) < want {
-                layer.insert(c.card_id.clone(), want);
-                changed = true;
-            }
-        }
-    }
-    let mut buckets: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (idx, c) in cards.iter().enumerate() {
-        let l = layer.get(&c.card_id).copied().unwrap_or(0);
-        buckets.entry(l).or_default().push(idx);
-    }
-    let col_w = 340.0;
-    let row_h = 230.0;
-    for (lvl, mut indices) in buckets {
-        indices.sort_by(|&a, &b| {
-            let ca = &cards[a];
-            let cb = &cards[b];
-            let ka = matches!(ca.kind.as_str(), "system_block" | "content_block");
-            let kb = matches!(cb.kind.as_str(), "system_block" | "content_block");
-            kb.cmp(&ka).then_with(|| ca.created_at.cmp(&cb.created_at))
-        });
-        let total_w = (indices.len().saturating_sub(1) as f64) * col_w;
-        for (slot, idx) in indices.into_iter().enumerate() {
-            if !cards[idx].layout.pinned {
-                cards[idx].layout.x = (slot as f64) * col_w - total_w / 2.0;
-                cards[idx].layout.y = (lvl as f64) * row_h;
-            }
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct TurnDetailResp {
-    turn_group_id: String,
-    node_ids: Vec<ContextNodeId>,
-    items: Vec<Value>,
 }
 
 async fn get_turn_detail(
     State(app): State<App>,
-    Path((sid, turn_group_id)): Path<(SessionId, String)>,
-) -> Result<Json<TurnDetailResp>> {
-    crate::api::sync_session_if_clustered(&app, sid).await?;
+    Path(turn_id): Path<String>,
+) -> Result<Json<Value>> {
+    crate::api::sync_graph_if_clustered(&app).await?;
     let resp = app
         .db
         .call(move |s| {
-            session(&s.conn, sid)?;
             let mut stmt = s.conn.prepare_cached(
-                "SELECT n.id, i.id, i.kind, i.payload, i.target_id, i.llm_call_id, i.origin_node_id
-                 FROM context_nodes n
-                 JOIN items i ON i.id = n.item_id AND i.session_id = n.session_id
-                 WHERE n.session_id = ?1 AND (n.turn_group_id = ?2 OR n.id = ?2)
-                 ORDER BY n.depth ASC, n.id ASC",
+                "SELECT c.id, c.depth, c.kind, c.item_id, i.kind, i.payload, i.llm_call_id
+                 FROM commits c
+                 LEFT JOIN items i ON i.id = c.item_id
+                 WHERE c.turn_id = ?1 OR c.id = ?1
+                 ORDER BY c.depth ASC, c.id ASC",
             )?;
-            let mut node_ids = Vec::new();
-            let mut items = Vec::new();
-            let mut rows = stmt.query(params![sid, &turn_group_id])?;
-            while let Some(r) = rows.next()? {
-                let nid: ContextNodeId = r.get(0)?;
-                let iid: ItemId = r.get(1)?;
-                let kind: String = r.get(2)?;
-                let payload: Value = r.get(3)?;
-                let target_id: Option<ItemId> = r.get(4)?;
-                let llm_call_id: Option<crate::id::CallId> = r.get(5)?;
-                let origin_node_id: String = r.get(6)?;
-                node_ids.push(nid);
-                items.push(json!({
-                    "id": iid,
-                    "kind": kind,
-                    "payload": payload,
-                    "target_id": target_id,
-                    "llm_call_id": llm_call_id,
-                    "created_at": iid.timestamp_ms(),
-                    "origin_node_id": origin_node_id,
-                }));
+            let rows = stmt
+                .query_map([&turn_id], |r| {
+                    let commit_id: CommitId = r.get(0)?;
+                    let depth: i64 = r.get(1)?;
+                    let ckind: String = r.get(2)?;
+                    let item_id: Option<ItemId> = r.get(3)?;
+                    let ikind: Option<String> = r.get(4)?;
+                    let payload: Option<Value> = r.get(5)?;
+                    let call_id: Option<crate::id::CallId> = r.get(6)?;
+                    Ok(json!({
+                        "commit_id": commit_id,
+                        "depth": depth,
+                        "commit_kind": ckind,
+                        "item_id": item_id,
+                        "kind": ikind,
+                        "payload": payload,
+                        "llm_call_id": call_id,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if rows.is_empty() {
+                return Err(Error::not_found("turn not found"));
             }
-            if items.is_empty() {
-                return Err(Error(StatusCode::NOT_FOUND, "turn not found".into()));
-            }
-            Ok(TurnDetailResp {
-                turn_group_id,
-                node_ids,
-                items,
-            })
+            Ok(json!({ "turn_id": turn_id, "commits": rows }))
         })
         .await?;
     Ok(Json(resp))
 }
 
-async fn create_node(
+async fn search_graph(
     State(app): State<App>,
-    Path(sid): Path<SessionId>,
-    Json(req): Json<CreateNodeReq>,
-) -> Result<(StatusCode, Json<NodeResp>)> {
-    if app.exec.presence().known_peer_count() > 0
-        && let WriterTarget::Remote(_) = app.exec.resolve_session_writer(sid, false).await?
-    {
-        return Err(Error::conflict(
-            "session is actively running on another node; pause before editing graph",
-        ));
+    Query(q): Query<SearchQuery>,
+) -> Result<Json<Value>> {
+    let needle = q.q.trim().to_lowercase();
+    let limit = q.limit.unwrap_or(40).clamp(1, 100);
+    let resp = app
+        .db
+        .call(move |s| {
+            let branches: Vec<store::Branch> = store::list_branches(&s.conn)?
+                .into_iter()
+                .map(|b| s.branch_view(b))
+                .collect();
+            let mut results = Vec::new();
+            for br in &branches {
+                let hay = format!("{} {}", br.title, br.id).to_lowercase();
+                if needle.is_empty() || hay.contains(&needle) {
+                    results.push(json!({
+                        "type": "branch",
+                        "id": br.id,
+                        "commit_id": br.head_commit_id,
+                        "label": if br.title.is_empty() { br.id.to_string() } else { br.title.clone() },
+                        "sub": format!("{:?}", br.status),
+                    }));
+                }
+            }
+            let mut stmt = s.conn.prepare_cached(
+                "SELECT c.id, c.kind, c.turn_id, c.payload, i.kind, i.payload
+                 FROM commits c
+                 LEFT JOIN items i ON i.id = c.item_id
+                 ORDER BY c.id DESC",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut seen_cards = HashSet::new();
+            while let Some(r) = rows.next()? {
+                if results.len() >= limit {
+                    break;
+                }
+                let cid: CommitId = r.get(0)?;
+                let ckind: String = r.get(1)?;
+                let turn_id: Option<String> = r.get(2)?;
+                let cpayload: String = r.get(3)?;
+                let ikind: Option<String> = r.get(4)?;
+                let ipayload: Option<String> = r.get(5)?;
+                let card_id = turn_id.clone().unwrap_or_else(|| cid.to_string());
+                let hay = format!(
+                    "{} {} {} {}",
+                    cid,
+                    ckind,
+                    cpayload,
+                    ipayload.as_deref().unwrap_or("")
+                )
+                .to_lowercase();
+                if needle.is_empty() || hay.contains(&needle) {
+                    if !seen_cards.insert(card_id.clone()) {
+                        continue;
+                    }
+                    let preview = if let Some(ip) = ipayload.as_deref()
+                        && let Ok(v) = serde_json::from_str::<Value>(ip)
+                    {
+                        extract_preview_from_content(&v["content"], 60).0
+                    } else if let Ok(v) = serde_json::from_str::<Value>(&cpayload) {
+                        v.get("title")
+                            .or_else(|| v.get("text"))
+                            .or_else(|| v.get("summary"))
+                            .or_else(|| v.get("reason"))
+                            .and_then(Value::as_str)
+                            .map(|s| preview_chars(s, 60))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    results.push(json!({
+                        "type": "commit",
+                        "id": cid,
+                        "card_id": card_id,
+                        "commit_id": cid,
+                        "kind": ikind.unwrap_or(ckind),
+                        "label": if preview.is_empty() { cid.to_string() } else { preview.clone() },
+                        "sub": cid.to_string(),
+                    }));
+                }
+            }
+            Ok(json!({ "results": results }))
+        })
+        .await?;
+    Ok(Json(resp))
+}
+
+async fn post_gc(State(app): State<App>) -> Result<Json<Value>> {
+    let removed = app
+        .db
+        .write(|tx| run_orphan_gc(tx), |_, n| Ok(n))
+        .await?;
+    app.streams.publish_global("graph.changed", json!({ "gc_removed": removed }));
+    Ok(Json(json!({ "removed_commits": removed })))
+}
+
+async fn create_commit(
+    State(app): State<App>,
+    Json(req): Json<CreateCommitReq>,
+) -> Result<(StatusCode, Json<CommitResp>)> {
+    if let Some(bid) = req.advance_branch_id {
+        if let WriterTarget::Remote(peer) = app.exec.resolve_branch_writer(bid, true).await? {
+            return Err(Error::conflict(format!(
+                "branch is currently running on remote node {peer}"
+            )));
+        }
     }
     let layout = req.x.zip(req.y);
-    let kind = req.kind;
-    let payload = req.payload;
+    let kind = req.kind.clone();
+    let payload = req.payload.clone();
     let send_to_llm = req.send_to_llm;
-    let set_active_head = req.set_active_head;
-    let parent_ids = req.parent_ids;
+    let advance_bid = req.advance_branch_id;
+    let cid = app
+        .db
+        .write(
+            move |tx| {
+                insert_commit(
+                    tx,
+                    &req.kind,
+                    &req.parent_ids,
+                    &req.payload,
+                    req.send_to_llm,
+                    req.advance_branch_id,
+                    layout,
+                )
+            },
+            move |s, cid| {
+                if let Some(bid) = advance_bid {
+                    s.bump_view_rev(bid);
+                    s.streams.publish_branch(bid, "branch.reset", json!({}));
+                }
+                s.streams.publish_global("graph.changed", json!({ "commit_id": cid }));
+                Ok(cid)
+            },
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(CommitResp {
+            id: cid,
+            kind,
+            payload,
+            send_to_llm,
+        }),
+    ))
+}
+
+async fn update_commit(
+    State(app): State<App>,
+    Path(cid): Path<CommitId>,
+    Json(req): Json<UpdateCommitReq>,
+) -> Result<Json<CommitResp>> {
     let resp = app
         .db
         .write(
             move |tx| {
-                let nid = insert_graph_node(
-                    tx,
-                    sid,
-                    &kind,
-                    &parent_ids,
-                    &payload,
-                    send_to_llm,
-                    set_active_head,
-                    layout,
-                )?;
-                Ok((
-                    NodeResp {
-                        id: nid,
-                        session_id: sid,
-                        kind: kind.clone(),
-                        payload: payload.clone(),
-                        send_to_llm: kind != "custom" && send_to_llm,
-                    },
-                    session(tx, sid)?,
-                ))
-            },
-            move |s, (resp, updated)| {
-                let view = s.bump_view_rev(sid);
-                s.streams
-                    .publish_session(sid, "graph.updated", json!({ "view": view, "node_id": resp.id }));
-                if set_active_head {
-                    s.publish_session_updated(sid, updated);
+                let row: Option<(String, bool)> = tx
+                    .prepare_cached("SELECT kind, send_to_llm FROM commits WHERE id=?1")?
+                    .query_row([cid], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))
+                    .optional()?;
+                let Some((kind, send_to_llm)) = row else {
+                    return Err(Error::not_found("commit not found"));
+                };
+                if !matches!(
+                    kind.as_str(),
+                    "system_block" | "content_block" | "event_source" | "custom"
+                ) {
+                    return Err(Error::conflict(
+                        "only detached block commits can be edited in place",
+                    ));
                 }
+                if is_commit_attached(tx.conn, cid)? {
+                    return Err(Error::conflict(
+                        "commit is already attached to a branch; use POST /branches/{bid}/replace-commit to append revert + new version",
+                    ));
+                }
+                let payload = if kind == "content_block" {
+                    normalize_content_block_payload(&req.payload)
+                } else {
+                    req.payload.clone()
+                };
+                validate_commit_payload(tx, &kind, &payload, None)?;
+                let ts = tx.tick_hlc()?;
+                let mseq = next_origin_seq(tx, GRAPH_MUT_SCOPE, tx.node_id)?;
+                tx.prepare_cached(
+                    "UPDATE commits SET payload=?2, payload_ts=?3, mut_node_id=?4, mut_seq=?5 WHERE id=?1",
+                )?
+                .execute(params![cid, &payload, ts, tx.node_id, mseq])?;
+                if kind == "content_block" {
+                    index_content_block_attachments_value(tx.conn, cid, &payload, true)?;
+                }
+                tx.stage_graph();
+                Ok(CommitResp {
+                    id: cid,
+                    kind,
+                    payload,
+                    send_to_llm,
+                })
+            },
+            |s, resp| {
+                s.streams
+                    .publish_global("graph.changed", json!({ "commit_id": resp.id }));
+                Ok(resp)
+            },
+        )
+        .await?;
+    Ok(Json(resp))
+}
+
+async fn delete_commit(
+    State(app): State<App>,
+    Path(cid): Path<CommitId>,
+) -> Result<StatusCode> {
+    app.db
+        .write(
+            move |tx| {
+                let exists: bool = tx
+                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM commits WHERE id=?1)")?
+                    .query_row([cid], |r| r.get(0))?;
+                if !exists {
+                    return Err(Error::not_found("commit not found"));
+                }
+                if is_commit_attached(tx.conn, cid)? {
+                    return Err(Error::conflict(
+                        "commit is attached to a branch; append a revert commit on that branch instead",
+                    ));
+                }
+                tx.prepare_cached("DELETE FROM commit_edges WHERE child_id=?1 OR parent_id=?1")?
+                    .execute([cid])?;
+                tx.prepare_cached("DELETE FROM commit_layout WHERE commit_id=?1")?
+                    .execute([cid.as_str()])?;
+                tx.prepare_cached("DELETE FROM item_attachments WHERE item_id=?1")?
+                    .execute([cid.as_str()])?;
+                tx.prepare_cached("DELETE FROM commits WHERE id=?1")?
+                    .execute([cid])?;
+                Ok(())
+            },
+            move |s, ()| {
+                s.streams
+                    .publish_global("graph.changed", json!({ "deleted_commit_id": cid }));
+                Ok(())
+            },
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn put_edge(State(app): State<App>, Json(req): Json<EdgeReq>) -> Result<StatusCode> {
+    app.db
+        .write(
+            move |tx| {
+                let child_kind: Option<String> = tx
+                    .prepare_cached("SELECT kind FROM commits WHERE id=?1")?
+                    .query_row([req.child_id], |r| r.get(0))
+                    .optional()?;
+                let Some(child_kind) = child_kind else {
+                    return Err(Error::not_found("child commit not found"));
+                };
+                let parent_exists: bool = tx
+                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM commits WHERE id=?1)")?
+                    .query_row([req.parent_id], |r| r.get(0))?;
+                if !parent_exists {
+                    return Err(Error::not_found("parent commit not found"));
+                }
+                // Protect immutability: only detached resource blocks may receive a new incoming edge inline
+                if !matches!(
+                    child_kind.as_str(),
+                    "system_block" | "content_block" | "event_source"
+                ) || is_commit_attached(tx.conn, req.child_id)?
+                {
+                    return Err(Error::conflict(
+                        "immutable history commits cannot gain new parents; wire into a new turn instead",
+                    ));
+                }
+                if would_create_cycle(tx, req.child_id, req.parent_id)? {
+                    return Err(Error::conflict("adding this edge would create a cycle"));
+                }
+                let ord = match req.ord {
+                    Some(o) if o >= 0 => o,
+                    _ => {
+                        let max_ord: i64 = tx
+                            .prepare_cached(
+                                "SELECT coalesce(max(ord), -1) FROM commit_edges WHERE child_id=?1 AND deleted=0",
+                            )?
+                            .query_row([req.child_id], |r| r.get(0))?;
+                        max_ord + 1
+                    }
+                };
+                let ts = tx.tick_hlc()?;
+                let eseq = next_origin_seq(tx, GRAPH_MUT_SCOPE, tx.node_id)?;
+                tx.prepare_cached(
+                    "INSERT INTO commit_edges(child_id, parent_id, ord, deleted, hlc_ts, origin_node_id, origin_seq)
+                     VALUES(?1, ?2, ?3, 0, ?4, ?5, ?6)
+                     ON CONFLICT(child_id, parent_id) DO UPDATE SET
+                        ord=excluded.ord, deleted=0, hlc_ts=excluded.hlc_ts,
+                        origin_node_id=excluded.origin_node_id, origin_seq=excluded.origin_seq",
+                )?
+                .execute(params![req.child_id, req.parent_id, ord, ts, tx.node_id, eseq])?;
+
+                // Advance any branch whose head was parent_id (or explicitly requested advance_branch_id)
+                let to_advance: Vec<BranchId> = if let Some(bid) = req.advance_branch_id {
+                    vec![bid]
+                } else {
+                    tx.prepare_cached(
+                        "SELECT id FROM branches WHERE deleted=0 AND head_commit_id=?1",
+                    )?
+                    .query_map([req.parent_id], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                for bid in to_advance {
+                    advance_branch_head(tx, bid, req.child_id, Some(crate::utc::now_ms()))?;
+                }
+                tx.stage_graph();
+                Ok(())
+            },
+            |s, ()| {
+                s.streams.publish_global("graph.changed", json!({}));
+                Ok(())
+            },
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_edge(State(app): State<App>, Json(req): Json<EdgeReq>) -> Result<StatusCode> {
+    app.db
+        .write(
+            move |tx| {
+                let child_kind: Option<String> = tx
+                    .prepare_cached("SELECT kind FROM commits WHERE id=?1")?
+                    .query_row([req.child_id], |r| r.get(0))
+                    .optional()?;
+                let Some(child_kind) = child_kind else {
+                    return Err(Error::not_found("child commit not found"));
+                };
+                if !matches!(
+                    child_kind.as_str(),
+                    "system_block" | "content_block" | "event_source"
+                ) || is_commit_attached(tx.conn, req.child_id)?
+                {
+                    return Err(Error::conflict(
+                        "immutable history edges cannot be disconnected; append a revert commit instead",
+                    ));
+                }
+                let ts = tx.tick_hlc()?;
+                let eseq = next_origin_seq(tx, GRAPH_MUT_SCOPE, tx.node_id)?;
+                tx.prepare_cached(
+                    "UPDATE commit_edges SET deleted=1, hlc_ts=?3, origin_node_id=?4, origin_seq=?5
+                     WHERE child_id=?1 AND parent_id=?2",
+                )?
+                .execute(params![req.child_id, req.parent_id, ts, tx.node_id, eseq])?;
+                tx.stage_graph();
+                Ok(())
+            },
+            |s, ()| {
+                s.streams.publish_global("graph.changed", json!({}));
+                Ok(())
+            },
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn patch_layout(
+    State(app): State<App>,
+    Json(req): Json<LayoutPatchReq>,
+) -> Result<StatusCode> {
+    if req.layouts.len() > 2048 {
+        return Err(Error::bad("at most 2048 layout entries per batch"));
+    }
+    app.db
+        .write(
+            move |tx| {
+                for entry in &req.layouts {
+                    if !entry.x.is_finite() || !entry.y.is_finite() {
+                        return Err(Error::bad("layout x/y must be finite numbers"));
+                    }
+                    upsert_commit_layout(
+                        tx,
+                        &entry.commit_id,
+                        entry.x,
+                        entry.y,
+                        entry.collapsed,
+                        entry.color.as_deref(),
+                    )?;
+                }
+                Ok(())
+            },
+            |_, ()| Ok(()),
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn revert_on_branch(
+    State(app): State<App>,
+    Path(bid): Path<BranchId>,
+    Json(req): Json<RevertReq>,
+) -> Result<(StatusCode, Json<CommitResp>)> {
+    if let WriterTarget::Remote(peer) = app.exec.resolve_branch_writer(bid, true).await? {
+        return Err(Error::conflict(format!(
+            "branch is currently running on remote node {peer}"
+        )));
+    }
+    let layout = req.x.zip(req.y);
+    let resp = app
+        .db
+        .write(
+            move |tx| {
+                let cur = branch(tx, bid)?;
+                if matches!(cur.status, BranchStatus::Running | BranchStatus::Pausing) {
+                    return Err(Error::conflict("pause the branch before reverting a commit"));
+                }
+                let Some(head) = cur.head_commit_id else {
+                    return Err(Error::bad("branch has no commits to revert"));
+                };
+                let title = req.title.unwrap_or_else(|| {
+                    if req.target_commit_ids.len() == 1 {
+                        format!("撤销 {}", req.target_commit_ids[0])
+                    } else {
+                        format!("撤销 {} 个节点", req.target_commit_ids.len())
+                    }
+                });
+                let payload = json!({
+                    "title": title,
+                    "target_commit_ids": req.target_commit_ids,
+                    "reason": req.reason,
+                });
+                let cid = insert_commit(tx, "revert", &[head], &payload, false, Some(bid), layout)?;
+                Ok(CommitResp {
+                    id: cid,
+                    kind: "revert".into(),
+                    payload,
+                    send_to_llm: false,
+                })
+            },
+            move |s, resp| {
+                s.bump_view_rev(bid);
+                s.streams.publish_branch(bid, "branch.reset", json!({}));
+                s.streams
+                    .publish_global("graph.changed", json!({ "branch_id": bid, "commit_id": resp.id }));
                 Ok(resp)
             },
         )
@@ -1807,352 +2459,176 @@ async fn create_node(
     Ok((StatusCode::CREATED, Json(resp)))
 }
 
-async fn update_node(
+async fn replace_commit_on_branch(
     State(app): State<App>,
-    Path((sid, nid)): Path<(SessionId, ContextNodeId)>,
-    Json(req): Json<UpdateNodeReq>,
-) -> Result<Json<NodeResp>> {
-    let payload = req.payload;
+    Path(bid): Path<BranchId>,
+    Json(req): Json<ReplaceCommitReq>,
+) -> Result<(StatusCode, Json<Value>)> {
+    if let WriterTarget::Remote(peer) = app.exec.resolve_branch_writer(bid, true).await? {
+        return Err(Error::conflict(format!(
+            "branch is currently running on remote node {peer}"
+        )));
+    }
     let resp = app
         .db
         .write(
             move |tx| {
-                let cur = assert_session_paused(tx, sid, "pause session before editing graph nodes")?;
-                let kind: String = tx
-                    .prepare_cached(
-                        "SELECT kind FROM context_nodes WHERE id=?1 AND session_id=?2",
-                    )?
-                    .query_row(params![nid, sid], |r| r.get(0))?;
-                if !matches!(kind.as_str(), "system_block" | "content_block") {
+                let cur = branch(tx, bid)?;
+                if matches!(cur.status, BranchStatus::Running | BranchStatus::Pausing) {
+                    return Err(Error::conflict("pause the branch before replacing a commit"));
+                }
+                let Some(head) = cur.head_commit_id else {
+                    return Err(Error::bad("branch has no head commit"));
+                };
+                let old_kind: Option<String> = tx
+                    .prepare_cached("SELECT kind FROM commits WHERE id=?1")?
+                    .query_row([req.target_commit_id], |r| r.get(0))
+                    .optional()?;
+                let Some(old_kind) = old_kind else {
+                    return Err(Error::not_found("target commit not found"));
+                };
+                if !matches!(
+                    old_kind.as_str(),
+                    "system_block" | "content_block" | "event_source"
+                ) {
                     return Err(Error::bad(
-                        "only system_block and content_block nodes can be edited in place",
+                        "replace-commit only supports system_block, content_block, and event_source",
                     ));
                 }
-                validate_block_payload(tx, cur.model_id, &kind, &payload)?;
-                let ts = tx.tick_hlc()?;
-                let mseq = next_origin_seq(tx, &session_mut_scope(sid), tx.node_id)?;
-                tx.prepare_cached(
-                    "UPDATE context_nodes
-                     SET payload=?3, payload_ts=?4, mut_node_id=?5, mut_seq=?6
-                     WHERE id=?1 AND session_id=?2",
-                )?
-                .execute(params![nid, sid, payload, ts, tx.node_id, mseq])?;
-                if kind == "content_block" {
-                    index_content_block_attachments_value(tx.conn, sid, nid, &payload, true)?;
+                let rev_payload = json!({
+                    "title": format!("撤销旧版 {}", req.target_commit_id),
+                    "target_commit_ids": [req.target_commit_id],
+                    "reason": req.reason.unwrap_or_else(|| "替换为新版本".into()),
+                });
+                let rev_layout = req.x.zip(req.y);
+                let rev_id = insert_commit(
+                    tx,
+                    "revert",
+                    &[head],
+                    &rev_payload,
+                    false,
+                    Some(bid),
+                    rev_layout,
+                )?;
+                let new_layout = rev_layout.map(|(x, y)| (x, y + 175.0));
+                let new_id = insert_commit(
+                    tx,
+                    &old_kind,
+                    &[rev_id],
+                    &req.payload,
+                    old_kind != "event_source",
+                    Some(bid),
+                    new_layout,
+                )?;
+                Ok(json!({
+                    "revert_commit_id": rev_id,
+                    "new_commit_id": new_id,
+                    "kind": old_kind,
+                }))
+            },
+            move |s, resp| {
+                s.bump_view_rev(bid);
+                s.streams.publish_branch(bid, "branch.reset", json!({}));
+                s.streams
+                    .publish_global("graph.changed", json!({ "branch_id": bid }));
+                Ok(resp)
+            },
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(resp)))
+}
+
+async fn compact_branch(
+    State(app): State<App>,
+    Path(bid): Path<BranchId>,
+    body: Option<Json<CompactReq>>,
+) -> Result<(StatusCode, Json<CommitResp>)> {
+    if let WriterTarget::Remote(peer) = app.exec.resolve_branch_writer(bid, true).await? {
+        return Err(Error::conflict(format!(
+            "branch is currently running on remote node {peer}"
+        )));
+    }
+    let req = body.map(|b| b.0).unwrap_or(CompactReq {
+        keep_recent_turns: None,
+        x: None,
+        y: None,
+    });
+    let keep_recent = req.keep_recent_turns.unwrap_or(1).max(1);
+    let layout = req.x.zip(req.y);
+
+    let resp = app
+        .db
+        .write(
+            move |tx| {
+                let cur = branch(tx, bid)?;
+                if matches!(cur.status, BranchStatus::Running | BranchStatus::Pausing) {
+                    return Err(Error::conflict("pause the branch before compacting"));
                 }
-                tx.invalidate_validation(sid);
-                touch_session_body(tx, sid)?;
-                tx.stage_session(sid);
-                Ok(NodeResp {
-                    id: nid,
-                    session_id: sid,
-                    kind,
+                let Some(head) = cur.head_commit_id else {
+                    return Err(Error::bad("branch has no commits to compact"));
+                };
+                let Some(proj) = project_branch(tx.conn, head)? else {
+                    return Err(Error::conflict("branch projection is incomplete"));
+                };
+                // Find distinct turn_ids in active entries
+                let mut turn_roots: Vec<(String, CommitId)> = Vec::new();
+                let mut seen_turns: HashSet<String> = HashSet::new();
+                for entry in &proj.entries {
+                    if let ActiveEntry::MessageItem { commit_id, .. } = entry {
+                        let tid: String = tx
+                            .prepare_cached("SELECT coalesce(turn_id, id) FROM commits WHERE id=?1")?
+                            .query_row([commit_id], |r| r.get(0))?;
+                        if seen_turns.insert(tid.clone()) {
+                            turn_roots.push((tid, *commit_id));
+                        }
+                    }
+                }
+                if turn_roots.len() <= keep_recent {
+                    return Err(Error::bad("not enough active turns to compact"));
+                }
+                let fold_count = turn_roots.len() - keep_recent;
+                let kept_from = turn_roots[fold_count].1;
+                let summary = format!(
+                    "已折叠较早的 {} 个回合（保留最近 {} 个回合、全部系统提示词块与活跃事件源）。",
+                    fold_count, keep_recent
+                );
+                let payload = json!({
+                    "title": "compaction",
+                    "kept_from_commit_id": kept_from,
+                    "folded_turns": fold_count,
+                    "summary": summary,
+                });
+                let cid = insert_commit(tx, "checkpoint", &[head], &payload, true, Some(bid), layout)?;
+                Ok(CommitResp {
+                    id: cid,
+                    kind: "checkpoint".into(),
                     payload,
                     send_to_llm: true,
                 })
             },
             move |s, resp| {
-                let view = s.bump_view_rev(sid);
-                s.streams.publish_session(
-                    sid,
-                    "graph.updated",
-                    json!({ "view": view, "node_id": resp.id }),
-                );
+                s.bump_view_rev(bid);
+                s.streams.publish_branch(bid, "branch.reset", json!({}));
+                s.streams
+                    .publish_global("graph.changed", json!({ "branch_id": bid, "commit_id": resp.id }));
                 Ok(resp)
             },
         )
         .await?;
-    Ok(Json(resp))
+    Ok((StatusCode::CREATED, Json(resp)))
 }
 
-async fn delete_node(
-    State(app): State<App>,
-    Path((sid, nid)): Path<(SessionId, ContextNodeId)>,
-) -> Result<StatusCode> {
-    app.db
-        .write(
-            move |tx| {
-                let cur = assert_session_paused(tx, sid, "pause session before deleting graph nodes")?;
-                let kind: String = tx
-                    .prepare_cached(
-                        "SELECT kind FROM context_nodes WHERE id=?1 AND session_id=?2",
-                    )?
-                    .query_row(params![nid, sid], |r| r.get(0))?;
-                if !matches!(kind.as_str(), "system_block" | "content_block" | "custom") {
-                    return Err(Error::bad(
-                        "cannot delete message_item or checkpoint nodes directly; prune branch instead",
-                    ));
-                }
-                let ts = tx.tick_hlc()?;
-                let scope = session_scope(sid);
-                let mut_scope = session_mut_scope(sid);
-                // Soft-delete all incident edges first so dependents remain valid.
-                let incident: Vec<(ContextNodeId, ContextNodeId)> = {
-                    let mut stmt = tx.prepare_cached(
-                        "SELECT child_id, parent_id FROM context_edges
-                         WHERE session_id=?1 AND deleted=0 AND (child_id=?2 OR parent_id=?2)",
-                    )?;
-                    stmt.query_map(params![sid, nid], |r| Ok((r.get(0)?, r.get(1)?)))?
-                        .collect::<rusqlite::Result<Vec<_>>>()?
-                };
-                for (c, p) in incident {
-                    let seq = next_origin_seq(tx, &mut_scope, tx.node_id)?;
-                    tx.prepare_cached(
-                        "UPDATE context_edges SET deleted=1, hlc_ts=?4, origin_node_id=?5, origin_seq=?6
-                         WHERE session_id=?1 AND child_id=?2 AND parent_id=?3",
-                    )?
-                    .execute(params![sid, c, p, ts, tx.node_id, seq])?;
-                }
-                let pseq = next_origin_seq(tx, &scope, tx.node_id)?;
-                tx.prepare_cached(
-                    "INSERT INTO pruned_context_nodes(context_node_id, session_id, origin_node_id, origin_seq)
-                     VALUES(?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
-                )?
-                .execute(params![nid, sid, tx.node_id, pseq])?;
-                if cur.active_head == Some(nid) {
-                    let rev = next_catalog_rev(tx)?;
-                    tx.prepare_cached(
-                        "UPDATE sessions SET active_head=NULL, active_head_ts=?2, sync_rev=?3 WHERE id=?1",
-                    )?
-                    .execute(params![sid, ts, rev])?;
-                    tx.stage_catalog();
-                }
-                rebuild_session_leaves(tx, sid)?;
-                crate::cluster::ledger::reconcile_active_context(tx, sid)?;
-                touch_session_body(tx, sid)?;
-                tx.stage_session(sid);
-                Ok(())
-            },
-            move |s, ()| {
-                let view = s.bump_view_rev(sid);
-                s.streams
-                    .publish_session(sid, "graph.updated", json!({ "view": view, "deleted": nid }));
-                Ok(())
-            },
-        )
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn put_edge(
-    State(app): State<App>,
-    Path(sid): Path<SessionId>,
-    Json(req): Json<EdgeReq>,
-) -> Result<Json<Value>> {
-    let parent_id = req.parent_id;
-    let child_id = req.child_id;
-    let ord_req = req.ord;
-    let out = app
-        .db
-        .write(
-            move |tx| {
-                let cur = assert_session_paused(tx, sid, "pause session before modifying graph edges")?;
-                for nid in [parent_id, child_id] {
-                    let exists: bool = tx
-                        .prepare_cached(
-                            "SELECT EXISTS(SELECT 1 FROM context_nodes WHERE id=?1 AND session_id=?2)",
-                        )?
-                        .query_row(params![nid, sid], |r| r.get(0))?;
-                    if !exists {
-                        return Err(Error::bad(format!("node {nid} not found in session")));
-                    }
-                }
-                if would_create_cycle(tx, sid, child_id, parent_id)? {
-                    return Err(Error::bad("edge would create a cycle in the context graph"));
-                }
-                if !is_valid_branch_point(tx, sid, parent_id)? {
-                    return Err(Error::conflict(
-                        "parent node is incomplete or has unclosed tool calls",
-                    ));
-                }
-                let ord = match ord_req {
-                    Some(v) if v >= 0 => v,
-                    Some(_) => return Err(Error::bad("ord must be >= 0")),
-                    None => {
-                        let max_ord: Option<i64> = tx
-                            .prepare_cached(
-                                "SELECT max(ord) FROM context_edges
-                                 WHERE session_id=?1 AND child_id=?2 AND deleted=0",
-                            )?
-                            .query_row(params![sid, child_id], |r| r.get(0))?;
-                        max_ord.map_or(0, |m| m + 1)
-                    }
-                };
-                let ts = tx.tick_hlc()?;
-                let mut_scope = session_mut_scope(sid);
-                let seq = next_origin_seq(tx, &mut_scope, tx.node_id)?;
-                tx.prepare_cached(
-                    "INSERT INTO context_edges(session_id, child_id, parent_id, ord, deleted, hlc_ts, origin_node_id, origin_seq)
-                     VALUES(?1, ?2, ?3, ?4, 0, ?5, ?6, ?7)
-                     ON CONFLICT(session_id, child_id, parent_id)
-                     DO UPDATE SET ord=excluded.ord, deleted=0, hlc_ts=excluded.hlc_ts, origin_node_id=excluded.origin_node_id, origin_seq=excluded.origin_seq",
-                )?
-                .execute(params![sid, child_id, parent_id, ord, ts, tx.node_id, seq])?;
-                rebuild_session_leaves(tx, sid)?;
-                let changed = crate::cluster::ledger::reconcile_active_context(tx, sid)?;
-                let (modalities, _, _, protocol) =
-                    crate::catalog::available_capabilities(tx, cur.model_id)?;
-                let end = store::max_context_position(tx, sid)?;
-                crate::media::check_call_input(
-                    tx,
-                    sid,
-                    cur.model_id,
-                    protocol,
-                    &modalities,
-                    end,
-                    cur.active_head,
-                )?;
-                touch_session_body(tx, sid)?;
-                tx.stage_session(sid);
-                Ok((
-                    json!({ "parent_id": parent_id, "child_id": child_id, "ord": ord }),
-                    !matches!(changed, ActiveContextChange::Unchanged),
-                ))
-            },
-            move |s, (val, reset)| {
-                publish_edge_change(s, sid, reset);
-                Ok(val)
-            },
-        )
-        .await?;
-    Ok(Json(out))
-}
-
-async fn delete_edge(
-    State(app): State<App>,
-    Path(sid): Path<SessionId>,
-    Json(req): Json<EdgeReq>,
-) -> Result<StatusCode> {
-    let parent_id = req.parent_id;
-    let child_id = req.child_id;
-    app.db
-        .write(
-            move |tx| {
-                assert_session_paused(tx, sid, "pause session before modifying graph edges")?;
-                // Guard against tearing apart an intra-step tool call / output chain.
-                let child_info: Option<(String, Option<ItemId>)> = tx
-                    .prepare_cached(
-                        "SELECT kind, item_id FROM context_nodes WHERE id=?1 AND session_id=?2",
-                    )?
-                    .query_row(params![child_id, sid], |r| Ok((r.get(0)?, r.get(1)?)))
-                    .optional()?;
-                if let Some((ckind, Some(ciid))) = child_info
-                    && ckind == "message_item"
-                {
-                    let ikind: String = tx
-                        .prepare_cached("SELECT kind FROM items WHERE id=?1 AND session_id=?2")?
-                        .query_row(params![ciid, sid], |r| r.get(0))?;
-                    if ikind == "function_call_output" {
-                        return Err(Error::conflict(
-                            "cannot detach edge inside an active tool call/result step",
-                        ));
-                    }
-                }
-                let ts = tx.tick_hlc()?;
-                let seq = next_origin_seq(tx, &session_mut_scope(sid), tx.node_id)?;
-                tx.prepare_cached(
-                    "INSERT INTO context_edges(session_id, child_id, parent_id, ord, deleted, hlc_ts, origin_node_id, origin_seq)
-                     VALUES(?1, ?2, ?3, 0, 1, ?4, ?5, ?6)
-                     ON CONFLICT(session_id, child_id, parent_id)
-                     DO UPDATE SET deleted=1, hlc_ts=excluded.hlc_ts, origin_node_id=excluded.origin_node_id, origin_seq=excluded.origin_seq",
-                )?
-                .execute(params![sid, child_id, parent_id, ts, tx.node_id, seq])?;
-                rebuild_session_leaves(tx, sid)?;
-                let changed = crate::cluster::ledger::reconcile_active_context(tx, sid)?;
-                touch_session_body(tx, sid)?;
-                tx.stage_session(sid);
-                Ok(!matches!(changed, ActiveContextChange::Unchanged))
-            },
-            move |s, reset| {
-                publish_edge_change(s, sid, reset);
-                Ok(())
-            },
-        )
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-fn publish_edge_change(s: &mut store::Store, sid: SessionId, reset: bool) {
-    let view = s.bump_view_rev(sid);
-    if reset {
-        s.bump_reset_gen(sid);
-        s.streams
-            .publish_session(sid, "session.reset", json!({ "view": view }));
-    }
-    s.streams
-        .publish_session(sid, "graph.updated", json!({ "view": view }));
-}
-
-async fn patch_layout(
-    State(app): State<App>,
-    Path(sid): Path<SessionId>,
-    Json(req): Json<LayoutPatchReq>,
-) -> Result<Json<Value>> {
-    if req.nodes.len() > 1000 {
-        return Err(Error::bad("at most 1000 layout entries per batch"));
-    }
-    let nodes = req.nodes;
-    let count = app
-        .db
-        .write(
-            move |tx| {
-                session(tx, sid)?;
-                let mut_scope = session_mut_scope(sid);
-                let ts = tx.tick_hlc()?;
-                let mut updated = 0usize;
-                {
-                    let mut stmt = tx.prepare_cached(
-                        "INSERT INTO node_layout(session_id, node_id, x, y, collapsed, color, hlc_ts, origin_node_id, origin_seq)
-                         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                         ON CONFLICT(session_id, node_id) DO UPDATE SET
-                            x=excluded.x,
-                            y=excluded.y,
-                            collapsed=coalesce(?10, node_layout.collapsed),
-                            color=coalesce(?11, node_layout.color),
-                            hlc_ts=excluded.hlc_ts,
-                            origin_node_id=excluded.origin_node_id,
-                            origin_seq=excluded.origin_seq",
-                    )?;
-                    for entry in &nodes {
-                        if !entry.x.is_finite()
-                            || !entry.y.is_finite()
-                            || entry.node_id.is_empty()
-                            || entry.node_id.len() > 64
-                        {
-                            return Err(Error::bad("invalid node layout entry"));
-                        }
-                        if let Some(ref color) = entry.color
-                            && color.len() > 32
-                        {
-                            return Err(Error::bad("color must be at most 32 bytes"));
-                        }
-                        let seq = next_origin_seq(tx, &mut_scope, tx.node_id)?;
-                        stmt.execute(params![
-                            sid,
-                            entry.node_id,
-                            entry.x,
-                            entry.y,
-                            i64::from(entry.collapsed.unwrap_or(false)),
-                            entry.color.as_deref().unwrap_or(""),
-                            ts,
-                            tx.node_id,
-                            seq,
-                            entry.collapsed.map(i64::from),
-                            entry.color.as_deref(),
-                        ])?;
-                        updated += 1;
-                    }
-                }
-                touch_session_body(tx, sid)?;
-                tx.stage_session(sid);
-                Ok(updated)
-            },
-            move |s, updated| {
-                s.streams
-                    .publish_session(sid, "graph.layout", json!({ "updated": updated }));
-                Ok(updated)
-            },
-        )
-        .await?;
-    Ok(Json(json!({ "ok": true, "updated": count })))
+/// Returns all non-deleted branches that currently subscribe to `source` via an unreverted `event_source` commit.
+pub fn branches_subscribed_to_source(conn: &Connection, source: &str) -> Result<Vec<BranchId>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT s.branch_id
+         FROM branch_event_sources s
+         JOIN branches b ON b.id = s.branch_id
+         WHERE s.source = ?1 AND b.deleted = 0
+         ORDER BY s.branch_id ASC",
+    )?;
+    let rows = stmt
+        .query_map([source], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }

@@ -875,7 +875,7 @@ fn install<'js>(ctx: &Ctx<'js>, scope: &Rc<Scope>, resolvers: &Rc<Resolvers>) ->
     bridge.set("close", close)?;
     bridge.set("decode", decode)?;
     bridge.set("log", log)?;
-    bridge.set("sessionId", scope.host.sid.as_str())?;
+    bridge.set("branchId", scope.host.bid.as_str())?;
     bridge.set("taskId", task_id)?;
     init.call((bridge,))
 }

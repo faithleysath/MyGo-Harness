@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 use serde_json::{Value, json};
 
 use super::{INSTRUCTIONS, Input, Protocol};
-use crate::{Error, Result, id::SessionId, media, store::Db, tools};
+use crate::{Error, Result, id::BranchId, media, store::Db, tools};
 
 fn tools_prefix(protocol: Protocol) -> &'static [u8] {
     static CHAT_TOOLS: OnceLock<Vec<u8>> = OnceLock::new();
@@ -128,7 +128,7 @@ pub(super) fn thinking_budget(effort: &str) -> Option<u32> {
 
 pub(super) async fn body(
     db: Db,
-    sid: SessionId,
+    bid: BranchId,
     input: &Input,
     origin: std::time::Instant,
     stats: std::sync::Arc<media::RequestBodyStats>,
@@ -185,7 +185,7 @@ pub(super) async fn body(
     media::messages_input(
         db,
         media::WireRequest {
-            sid,
+            bid,
             end: input.end,
             head: input.wire_head,
             system_hash: input.system_hash,

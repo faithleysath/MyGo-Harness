@@ -2,7 +2,7 @@ use super::{
     Failure, INSTRUCTIONS, Input, Protocol, Turn, fatal, has_answer, is_transient_upstream_error,
     transient, upstream_error,
 };
-use crate::{Error, Result, calls::Report, id::SessionId, store::Db, tools};
+use crate::{Error, Result, calls::Report, id::BranchId, store::Db, tools};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
@@ -10,7 +10,7 @@ use std::time::Instant;
 
 pub(super) async fn body(
     db: Db,
-    sid: SessionId,
+    bid: BranchId,
     input: &Input,
     origin: Instant,
     stats: Arc<crate::media::RequestBodyStats>,
@@ -50,7 +50,7 @@ pub(super) async fn body(
     serde_json::to_writer(&mut prefix, &input.model)
         .map_err(|e| Error::internal(format!("encode model name: {e}")))?;
     prefix.extend_from_slice(b",\"prompt_cache_key\":");
-    serde_json::to_writer(&mut prefix, &sid.to_string())
+    serde_json::to_writer(&mut prefix, &bid.to_string())
         .map_err(|e| Error::internal(format!("encode prompt_cache_key: {e}")))?;
     if let Some(e) = &input.effort {
         prefix.extend_from_slice(b",\"reasoning\":{\"effort\":");
@@ -62,7 +62,7 @@ pub(super) async fn body(
     crate::media::messages_input(
         db,
         crate::media::WireRequest {
-            sid,
+            bid,
             end: input.end,
             head: input.wire_head,
             system_hash: input.system_hash,
@@ -227,7 +227,7 @@ impl Turn<'_> {
                             .insert(idx, (cid, tool_name, String::new()));
                     }
                     self.app.streams.item_started(
-                        self.sid,
+                        self.bid,
                         self.input.call_id,
                         idx,
                         kind,
