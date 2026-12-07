@@ -2,7 +2,7 @@
 
 - **状态**：Accepted
 - **日期**：2026-12-05
-- **演进节点**：`437775a`（放弃 macOS UPX 改原生 `.dmg`）→ `3066e8f`（统一 `rustls-ring`、去 `portmapper`、6 热点 crate `-O3`）→ `ebe1ff5`（CI 守稳定版 + 发版锁定 Nightly `build-std`）→ `f368c93`（全平台彻底放弃 UPX，改传输压缩包分发原生二进制）→ `9debccb`（Windows MSVC 启用 `+crt-static` 与 PE 导入表校验）→ 后量子切栈（[ADR-0018](0018-pq-root-admin-governance-and-acl-cluster.md)：单一 TLS 后端由 `ring` 切至 `aws-lc-rs + prefer-post-quantum`，热点 `-O3` 增补 `argon2`/`blake2`/`fips205`/`sha2`）
+- **演进节点**：`437775a`（放弃 macOS UPX 改原生 `.dmg`）→ `3066e8f`（统一 `rustls-ring`、去 `portmapper`、6 热点 crate `-O3`）→ `ebe1ff5`（CI 守稳定版 + 发版锁定 Nightly `build-std`）→ `f368c93`（全平台彻底放弃 UPX，改传输压缩包分发原生二进制）→ `9debccb`（Windows MSVC 启用 `+crt-static` 与 PE 导入表校验）→ 后量子切栈（[ADR-0018](0018-pq-root-admin-governance-and-acl-cluster.md)：单一 TLS 后端由 `ring` 切至 `aws-lc-rs + prefer-post-quantum`）→ `b425ec4` / `7409a4c`（热点 `-O3` 收口为 8 个纯密码/小体积 CPU crate，移除 `noq-proto`/`serde_json` 膨胀展开）
 - **相关位置**：`Cargo.toml`、`.cargo/config.toml`、`src/main.rs`、`src/update.rs`、`scripts/release.py`、`scripts/install.sh`、`.github/workflows/ci.yml`、`.github/workflows/release.yml`
 
 ## 背景与问题
@@ -12,7 +12,7 @@
 ## 决策
 
 1. **统一单一后量子 TLS 栈并移除 `portmapper`**：`reqwest`（`rustls-no-provider`）与 `iroh`（`tls-aws-lc-rs`）统一复用 `rustls`（`aws_lc_rs` + `prefer-post-quantum`）+ `aws-lc-rs`（`prebuilt-nasm`）+ `rustls-platform-verifier`，彻底移除 `ring`、`native-tls` 及 Linux `libssl-dev`；`main()` 入口显式调用 `rustls::crypto::aws_lc_rs::default_provider().install_default()` 确保纯 CLI 命令与集群 QUIC 一致启用 `X25519MLKEM768` 并复用原生汇编 `ML-DSA-65`。关闭 `iroh` 的 `portmapper` 特性，保留 UDP 打洞与 Relay 中继。Linux CI/Release 补充 `cmake` 构建前置依赖以支持 `aws-lc-sys`。
-2. **全局 `-Oz` + 仅 10 个纯 CPU/密码热点 crate 开 `opt-level = 3`**：保持 `[profile.release]` 为 `opt-level = "z"` + `lto = "fat"` + `codegen-units = 1` + `panic = "abort"` + `strip = "symbols"`，仅对已证实纯 CPU 密集且体积小巧的 10 个依赖开启局部 `-O3`：`base64`、`blake3`、`memchr`、`noq-proto`、`postcard`、`serde_json`，以及后量子/密钥派生所需的 `argon2`、`blake2`、`fips205`、`sha2`（后四者同时在 `[profile.dev.package.*]` 开 `-O3`，避免开发态 `SLH-DSA`/`Argon2id` 退化数十倍）。
+2. **全局 `-Oz` + 仅 8 个纯 CPU/密码热点 crate 开 `opt-level = 3`**：保持 `[profile.release]` 为 `opt-level = "z"` + `lto = "fat"` + `codegen-units = 1` + `panic = "abort"` + `strip = "symbols"`，仅对已证实纯 CPU 密集且体积小巧的 8 个依赖开启局部 `-O3`：`argon2`、`base64`、`blake2`、`blake3`、`fips205`、`memchr`、`postcard`、`sha2`（其中四个密码 crate 同时在 `[profile.dev.package.*]` 开 `-O3`，避免开发态 `SLH-DSA`/`Argon2id` 退化数十倍）；移除 `noq-proto` 与 `serde_json` 的 `-O3` 覆盖，避免大型状态机与泛型解析器在全局 LTO 下过度内联膨胀 `.text` 段。
 3. **CI 守稳定版、发版走固定日期 Nightly `build-std`，全平台原生二进制配传输层压缩包分发**：日常开发与 `ci.yml` 保持稳定版 `1.100.0`；`scripts/release.py --build-std` 与 `release.yml` 锁定已验证的 Nightly 日期（含 `rust-src`），开启 `-Z build-std=std,panic_abort`、`-Z panic-immediate-abort`（`panic = "immediate-abort"`）、`-Z location-detail=none`、macOS/Linux `-C force-unwind-tables=no`，以及 Windows MSVC `-C target-feature=+crt-static`（配合 `.cargo/config.toml` 与打包前 PE 导入表校验彻底摆脱 `VCRUNTIME140.dll` 依赖）。分发统一采用传输层压缩包封装未加壳原生二进制：macOS 为 ULMO `.dmg`（~3.0 MiB）、Linux 为确定性 `.tar.gz`（~3.7 MiB）、Windows 为确定性 `.zip`（~3.8 MiB）。
 4. **明确拒绝全平台 UPX 加壳、PGO 与 Order-File**。
 
@@ -26,6 +26,6 @@
 
 ## 后果与推翻条件
 
-- **收益**：在引入全栈后量子密码（`X25519MLKEM768` + `ML-DSA-65` + `SLH-DSA-SHA2-128s` + `Argon2id`）、原生多父上下文图、无限画布与 L1–L4 QuickJS 扩展生态并剔除 `ring`、`chrono`、`tracing-subscriber`、`async-stream`、`axum/json`+`query` 与编译期压缩内嵌资产后，macOS arm64 稳定版单二进制控制在 **8.87 MiB**（优化前 9.12 MiB，净减 259 KiB；开启 Nightly `build-std` 与传输压缩包后下载体积约 3.5–4.5 MiB），运行期完整保留 OS 懒加载、干净文件页回收与多进程代码共享；Linux 摆脱宿主机 OpenSSL 依赖、Windows 摆脱外部 VC 运行库依赖；6 个平台 100% 确定性可复现构建且零 UPX 运维/误报隐患。
+- **收益**：在引入全栈后量子密码（`X25519MLKEM768` + `ML-DSA-65` + `SLH-DSA-SHA2-128s` + `Argon2id`）、原生多父上下文图、无限画布与 L1–L4 QuickJS 扩展生态后，通过剔除重依赖、编译期 LZ4 块压缩内嵌资产、类型擦除与收口 `-O3` 覆盖范围（10 → 8 crate）及剥离冷路径 serde 视图，macOS arm64 稳定版单二进制从 **9.12 MiB**（`9,566,416 B`）压降至 **8.07 MiB**（`8,458,704 B`，净减 **1.06 MiB / -11.6%**，其中 `__text` 减 628 KiB、`__const` 减 405 KiB；开启 Nightly `build-std` 与传输压缩包后下载体积约 3.2–4.2 MiB），运行期完整保留 OS 懒加载、干净文件页回收与多进程代码共享；Linux 摆脱宿主机 OpenSSL 依赖、Windows 摆脱外部 VC 运行库依赖；6 个平台 100% 确定性可复现构建且零 UPX 运维/误报隐患。
 - **代价 / 边界**：解压安装后磁盘多占约 3.5 MiB（换取宝贵的 3–5 MiB 物理 RAM 与零启动开销）；发版二进制触发 `panic` 时直接硬件中止、无 panic 文案与行号（排障依赖本地稳定版复现或日志）；无 UPnP 时极少数依赖路由器 UPnP 映射的 NAT 退回 Relay 中继；`-Oz` 重编 `std` 让 64 并发 SSE 扇出微增约 1 ms。
 - **何时重新评估**：若 `build-std` 在稳定版转正，立即把 `release.yml` 切回稳定版；若线上高频出现无法复现的崩溃需 panic 栈，可去掉 `panic=immediate-abort`；仅当未来出现持续跑满单核 CPU 的本地计算瓶颈且能跨平台自动化验证 profile 时，再重新评估 PGO。

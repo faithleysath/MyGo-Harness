@@ -51,8 +51,8 @@
 
 | 编号 | 决策 | 状态 | 一句话取舍 |
 | :--- | :--- | :--- | :--- |
-| [0015](0015-lean-dependencies-hand-rolled-protocols-and-static-contracts.md) | 克制依赖哲学：手写轻量协议、链接平台 SQLite、静态契约与零膨胀内存/前端 | Accepted | 连砍 `utoipa`/`rmcp`/`oauth2`/`clap`/`bigdecimal`/`chrono`/`tracing-subscriber`/`async-stream`/`axum json+query` 等重依赖，编译期压缩静态资产、自研 `heap.rs` 与单依赖 Preact WebUI |
-| [0016](0016-slim-release-toolchain-and-compiler-optimization-boundaries.md) | 瘦身发版与编译边界：单后量子 TLS、去 `portmapper`、局部 `-O3` 与 Nightly `build-std` | Accepted | 统一 `rustls + aws-lc-rs`（`X25519MLKEM768`）、仅 10 热点 crate 开 `-O3`、发版用 Nightly `build-std` + 压缩包分发，全平台拒绝 UPX、PGO 与 Order-File |
+| [0015](0015-lean-dependencies-hand-rolled-protocols-and-static-contracts.md) | 克制依赖哲学：手写轻量协议、链接平台 SQLite、静态契约与零膨胀内存/前端 | Accepted | 连砍 `utoipa`/`rmcp`/`oauth2`/`clap`/`bigdecimal`/`chrono`/`tracing-subscriber`/`async-stream`/`axum json+query` 等重依赖，零依赖编译期 LZ4 压缩内嵌资产、类型擦除与去冷路径 serde 视图、自研 `heap.rs` 与单依赖 Preact WebUI |
+| [0016](0016-slim-release-toolchain-and-compiler-optimization-boundaries.md) | 瘦身发版与编译边界：单后量子 TLS、去 `portmapper`、局部 `-O3` 与 Nightly `build-std` | Accepted | 统一 `rustls + aws-lc-rs`（`X25519MLKEM768`）、仅 8 纯 CPU/密码热点 crate 开 `-O3`、发版用 Nightly `build-std` + 压缩包分发，全平台拒绝 UPX、PGO 与 Order-File |
 | [0017](0017-macos-app-bundle-local-signing-and-permissions.md) | macOS 最小 `MyGo Harness.app` 壳、本机自签持久化与守护进程代理 TCC | Accepted | 云端发版与本机装壳/重签解耦，`MyGo Harness.app` + 本机自签保权限跨升级不失效，`dlopen` 在 daemon 内代理 TCC 并自动恢复「退出并重新打开」 |
 
 ## 编写与维护约定
