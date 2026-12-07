@@ -311,7 +311,6 @@ pub struct Store {
     pub wake_sequences: BTreeMap<SessionId, watch::Sender<u64>>,
     wake_cleanup_after: Option<SessionId>,
     pub has_octet_length: bool,
-    pub diagnostic_json_proof: Option<(SessionId, u64)>,
     pub runtime_counts: Option<(u64, i64, crate::observability::LogicalCounts)>,
     pub session_run_gen: HashMap<SessionId, u64>,
     pub session_reset_gen: HashMap<SessionId, u64>,
@@ -462,7 +461,6 @@ impl Db {
                     wake_sequences: BTreeMap::new(),
                     wake_cleanup_after: None,
                     has_octet_length,
-                    diagnostic_json_proof: None,
                     runtime_counts: None,
                     session_run_gen: HashMap::new(),
                     session_reset_gen: HashMap::new(),
@@ -2140,11 +2138,11 @@ pub fn fork_session_from_node(
         // Load all nodes, edges, layouts for src_sid and traverse reachable DAG in topological order.
         let mut raw_nodes: HashMap<
             ContextNodeId,
-            (Option<ContextNodeId>, i64, String, Option<ItemId>, Option<String>, String, bool),
+            (i64, String, Option<ItemId>, Option<String>, String, bool),
         > = HashMap::new();
         {
             let mut stmt = conn.prepare_cached(
-                "SELECT id, parent_id, depth, kind, item_id, turn_group_id, payload, send_to_llm
+                "SELECT id, depth, kind, item_id, turn_group_id, payload, send_to_llm
                  FROM context_nodes WHERE session_id=?1",
             )?;
             let mut rows = stmt.query([src_sid])?;
@@ -2157,8 +2155,7 @@ pub fn fork_session_from_node(
                         r.get(3)?,
                         r.get(4)?,
                         r.get(5)?,
-                        r.get(6)?,
-                        r.get::<_, i64>(7)? != 0,
+                        r.get::<_, i64>(6)? != 0,
                     ),
                 );
             }
@@ -2194,10 +2191,6 @@ pub fn fork_session_from_node(
         let mut topo: Vec<ContextNodeId> = Vec::new();
         fn dfs_clone(
             u: ContextNodeId,
-            raw_nodes: &HashMap<
-                ContextNodeId,
-                (Option<ContextNodeId>, i64, String, Option<ItemId>, Option<String>, String, bool),
-            >,
             raw_edges: &HashMap<ContextNodeId, Vec<(i64, ContextNodeId)>>,
             visited: &mut HashSet<ContextNodeId>,
             topo: &mut Vec<ContextNodeId>,
@@ -2205,29 +2198,22 @@ pub fn fork_session_from_node(
             if !visited.insert(u) {
                 return;
             }
-            if let Some(list) = raw_edges.get(&u)
-                && !list.is_empty()
-            {
+            if let Some(list) = raw_edges.get(&u) {
                 for &(_, p) in list {
-                    dfs_clone(p, raw_nodes, raw_edges, visited, topo);
+                    dfs_clone(p, raw_edges, visited, topo);
                 }
-            } else if let Some((Some(p), ..)) = raw_nodes.get(&u) {
-                dfs_clone(*p, raw_nodes, raw_edges, visited, topo);
             }
             topo.push(u);
         }
-        dfs_clone(head_id, &raw_nodes, &raw_edges, &mut visited, &mut topo);
+        dfs_clone(head_id, &raw_edges, &mut visited, &mut topo);
 
         let mut item_stmt = conn.prepare_cached(
             "SELECT kind, payload, target_id, codemode_call_item_id FROM items WHERE id=?1 AND session_id=?2",
         )?;
         for nid in topo {
-            let (parent_id, depth, kind, old_item_id, old_turn_group_id, payload, send_to_llm) =
+            let (depth, kind, old_item_id, old_turn_group_id, payload, send_to_llm) =
                 raw_nodes.remove(&nid).ok_or_else(|| Error::conflict("missing graph node"))?;
-            let parents = match raw_edges.get(&nid) {
-                Some(list) if !list.is_empty() => list.clone(),
-                _ => parent_id.into_iter().map(|p| (0, p)).collect(),
-            };
+            let parents = raw_edges.get(&nid).cloned().unwrap_or_default();
             let item = if let Some(iid) = old_item_id {
                 Some(item_stmt.query_row(params![iid, src_sid], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -2362,19 +2348,14 @@ pub fn fork_session_from_node(
                     .and_then(|old| node_map.get(&old).map(ToString::to_string))
                     .unwrap_or(tg)
             });
-            let primary_parent = entry
-                .parents
-                .first()
-                .and_then(|(_, p)| node_map.get(p).copied());
             let nseq = next_origin_seq(tx, &scope, tx.node_id)?;
             tx.prepare_cached(
-                "INSERT INTO context_nodes(id,session_id,parent_id,depth,kind,item_id,turn_group_id,payload,send_to_llm,payload_ts,origin_node_id,origin_seq)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                "INSERT INTO context_nodes(id,session_id,depth,kind,item_id,turn_group_id,payload,send_to_llm,payload_ts,origin_node_id,origin_seq)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             )?
             .execute(params![
                 new_nid,
                 new_sid,
-                primary_parent,
                 entry.depth,
                 entry.kind,
                 new_item_id,

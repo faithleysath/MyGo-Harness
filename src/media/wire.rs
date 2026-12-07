@@ -622,12 +622,10 @@ impl Page {
 }
 
 // Both Messages APIs require all sibling calls in one assistant message, followed by all
-// results. publish_tools emits [calls..., results...], and Pass::Calls also keeps legacy
-// interleaved rows sharing a non-null llm_call_id grouped in one turn without retaining payloads.
+// results. publish_tools strictly emits [calls..., results...].
 enum Pass {
     Items,
     Calls {
-        id: Option<CallId>,
         first_result: Option<i64>,
         outstanding: i64,
     },
@@ -862,9 +860,8 @@ impl History {
             .as_str()
             .map_err(|e| Error::internal(e.to_string()))?;
         if let Lookahead::Output(payload) = peek
-            && let Pass::Calls { id: Some(id), .. } = self.pass
+            && matches!(self.pass, Pass::Calls { outstanding: 0, .. })
             && kind != "function_call_output"
-            && (kind != "function_call" || row.get::<_, Option<CallId>>(3)? != Some(id))
         {
             let start = page.json.len();
             page.last_mark_suffix_len = 0;
@@ -899,7 +896,6 @@ impl History {
                 Pass::Items => {
                     if kind == "function_call" {
                         self.pass = Pass::Calls {
-                            id: call,
                             first_result: None,
                             outstanding: 1,
                         };
@@ -922,7 +918,6 @@ impl History {
                         &self.model_key,
                     )?;
                     if kind == "function_call"
-                        && call.is_some()
                         && pos < batch_end - 1
                         && let Some(Value::String(id)) = payload.get_mut("call_id").map(Value::take)
                         && id.len() <= 64 * 1024
@@ -931,21 +926,15 @@ impl History {
                     }
                 }
                 Pass::Calls {
-                    id,
                     first_result,
                     outstanding,
                 } => {
-                    // Forks clear llm_call_id. Once results start, only calls sharing a non-null
-                    // llm_call_id belong to the same interleaved turn; any other function_call
-                    // starts a new sequential turn.
                     let previous = std::mem::take(peek);
                     if kind == "function_call_output" {
                         *peek = previous.output(row, byte_limit.saturating_sub(start_len));
                         first_result.get_or_insert(pos);
                         *outstanding -= 1;
-                    } else if kind == "function_call"
-                        && (first_result.is_none() || (id.is_some() && *id == call))
-                    {
+                    } else if kind == "function_call" && first_result.is_none() {
                         *outstanding += 1;
                         self.messages.item(
                             page,

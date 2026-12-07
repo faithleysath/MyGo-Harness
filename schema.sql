@@ -269,7 +269,6 @@ CREATE INDEX codemode_warnings ON items(codemode_call_item_id, id)
 CREATE TABLE context_nodes (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
-    parent_id TEXT,
     depth INTEGER NOT NULL CHECK (depth > 0),
     kind TEXT NOT NULL DEFAULT 'message_item' CHECK (kind IN ('message_item','system_block','content_block','checkpoint','custom')),
     item_id TEXT,
@@ -283,7 +282,6 @@ CREATE TABLE context_nodes (
     origin_seq INTEGER NOT NULL CHECK (origin_seq > 0),
     CHECK ((kind = 'message_item' AND item_id IS NOT NULL) OR (kind != 'message_item' AND item_id IS NULL))
 );
-CREATE INDEX context_nodes_by_parent ON context_nodes(session_id, parent_id);
 CREATE INDEX context_nodes_by_item ON context_nodes(session_id, item_id) WHERE item_id IS NOT NULL;
 CREATE INDEX context_nodes_by_kind ON context_nodes(session_id, kind, id);
 CREATE INDEX context_nodes_by_turn ON context_nodes(session_id, turn_group_id, id) WHERE turn_group_id IS NOT NULL;

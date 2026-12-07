@@ -74,7 +74,6 @@ pub struct BranchProjection {
 
 #[derive(Clone)]
 struct RawGraphNode {
-    parent_id: Option<ContextNodeId>,
     kind: String,
     item_id: Option<ItemId>,
     payload: String,
@@ -92,7 +91,7 @@ impl LoadedGraph {
         let mut nodes = HashMap::new();
         {
             let mut stmt = conn.prepare_cached(
-                "SELECT id, parent_id, kind, item_id, payload, send_to_llm
+                "SELECT id, kind, item_id, payload, send_to_llm
                  FROM context_nodes WHERE session_id=?1",
             )?;
             let mut rows = stmt.query([sid])?;
@@ -101,11 +100,10 @@ impl LoadedGraph {
                 nodes.insert(
                     id,
                     RawGraphNode {
-                        parent_id: r.get(1)?,
-                        kind: r.get(2)?,
-                        item_id: r.get(3)?,
-                        payload: r.get(4)?,
-                        send_to_llm: r.get::<_, i64>(5)? != 0,
+                        kind: r.get(1)?,
+                        item_id: r.get(2)?,
+                        payload: r.get(3)?,
+                        send_to_llm: r.get::<_, i64>(4)? != 0,
                     },
                 );
             }
@@ -144,17 +142,10 @@ impl LoadedGraph {
     }
 
     fn parents_of(&self, id: ContextNodeId) -> Vec<ContextNodeId> {
-        if let Some(list) = self.edges.get(&id)
-            && !list.is_empty()
-        {
-            return list.iter().map(|(_, p)| *p).collect();
-        }
-        if let Some(node) = self.nodes.get(&id)
-            && let Some(p) = node.parent_id
-        {
-            return vec![p];
-        }
-        Vec::new()
+        self.edges
+            .get(&id)
+            .map(|list| list.iter().map(|(_, p)| *p).collect())
+            .unwrap_or_default()
     }
 }
 
@@ -682,19 +673,17 @@ pub fn insert_graph_node(
     let mut_scope = session_mut_scope(sid);
     let nid = ContextNodeId::new()?;
     let depth = max_depth + 1;
-    let primary_parent = dedup_parents.first().copied();
     let ts = tx.tick_hlc()?;
     let seq = next_origin_seq(tx, &scope, tx.node_id)?;
     let send_flag = if kind == "custom" { 0 } else { i64::from(send_to_llm) };
 
     tx.prepare_cached(
-        "INSERT INTO context_nodes(id, session_id, parent_id, depth, kind, item_id, turn_group_id, payload, send_to_llm, payload_ts, origin_node_id, origin_seq)
-         VALUES(?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO context_nodes(id, session_id, depth, kind, item_id, turn_group_id, payload, send_to_llm, payload_ts, origin_node_id, origin_seq)
+         VALUES(?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9)",
     )?
     .execute(params![
         nid,
         sid,
-        primary_parent,
         depth,
         kind,
         payload,
@@ -743,7 +732,7 @@ pub fn insert_graph_node(
     // custom metadata mid-step never falsely marks an in-flight turn as settled, while idle
     // branches stay idle.
     if set_active_head {
-        let should_settle = match primary_parent {
+        let should_settle = match dedup_parents.first().copied() {
             None => true,
             Some(pid) => tx
                 .prepare_cached(
@@ -831,19 +820,17 @@ pub fn enqueue_message_with_parents(
 
     let nid = ContextNodeId::new()?;
     let depth = max_depth + 1;
-    let primary_parent = dedup_parents[0];
     let ts = tx.tick_hlc()?;
     let nseq = next_origin_seq(tx, &scope, tx.node_id)?;
     let turn_group_id = nid.to_string();
 
     tx.prepare_cached(
-        "INSERT INTO context_nodes(id, session_id, parent_id, depth, kind, item_id, turn_group_id, payload, send_to_llm, payload_ts, origin_node_id, origin_seq)
-         VALUES(?1, ?2, ?3, ?4, 'message_item', ?5, ?6, '{}', 1, '', ?7, ?8)",
+        "INSERT INTO context_nodes(id, session_id, depth, kind, item_id, turn_group_id, payload, send_to_llm, payload_ts, origin_node_id, origin_seq)
+         VALUES(?1, ?2, ?3, 'message_item', ?4, ?5, '{}', 1, '', ?6, ?7)",
     )?
     .execute(params![
         nid,
         sid,
-        primary_parent,
         depth,
         item_id,
         turn_group_id,
@@ -1111,7 +1098,6 @@ fn build_session_graph_view(
     let sess = session(conn, sid)?;
 
     struct NodeRow {
-        parent_id: Option<ContextNodeId>,
         depth: i64,
         kind: String,
         item_id: Option<ItemId>,
@@ -1123,7 +1109,7 @@ fn build_session_graph_view(
     let mut nodes: HashMap<ContextNodeId, NodeRow> = HashMap::new();
     {
         let mut stmt = conn.prepare_cached(
-            "SELECT id, parent_id, depth, kind, item_id, turn_group_id, payload, send_to_llm
+            "SELECT id, depth, kind, item_id, turn_group_id, payload, send_to_llm
              FROM context_nodes WHERE session_id=?1",
         )?;
         let mut rows = stmt.query([sid])?;
@@ -1132,13 +1118,12 @@ fn build_session_graph_view(
             nodes.insert(
                 id,
                 NodeRow {
-                    parent_id: r.get(1)?,
-                    depth: r.get(2)?,
-                    kind: r.get(3)?,
-                    item_id: r.get(4)?,
-                    turn_group_id: r.get(5)?,
-                    payload: r.get(6)?,
-                    send_to_llm: r.get::<_, i64>(7)? != 0,
+                    depth: r.get(1)?,
+                    kind: r.get(2)?,
+                    item_id: r.get(3)?,
+                    turn_group_id: r.get(4)?,
+                    payload: r.get(5)?,
+                    send_to_llm: r.get::<_, i64>(6)? != 0,
                 },
             );
         }
@@ -1172,16 +1157,7 @@ fn build_session_graph_view(
     }
 
     let parents_of = |nid: ContextNodeId| -> Vec<(i64, ContextNodeId)> {
-        if let Some(list) = raw_edges.get(&nid)
-            && !list.is_empty()
-        {
-            return list.clone();
-        }
-        nodes
-            .get(&nid)
-            .and_then(|n| n.parent_id)
-            .map(|p| vec![(0, p)])
-            .unwrap_or_default()
+        raw_edges.get(&nid).cloned().unwrap_or_default()
     };
 
     // Determine pruned nodes (any node with a pruned ancestor) so deleted branches stay hidden.
@@ -2097,23 +2073,6 @@ async fn put_edge(
                 let ts = tx.tick_hlc()?;
                 let mut_scope = session_mut_scope(sid);
                 let seq = next_origin_seq(tx, &mut_scope, tx.node_id)?;
-                // Ensure any legacy single parent_id on child is also mirrored into context_edges.
-                let legacy_parent: Option<ContextNodeId> = tx
-                    .prepare_cached(
-                        "SELECT parent_id FROM context_nodes WHERE id=?1 AND session_id=?2",
-                    )?
-                    .query_row(params![child_id, sid], |r| r.get(0))?;
-                if let Some(lp) = legacy_parent
-                    && lp != parent_id
-                {
-                    let lseq = next_origin_seq(tx, &mut_scope, tx.node_id)?;
-                    tx.prepare_cached(
-                        "INSERT INTO context_edges(session_id, child_id, parent_id, ord, deleted, hlc_ts, origin_node_id, origin_seq)
-                         VALUES(?1, ?2, ?3, 0, 0, ?4, ?5, ?6)
-                         ON CONFLICT(session_id, child_id, parent_id) DO NOTHING",
-                    )?
-                    .execute(params![sid, child_id, lp, ts, tx.node_id, lseq])?;
-                }
                 tx.prepare_cached(
                     "INSERT INTO context_edges(session_id, child_id, parent_id, ord, deleted, hlc_ts, origin_node_id, origin_seq)
                      VALUES(?1, ?2, ?3, ?4, 0, ?5, ?6, ?7)
@@ -2121,12 +2080,6 @@ async fn put_edge(
                      DO UPDATE SET ord=excluded.ord, deleted=0, hlc_ts=excluded.hlc_ts, origin_node_id=excluded.origin_node_id, origin_seq=excluded.origin_seq",
                 )?
                 .execute(params![sid, child_id, parent_id, ord, ts, tx.node_id, seq])?;
-                if ord == 0 {
-                    tx.prepare_cached(
-                        "UPDATE context_nodes SET parent_id=?3 WHERE id=?1 AND session_id=?2",
-                    )?
-                    .execute(params![child_id, sid, parent_id])?;
-                }
                 rebuild_session_leaves(tx, sid)?;
                 let changed = crate::cluster::ledger::reconcile_active_context(tx, sid)?;
                 let (modalities, _, _, protocol) =
@@ -2206,19 +2159,6 @@ async fn delete_edge(
                      DO UPDATE SET deleted=1, hlc_ts=excluded.hlc_ts, origin_node_id=excluded.origin_node_id, origin_seq=excluded.origin_seq",
                 )?
                 .execute(params![sid, child_id, parent_id, ts, tx.node_id, seq])?;
-                // Refresh cached primary parent_id on child.
-                let next_primary: Option<ContextNodeId> = tx
-                    .prepare_cached(
-                        "SELECT parent_id FROM context_edges
-                         WHERE session_id=?1 AND child_id=?2 AND deleted=0
-                         ORDER BY ord ASC, parent_id ASC LIMIT 1",
-                    )?
-                    .query_row(params![sid, child_id], |r| r.get(0))
-                    .optional()?;
-                tx.prepare_cached(
-                    "UPDATE context_nodes SET parent_id=?3 WHERE id=?1 AND session_id=?2",
-                )?
-                .execute(params![child_id, sid, next_primary])?;
                 rebuild_session_leaves(tx, sid)?;
                 let changed = crate::cluster::ledger::reconcile_active_context(tx, sid)?;
                 touch_session_body(tx, sid)?;

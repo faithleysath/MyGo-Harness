@@ -517,7 +517,6 @@ pub struct ItemWire {
 pub struct ContextNodeWire {
     pub id: ContextNodeId,
     pub session_id: SessionId,
-    pub parent_id: Option<ContextNodeId>,
     pub depth: i64,
     pub kind: String,
     pub item_id: Option<ItemId>,
@@ -876,8 +875,6 @@ pub fn is_node_pruned(conn: &Connection, sid: SessionId, head_id: ContextNodeId)
     let mut edge_stmt = conn.prepare_cached(
         "SELECT parent_id FROM context_edges WHERE session_id=?1 AND child_id=?2 AND deleted=0",
     )?;
-    let mut node_stmt =
-        conn.prepare_cached("SELECT parent_id FROM context_nodes WHERE id=?1 AND session_id=?2")?;
     let mut queue = std::collections::VecDeque::new();
     let mut visited = HashSet::new();
     queue.push_back(head_id);
@@ -888,17 +885,9 @@ pub fn is_node_pruned(conn: &Connection, sid: SessionId, head_id: ContextNodeId)
         if !visited.insert(nid) {
             continue;
         }
-        let mut parents: Vec<ContextNodeId> = edge_stmt
+        let parents: Vec<ContextNodeId> = edge_stmt
             .query_map(params![sid, nid], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        if parents.is_empty()
-            && let Some(p) = node_stmt
-                .query_row(params![nid, sid], |r| r.get::<_, Option<ContextNodeId>>(0))
-                .optional()?
-                .flatten()
-        {
-            parents.push(p);
-        }
         for p in parents {
             if !visited.contains(&p) {
                 queue.push_back(p);
@@ -908,7 +897,7 @@ pub fn is_node_pruned(conn: &Connection, sid: SessionId, head_id: ContextNodeId)
     Ok(false)
 }
 
-type LeafNode = (ContextNodeId, Option<ContextNodeId>, i64, Option<ItemId>, String);
+type LeafNode = (ContextNodeId, i64, Option<ItemId>, String);
 
 struct SessionTopology {
     rows: Vec<LeafNode>,
@@ -918,13 +907,13 @@ struct SessionTopology {
 impl SessionTopology {
     fn load(conn: &Connection, sid: SessionId) -> Result<Self> {
         let mut stmt = conn.prepare_cached(
-            "SELECT id, parent_id, depth, item_id, origin_node_id
+            "SELECT id, depth, item_id, origin_node_id
          FROM context_nodes
          WHERE session_id=?1",
         )?;
         let rows: Vec<LeafNode> = stmt
             .query_map([sid], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
@@ -941,12 +930,8 @@ impl SessionTopology {
             }
         }
         let mut parents_of = HashMap::with_capacity(rows.len());
-        for (id, parent_id, ..) in &rows {
-            let ps = match edges_map.remove(id) {
-                Some(list) if !list.is_empty() => list,
-                _ => parent_id.into_iter().copied().collect(),
-            };
-            parents_of.insert(*id, ps);
+        for (id, ..) in &rows {
+            parents_of.insert(*id, edges_map.remove(id).unwrap_or_default());
         }
         Ok(Self { rows, parents_of })
     }
@@ -979,7 +964,7 @@ fn rebuild_leaves_from(conn: &Connection, sid: SessionId, topology: SessionTopol
         "INSERT INTO session_leaves(session_id, head_id, depth, last_item_id, origin_node_id)
          VALUES(?1, ?2, ?3, ?4, ?5)",
     )?;
-    for (id, _, depth, item_id, origin_node_id) in rows {
+    for (id, depth, item_id, origin_node_id) in rows {
         if memo.get(&id).copied() == Some(false)
             && !parents_with_unpruned_children.contains(&id)
         {
@@ -989,11 +974,7 @@ fn rebuild_leaves_from(conn: &Connection, sid: SessionId, topology: SessionTopol
     Ok(())
 }
 
-fn ensure_active_head_not_pruned(
-    tx: &mut DbTx<'_>,
-    sid: SessionId,
-    extension: Option<(ContextNodeId, ContextNodeId)>,
-) -> Result<bool> {
+fn ensure_active_head_not_pruned(tx: &mut DbTx<'_>, sid: SessionId) -> Result<bool> {
     if !has_pruned_context_nodes(tx, sid)? {
         return Ok(false);
     }
@@ -1005,9 +986,7 @@ fn ensure_active_head_not_pruned(
     let Some(cur_head) = active_head else {
         return Ok(false);
     };
-    if extension.is_some_and(|(parent, tip)| cur_head == parent || cur_head == tip)
-        || !is_node_pruned(tx, sid, cur_head)?
-    {
+    if !is_node_pruned(tx, sid, cur_head)? {
         return Ok(false);
     }
     let fallback: Option<ContextNodeId> = tx
@@ -1393,16 +1372,10 @@ fn on_item_inserted_with_keys(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn on_context_node_inserted(
     conn: &Connection,
     sid: SessionId,
-    id: ContextNodeId,
-    parent_id: Option<ContextNodeId>,
-    depth: i64,
     item_id: Option<ItemId>,
-    origin_node_id: &str,
-    defer_leaf_rebuild: bool,
     keys: &mut PendingKeys,
 ) -> Result<()> {
     if let Some(iid) = item_id {
@@ -1413,21 +1386,6 @@ fn on_context_node_inserted(
                 .execute(params![sid, iid])?;
         }
     }
-    if defer_leaf_rebuild {
-        return Ok(());
-    }
-    if let Some(pid) = parent_id {
-        conn.prepare_cached("DELETE FROM session_leaves WHERE session_id=?1 AND head_id=?2")?
-            .execute(params![sid, pid])?;
-    }
-    conn.prepare_cached(
-        "INSERT INTO session_leaves(session_id, head_id, depth, last_item_id, origin_node_id)
-         SELECT ?1, ?2, ?3, ?4, ?5
-         WHERE NOT EXISTS(SELECT 1 FROM context_nodes WHERE session_id=?1 AND parent_id=?2)
-           AND NOT EXISTS(SELECT 1 FROM context_edges WHERE session_id=?1 AND parent_id=?2 AND deleted=0)
-         ON CONFLICT(session_id, head_id) DO NOTHING",
-    )?
-    .execute(params![sid, id, depth, item_id, origin_node_id])?;
     Ok(())
 }
 
@@ -1477,13 +1435,12 @@ pub fn append_context_items_at(
         let origin_seq = next_origin_seq(tx, &scope, tx.node_id)?;
         let turn_group_id = crate::graph::resolve_turn_group_id(tx, sid, parent_id, cid)?;
         tx.prepare_cached(
-            "INSERT INTO context_nodes(id, session_id, parent_id, depth, kind, item_id, turn_group_id, payload, send_to_llm, payload_ts, origin_node_id, origin_seq)
-             VALUES(?1, ?2, ?3, ?4, 'message_item', ?5, ?6, '{}', 1, '', ?7, ?8)",
+            "INSERT INTO context_nodes(id, session_id, depth, kind, item_id, turn_group_id, payload, send_to_llm, payload_ts, origin_node_id, origin_seq)
+             VALUES(?1, ?2, ?3, 'message_item', ?4, ?5, '{}', 1, '', ?6, ?7)",
         )?
         .execute(params![
             cid,
             sid,
-            parent_id,
             depth,
             item_id,
             turn_group_id,
@@ -1498,17 +1455,7 @@ pub fn append_context_items_at(
             )?
             .execute(params![sid, cid, pid, edge_ts, tx.node_id, eseq])?;
         }
-        on_context_node_inserted(
-            tx,
-            sid,
-            cid,
-            parent_id,
-            depth,
-            Some(item_id),
-            tx.node_id,
-            true,
-            &mut PendingKeys::Immediate,
-        )?;
+        on_context_node_inserted(tx, sid, Some(item_id), &mut PendingKeys::Immediate)?;
         parent_id = Some(cid);
         created.push(cid);
     }
@@ -3063,7 +3010,7 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
     ])?;
 
     let head_rewritten = if check_context && has_pruned_context_nodes(tx, w.id)? {
-        ensure_active_head_not_pruned(tx, w.id, None)?
+        ensure_active_head_not_pruned(tx, w.id)?
     } else {
         false
     };
@@ -3392,59 +3339,6 @@ pub fn merge_attachment_refs(conn: &Connection, refs: &[AttachmentRef]) -> Resul
     Ok(has_missing)
 }
 
-// All IDs in this slice were inserted by this page. The chain accounts for N-1 child
-// edges. Any additional edge was already present and can change an orphan subtree.
-fn extend_page_leaf(
-    tx: &DbTx<'_>,
-    sid: SessionId,
-    nodes: &[&ContextNodeWire],
-    had_prunes: bool,
-) -> Result<bool> {
-    let (Some(first), Some(last)) = (nodes.first(), nodes.last()) else {
-        return Ok(false);
-    };
-    if !nodes
-        .windows(2)
-        .all(|w| w[1].parent_id == Some(w[0].id) && w[1].depth - 1 == w[0].depth)
-    {
-        return Ok(false);
-    }
-    if let Some(parent) = first.parent_id {
-        let live = tx
-            .prepare_cached(
-                "SELECT 1 FROM session_leaves WHERE session_id=?1 AND head_id=?2 AND depth=?3",
-            )?
-            .exists(params![sid, parent, first.depth - 1])?;
-        if !live
-            || (had_prunes
-                && tx.validation_cache.materialized_tip != Some((sid, parent))
-                && !node_branch_complete(tx, sid, parent)?)
-        {
-            return Ok(false);
-        }
-    } else if had_prunes || first.depth != 1 {
-        return Ok(false);
-    }
-    let ids = serde_json::to_string(&nodes.iter().map(|n| n.id).collect::<Vec<_>>())
-        .map_err(|e| Error::internal(e.to_string()))?;
-    let edges: i64 = tx.prepare_cached(
-        "SELECT count(*) FROM json_each(?2) j CROSS JOIN context_nodes c WHERE c.session_id=?1 AND c.parent_id=j.value",
-    )?.query_row(params![sid, ids], |r| r.get(0))?;
-    if edges != nodes.len() as i64 - 1 || (had_prunes && tx.prepare_cached(
-        "SELECT 1 FROM json_each(?2) j WHERE EXISTS(SELECT 1 FROM pruned_context_nodes p WHERE p.session_id=?1 AND p.context_node_id=j.value)
-         OR NOT EXISTS(SELECT 1 FROM context_nodes c JOIN items i ON i.id=c.item_id AND i.session_id=c.session_id WHERE c.id=j.value) LIMIT 1",
-    )?.exists(params![sid, ids])?) {
-        return Ok(false);
-    }
-    if let Some(parent) = first.parent_id {
-        tx.prepare_cached("DELETE FROM session_leaves WHERE session_id=?1 AND head_id=?2")?
-            .execute(params![sid, parent])?;
-    }
-    tx.prepare_cached("INSERT INTO session_leaves(session_id,head_id,depth,last_item_id,origin_node_id) VALUES(?1,?2,?3,?4,?5)")?
-        .execute(params![sid, last.id, last.depth, last.item_id, last.origin_node_id])?;
-    Ok(true)
-}
-
 pub fn apply_session_delta(
     tx: &mut DbTx<'_>,
     delta: &SessionDelta,
@@ -3651,9 +3545,6 @@ pub fn apply_session_delta(
             if let Some(iid) = node.item_id {
                 id::observe_id(iid);
             }
-            if let Some(p) = node.parent_id {
-                id::observe_id(p);
-            }
             if node.session_id != sid {
                 return Err(Error::bad("context_node session mismatch"));
             }
@@ -3681,15 +3572,14 @@ pub fn apply_session_delta(
                 let ins = tx
                     .prepare_cached(
                         "INSERT INTO context_nodes(
-                            id, session_id, parent_id, depth, kind, item_id, turn_group_id,
+                            id, session_id, depth, kind, item_id, turn_group_id,
                             payload, send_to_llm, payload_ts, mut_node_id, mut_seq, origin_node_id, origin_seq
-                         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                          ON CONFLICT(id) DO NOTHING",
                     )?
                     .execute(params![
                         node.id,
                         sid,
-                        node.parent_id,
                         node.depth,
                         &node.kind,
                         node.item_id,
@@ -3714,17 +3604,7 @@ pub fn apply_session_delta(
                             .execute(params![sid, node.id.as_str(), aid])?;
                         }
                     }
-                    on_context_node_inserted(
-                        tx.conn,
-                        sid,
-                        node.id,
-                        node.parent_id,
-                        node.depth,
-                        node.item_id,
-                        &node.origin_node_id,
-                        true,
-                        &mut keys,
-                    )?;
+                    on_context_node_inserted(tx.conn, sid, node.item_id, &mut keys)?;
                     out.changed = true;
                     content_touched = true;
                     inserted_nodes.push(node);
@@ -3804,18 +3684,6 @@ pub fn apply_session_delta(
                     &edge.origin_node_id,
                     edge.origin_seq
                 ])?;
-                let primary: Option<ContextNodeId> = tx
-                    .prepare_cached(
-                        "SELECT parent_id FROM context_edges
-                         WHERE session_id=?1 AND child_id=?2 AND deleted=0
-                         ORDER BY ord ASC, parent_id ASC LIMIT 1",
-                    )?
-                    .query_row(params![sid, edge.child_id], |r| r.get(0))
-                    .optional()?;
-                tx.prepare_cached(
-                    "UPDATE context_nodes SET parent_id=?3 WHERE id=?1 AND session_id=?2",
-                )?
-                .execute(params![edge.child_id, sid, primary])?;
                 out.changed = true;
                 content_touched = true;
                 edges_changed = true;
@@ -3958,22 +3826,15 @@ pub fn apply_session_delta(
             advance_vector(conn, &mut_scope, origin_node_id, claimed_seq)?;
         }
 
-        let mut extension = None;
         if pruned_inserted || edges_changed {
             tx.invalidate_validation(sid);
             rebuild_session_leaves(tx, sid)?;
-        } else if let (Some(first), Some(last)) = (inserted_nodes.first(), inserted_nodes.last()) {
-            if extend_page_leaf(tx, sid, &inserted_nodes, had_pruned)? {
-                if let Some(parent) = first.parent_id && tx.validation_cache.materialized_tip == Some((sid, parent)) {
-                    extension = Some((parent, last.id));
-                }
-            } else {
-                rebuild_session_leaves(tx, sid)?;
-            }
+        } else if !inserted_nodes.is_empty() {
+            rebuild_session_leaves(tx, sid)?;
         }
         if (pruned_inserted || edges_changed || !inserted_nodes.is_empty())
             && (had_pruned || pruned_inserted)
-            && ensure_active_head_not_pruned(tx, sid, extension)?
+            && ensure_active_head_not_pruned(tx, sid)?
         {
             out.reset_view = true;
             out.catalog_changed = true;
@@ -5018,7 +4879,7 @@ pub fn read_session_delta(
         }
         let loaded_nodes = page_rows(
             conn,
-            "SELECT n.id, session_id, parent_id, depth, kind, item_id, turn_group_id,
+            "SELECT n.id, session_id, depth, kind, item_id, turn_group_id,
                     payload, send_to_llm, payload_ts, mut_node_id, mut_seq, origin_node_id, origin_seq, j.key
              FROM json_each(?1) j CROSS JOIN context_nodes n WHERE n.id=j.value",
             &nodes,
@@ -5026,18 +4887,17 @@ pub fn read_session_delta(
                 Ok(ContextNodeWire {
                     id: r.get(0)?,
                     session_id: r.get(1)?,
-                    parent_id: r.get(2)?,
-                    depth: r.get(3)?,
-                    kind: r.get(4)?,
-                    item_id: r.get(5)?,
-                    turn_group_id: r.get(6)?,
-                    payload: r.get(7)?,
-                    send_to_llm: r.get::<_, i64>(8)? != 0,
-                    payload_ts: r.get(9)?,
-                    mut_node_id: r.get(10)?,
-                    mut_seq: r.get(11)?,
-                    origin_node_id: r.get(12)?,
-                    origin_seq: r.get(13)?,
+                    depth: r.get(2)?,
+                    kind: r.get(3)?,
+                    item_id: r.get(4)?,
+                    turn_group_id: r.get(5)?,
+                    payload: r.get(6)?,
+                    send_to_llm: r.get::<_, i64>(7)? != 0,
+                    payload_ts: r.get(8)?,
+                    mut_node_id: r.get(9)?,
+                    mut_seq: r.get(10)?,
+                    origin_node_id: r.get(11)?,
+                    origin_seq: r.get(12)?,
                 })
             },
         )?;
@@ -5075,7 +4935,7 @@ pub fn read_session_delta(
              ORDER BY origin_seq ASC, node_id ASC LIMIT (?4+0)",
         )?;
         let mut mut_node_stmt = conn.prepare_cached(
-            "SELECT id, session_id, parent_id, depth, kind, item_id, turn_group_id,
+            "SELECT id, session_id, depth, kind, item_id, turn_group_id,
                     payload, send_to_llm, payload_ts, mut_node_id, mut_seq, origin_node_id, origin_seq
              FROM context_nodes
              WHERE session_id=?1 AND mut_node_id=?2 AND mut_seq>?3
@@ -5145,18 +5005,17 @@ pub fn read_session_delta(
                         Ok(ContextNodeWire {
                             id: r.get(0)?,
                             session_id: r.get(1)?,
-                            parent_id: r.get(2)?,
-                            depth: r.get(3)?,
-                            kind: r.get(4)?,
-                            item_id: r.get(5)?,
-                            turn_group_id: r.get(6)?,
-                            payload: r.get(7)?,
-                            send_to_llm: r.get::<_, i64>(8)? != 0,
-                            payload_ts: r.get(9)?,
-                            mut_node_id: r.get(10)?,
-                            mut_seq: r.get(11)?,
-                            origin_node_id: r.get(12)?,
-                            origin_seq: r.get(13)?,
+                            depth: r.get(2)?,
+                            kind: r.get(3)?,
+                            item_id: r.get(4)?,
+                            turn_group_id: r.get(5)?,
+                            payload: r.get(6)?,
+                            send_to_llm: r.get::<_, i64>(7)? != 0,
+                            payload_ts: r.get(8)?,
+                            mut_node_id: r.get(9)?,
+                            mut_seq: r.get(10)?,
+                            origin_node_id: r.get(11)?,
+                            origin_seq: r.get(12)?,
                         })
                     },
                 )?

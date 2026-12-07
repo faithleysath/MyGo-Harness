@@ -361,16 +361,16 @@ pub fn task_status(conn: &Connection, sid: SessionId, origin: ItemId, fold_queue
 }
 
 pub fn pending_messages(conn: &Connection, sid: SessionId) -> Result<i64> {
-    // Older imports can label a queue row as an event even when its item has another kind.
     Ok(conn
         .prepare_cached(
             "SELECT count(*) FROM pending_inputs p
-             WHERE p.session_id=?1 AND p.kind='codemode_event' AND (
-                 EXISTS (SELECT 1 FROM items i INDEXED BY codemode_messages WHERE i.id=p.item_id
-                         AND i.kind='codemode_event' AND json_extract(i.payload,'$.event')='message')
-                 OR EXISTS (SELECT 1 FROM items i WHERE i.id=p.item_id AND i.kind!='codemode_event'
-                            AND json_extract(i.payload,'$.event')='message')
-             )",
+             WHERE p.session_id=?1 AND p.kind='codemode_event'
+               AND EXISTS (
+                   SELECT 1 FROM items i INDEXED BY codemode_messages
+                   WHERE i.id=p.item_id
+                     AND i.kind='codemode_event'
+                     AND json_extract(i.payload,'$.event')='message'
+               )",
         )?
         .query_row([sid], |r| r.get(0))?)
 }

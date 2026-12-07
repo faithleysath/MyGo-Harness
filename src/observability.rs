@@ -851,18 +851,14 @@ async fn session_diagnostics(
             {
                 macro_rules! context_sizes {
                     ($bytes:literal) => { concat!("SELECT ac.position, i.id, i.kind, ", $bytes,
-                        ", i.origin_node_id, CASE WHEN i.kind='reasoning' OR ?2 THEN i.payload END
+                        ", i.origin_node_id, CASE WHEN i.kind='reasoning' THEN i.payload END
                          FROM active_context ac JOIN items i ON i.id=ac.item_id
                          WHERE ac.session_id=?1 ORDER BY ac.position") };
                 }
                 let mut ctx_stmt = s.conn.prepare_cached(if s.has_octet_length {
                     context_sizes!("octet_length(i.payload)")
                 } else { context_sizes!("length(CAST(i.payload AS BLOB))") })?;
-                // Legacy SQLite-valid JSON can still fail serde decoding. Prove the projection
-                // once per committed database state before skipping non-reasoning bodies.
-                let proof = (sid, s.conn.total_changes());
-                let verify_json = s.diagnostic_json_proof != Some(proof);
-                let mut rows = ctx_stmt.query((sid, verify_json))?;
+                let mut rows = ctx_stmt.query([sid])?;
                 while let Some(r) = rows.next()? {
                     let position: i64 = r.get(0)?;
                     let item_id: ItemId = r.get(1)?;
@@ -912,7 +908,6 @@ async fn session_diagnostics(
                         }
                     }
                 }
-                s.diagnostic_json_proof = s.conn.is_autocommit().then_some(proof);
             }
             let mut payload_stmt = s.conn.prepare_cached("SELECT payload FROM items WHERE id=?")?;
             let top_items = ranked.into_iter().map(|(_, _, mut item)| {
@@ -975,15 +970,28 @@ async fn session_diagnostics(
             )?
             .query_row([sid], |r| r.get(0))?;
             let leaves = list_session_leaves(&s.conn, sid)?;
+            let mut primary_parents: HashMap<ContextNodeId, ContextNodeId> = HashMap::new();
+            {
+                let mut e_stmt = s.conn.prepare_cached(
+                    "SELECT child_id, parent_id FROM context_edges
+                     WHERE session_id=?1 AND deleted=0
+                     ORDER BY child_id, ord ASC, parent_id ASC",
+                )?;
+                let mut rows = e_stmt.query([sid])?;
+                while let Some(r) = rows.next()? {
+                    primary_parents.entry(r.get(0)?).or_insert(r.get(1)?);
+                }
+            }
             let mut parent_map: HashMap<ContextNodeId, (Option<ContextNodeId>, i64)> =
                 HashMap::new();
             {
                 let mut n_stmt = s.conn.prepare_cached(
-                    "SELECT id, parent_id, depth FROM context_nodes WHERE session_id=?1",
+                    "SELECT id, depth FROM context_nodes WHERE session_id=?1",
                 )?;
                 let mut rows = n_stmt.query([sid])?;
                 while let Some(r) = rows.next()? {
-                    parent_map.insert(r.get(0)?, (r.get(1)?, r.get(2)?));
+                    let id: ContextNodeId = r.get(0)?;
+                    parent_map.insert(id, (primary_parents.get(&id).copied(), r.get(1)?));
                 }
             }
             // Seed the active path, then compress each remaining parent walk into this map.

@@ -606,7 +606,6 @@ async fn create_grant(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JoinBody {
-    #[serde(alias = "ticket_or_grant", alias = "ticket", alias = "grant", alias = "invite")]
     token: String,
     #[serde(default)]
     force: bool,
