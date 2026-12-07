@@ -3810,7 +3810,7 @@ impl ClusterNet {
             .await;
         let Some((own_sock, mut own_profile, sampled_at)) = self
             .punch_hub
-            .sample_fresh_for_punch(&private_witnesses)
+            .sample_fresh_for_punch(peer_ep, round, &private_witnesses)
             .await
         else {
             self.punch_hub
@@ -4049,7 +4049,7 @@ impl ClusterNet {
         let private_witnesses = self.gather_private_witnesses(Some(from_peer), false).await;
         let Some((own_sock, mut own_profile, sampled_at)) = self
             .punch_hub
-            .sample_fresh_for_punch(&private_witnesses)
+            .sample_fresh_for_punch(peer_ep, offer.round, &private_witnesses)
             .await
         else {
             return reject("stun_unavailable");

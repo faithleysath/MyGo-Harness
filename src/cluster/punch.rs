@@ -60,6 +60,9 @@ const MAX_BLADES: usize = 8;
 const MAX_PBA_SPAN: u32 = 4096;
 const MAX_DRIFT_RATE_PPS: u16 = 1500;
 const BLADE_SUBPOOL_JUMP: u16 = 8192;
+const EASY_SYM_ESCALATE_RATE_PPS: u16 = 50;
+const MAX_PINNED_PORTS: usize = 32;
+const MAX_PINNED_ROUNDS: u8 = 3;
 
 const PUNCH_TOTAL_TIMEOUT: Duration = Duration::from_millis(6500);
 const CONFIRM_WAIT: Duration = Duration::from_millis(220);
@@ -185,6 +188,14 @@ impl Nat4WireProfile {
 
     pub fn is_cone_like(&self) -> bool {
         matches!(self.kind, Nat4WireKind::Cone | Nat4WireKind::QuasiCone)
+    }
+
+    pub fn is_predictable_seq(&self) -> bool {
+        match self.kind {
+            Nat4WireKind::Stepped => self.drift_rate_pps < EASY_SYM_ESCALATE_RATE_PPS,
+            Nat4WireKind::MultiQueue => true,
+            _ => false,
+        }
     }
 
     pub fn single_pba(&self) -> Option<PbaRange> {
@@ -367,6 +378,83 @@ fn port_min_dist(a: u16, b: u16, mode: WrapMode) -> u16 {
     let d1 = port_fwd_diff(a, b, mode);
     let d2 = port_fwd_diff(b, a, mode);
     d1.min(d2)
+}
+
+/// Detect a cross-round subpool jump or queue switch larger than half the port space,
+/// while ignoring normal `[32767 -> 1024]` / `[1024 -> 32767]` half-card boundary wraps.
+fn own_port_jumped(
+    prev_port: u16,
+    prev_at: Instant,
+    dir_up: bool,
+    cur_port: u16,
+    now: Instant,
+) -> bool {
+    if prev_port < 1024 || cur_port < 1024 || now <= prev_at {
+        return false;
+    }
+    let dt = now.duration_since(prev_at);
+    if dt < Duration::from_secs(1) || dt > Duration::from_secs(60) {
+        return false;
+    }
+    let diff = if dir_up {
+        port_fwd_diff(cur_port, prev_port, WrapMode::Full)
+    } else {
+        port_fwd_diff(prev_port, cur_port, WrapMode::Full)
+    };
+    if diff <= 32256 {
+        return false;
+    }
+    if dir_up && (31744..32768).contains(&prev_port) && (1024..2048).contains(&cur_port) {
+        return false;
+    }
+    if !dir_up && (1024..2048).contains(&prev_port) && (31744..32768).contains(&cur_port) {
+        return false;
+    }
+    true
+}
+
+/// Exponentially smoothed cross-round background port allocation rate (ports/sec) for a
+/// `Stepped` NAT, subtracting our own emitted packets so only competing traffic counts.
+fn own_rate_update(
+    prev_port: u16,
+    prev_at: Instant,
+    self_pkts: u32,
+    dir_up: bool,
+    cur_port: u16,
+    now: Instant,
+    cur_rate: u16,
+) -> u16 {
+    if prev_port < 1024 || cur_port < 1024 || now <= prev_at {
+        return cur_rate;
+    }
+    let dt = now.duration_since(prev_at);
+    if dt < Duration::from_secs(1) || dt > Duration::from_secs(60) {
+        return cur_rate;
+    }
+    let diff = if dir_up {
+        port_fwd_diff(cur_port, prev_port, WrapMode::Full)
+    } else {
+        port_fwd_diff(prev_port, cur_port, WrapMode::Full)
+    };
+    if diff > 32256 {
+        return cur_rate;
+    }
+    let net = u32::from(diff).saturating_sub(self_pkts);
+    let r = ((f64::from(net) / dt.as_secs_f64()).round() as u32)
+        .min(u32::from(MAX_DRIFT_RATE_PPS)) as u16;
+    if r == 0 {
+        cur_rate / 2
+    } else if cur_rate > 0 {
+        (cur_rate + r) / 2
+    } else {
+        r
+    }
+}
+
+/// Only pin a local UDP port across punches when the NAT preserves the source port (`mapped ==
+/// local`) or the mapping is destination-independent (`stable`, e.g. Cone / Split-EIM).
+fn punch_port_keep(mapped: u16, local: u16, stable: bool) -> bool {
+    local >= 1024 && (mapped == local || (mapped >= 1024 && stable))
 }
 
 fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
@@ -747,6 +835,12 @@ struct PeerBackoff {
     last_strategy: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PinnedLocalPort {
+    port: u16,
+    rounds: u8,
+}
+
 #[derive(Debug, Default)]
 struct QueueMemory {
     ip: Option<Ipv4Addr>,
@@ -754,9 +848,68 @@ struct QueueMemory {
     rate_pps: u16,
     wrap_mode: Option<WrapMode>,
     prev_self_pkts: u32,
+    prev_port: u16,
+    prev_at: Option<Instant>,
+    easy_bg_rate_pps: u16,
+    easy_escalated: bool,
+    easy_fail_streak: u8,
 }
 
 impl QueueMemory {
+    fn reset_for_ip(&mut self, ip: Ipv4Addr) {
+        self.ip = Some(ip);
+        self.tips.clear();
+        self.rate_pps = 0;
+        self.wrap_mode = None;
+        self.prev_self_pkts = 0;
+        self.prev_port = 0;
+        self.prev_at = None;
+        self.easy_bg_rate_pps = 0;
+        self.easy_escalated = false;
+        self.easy_fail_streak = 0;
+    }
+
+    fn record_stepped_sample(
+        &mut self,
+        ip: Ipv4Addr,
+        cur_port: u16,
+        addr_only_dep: bool,
+        dir_up: bool,
+        now: Instant,
+    ) -> (u16, bool, u8) {
+        if self.ip != Some(ip) {
+            self.reset_for_ip(ip);
+        }
+        if let Some(prev_at) = self.prev_at {
+            let self_pkts = if addr_only_dep {
+                self.prev_self_pkts = 0;
+                0
+            } else {
+                std::mem::take(&mut self.prev_self_pkts)
+            };
+            if own_port_jumped(self.prev_port, prev_at, dir_up, cur_port, now) {
+                self.easy_escalated = true;
+            } else {
+                self.easy_bg_rate_pps = own_rate_update(
+                    self.prev_port,
+                    prev_at,
+                    self_pkts,
+                    dir_up,
+                    cur_port,
+                    now,
+                    self.easy_bg_rate_pps,
+                );
+            }
+        }
+        self.prev_port = cur_port;
+        self.prev_at = Some(now);
+        (
+            self.easy_bg_rate_pps,
+            self.easy_escalated,
+            self.easy_fail_streak,
+        )
+    }
+
     fn update_and_merge(
         &mut self,
         ip: Ipv4Addr,
@@ -766,11 +919,7 @@ impl QueueMemory {
         now: Instant,
     ) -> (Vec<u16>, WrapMode, u16) {
         if self.ip != Some(ip) {
-            self.ip = Some(ip);
-            self.tips.clear();
-            self.rate_pps = 0;
-            self.wrap_mode = None;
-            self.prev_self_pkts = 0;
+            self.reset_for_ip(ip);
         }
         self.tips
             .retain(|t| now.saturating_duration_since(t.at) <= QUEUE_MEMORY_TTL);
@@ -1383,8 +1532,8 @@ fn select_strategy(own: &Nat4WireProfile, peer: &Nat4WireProfile) -> PunchStrate
     if own.kind == Nat4WireKind::MultiBlade || peer.kind == Nat4WireKind::MultiBlade {
         return PunchStrategy::BladeComb;
     }
-    let own_seq = matches!(own.kind, Nat4WireKind::Stepped | Nat4WireKind::MultiQueue);
-    let peer_seq = matches!(peer.kind, Nat4WireKind::Stepped | Nat4WireKind::MultiQueue);
+    let own_seq = own.is_predictable_seq();
+    let peer_seq = peer.is_predictable_seq();
     if own_seq && peer_seq {
         return PunchStrategy::CrossStepped;
     }
@@ -1466,6 +1615,72 @@ fn build_cross_stepped_ports(
     out
 }
 
+/// Narrow dual-half-card multi-queue tips to the active half-card on primary passes (`pass < 2`),
+/// falling back to all queues (active half sorted first) on later passes so a mid-punch half-card
+/// switch is still covered.
+fn active_half_card_queues(
+    qs: &[u16],
+    base_port: u16,
+    preferred_half: Option<u8>,
+    pass: u32,
+) -> Vec<u16> {
+    let mut lo: Vec<u16> = Vec::with_capacity(qs.len());
+    let mut hi: Vec<u16> = Vec::with_capacity(qs.len());
+    for &p in qs {
+        if p < 32768 {
+            lo.push(p);
+        } else {
+            hi.push(p);
+        }
+    }
+    if lo.is_empty() || hi.is_empty() {
+        return qs.to_vec();
+    }
+    let prefer_hi = match preferred_half {
+        Some(1) => false,
+        Some(2) => true,
+        _ => {
+            if base_port >= 32768 {
+                true
+            } else if base_port >= 1024 {
+                false
+            } else {
+                hi.len() > lo.len()
+            }
+        }
+    };
+    if pass < 2 {
+        return if prefer_hi { hi } else { lo };
+    }
+    let mut out = Vec::with_capacity(qs.len());
+    if prefer_hi {
+        out.extend(hi);
+        out.extend(lo);
+    } else {
+        out.extend(lo);
+        out.extend(hi);
+    }
+    out
+}
+
+/// Advance a sequential allocation tip inside a compact PBA block, optionally wrapping within
+/// the active half-block when the gateway splits its subscriber block across two half-cards.
+fn pba_tip_advance(pba: PbaRange, tip: u16, half_wrap: bool, add: u32) -> u16 {
+    let span = pba.span();
+    if span <= 1 || tip < pba.lo || tip > pba.hi {
+        return port_wrap_add(tip, add as i32, WrapMode::Full);
+    }
+    if half_wrap && span >= 128 && span.is_multiple_of(2) {
+        let half = span / 2;
+        let mid = u32::from(pba.lo) + half;
+        if u32::from(tip) >= mid {
+            return (mid + ((u32::from(tip) - mid + add) % half)) as u16;
+        }
+        return (u32::from(pba.lo) + ((u32::from(tip) - u32::from(pba.lo) + add) % half)) as u16;
+    }
+    (u32::from(pba.lo) + ((u32::from(tip) - u32::from(pba.lo) + add) % span)) as u16
+}
+
 /// Multi-queue interleaved cross sweep (supports 2..=6 queues and half-card wrap).
 fn build_multiqueue_cross_ports(
     peer: &Nat4WireProfile,
@@ -1475,17 +1690,12 @@ fn build_multiqueue_cross_ports(
     total_budget: usize,
     preferred_half: Option<u8>,
 ) -> Vec<u16> {
-    let mut qs: Vec<u16> = if peer.queues.is_empty() {
+    let raw_qs: Vec<u16> = if peer.queues.is_empty() {
         vec![peer.base_port]
     } else {
         peer.queues.clone()
     };
-    if let Some(pref) = preferred_half {
-        qs.sort_by_key(|&p| {
-            let h = if p < 32768 { 1u8 } else { 2u8 };
-            u8::from(h != pref)
-        });
-    }
+    let qs = active_half_card_queues(&raw_qs, peer.base_port, preferred_half, pass);
     let qn = qs.len().max(1);
     let per_q = (total_budget / qn).max(16);
     let dir = if peer.step >= 0 { 1i32 } else { -1i32 };
@@ -1570,6 +1780,30 @@ fn birthday_or_focused_port(
 
     if let Some(pba) = peer.single_pba() {
         let span = pba.span();
+        if pass == 0
+            && (round & 1) == 0
+            && pba.is_compact()
+            && (pba.lo..=pba.hi).contains(&peer.base_port)
+            && idx < span
+        {
+            if peer.wrap_mode == WrapMode::DualHalfCard
+                && span >= 128
+                && span.is_multiple_of(2)
+            {
+                let half = span / 2;
+                let mid = (u32::from(pba.lo) + half) as u16;
+                if idx < half {
+                    return pba_tip_advance(pba, peer.base_port, true, idx + 1);
+                }
+                let alt_tip = if peer.base_port >= mid {
+                    peer.base_port - half as u16
+                } else {
+                    peer.base_port + half as u16
+                };
+                return pba_tip_advance(pba, alt_tip, true, idx - half + 1);
+            }
+            return pba_tip_advance(pba, peer.base_port, false, idx + 1);
+        }
         let focus = span.min(1024);
         if idx < focus {
             let st = coprime_step(pstep, span);
@@ -1783,6 +2017,8 @@ pub struct Nat4DirectHub {
     queue_mem: Mutex<QueueMemory>,
     /// Per-peer blade/card affinity cache (300s TTL).
     affinity: Mutex<HashMap<[u8; 32], BladeAffinityEntry>>,
+    /// Per-peer pinned local UDP port for port-preserving / destination-independent NATs.
+    pinned_ports: Mutex<HashMap<[u8; 32], PinnedLocalPort>>,
     /// Per-peer upgrade backoff & last strategy.
     backoffs: Mutex<HashMap<String, PeerBackoff>>,
     /// Peers currently running an active punch session (prevents overlapping punches to same peer).
@@ -1803,6 +2039,7 @@ impl Nat4DirectHub {
             filter_level: Mutex::default(),
             queue_mem: Mutex::default(),
             affinity: Mutex::default(),
+            pinned_ports: Mutex::default(),
             backoffs: Mutex::default(),
             in_flight: Mutex::default(),
             punch_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_PUNCHES)),
@@ -1866,8 +2103,10 @@ impl Nat4DirectHub {
     pub fn on_network_change(&self) {
         *self.catalog.lock().unwrap() = None;
         *self.filter_level.lock().unwrap() = None;
+        *self.queue_mem.lock().unwrap() = QueueMemory::default();
         self.backoffs.lock().unwrap().clear();
         self.affinity.lock().unwrap().clear();
+        self.pinned_ports.lock().unwrap().clear();
     }
 
     pub fn unregister_peer(&self, node_id: &str, peer_ep: Option<EndpointId>) {
@@ -1877,6 +2116,7 @@ impl Nat4DirectHub {
         };
         let key = *ep.as_bytes();
         self.latest_by_peer.lock().unwrap().remove(&key);
+        self.pinned_ports.lock().unwrap().remove(&key);
         let removed: Vec<Arc<ActiveTunnel>> = {
             let mut map = self.tunnels.lock().unwrap();
             let keys: Vec<_> = map.keys().copied().filter(|(k, _)| *k == key).collect();
@@ -1890,6 +2130,7 @@ impl Nat4DirectHub {
     pub fn clear_all(&self) {
         self.latest_by_peer.lock().unwrap().clear();
         self.backoffs.lock().unwrap().clear();
+        self.pinned_ports.lock().unwrap().clear();
         self.in_flight.lock().unwrap().clear();
         let all: Vec<Arc<ActiveTunnel>> = self
             .tunnels
@@ -1981,6 +2222,65 @@ impl Nat4DirectHub {
         }
     }
 
+    fn get_pinned_local_port(&self, peer_ep: EndpointId) -> Option<u16> {
+        self.pinned_ports
+            .lock()
+            .unwrap()
+            .get(peer_ep.as_bytes())
+            .filter(|p| p.port >= 1024)
+            .map(|p| p.port)
+    }
+
+    fn note_pinned_local_port(
+        &self,
+        peer_ep: EndpointId,
+        local_port: u16,
+        mapped_port: u16,
+        stable: bool,
+    ) {
+        let key = *peer_ep.as_bytes();
+        let mut map = self.pinned_ports.lock().unwrap();
+        if !punch_port_keep(mapped_port, local_port, stable) {
+            map.remove(&key);
+            return;
+        }
+        if let Some(entry) = map.get_mut(&key) {
+            if entry.port == local_port && entry.rounds >= MAX_PINNED_ROUNDS {
+                map.remove(&key);
+            } else {
+                entry.port = local_port;
+                entry.rounds = entry.rounds.saturating_add(1);
+            }
+            return;
+        }
+        if map.len() < MAX_PINNED_PORTS {
+            map.insert(
+                key,
+                PinnedLocalPort {
+                    port: local_port,
+                    rounds: 1,
+                },
+            );
+        }
+    }
+
+    fn refresh_pinned_local_port(&self, peer_ep: EndpointId, local_port: u16) {
+        if local_port < 1024 {
+            return;
+        }
+        let key = *peer_ep.as_bytes();
+        let mut map = self.pinned_ports.lock().unwrap();
+        if map.contains_key(&key) || map.len() < MAX_PINNED_PORTS {
+            map.insert(
+                key,
+                PinnedLocalPort {
+                    port: local_port,
+                    rounds: 0,
+                },
+            );
+        }
+    }
+
     /// Ensure we have a reasonably fresh slow NAT4 hardware catalog (cached up to 1 hour).
     /// Prefers authenticated private cluster dual-port witnesses alongside curated public STUN.
     async fn ensure_catalog(&self, private_witnesses: &[PrivateWitness]) -> Option<Nat4Catalog> {
@@ -2060,6 +2360,11 @@ impl Nat4DirectHub {
             .unwrap_or_default();
         let now = Instant::now();
         let mut qmem = self.queue_mem.lock().unwrap();
+        // Reset transient rush-hour escalation state on periodic slow-catalog refresh.
+        qmem.easy_escalated = false;
+        qmem.easy_fail_streak = 0;
+        qmem.prev_port = 0;
+        qmem.prev_at = None;
         let catalog = classify_catalog(witnesses, &batch, &alloc_seq, &prev_blades, &mut qmem, now)?;
         drop(qmem);
         tracing::info!(
@@ -2077,14 +2382,27 @@ impl Nat4DirectHub {
     /// Take a fresh pre-punch STUN sample on the actual primary UDP socket that will punch.
     pub async fn sample_fresh_for_punch(
         &self,
+        peer_ep: EndpointId,
+        round: u16,
         private_witnesses: &[PrivateWitness],
     ) -> Option<(Arc<UdpSocket>, Nat4WireProfile, Instant)> {
         let catalog = self.ensure_catalog(private_witnesses).await?;
-        let sock = Arc::new(
-            UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
-                .await
-                .ok()?,
-        );
+        let sock = if let Some(pinned) = self.get_pinned_local_port(peer_ep) {
+            match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, pinned)).await {
+                Ok(s) => Arc::new(s),
+                Err(_) => Arc::new(
+                    UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+                        .await
+                        .ok()?,
+                ),
+            }
+        } else {
+            Arc::new(
+                UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+                    .await
+                    .ok()?,
+            )
+        };
         let mut profile = catalog.profile.clone();
         let sampled_at;
 
@@ -2194,13 +2512,49 @@ impl Nat4DirectHub {
                     if q_rate > 0 {
                         profile.drift_rate_pps = profile.drift_rate_pps.max(q_rate);
                     }
-                } else if matches!(profile.kind, Nat4WireKind::Stepped)
-                    && let Some(st) = classify_step_sequence(&fports)
-                {
-                    profile.step = st;
-                    let r = estimate_theil_sen_rate(&fresh, st, profile.wrap_mode);
-                    if r > 0 {
-                        profile.drift_rate_pps = r;
+                } else if matches!(profile.kind, Nat4WireKind::Stepped) {
+                    if let Some(st) = classify_step_sequence(&fports) {
+                        profile.step = st;
+                        let r = estimate_theil_sen_rate(&fresh, st, profile.wrap_mode);
+                        if r > 0 {
+                            profile.drift_rate_pps = r;
+                        }
+                    }
+                    let dir_up = profile.step >= 0;
+                    let (bg_rate, jumped, fail_streak) = self
+                        .queue_mem
+                        .lock()
+                        .unwrap()
+                        .record_stepped_sample(
+                            profile.primary_ipv4(),
+                            profile.base_port,
+                            profile.addr_only_dep,
+                            dir_up,
+                            sampled_at,
+                        );
+                    if bg_rate > 0 {
+                        profile.drift_rate_pps = profile.drift_rate_pps.max(bg_rate);
+                    }
+                    let should_escalate = jumped
+                        || profile.drift_rate_pps >= EASY_SYM_ESCALATE_RATE_PPS
+                        || fail_streak >= 2
+                        || (round >= 1 && fail_streak >= 1);
+                    if should_escalate {
+                        profile.kind = if profile.pba_blocks.len() == 1 {
+                            Nat4WireKind::PbaBlock
+                        } else if profile.pba_blocks.len() >= 2 {
+                            Nat4WireKind::MultiPba
+                        } else {
+                            Nat4WireKind::Random
+                        };
+                        tracing::debug!(
+                            bg_rate_pps = profile.drift_rate_pps,
+                            jumped,
+                            fail_streak,
+                            round,
+                            demoted_to = %profile.label(),
+                            "escalating noisy or subpool-jumped Stepped NAT4 profile"
+                        );
                     }
                 }
                 // Re-anchor PBA bounds if the fresh sample shifted into a sibling block.
@@ -2227,6 +2581,9 @@ impl Nat4DirectHub {
         if !profile.validate() {
             return None;
         }
+        let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
+        let stable = profile.is_cone_like() || profile.kind == Nat4WireKind::SplitEim;
+        self.note_pinned_local_port(peer_ep, local_port, profile.base_port, stable);
         Some((sock, profile, sampled_at))
     }
 
@@ -2442,7 +2799,13 @@ impl Nat4DirectHub {
         // Stop all temporary listener & transmitter tasks immediately.
         punch_cancel.cancel();
 
-        let (win_slot, remote) = locked?;
+        let Some((win_slot, remote)) = locked else {
+            if !cancel.is_cancelled() && own.kind == Nat4WireKind::Stepped {
+                let mut qmem = self.queue_mem.lock().unwrap();
+                qmem.easy_fail_streak = qmem.easy_fail_streak.saturating_add(1).min(16);
+            }
+            return None;
+        };
         let win_sock = sockets.swap_remove(win_slot);
         // Drop every non-winning socket immediately to free FDs and NAT mappings!
         drop(sockets);
@@ -2450,6 +2813,11 @@ impl Nat4DirectHub {
         let local = win_sock
             .local_addr()
             .unwrap_or_else(|_| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)));
+        self.queue_mem.lock().unwrap().easy_fail_streak = 0;
+        let stable = own.is_cone_like() || own.kind == Nat4WireKind::SplitEim;
+        if win_slot == 0 && punch_port_keep(own.base_port, local.port(), stable) {
+            self.refresh_pinned_local_port(peer_ep, local.port());
+        }
         let nat4_addr = make_nat4_addr(peer_ep, session_id);
 
         self.install_tunnel(
@@ -2641,7 +3009,7 @@ fn desired_candidate_sockets(
             if own.is_cone_like() {
                 0
             } else if peer.is_cone_like() {
-                if matches!(own.kind, Nat4WireKind::Stepped | Nat4WireKind::MultiQueue) {
+                if own.is_predictable_seq() {
                     15
                 } else {
                     95
@@ -2662,7 +3030,7 @@ fn desired_candidate_sockets(
         PunchStrategy::SeqVsRandom => {
             // Sequential side stays on 1 primary socket so its ports advance predictably through
             // the window; random/large-PBA side opens a dense multi-socket wall aimed at that window.
-            if matches!(own.kind, Nat4WireKind::Stepped | Nat4WireKind::MultiQueue) {
+            if own.is_predictable_seq() {
                 0
             } else {
                 95
@@ -3092,10 +3460,7 @@ async fn run_strategy_tx(
                         break;
                     }
                     for (si, sock) in sockets.iter().enumerate() {
-                        let p = if matches!(
-                            peer.kind,
-                            Nat4WireKind::Stepped | Nat4WireKind::MultiQueue
-                        ) {
+                        let p = if peer.is_predictable_seq() {
                             let el = elapsed_now();
                             let dir = if peer.step >= 0 { 1i32 } else { -1i32 };
                             let drift = (f64::from(peer.drift_rate_pps) * el).round() as i32;
@@ -3138,7 +3503,7 @@ async fn run_strategy_tx(
             }
         }
         PunchStrategy::SeqVsRandom => {
-            let own_seq = matches!(own.kind, Nat4WireKind::Stepped | Nat4WireKind::MultiQueue);
+            let own_seq = own.is_predictable_seq();
             if own_seq {
                 // Sequential side sprays peer's PBA / Multi-PBA / mod-residue / birthday space
                 // from its single primary socket so its own source ports walk cleanly through the window.
@@ -3254,7 +3619,7 @@ fn build_peer_predicted_targets(
 ) -> Vec<SocketAddr> {
     let ip = peer.primary_ipv4();
     match peer.kind {
-        Nat4WireKind::Stepped => {
+        Nat4WireKind::Stepped if peer.is_predictable_seq() => {
             let step = if peer.step != 0 { i32::from(peer.step) } else { 1 };
             let step_mag = step.unsigned_abs().max(1) as i32;
             let drift_ports =
