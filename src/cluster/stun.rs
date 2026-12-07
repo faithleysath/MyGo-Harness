@@ -5,7 +5,12 @@ use std::{
 };
 
 use futures_util::future::join_all;
-use tokio::net::{UdpSocket, lookup_host};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    net::{UdpSocket, lookup_host},
+    sync::OwnedSemaphorePermit,
+};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::cluster::identity::is_global_ip;
 
@@ -18,6 +23,71 @@ const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 const ATTR_OTHER_ADDRESS: u16 = 0x802C;
 const STUN_TIMEOUT: Duration = Duration::from_secs(2);
 const RESOLVE_TIMEOUT: Duration = Duration::from_millis(700);
+
+/// Private authenticated dual-port witness UDP frame (30 bytes both ways -> 1.0x zero amplification).
+/// First byte 0x19 has top bits `00` (RFC 9443 non-QUIC multiplexing).
+const WITNESS_MAGIC: [u8; 3] = [0x19, 0x4E, 0x57]; // "\x19NW"
+const WITNESS_OP_REQ: u8 = 0;
+const WITNESS_OP_REPLY_SAME: u8 = 1;
+const WITNESS_OP_REPLY_ALT: u8 = 2;
+const WITNESS_OP_ECHO_CROSS_IP: u8 = 3;
+const WITNESS_FLAG_ALT_PORT_REPLY: u8 = 0x01;
+const WITNESS_FRAME_LEN: usize = 30;
+const MAX_WITNESS_REPLIES: u32 = 32;
+pub const WITNESS_MIN_TTL_MS: u16 = 1500;
+pub const WITNESS_MAX_TTL_MS: u16 = 8000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WitnessKind {
+    PublicIp,
+    Nat1FullCone,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WitnessOpenReq {
+    pub token: [u8; 16],
+    pub ttl_ms: u16,
+    pub want_port_change_probe: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WitnessOpenResp {
+    pub accepted: bool,
+    pub public_ip: [u8; 4],
+    pub port1: u16,
+    pub port2: u16,
+    pub witness_kind: WitnessKind,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WitnessEchoReq {
+    pub target_ip: [u8; 4],
+    pub target_port: u16,
+    pub token: [u8; 16],
+    pub req_id: [u8; 4],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WitnessEchoResp {
+    pub sent: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PrivateWitness {
+    pub peer_node_id: String,
+    pub public_ip: Ipv4Addr,
+    pub port1: u16,
+    pub port2: u16,
+    pub token: [u8; 16],
+    pub kind: WitnessKind,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProbeBatchResult {
+    pub samples: Vec<StunSample>,
+    /// Index in the caller's `private_witnesses` slice of the fastest responsive private witness.
+    pub fastest_private_idx: Option<usize>,
+}
 
 const PUBLIC_STUN_SERVERS: &[(&str, u16)] = &[
     ("stun.cloudflare.com", 3478),
@@ -398,4 +468,590 @@ fn parse_stun_reply(buf: &[u8], expected_txid: &[u8; 12]) -> Option<StunReply> {
     }
     let mapped = xor_mapped.or(plain_mapped)?;
     Some(StunReply { mapped, other })
+}
+
+// ---------------------------------------------------------------------------
+// Authenticated zero-amplification private dual-port STUN witness (Public IP & NAT1)
+// ---------------------------------------------------------------------------
+
+fn encode_witness_frame(
+    op: u8,
+    token: &[u8; 16],
+    req_id: &[u8; 4],
+    mapped_ip: [u8; 4],
+    mapped_port: u16,
+) -> [u8; WITNESS_FRAME_LEN] {
+    let mut buf = [0u8; WITNESS_FRAME_LEN];
+    buf[0..3].copy_from_slice(&WITNESS_MAGIC);
+    buf[3] = op;
+    buf[4..20].copy_from_slice(token);
+    buf[20..24].copy_from_slice(req_id);
+    buf[24..28].copy_from_slice(&mapped_ip);
+    buf[28..30].copy_from_slice(&mapped_port.to_be_bytes());
+    buf
+}
+
+struct WitnessFrame {
+    op: u8,
+    token: [u8; 16],
+    req_id: [u8; 4],
+    ip: [u8; 4],
+    port: u16,
+}
+
+fn decode_witness_frame(buf: &[u8]) -> Option<WitnessFrame> {
+    if buf.len() != WITNESS_FRAME_LEN || buf[0..3] != WITNESS_MAGIC {
+        return None;
+    }
+    let op = buf[3];
+    if op > WITNESS_OP_ECHO_CROSS_IP {
+        return None;
+    }
+    let token: [u8; 16] = buf[4..20].try_into().ok()?;
+    let req_id: [u8; 4] = buf[20..24].try_into().ok()?;
+    let ip: [u8; 4] = buf[24..28].try_into().ok()?;
+    let port = u16::from_be_bytes([buf[28], buf[29]]);
+    Some(WitnessFrame {
+        op,
+        token,
+        req_id,
+        ip,
+        port,
+    })
+}
+
+async fn bind_witness_pair_public(preferred_p1: Option<u16>, preferred_p2: Option<u16>) -> Option<(UdpSocket, UdpSocket)> {
+    let s1 = match preferred_p1.filter(|&p| p >= 1024) {
+        Some(p) => match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, p)).await {
+            Ok(s) => s,
+            Err(_) => UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await.ok()?,
+        },
+        None => UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await.ok()?,
+    };
+    let p1 = s1.local_addr().ok()?.port();
+    let s2 = match preferred_p2.filter(|&p| p >= 1024 && p != p1) {
+        Some(p) => match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, p)).await {
+            Ok(s) => s,
+            Err(_) => UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await.ok()?,
+        },
+        None => UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await.ok()?,
+    };
+    if s2.local_addr().ok()?.port() == p1 {
+        return None;
+    }
+    Some((s1, s2))
+}
+
+/// Probe one public STUN server from `sock` so a verified NAT1 (Full Cone) node learns the exact
+/// external port of `sock` AND simultaneously opens its Full Cone inbound mapping.
+async fn stun_open_nat1_socket(sock: &UdpSocket, stun_targets: &[SocketAddrV4]) -> Option<SocketAddrV4> {
+    let samples = probe_batch_v4(sock, stun_targets, Duration::from_millis(450), false).await;
+    samples.into_iter().next().map(|s| s.mapped)
+}
+
+/// Open a temporary authenticated dual-port UDP witness reflector on this node (Public IP or
+/// verified NAT1 Full Cone). Runs for at most `ttl_ms` (clamped 1.5s..=8s) and drops both sockets
+/// immediately afterwards.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_dual_port_witness(
+    kind: WitnessKind,
+    known_public_ip: Ipv4Addr,
+    preferred_ports: Option<(u16, u16)>,
+    req: WitnessOpenReq,
+    permit: OwnedSemaphorePermit,
+    cancel: CancellationToken,
+    tasks: &TaskTracker,
+) -> WitnessOpenResp {
+    let reject = || WitnessOpenResp {
+        accepted: false,
+        public_ip: [0; 4],
+        port1: 0,
+        port2: 0,
+        witness_kind: kind,
+    };
+    if !is_global_ip(IpAddr::V4(known_public_ip)) {
+        return reject();
+    }
+
+    let (s1, s2, pub_ip, port1, port2) = match kind {
+        WitnessKind::PublicIp => {
+            let (pref1, pref2) = preferred_ports.map_or((None, None), |(a, b)| (Some(a), Some(b)));
+            let Some((s1, s2)) = bind_witness_pair_public(pref1, pref2).await else {
+                return reject();
+            };
+            let Ok(SocketAddr::V4(a1)) = s1.local_addr() else {
+                return reject();
+            };
+            let Ok(SocketAddr::V4(a2)) = s2.local_addr() else {
+                return reject();
+            };
+            (s1, s2, known_public_ip, a1.port(), a2.port())
+        }
+        WitnessKind::Nat1FullCone => {
+            // Prefer (p2p+1, p2p+2) when available so 1:1 EIP cloud VPSes with narrow Security Groups
+            // (e.g. UDP 26947-26949) work out of the box, falling back to ephemeral ports if busy.
+            let (pref1, pref2) = preferred_ports.map_or((None, None), |(a, b)| (Some(a), Some(b)));
+            let Some((s1, s2)) = bind_witness_pair_public(pref1, pref2).await else {
+                return reject();
+            };
+            let witnesses = resolve_nat4_witnesses().await;
+            let targets: Vec<SocketAddrV4> = witnesses.primary.into_iter().take(3).collect();
+            if targets.is_empty() {
+                return reject();
+            }
+            let (m1, m2) = tokio::join!(
+                stun_open_nat1_socket(&s1, &targets),
+                stun_open_nat1_socket(&s2, &targets),
+            );
+            let (Some(m1), Some(m2)) = (m1, m2) else {
+                return reject();
+            };
+            if *m1.ip() != *m2.ip()
+                || !is_global_ip(IpAddr::V4(*m1.ip()))
+                || m1.port() == 0
+                || m2.port() == 0
+                || m1.port() == m2.port()
+            {
+                return reject();
+            }
+            (s1, s2, *m1.ip(), m1.port(), m2.port())
+        }
+    };
+
+    let ttl = Duration::from_millis(u64::from(
+        req.ttl_ms.clamp(WITNESS_MIN_TTL_MS, WITNESS_MAX_TTL_MS),
+    ));
+    let token = req.token;
+    let allow_alt_reply = req.want_port_change_probe;
+
+    tasks.spawn(async move {
+        let _permit = permit;
+        let deadline = tokio::time::Instant::now() + ttl;
+        let mut buf1 = [0u8; 64];
+        let mut buf2 = [0u8; 64];
+        let mut replies = 0u32;
+
+        loop {
+            if replies >= MAX_WITNESS_REPLIES {
+                break;
+            }
+            enum Evt {
+                S1(usize, SocketAddr),
+                S2(usize, SocketAddr),
+                Done,
+            }
+            let evt = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Evt::Done,
+                _ = tokio::time::sleep_until(deadline) => Evt::Done,
+                r1 = s1.recv_from(&mut buf1) => match r1 {
+                    Ok((n, src)) => Evt::S1(n, src),
+                    Err(_) => Evt::Done,
+                },
+                r2 = s2.recv_from(&mut buf2) => match r2 {
+                    Ok((n, src)) => Evt::S2(n, src),
+                    Err(_) => Evt::Done,
+                },
+            };
+            match evt {
+                Evt::Done => break,
+                Evt::S1(n, SocketAddr::V4(src)) => {
+                    if let Some(f) = decode_witness_frame(&buf1[..n])
+                        && f.op == WITNESS_OP_REQ
+                        && f.token == token
+                    {
+                        let rep = encode_witness_frame(
+                            WITNESS_OP_REPLY_SAME,
+                            &token,
+                            &f.req_id,
+                            src.ip().octets(),
+                            src.port(),
+                        );
+                        let _ = s1.send_to(&rep, SocketAddr::V4(src)).await;
+                        replies += 1;
+                        if allow_alt_reply
+                            && (f.ip[0] & WITNESS_FLAG_ALT_PORT_REPLY) != 0
+                            && replies < MAX_WITNESS_REPLIES
+                        {
+                            let alt = encode_witness_frame(
+                                WITNESS_OP_REPLY_ALT,
+                                &token,
+                                &f.req_id,
+                                src.ip().octets(),
+                                src.port(),
+                            );
+                            let _ = s2.send_to(&alt, SocketAddr::V4(src)).await;
+                            replies += 1;
+                        }
+                    }
+                }
+                Evt::S2(n, SocketAddr::V4(src)) => {
+                    if let Some(f) = decode_witness_frame(&buf2[..n])
+                        && f.op == WITNESS_OP_REQ
+                        && f.token == token
+                    {
+                        let rep = encode_witness_frame(
+                            WITNESS_OP_REPLY_SAME,
+                            &token,
+                            &f.req_id,
+                            src.ip().octets(),
+                            src.port(),
+                        );
+                        let _ = s2.send_to(&rep, SocketAddr::V4(src)).await;
+                        replies += 1;
+                    }
+                }
+                Evt::S1(_, SocketAddr::V6(_)) | Evt::S2(_, SocketAddr::V6(_)) => {}
+            }
+        }
+    });
+
+    WitnessOpenResp {
+        accepted: true,
+        public_ip: pub_ip.octets(),
+        port1,
+        port2,
+        witness_kind: kind,
+    }
+}
+
+/// Send a single 30-byte cross-IP authenticated echo packet to test whether a peer's NAT is
+/// genuine NAT1 (Full Cone). Caller MUST validate `target` belongs to the requesting cluster peer.
+pub async fn send_cross_ip_witness_echo(
+    target: SocketAddrV4,
+    token: [u8; 16],
+    req_id: [u8; 4],
+) -> bool {
+    if target.port() == 0 || !is_global_ip(IpAddr::V4(*target.ip())) {
+        return false;
+    }
+    let Ok(sock) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await else {
+        return false;
+    };
+    let pkt = encode_witness_frame(
+        WITNESS_OP_ECHO_CROSS_IP,
+        &token,
+        &req_id,
+        target.ip().octets(),
+        target.port(),
+    );
+    sock.send_to(&pkt, SocketAddr::V4(target)).await.is_ok()
+}
+
+/// Wait briefly on `sock` for a cross-IP `WITNESS_OP_ECHO_CROSS_IP` packet from an IP other than
+/// `excluded_ip` carrying `token` and `req_id`. Receiving it proves true NAT1 (Full Cone).
+pub async fn await_cross_ip_witness_echo(
+    sock: &UdpSocket,
+    token: [u8; 16],
+    req_id: [u8; 4],
+    excluded_ip: Ipv4Addr,
+    timeout: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut buf = [0u8; 128];
+    while let Ok(Ok((n, from))) =
+        tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await
+    {
+        let SocketAddr::V4(src) = from else {
+            continue;
+        };
+        if *src.ip() == excluded_ip {
+            continue;
+        }
+        if let Some(f) = decode_witness_frame(&buf[..n])
+            && f.op == WITNESS_OP_ECHO_CROSS_IP
+            && f.token == token
+            && f.req_id == req_id
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pure RFC 5780-style port-filtering probe on a virgin UDP socket that ONLY ever transmits to
+/// `witness.public_ip:witness.port1` (never `port2`, never any other IP).
+/// Returns `(virgin_socket, mapped_addr, saw_alt_port_reply)` so the caller can immediately follow
+/// up with a cross-IP `WitnessEcho` on the exact same virgin socket to distinguish NAT1 vs NAT2.
+pub async fn probe_filter_port_change_v4(
+    witness: &PrivateWitness,
+    timeout: Duration,
+) -> Option<(UdpSocket, SocketAddrV4, bool)> {
+    if witness.port1 == 0 || witness.port2 == 0 || witness.port1 == witness.port2 {
+        return None;
+    }
+    let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+        .await
+        .ok()?;
+    let mut req_id = [0u8; 4];
+    getrandom::fill(&mut req_id).ok()?;
+    let dst = SocketAddrV4::new(witness.public_ip, witness.port1);
+    let pkt = encode_witness_frame(
+        WITNESS_OP_REQ,
+        &witness.token,
+        &req_id,
+        [WITNESS_FLAG_ALT_PORT_REPLY, 0, 0, 0],
+        0,
+    );
+    sock.send_to(&pkt, SocketAddr::V4(dst)).await.ok()?;
+
+    let mut mapped: Option<SocketAddrV4> = None;
+    let mut saw_alt = false;
+    let mut deadline = tokio::time::Instant::now() + timeout;
+    let mut buf = [0u8; 128];
+    while let Ok(Ok((n, from))) =
+        tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await
+    {
+        let SocketAddr::V4(src) = from else {
+            continue;
+        };
+        if *src.ip() != witness.public_ip {
+            continue;
+        }
+        let Some(f) = decode_witness_frame(&buf[..n]) else {
+            continue;
+        };
+        if f.token != witness.token || f.req_id != req_id || f.port == 0 {
+            continue;
+        }
+        let mapped_ip = Ipv4Addr::from(f.ip);
+        if !is_global_ip(IpAddr::V4(mapped_ip)) {
+            continue;
+        }
+        match f.op {
+            WITNESS_OP_REPLY_SAME if src.port() == witness.port1 => {
+                if mapped.is_none() {
+                    mapped = Some(SocketAddrV4::new(mapped_ip, f.port));
+                    if saw_alt {
+                        break;
+                    }
+                    // Give alt-port reply 220ms to arrive before classifying as port-restricted.
+                    deadline = deadline.min(tokio::time::Instant::now() + Duration::from_millis(220));
+                }
+            }
+            WITNESS_OP_REPLY_ALT if src.port() == witness.port2 => {
+                saw_alt = true;
+                if mapped.is_none() {
+                    mapped = Some(SocketAddrV4::new(mapped_ip, f.port));
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+    let mapped = mapped?;
+    Some((sock, mapped, saw_alt))
+}
+
+/// Concurrent IPv4 probe combining authenticated private cluster dual-port witnesses AND public
+/// RFC 5389 STUN witnesses on the exact same UDP socket.
+pub async fn probe_batch_v4_with_private(
+    sock: &UdpSocket,
+    private_witnesses: &[PrivateWitness],
+    public_targets: &[SocketAddrV4],
+    budget: Duration,
+    follow_other_port: bool,
+) -> ProbeBatchResult {
+    let mut out = ProbeBatchResult::default();
+    if private_witnesses.is_empty() && public_targets.is_empty() {
+        return out;
+    }
+
+    // Track private witness probes keyed by `(token, req_id)`.
+    struct PrivPending {
+        slot: usize,
+        witness_idx: usize,
+        target: SocketAddrV4,
+    }
+    let mut priv_pending: HashMap<([u8; 16], [u8; 4]), PrivPending> =
+        HashMap::with_capacity(private_witnesses.len() * 2);
+    let mut priv_results: Vec<Option<StunSample>> = vec![None; private_witnesses.len() * 2];
+
+    for (wi, w) in private_witnesses.iter().enumerate() {
+        let targets = [
+            SocketAddrV4::new(w.public_ip, w.port1),
+            SocketAddrV4::new(w.public_ip, w.port2),
+        ];
+        for (sub_i, dst) in targets.into_iter().enumerate() {
+            if dst.port() == 0 {
+                continue;
+            }
+            let mut req_id = [0u8; 4];
+            if getrandom::fill(&mut req_id).is_err() {
+                continue;
+            }
+            let pkt = encode_witness_frame(WITNESS_OP_REQ, &w.token, &req_id, [0; 4], 0);
+            if sock.send_to(&pkt, SocketAddr::V4(dst)).await.is_ok() {
+                priv_pending.insert(
+                    (w.token, req_id),
+                    PrivPending {
+                        slot: wi * 2 + sub_i,
+                        witness_idx: wi,
+                        target: dst,
+                    },
+                );
+            }
+        }
+    }
+
+    // Track public STUN targets.
+    let mut stun_pending: HashMap<[u8; 12], (usize, SocketAddrV4)> =
+        HashMap::with_capacity(public_targets.len());
+    let mut stun_results: Vec<Option<StunSample>> = vec![None; public_targets.len()];
+    let mut seen_target: HashSet<SocketAddrV4> = HashSet::with_capacity(public_targets.len());
+    for (idx, &target) in public_targets.iter().enumerate() {
+        seen_target.insert(target);
+        let mut txid = [0u8; 12];
+        if getrandom::fill(&mut txid).is_err() {
+            continue;
+        }
+        let req = build_binding_request(&txid);
+        if sock.send_to(&req, SocketAddr::V4(target)).await.is_ok() {
+            stun_pending.insert(txid, (idx, target));
+        }
+    }
+
+    let mut followed_alt = false;
+    let mut buf = [0u8; 512];
+    let hard_deadline = tokio::time::Instant::now() + budget;
+
+    while !priv_pending.is_empty() || !stun_pending.is_empty() {
+        let recv = tokio::time::timeout_at(hard_deadline, sock.recv_from(&mut buf)).await;
+        let Ok(Ok((n, _from))) = recv else {
+            break;
+        };
+        let now = Instant::now();
+
+        if let Some(f) = decode_witness_frame(&buf[..n])
+            && f.op == WITNESS_OP_REPLY_SAME
+        {
+            let mapped_ip = Ipv4Addr::from(f.ip);
+            if f.port == 0 || !is_global_ip(IpAddr::V4(mapped_ip)) {
+                continue;
+            }
+            if let Some(entry) = priv_pending.remove(&(f.token, f.req_id)) {
+                let mapped = SocketAddrV4::new(mapped_ip, f.port);
+                if entry.slot < priv_results.len() {
+                    priv_results[entry.slot] = Some(StunSample {
+                        target: entry.target,
+                        mapped,
+                        at: now,
+                    });
+                }
+                if out.fastest_private_idx.is_none() {
+                    out.fastest_private_idx = Some(entry.witness_idx);
+                }
+            }
+            continue;
+        }
+
+        if n < 20 {
+            continue;
+        }
+        let Ok(txid): Result<[u8; 12], _> = buf[8..20].try_into() else {
+            continue;
+        };
+        let Some((idx, target)) = stun_pending.remove(&txid) else {
+            continue;
+        };
+        let Some(reply) = parse_stun_reply(&buf[..n], &txid) else {
+            continue;
+        };
+        let SocketAddr::V4(mapped) = reply.mapped else {
+            continue;
+        };
+        if mapped.port() == 0 || !is_global_ip(IpAddr::V4(*mapped.ip())) {
+            continue;
+        }
+        let other = match reply.other {
+            Some(SocketAddr::V4(o)) if o.port() != 0 && is_global_ip(IpAddr::V4(*o.ip())) => {
+                Some(o)
+            }
+            _ => None,
+        };
+        if idx < stun_results.len() {
+            stun_results[idx] = Some(StunSample {
+                target,
+                mapped,
+                at: now,
+            });
+        }
+        if follow_other_port
+            && !followed_alt
+            && private_witnesses.is_empty()
+            && let Some(o) = other
+            && o.port() != target.port()
+        {
+            let same_ip_alt = SocketAddrV4::new(*target.ip(), o.port());
+            if seen_target.insert(same_ip_alt) {
+                let mut tx2 = [0u8; 12];
+                if getrandom::fill(&mut tx2).is_ok() {
+                    let req2 = build_binding_request(&tx2);
+                    if sock.send_to(&req2, SocketAddr::V4(same_ip_alt)).await.is_ok() {
+                        let next_idx = stun_results.len();
+                        stun_results.push(None);
+                        stun_pending.insert(tx2, (next_idx, same_ip_alt));
+                        followed_alt = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Private witnesses go first (lowest RTT & guaranteed dual-port ADM/APDM accuracy), followed by public STUN.
+    out.samples
+        .extend(priv_results.into_iter().flatten());
+    out.samples
+        .extend(stun_results.into_iter().flatten());
+    out
+}
+
+/// Sequential allocation probe using an authenticated private cluster witness (much lower RTT and
+/// immune to overseas STUN drops).
+pub async fn probe_alloc_sequence_private_v4(
+    witness: &PrivateWitness,
+    count: usize,
+    gap: Duration,
+    per_probe_timeout: Duration,
+) -> Vec<StunSample> {
+    let target = SocketAddrV4::new(witness.public_ip, witness.port1);
+    let mut held = Vec::with_capacity(count);
+    let mut samples = Vec::with_capacity(count);
+    for i in 0..count {
+        if i > 0 && !gap.is_zero() {
+            tokio::time::sleep(gap).await;
+        }
+        let Ok(sock) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await else {
+            break;
+        };
+        let mut req_id = [0u8; 4];
+        if getrandom::fill(&mut req_id).is_err() {
+            break;
+        }
+        let pkt = encode_witness_frame(WITNESS_OP_REQ, &witness.token, &req_id, [0; 4], 0);
+        if sock.send_to(&pkt, SocketAddr::V4(target)).await.is_err() {
+            continue;
+        }
+        let mut buf = [0u8; 128];
+        if let Ok(Ok((n, _))) =
+            tokio::time::timeout(per_probe_timeout, sock.recv_from(&mut buf)).await
+            && let Some(f) = decode_witness_frame(&buf[..n])
+            && f.op == WITNESS_OP_REPLY_SAME
+            && f.token == witness.token
+            && f.req_id == req_id
+            && f.port != 0
+        {
+            let ip = Ipv4Addr::from(f.ip);
+            if is_global_ip(IpAddr::V4(ip)) {
+                samples.push(StunSample {
+                    target,
+                    mapped: SocketAddrV4::new(ip, f.port),
+                    at: Instant::now(),
+                });
+            }
+        }
+        held.push(sock);
+    }
+    drop(held);
+    samples
 }

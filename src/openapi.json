@@ -10277,7 +10277,10 @@
           "preferred_relay",
           "relay_latencies",
           "captive_portal",
-          "nat4_profile"
+          "nat4_profile",
+          "nat_filter",
+          "witness_capable",
+          "port_map"
         ],
         "properties": {
           "udp_v4": {
@@ -10378,6 +10381,72 @@
               }
             ],
             "description": "按需 STUN 探测得到的本机 IPv4 NAT4 细粒度硬件画像（如 step/multi_queue/pba/multi_blade/quasi_cone/split_eim）。"
+          },
+          "nat_filter": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "nat1_full_cone",
+                  "nat2_addr_restricted",
+                  "nat3_port_restricted"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "经集群私有双端口/跨 IP 见证探测确认的 NAT 过滤级别（NAT1 全锥 / NAT2 IP 限制锥 / NAT3 端口限制锥）。"
+          },
+          "witness_capable": {
+            "type": "boolean",
+            "description": "本节点当前是否具备作为集群私有双端口 STUN 见证的能力（直连公网 IPv4 或已实测验证的 NAT1 全锥）。"
+          },
+          "port_map": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PortMapView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "零依赖路由器端口映射状态（PCP / NAT-PMP / UPnP IGDv1/v2，含 IPv6 防火墙开孔标记）。"
+          }
+        }
+      },
+      "PortMapView": {
+        "type": "object",
+        "required": [
+          "protocol",
+          "external_v4",
+          "v4_is_global",
+          "ipv6_pinhole"
+        ],
+        "properties": {
+          "protocol": {
+            "type": "string",
+            "enum": [
+              "pcp",
+              "natpmp",
+              "upnp"
+            ]
+          },
+          "external_v4": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "v4_is_global": {
+            "type": "boolean"
+          },
+          "ipv6_pinhole": {
+            "type": "boolean"
           }
         }
       },

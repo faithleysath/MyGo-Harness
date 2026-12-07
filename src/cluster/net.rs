@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicI64, AtomicU64, Ordering},
@@ -42,11 +42,20 @@ use crate::{
             encode_endpoint_addrs, extract_known_ports, is_global_ip, list_peers, load_local_node,
             sanitize_addrs, save_local_public_addrs, self_peer_info, upsert_peer_if_gen_with_live,
         },
+        portmap::{
+            PortMapLease, PortMapView, acquire_port_mapping, release_port_mapping,
+            renew_port_mapping,
+        },
         punch::{
-            Nat4DirectHub, Nat4DirectTransport, PunchAnswer, PunchOffer, is_nat4_addr,
+            Nat4DirectHub, Nat4DirectTransport, NatFilterLevel, PunchAnswer, PunchOffer,
+            is_nat4_addr,
         },
         relay::{ClusterPathSelector, PeerRelayHub, PeerRelayTransport, format_peer_relay_addr},
-        stun::probe_public_ips,
+        stun::{
+            PrivateWitness, WitnessEchoReq, WitnessEchoResp, WitnessKind, WitnessOpenReq,
+            WitnessOpenResp, await_cross_ip_witness_echo, probe_filter_port_change_v4,
+            probe_public_ips, send_cross_ip_witness_echo, serve_dual_port_witness,
+        },
         sync::SyncEngine,
     },
     store::Db,
@@ -56,7 +65,8 @@ pub const CLUSTER_ALPN: &[u8] = b"mygo/cluster/1";
 pub const CAP_ALPN: &[u8] = b"mygo/cap/1";
 pub const EXEC_ALPN: &[u8] = b"mygo/exec/1";
 const JOIN_ALPN: &[u8] = b"mygo/join/1";
-pub const CLUSTER_WIRE_VERSION: u16 = 7;
+pub const CLUSTER_WIRE_VERSION: u16 = 8;
+const MAX_WITNESS_SESSIONS: usize = 4;
 const INCOMPATIBLE_WIRE: &str = "incompatible wire version; upgrade all nodes";
 const MAX_CAP_CONNS_PER_PEER: usize = 4;
 const MAX_EXEC_CONNS_PER_PEER: usize = 2;
@@ -164,6 +174,9 @@ pub struct SelfNetReport {
     pub relay_latencies: Vec<RelayLatencyView>,
     pub captive_portal: Option<bool>,
     pub nat4_profile: Option<String>,
+    pub nat_filter: Option<&'static str>,
+    pub witness_capable: bool,
+    pub port_map: Option<PortMapView>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -355,7 +368,13 @@ fn summarize_net_report(r: &NetReport) -> PeerNetSummary {
     }
 }
 
-fn format_self_net_report(r: &NetReport, nat4_profile: Option<String>) -> SelfNetReport {
+fn format_self_net_report(
+    r: &NetReport,
+    nat4_profile: Option<String>,
+    nat_filter: Option<&'static str>,
+    witness_capable: bool,
+    port_map: Option<PortMapView>,
+) -> SelfNetReport {
     let mut best: BTreeMap<String, Duration> = BTreeMap::new();
     for (_, url, lat) in r.relay_latency.iter() {
         let key = url.to_string();
@@ -388,6 +407,9 @@ fn format_self_net_report(r: &NetReport, nat4_profile: Option<String>) -> SelfNe
         relay_latencies,
         captive_portal: r.captive_portal,
         nat4_profile,
+        nat_filter,
+        witness_capable,
+        port_map,
     }
 }
 
@@ -462,6 +484,7 @@ impl AuxKind {
 #[derive(Default)]
 struct ExternalAddrState {
     persisted: Vec<SocketAddr>,
+    portmap_v4: Option<SocketAddr>,
     stun_v4: Option<SocketAddr>,
     stun_v6: Option<SocketAddr>,
     peer_v4: Option<SocketAddr>,
@@ -482,6 +505,12 @@ pub struct ClusterNet {
     local_node_id: String,
     relay_hub: Arc<PeerRelayHub>,
     punch_hub: Arc<Nat4DirectHub>,
+    portmap_lease: Mutex<Option<PortMapLease>>,
+    portmap_wake: Notify,
+    nat1_probe_wake: Notify,
+    direct_public_v4: Mutex<Option<Ipv4Addr>>,
+    witness_sem: Arc<Semaphore>,
+    echo_rate: Mutex<HashMap<String, std::time::Instant>>,
     dns: Arc<DomainResolver>,
     external_addrs: Mutex<ExternalAddrState>,
     peers: Mutex<HashMap<String, PeerEntry>>,
@@ -797,6 +826,12 @@ impl ClusterNet {
             local_node_id: local.node_id,
             relay_hub,
             punch_hub,
+            portmap_lease: Mutex::default(),
+            portmap_wake: Notify::new(),
+            nat1_probe_wake: Notify::new(),
+            direct_public_v4: Mutex::default(),
+            witness_sem: Arc::new(Semaphore::new(MAX_WITNESS_SESSIONS)),
+            echo_rate: Mutex::default(),
             dns: Arc::new(DomainResolver::default()),
             external_addrs: Mutex::default(),
             peers: Mutex::default(),
@@ -951,7 +986,11 @@ impl ClusterNet {
                 .spawn(self.clone().net_report_watch_loop(endpoint.clone()));
             if !self.config.local_only {
                 self.tasks
+                    .spawn(self.clone().portmap_loop(endpoint.clone()));
+                self.tasks
                     .spawn(self.clone().stun_fallback_loop(endpoint.clone()));
+                self.tasks
+                    .spawn(self.clone().nat1_self_probe_loop(endpoint.clone()));
                 self.tasks
                     .spawn(self.clone().punch_upgrade_loop(endpoint.clone()));
             }
@@ -1150,6 +1189,8 @@ impl ClusterNet {
                     last_v4 = cur_v4;
                     last_varies = cur_varies;
                     self.punch_hub.on_network_change();
+                    self.portmap_wake.notify_one();
+                    self.nat1_probe_wake.notify_one();
                 }
                 self.on_net_report_addrs(&endpoint, rep).await;
             }
@@ -1175,9 +1216,18 @@ impl ClusterNet {
         use iroh::Watcher as _;
         let ep = self.endpoint.get().and_then(|e| e.as_ref())?;
         let rep = ep.net_report().get()?;
+        let port_map = self
+            .portmap_lease
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(PortMapLease::view);
         Some(format_self_net_report(
             &rep,
             self.punch_hub.cached_profile_label(),
+            self.punch_hub.filter_level().map(NatFilterLevel::as_str),
+            self.witness_capability().is_some(),
+            port_map,
         ))
     }
 
@@ -1777,6 +1827,10 @@ impl ClusterNet {
         self.drain_aux_all(AuxKind::Exec, 0, b"shutdown");
         self.relay_hub.clear_all();
         self.punch_hub.clear_all();
+        let active_lease = self.portmap_lease.lock().unwrap().take();
+        if let Some(lease) = active_lease {
+            release_port_mapping(&lease).await;
+        }
         if let Some(endpoint) = self.endpoint.get_or_init(|| async { None }).await {
             endpoint.close().await;
         }
@@ -3182,8 +3236,13 @@ impl ClusterNet {
             return;
         };
         let (_, _, _, gen_cancel) = self.auth_context();
-        let Some((own_sock, mut own_profile, sampled_at)) =
-            self.punch_hub.sample_fresh_for_punch().await
+        let private_witnesses = self
+            .gather_private_witnesses(Some(&peer_node_id), false)
+            .await;
+        let Some((own_sock, mut own_profile, sampled_at)) = self
+            .punch_hub
+            .sample_fresh_for_punch(&private_witnesses)
+            .await
         else {
             self.punch_hub
                 .record_attempt_result(&peer_node_id, false, None);
@@ -3339,8 +3398,11 @@ impl ClusterNet {
         if already_direct {
             return reject("already_direct");
         }
-        let Some((own_sock, mut own_profile, sampled_at)) =
-            self.punch_hub.sample_fresh_for_punch().await
+        let private_witnesses = self.gather_private_witnesses(Some(from_peer), false).await;
+        let Some((own_sock, mut own_profile, sampled_at)) = self
+            .punch_hub
+            .sample_fresh_for_punch(&private_witnesses)
+            .await
         else {
             return reject("stun_unavailable");
         };
@@ -3450,5 +3512,454 @@ impl ClusterNet {
         self.register_peer_conn(conn, remote_peer, true, mgen, gen_cancel)
             .await;
         Ok(())
+    }
+
+    async fn apply_portmap_addr(&self, endpoint: &Endpoint, sa: Option<SocketAddr>) {
+        let prev = {
+            let mut st = self.external_addrs.lock().unwrap();
+            if st.portmap_v4 == sa {
+                return;
+            }
+            let old = st.portmap_v4;
+            st.portmap_v4 = sa;
+            old
+        };
+        if let Some(old) = prev {
+            let _ = endpoint.remove_external_addr(&old).await;
+        }
+        if let Some(new_sa) = sa {
+            endpoint.add_external_addr(new_sa).await;
+            self.persist_public_addr_if_matching_port(endpoint, new_sa)
+                .await;
+        }
+    }
+
+    async fn portmap_loop(self: Arc<Self>, endpoint: Endpoint) {
+        // Brief settle so bound_sockets() and initial NIC routes are ready.
+        tokio::select! {
+            biased;
+            _ = self.stopping.cancelled() => return,
+            _ = endpoint.closed() => return,
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+
+        loop {
+            let (v4_port, v6_port) = endpoint_udp_ports(&endpoint);
+            let current = self.portmap_lease.lock().unwrap().clone();
+            let next = match current {
+                Some(ref lease)
+                    if lease.internal_v4_port == v4_port && lease.internal_v6_port == v6_port =>
+                {
+                    tokio::select! {
+                        biased;
+                        _ = self.stopping.cancelled() => return,
+                        _ = endpoint.closed() => return,
+                        res = renew_port_mapping(lease) => res,
+                    }
+                }
+                _ => {
+                    tokio::select! {
+                        biased;
+                        _ = self.stopping.cancelled() => return,
+                        _ = endpoint.closed() => return,
+                        res = acquire_port_mapping(v4_port, v6_port) => res,
+                    }
+                }
+            };
+
+            let wait = if let Some(lease) = next {
+                let changed = self
+                    .portmap_lease
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_none_or(|old| old.view() != lease.view());
+                if changed {
+                    tracing::info!(
+                        protocol = lease.protocol,
+                        external_v4 = ?lease.external_v4,
+                        v4_global = lease.global_v4_addr().is_some(),
+                        ipv6_pinhole = lease.ipv6_pinhole,
+                        "router port mapping updated"
+                    );
+                }
+                let global_v4 = lease.global_v4_addr();
+                let wait = lease.renew_after;
+                *self.portmap_lease.lock().unwrap() = Some(lease);
+                self.apply_portmap_addr(&endpoint, global_v4).await;
+                wait
+            } else {
+                *self.portmap_lease.lock().unwrap() = None;
+                self.apply_portmap_addr(&endpoint, None).await;
+                Duration::from_secs(300)
+            };
+
+            tokio::select! {
+                biased;
+                _ = self.stopping.cancelled() => return,
+                _ = endpoint.closed() => return,
+                _ = self.portmap_wake.notified() => {
+                    // Network changed: clear stale lease and re-acquire immediately.
+                    *self.portmap_lease.lock().unwrap() = None;
+                }
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+    }
+
+    async fn detect_direct_public_v4() -> Option<Ipv4Addr> {
+        let sock = tokio::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+            .await
+            .ok()?;
+        if sock
+            .connect(SocketAddrV4::new(Ipv4Addr::new(223, 5, 5, 5), 53))
+            .await
+            .is_err()
+            && sock
+                .connect(SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53))
+                .await
+                .is_err()
+        {
+            return None;
+        }
+        match sock.local_addr().ok()?.ip() {
+            IpAddr::V4(ip) if is_global_ip(IpAddr::V4(ip)) => Some(ip),
+            _ => None,
+        }
+    }
+
+    fn witness_capability(&self) -> Option<(WitnessKind, Ipv4Addr)> {
+        if self.config.local_only {
+            return None;
+        }
+        // 1. Explicit --cluster-public-addr global IPv4 (ideal for cloud VPSes with 1:1 EIP).
+        for sa in &self.config.public_addrs {
+            if let SocketAddr::V4(v4) = sa
+                && is_global_ip(IpAddr::V4(*v4.ip()))
+            {
+                return Some((WitnessKind::PublicIp, *v4.ip()));
+            }
+        }
+        // 2. Host NIC directly carries a global IPv4 (no NAT layer).
+        if let Some(ip) = *self.direct_public_v4.lock().unwrap()
+            && is_global_ip(IpAddr::V4(ip))
+        {
+            return Some((WitnessKind::PublicIp, ip));
+        }
+        // 3. Verified NAT1 (Full Cone: EIM + cross-IP EIF proven via cluster witnesses).
+        if self.punch_hub.is_verified_nat1() {
+            use iroh::Watcher as _;
+            let ep = self.endpoint()?;
+            let rep = ep.net_report().get()?;
+            if let Some(v4) = rep.global_v4
+                && is_global_ip(IpAddr::V4(*v4.ip()))
+            {
+                return Some((WitnessKind::Nat1FullCone, *v4.ip()));
+            }
+        }
+        None
+    }
+
+    pub(crate) async fn handle_witness_open(
+        &self,
+        from_peer: &str,
+        req: WitnessOpenReq,
+    ) -> WitnessOpenResp {
+        let reject = || WitnessOpenResp {
+            accepted: false,
+            public_ip: [0; 4],
+            port1: 0,
+            port2: 0,
+            witness_kind: WitnessKind::PublicIp,
+        };
+        if self.config.local_only || !self.is_peer_online(from_peer) {
+            return reject();
+        }
+        let Some((kind, pub_ip)) = self.witness_capability() else {
+            return reject();
+        };
+        let Ok(permit) = self.witness_sem.clone().try_acquire_owned() else {
+            return reject();
+        };
+        let (_, _, _, gen_cancel) = self.auth_context();
+        let preferred_ports = self
+            .bound_p2p_port()
+            .and_then(|p| Some((p.checked_add(1)?, p.checked_add(2)?)));
+        serve_dual_port_witness(
+            kind,
+            pub_ip,
+            preferred_ports,
+            req,
+            permit,
+            gen_cancel,
+            &self.tasks,
+        )
+        .await
+    }
+
+    pub(crate) async fn handle_witness_echo(
+        &self,
+        from_peer: &str,
+        req: WitnessEchoReq,
+    ) -> WitnessEchoResp {
+        let target_ip = Ipv4Addr::from(req.target_ip);
+        if self.config.local_only
+            || req.target_port == 0
+            || !is_global_ip(IpAddr::V4(target_ip))
+            || self.witness_capability().is_none()
+        {
+            return WitnessEchoResp { sent: false };
+        }
+        // Verify caller is an online peer and check its live direct IPv4 first.
+        let Some(live_ip) = self.with_active_peer(from_peer, |e| {
+            conn_ip_remote_addr(&e.conn, true).and_then(|sa| match sa {
+                SocketAddr::V4(v4) => Some(*v4.ip()),
+                SocketAddr::V6(_) => None,
+            })
+        }) else {
+            return WitnessEchoResp { sent: false };
+        };
+
+        // Per-peer rate limit (1 echo / 3s).
+        {
+            let now = std::time::Instant::now();
+            let mut map = self.echo_rate.lock().unwrap();
+            if map.len() > 256 {
+                map.retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(30));
+            }
+            if let Some(&prev) = map.get(from_peer)
+                && now.saturating_duration_since(prev) < Duration::from_secs(3)
+            {
+                return WitnessEchoResp { sent: false };
+            }
+            map.insert(from_peer.to_owned(), now);
+        }
+
+        // Anti-spoofing / anti-DDoS guard: `target_ip` MUST belong to `from_peer`.
+        let ip_verified = if live_ip == Some(target_ip) {
+            true
+        } else {
+            let pid = from_peer.to_owned();
+            self.db
+                .call(move |s| {
+                    let peers = list_peers(&s.conn)?;
+                    Ok(peers.into_iter().any(|p| {
+                        p.node_id == pid
+                            && p.addrs.iter().any(|a| {
+                                a.strip_prefix("ip:")
+                                    .and_then(|raw| raw.parse::<SocketAddr>().ok())
+                                    .is_some_and(|sa| sa.ip() == IpAddr::V4(target_ip))
+                            })
+                    }))
+                })
+                .await
+                .unwrap_or(false)
+        };
+        if !ip_verified {
+            return WitnessEchoResp { sent: false };
+        }
+
+        let sent = send_cross_ip_witness_echo(
+            SocketAddrV4::new(target_ip, req.target_port),
+            req.token,
+            req.req_id,
+        )
+        .await;
+        WitnessEchoResp { sent }
+    }
+
+    async fn gather_private_witnesses(
+        &self,
+        exclude_peer: Option<&str>,
+        want_port_change_probe: bool,
+    ) -> Vec<PrivateWitness> {
+        let Some(sync) = self.handler.lock().unwrap().as_ref().and_then(Weak::upgrade) else {
+            return Vec::new();
+        };
+        let current_gen = self.membership_gen();
+        let mut candidates: Vec<(String, bool, f64)> = {
+            let peers = self.peers.lock().unwrap();
+            peers
+                .iter()
+                .filter(|(nid, e)| {
+                    e.membership_gen == current_gen
+                        && e.conn.close_reason().is_none()
+                        && exclude_peer != Some(nid.as_str())
+                })
+                .map(|(nid, e)| {
+                    let direct = conn_direct_rtt_ms(&e.conn).is_some();
+                    let rtt = conn_selected_rtt_ms(&e.conn);
+                    (nid.clone(), direct, rtt)
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        // Prefer direct lowest-RTT peers first (e.g. domestic Tencent Cloud VPS before overseas VPS).
+        candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.total_cmp(&b.2)));
+        candidates.truncate(5);
+
+        let futs = candidates.into_iter().map(|(pid, _, _)| {
+            let sync = sync.clone();
+            async move {
+                let mut token = [0u8; 16];
+                if getrandom::fill(&mut token).is_err() {
+                    return None;
+                }
+                let req = WitnessOpenReq {
+                    token,
+                    ttl_ms: 5500,
+                    want_port_change_probe,
+                };
+                let resp = tokio::time::timeout(
+                    Duration::from_millis(1000),
+                    sync.send_witness_open_rpc(&pid, req),
+                )
+                .await
+                .ok()?
+                .ok()?;
+                if !resp.accepted || resp.port1 == 0 || resp.port2 == 0 || resp.port1 == resp.port2 {
+                    return None;
+                }
+                let pub_ip = Ipv4Addr::from(resp.public_ip);
+                if !is_global_ip(IpAddr::V4(pub_ip)) {
+                    return None;
+                }
+                Some(PrivateWitness {
+                    peer_node_id: pid,
+                    public_ip: pub_ip,
+                    port1: resp.port1,
+                    port2: resp.port2,
+                    token,
+                    kind: resp.witness_kind,
+                })
+            }
+        });
+
+        let results = futures_util::future::join_all(futs).await;
+        let mut seen_ips = HashSet::new();
+        let mut out = Vec::new();
+        for w in results.into_iter().flatten() {
+            if seen_ips.insert(w.public_ip) {
+                out.push(w);
+            }
+        }
+        // Prefer direct PublicIp peers ahead of Nat1FullCone peers, preserving RTT ordering within each tier.
+        out.sort_by_key(|w| u8::from(w.kind != WitnessKind::PublicIp));
+        out.truncate(3);
+        out
+    }
+
+    async fn nat1_self_probe_loop(self: Arc<Self>, endpoint: Endpoint) {
+        use iroh::Watcher as _;
+        // Immediately detect if the host NIC itself holds a global IPv4 (zero packets sent).
+        let direct = Self::detect_direct_public_v4().await;
+        *self.direct_public_v4.lock().unwrap() = direct;
+
+        let mut initial_delay = Duration::from_secs(6);
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.stopping.cancelled() => return,
+                _ = endpoint.closed() => return,
+                _ = self.nat1_probe_wake.notified() => {
+                    let d = Self::detect_direct_public_v4().await;
+                    *self.direct_public_v4.lock().unwrap() = d;
+                    initial_delay = Duration::from_secs(3);
+                    continue;
+                }
+                _ = tokio::time::sleep(initial_delay) => {}
+            }
+
+            // Direct public IP nodes already have WitnessKind::PublicIp; no NAT1 probe needed.
+            if matches!(self.witness_capability(), Some((WitnessKind::PublicIp, _))) {
+                initial_delay = Duration::from_secs(600);
+                continue;
+            }
+            // Already classified on the current network; sleep until network change.
+            if self.punch_hub.filter_level().is_some() {
+                initial_delay = Duration::from_secs(600);
+                continue;
+            }
+            // Only probe NAT1/NAT2/NAT3 filtering when iroh observes non-symmetric IPv4 mapping
+            // (Cone/EIM) and we have at least one online cluster peer.
+            let is_cone_mapping = endpoint
+                .net_report()
+                .get()
+                .is_some_and(|r| r.mapping_varies_by_dest_ipv4 == Some(false));
+            if !is_cone_mapping || self.online_peer_ids().is_empty() {
+                initial_delay = Duration::from_secs(20);
+                continue;
+            }
+
+            let witnesses = self.gather_private_witnesses(None, true).await;
+            if witnesses.is_empty() {
+                initial_delay = Duration::from_secs(60);
+                continue;
+            }
+
+            let w1 = &witnesses[0];
+            let Some((virgin_sock, mapped, saw_alt)) =
+                probe_filter_port_change_v4(w1, Duration::from_millis(850)).await
+            else {
+                initial_delay = Duration::from_secs(60);
+                continue;
+            };
+
+            let sync_opt = self.handler.lock().unwrap().as_ref().and_then(Weak::upgrade);
+            let level = if !saw_alt {
+                NatFilterLevel::PortRestricted
+            } else if let Some(w2) = witnesses.iter().find(|w| w.public_ip != w1.public_ip)
+                && let Some(sync) = sync_opt
+            {
+                let mut token = [0u8; 16];
+                let mut req_id = [0u8; 4];
+                if getrandom::fill(&mut token).is_ok() && getrandom::fill(&mut req_id).is_ok() {
+                    let echo_req = WitnessEchoReq {
+                        target_ip: mapped.ip().octets(),
+                        target_port: mapped.port(),
+                        token,
+                        req_id,
+                    };
+                    let echo_ok = tokio::time::timeout(
+                        Duration::from_millis(900),
+                        sync.send_witness_echo_rpc(&w2.peer_node_id, echo_req),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .is_some_and(|r| r.sent);
+                    if echo_ok
+                        && await_cross_ip_witness_echo(
+                            &virgin_sock,
+                            token,
+                            req_id,
+                            w1.public_ip,
+                            Duration::from_millis(750),
+                        )
+                        .await
+                    {
+                        NatFilterLevel::FullCone
+                    } else {
+                        NatFilterLevel::AddrRestricted
+                    }
+                } else {
+                    NatFilterLevel::AddrRestricted
+                }
+            } else {
+                NatFilterLevel::AddrRestricted
+            };
+            drop(virgin_sock);
+
+            self.punch_hub.set_filter_level(Some(level));
+            tracing::info!(
+                nat_filter = level.as_str(),
+                witness_capable = self.witness_capability().is_some(),
+                witnesses = witnesses.len(),
+                "NAT filtering behavior classified via private cluster witnesses"
+            );
+            initial_delay = Duration::from_secs(600);
+        }
     }
 }

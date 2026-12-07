@@ -35,6 +35,7 @@ use crate::{
             RPC_RESP_HEADER_MAX, RPC_WRITE_DEADLINE, read_frame_bounded, write_frame_timed,
         },
         punch::{PunchAnswer, PunchOffer},
+        stun::{WitnessEchoReq, WitnessEchoResp, WitnessOpenReq, WitnessOpenResp},
     },
     events::Hub,
     id::{AttachmentId, ItemId, McpServerId, SessionId},
@@ -108,6 +109,8 @@ enum RpcReq {
         hops_left: u8,
     },
     PunchOffer(PunchOffer),
+    WitnessOpen(WitnessOpenReq),
+    WitnessEcho(WitnessEchoReq),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +146,8 @@ enum RpcResp {
         error: Option<String>,
     },
     PunchAnswer(PunchAnswer),
+    WitnessOpen(WitnessOpenResp),
+    WitnessEcho(WitnessEchoResp),
     Error {
         message: String,
     },
@@ -1163,6 +1168,14 @@ impl SyncEngine {
             RpcReq::PunchOffer(offer) => {
                 let ans = self.net.handle_punch_offer(from_peer, offer).await;
                 Ok((RpcResp::PunchAnswer(ans), None))
+            }
+            RpcReq::WitnessOpen(req) => {
+                let resp = self.net.handle_witness_open(from_peer, req).await;
+                Ok((RpcResp::WitnessOpen(resp), None))
+            }
+            RpcReq::WitnessEcho(req) => {
+                let resp = self.net.handle_witness_echo(from_peer, req).await;
+                Ok((RpcResp::WitnessEcho(resp), None))
             }
         }
     }
@@ -2572,6 +2585,46 @@ impl SyncEngine {
             (RpcResp::PunchAnswer(ans), _) => Ok(ans),
             (RpcResp::Error { message }, _) => Err(Error::bad(message)),
             _ => Err(Error::internal("unexpected PunchOffer RPC response")),
+        }
+    }
+
+    pub(crate) async fn send_witness_open_rpc(
+        &self,
+        peer_id: &str,
+        req: WitnessOpenReq,
+    ) -> Result<WitnessOpenResp> {
+        match self
+            .rpc(
+                peer_id,
+                self.net.membership_gen(),
+                &RpcReq::WitnessOpen(req),
+                Duration::from_secs(3),
+            )
+            .await?
+        {
+            (RpcResp::WitnessOpen(resp), _) => Ok(resp),
+            (RpcResp::Error { message }, _) => Err(Error::bad(message)),
+            _ => Err(Error::internal("unexpected WitnessOpen RPC response")),
+        }
+    }
+
+    pub(crate) async fn send_witness_echo_rpc(
+        &self,
+        peer_id: &str,
+        req: WitnessEchoReq,
+    ) -> Result<WitnessEchoResp> {
+        match self
+            .rpc(
+                peer_id,
+                self.net.membership_gen(),
+                &RpcReq::WitnessEcho(req),
+                Duration::from_secs(3),
+            )
+            .await?
+        {
+            (RpcResp::WitnessEcho(resp), _) => Ok(resp),
+            (RpcResp::Error { message }, _) => Err(Error::bad(message)),
+            _ => Err(Error::internal("unexpected WitnessEcho RPC response")),
         }
     }
 

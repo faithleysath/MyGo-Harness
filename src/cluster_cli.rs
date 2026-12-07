@@ -1383,8 +1383,40 @@ fn print_status(st: &Value) {
     if !pub_addrs.is_empty() {
         println!("  Public:     {}", pub_addrs.join(", "));
     }
+    if let Some(pm) = me["net"]["port_map"].as_object() {
+        let proto = pm.get("protocol").and_then(Value::as_str).unwrap_or("?");
+        let ext = pm.get("external_v4").and_then(Value::as_str);
+        let global = pm.get("v4_is_global").and_then(Value::as_bool).unwrap_or(false);
+        let v6_pin = pm.get("ipv6_pinhole").and_then(Value::as_bool).unwrap_or(false);
+        let mut parts = Vec::new();
+        if let Some(addr) = ext {
+            if global {
+                parts.push(addr.to_owned());
+            } else {
+                parts.push(format!("{addr} (cgnat)"));
+            }
+        }
+        if v6_pin {
+            parts.push("ipv6-pinhole".to_owned());
+        }
+        if !parts.is_empty() {
+            println!("  PortMap:    {proto} {}", parts.join(", "));
+        }
+    }
     if let Some(nat4) = me["net"]["nat4_profile"].as_str().filter(|v| !v.is_empty()) {
         println!("  NAT4:       {nat4}");
+    }
+    let nat_filter = me["net"]["nat_filter"].as_str().filter(|v| !v.is_empty());
+    let witness_ok = me["net"]["witness_capable"].as_bool().unwrap_or(false);
+    if nat_filter.is_some() || witness_ok {
+        let mut tags = Vec::new();
+        if let Some(f) = nat_filter {
+            tags.push(f);
+        }
+        if witness_ok {
+            tags.push("witness-ready");
+        }
+        println!("  NATFilter:  {}", tags.join(", "));
     }
     let desc = v_str(me, "description");
     if !desc.is_empty() {

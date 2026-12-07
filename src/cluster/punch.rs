@@ -25,7 +25,11 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::cluster::{
     identity::is_global_ip,
-    stun::{StunSample, WitnessSet, probe_alloc_sequence_v4, probe_batch_v4, resolve_nat4_witnesses},
+    stun::{
+        PrivateWitness, StunSample, WitnessSet, probe_alloc_sequence_private_v4,
+        probe_alloc_sequence_v4, probe_batch_v4, probe_batch_v4_with_private,
+        resolve_nat4_witnesses,
+    },
 };
 
 /// Custom transport ID for MyGo UDP NAT4 direct hole-punched paths ("MYGONAT4").
@@ -1716,6 +1720,23 @@ pub struct PunchOutcome {
 type TunnelKey = ([u8; 32], u64);
 type TunnelMap = HashMap<TunnelKey, Arc<ActiveTunnel>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NatFilterLevel {
+    FullCone,
+    AddrRestricted,
+    PortRestricted,
+}
+
+impl NatFilterLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FullCone => "nat1_full_cone",
+            Self::AddrRestricted => "nat2_addr_restricted",
+            Self::PortRestricted => "nat3_port_restricted",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Nat4DirectHub {
     /// Active punched tunnels keyed by `(remote_ep_bytes, session_id)`.
@@ -1728,6 +1749,8 @@ pub struct Nat4DirectHub {
     /// Cached slow NAT4 hardware catalog (invalidated on network change).
     catalog: Mutex<Option<Nat4Catalog>>,
     catalog_lock: tokio::sync::Mutex<()>,
+    /// Verified NAT filtering level discovered via private cluster dual-port + cross-IP witnesses.
+    filter_level: Mutex<Option<NatFilterLevel>>,
     /// Cross-round multi-queue tip & drift memory (90s TTL).
     queue_mem: Mutex<QueueMemory>,
     /// Per-peer blade/card affinity cache (300s TTL).
@@ -1749,6 +1772,7 @@ impl Nat4DirectHub {
             local_addrs: Watchable::new(Vec::new()),
             catalog: Mutex::default(),
             catalog_lock: tokio::sync::Mutex::new(()),
+            filter_level: Mutex::default(),
             queue_mem: Mutex::default(),
             affinity: Mutex::default(),
             backoffs: Mutex::default(),
@@ -1763,6 +1787,18 @@ impl Nat4DirectHub {
             .unwrap()
             .as_ref()
             .map(|c| c.profile.label())
+    }
+
+    pub fn filter_level(&self) -> Option<NatFilterLevel> {
+        *self.filter_level.lock().unwrap()
+    }
+
+    pub fn set_filter_level(&self, level: Option<NatFilterLevel>) {
+        *self.filter_level.lock().unwrap() = level;
+    }
+
+    pub fn is_verified_nat1(&self) -> bool {
+        *self.filter_level.lock().unwrap() == Some(NatFilterLevel::FullCone)
     }
 
     pub fn peer_strategy(&self, peer_ep: EndpointId) -> Option<&'static str> {
@@ -1801,6 +1837,7 @@ impl Nat4DirectHub {
 
     pub fn on_network_change(&self) {
         *self.catalog.lock().unwrap() = None;
+        *self.filter_level.lock().unwrap() = None;
         self.backoffs.lock().unwrap().clear();
         self.affinity.lock().unwrap().clear();
     }
@@ -1917,7 +1954,8 @@ impl Nat4DirectHub {
     }
 
     /// Ensure we have a reasonably fresh slow NAT4 hardware catalog (cached up to 1 hour).
-    async fn ensure_catalog(&self) -> Option<Nat4Catalog> {
+    /// Prefers authenticated private cluster dual-port witnesses alongside curated public STUN.
+    async fn ensure_catalog(&self, private_witnesses: &[PrivateWitness]) -> Option<Nat4Catalog> {
         if let Some(cached) = self.catalog.lock().unwrap().clone()
             && cached.measured_at.elapsed() <= CATALOG_TTL
         {
@@ -1930,7 +1968,7 @@ impl Nat4DirectHub {
             return Some(cached);
         }
         let witnesses = resolve_nat4_witnesses().await;
-        if witnesses.primary.len() < 2 {
+        if private_witnesses.is_empty() && witnesses.primary.len() < 2 {
             return None;
         }
         let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
@@ -1940,19 +1978,50 @@ impl Nat4DirectHub {
         for &alt in witnesses.alt_ports.iter().take(2) {
             targets.push(alt);
         }
-        let batch = probe_batch_v4(&sock, &targets, Duration::from_millis(850), true).await;
+        let res = probe_batch_v4_with_private(
+            &sock,
+            private_witnesses,
+            &targets,
+            Duration::from_millis(850),
+            true,
+        )
+        .await;
         drop(sock);
+        let batch = res.samples;
         if batch.is_empty() {
             return None;
         }
-        let fast_target = batch[0].target;
-        let alloc_seq = probe_alloc_sequence_v4(
-            fast_target,
-            4,
-            Duration::from_millis(55),
-            Duration::from_millis(400),
-        )
-        .await;
+        let alloc_seq = if let Some(wi) = res.fastest_private_idx
+            && let Some(pw) = private_witnesses.get(wi)
+        {
+            let priv_seq = probe_alloc_sequence_private_v4(
+                pw,
+                4,
+                Duration::from_millis(55),
+                Duration::from_millis(350),
+            )
+            .await;
+            if priv_seq.len() >= 3 {
+                priv_seq
+            } else {
+                probe_alloc_sequence_v4(
+                    batch[0].target,
+                    4,
+                    Duration::from_millis(55),
+                    Duration::from_millis(400),
+                )
+                .await
+            }
+        } else {
+            let fast_target = batch[0].target;
+            probe_alloc_sequence_v4(
+                fast_target,
+                4,
+                Duration::from_millis(55),
+                Duration::from_millis(400),
+            )
+            .await
+        };
 
         let prev_blades = self
             .catalog
@@ -1969,6 +2038,7 @@ impl Nat4DirectHub {
             nat4_profile = %catalog.profile.label(),
             primary_ip = %catalog.profile.primary_ipv4(),
             samples = batch.len(),
+            private_witnesses = private_witnesses.len(),
             alloc_samples = alloc_seq.len(),
             "NAT4 UDP catalog classified"
         );
@@ -1977,8 +2047,11 @@ impl Nat4DirectHub {
     }
 
     /// Take a fresh pre-punch STUN sample on the actual primary UDP socket that will punch.
-    pub async fn sample_fresh_for_punch(&self) -> Option<(Arc<UdpSocket>, Nat4WireProfile, Instant)> {
-        let catalog = self.ensure_catalog().await?;
+    pub async fn sample_fresh_for_punch(
+        &self,
+        private_witnesses: &[PrivateWitness],
+    ) -> Option<(Arc<UdpSocket>, Nat4WireProfile, Instant)> {
+        let catalog = self.ensure_catalog(private_witnesses).await?;
         let sock = Arc::new(
             UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
                 .await
@@ -2064,7 +2137,15 @@ impl Nat4DirectHub {
             _ => {
                 let targets: Vec<SocketAddrV4> =
                     catalog.witnesses.primary.iter().copied().take(4).collect();
-                let fresh = probe_batch_v4(&sock, &targets, Duration::from_millis(320), false).await;
+                let res = probe_batch_v4_with_private(
+                    &sock,
+                    private_witnesses,
+                    &targets,
+                    Duration::from_millis(320),
+                    false,
+                )
+                .await;
+                let fresh = res.samples;
                 sampled_at = Instant::now();
                 let last = fresh.last()?;
                 profile.primary_ip = last.mapped.ip().octets();
