@@ -439,7 +439,7 @@ pub fn ensure_builtins_seeded(tx: &mut DbTx<'_>) -> Result<()> {
             }
 
             let perms_json = serde_json::to_string(&manifest.permissions).unwrap_or_else(|_| "[]".into());
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = crate::utc::now_ms();
             tx.prepare_cached(
                 "INSERT INTO local_ext_trust(ext_id, content_hash, approved_perms_json, approved_at, approved_by)
                  VALUES(?1, ?2, ?3, ?4, 'builtin')
@@ -492,7 +492,7 @@ pub fn reset_builtin(tx: &mut DbTx<'_>, ext_id: &str) -> Result<String> {
         ins_f.execute(params![b.id, f.path, f.content, ts])?;
     }
     let perms_json = serde_json::to_string(&manifest.permissions).unwrap_or_else(|_| "[]".into());
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = crate::utc::now_ms();
     tx.prepare_cached(
         "INSERT INTO local_ext_trust(ext_id, content_hash, approved_perms_json, approved_at, approved_by)
          VALUES(?1, ?2, ?3, ?4, 'builtin')

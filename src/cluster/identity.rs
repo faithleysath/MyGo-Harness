@@ -565,7 +565,7 @@ pub fn extract_known_ports(addrs: &[String]) -> Vec<u16> {
 }
 
 pub fn self_peer_info(local: &LocalNode, addr: &EndpointAddr) -> PeerInfo {
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = crate::utc::now_ms();
     PeerInfo {
         node_id: local.node_id.clone(),
         iroh_endpoint_id: local.iroh_endpoint_id.clone(),
@@ -957,7 +957,7 @@ pub fn apply_join_cluster(
         JoinRenames::default()
     };
 
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = crate::utc::now_ms();
     upsert_peer(tx, &local.node_id, &issuer_peer, now, true)?;
     tx.stage_gov();
     tx.stage_peers_changed();

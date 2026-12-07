@@ -228,7 +228,7 @@ impl ServiceManager {
 
         let cancel = app.stopping.child_token();
         let (stdin_tx, stdin_rx) = mpsc::channel::<String>(64);
-        let started_at = chrono::Utc::now().timestamp_millis();
+        let started_at = crate::utc::now_ms();
 
         #[cfg(unix)]
         let pid = self

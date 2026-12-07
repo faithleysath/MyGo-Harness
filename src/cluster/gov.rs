@@ -605,7 +605,7 @@ impl GovNodeRecord {
     }
 
     pub fn is_active(&self) -> bool {
-        self.is_active_at(chrono::Utc::now().timestamp_millis())
+        self.is_active_at(crate::utc::now_ms())
     }
 }
 
@@ -2106,7 +2106,7 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
     }
 
     let mut outcome = ReplayOutcome::default();
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = crate::utc::now_ms();
     for n in nodes.values() {
         let active_now = n.revoked == false && n.expires_at.is_none_or(|exp| now_ms < exp);
         if n.node_id == self_node_id {

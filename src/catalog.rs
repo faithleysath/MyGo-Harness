@@ -1,4 +1,4 @@
-use crate::{
+use crate::{Query, Json, 
     App, Error, Result,
     id::{Id, ModelId, Prefix, ProviderId},
     media,
@@ -7,8 +7,8 @@ use crate::{
     store::DbTx,
 };
 use axum::{
-    Json, Router,
-    extract::{Path, Query, State},
+    Router,
+    extract::{Path, State},
     http::StatusCode,
     routing::{get, post},
 };
@@ -92,7 +92,7 @@ async fn set_archived<K: Prefix>(
     app.db
         .write(
             move |tx| {
-                let timestamp = archive.then(|| chrono::Utc::now().timestamp_millis());
+                let timestamp = archive.then(|| crate::utc::now_ms());
                 let ts = tx.tick_hlc()?;
                 let rev = crate::cluster::ledger::next_catalog_rev(tx)?;
                 if table == "llm_providers" {

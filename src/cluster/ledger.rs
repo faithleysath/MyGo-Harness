@@ -146,7 +146,7 @@ impl HlcClock {
         if self.wall_ms == 0 {
             return 0;
         }
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = crate::utc::now_ms();
         (self.wall_ms as i64).saturating_sub(now)
     }
 
@@ -154,7 +154,7 @@ impl HlcClock {
         if !valid_hlc_node_part(node_id) {
             return Err(Error::bad("invalid local node_id for HLC"));
         }
-        let raw_now = u64::try_from(chrono::Utc::now().timestamp_millis().max(0)).unwrap_or(0);
+        let raw_now = u64::try_from(crate::utc::now_ms().max(0)).unwrap_or(0);
         if raw_now >= MAX_HLC_WALL_MS {
             return Err(Error::internal("system clock exceeds HLC upper bound"));
         }
@@ -1483,7 +1483,7 @@ pub fn append_context_items_at(
     touch_hot_session(
         tx,
         sid,
-        touch_updated_at.unwrap_or_else(|| chrono::Utc::now().timestamp_millis()),
+        touch_updated_at.unwrap_or_else(|| crate::utc::now_ms()),
     )?;
     tx.stage_session(sid);
     tx.stage_catalog();
@@ -3323,7 +3323,7 @@ pub fn apply_catalog_delta(
 
 pub fn merge_attachment_refs(conn: &Connection, refs: &[AttachmentRef]) -> Result<bool> {
     let mut has_missing = false;
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = crate::utc::now_ms();
     for r in refs {
         id::observe_id(r.id);
         if r.byte_len <= 0 || r.byte_len > crate::media::MAX_ATTACHMENT_BYTES as i64 {

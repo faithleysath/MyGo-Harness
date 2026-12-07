@@ -7,9 +7,9 @@ mod transport;
 pub(in crate::mcp) use client::header_has_bearer_challenge;
 pub(super) use transport::HttpClient;
 
-use crate::{App, Error, Result, id::McpServerId, store::Db};
+use crate::{Json, App, Error, Result, id::McpServerId, store::Db};
 use axum::{
-    Json, Router,
+    Router,
     extract::{Path, State},
     http::StatusCode,
     routing::{get, post},
@@ -237,7 +237,7 @@ pub(crate) fn guard_grant_copy(
         return Ok(None);
     };
     if let Some(raw) = pending_raw {
-        let now_secs = chrono::Utc::now().timestamp();
+        let now_secs = crate::utc::now_secs();
         let clear = match serde_json::from_str::<PendingRefreshState>(&raw) {
             Ok(pr) => pr.is_stale_or_orphaned(conn, now_secs)?,
             Err(_) => true,

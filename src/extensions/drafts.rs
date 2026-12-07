@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use axum::{
-    Json, Router,
+    Router,
     body::Bytes,
     extract::{Path, State},
     http::StatusCode,
@@ -13,7 +13,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{App, Error, Result};
+use crate::{Json, App, Error, Result};
 
 use super::{
     builtin::find_builtin,
@@ -152,7 +152,7 @@ async fn create_draft(
     }
     let draft_id = new_draft_id()?;
     let ceiling = app.cluster.net.local_cap_ceiling().clone();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = crate::utc::now_ms();
 
     let draft = app
         .db
@@ -295,7 +295,7 @@ async fn put_draft_file(
     if body.len() > 2 * 1024 * 1024 {
         return Err(Error::bad("draft file exceeds 2 MiB limit"));
     }
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = crate::utc::now_ms();
     let updated = app
         .db
         .write(
@@ -340,7 +340,7 @@ async fn delete_draft_file(
     Path((draft_id, path)): Path<(String, String)>,
 ) -> Result<Json<DraftView>> {
     validate_file_path(&path)?;
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = crate::utc::now_ms();
     let updated = app
         .db
         .write(
@@ -581,7 +581,7 @@ async fn run_validation(
     let did2 = draft_id.to_owned();
     let hash_c = content_hash.clone();
     let report_str = serde_json::to_string(&report).unwrap();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = crate::utc::now_ms();
     app.db
         .write(
             move |tx| {
@@ -622,7 +622,7 @@ async fn submit_draft(
     let ext_id = manifest.id.clone();
     let scope = draft.scope.clone();
     let ceiling = app.cluster.net.local_cap_ceiling().clone();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = crate::utc::now_ms();
     let did = draft_id.clone();
     let report_for_sse = report.clone();
     let ext_id_for_sse = ext_id.clone();

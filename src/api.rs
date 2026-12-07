@@ -1,4 +1,4 @@
-use crate::{
+use crate::{Query, Json, 
     App, Error, ErrorBody, Result, agent,
     cluster::exec::{DeleteGateGuard, WriterTarget},
     events,
@@ -7,8 +7,8 @@ use crate::{
     store::{self, Session, SessionStatus, session},
 };
 use axum::{
-    Json, Router,
-    extract::{Path, Query, Request, State},
+    Router,
+    extract::{Path, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
@@ -276,7 +276,7 @@ async fn create_session(
                 let extensions_json = serde_json::to_string(&extensions)
                     .map_err(|e| Error::internal(e.to_string()))?;
                 let id = SessionId::new()?;
-                let now = chrono::Utc::now().timestamp_millis();
+                let now = crate::utc::now_ms();
                 let ts = conn.tick_hlc()?;
                 let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
                 conn.execute(
@@ -427,7 +427,7 @@ pub(crate) async fn patch_session_local(
                     let end = crate::store::max_context_position(conn, sid)?;
                     crate::media::check_call_input(conn, sid, model_id, protocol, &modalities, end, head)?;
                 }
-                let now = chrono::Utc::now().timestamp_millis();
+                let now = crate::utc::now_ms();
                 let ts = conn.tick_hlc()?;
                 let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
                 let title_ts = title.as_ref().map(|_| ts.as_str());

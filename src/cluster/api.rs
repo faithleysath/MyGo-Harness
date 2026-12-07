@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::{
-    Json, Router,
+    Router,
     extract::{Path, Request, State},
     http::{HeaderName, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
-use crate::{
+use crate::{Json, 
     App, Error, Result,
     cluster::{
         exec::{PeerNetSummary, PeerWorkload},
@@ -192,7 +192,7 @@ fn load_self_gov_summary(
     admins: &[GovAdminRecord],
     self_gov: Option<&GovNodeRecord>,
 ) -> Result<SelfGovernanceSummary> {
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = crate::utc::now_ms();
     let vault = if local.is_clustered() {
         gov::load_local_admin_vault(conn, &local.cluster_id)?
     } else {
@@ -281,7 +281,7 @@ async fn load_cluster_status(app: &App) -> Result<ClusterStatus> {
     };
     let cluster_id = local.cluster_id.clone();
     let self_id = local.node_id.clone();
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = crate::utc::now_ms();
     let active_admin_nodes: HashSet<&str> = admins
         .iter()
         .filter(|a| !a.revoked && a.expires_at.is_none_or(|exp| now_ms < exp))
@@ -657,7 +657,7 @@ async fn update_node_acl(
         Some(secs) if secs <= 0 => {
             return Err(Error::bad("expires_in_secs must be positive"));
         }
-        Some(secs) => Some(chrono::Utc::now().timestamp_millis() + secs * 1000),
+        Some(secs) => Some(crate::utc::now_ms() + secs * 1000),
         None => body.expires_at,
     };
     app.cluster
@@ -791,7 +791,7 @@ async fn root_override_node(
                 Some(secs) if secs <= 0 => {
                     return Err(Error::bad("expires_in_secs must be positive"));
                 }
-                Some(secs) => Some(chrono::Utc::now().timestamp_millis() + secs * 1000),
+                Some(secs) => Some(crate::utc::now_ms() + secs * 1000),
                 None => body.expires_at,
             };
             RootNodeOverride::SetAcl {

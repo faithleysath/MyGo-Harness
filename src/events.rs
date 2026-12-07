@@ -102,19 +102,18 @@ fn text_frame(event: &str, data: &str) -> Bytes {
 
 fn sse_response(stream: impl Stream<Item = Bytes> + Send + 'static) -> Response {
     let interval = Duration::from_secs(15);
-    let timer = tokio::time::sleep(interval);
-    let frames = async_stream::stream! {
-        tokio::pin!(stream, timer);
-        loop {
+    let frames = futures_util::stream::unfold(
+        (Box::pin(stream), Box::pin(tokio::time::sleep(interval))),
+        move |(mut stream, mut timer)| async move {
             let frame = tokio::select! {
                 biased;
-                next = stream.next() => match next { Some(bytes) => bytes, None => break },
+                next = stream.next() => next?,
                 _ = &mut timer => Bytes::from_static(b":\n\n"),
             };
             timer.as_mut().reset(tokio::time::Instant::now() + interval);
-            yield Ok::<_, Infallible>(frame);
-        }
-    };
+            Some((Ok::<_, Infallible>(frame), (stream, timer)))
+        },
+    );
     (
         [
             (header::CONTENT_TYPE, "text/event-stream"),
@@ -947,26 +946,33 @@ impl Hub {
 }
 
 pub async fn subscribe_global(State(app): State<App>) -> Response {
-    let (tx, mut rx) = app.streams.subscribe_global();
-    sse_response(async_stream::stream! {
-        let _tx = tx;
-        yield Bytes::from_static(b"event: ready\ndata: {}\n\n");
-        loop {
+    let (tx, rx) = app.streams.subscribe_global();
+    sse_response(futures_util::stream::unfold(
+        (true, tx, rx, app),
+        |(mut send_ready, tx, mut rx, app)| async move {
+            if send_ready {
+                send_ready = false;
+                return Some((
+                    Bytes::from_static(b"event: ready\ndata: {}\n\n"),
+                    (send_ready, tx, rx, app),
+                ));
+            }
             let received = tokio::select! {
                 biased;
-                _ = app.stopping.cancelled() => break,
+                _ = app.stopping.cancelled() => return None,
                 msg = rx.recv() => msg,
             };
-            match received {
-                Ok(msg) => yield msg.frame,
+            let frame = match received {
+                Ok(msg) => msg.frame,
                 Err(RecvError::Lagged(_)) => {
                     app.streams.record_lagged();
-                    yield Bytes::from_static(b"event: resync\ndata: {}\n\n");
+                    Bytes::from_static(b"event: resync\ndata: {}\n\n")
                 }
-                Err(RecvError::Closed) => break,
-            }
-        }
-    })
+                Err(RecvError::Closed) => return None,
+            };
+            Some((frame, (send_ready, tx, rx, app)))
+        },
+    ))
 }
 
 pub enum NextSessionNotice {
@@ -1233,40 +1239,99 @@ pub async fn subscribe(State(app): State<App>, Path(sid): Path<SessionId>) -> Re
     } else {
         None
     };
-    let mut local = SessionEventStream::open(&app, sid, false)
+    let local = SessionEventStream::open(&app, sid, false)
         .await?
         .ok_or_else(|| Error::from(rusqlite::Error::QueryReturnedNoRows))?;
     drop(initial_subscription);
     let initial_view = local.initial_view().to_owned();
-    let mut cluster_rx = app.exec.presence().subscribe_cluster_active();
-    let stream = async_stream::stream! {
-        yield text_frame("ready", local.initial_payload());
-        if local.relay.is_none() && !multi_node && !*cluster_rx.borrow_and_update() {
-            if let Some(snap) = local.take_initial_snapshot() {
-                yield snap.frame;
-            }
+    let cluster_rx = app.exec.presence().subscribe_cluster_active();
+    enum SessionSsePhase {
+        SendReady,
+        Solo(tokio::sync::watch::Receiver<bool>),
+        ActivateCluster,
+        Cluster(SeenSavedItems),
+        Done,
+    }
+    struct SessionSseState {
+        phase: SessionSsePhase,
+        app: App,
+        sid: SessionId,
+        multi_node: bool,
+        local: SessionEventStream,
+        cluster_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    }
+    let stream = futures_util::stream::unfold(
+        SessionSseState {
+            phase: SessionSsePhase::SendReady,
+            app,
+            sid,
+            multi_node,
+            local,
+            cluster_rx: Some(cluster_rx),
+        },
+        |mut st| async move {
             loop {
-                match local.next_or_cluster(&app.stopping, &mut cluster_rx).await {
-                    NextSessionNotice::Event(notice) => {
-                        yield notice.frame;
+                match std::mem::replace(&mut st.phase, SessionSsePhase::Done) {
+                    SessionSsePhase::SendReady => {
+                        let frame = text_frame("ready", st.local.initial_payload());
+                        let mut crx = st.cluster_rx.take().unwrap();
+                        if st.local.relay.is_none()
+                            && !st.multi_node
+                            && !*crx.borrow_and_update()
+                        {
+                            st.phase = SessionSsePhase::Solo(crx);
+                        } else {
+                            drop(crx);
+                            st.phase = SessionSsePhase::ActivateCluster;
+                        }
+                        return Some((frame, st));
                     }
-                    NextSessionNotice::Closed => return,
-                    NextSessionNotice::ClusterActive => break,
+                    SessionSsePhase::Solo(mut crx) => {
+                        if let Some(snap) = st.local.take_initial_snapshot() {
+                            st.phase = SessionSsePhase::Solo(crx);
+                            return Some((snap.frame, st));
+                        }
+                        match st.local.next_or_cluster(&st.app.stopping, &mut crx).await {
+                            NextSessionNotice::Event(notice) => {
+                                st.phase = SessionSsePhase::Solo(crx);
+                                return Some((notice.frame, st));
+                            }
+                            NextSessionNotice::Closed => return None,
+                            NextSessionNotice::ClusterActive => {
+                                drop(crx);
+                                st.phase = SessionSsePhase::ActivateCluster;
+                            }
+                        }
+                    }
+                    SessionSsePhase::ActivateCluster => {
+                        if !st.multi_node {
+                            let _ = st.app.cluster.sync_session_on_demand(st.sid).await;
+                        }
+                        if st.local.relay.is_none() {
+                            st.local.enable_relay(&st.app);
+                        }
+                        let snap = st.local.take_initial_snapshot();
+                        st.phase = SessionSsePhase::Cluster(SeenSavedItems::new());
+                        if let Some(snap) = snap {
+                            return Some((snap.frame, st));
+                        }
+                    }
+                    SessionSsePhase::Cluster(mut seen) => {
+                        while let NextSessionNotice::Event(notice) = st.local.next(&st.app).await {
+                            if seen.accept(&notice) {
+                                st.phase = SessionSsePhase::Cluster(seen);
+                                return Some((notice.frame, st));
+                            } else if notice.remote {
+                                st.app.streams.record_relayed_dedup();
+                            }
+                        }
+                        return None;
+                    }
+                    SessionSsePhase::Done => return None,
                 }
             }
-        }
-        drop(cluster_rx);
-        if !multi_node {
-            let _ = app.cluster.sync_session_on_demand(sid).await;
-        }
-        if local.relay.is_none() { local.enable_relay(&app); }
-        if let Some(snap) = local.take_initial_snapshot() { yield snap.frame; }
-        let mut seen = SeenSavedItems::new();
-        while let NextSessionNotice::Event(notice) = local.next(&app).await {
-            if seen.accept(&notice) { yield notice.frame; }
-            else if notice.remote { app.streams.record_relayed_dedup(); }
-        }
-    };
+        },
+    );
     let mut res = sse_response(stream);
     if let Ok(hv) = HeaderValue::from_str(&initial_view) {
         res.headers_mut().insert("x-history-view", hv);

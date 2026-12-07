@@ -1,4 +1,4 @@
-use crate::{
+use crate::{Query, Json, 
     App, Error, Result,
     id::{CallId, ModelId, SessionId},
     media,
@@ -7,11 +7,10 @@ use crate::{
     store::DbTx,
 };
 use axum::{
-    Json, Router,
-    extract::{Path, Query, State},
+    Router,
+    extract::{Path, State},
     routing::get,
 };
-use chrono::Utc;
 use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -106,7 +105,7 @@ pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
     } else {
         None
     };
-    let started_at = Utc::now().timestamp_millis();
+    let started_at = crate::utc::now_ms();
     let snapshot = prices
         .as_ref()
         .and_then(|p| pricing::snapshot(p, started_at));
@@ -283,7 +282,7 @@ impl Report {
             let stored_reason = reason.map(|r| truncate_utf8(r, MAX_STORED_ERROR_SUMMARY_BYTES));
             let stored_response_id = self.response_id.as_deref().filter(|s| s.len() <= MAX_STORED_RESPONSE_ID_BYTES);
             if let Some(ended_at) = self.stream_ended_at {
-                let commit_ms = (Utc::now().timestamp_millis() - ended_at).max(0);
+                let commit_ms = (crate::utc::now_ms() - ended_at).max(0);
                 let obj = self
                     .metrics
                     .get_or_insert_with(|| serde_json::json!({}));

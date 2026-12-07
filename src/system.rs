@@ -1,4 +1,4 @@
-use crate::{App, Error, Result, update::config::ReleaseSettings};
+use crate::{Query, Json, App, Error, Result, update::config::ReleaseSettings};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::{
     install::Scope,
@@ -6,8 +6,8 @@ use crate::{
     update::{self, config::release_sources, release::UpdateCheck},
 };
 use axum::{
-    Json, Router,
-    extract::{Query, State},
+    Router,
+    extract::{State},
     http::StatusCode,
     routing::{get, post},
 };
@@ -419,7 +419,7 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
                 target_version: None,
                 message: None,
                 error: None,
-                updated_at: chrono::Utc::now().timestamp_millis(),
+                updated_at: crate::utc::now_ms(),
             },
         );
         guard.disarm();
@@ -441,7 +441,7 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
                             target_version: None,
                             message: Some(format!("Already running latest version ({installed_ver}).")),
                             error: None,
-                            updated_at: chrono::Utc::now().timestamp_millis(),
+                            updated_at: crate::utc::now_ms(),
                         },
                     );
                     return;
@@ -455,7 +455,7 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
                             target_version: None,
                             message: None,
                             error: Some(err.to_string()),
-                            updated_at: chrono::Utc::now().timestamp_millis(),
+                            updated_at: crate::utc::now_ms(),
                         },
                     );
                     return;
@@ -469,7 +469,7 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
                     target_version: Some(version.clone()),
                     message: None,
                     error: None,
-                    updated_at: chrono::Utc::now().timestamp_millis(),
+                    updated_at: crate::utc::now_ms(),
                 },
             );
 
@@ -486,7 +486,7 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
                             target_version: Some(version),
                             message: None,
                             error: Some(err.to_string()),
-                            updated_at: chrono::Utc::now().timestamp_millis(),
+                            updated_at: crate::utc::now_ms(),
                         },
                     );
                     return;
@@ -518,7 +518,7 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
                             target_version: Some(version),
                             message: None,
                             error: Some(err.to_string()),
-                            updated_at: chrono::Utc::now().timestamp_millis(),
+                            updated_at: crate::utc::now_ms(),
                         },
                     );
                     return;
@@ -531,7 +531,7 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
                             target_version: Some(version),
                             message: None,
                             error: Some(err.to_string()),
-                            updated_at: chrono::Utc::now().timestamp_millis(),
+                            updated_at: crate::utc::now_ms(),
                         },
                     );
                     return;
@@ -555,7 +555,7 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
                         dest: dest.clone(),
                         prev: prev.clone(),
                         attempts: 0,
-                        created_at: chrono::Utc::now().timestamp_millis(),
+                        created_at: crate::utc::now_ms(),
                     };
                     let dir_for_write = data_dir.clone();
                     if let Err(err) = tokio::task::spawn_blocking(move || {
@@ -575,7 +575,7 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
                         target_version: Some(version.clone()),
                         message: None,
                         error: None,
-                        updated_at: chrono::Utc::now().timestamp_millis(),
+                        updated_at: crate::utc::now_ms(),
                     },
                 );
                 tokio::time::sleep(Duration::from_millis(350)).await;
@@ -611,7 +611,7 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
                             error: Some(format!(
                                 "Update installed, but service restart failed: {err}{rollback_note}"
                             )),
-                            updated_at: chrono::Utc::now().timestamp_millis(),
+                            updated_at: crate::utc::now_ms(),
                         },
                     );
                     return;
@@ -628,7 +628,7 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
                                 .into(),
                         ),
                         error: None,
-                        updated_at: chrono::Utc::now().timestamp_millis(),
+                        updated_at: crate::utc::now_ms(),
                     },
                 );
             }
@@ -669,7 +669,7 @@ async fn trigger_restart(State(app): State<App>) -> Result<(StatusCode, Json<Upd
                 target_version: None,
                 message: None,
                 error: None,
-                updated_at: chrono::Utc::now().timestamp_millis(),
+                updated_at: crate::utc::now_ms(),
             },
         );
         let bg_app = app.clone();
@@ -689,7 +689,7 @@ async fn trigger_restart(State(app): State<App>) -> Result<(StatusCode, Json<Upd
                         target_version: None,
                         message: None,
                         error: Some(format!("Service restart failed: {err}")),
-                        updated_at: chrono::Utc::now().timestamp_millis(),
+                        updated_at: crate::utc::now_ms(),
                     },
                 );
                 return;

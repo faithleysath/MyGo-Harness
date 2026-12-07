@@ -14,8 +14,8 @@ use std::{
 };
 
 use axum::{
-    Json, Router,
-    extract::{Path as AxumPath, Query, State},
+    Router,
+    extract::{Path as AxumPath, State},
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
@@ -25,7 +25,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use crate::{
+use crate::{Query, Json, 
     App, Error, Result,
     cluster::{gov::GovAction, ledger::next_catalog_rev},
     id::SessionId,
@@ -188,7 +188,7 @@ impl ExtensionManager {
                 tokio::spawn(async move {
                     let arg = json!({
                         "cron": cname,
-                        "timestamp_ms": chrono::Utc::now().timestamp_millis(),
+                        "timestamp_ms": crate::utc::now_ms(),
                         "node_id": app_c.cluster.net.local_node_id(),
                     });
                     let _ = app_c
@@ -961,7 +961,7 @@ async fn http_approve(
             let hash = loaded.actual_hash.clone();
             let perms_json = serde_json::to_string(&perms)
                 .map_err(|e| Error::bad(format!("invalid permissions: {e}")))?;
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = crate::utc::now_ms();
             let eid2 = id.clone();
             app.db
                 .write(

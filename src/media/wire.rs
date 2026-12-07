@@ -1,5 +1,5 @@
 use axum::body::Bytes;
-use futures_util::{StreamExt, pin_mut};
+use futures_util::StreamExt;
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -1451,7 +1451,7 @@ pub(crate) async fn messages_input(db: Db, mut req: WireRequest) -> Result<Built
                 );
                 out
             };
-            let mut page = Page {
+            let page = Page {
                 json: out,
                 attachments: AttachmentLookups::default(),
                 blobs,
@@ -1460,58 +1460,119 @@ pub(crate) async fn messages_input(db: Db, mut req: WireRequest) -> Result<Built
                 last_mark_suffix_len: 0,
             };
             let verified_base = Arc::downgrade(&next.base_hashes);
-            let mut next = Some(*next);
+            let next = Some(*next);
             stats.streamed.store(true, Ordering::Relaxed);
-            let stream = async_stream::try_stream! {
-                for chunk in front {
-                    if !chunk.is_empty() {
-                        stats.request_bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                        yield chunk;
-                    }
-                }
+            type BlobStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Bytes>> + Send>>;
+            struct WireStreamState {
+                front: std::vec::IntoIter<Bytes>,
+                json: Bytes,
+                start: usize,
+                blobs: std::vec::IntoIter<(usize, AttachmentBlob)>,
+                active_blob: Option<BlobStream>,
+                next: Option<History>,
+                db: Db,
+                stats: Arc<RequestBodyStats>,
+                prefix_hash: u64,
+                verified_base: std::sync::Weak<HashTable>,
+                origin: Instant,
+                done: bool,
+            }
+            let init = WireStreamState {
+                front: front.into_iter(),
+                json: Bytes::from(page.json),
+                start: 0,
+                blobs: page.blobs.into_iter(),
+                active_blob: None,
+                next,
+                db,
+                stats,
+                prefix_hash,
+                verified_base,
+                origin,
+                done: false,
+            };
+            let stream = futures_util::stream::unfold(init, |mut st| async move {
                 loop {
-                    let mut json = Bytes::from(page.json);
-                    let mut start = 0;
-                    for (at, blob) in page.blobs {
-                        let slice = json.split_to(at - start);
+                    if st.done {
+                        return None;
+                    }
+                    if let Some(chunk) = st.front.next() {
+                        if !chunk.is_empty() {
+                            st.stats
+                                .request_bytes
+                                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                            return Some((Ok(chunk), st));
+                        }
+                        continue;
+                    }
+                    if let Some(blob_stream) = st.active_blob.as_mut() {
+                        match blob_stream.next().await {
+                            Some(Ok(encoded)) => {
+                                let len = encoded.len() as u64;
+                                st.stats.request_bytes.fetch_add(len, Ordering::Relaxed);
+                                st.stats
+                                    .request_media_bytes
+                                    .fetch_add(len, Ordering::Relaxed);
+                                return Some((Ok(encoded), st));
+                            }
+                            Some(Err(err)) => {
+                                st.done = true;
+                                return Some((Err(err), st));
+                            }
+                            None => {
+                                st.active_blob = None;
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some((at, blob)) = st.blobs.next() {
+                        let slice = st.json.split_to(at - st.start);
+                        st.start = at;
+                        st.active_blob = Some(Box::pin(blob.encoded_chunks(st.db.clone())));
                         if !slice.is_empty() {
-                            stats
+                            st.stats
                                 .request_bytes
                                 .fetch_add(slice.len() as u64, Ordering::Relaxed);
-                            yield slice;
+                            return Some((Ok(slice), st));
                         }
-                        start = at;
-                        let chunks = blob.encoded_chunks(db.clone());
-                        pin_mut!(chunks);
-                        while let Some(bytes) = chunks.next().await {
-                            let encoded = bytes?;
-                            let len = encoded.len() as u64;
-                            stats.request_bytes.fetch_add(len, Ordering::Relaxed);
-                            stats.request_media_bytes.fetch_add(len, Ordering::Relaxed);
-                            yield encoded;
-                        }
+                        continue;
                     }
-                    if !json.is_empty() {
-                        stats
+                    if !st.json.is_empty() {
+                        let tail = std::mem::take(&mut st.json);
+                        st.stats
                             .request_bytes
-                            .fetch_add(json.len() as u64, Ordering::Relaxed);
-                        yield json;
+                            .fetch_add(tail.len() as u64, Ordering::Relaxed);
+                        return Some((Ok(tail), st));
                     }
-                    let Some(history) = next else { break };
-                    let (next_page, rest, final_hashes) =
-                        db.call(move |s| history.read_stream_page(&s.conn)).await?;
-                    page = next_page;
-                    next = rest;
-                    if let Some(pos_hashes) = final_hashes {
-                        stats.set_slot_hashes(SlotHashes { prefix: Some(prefix_hash), pages: pos_hashes, verified_base: verified_base.clone() });
+                    let Some(history) = st.next.take() else {
+                        st.stats
+                            .body_done_ms
+                            .store(st.origin.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        return None;
+                    };
+                    match st.db.call(move |s| history.read_stream_page(&s.conn)).await {
+                        Ok((next_page, rest, final_hashes)) => {
+                            st.json = Bytes::from(next_page.json);
+                            st.start = 0;
+                            st.blobs = next_page.blobs.into_iter();
+                            st.next = rest;
+                            if let Some(pos_hashes) = final_hashes {
+                                st.stats.set_slot_hashes(SlotHashes {
+                                    prefix: Some(st.prefix_hash),
+                                    pages: pos_hashes,
+                                    verified_base: st.verified_base.clone(),
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            st.done = true;
+                            return Some((Err(err), st));
+                        }
                     }
                 }
-                stats
-                    .body_done_ms
-                    .store(origin.elapsed().as_millis() as u64, Ordering::Relaxed);
-            };
+            });
             Ok(BuiltBody {
-                body: reqwest::Body::wrap_stream(stream.map(|r: Result<Bytes>| r)),
+                body: reqwest::Body::wrap_stream(stream),
                 reusable: None,
             })
         }

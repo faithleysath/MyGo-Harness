@@ -2,11 +2,11 @@ use super::{
     Provider,
     presets::{Directory, PresetModel},
 };
-use crate::{App, Error, Result, id::ProviderId, model::Protocol};
+use crate::{Query, App, Error, Result, id::ProviderId, model::Protocol};
 use axum::{
     Router,
     body::{Body, Bytes},
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,

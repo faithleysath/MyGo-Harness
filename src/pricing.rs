@@ -4,11 +4,10 @@ use std::{
     rc::Rc,
 };
 
-use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{Error, Result};
+use crate::{Error, Result, utc};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,12 +82,10 @@ struct Rates {
     output: Option<String>,
 }
 
-fn effective_from(value: &EffectiveFrom) -> Option<DateTime<Utc>> {
+fn effective_from(value: &EffectiveFrom) -> Option<i64> {
     match value {
-        EffectiveFrom::UnixMillis(ms) => DateTime::from_timestamp_millis(*ms),
-        EffectiveFrom::Timestamp(text) => DateTime::parse_from_rfc3339(text)
-            .ok()
-            .map(|at| at.to_utc()),
+        EffectiveFrom::UnixMillis(ms) => Some(*ms),
+        EffectiveFrom::Timestamp(text) => utc::parse_rfc3339_ms(text),
     }
 }
 
@@ -100,10 +97,9 @@ impl Calendar {
         }
         let mut seen = HashSet::new();
         for text in self.holiday_dates.iter().flatten() {
-            let date = text
-                .parse::<NaiveDate>()
-                .map_err(|_| Error::bad("invalid pricing holiday date"))?;
-            if date.to_string() != *text || !years.contains(&date.year()) || !seen.insert(date) {
+            let date = utc::UtcDate::parse_ymd(text)
+                .ok_or_else(|| Error::bad("invalid pricing holiday date"))?;
+            if !years.contains(&date.year) || !seen.insert(date) {
                 return Err(Error::bad(
                     "pricing holiday_dates must be unique YYYY-MM-DD dates in covered_years",
                 ));
@@ -112,8 +108,8 @@ impl Calendar {
         Ok(())
     }
 
-    fn is_holiday(&self, date: NaiveDate) -> Option<bool> {
-        if !self.covered_years.as_ref()?.contains(&date.year()) {
+    fn is_holiday(&self, date: utc::UtcDate) -> Option<bool> {
+        if !self.covered_years.as_ref()?.contains(&date.year) {
             return None;
         }
         let today = date.to_string();
@@ -279,7 +275,7 @@ pub struct PricingSnapshot<'a> {
 
 pub(crate) struct CompiledBook {
     book: PriceBook,
-    starts: Vec<(DateTime<Utc>, usize)>,
+    starts: Vec<(i64, usize)>,
 }
 
 pub(crate) fn compiled_book(
@@ -329,13 +325,13 @@ pub(crate) fn compiled_book(
 }
 
 pub(crate) fn snapshot(compiled: &CompiledBook, at_ms: i64) -> Option<Value> {
-    let at = DateTime::from_timestamp_millis(at_ms)?;
-    let end = compiled.starts.partition_point(|(start, _)| *start <= at);
+    let end = compiled.starts.partition_point(|(start, _)| *start <= at_ms);
     let (_, index) = compiled.starts[..end].last()?;
     let book = &compiled.book;
     let version = &book.versions[*index];
-    let weekday = at.weekday().number_from_monday() as u8;
-    let minute = (at.hour() * 60 + at.minute()) as u16;
+    let date = utc::UtcDate::from_unix_ms(at_ms);
+    let weekday = date.iso_weekday();
+    let minute = utc::minute_of_day(at_ms);
     let mut period_index = None;
     let mut period_rule = None;
     let mut tiers = &version.default_tiers;
@@ -353,7 +349,7 @@ pub(crate) fn snapshot(compiled: &CompiledBook, at_ms: i64) -> Option<Value> {
             } else {
                 &book.calendar
             };
-            if calendar.is_holiday(at.date_naive())? {
+            if calendar.is_holiday(date)? {
                 continue;
             }
         }

@@ -359,7 +359,7 @@ impl Cluster {
         let node_id = local.node_id.clone();
         let node_pq_pk = local.node_pq_pubkey.clone();
         let iroh_id = local.iroh_endpoint_id.clone();
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = crate::utc::now_ms();
 
         let (cluster_id, root_pk, vault_rec, events, mnemonic) =
             tokio::task::spawn_blocking(move || -> Result<_> {
@@ -473,7 +473,7 @@ impl Cluster {
                     a.admin_key_id == vault.admin_key_id
                         && !a.revoked
                         && a.expires_at
-                            .is_none_or(|exp| chrono::Utc::now().timestamp_millis() < exp)
+                            .is_none_or(|exp| crate::utc::now_ms() < exp)
                 });
                 if !active {
                     return Err(Error::forbidden(
@@ -507,7 +507,7 @@ impl Cluster {
         let ttl_secs = ticket_ttl_secs
             .unwrap_or(DEFAULT_TICKET_TTL_SECS)
             .clamp(MIN_TICKET_TTL_SECS, MAX_TICKET_TTL_SECS);
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = crate::utc::now_ms();
         let ticket_expires_at = now_ms + ttl_secs * 1000;
         let node_expires_at = match node_expires_in_secs {
             Some(secs) if secs <= 0 => {
@@ -618,7 +618,7 @@ impl Cluster {
         let target = decode_identity_export(&target_identity)?;
         let acl = custom_acl.unwrap_or_else(|| preset.default_acl());
         acl.validate()?;
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = crate::utc::now_ms();
         let expires_at = match node_expires_in_secs {
             Some(secs) if secs <= 0 => {
                 return Err(Error::bad("node_expires_in_secs must be positive"));
@@ -1113,7 +1113,7 @@ impl Cluster {
             admin_seed,
         )
         .await?;
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = crate::utc::now_ms();
         let aid_db = admin_key_id.clone();
         let cid_db = cluster_id.clone();
         let pk_db = admin_pk.clone();
@@ -1170,7 +1170,7 @@ impl Cluster {
         let req = decode_admin_request(&admin_request_str)?;
         let expires_at = match expires_in_secs {
             Some(secs) if secs <= 0 => return Err(Error::bad("expires_in_secs must be positive")),
-            Some(secs) => Some(chrono::Utc::now().timestamp_millis() + secs * 1000),
+            Some(secs) => Some(crate::utc::now_ms() + secs * 1000),
             None => None,
         };
         let target_node_id = req.node_id.clone();

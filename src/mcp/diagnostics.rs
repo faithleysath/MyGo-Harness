@@ -3,9 +3,9 @@ use super::{
     client::{KNOWN_VERSIONS, McpError},
     config, connect,
 };
-use crate::{App, Result, id::McpServerId};
+use crate::{Json, App, Result, id::McpServerId};
 use axum::{
-    Json, Router,
+    Router,
     extract::{Path, State},
     routing::post,
 };

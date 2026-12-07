@@ -490,7 +490,7 @@ pub fn recover(tx: &mut DbTx<'_>) -> Result<()> {
             let status = json!({"id":origin.task_id(),"status":"interrupted","error":"Daemon restarted; result unknown."});
             let content = json!([{"type":"text","text":status.to_string()}]);
             event(tx, sid, origin, Event::Completed, &content, true)?;
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = crate::utc::now_ms();
             tx.set_session_durable_status(sid, "paused", "daemon restarted", now)?;
             Ok(())
         })?;
@@ -510,7 +510,7 @@ pub fn recover(tx: &mut DbTx<'_>) -> Result<()> {
     };
     for sid in pending_sids {
         tx.savepoint("recover_pending", |tx| {
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = crate::utc::now_ms();
             tx.set_session_durable_status(
                 sid,
                 "paused",

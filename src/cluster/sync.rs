@@ -322,7 +322,7 @@ impl SyncEngine {
         if map.len() >= 256 && !map.contains_key(peer_id) {
             return;
         }
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = crate::utc::now_ms();
         map.insert(
             peer_id.to_owned(),
             PeerSyncStats {
@@ -924,7 +924,7 @@ impl SyncEngine {
                 let (my_info, my_peers, discovered) = self
                     .db
                     .call(move |s| {
-                        let now = chrono::Utc::now().timestamp_millis();
+                        let now = crate::utc::now_ms();
                         let (local, changed) = s.transaction(|tx| {
                             let local = load_local_node(tx.conn)?;
                             if local.membership_gen != conn_gen {
@@ -1324,7 +1324,7 @@ impl SyncEngine {
             let discovered = self
                 .db
                 .call(move |s| {
-                    let now = chrono::Utc::now().timestamp_millis();
+                    let now = crate::utc::now_ms();
                     s.transaction(|tx| {
                         let local = load_local_node(tx.conn)?;
                         if local.membership_gen != mgen {
@@ -2289,7 +2289,7 @@ impl SyncEngine {
                 let row = session_deleted(&s.conn, sid)?;
                 if row == Some(false) {
                     s.transaction(|tx| {
-                        touch_hot_session(tx, sid, chrono::Utc::now().timestamp_millis())?;
+                        touch_hot_session(tx, sid, crate::utc::now_ms())?;
                         if online {
                             mark_hot_session_dirty(tx, sid)?;
                         }

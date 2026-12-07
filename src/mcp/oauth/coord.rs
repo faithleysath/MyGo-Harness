@@ -243,7 +243,7 @@ pub(crate) async fn coordinate_refresh(
                                 let pr = pr.clone();
                                 move |conn| {
                                     assert_membership_gen(conn, mgen)?;
-                                    let now_secs = chrono::Utc::now().timestamp();
+                                    let now_secs = crate::utc::now_secs();
                                     if pr.is_stale_or_orphaned(conn, now_secs)? {
                                         pr.clear_if_current(conn, server_id, &gen_q)?;
                                         Ok(true)
@@ -284,7 +284,7 @@ pub(crate) async fn coordinate_refresh(
         let pending = PendingRefreshState {
             coordinator: chosen,
             fp: current_fp,
-            created_at: chrono::Utc::now().timestamp(),
+            created_at: crate::utc::now_secs(),
         };
         let pending_json =
             serde_json::to_string(&pending).map_err(|e| Error::internal(e.to_string()))?;

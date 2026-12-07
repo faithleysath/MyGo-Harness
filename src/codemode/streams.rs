@@ -363,31 +363,33 @@ impl Streams {
         HostError,
     > {
         let (_, entry) = self.get(id)?;
-        let mut receiver = match &mut *entry.resource.lock().await {
+        let receiver = match &mut *entry.resource.lock().await {
             Resource::Upload { receiver, .. } => {
                 receiver.take().ok_or("upload already consumed")?
             }
             _ => return Err("expected an upload stream".into()),
         };
         let closed = entry.closed.clone();
-        let stream = async_stream::stream! {
-            loop {
+        let stream = futures_util::stream::unfold(
+            Some((receiver, cancel, entry.closed.clone())),
+            |state| async move {
+                let (mut receiver, cancel, closed) = state?;
                 let part = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => None,
-                    _ = entry.closed.cancelled() => None,
+                    _ = closed.cancelled() => None,
                     part = receiver.recv() => part,
                 };
                 match part {
-                    Some(Some(bytes)) => yield Ok(bytes),
-                    Some(None) => break,
-                    None => {
-                        yield Err(io::Error::new(io::ErrorKind::Interrupted, "upload stopped"));
-                        break;
-                    }
+                    Some(Some(bytes)) => Some((Ok(bytes), Some((receiver, cancel, closed)))),
+                    Some(None) => None,
+                    None => Some((
+                        Err(io::Error::new(io::ErrorKind::Interrupted, "upload stopped")),
+                        None,
+                    )),
                 }
-            }
-        };
+            },
+        );
         Ok((stream, closed))
     }
 }

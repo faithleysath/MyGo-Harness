@@ -69,7 +69,7 @@ pub(super) fn write_mark_file(db_path: &Path, db_epoch: &str, mark: i64) -> io::
     let payload = serde_json::to_vec(&WalMarkFile {
         db_epoch: db_epoch.to_owned(),
         mark,
-        updated_at: chrono::Utc::now().timestamp_millis(),
+        updated_at: crate::utc::now_ms(),
     })
     .map_err(io::Error::other)?;
 
@@ -194,7 +194,7 @@ pub(super) fn backup_before_migration(
 ) -> Result<PathBuf> {
     let dir = backups_dir(db_path);
     ensure_backups_dir(&dir)?;
-    let ts = chrono::Utc::now().timestamp_millis();
+    let ts = crate::utc::now_ms();
     let mut attempt = 0u32;
     let dest = loop {
         let name = if attempt == 0 {

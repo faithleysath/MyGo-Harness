@@ -6,14 +6,14 @@ use std::{
 };
 
 use axum::{
-    Json, Router,
+    Router,
     extract::{Path as AxumPath, State},
     routing::get,
 };
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::{
+use crate::{Json, 
     App, Result,
     cluster::{
         cap::CapServer,
@@ -34,11 +34,11 @@ use crate::{
 static STARTED_AT_MS: OnceLock<i64> = OnceLock::new();
 
 pub fn mark_started() {
-    let _ = STARTED_AT_MS.set(chrono::Utc::now().timestamp_millis());
+    let _ = STARTED_AT_MS.set(crate::utc::now_ms());
 }
 
 fn started_at_ms() -> i64 {
-    *STARTED_AT_MS.get_or_init(|| chrono::Utc::now().timestamp_millis())
+    *STARTED_AT_MS.get_or_init(|| crate::utc::now_ms())
 }
 
 pub fn routes() -> Router<App> {
@@ -377,7 +377,7 @@ fn logical_counts(s: &mut store::Store) -> Result<LogicalCounts> {
 async fn runtime_snapshot(State(app): State<App>) -> Result<Json<RuntimeSnapshot>> {
     let mode = app.system.mode().await;
     let started_at = started_at_ms();
-    let uptime_ms = (chrono::Utc::now().timestamp_millis() - started_at).max(0);
+    let uptime_ms = (crate::utc::now_ms() - started_at).max(0);
     let (rss_bytes, footprint_bytes, open_fds) = os_process_stats();
     let metrics = tokio::runtime::Handle::current().metrics();
     let tokio_stats = TokioRuntimeStats {

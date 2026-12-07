@@ -1,13 +1,12 @@
-use crate::{
+use crate::{Query, Json, 
     App, Error, Result, calls,
     id::{ItemId, SessionId},
     model::{self, Failure},
     store::{self, Session, SessionStatus, Store, session},
 };
 use axum::{
-    Json,
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{Path, State},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -93,7 +92,7 @@ impl App {
                             if can_sync_pause {
                                 s.status(sid, "paused", &msg)?;
                             } else if s.presence.remote_owner(sid).is_none() {
-                                let now = chrono::Utc::now().timestamp_millis();
+                                let now = crate::utc::now_ms();
                                 let _ = s.tx().set_session_local_status(sid, "paused", &msg, now);
                                 s.refresh_local_presence_with(
                                     sid,
@@ -184,7 +183,7 @@ impl App {
                         ));
                     }
                     let unfinished = store::needs_model(conn, sid)?;
-                    let now = chrono::Utc::now().timestamp_millis();
+                    let now = crate::utc::now_ms();
                     crate::cluster::ledger::touch_hot_session(conn, sid, now)?;
                     if !unfinished && !store::has_pending(conn, sid)? {
                         if current.status == SessionStatus::Paused {
@@ -465,7 +464,7 @@ impl App {
                         store::take_pending(conn, sid)?;
                         let needed = store::needs_model(conn, sid)?;
                         if !needed {
-                            let now = chrono::Utc::now().timestamp_millis();
+                            let now = crate::utc::now_ms();
                             conn.set_session_durable_status(sid, "idle", "", now)?;
                             return Ok(Err(now));
                         }
@@ -518,7 +517,7 @@ impl App {
                         let needed = store::needs_model(conn, sid)?;
                         // A queued message can be withdrawn before this worker takes it.
                         if !needed {
-                            let now = chrono::Utc::now().timestamp_millis();
+                            let now = crate::utc::now_ms();
                             conn.set_session_durable_status(sid, "idle", "", now)?;
                             return Ok(BeginOutcome::Idle(now));
                         }
@@ -556,7 +555,7 @@ impl App {
             }
             attempt += 1;
             let call_id = input.call_id;
-            let call_started_ms = chrono::Utc::now().timestamp_millis();
+            let call_started_ms = crate::utc::now_ms();
             let attempt_started = std::time::Instant::now();
             self.streams.start_call(sid, call_id);
             let mut output = model::Output {
@@ -585,7 +584,7 @@ impl App {
                     .await
                 } => result,
             };
-            let finished_at = chrono::Utc::now().timestamp_millis();
+            let finished_at = crate::utc::now_ms();
             let attempt_elapsed_ms =
                 i64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(i64::MAX);
             let last_http_status = output.report.http_status;
@@ -836,7 +835,7 @@ impl App {
                         };
                         if will_settle {
                             // Hold status as running while `before_settle` hooks execute outside DB lock.
-                            let now = chrono::Utc::now().timestamp_millis();
+                            let now = crate::utc::now_ms();
                             conn.set_session_local_status(sid, "running", "", now)?;
                             return Ok((saved, "settling", now));
                         }
@@ -874,7 +873,7 @@ impl App {
                         } else {
                             "idle"
                         };
-                        let now = chrono::Utc::now().timestamp_millis();
+                        let now = crate::utc::now_ms();
                         if matches!(state, "idle" | "paused") {
                             let status_ts = conn.tick_hlc()?;
                             let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
@@ -976,7 +975,7 @@ impl App {
                             } else {
                                 "idle"
                             };
-                            let now = chrono::Utc::now().timestamp_millis();
+                            let now = crate::utc::now_ms();
                             if matches!(state, "idle" | "paused") {
                                 let status_ts = conn.tick_hlc()?;
                                 let rev = crate::cluster::ledger::next_catalog_rev(conn)?;

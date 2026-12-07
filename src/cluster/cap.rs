@@ -1079,7 +1079,7 @@ impl CapServer {
             None => (None, None),
         };
         let upload: Option<(cm_io::BoxUploadStream, Option<CancellationToken>)> = if has_upload {
-            let (tx, mut rx) = mpsc::channel::<std::result::Result<PermittedBytes, io::Error>>(2);
+            let (tx, rx) = mpsc::channel::<std::result::Result<PermittedBytes, io::Error>>(2);
             let upload_cancel = call_cancel.clone();
             let stopped = send.stopped();
             let budget = self.byte_budget.clone();
@@ -1147,11 +1147,11 @@ impl CapServer {
                     }
                 }
             });
-            let stream = async_stream::stream! {
-                while let Some(part) = rx.recv().await {
-                    yield part.map(PermittedBytes::into_vec);
-                }
-            };
+            let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                rx.recv()
+                    .await
+                    .map(|part| (part.map(PermittedBytes::into_vec), rx))
+            });
             Some((Box::pin(stream), None))
         } else {
             self.spawn_passive_cancel_watcher(&send, recv, call_cancel.clone());
@@ -2319,35 +2319,38 @@ pub(crate) async fn proxy_remote_http(
         });
     }
 
-    let body_stream = async_stream::stream! {
-        let mut guard = guard;
-        let _upload_guard = _upload_guard;
-        loop {
-            let next = tokio::select! {
-                biased;
-                _ = stopping.cancelled() => break,
-                _ = peer_cancel.cancelled() => break,
-                res = next_stream_frame(&mut guard, &budget) => res,
-            };
-            match next {
-                Ok(Some((CapServerMsg::Chunk, data))) => {
-                    let bytes: Bytes = data.into_vec().into();
-                    if !bytes.is_empty() {
-                        yield Ok::<Bytes, io::Error>(bytes);
+    let body_stream = futures_util::stream::unfold(
+        Some((guard, _upload_guard, stopping, peer_cancel, budget)),
+        |state| async move {
+            let (mut guard, upload_guard, stopping, peer_cancel, budget) = state?;
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = stopping.cancelled() => return None,
+                    _ = peer_cancel.cancelled() => return None,
+                    res = next_stream_frame(&mut guard, &budget) => res,
+                };
+                match next {
+                    Ok(Some((CapServerMsg::Chunk, data))) => {
+                        let bytes: Bytes = data.into_vec().into();
+                        if !bytes.is_empty() {
+                            return Some((
+                                Ok::<Bytes, io::Error>(bytes),
+                                Some((guard, upload_guard, stopping, peer_cancel, budget)),
+                            ));
+                        }
+                    }
+                    Ok(None) => return None,
+                    Ok(Some(_)) => {
+                        return Some((Err(io::Error::other("unexpected remote stream frame")), None));
+                    }
+                    Err(e) => {
+                        return Some((Err(io::Error::other(e.message().to_owned())), None));
                     }
                 }
-                Ok(None) => break,
-                Ok(Some(_)) => {
-                    yield Err(io::Error::other("unexpected remote stream frame"));
-                    break;
-                }
-                Err(e) => {
-                    yield Err(io::Error::other(e.message().to_owned()));
-                    break;
-                }
             }
-        }
-    };
+        },
+    );
 
     Ok(ProxiedHttpResponse {
         status,

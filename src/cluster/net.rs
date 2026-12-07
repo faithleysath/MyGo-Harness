@@ -1432,7 +1432,7 @@ impl ClusterNet {
     }
 
     pub fn register_active_ticket(&self, ticket: ActiveTicket) -> Result<()> {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = crate::utc::now_ms();
         let mut map = self.active_tickets.lock().unwrap();
         map.retain(|_, t| t.ticket_expires_at > now);
         if map.len() >= MAX_ACTIVE_TICKETS {
@@ -1443,7 +1443,7 @@ impl ClusterNet {
     }
 
     pub fn active_ticket_count(&self) -> usize {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = crate::utc::now_ms();
         let mut map = self.active_tickets.lock().unwrap();
         map.retain(|_, t| t.ticket_expires_at > now);
         map.len()
@@ -2497,7 +2497,7 @@ impl ClusterNet {
         }
 
         // Peek ticket existence & expiry before sending challenge (do not consume until MAC + PQ sig pass!).
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = crate::utc::now_ms();
         let ticket_preview = {
             let mut map = self.active_tickets.lock().unwrap();
             map.retain(|_, t| t.ticket_expires_at > now_ms);
@@ -2600,7 +2600,7 @@ impl ClusterNet {
 
         // Atomically consume the single-use ticket now that MAC + PQ signature both succeeded.
         let consumed = {
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = crate::utc::now_ms();
             let mut map = self.active_tickets.lock().unwrap();
             map.remove(&ticket_id)
                 .filter(|t| t.ticket_expires_at > now && t.membership_gen == mgen)
@@ -2641,7 +2641,7 @@ impl ClusterNet {
                         },
                     )?;
                     gov::verify_and_insert_gov_events(tx, &cid_for_db, &rpk_for_db, &[admit_ev])?;
-                    let now = chrono::Utc::now().timestamp_millis();
+                    let now = crate::utc::now_ms();
                     let occupied = collect_occupied_names(
                         tx.conn,
                         &remote_peer.node_id,
@@ -3018,7 +3018,7 @@ impl ClusterNet {
                     if !crate::cluster::identity::is_peer_active_in_gov(tx.conn, &remote_peer.node_id)? {
                         return Err(Error::bad("peer revoked"));
                     }
-                    let now = chrono::Utc::now().timestamp_millis();
+                    let now = crate::utc::now_ms();
                     upsert_peer_if_gen_with_live(
                         tx,
                         &self_id,
@@ -3071,7 +3071,7 @@ impl ClusterNet {
                     membership_gen: mgen,
                     conn: conn.clone(),
                     is_outbound,
-                    connected_since: chrono::Utc::now().timestamp_millis(),
+                    connected_since: crate::utc::now_ms(),
                 },
             )
         };

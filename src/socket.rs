@@ -46,7 +46,7 @@ pub fn runtime_route(
             async move {
                 (
                     [(axum::http::header::CACHE_CONTROL, "no-store")],
-                    axum::Json(RuntimeInfo {
+                    crate::Json(RuntimeInfo {
                         pid: std::process::id(),
                         listen,
                         token: token.to_string(),

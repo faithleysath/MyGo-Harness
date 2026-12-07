@@ -1,5 +1,5 @@
 use axum::{
-    Json, Router,
+    Router,
     extract::{Path, State},
     http::StatusCode,
     routing::{get, patch, post, put},
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::{
+use crate::{Json, 
     App, Error, Result,
     cluster::{
         exec::WriterTarget,
@@ -748,7 +748,7 @@ pub fn insert_graph_node(
             )?
             .execute(params![nid, sid, tx.node_id, sseq])?;
         }
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = crate::utc::now_ms();
         let rev = next_catalog_rev(tx)?;
         tx.prepare_cached(
             "UPDATE sessions SET active_head=?2, active_head_ts=?3, updated_at=max(updated_at,?4), sync_rev=?5
@@ -761,7 +761,7 @@ pub fn insert_graph_node(
     rebuild_session_leaves(tx, sid)?;
     crate::cluster::ledger::reconcile_active_context(tx, sid)?;
     touch_session_body(tx, sid)?;
-    touch_hot_session(tx, sid, chrono::Utc::now().timestamp_millis())?;
+    touch_hot_session(tx, sid, crate::utc::now_ms())?;
     tx.stage_session(sid);
     Ok(nid)
 }
@@ -854,7 +854,7 @@ pub fn enqueue_message_with_parents(
     tx.prepare_cached("DELETE FROM pending_inputs WHERE session_id=?1 AND item_id=?2")?
         .execute(params![sid, item_id])?;
 
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = crate::utc::now_ms();
     let rev = next_catalog_rev(tx)?;
     tx.prepare_cached(
         "UPDATE sessions SET active_head=?2, active_head_ts=?3, updated_at=max(updated_at,?4), sync_rev=?5

@@ -303,7 +303,7 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
             && num.is_finite()
             && num >= 0.0
         {
-            let now_ms = chrono::Utc::now().timestamp_millis();
+            let now_ms = crate::utc::now_ms();
             if num >= 1_000_000_000_000.0 {
                 let delta_ms = (num.round() as i64).saturating_sub(now_ms).max(0) as u64;
                 return Some(Duration::from_millis(delta_ms).min(MAX_RETRY_AFTER));
@@ -317,8 +317,8 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
                 num.min(MAX_RETRY_AFTER.as_secs_f64()),
             ));
         }
-        if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
-            let delta = dt.timestamp_millis() - chrono::Utc::now().timestamp_millis();
+        if let Some(target_ms) = crate::utc::parse_http_date_ms(raw) {
+            let delta = target_ms - crate::utc::now_ms();
             if delta > 0 {
                 return Some(Duration::from_millis(delta as u64).min(MAX_RETRY_AFTER));
             }
@@ -728,7 +728,7 @@ impl CallTelemetry {
         if let Some(t) = timing {
             report.ttft_ms = t.ttft_ms;
         }
-        report.stream_ended_at = Some(chrono::Utc::now().timestamp_millis());
+        report.stream_ended_at = Some(crate::utc::now_ms());
 
         let mut m = Map::new();
         m.insert("protocol".into(), json!(self.protocol.as_str()));

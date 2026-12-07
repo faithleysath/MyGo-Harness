@@ -41,16 +41,18 @@ mod style;
 mod system;
 mod tools;
 mod update;
+mod utc;
 mod webui;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod webui_cli;
 
 use axum::{
-    Json,
-    http::StatusCode,
+    body::Bytes,
+    extract::{FromRequest, FromRequestParts, OptionalFromRequest, Request},
+    http::{StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
-use serde::Serialize;
+use serde::{Serialize, de::DeserializeOwned};
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::{
@@ -109,6 +111,225 @@ impl From<std::io::Error> for Error {
         Self::internal(e.to_string())
     }
 }
+/// Lean JSON extractor/responder replacing `axum::Json` (avoids `serde_path_to_error` monomorphization).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Json<T>(pub T);
+
+impl<T> std::ops::Deref for Json<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for Json<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+fn is_json_content_type(headers: &axum::http::HeaderMap) -> bool {
+    let Some(raw) = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let essence = raw.split(';').next().unwrap_or("").trim();
+    let Some((ty, sub)) = essence.split_once('/') else {
+        return false;
+    };
+    ty.eq_ignore_ascii_case("application")
+        && (sub.eq_ignore_ascii_case("json")
+            || sub.len() > 5 && sub[sub.len() - 5..].eq_ignore_ascii_case("+json"))
+}
+
+fn decode_json_bytes<T: DeserializeOwned>(bytes: &[u8]) -> std::result::Result<T, Response> {
+    serde_json::from_slice(bytes).map_err(|err| {
+        let status = if err.is_data() {
+            StatusCode::UNPROCESSABLE_ENTITY
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        Error(status, format!("Failed to deserialize the JSON body: {err}")).into_response()
+    })
+}
+
+impl<T, S> FromRequest<S> for Json<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> std::result::Result<Self, Self::Rejection> {
+        if !is_json_content_type(req.headers()) {
+            return Err(Error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Expected request with `Content-Type: application/json`".into(),
+            )
+            .into_response());
+        }
+        let bytes = Bytes::from_request(req, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        Ok(Self(decode_json_bytes(&bytes)?))
+    }
+}
+
+impl<T, S> OptionalFromRequest<S> for Json<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(
+        req: Request,
+        state: &S,
+    ) -> std::result::Result<Option<Self>, Self::Rejection> {
+        if !req.headers().contains_key(header::CONTENT_TYPE) {
+            return Ok(None);
+        }
+        if !is_json_content_type(req.headers()) {
+            return Err(Error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Expected request with `Content-Type: application/json`".into(),
+            )
+            .into_response());
+        }
+        let bytes = Bytes::from_request(req, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self(decode_json_bytes(&bytes)?)))
+    }
+}
+
+impl<T: Serialize> IntoResponse for Json<T> {
+    fn into_response(self) -> Response {
+        match serde_json::to_vec(&self.0) {
+            Ok(bytes) => ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
+            Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        }
+    }
+}
+
+/// Lean URL query extractor replacing `axum::extract::Query` (drops `serde_path_to_error` and `serde_urlencoded`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Query<T>(pub T);
+
+#[derive(Debug)]
+struct QueryDeErr(String);
+impl fmt::Display for QueryDeErr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for QueryDeErr {}
+impl serde::de::Error for QueryDeErr {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+        Self(msg.to_string())
+    }
+}
+
+struct QueryVal<'a>(&'a str);
+impl<'de> serde::Deserializer<'de> for QueryVal<'de> {
+    type Error = QueryDeErr;
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, v: V) -> std::result::Result<V::Value, Self::Error> {
+        v.visit_str(self.0)
+    }
+    fn deserialize_bool<V: serde::de::Visitor<'de>>(self, v: V) -> std::result::Result<V::Value, Self::Error> {
+        match self.0 {
+            "true" => v.visit_bool(true),
+            "false" => v.visit_bool(false),
+            other => Err(QueryDeErr(format!("invalid bool `{other}`"))),
+        }
+    }
+    fn deserialize_i64<V: serde::de::Visitor<'de>>(self, v: V) -> std::result::Result<V::Value, Self::Error> {
+        v.visit_i64(self.0.parse().map_err(|e| QueryDeErr(format!("{e}")))?)
+    }
+    fn deserialize_u8<V: serde::de::Visitor<'de>>(self, v: V) -> std::result::Result<V::Value, Self::Error> {
+        v.visit_u8(self.0.parse().map_err(|e| QueryDeErr(format!("{e}")))?)
+    }
+    fn deserialize_u16<V: serde::de::Visitor<'de>>(self, v: V) -> std::result::Result<V::Value, Self::Error> {
+        v.visit_u16(self.0.parse().map_err(|e| QueryDeErr(format!("{e}")))?)
+    }
+    fn deserialize_u32<V: serde::de::Visitor<'de>>(self, v: V) -> std::result::Result<V::Value, Self::Error> {
+        v.visit_u32(self.0.parse().map_err(|e| QueryDeErr(format!("{e}")))?)
+    }
+    fn deserialize_u64<V: serde::de::Visitor<'de>>(self, v: V) -> std::result::Result<V::Value, Self::Error> {
+        v.visit_u64(self.0.parse().map_err(|e| QueryDeErr(format!("{e}")))?)
+    }
+    fn deserialize_i32<V: serde::de::Visitor<'de>>(self, v: V) -> std::result::Result<V::Value, Self::Error> {
+        v.visit_i32(self.0.parse().map_err(|e| QueryDeErr(format!("{e}")))?)
+    }
+    fn deserialize_option<V: serde::de::Visitor<'de>>(self, v: V) -> std::result::Result<V::Value, Self::Error> {
+        v.visit_some(self)
+    }
+    fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(self, _: &'static str, v: V) -> std::result::Result<V::Value, Self::Error> {
+        v.visit_newtype_struct(self)
+    }
+    fn deserialize_enum<V: serde::de::Visitor<'de>>(
+        self,
+        _: &'static str,
+        _: &'static [&'static str],
+        v: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        v.visit_enum(serde::de::value::StrDeserializer::new(self.0))
+    }
+    serde::forward_to_deserialize_any! {
+        i8 i16 i128 u128 f32 f64 char str string bytes byte_buf unit unit_struct
+        seq tuple tuple_struct map struct identifier ignored_any
+    }
+}
+
+struct QueryMap<'a>(std::slice::Iter<'a, (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)>, Option<&'a str>);
+impl<'de> serde::de::MapAccess<'de> for QueryMap<'de> {
+    type Error = QueryDeErr;
+    fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(&mut self, seed: K) -> std::result::Result<Option<K::Value>, Self::Error> {
+        match self.0.next() {
+            Some((k, v)) => {
+                self.1 = Some(v.as_ref());
+                seed.deserialize(serde::de::value::StrDeserializer::new(k.as_ref())).map(Some)
+            }
+            None => Ok(None),
+        }
+    }
+    fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(&mut self, seed: V) -> std::result::Result<V::Value, Self::Error> {
+        let v = self.1.take().unwrap_or("");
+        seed.deserialize(QueryVal(v))
+    }
+}
+
+struct QueryDeserializer<'a>(&'a [(std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)]);
+impl<'de> serde::Deserializer<'de> for QueryDeserializer<'de> {
+    type Error = QueryDeErr;
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, v: V) -> std::result::Result<V::Value, Self::Error> {
+        v.visit_map(QueryMap(self.0.iter(), None))
+    }
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes
+        byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct map
+        struct enum identifier ignored_any
+    }
+}
+
+impl<T, S> FromRequestParts<S> for Query<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> std::result::Result<Self, Self::Rejection> {
+        let query = parts.uri.query().unwrap_or_default();
+        let pairs: Vec<_> = form_urlencoded::parse(query.as_bytes()).collect();
+        T::deserialize(QueryDeserializer(&pairs))
+            .map(Self)
+            .map_err(|e| Error::bad(format!("Failed to deserialize query string: {e}")).into_response())
+    }
+}
+
 #[derive(Serialize)]
 struct ErrorBody {
     error: String,
@@ -118,6 +339,82 @@ impl IntoResponse for Error {
     fn into_response(self) -> Response {
         (self.0, Json(ErrorBody { error: self.1 })).into_response()
     }
+}
+
+struct StderrSubscriber(std::sync::atomic::AtomicU64);
+
+struct LineVisitor {
+    message: String,
+    fields: String,
+}
+
+impl tracing::field::Visit for LineVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+        use std::fmt::Write;
+        if field.name() == "message" {
+            let _ = write!(&mut self.message, "{value:?}");
+        } else {
+            if !self.fields.is_empty() {
+                self.fields.push(' ');
+            }
+            let _ = write!(&mut self.fields, "{}={value:?}", field.name());
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.message.push_str(value);
+        } else {
+            if !self.fields.is_empty() {
+                self.fields.push(' ');
+            }
+            self.fields.push_str(field.name());
+            self.fields.push('=');
+            self.fields.push_str(value);
+        }
+    }
+}
+
+impl tracing::Subscriber for StderrSubscriber {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::INFO
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(
+            self.0
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .max(1),
+        )
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        use std::io::Write;
+        if !self.enabled(event.metadata()) {
+            return;
+        }
+        let mut visitor = LineVisitor {
+            message: String::new(),
+            fields: String::new(),
+        };
+        event.record(&mut visitor);
+        let ts = utc::format_rfc3339_ms(utc::now_ms());
+        let level = event.metadata().level();
+        let mut stderr = io::stderr().lock();
+        if visitor.fields.is_empty() {
+            let _ = writeln!(stderr, "{ts} {level:>5} {}", visitor.message);
+        } else if visitor.message.is_empty() {
+            let _ = writeln!(stderr, "{ts} {level:>5} {}", visitor.fields);
+        } else {
+            let _ = writeln!(stderr, "{ts} {level:>5} {} {}", visitor.message, visitor.fields);
+        }
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
 }
 
 #[derive(Clone)]
@@ -686,11 +983,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
-        .with_target(false)
-        .with_writer(io::stderr)
-        .init();
+    let _ = tracing::subscriber::set_global_default(StderrSubscriber(
+        std::sync::atomic::AtomicU64::new(1),
+    ));
     match daemon::start(options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

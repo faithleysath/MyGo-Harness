@@ -38,7 +38,7 @@ use crate::{
     store::{SessionStatus, Store, pending_reason, session},
     tools::Script,
 };
-use chrono::{DateTime, Utc};
+use crate::utc;
 use live::{LiveState, ProgressFingerprint};
 pub(crate) use live::{CommandGuard, CommandPreview, McpGuard, RemoteCommandProgress, Stream};
 pub(crate) use output::{Blocks, TASK_BYTES};
@@ -487,7 +487,7 @@ pub struct Task {
     session_reset_gen: u64,
     label: String,
     created: Instant,
-    started_at: DateTime<Utc>,
+    started_at: i64,
     deadline: watch::Sender<Instant>,
     warning: usize,
     background: bool,
@@ -504,14 +504,16 @@ pub struct Task {
 impl Task {
     fn info(&self) -> Value {
         let deadline = *self.deadline.borrow();
-        let expiry = self.started_at + deadline.duration_since(self.created);
+        let expiry_ms = self
+            .started_at
+            .saturating_add(deadline.duration_since(self.created).as_millis() as i64);
         json!({
             "id": self.origin.id.task_id(),
             "label": self.label,
             "state": if self.reason.is_some() { "stopping" } else { "running" },
             "delivery": if self.background { "background" } else { "foreground" },
-            "started_at": self.started_at.to_rfc3339(),
-            "expires_at": expiry.to_rfc3339(),
+            "started_at": utc::format_rfc3339_ms(self.started_at),
+            "expires_at": utc::format_rfc3339_ms(expiry_ms),
             "remaining_seconds": deadline.saturating_duration_since(Instant::now()).as_secs_f64().ceil() as u64
         })
     }
@@ -940,10 +942,12 @@ pub(super) async fn renew_from_host(
                 return Err(Error::conflict("session superseded"));
             }
             let duration = Duration::from_secs(seconds.into());
-            let expires = task.started_at + (now + duration - task.created);
+            let expires_ms = task
+                .started_at
+                .saturating_add((now + duration - task.created).as_millis() as i64);
             let response = json!({
                 "id": id.task_id(), "status": "renewed",
-                "expires_at": expires.to_rfc3339(), "remaining_seconds": seconds
+                "expires_at": utc::format_rfc3339_ms(expires_ms), "remaining_seconds": seconds
             });
             s.transaction(|tx| ledger::invalidate(tx, sid, id))?;
             s.tasks.get_mut(&id).unwrap().lease(now, duration);
@@ -1041,7 +1045,7 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
             session_reset_gen,
             label: script.label,
             created: now,
-            started_at: Utc::now(),
+            started_at: utc::now_ms(),
             deadline,
             warning: 0,
             background: false,

@@ -4,7 +4,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-use chrono::{DateTime, Utc};
+use crate::utc;
 use serde_json::{Value, json};
 use tokio::{sync::Notify, time::Instant};
 
@@ -305,7 +305,7 @@ impl LiveSnapshot {
         info["running_commands"] = Value::Array(self.commands.iter().map(|(id, c)| {
             let mut command = json!({
                 "id": id, "node": c.node, "program": c.program, "cwd": c.cwd,
-                "started_at": c.started_at.to_rfc3339(), "elapsed_ms": c.started.elapsed().as_millis(),
+                "started_at": utc::format_rfc3339_ms(c.started_at), "elapsed_ms": c.started.elapsed().as_millis(),
                 "stdout_bytes": c.stdout.total(), "stdout_truncated": c.stdout.truncated(),
                 "stderr_bytes": c.stderr.total(), "stderr_truncated": c.stderr.truncated(),
             });
@@ -406,7 +406,7 @@ struct Command {
     program: String,
     cwd: Option<String>,
     started: Instant,
-    started_at: DateTime<Utc>,
+    started_at: i64,
     stdout: Arc<ByteRing<{ 64 * 1024 }>>,
     stderr: Arc<ByteRing<{ 64 * 1024 }>>,
 }
@@ -433,7 +433,7 @@ impl<'a> CommandGuard<'a> {
             program: program.to_owned(),
             cwd: cwd.map(str::to_owned),
             started: Instant::now(),
-            started_at: Utc::now(),
+            started_at: utc::now_ms(),
             stdout: Arc::default(),
             stderr: Arc::default(),
         };

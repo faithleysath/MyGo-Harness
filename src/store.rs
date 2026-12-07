@@ -415,7 +415,7 @@ impl Db {
                     .query_map([], |r| r.get::<_, SessionId>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?
             };
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = crate::utc::now_ms();
             for sid in running_sids {
                 db_tx.set_session_durable_status(sid, "paused", "daemon restarted", now)?;
             }
@@ -683,7 +683,7 @@ impl Enqueue {
         )?
         .execute(params![id, self.sid, payload, self.key, tx.node_id, seq])?;
         on_item_inserted(tx, self.sid, id, "user_message", &payload, None)?;
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = crate::utc::now_ms();
         let rev = next_catalog_rev(tx)?;
         tx.prepare_cached(
             "UPDATE sessions SET updated_at=max(updated_at,?2), sync_rev=?3 WHERE id=?1",
@@ -1009,7 +1009,7 @@ impl Store {
         let reason_bounded =
             crate::calls::truncate_utf8(reason, crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES);
         let reason = reason_bounded.as_str();
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = crate::utc::now_ms();
         self.tx().savepoint("store_status", |tx| {
             if matches!(state, "idle" | "paused") {
                 tx.set_session_durable_status(sid, state, reason, now)?;
@@ -1492,7 +1492,7 @@ pub fn insert_external_event(
     )?
     .execute(params![id, sid, payload, input.idempotency_key, tx.node_id, seq])?;
     on_item_inserted(tx, sid, id, "external_event", &payload, None)?;
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = crate::utc::now_ms();
     let rev = next_catalog_rev(tx)?;
     tx.prepare_cached(
         "UPDATE sessions SET updated_at=max(updated_at,?2), sync_rev=?3 WHERE id=?1",
@@ -1961,20 +1961,39 @@ fn stream_json_rows<T: Send + Sync + 'static>(
         return Ok(Body::from(first.bytes));
     }
     let items = Arc::new(items);
-    let stream = async_stream::stream! {
-        let mut chunk = first;
-        loop {
+    enum JsonStreamState {
+        Ready(JsonChunk),
+        Fetch(usize, Option<(u64, Vec<u8>)>),
+        Done,
+    }
+    let stream = futures_util::stream::unfold(
+        (JsonStreamState::Ready(first), db, items, chunk_fn),
+        move |(state, db, items, chunk_fn)| async move {
+            let mut chunk = match state {
+                JsonStreamState::Ready(chunk) => chunk,
+                JsonStreamState::Fetch(offset, overflow) => {
+                    let page = items.clone();
+                    match db.call(move |s| chunk_fn(&s.conn, &page, offset, overflow)).await {
+                        Ok(next) => next,
+                        Err(error) => {
+                            return Some((Err(error), (JsonStreamState::Done, db, items, chunk_fn)));
+                        }
+                    }
+                }
+                JsonStreamState::Done => return None,
+            };
             let done = chunk.next == total;
-            if done { chunk.bytes.push(b']'); }
-            yield Ok::<_, Error>(Bytes::from(chunk.bytes));
-            if done { break; }
-            let page = items.clone();
-            match db.call(move |s| chunk_fn(&s.conn, &page, chunk.next, chunk.overflow)).await {
-                Ok(next) => chunk = next,
-                Err(error) => { yield Err(error); break; }
+            if done {
+                chunk.bytes.push(b']');
             }
-        }
-    };
+            let next_state = if done {
+                JsonStreamState::Done
+            } else {
+                JsonStreamState::Fetch(chunk.next, chunk.overflow)
+            };
+            Some((Ok::<_, Error>(Bytes::from(chunk.bytes)), (next_state, db, items, chunk_fn)))
+        },
+    );
     Ok(Body::from_stream(stream))
 }
 
@@ -2240,7 +2259,7 @@ pub fn fork_session_from_node(
     }
 
     let new_sid = SessionId::new()?;
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = crate::utc::now_ms();
     let ts = tx.tick_hlc()?;
     let rev = next_catalog_rev(tx)?;
     let ext_json = serde_json::to_string(&src.extensions).unwrap_or_else(|_| "[]".into());

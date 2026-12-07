@@ -8,9 +8,9 @@ pub(crate) use wire::{
 };
 
 use axum::{
-    Json, Router,
+    Router,
     body::{Body, Bytes},
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
@@ -25,7 +25,7 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
-use crate::{
+use crate::{Query, Json, 
     App, Error, Result,
     id::{AttachmentId, ModelId, SessionId},
     store::{Db, DbTx},
@@ -272,7 +272,7 @@ fn insert_local_attachment(
         mime.as_ref(),
         hash,
         len,
-        chrono::Utc::now().timestamp_millis(),
+        crate::utc::now_ms(),
     ))?;
     Ok(id)
 }
@@ -317,7 +317,7 @@ pub async fn reap_orphan_attachments(db: Db, stopping: tokio_util::sync::Cancell
         if stopping.is_cancelled() {
             return;
         }
-        let cutoff_ms = chrono::Utc::now().timestamp_millis() - ATTACHMENT_GC_GRACE_MS;
+        let cutoff_ms = crate::utc::now_ms() - ATTACHMENT_GC_GRACE_MS;
         for _ in 0..ATTACHMENT_GC_MAX_BATCHES_PER_SWEEP {
             if stopping.is_cancelled() {
                 return;
@@ -487,38 +487,100 @@ impl AttachmentBlob {
     fn encoded_chunks(self, db: Db) -> impl Stream<Item = Result<Bytes>> {
         static CACHE: std::sync::LazyLock<Mutex<EncodedBlocks>> =
             std::sync::LazyLock::new(Mutex::default);
-        async_stream::try_stream! {
-            for offset in (0..self.len).step_by(MEDIA_READ) {
-                let blob = self.clone();
-                let key = (self.hash, self.len, offset);
-                let cacheable = offset + MEDIA_READ.min(self.len - offset) <= ENCODED_PREFIX;
-                let (bytes, encoded) = db.call(move |s| {
-                    let hit = cacheable.then(|| CACHE.lock().unwrap().get(&key)).flatten();
-                    if let Some(bytes) = hit {
-                        blob.validate(&s.conn)?;
-                        return Ok((bytes, true));
+        futures_util::stream::unfold(
+            (Some(self), db, 0usize, Bytes::new()),
+            |(mut blob_opt, db, mut offset, mut buf)| async move {
+                loop {
+                    if !buf.is_empty() {
+                        let out = buf.split_to((MEDIA_FRAME / 3 * 4).min(buf.len()));
+                        return Some((Ok(out), (blob_opt, db, offset, buf)));
                     }
-                    Ok((blob.read(&s.conn, offset, MEDIA_READ.min(blob.len - offset))?, false))
-                }).await?;
-                let mut bytes = if encoded { bytes } else {
-                    let text = BASE64_STANDARD.encode(bytes);
-                    if cacheable { CACHE.lock().unwrap().put(key, text) } else { Bytes::from(text) }
-                };
-                while !bytes.is_empty() { yield bytes.split_to((MEDIA_FRAME / 3 * 4).min(bytes.len())); }
-            }
-        }
+                    let blob = blob_opt.as_ref()?;
+                    if offset >= blob.len {
+                        return None;
+                    }
+                    let read_blob = blob.clone();
+                    let cur_offset = offset;
+                    let key = (blob.hash, blob.len, cur_offset);
+                    let cacheable = cur_offset + MEDIA_READ.min(blob.len - cur_offset) <= ENCODED_PREFIX;
+                    offset += MEDIA_READ;
+                    let res = db
+                        .call(move |s| {
+                            let hit = cacheable.then(|| CACHE.lock().unwrap().get(&key)).flatten();
+                            if let Some(bytes) = hit {
+                                read_blob.validate(&s.conn)?;
+                                return Ok((bytes, true));
+                            }
+                            Ok((
+                                read_blob.read(
+                                    &s.conn,
+                                    cur_offset,
+                                    MEDIA_READ.min(read_blob.len - cur_offset),
+                                )?,
+                                false,
+                            ))
+                        })
+                        .await;
+                    match res {
+                        Ok((bytes, encoded)) => {
+                            buf = if encoded {
+                                bytes
+                            } else {
+                                let text = BASE64_STANDARD.encode(bytes);
+                                if cacheable {
+                                    CACHE.lock().unwrap().put(key, text)
+                                } else {
+                                    Bytes::from(text)
+                                }
+                            };
+                        }
+                        Err(e) => {
+                            blob_opt = None;
+                            return Some((Err(e), (blob_opt, db, offset, buf)));
+                        }
+                    }
+                }
+            },
+        )
     }
 
     fn chunks(self, db: Db) -> impl Stream<Item = Result<Bytes>> {
         // Each fresh blob handle walks the overflow chain to its offset. Release
         // SQLite after each batch, before yielding its individual network frames.
-        async_stream::try_stream! {
-            for offset in (0..self.len).step_by(MEDIA_READ) {
-                let blob = self.clone();
-                let mut bytes = db.call(move |s| blob.read(&s.conn, offset, MEDIA_READ.min(blob.len - offset))).await?;
-                while !bytes.is_empty() { yield bytes.split_to(MEDIA_FRAME.min(bytes.len())); }
-            }
-        }
+        futures_util::stream::unfold(
+            (Some(self), db, 0usize, Bytes::new()),
+            |(mut blob_opt, db, mut offset, mut buf)| async move {
+                loop {
+                    if !buf.is_empty() {
+                        let out = buf.split_to(MEDIA_FRAME.min(buf.len()));
+                        return Some((Ok(out), (blob_opt, db, offset, buf)));
+                    }
+                    let blob = blob_opt.as_ref()?;
+                    if offset >= blob.len {
+                        return None;
+                    }
+                    let read_blob = blob.clone();
+                    let cur_offset = offset;
+                    offset += MEDIA_READ;
+                    match db
+                        .call(move |s| {
+                            read_blob.read(
+                                &s.conn,
+                                cur_offset,
+                                MEDIA_READ.min(read_blob.len - cur_offset),
+                            )
+                        })
+                        .await
+                    {
+                        Ok(bytes) => buf = bytes,
+                        Err(e) => {
+                            blob_opt = None;
+                            return Some((Err(e), (blob_opt, db, offset, buf)));
+                        }
+                    }
+                }
+            },
+        )
     }
 }
 
