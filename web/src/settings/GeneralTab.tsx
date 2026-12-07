@@ -1,4 +1,4 @@
-import type { TargetedSubmitEvent } from "preact";
+import type { ComponentChildren, TargetedSubmitEvent } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { apiFetch, errorMessage, formatBytesCompact, formatDuration, formatUptime, getRuntime } from "../api.ts";
 import {
@@ -105,31 +105,20 @@ function SoftwareUpdatesPanel({
     }
   };
 
-  const handleUpdate = async () => {
+  const runAction = async (clearConfirm: () => void, fn: () => Promise<void>) => {
     setActionBusy(true);
-    setConfirmUpdate(false);
+    clearConfirm();
     setError("");
     try {
-      await triggerSystemUpdate();
+      await fn();
     } catch (err) {
       setError(errorMessage(err));
     } finally {
       setActionBusy(false);
     }
   };
-
-  const handleRestart = async () => {
-    setActionBusy(true);
-    setConfirmRestart(false);
-    setError("");
-    try {
-      await triggerSystemRestart();
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setActionBusy(false);
-    }
-  };
+  const handleUpdate = () => runAction(() => setConfirmUpdate(false), triggerSystemUpdate);
+  const handleRestart = () => runAction(() => setConfirmRestart(false), triggerSystemRestart);
 
   const job = systemInfo?.update_status;
   const jobBusy =
@@ -375,6 +364,35 @@ function PoolBar({ label, used, limit, extra }: { label: string; used: number; l
   );
 }
 
+function Kv({ label, value }: { label: string; value: ComponentChildren }) {
+  return (
+    <div class="obs-kv">
+      <span class="muted">{label}</span>
+      <span>{value}</span>
+    </div>
+  );
+}
+
+function SettingRow({
+  title,
+  desc,
+  children,
+}: {
+  title: string;
+  desc: string;
+  children: ComponentChildren;
+}) {
+  return (
+    <div class="setting-row">
+      <div class="setting-row-info">
+        <strong>{title}</strong>
+        <div class="muted small">{desc}</div>
+      </div>
+      {children}
+    </div>
+  );
+}
+
 function RuntimePanel() {
   const { t } = useI18n();
   const [rt, setRt] = useState<RuntimeSnapshot | null>(null);
@@ -445,66 +463,48 @@ function RuntimePanel() {
               <div class="obs-section">
                 <div class="muted xs">{t("Process & Tokio")}</div>
                 <div class="obs-kv-grid mono xs">
-                  <div class="obs-kv"><span class="muted">PID</span><span>{rt.process.pid}</span></div>
+                  <Kv label="PID" value={rt.process.pid} />
                   {rt.process.footprint_bytes != null && (
-                    <div class="obs-kv">
-                      <span class="muted">Footprint</span>
-                      <span>{formatBytesCompact(rt.process.footprint_bytes)}</span>
-                    </div>
+                    <Kv label="Footprint" value={formatBytesCompact(rt.process.footprint_bytes)} />
                   )}
                   {rt.process.rss_bytes != null && (
-                    <div class="obs-kv">
-                      <span class="muted">RSS</span>
-                      <span>{formatBytesCompact(rt.process.rss_bytes)}</span>
-                    </div>
+                    <Kv label="RSS" value={formatBytesCompact(rt.process.rss_bytes)} />
                   )}
-                  <div class="obs-kv"><span class="muted">Tokio workers</span><span>{rt.tokio.workers}</span></div>
-                  <div class="obs-kv"><span class="muted">Alive tasks</span><span>{rt.tokio.alive_tasks}</span></div>
-                  <div class="obs-kv"><span class="muted">Global queue</span><span>{rt.tokio.global_queue_depth}</span></div>
-                  <div class="obs-kv"><span class="muted">JS threads</span><span>{rt.pools.js_threads}</span></div>
-                  <div class="obs-kv">
-                    <span class="muted">{t("HLC drift")}</span>
-                    <span>{rt.hlc.drift_ms >= 0 ? "+" : ""}{rt.hlc.drift_ms}ms</span>
-                  </div>
+                  <Kv label="Tokio workers" value={rt.tokio.workers} />
+                  <Kv label="Alive tasks" value={rt.tokio.alive_tasks} />
+                  <Kv label="Global queue" value={rt.tokio.global_queue_depth} />
+                  <Kv label="JS threads" value={rt.pools.js_threads} />
+                  <Kv
+                    label={t("HLC drift")}
+                    value={`${rt.hlc.drift_ms >= 0 ? "+" : ""}${rt.hlc.drift_ms}ms`}
+                  />
                 </div>
               </div>
 
               <div class="obs-section">
                 <div class="muted xs">{t("SQLite & Storage")}</div>
                 <div class="obs-kv-grid mono xs">
-                  <div class="obs-kv">
-                    <span class="muted">DB / WAL / SHM</span>
-                    <span>
-                      {formatBytesCompact(rt.storage.db_bytes)} / {formatBytesCompact(rt.storage.wal_bytes)} / {formatBytesCompact(rt.storage.shm_bytes)}
-                    </span>
-                  </div>
-                  <div class="obs-kv">
-                    <span class="muted">Schema / Mode</span>
-                    <span>v{rt.storage.user_version} · {rt.storage.journal_mode}</span>
-                  </div>
-                  <div class="obs-kv">
-                    <span class="muted">Pages / {t("freelist")}</span>
-                    <span>{rt.storage.page_count}×{rt.storage.page_size}B ({rt.storage.freelist_count})</span>
-                  </div>
-                  <div class="obs-kv">
-                    <span class="muted">Rows</span>
-                    <span>
-                      S:{rt.storage.rows.sessions} I:{rt.storage.rows.items} C:{rt.storage.rows.llm_calls} A:{rt.storage.rows.attachments}
-                    </span>
-                  </div>
-                  <div class="obs-kv">
-                    <span class="muted">Attachments</span>
-                    <span>
-                      {formatBytesCompact(rt.storage.attachment_bytes)}
-                      {rt.storage.missing_attachments > 0 ? ` (${rt.storage.missing_attachments} missing)` : ""}
-                    </span>
-                  </div>
-                  <div class="obs-kv">
-                    <span class="muted">{t("Writer batching")}</span>
-                    <span>
-                      {rt.storage.writer.write_batches_total} {t("batches")} · {t("avg")} {rt.storage.writer.avg_batch_size} · {rt.storage.writer.last_commit_ms}/{rt.storage.writer.max_commit_ms}ms · {t("queue")} {rt.storage.writer.queue_depth}
-                    </span>
-                  </div>
+                  <Kv
+                    label="DB / WAL / SHM"
+                    value={`${formatBytesCompact(rt.storage.db_bytes)} / ${formatBytesCompact(rt.storage.wal_bytes)} / ${formatBytesCompact(rt.storage.shm_bytes)}`}
+                  />
+                  <Kv label="Schema / Mode" value={`v${rt.storage.user_version} · ${rt.storage.journal_mode}`} />
+                  <Kv
+                    label={`Pages / ${t("freelist")}`}
+                    value={`${rt.storage.page_count}×${rt.storage.page_size}B (${rt.storage.freelist_count})`}
+                  />
+                  <Kv
+                    label="Rows"
+                    value={`S:${rt.storage.rows.sessions} I:${rt.storage.rows.items} C:${rt.storage.rows.llm_calls} A:${rt.storage.rows.attachments}`}
+                  />
+                  <Kv
+                    label="Attachments"
+                    value={`${formatBytesCompact(rt.storage.attachment_bytes)}${rt.storage.missing_attachments > 0 ? ` (${rt.storage.missing_attachments} missing)` : ""}`}
+                  />
+                  <Kv
+                    label={t("Writer batching")}
+                    value={`${rt.storage.writer.write_batches_total} ${t("batches")} · ${t("avg")} ${rt.storage.writer.avg_batch_size} · ${rt.storage.writer.last_commit_ms}/${rt.storage.writer.max_commit_ms}ms · ${t("queue")} ${rt.storage.writer.queue_depth}`}
+                  />
                 </div>
               </div>
 
@@ -647,21 +647,17 @@ const PERM_COPY: Record<string, { name: Msg; desc: Msg }> = {
   },
 };
 
+const PERM_PILLS: Record<string, [string, Msg]> = {
+  granted: ["pill pill-succeeded", "Granted"],
+  denied: ["pill pill-failed", "Not granted"],
+  partial: ["pill pill-paused", "Partial"],
+  not_determined: ["pill pill-paused", "Not asked"],
+  not_running: ["pill", "App not running"],
+};
+
 function permStatusPill(status: string, t: (s: Msg) => string): { cls: string; label: string } {
-  switch (status) {
-    case "granted":
-      return { cls: "pill pill-succeeded", label: t("Granted") };
-    case "denied":
-      return { cls: "pill pill-failed", label: t("Not granted") };
-    case "partial":
-      return { cls: "pill pill-paused", label: t("Partial") };
-    case "not_determined":
-      return { cls: "pill pill-paused", label: t("Not asked") };
-    case "not_running":
-      return { cls: "pill", label: t("App not running") };
-    default:
-      return { cls: "pill", label: t("Check in Settings") };
-  }
+  const [cls, key] = PERM_PILLS[status] || ["pill", "Check in Settings"];
+  return { cls, label: t(key) };
 }
 
 function MacPermissionsPanel({
@@ -1082,11 +1078,7 @@ export function GeneralTab({
       {systemInfo?.os === "macos" && (
         <MacPermissionsPanel systemInfo={systemInfo} onToast={onToast} />
       )}
-      <div class="setting-row">
-        <div class="setting-row-info">
-          <strong>{t("Language")}</strong>
-          <div class="muted small">{t("Interface display language")}</div>
-        </div>
+      <SettingRow title={t("Language")} desc={t("Interface display language")}>
         <div class="segmented">
           {(
             [
@@ -1106,12 +1098,8 @@ export function GeneralTab({
             </button>
           ))}
         </div>
-      </div>
-      <div class="setting-row">
-        <div class="setting-row-info">
-          <strong>{t("Appearance")}</strong>
-          <div class="muted small">{t("Theme preference across sessions")}</div>
-        </div>
+      </SettingRow>
+      <SettingRow title={t("Appearance")} desc={t("Theme preference across sessions")}>
         <div class="segmented">
           {(
             [
@@ -1131,12 +1119,11 @@ export function GeneralTab({
             </button>
           ))}
         </div>
-      </div>
-      <div class="setting-row">
-        <div class="setting-row-info">
-          <strong>{t("API Documentation")}</strong>
-          <div class="muted small">{t("Scalar interactive reference & OpenAPI schema (loopback only)")}</div>
-        </div>
+      </SettingRow>
+      <SettingRow
+        title={t("API Documentation")}
+        desc={t("Scalar interactive reference & OpenAPI schema (loopback only)")}
+      >
         <div class="row gap-1" style="flex-wrap:wrap">
           <a class="btn-ghost btn-sm row gap-1" href="/docs" target="_blank" rel="noopener noreferrer">
             <span>/docs</span>
@@ -1147,17 +1134,13 @@ export function GeneralTab({
             <Icon n="external" s={12} />
           </a>
         </div>
-      </div>
-      <div class="setting-row">
-        <div class="setting-row-info">
-          <strong>{t("Authentication")}</strong>
-          <div class="muted small">{t("Clear stored Bearer token from this browser")}</div>
-        </div>
+      </SettingRow>
+      <SettingRow title={t("Authentication")} desc={t("Clear stored Bearer token from this browser")}>
         <button type="button" class="btn-danger-muted btn-sm" onClick={onSignOut}>
           <Icon n="key" s={13} />
           <span>{t("Sign out")}</span>
         </button>
-      </div>
+      </SettingRow>
       <RuntimePanel />
     </div>
   );

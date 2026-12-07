@@ -1,4 +1,4 @@
-import type { TargetedSubmitEvent } from "preact";
+import type { ComponentChildren, TargetedSubmitEvent } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import {
   ApiError,
@@ -69,6 +69,15 @@ function formatMs(ms: number | null | undefined): string {
   return ms < 10 ? `${ms.toFixed(1)}ms` : `${Math.round(ms)}ms`;
 }
 
+const allPrims = (v: boolean): CapPrimitives => ({
+  fs: v,
+  http: v,
+  proc: v,
+  mcp: v,
+  mygo_api: v,
+  ext: v,
+});
+
 function defaultAclForPreset(preset: AclPreset): NodeAcl {
   if (preset === "admin" || preset === "member") {
     return {
@@ -83,67 +92,45 @@ function defaultAclForPreset(preset: AclPreset): NodeAcl {
       exec: { control: true, run: true },
       cap: {
         invoke_targets: { mode: "any" },
-        invoke_primitives: { fs: true, http: true, proc: true, mcp: true, mygo_api: true, ext: true },
+        invoke_primitives: allPrims(true),
         provide_callers: { mode: "any" },
-        provide_primitives: { fs: true, http: true, proc: true, mcp: true, mygo_api: true, ext: true },
+        provide_primitives: allPrims(true),
       },
       allow_relay: true,
     };
   }
-  if (preset === "observer") {
-    return {
-      data: {
-        catalog_read: true,
-        catalog_write: false,
-        secrets_read: false,
-        secrets_write: false,
-        sessions_read: true,
-        sessions_write: false,
-      },
-      exec: { control: false, run: false },
-      cap: {
-        invoke_targets: { mode: "none" },
-        invoke_primitives: { fs: false, http: false, proc: false, mcp: false, mygo_api: false, ext: false },
-        provide_callers: { mode: "none" },
-        provide_primitives: { fs: false, http: false, proc: false, mcp: false, mygo_api: false, ext: false },
-      },
-      allow_relay: false,
-    };
-  }
+  const isObserver = preset === "observer";
   return {
     data: {
-      catalog_read: false,
+      catalog_read: isObserver,
       catalog_write: false,
       secrets_read: false,
       secrets_write: false,
-      sessions_read: false,
+      sessions_read: isObserver,
       sessions_write: false,
     },
     exec: { control: false, run: false },
     cap: {
       invoke_targets: { mode: "none" },
-      invoke_primitives: { fs: false, http: false, proc: false, mcp: false, mygo_api: false, ext: false },
-      provide_callers: { mode: "any" },
-      provide_primitives: { fs: true, http: true, proc: true, mcp: true, mygo_api: false, ext: true },
+      invoke_primitives: allPrims(false),
+      provide_callers: { mode: isObserver ? "none" : "any" },
+      provide_primitives: isObserver
+        ? allPrims(false)
+        : { ...allPrims(true), mygo_api: false },
     },
     allow_relay: false,
   };
 }
 
-function presetLabelKey(preset: AclPreset): Msg {
-  switch (preset) {
-    case "admin":
-      return "Admin";
-    case "member":
-      return "Member";
-    case "worker":
-      return "Worker";
-    case "observer":
-      return "Observer";
-    default:
-      return "Custom";
-  }
-}
+const PRESET_LABELS: Record<AclPreset, Msg> = {
+  admin: "Admin",
+  member: "Member",
+  worker: "Worker",
+  observer: "Observer",
+  custom: "Custom",
+};
+
+const presetLabelKey = (preset: AclPreset): Msg => PRESET_LABELS[preset] || "Custom";
 
 function presetPillCls(preset: AclPreset, isAdmin?: boolean): string {
   if (isAdmin || preset === "admin") return "pill-succeeded";
@@ -160,19 +147,94 @@ const PRIM_META: Array<{ key: keyof CapPrimitives; label: Msg }> = [
   { key: "mygo_api", label: "API" },
 ];
 
-function parseExpirySecs(choice: string): number | null {
-  switch (choice) {
-    case "1h":
-      return 3600;
-    case "24h":
-      return 86400;
-    case "7d":
-      return 7 * 86400;
-    case "30d":
-      return 30 * 86400;
-    default:
-      return null;
-  }
+const EXPIRY_SECS: Record<string, number> = {
+  "1h": 3600,
+  "24h": 86400,
+  "7d": 7 * 86400,
+  "30d": 30 * 86400,
+};
+
+const parseExpirySecs = (choice: string): number | null => EXPIRY_SECS[choice] ?? null;
+
+function CapChip({
+  checked,
+  label,
+  onChange,
+}: {
+  checked: boolean;
+  label: string;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <label class={`cap-chip${checked ? " on" : ""}`}>
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={(e) => onChange(e.currentTarget.checked)}
+      />
+      <span>{label}</span>
+    </label>
+  );
+}
+
+function Kv({ label, children }: { label: string; children: ComponentChildren }) {
+  return (
+    <div class="obs-kv">
+      <span class="muted">{label}</span>
+      {children}
+    </div>
+  );
+}
+
+function RemotePasswordHint() {
+  const { t } = useI18n();
+  if (!PROXIED_NODE_ID) return null;
+  return (
+    <div class="remote-hint xs">
+      {t("In remote view, this password is encrypted and forwarded through the host node.")}
+    </div>
+  );
+}
+
+function ExpiryOptions({ includeKeep = false }: { includeKeep?: boolean }) {
+  const { t } = useI18n();
+  return (
+    <>
+      {includeKeep && <option value="keep">{t("Keep current")}</option>}
+      <option value="never">{t("Forever")}</option>
+      <option value="1h">{t("1 hour")}</option>
+      <option value="24h">{t("24 hours")}</option>
+      <option value="7d">{t("7 days")}</option>
+      <option value="30d">{t("30 days")}</option>
+    </>
+  );
+}
+
+function SegBar<T extends string>({
+  value,
+  options,
+  onChange,
+}: {
+  value: T;
+  options: Array<{ value: T; label: string; show?: boolean }>;
+  onChange: (v: T) => void;
+}) {
+  return (
+    <div class="seg-bar">
+      {options
+        .filter((o) => o.show !== false)
+        .map((o) => (
+          <button
+            key={o.value}
+            type="button"
+            class={`seg-btn${value === o.value ? " active" : ""}`}
+            onClick={() => onChange(o.value)}
+          >
+            {o.label}
+          </button>
+        ))}
+    </div>
+  );
 }
 
 function AclPermissionGroups({
@@ -203,7 +265,6 @@ function AclPermissionGroups({
 
   return (
     <div class="acl-groups">
-      {/* Group 1: Others -> This device */}
       <div class="acl-group">
         <span class="xs muted">
           <LabelWithTip
@@ -212,37 +273,29 @@ function AclPermissionGroups({
           />
         </span>
         <div class="cap-chips">
-          {PRIM_META.map(({ key, label }) => {
-            const checked = acl.cap.provide_primitives[key];
-            return (
-              <label key={key} class={`cap-chip${checked ? " on" : ""}`}>
-                <input
-                  type="checkbox"
-                  checked={checked}
-                  onChange={(e) => {
-                    const nextPrims = {
-                      ...acl.cap.provide_primitives,
-                      [key]: e.currentTarget.checked,
-                    };
-                    const anyOn = Object.values(nextPrims).some(Boolean);
-                    onChange({
-                      ...acl,
-                      cap: {
-                        ...acl.cap,
-                        provide_callers: anyOn
-                          ? acl.cap.provide_callers.mode === "none"
-                            ? { mode: "any" }
-                            : acl.cap.provide_callers
-                          : { mode: "none" },
-                        provide_primitives: nextPrims,
-                      },
-                    });
-                  }}
-                />
-                <span>{t(label)}</span>
-              </label>
-            );
-          })}
+          {PRIM_META.map(({ key, label }) => (
+            <CapChip
+              key={key}
+              checked={acl.cap.provide_primitives[key]}
+              label={t(label)}
+              onChange={(checked) => {
+                const nextPrims = { ...acl.cap.provide_primitives, [key]: checked };
+                const anyOn = Object.values(nextPrims).some(Boolean);
+                onChange({
+                  ...acl,
+                  cap: {
+                    ...acl.cap,
+                    provide_callers: anyOn
+                      ? acl.cap.provide_callers.mode === "none"
+                        ? { mode: "any" }
+                        : acl.cap.provide_callers
+                      : { mode: "none" },
+                    provide_primitives: nextPrims,
+                  },
+                });
+              }}
+            />
+          ))}
         </div>
         {warnExposeApi && (
           <div class="acl-warn">
@@ -251,7 +304,6 @@ function AclPermissionGroups({
         )}
       </div>
 
-      {/* Group 2: Cluster data <-> This device */}
       {showAll && (
         <div class="acl-group">
           <span class="xs muted">
@@ -270,29 +322,18 @@ function AclPermissionGroups({
                 ["sessions_read", "Read chats"],
                 ["sessions_write", "Write chats"],
               ] as const
-            ).map(([field, label]) => {
-              const on = acl.data[field];
-              return (
-                <label key={field} class={`cap-chip${on ? " on" : ""}`}>
-                  <input
-                    type="checkbox"
-                    checked={on}
-                    onChange={(e) =>
-                      onChange({
-                        ...acl,
-                        data: { ...acl.data, [field]: e.currentTarget.checked },
-                      })
-                    }
-                  />
-                  <span>{t(label)}</span>
-                </label>
-              );
-            })}
+            ).map(([field, label]) => (
+              <CapChip
+                key={field}
+                checked={acl.data[field]}
+                label={t(label)}
+                onChange={(checked) => onChange({ ...acl, data: { ...acl.data, [field]: checked } })}
+              />
+            ))}
           </div>
         </div>
       )}
 
-      {/* Group 3: This device -> Cluster */}
       {showAll && (
         <div class="acl-group">
           <span class="xs muted">
@@ -302,91 +343,59 @@ function AclPermissionGroups({
             />
           </span>
           <div class="cap-chips">
-            <label class={`cap-chip${acl.exec.control ? " on" : ""}`}>
-              <input
-                type="checkbox"
-                checked={acl.exec.control}
-                onChange={(e) =>
-                  onChange({
-                    ...acl,
-                    exec: { ...acl.exec, control: e.currentTarget.checked },
-                  })
-                }
-              />
-              <span>{t("Control chats")}</span>
-            </label>
-            <label class={`cap-chip${acl.exec.run ? " on" : ""}`}>
-              <input
-                type="checkbox"
-                checked={acl.exec.run}
-                onChange={(e) =>
-                  onChange({
-                    ...acl,
-                    exec: { ...acl.exec, run: e.currentTarget.checked },
-                  })
-                }
-              />
-              <span>{t("Run chats")}</span>
-            </label>
-            <label class={`cap-chip${invokeEnabled ? " on" : ""}`}>
-              <input
-                type="checkbox"
-                checked={invokeEnabled}
-                onChange={(e) =>
-                  onChange({
-                    ...acl,
-                    cap: {
-                      ...acl.cap,
-                      invoke_targets: e.currentTarget.checked ? { mode: "any" } : { mode: "none" },
-                      invoke_primitives: e.currentTarget.checked
-                        ? { fs: true, http: true, proc: true, mcp: true, mygo_api: false, ext: true }
-                        : { fs: false, http: false, proc: false, mcp: false, mygo_api: false, ext: false },
-                    },
-                  })
-                }
-              />
-              <span>{t("Call other devices")}</span>
-            </label>
-            <label class={`cap-chip${acl.allow_relay ? " on" : ""}`}>
-              <input
-                type="checkbox"
-                checked={acl.allow_relay}
-                onChange={(e) =>
-                  onChange({ ...acl, allow_relay: e.currentTarget.checked })
-                }
-              />
-              <span>{t("Help relay")}</span>
-            </label>
+            <CapChip
+              checked={acl.exec.control}
+              label={t("Control chats")}
+              onChange={(checked) => onChange({ ...acl, exec: { ...acl.exec, control: checked } })}
+            />
+            <CapChip
+              checked={acl.exec.run}
+              label={t("Run chats")}
+              onChange={(checked) => onChange({ ...acl, exec: { ...acl.exec, run: checked } })}
+            />
+            <CapChip
+              checked={invokeEnabled}
+              label={t("Call other devices")}
+              onChange={(checked) =>
+                onChange({
+                  ...acl,
+                  cap: {
+                    ...acl.cap,
+                    invoke_targets: checked ? { mode: "any" } : { mode: "none" },
+                    invoke_primitives: checked
+                      ? { ...allPrims(true), mygo_api: false }
+                      : allPrims(false),
+                  },
+                })
+              }
+            />
+            <CapChip
+              checked={acl.allow_relay}
+              label={t("Help relay")}
+              onChange={(checked) => onChange({ ...acl, allow_relay: checked })}
+            />
           </div>
 
           {invokeEnabled && (
             <div class="acl-sub-chips">
               <span class="xs muted">{t("Tools it may call on other devices")}</span>
               <div class="cap-chips">
-                {PRIM_META.map(({ key, label }) => {
-                  const checked = acl.cap.invoke_primitives[key];
-                  return (
-                    <label key={`inv-${key}`} class={`cap-chip${checked ? " on" : ""}`}>
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={(e) =>
-                          onChange({
-                            ...acl,
-                            cap: {
-                              ...acl.cap,
-                              invoke_primitives: {
-                                ...acl.cap.invoke_primitives,
-                                [key]: e.currentTarget.checked,
-                              },
-                            },
-                          })
-                        }
-                      />
-                      <span>{t(label)}</span>
-                    </label>
-                  );
-                })}
+                {PRIM_META.map(({ key, label }) => (
+                  <CapChip
+                    key={`inv-${key}`}
+                    checked={acl.cap.invoke_primitives[key]}
+                    label={t(label)}
+                    onChange={(checked) =>
+                      onChange({
+                        ...acl,
+                        cap: {
+                          ...acl.cap,
+                          invoke_primitives: { ...acl.cap.invoke_primitives, [key]: checked },
+                        },
+                      })
+                    }
+                  />
+                ))}
               </div>
             </div>
           )}
@@ -424,20 +433,17 @@ export function ClusterTab({
   const [selfName, setSelfName] = useState("");
   const [selfDesc, setSelfDesc] = useState("");
   const [selfDomain, setSelfDomain] = useState("");
-  const [busySave, setBusySave] = useState(false);
 
   // Standalone mode tabs: Create vs Join
   const [standaloneTab, setStandaloneTab] = useState<"create" | "join">("create");
   const [initPassphrase, setInitPassphrase] = useState("");
   const [initLabel, setInitLabel] = useState("");
-  const [busyInit, setBusyInit] = useState(false);
   const [createdMnemonic, setCreatedMnemonic] = useState("");
 
   // Join / switch cluster
   const [showSwitchBox, setShowSwitchBox] = useState(false);
   const [joinToken, setJoinToken] = useState("");
   const [pendingForceToken, setPendingForceToken] = useState("");
-  const [busyJoin, setBusyJoin] = useState(false);
 
   // Add device drawer (collapsed by default!)
   const [showAddDevice, setShowAddDevice] = useState(false);
@@ -449,7 +455,6 @@ export function ClusterTab({
   const [ticketTtlSecs, setTicketTtlSecs] = useState(600);
   const [grantTargetIdentity, setGrantTargetIdentity] = useState("");
   const [enrollPassphrase, setEnrollPassphrase] = useState("");
-  const [busyEnroll, setBusyEnroll] = useState(false);
   const [issuedToken, setIssuedToken] = useState("");
   const [issuedKind, setIssuedKind] = useState<"ticket" | "grant" | null>(null);
   const [issuedTtlMin, setIssuedTtlMin] = useState(10);
@@ -460,46 +465,38 @@ export function ClusterTab({
   const [editAcl, setEditAcl] = useState<NodeAcl>(() => defaultAclForPreset("worker"));
   const [editExpiry, setEditExpiry] = useState("keep");
   const [editPassphrase, setEditPassphrase] = useState("");
-  const [busyAcl, setBusyAcl] = useState(false);
 
   const [revokingPeerId, setRevokingPeerId] = useState<string | null>(null);
   const [revokeReason, setRevokeReason] = useState("");
   const [revokePassphrase, setRevokePassphrase] = useState("");
-  const [busyRevoke, setBusyRevoke] = useState(false);
 
   // Advanced Admin & Recovery Key (1 action tab visible at a time)
   const [govAction, setGovAction] = useState<"prepare" | "approve" | "disable" | "override">("approve");
   const [prepPassphrase, setPrepPassphrase] = useState("");
   const [prepLabel, setPrepLabel] = useState("");
-  const [busyPrep, setBusyPrep] = useState(false);
   const [preparedRequest, setPreparedRequest] = useState("");
 
   const [grantAdminReq, setGrantAdminReq] = useState("");
   const [grantAdminMnemonic, setGrantAdminMnemonic] = useState("");
-  const [busyGrantAdmin, setBusyGrantAdmin] = useState(false);
 
   const [revokeAdminId, setRevokeAdminId] = useState("");
   const [revokeAdminScope, setRevokeAdminScope] = useState<"future" | "all">("future");
   const [revokeAdminReason, setRevokeAdminReason] = useState("");
   const [revokeAdminAlsoNode, setRevokeAdminAlsoNode] = useState(true);
   const [revokeAdminMnemonic, setRevokeAdminMnemonic] = useState("");
-  const [busyRevokeAdmin, setBusyRevokeAdmin] = useState(false);
 
   const [overrideNodeId, setOverrideNodeId] = useState("");
   const [overrideAction, setOverrideAction] = useState<"revoke" | "set_acl">("revoke");
   const [overridePreset, setOverridePreset] = useState<AclPreset>("worker");
   const [overrideReason, setOverrideReason] = useState("");
   const [overrideMnemonic, setOverrideMnemonic] = useState("");
-  const [busyOverride, setBusyOverride] = useState(false);
 
-  const [busySync, setBusySync] = useState(false);
-  const [busyLeave, setBusyLeave] = useState(false);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
   const [confirmLeave, setConfirmLeave] = useState(false);
   const [notice, setNotice] = useState("");
   const [err, setErr] = useState("");
 
-  const load = async () => {
-    const st = await apiFetch<ClusterStatus>("/cluster");
+  const applyStatus = (st: ClusterStatus) => {
     setStatus(st);
     setSelfName(st.self.name);
     setSelfDesc(st.self.description);
@@ -509,9 +506,33 @@ export function ClusterTab({
     }
   };
 
+  const load = async () => applyStatus(await apiFetch<ClusterStatus>("/cluster"));
+
   useEffect(() => {
     load().catch((e) => setErr(errorMessage(e)));
   }, []);
+
+  const runBusy = async (
+    key: string,
+    fn: () => Promise<void>,
+    opts?: { reload?: boolean; notifyCluster?: boolean; toast?: Msg; onError?: (ex: unknown) => void }
+  ) => {
+    if (busyKey === key) return;
+    setErr("");
+    setNotice("");
+    setBusyKey(key);
+    try {
+      await fn();
+      if (opts?.reload !== false) await load();
+      if (opts?.notifyCluster !== false) onClusterChanged();
+      if (opts?.toast) onToast?.(t(opts.toast), "ok");
+    } catch (ex) {
+      opts?.onError?.(ex);
+      setErr(errorMessage(ex));
+    } finally {
+      setBusyKey(null);
+    }
+  };
 
   const selfDirty = Boolean(
     status &&
@@ -533,88 +554,55 @@ export function ClusterTab({
 
   const saveSelf = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!selfDirty || busySave) return;
-    setErr("");
-    setNotice("");
-    setBusySave(true);
-    try {
-      await apiFetch("/cluster/self", {
-        method: "PATCH",
-        body: { name: selfName, description: selfDesc, domain: selfDomain.trim() },
-      });
-      await load();
-      setEditingSelf(false);
-      onClusterChanged();
-      onToast?.(t("Node info saved"), "ok");
-    } catch (ex) {
-      setErr(errorMessage(ex));
-    } finally {
-      setBusySave(false);
-    }
+    if (!selfDirty) return;
+    await runBusy(
+      "save",
+      async () => {
+        await apiFetch("/cluster/self", {
+          method: "PATCH",
+          body: { name: selfName, description: selfDesc, domain: selfDomain.trim() },
+        });
+        setEditingSelf(false);
+      },
+      { toast: "Node info saved" }
+    );
   };
 
-  const triggerSync = async () => {
-    setErr("");
-    setNotice("");
-    setBusySync(true);
-    try {
+  const triggerSync = () =>
+    runBusy("sync", async () => {
       const res = await apiFetch<ClusterSyncSummary>("/cluster/sync", { method: "POST", body: {} });
       onToast?.(
         `${t("Synced:")} ${res.peers_queried} ${t("peers queried")}, ${res.catalog_rows_updated} ${t("catalog updated")}, ${res.sessions_updated} ${t("sessions updated")}`,
         "ok"
       );
-      await load();
-      onClusterChanged();
-    } catch (ex) {
-      setErr(errorMessage(ex));
-    } finally {
-      setBusySync(false);
-    }
-  };
+    });
 
   const handleInitCluster = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!initPassphrase || busyInit) return;
-    setErr("");
-    setNotice("");
-    setBusyInit(true);
-    try {
+    if (!initPassphrase) return;
+    await runBusy("init", async () => {
       const res = await apiFetch<{ cluster_id: string; admin_key_id: string; mnemonic: string }>("/cluster/init", {
         method: "POST",
-        body: {
-          admin_passphrase: initPassphrase,
-          label: initLabel.trim() || null,
-        },
+        body: { admin_passphrase: initPassphrase, label: initLabel.trim() || null },
       });
       setInitPassphrase("");
       setInitLabel("");
       setCreatedMnemonic(res.mnemonic);
-      await load();
-      onClusterChanged();
-    } catch (ex) {
-      setErr(errorMessage(ex));
-    } finally {
-      setBusyInit(false);
-    }
+    });
   };
 
   const onSelectEnrollPreset = (p: AclPreset) => {
     setEnrollPreset(p);
     if (p !== "custom") {
-      if (p === "worker" || p === "member" || p === "observer") {
-        setLastEnrollBase(p);
-      }
+      if (p === "worker" || p === "member" || p === "observer") setLastEnrollBase(p);
       setEnrollAcl(defaultAclForPreset(p));
     }
   };
 
   const handleEnrollSubmit = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!enrollPassphrase || busyEnroll) return;
-    setErr("");
-    setNotice("");
-    setBusyEnroll(true);
-    try {
+    if (!enrollPassphrase) return;
+    await runBusy("enroll", async () => {
       const expSecs = parseExpirySecs(enrollExpiry);
       if (enrollKind === "ticket") {
         const res = await apiFetch<{ ticket: string }>("/cluster/tickets", {
@@ -646,70 +634,58 @@ export function ClusterTab({
         setGrantTargetIdentity("");
       }
       setEnrollPassphrase("");
-      await load();
-      onClusterChanged();
-    } catch (ex) {
-      setErr(errorMessage(ex));
-    } finally {
-      setBusyEnroll(false);
-    }
+    });
   };
 
-  const joinWithToken = async (tok: string, force: boolean) => {
-    setErr("");
-    setNotice("");
-    setBusyJoin(true);
-    try {
-      const res = await apiFetch<{
-        joined: boolean;
-        cluster_id: string;
-        preset: AclPreset;
-        peer: { name: string; node_id: string };
-        renamed?: {
-          node: { from: string; to: string } | null;
-          providers: Array<{ id: string; from: string; to: string }>;
-          mcp_servers: Array<{ id: string; from: string; to: string }>;
-        };
-      }>("/cluster/join", {
-        method: "POST",
-        body: force ? { token: tok, force: true } : { token: tok },
-      });
-      setJoinToken("");
-      setPendingForceToken("");
-      setShowSwitchBox(false);
-      const renamedParts: string[] = [];
-      if (res.renamed?.node) {
-        renamedParts.push(`${t("Node")} ${res.renamed.node.from} → ${res.renamed.node.to}`);
+  const joinWithToken = (tok: string, force: boolean) =>
+    runBusy(
+      "join",
+      async () => {
+        const res = await apiFetch<{
+          joined: boolean;
+          cluster_id: string;
+          preset: AclPreset;
+          peer: { name: string; node_id: string };
+          renamed?: {
+            node: { from: string; to: string } | null;
+            providers: Array<{ id: string; from: string; to: string }>;
+            mcp_servers: Array<{ id: string; from: string; to: string }>;
+          };
+        }>("/cluster/join", {
+          method: "POST",
+          body: force ? { token: tok, force: true } : { token: tok },
+        });
+        setJoinToken("");
+        setPendingForceToken("");
+        setShowSwitchBox(false);
+        const renamedParts: string[] = [];
+        if (res.renamed?.node) {
+          renamedParts.push(`${t("Node")} ${res.renamed.node.from} → ${res.renamed.node.to}`);
+        }
+        for (const p of res.renamed?.providers ?? []) {
+          renamedParts.push(`${t("Provider")} ${p.from} → ${p.to}`);
+        }
+        for (const m of res.renamed?.mcp_servers ?? []) {
+          renamedParts.push(`${t("MCP")} ${m.from} → ${m.to}`);
+        }
+        const baseNotice = `${t("Joined cluster via")} ${res.peer.name || res.peer.node_id} (${t(presetLabelKey(res.preset))})`;
+        setNotice(
+          renamedParts.length > 0
+            ? `${baseNotice} · ${t("Auto-renamed due to name conflicts:")} ${renamedParts.join(", ")}`
+            : baseNotice
+        );
+      },
+      {
+        onError: (ex) => {
+          if (ex instanceof ApiError && ex.status === 409 && !force) setPendingForceToken(tok);
+        },
       }
-      for (const p of res.renamed?.providers ?? []) {
-        renamedParts.push(`${t("Provider")} ${p.from} → ${p.to}`);
-      }
-      for (const m of res.renamed?.mcp_servers ?? []) {
-        renamedParts.push(`${t("MCP")} ${m.from} → ${m.to}`);
-      }
-      const baseNotice = `${t("Joined cluster via")} ${res.peer.name || res.peer.node_id} (${t(presetLabelKey(res.preset))})`;
-      setNotice(
-        renamedParts.length > 0
-          ? `${baseNotice} · ${t("Auto-renamed due to name conflicts:")} ${renamedParts.join(", ")}`
-          : baseNotice
-      );
-      await load();
-      onClusterChanged();
-    } catch (ex) {
-      if (ex instanceof ApiError && ex.status === 409 && !force) {
-        setPendingForceToken(tok);
-      }
-      setErr(errorMessage(ex));
-    } finally {
-      setBusyJoin(false);
-    }
-  };
+    );
 
   const submitJoin = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     const tok = joinToken.trim();
-    if (!tok) return;
-    await joinWithToken(tok, false);
+    if (tok) await joinWithToken(tok, false);
   };
 
   const startEditPeer = (p: ClusterPeerView) => {
@@ -723,198 +699,158 @@ export function ClusterTab({
 
   const submitEditAcl = async (e: TargetedSubmitEvent<HTMLFormElement>, p: ClusterPeerView) => {
     e.preventDefault();
-    if (!editPassphrase || busyAcl) return;
-    setErr("");
-    setNotice("");
-    setBusyAcl(true);
-    try {
-      const body: Record<string, unknown> = {
-        admin_passphrase: editPassphrase,
-        preset: editPreset,
-        acl: editAcl,
-      };
-      if (editExpiry === "keep") {
-        body.expires_at = p.expires_at;
-      } else if (editExpiry === "never") {
-        body.expires_at = null;
-      } else {
-        body.expires_in_secs = parseExpirySecs(editExpiry);
-      }
-      await apiFetch(`/cluster/nodes/${encodeURIComponent(p.node_id)}/acl`, {
-        method: "PATCH",
-        body,
-      });
-      setEditingPeerId(null);
-      setEditPassphrase("");
-      await load();
-      onClusterChanged();
-      onToast?.(t("Permissions updated"), "ok");
-    } catch (ex) {
-      setErr(errorMessage(ex));
-    } finally {
-      setBusyAcl(false);
-    }
+    if (!editPassphrase) return;
+    await runBusy(
+      "acl",
+      async () => {
+        const body: Record<string, unknown> = {
+          admin_passphrase: editPassphrase,
+          preset: editPreset,
+          acl: editAcl,
+        };
+        if (editExpiry === "keep") body.expires_at = p.expires_at;
+        else if (editExpiry === "never") body.expires_at = null;
+        else body.expires_in_secs = parseExpirySecs(editExpiry);
+        await apiFetch(`/cluster/nodes/${encodeURIComponent(p.node_id)}/acl`, {
+          method: "PATCH",
+          body,
+        });
+        setEditingPeerId(null);
+        setEditPassphrase("");
+      },
+      { toast: "Permissions updated" }
+    );
   };
 
   const submitRevokePeer = async (e: TargetedSubmitEvent<HTMLFormElement>, nodeId: string) => {
     e.preventDefault();
-    if (!revokePassphrase || busyRevoke) return;
-    setErr("");
-    setNotice("");
-    setBusyRevoke(true);
-    try {
-      await apiFetch(`/cluster/nodes/${encodeURIComponent(nodeId)}`, {
-        method: "DELETE",
-        body: { admin_passphrase: revokePassphrase, reason: revokeReason.trim() },
-      });
-      setRevokingPeerId(null);
-      setRevokePassphrase("");
-      setRevokeReason("");
-      await load();
-      onClusterChanged();
-      onToast?.(t("Device removed"), "ok");
-    } catch (ex) {
-      setErr(errorMessage(ex));
-    } finally {
-      setBusyRevoke(false);
-    }
+    if (!revokePassphrase) return;
+    await runBusy(
+      "revoke",
+      async () => {
+        await apiFetch(`/cluster/nodes/${encodeURIComponent(nodeId)}`, {
+          method: "DELETE",
+          body: { admin_passphrase: revokePassphrase, reason: revokeReason.trim() },
+        });
+        setRevokingPeerId(null);
+        setRevokePassphrase("");
+        setRevokeReason("");
+      },
+      { toast: "Device removed" }
+    );
   };
 
-  const leaveCluster = async () => {
-    setErr("");
-    setNotice("");
-    setBusyLeave(true);
-    try {
-      const st = await apiFetch<ClusterStatus>("/cluster/leave", { method: "POST" });
-      setStatus(st);
-      setSelfName(st.self.name);
-      setSelfDesc(st.self.description);
-      setSelfDomain(st.self.domain || "");
-      setIssuedToken("");
-      setIssuedKind(null);
-      setShowAddDevice(false);
-      setShowSwitchBox(false);
-      setPendingForceToken("");
-      setPreparedRequest("");
-      setConfirmLeave(false);
-      setNotice(t("Left cluster and returned to standalone mode."));
-      onClusterChanged();
-    } catch (ex) {
-      setErr(errorMessage(ex));
-    } finally {
-      setBusyLeave(false);
-    }
-  };
+  const leaveCluster = () =>
+    runBusy(
+      "leave",
+      async () => {
+        applyStatus(await apiFetch<ClusterStatus>("/cluster/leave", { method: "POST" }));
+        setIssuedToken("");
+        setIssuedKind(null);
+        setShowAddDevice(false);
+        setShowSwitchBox(false);
+        setPendingForceToken("");
+        setPreparedRequest("");
+        setConfirmLeave(false);
+        setNotice(t("Left cluster and returned to standalone mode."));
+      },
+      { reload: false }
+    );
 
   const handlePrepareAdmin = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!prepPassphrase || busyPrep) return;
-    setErr("");
-    setNotice("");
-    setBusyPrep(true);
-    try {
-      const res = await apiFetch<{ admin_request: string }>("/cluster/admin/prepare", {
-        method: "POST",
-        body: {
-          admin_passphrase: prepPassphrase,
-          label: prepLabel.trim() || null,
-        },
-      });
-      setPrepPassphrase("");
-      setPrepLabel("");
-      setPreparedRequest(res.admin_request);
-      await load();
-    } catch (ex) {
-      setErr(errorMessage(ex));
-    } finally {
-      setBusyPrep(false);
-    }
+    if (!prepPassphrase) return;
+    await runBusy(
+      "prep",
+      async () => {
+        const res = await apiFetch<{ admin_request: string }>("/cluster/admin/prepare", {
+          method: "POST",
+          body: { admin_passphrase: prepPassphrase, label: prepLabel.trim() || null },
+        });
+        setPrepPassphrase("");
+        setPrepLabel("");
+        setPreparedRequest(res.admin_request);
+      },
+      { notifyCluster: false }
+    );
   };
 
   const handleRootGrantAdmin = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!grantAdminReq.trim() || !grantAdminMnemonic.trim() || busyGrantAdmin) return;
-    setErr("");
-    setNotice("");
-    setBusyGrantAdmin(true);
-    try {
-      await apiFetch("/cluster/root/grant-admin", {
-        method: "POST",
-        body: {
-          mnemonic: grantAdminMnemonic.trim(),
-          admin_request: grantAdminReq.trim(),
-        },
-      });
-      setGrantAdminReq("");
-      setGrantAdminMnemonic("");
-      await load();
-      onClusterChanged();
-      onToast?.(t("Admin approved"), "ok");
-    } catch (ex) {
-      setErr(errorMessage(ex));
-    } finally {
-      setBusyGrantAdmin(false);
-    }
+    if (!grantAdminReq.trim() || !grantAdminMnemonic.trim()) return;
+    await runBusy(
+      "grantAdmin",
+      async () => {
+        await apiFetch("/cluster/root/grant-admin", {
+          method: "POST",
+          body: { mnemonic: grantAdminMnemonic.trim(), admin_request: grantAdminReq.trim() },
+        });
+        setGrantAdminReq("");
+        setGrantAdminMnemonic("");
+      },
+      { toast: "Admin approved" }
+    );
   };
 
   const handleRootRevokeAdmin = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!revokeAdminId || !revokeAdminMnemonic.trim() || busyRevokeAdmin) return;
-    setErr("");
-    setNotice("");
-    setBusyRevokeAdmin(true);
-    try {
-      await apiFetch("/cluster/root/revoke-admin", {
-        method: "POST",
-        body: {
-          mnemonic: revokeAdminMnemonic.trim(),
-          admin_key_id: revokeAdminId,
-          valid_through_seq: revokeAdminScope === "all" ? 0 : null,
-          reason: revokeAdminReason.trim(),
-          also_revoke_node: revokeAdminAlsoNode,
-        },
-      });
-      setRevokeAdminMnemonic("");
-      setRevokeAdminReason("");
-      setRevokeAdminId("");
-      await load();
-      onClusterChanged();
-      onToast?.(t("Admin disabled"), "ok");
-    } catch (ex) {
-      setErr(errorMessage(ex));
-    } finally {
-      setBusyRevokeAdmin(false);
-    }
+    if (!revokeAdminId || !revokeAdminMnemonic.trim()) return;
+    await runBusy(
+      "revokeAdmin",
+      async () => {
+        await apiFetch("/cluster/root/revoke-admin", {
+          method: "POST",
+          body: {
+            mnemonic: revokeAdminMnemonic.trim(),
+            admin_key_id: revokeAdminId,
+            valid_through_seq: revokeAdminScope === "all" ? 0 : null,
+            reason: revokeAdminReason.trim(),
+            also_revoke_node: revokeAdminAlsoNode,
+          },
+        });
+        setRevokeAdminMnemonic("");
+        setRevokeAdminReason("");
+        setRevokeAdminId("");
+      },
+      { toast: "Admin disabled" }
+    );
   };
 
   const handleRootOverride = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!overrideNodeId || !overrideMnemonic.trim() || busyOverride) return;
-    setErr("");
-    setNotice("");
-    setBusyOverride(true);
-    try {
-      await apiFetch("/cluster/root/override-node", {
-        method: "POST",
-        body: {
-          mnemonic: overrideMnemonic.trim(),
-          node_id: overrideNodeId,
-          action: overrideAction,
-          preset: overrideAction === "set_acl" ? overridePreset : null,
-          reason: overrideReason.trim(),
-        },
-      });
-      setOverrideMnemonic("");
-      setOverrideReason("");
-      await load();
-      onClusterChanged();
-      onToast?.(t("Override applied"), "ok");
-    } catch (ex) {
-      setErr(errorMessage(ex));
-    } finally {
-      setBusyOverride(false);
-    }
+    if (!overrideNodeId || !overrideMnemonic.trim()) return;
+    await runBusy(
+      "override",
+      async () => {
+        await apiFetch("/cluster/root/override-node", {
+          method: "POST",
+          body: {
+            mnemonic: overrideMnemonic.trim(),
+            node_id: overrideNodeId,
+            action: overrideAction,
+            preset: overrideAction === "set_acl" ? overridePreset : null,
+            reason: overrideReason.trim(),
+          },
+        });
+        setOverrideMnemonic("");
+        setOverrideReason("");
+      },
+      { toast: "Override applied" }
+    );
   };
+
+  const busySave = busyKey === "save";
+  const busySync = busyKey === "sync";
+  const busyInit = busyKey === "init";
+  const busyJoin = busyKey === "join";
+  const busyEnroll = busyKey === "enroll";
+  const busyAcl = busyKey === "acl";
+  const busyRevoke = busyKey === "revoke";
+  const busyLeave = busyKey === "leave";
+  const busyPrep = busyKey === "prep";
+  const busyGrantAdmin = busyKey === "grantAdmin";
+  const busyRevokeAdmin = busyKey === "revokeAdmin";
+  const busyOverride = busyKey === "override";
 
   const isClustered = status?.mode === "cluster";
   const activePeers = (status?.peers || []).filter((p) => !p.revoked);
@@ -1078,50 +1014,35 @@ export function ClusterTab({
             </summary>
             <div class="obs-detail-stack small" style="padding-top:8px">
               <div class="obs-kv-grid mono xs">
-                <div class="obs-kv">
-                  <span class="muted">{t("Node ID")}</span>
+                <Kv label={t("Node ID")}>
                   <span class="row gap-1" style="min-width:0">
                     <span class="truncate">{status.self.node_id}</span>
                     <CopyBtn text={status.self.node_id} />
                   </span>
-                </div>
-                <div class="obs-kv">
-                  <span class="muted">iroh ID</span>
+                </Kv>
+                <Kv label="iroh ID">
                   <span class="truncate">{status.self.iroh_endpoint_id}</span>
-                </div>
+                </Kv>
                 {status.self.bound_addrs.length > 0 && (
-                  <div class="obs-kv">
-                    <span class="muted">{t("Bound UDP")}</span>
-                    <span>{status.self.bound_addrs.join(", ")}</span>
-                  </div>
+                  <Kv label={t("Bound UDP")}><span>{status.self.bound_addrs.join(", ")}</span></Kv>
                 )}
                 {status.self.public_addrs.length > 0 && (
-                  <div class="obs-kv">
-                    <span class="muted">{t("Public addrs")}</span>
-                    <span>{status.self.public_addrs.join(", ")}</span>
-                  </div>
+                  <Kv label={t("Public addrs")}><span>{status.self.public_addrs.join(", ")}</span></Kv>
                 )}
                 {status.self.net && (
                   <>
-                    <div class="obs-kv">
-                      <span class="muted">NATv4 / NATv6</span>
-                      <span>
-                        {t(natLabelKey(status.self.net.nat_v4))} / {status.self.net.nat_v6}
-                      </span>
-                    </div>
+                    <Kv label="NATv4 / NATv6">
+                      <span>{t(natLabelKey(status.self.net.nat_v4))} / {status.self.net.nat_v6}</span>
+                    </Kv>
                     {status.self.net.preferred_relay && (
-                      <div class="obs-kv">
-                        <span class="muted">{t("Relay")}</span>
-                        <span>{shortRelayHost(status.self.net.preferred_relay)}</span>
-                      </div>
+                      <Kv label={t("Relay")}><span>{shortRelayHost(status.self.net.preferred_relay)}</span></Kv>
                     )}
                   </>
                 )}
                 {status.self.hlc_drift_ms != null && (
-                  <div class="obs-kv">
-                    <span class="muted">{t("HLC drift")}</span>
+                  <Kv label={t("HLC drift")}>
                     <span>{status.self.hlc_drift_ms >= 0 ? "+" : ""}{status.self.hlc_drift_ms}ms</span>
-                  </div>
+                  </Kv>
                 )}
               </div>
               {status.self.iroh_metrics && (
@@ -1138,22 +1059,14 @@ export function ClusterTab({
       {status && !isClustered && (
         <section class="panel">
           <div class="panel-head">
-            <div class="seg-bar">
-              <button
-                type="button"
-                class={`seg-btn${standaloneTab === "create" ? " active" : ""}`}
-                onClick={() => setStandaloneTab("create")}
-              >
-                {t("Create cluster")}
-              </button>
-              <button
-                type="button"
-                class={`seg-btn${standaloneTab === "join" ? " active" : ""}`}
-                onClick={() => setStandaloneTab("join")}
-              >
-                {t("Join cluster")}
-              </button>
-            </div>
+            <SegBar
+              value={standaloneTab}
+              onChange={setStandaloneTab}
+              options={[
+                { value: "create", label: t("Create cluster") },
+                { value: "join", label: t("Join cluster") },
+              ]}
+            />
           </div>
 
           {standaloneTab === "create" ? (
@@ -1285,22 +1198,14 @@ export function ClusterTab({
             {status.self.is_active_admin && showAddDevice && (
               <form class="form-box" onSubmit={handleEnrollSubmit}>
                 <div class="row gap-1">
-                  <div class="seg-bar">
-                    <button
-                      type="button"
-                      class={`seg-btn${enrollKind === "ticket" ? " active" : ""}`}
-                      onClick={() => setEnrollKind("ticket")}
-                    >
-                      {t("Online invite")}
-                    </button>
-                    <button
-                      type="button"
-                      class={`seg-btn${enrollKind === "grant" ? " active" : ""}`}
-                      onClick={() => setEnrollKind("grant")}
-                    >
-                      {t("Offline grant")}
-                    </button>
-                  </div>
+                  <SegBar
+                    value={enrollKind}
+                    onChange={setEnrollKind}
+                    options={[
+                      { value: "ticket", label: t("Online invite") },
+                      { value: "grant", label: t("Offline grant") },
+                    ]}
+                  />
                   <HelpTip text={t("Online invite: the other device pastes it to join directly (single-use). Offline grant: paste the other device's ID code to authorize it ahead of time.")} />
                 </div>
 
@@ -1370,11 +1275,7 @@ export function ClusterTab({
                       tip={t("Optional auto-expiry for temporary devices. Access stops automatically when expired.")}
                     />
                     <select value={enrollExpiry} onChange={(e) => setEnrollExpiry(e.currentTarget.value)}>
-                      <option value="never">{t("Forever")}</option>
-                      <option value="1h">{t("1 hour")}</option>
-                      <option value="24h">{t("24 hours")}</option>
-                      <option value="7d">{t("7 days")}</option>
-                      <option value="30d">{t("30 days")}</option>
+                      <ExpiryOptions />
                     </select>
                   </label>
                   {enrollKind === "ticket" ? (
@@ -1394,11 +1295,7 @@ export function ClusterTab({
                   )}
                 </div>
 
-                {PROXIED_NODE_ID && (
-                  <div class="remote-hint xs">
-                    {t("In remote view, this password is encrypted and forwarded through the host node.")}
-                  </div>
-                )}
+                <RemotePasswordHint />
                 <div class="row gap-1">
                   <input
                     type="password"
@@ -1627,12 +1524,7 @@ export function ClusterTab({
                           <label class="field">
                             <span>{t("Access duration")}</span>
                             <select value={editExpiry} onChange={(e) => setEditExpiry(e.currentTarget.value)}>
-                              <option value="keep">{t("Keep current")}</option>
-                              <option value="never">{t("Forever")}</option>
-                              <option value="1h">{t("1 hour")}</option>
-                              <option value="24h">{t("24 hours")}</option>
-                              <option value="7d">{t("7 days")}</option>
-                              <option value="30d">{t("30 days")}</option>
+                              <ExpiryOptions includeKeep />
                             </select>
                           </label>
                         </div>
@@ -1641,11 +1533,7 @@ export function ClusterTab({
                           acl={editAcl}
                           onChange={setEditAcl}
                         />
-                        {PROXIED_NODE_ID && (
-                          <div class="remote-hint xs">
-                            {t("In remote view, this password is encrypted and forwarded through the host node.")}
-                          </div>
-                        )}
+                        <RemotePasswordHint />
                         <div class="row gap-1">
                           <input
                             type="password"
@@ -1671,11 +1559,7 @@ export function ClusterTab({
                         style="margin:6px 0"
                         onSubmit={(e) => void submitRevokePeer(e, p.node_id)}
                       >
-                        {PROXIED_NODE_ID && (
-                          <div class="remote-hint xs">
-                            {t("In remote view, this password is encrypted and forwarded through the host node.")}
-                          </div>
-                        )}
+                        <RemotePasswordHint />
                         <div class="grid-2">
                           <input
                             type="password"
@@ -1716,45 +1600,31 @@ export function ClusterTab({
                         </summary>
                         <div class="call-detail small" style="margin:6px 0 8px">
                           <div class="obs-kv-grid mono xs">
-                            <div class="obs-kv">
-                              <span class="muted">{t("Node ID")}</span>
+                            <Kv label={t("Node ID")}>
                               <span class="row gap-1" style="min-width:0">
                                 <span class="truncate">{p.node_id}</span>
                                 <CopyBtn text={p.node_id} />
                               </span>
-                            </div>
+                            </Kv>
                             {conn && (
                               <>
-                                <div class="obs-kv">
-                                  <span class="muted">Path</span>
-                                  <span>{conn.selected_addr || "—"}</span>
-                                </div>
-                                <div class="obs-kv">
-                                  <span class="muted">RTT / MTU</span>
-                                  <span>{formatMs(conn.rtt_ms)} / {conn.mtu ?? "—"}</span>
-                                </div>
-                                <div class="obs-kv">
-                                  <span class="muted">TX / RX</span>
-                                  <span>
-                                    {formatBytesCompact(conn.tx_bytes)} / {formatBytesCompact(conn.rx_bytes)}
-                                  </span>
-                                </div>
-                                <div class="obs-kv">
-                                  <span class="muted">BW</span>
-                                  <span>{formatRate(conn.bandwidth_bps)}</span>
-                                </div>
+                                <Kv label="Path"><span>{conn.selected_addr || "—"}</span></Kv>
+                                <Kv label="RTT / MTU"><span>{formatMs(conn.rtt_ms)} / {conn.mtu ?? "—"}</span></Kv>
+                                <Kv label="TX / RX">
+                                  <span>{formatBytesCompact(conn.tx_bytes)} / {formatBytesCompact(conn.rx_bytes)}</span>
+                                </Kv>
+                                <Kv label="BW"><span>{formatRate(conn.bandwidth_bps)}</span></Kv>
                               </>
                             )}
                             {p.sync?.last_sync_at != null && (
-                              <div class="obs-kv">
-                                <span class="muted">{t("Sync status")}</span>
+                              <Kv label={t("Sync status")}>
                                 <span>
                                   {formatRelTimeLoc(p.sync.last_sync_at, locale)}
                                   {p.sync.last_sync_duration_ms != null
                                     ? ` · ${formatDuration(p.sync.last_sync_duration_ms)}`
                                     : ""}
                                 </span>
-                              </div>
+                              </Kv>
                             )}
                           </div>
                         </div>
@@ -1817,42 +1687,20 @@ export function ClusterTab({
                   ))}
                 </div>
 
-                <div class="seg-bar">
-                  {!status.self.is_active_admin && !status.self.revoked && (
-                    <button
-                      type="button"
-                      class={`seg-btn${govAction === "prepare" ? " active" : ""}`}
-                      onClick={() => setGovAction("prepare")}
-                    >
-                      {t("Make this device an admin")}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    class={`seg-btn${govAction === "approve" ? " active" : ""}`}
-                    onClick={() => setGovAction("approve")}
-                  >
-                    {t("Approve new admin")}
-                  </button>
-                  {activeAdmins.length > 0 && (
-                    <button
-                      type="button"
-                      class={`seg-btn${govAction === "disable" ? " active" : ""}`}
-                      onClick={() => setGovAction("disable")}
-                    >
-                      {t("Disable admin")}
-                    </button>
-                  )}
-                  {status.peers.length > 0 && (
-                    <button
-                      type="button"
-                      class={`seg-btn${govAction === "override" ? " active" : ""}`}
-                      onClick={() => setGovAction("override")}
-                    >
-                      {t("Emergency override")}
-                    </button>
-                  )}
-                </div>
+                <SegBar
+                  value={govAction}
+                  onChange={setGovAction}
+                  options={[
+                    {
+                      value: "prepare",
+                      label: t("Make this device an admin"),
+                      show: !status.self.is_active_admin && !status.self.revoked,
+                    },
+                    { value: "approve", label: t("Approve new admin") },
+                    { value: "disable", label: t("Disable admin"), show: activeAdmins.length > 0 },
+                    { value: "override", label: t("Emergency override"), show: status.peers.length > 0 },
+                  ]}
+                />
 
                 {govAction === "prepare" && !status.self.is_active_admin && !status.self.revoked && (
                   <form class="form-box" onSubmit={handlePrepareAdmin}>
@@ -1860,11 +1708,7 @@ export function ClusterTab({
                       <strong>{t("Make this device an admin")}</strong>
                       <HelpTip text={t("Gives this device its own password-locked admin key, then outputs a request code to approve with your 24-word recovery phrase.")} />
                     </div>
-                    {PROXIED_NODE_ID && (
-                      <div class="remote-hint xs">
-                        {t("In remote view, this password is encrypted and forwarded through the host node.")}
-                      </div>
-                    )}
+                    <RemotePasswordHint />
                     <div class="grid-2">
                       <label class="field">
                         <span>{t("Admin password")}</span>
