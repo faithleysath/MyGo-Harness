@@ -43,7 +43,7 @@
 | [0011](0011-unified-single-channel-sse-hub-and-shared-relay.md) | 统一单通道预组帧 SSE 广播中心（放弃双通道合并）与共享远端中继 | Accepted | 删掉易错的双通道归并，以单一有序共享 `Bytes` 通道 + 无 `.await` 掉队恢复保取消安全，N 个窗口共享 1 条远端流 |
 | [0012](0012-one-hop-presence-and-offline-dag-branching.md) | 1-hop 直连占有 + 离线孤岛自由分叉（放弃 Paxos 与多跳 Gossip） | Accepted | 两次亲手删掉 3,600+ 行 Paxos 与 6 跳 Gossip 代码，以 1-hop 白板敲门 + DAG 双分支换 100% 离线可用 |
 | [0013](0013-change-driven-sync-bounded-hot-set.md) | 变更驱动同步 + 64 有界内部热集（移除公开 `/watch`） | Accepted | 砍掉会无限膨胀的公开 `/watch`，守住纯读零写副作用与空闲巡检 0 RPC |
-| [0014](0014-on-demand-quic-four-alpn-planes-and-split-wire-encoding.md) | 按需绑定 QUIC、四平面 ALPN 与分平面线编码（`postcard` vs JSON） | Accepted | 单机零 UDP 绑定；数据面与 PQ 握手切 `postcard` + 原始体直传 + 2 MiB 分块，动态控制面留 JSON，前导 `wire_version = 5` 守门 |
+| [0014](0014-on-demand-quic-four-alpn-planes-and-split-wire-encoding.md) | 按需绑定 QUIC、四平面 ALPN 与分平面线编码（`postcard` vs JSON） | Accepted | 单机零 UDP 绑定；数据面与 PQ 握手切 `postcard` + 原始体直传 + 2 MiB 分块，动态控制面留 JSON，前导 `wire_version = 7` 守门，补纯 UDP NAT4/CGNAT 主动打洞与 `MYGONAT4` 直连升级 |
 | [0018](0018-pq-root-admin-governance-and-acl-cluster.md) | 后量子双层主权密钥、签名治理日志与细粒度非平权集群 ACL | Accepted | 废除平权 `cluster_secret`；`SLH-DSA` 24 词 Root 主印 + 多独立口令锁盒 `ML-DSA-65` Admin 副章 + 只增签名治理日志 + 四平面原语 ACL 隔离零数据泄露 Worker |
 | [0019](0019-single-hop-remote-webui-and-api-proxy.md) | 单跳远程节点 WebUI 与 API 视角反代（目标节点自供前端 + 仅外层路由防多跳） | Accepted | 外层挂载 `/nodes/{id}/` 引导壳与 `/nodes/{id}/api/*` 反代且绝不入 `internal_router` 防多跳；复用 `mygo/cap/1` 透传目标节点自配套前端防版本漂移，拦截 `/cluster/root/*` |
 
