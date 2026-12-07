@@ -221,7 +221,6 @@ input[type="checkbox"]:checked {
 }
 
 .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
-.tabular { font-variant-numeric: tabular-nums; }
 .muted { color: var(--muted); }
 .small { font-size: var(--text-sm); }
 .xs { font-size: var(--text-xs); }
@@ -244,16 +243,6 @@ input[type="checkbox"]:checked {
   background: var(--border-strong);
   flex-shrink: 0;
   opacity: 0.7;
-}
-.kbd {
-  font-family: var(--mono);
-  font-size: var(--text-xs);
-  color: var(--muted);
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  padding: 0 5px;
-  line-height: 1.5;
 }
 
 .btn-primary, .btn-ghost, .btn-danger, .btn-danger-muted, .btn-icon {
@@ -1308,7 +1297,6 @@ button:disabled { opacity: 0.42; cursor: not-allowed; }
   font-variant-numeric: tabular-nums;
 }
 .meta-chip { display: inline-flex; align-items: center; gap: 4px; }
-.meta-sep { opacity: 0.45; }
 .meta-time { opacity: 0.85; }
 
 .copy-btn {
@@ -1940,7 +1928,6 @@ details[open] > summary .chev, .chev.open { transform: rotate(90deg); }
   font-variant-numeric: tabular-nums;
 }
 .telemetry-bar:hover, .telemetry-diag-btn.is-open { color: var(--ink); background: var(--surface-2); }
-.telemetry-bar .sep { opacity: 0.45; }
 .telemetry-bar .warn, .telemetry-diag-btn.warn { color: var(--warn); }
 .telemetry-bar .danger, .telemetry-diag-btn.danger { color: var(--danger); }
 .ring-meter { transform: rotate(-90deg); display: block; }
