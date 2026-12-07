@@ -19,7 +19,8 @@ use std::sync::{
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use std::time::{Duration, Instant};
 
-const EMBEDDED_CHANGELOG: &str = include_str!("../CHANGELOG.md");
+const EMBEDDED_CHANGELOG_LZ4: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/CHANGELOG.md.lz4"));
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 const UPDATE_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 
@@ -193,7 +194,7 @@ fn parse_changelog(text: &str) -> Vec<ChangelogEntry> {
 
 fn embedded_changelog_entries() -> &'static [ChangelogEntry] {
     static ENTRIES: OnceLock<Vec<ChangelogEntry>> = OnceLock::new();
-    ENTRIES.get_or_init(|| parse_changelog(EMBEDDED_CHANGELOG))
+    ENTRIES.get_or_init(|| parse_changelog(&crate::decompress_asset_str(EMBEDDED_CHANGELOG_LZ4)))
 }
 
 #[derive(Serialize)]

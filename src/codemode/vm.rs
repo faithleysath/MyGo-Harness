@@ -83,14 +83,22 @@ impl Scripts {
                 let rt = rquickjs::Runtime::new().map_err(|e| e.to_string())?;
                 let context = rquickjs::Context::full(&rt).map_err(|e| e.to_string())?;
                 context.with(|ctx| {
-                    let compile =
-                        |source: &str| compile_factory(&ctx, source).map_err(|e| describe(&ctx, e));
+                    let compile = |lz4: &[u8]| {
+                        let source = crate::decompress_asset_str(lz4);
+                        compile_factory(&ctx, &source).map_err(|e| describe(&ctx, e))
+                    };
                     Ok(Self {
-                        decoder: compile(include_str!(concat!(env!("OUT_DIR"), "/decoder.js")))?,
-                        webapi: compile(include_str!(concat!(env!("OUT_DIR"), "/webapi.js")))?,
-                        bootstrap: compile(include_str!(concat!(
+                        decoder: compile(include_bytes!(concat!(
                             env!("OUT_DIR"),
-                            "/bootstrap.js"
+                            "/decoder.js.lz4"
+                        )))?,
+                        webapi: compile(include_bytes!(concat!(
+                            env!("OUT_DIR"),
+                            "/webapi.js.lz4"
+                        )))?,
+                        bootstrap: compile(include_bytes!(concat!(
+                            env!("OUT_DIR"),
+                            "/bootstrap.js.lz4"
                         )))?,
                     })
                 })

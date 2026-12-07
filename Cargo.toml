@@ -101,13 +101,7 @@ opt-level = 3
 [profile.release.package.memchr]
 opt-level = 3
 
-[profile.release.package.noq-proto]
-opt-level = 3
-
 [profile.release.package.postcard]
-opt-level = 3
-
-[profile.release.package.serde_json]
 opt-level = 3
 
 [profile.release.package.sha2]

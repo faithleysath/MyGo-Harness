@@ -141,15 +141,99 @@ fn is_json_content_type(headers: &axum::http::HeaderMap) -> bool {
             || sub.len() > 5 && sub[sub.len() - 5..].eq_ignore_ascii_case("+json"))
 }
 
+pub(crate) fn decompress_asset(src: &[u8]) -> Vec<u8> {
+    let raw_len = u32::from_le_bytes(src[..4].try_into().unwrap()) as usize;
+    let mut out = Vec::with_capacity(raw_len);
+    let mut i = 4usize;
+    while i < src.len() {
+        let token = src[i];
+        i += 1;
+        let mut lit_len = (token >> 4) as usize;
+        if lit_len == 15 {
+            loop {
+                let b = src[i] as usize;
+                i += 1;
+                lit_len += b;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        out.extend_from_slice(&src[i..i + lit_len]);
+        i += lit_len;
+        if i >= src.len() {
+            break;
+        }
+        let offset = u16::from_le_bytes([src[i], src[i + 1]]) as usize;
+        i += 2;
+        let mut match_len = (token & 0x0f) as usize + 4;
+        if (token & 0x0f) == 15 {
+            loop {
+                let b = src[i] as usize;
+                i += 1;
+                match_len += b;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        let start = out.len() - offset;
+        for j in 0..match_len {
+            let b = out[start + j];
+            out.push(b);
+        }
+    }
+    debug_assert_eq!(out.len(), raw_len);
+    out
+}
+
+pub(crate) fn decompress_asset_str(src: &[u8]) -> String {
+    String::from_utf8(decompress_asset(src)).expect("embedded asset must be valid UTF-8")
+}
+
+#[inline(never)]
+async fn read_json_body(req: Request) -> std::result::Result<Bytes, Response> {
+    if !is_json_content_type(req.headers()) {
+        return Err(Error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected request with `Content-Type: application/json`".into(),
+        )
+        .into_response());
+    }
+    Bytes::from_request(req, &())
+        .await
+        .map_err(IntoResponse::into_response)
+}
+
+#[inline(never)]
+async fn read_optional_json_body(req: Request) -> std::result::Result<Option<Bytes>, Response> {
+    if !req.headers().contains_key(header::CONTENT_TYPE) {
+        return Ok(None);
+    }
+    let bytes = read_json_body(req).await?;
+    Ok((!bytes.is_empty()).then_some(bytes))
+}
+
+#[inline(never)]
+fn json_decode_err(err: serde_json::Error) -> Response {
+    let status = if err.is_data() {
+        StatusCode::UNPROCESSABLE_ENTITY
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    Error(status, format!("Failed to deserialize the JSON body: {err}")).into_response()
+}
+
 fn decode_json_bytes<T: DeserializeOwned>(bytes: &[u8]) -> std::result::Result<T, Response> {
-    serde_json::from_slice(bytes).map_err(|err| {
-        let status = if err.is_data() {
-            StatusCode::UNPROCESSABLE_ENTITY
-        } else {
-            StatusCode::BAD_REQUEST
-        };
-        Error(status, format!("Failed to deserialize the JSON body: {err}")).into_response()
-    })
+    serde_json::from_slice(bytes).map_err(json_decode_err)
+}
+
+#[inline(never)]
+fn json_into_response(res: serde_json::Result<Vec<u8>>) -> Response {
+    match res {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
 }
 
 impl<T, S> FromRequest<S> for Json<T>
@@ -159,17 +243,8 @@ where
 {
     type Rejection = Response;
 
-    async fn from_request(req: Request, state: &S) -> std::result::Result<Self, Self::Rejection> {
-        if !is_json_content_type(req.headers()) {
-            return Err(Error(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "Expected request with `Content-Type: application/json`".into(),
-            )
-            .into_response());
-        }
-        let bytes = Bytes::from_request(req, state)
-            .await
-            .map_err(IntoResponse::into_response)?;
+    async fn from_request(req: Request, _state: &S) -> std::result::Result<Self, Self::Rejection> {
+        let bytes = read_json_body(req).await?;
         Ok(Self(decode_json_bytes(&bytes)?))
     }
 }
@@ -183,34 +258,18 @@ where
 
     async fn from_request(
         req: Request,
-        state: &S,
+        _state: &S,
     ) -> std::result::Result<Option<Self>, Self::Rejection> {
-        if !req.headers().contains_key(header::CONTENT_TYPE) {
-            return Ok(None);
+        match read_optional_json_body(req).await? {
+            Some(bytes) => Ok(Some(Self(decode_json_bytes(&bytes)?))),
+            None => Ok(None),
         }
-        if !is_json_content_type(req.headers()) {
-            return Err(Error(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "Expected request with `Content-Type: application/json`".into(),
-            )
-            .into_response());
-        }
-        let bytes = Bytes::from_request(req, state)
-            .await
-            .map_err(IntoResponse::into_response)?;
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(Self(decode_json_bytes(&bytes)?)))
     }
 }
 
 impl<T: Serialize> IntoResponse for Json<T> {
     fn into_response(self) -> Response {
-        match serde_json::to_vec(&self.0) {
-            Ok(bytes) => ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
-            Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
-        }
+        json_into_response(serde_json::to_vec(&self.0))
     }
 }
 
@@ -314,6 +373,16 @@ impl<'de> serde::Deserializer<'de> for QueryDeserializer<'de> {
     }
 }
 
+#[inline(never)]
+fn parse_query_pairs(parts: &Parts) -> Vec<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> {
+    form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes()).collect()
+}
+
+#[inline(never)]
+fn query_decode_err(err: QueryDeErr) -> Response {
+    Error::bad(format!("Failed to deserialize query string: {err}")).into_response()
+}
+
 impl<T, S> FromRequestParts<S> for Query<T>
 where
     T: DeserializeOwned,
@@ -322,11 +391,10 @@ where
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> std::result::Result<Self, Self::Rejection> {
-        let query = parts.uri.query().unwrap_or_default();
-        let pairs: Vec<_> = form_urlencoded::parse(query.as_bytes()).collect();
+        let pairs = parse_query_pairs(parts);
         T::deserialize(QueryDeserializer(&pairs))
             .map(Self)
-            .map_err(|e| Error::bad(format!("Failed to deserialize query string: {e}")).into_response())
+            .map_err(query_decode_err)
     }
 }
 

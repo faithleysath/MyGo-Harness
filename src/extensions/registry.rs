@@ -190,9 +190,9 @@ pub fn compute_content_hash(manifest_json: &str, files: &BTreeMap<String, Vec<u8
 pub fn builtin_content_hash(b: &BuiltinExtension) -> String {
     let mut map = BTreeMap::new();
     for f in b.files {
-        map.insert(f.path.to_owned(), f.content.to_vec());
+        map.insert(f.path.to_owned(), f.content().to_vec());
     }
-    compute_content_hash(b.manifest_json, &map)
+    compute_content_hash(b.manifest_json(), &map)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -382,7 +382,8 @@ pub fn resolve_trust(
 pub fn ensure_builtins_seeded(tx: &mut DbTx<'_>) -> Result<()> {
     for b in BUILTIN_EXTENSIONS {
         let hash = builtin_content_hash(b);
-        let manifest: ExtensionManifest = serde_json::from_str(b.manifest_json)
+        let manifest_json = b.manifest_json();
+        let manifest: ExtensionManifest = serde_json::from_str(manifest_json)
             .map_err(|e| Error::internal(format!("invalid builtin manifest {}: {e}", b.id)))?;
         validate_manifest(&manifest)?;
 
@@ -423,7 +424,7 @@ pub fn ensure_builtins_seeded(tx: &mut DbTx<'_>) -> Result<()> {
             .execute(params![
                 b.id,
                 hash,
-                b.manifest_json,
+                manifest_json,
                 i64::from(manifest.enabled_default),
                 ts
             ])?;
@@ -435,7 +436,7 @@ pub fn ensure_builtins_seeded(tx: &mut DbTx<'_>) -> Result<()> {
                  VALUES(?1, ?2, ?3, 0, ?4, 0)",
             )?;
             for f in b.files {
-                ins_f.execute(params![b.id, f.path, f.content, ts])?;
+                ins_f.execute(params![b.id, f.path, f.content(), ts])?;
             }
 
             let perms_json = serde_json::to_string(&manifest.permissions).unwrap_or_else(|_| "[]".into());
@@ -459,7 +460,8 @@ pub fn ensure_builtins_seeded(tx: &mut DbTx<'_>) -> Result<()> {
 pub fn reset_builtin(tx: &mut DbTx<'_>, ext_id: &str) -> Result<String> {
     let b = find_builtin(ext_id).ok_or_else(|| Error::bad(format!("{ext_id} is not a built-in extension")))?;
     let hash = builtin_content_hash(b);
-    let manifest: ExtensionManifest = serde_json::from_str(b.manifest_json)
+    let manifest_json = b.manifest_json();
+    let manifest: ExtensionManifest = serde_json::from_str(manifest_json)
         .map_err(|e| Error::internal(format!("invalid builtin manifest: {e}")))?;
     let ts = tx.tick_hlc()?;
     tx.prepare_cached(
@@ -478,7 +480,7 @@ pub fn reset_builtin(tx: &mut DbTx<'_>, ext_id: &str) -> Result<String> {
     .execute(params![
         b.id,
         hash,
-        b.manifest_json,
+        manifest_json,
         i64::from(manifest.enabled_default),
         ts
     ])?;
@@ -489,7 +491,7 @@ pub fn reset_builtin(tx: &mut DbTx<'_>, ext_id: &str) -> Result<String> {
          VALUES(?1, ?2, ?3, 0, ?4, 0)",
     )?;
     for f in b.files {
-        ins_f.execute(params![b.id, f.path, f.content, ts])?;
+        ins_f.execute(params![b.id, f.path, f.content(), ts])?;
     }
     let perms_json = serde_json::to_string(&manifest.permissions).unwrap_or_else(|_| "[]".into());
     let now = crate::utc::now_ms();

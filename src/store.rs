@@ -360,7 +360,11 @@ impl Db {
         };
         let tx = conn.transaction()?;
         if is_fresh {
-            tx.execute_batch(include_str!(concat!(env!("OUT_DIR"), "/schema.sql")))?;
+            let schema = crate::decompress_asset_str(include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/schema.sql.lz4"
+            )));
+            tx.execute_batch(&schema)?;
         } else {
             migrate_schema(&tx, version)?;
             crate::id::seed_from_db(&tx)?;
@@ -521,15 +525,12 @@ impl Db {
         &self,
         f: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        self.submit(|reply| {
-            Command::Call(Box::new(move |store| {
-                let res = f(store);
-                let ok = res.is_ok();
-                let _ = reply.send(res);
-                ok
-            }))
-        })
-        .await
+        let (send, recv) = oneshot::channel();
+        let cmd = Command::Call(Box::new(move |store| {
+            send_erased_reply(send, f(store).map(|v| Box::new(v) as Box<dyn std::any::Any + Send>))
+        }));
+        let boxed = self.submit_erased(cmd, recv).await?;
+        Ok(*boxed.downcast::<T>().expect("Db::call reply type"))
     }
 
     pub async fn enqueue(
@@ -611,40 +612,53 @@ impl Db {
         apply: impl FnOnce(&mut DbTx<'_>, bool) -> Result<T> + Send + 'static,
         publish: impl FnOnce(&mut Store, T) -> Result<R> + Send + 'static,
     ) -> Result<R> {
-        self.submit(|reply| {
-            Command::Write(Write {
-                start_session,
-                expected_run_gen,
-                apply: Box::new(move |tx, active| {
-                    let result = tx.and_then(|tx| apply(tx, active));
-                    (
-                        result.is_ok(),
-                        Box::new(move |store, committed| {
-                            let result = match committed {
-                                Ok(()) => result.and_then(|value| publish(store, value)),
-                                Err(error) => Err(error.clone()),
-                            };
-                            let _ = reply.send(result);
-                        }),
-                    )
-                }),
-            })
-        })
-        .await
+        let (send, recv) = oneshot::channel();
+        let cmd = Command::Write(Write {
+            start_session,
+            expected_run_gen,
+            apply: Box::new(move |tx, active| {
+                let result = tx.and_then(|tx| apply(tx, active));
+                (
+                    result.is_ok(),
+                    Box::new(move |store, committed| {
+                        let result = match committed {
+                            Ok(()) => result
+                                .and_then(|value| publish(store, value))
+                                .map(|v| Box::new(v) as Box<dyn std::any::Any + Send>),
+                            Err(error) => Err(error.clone()),
+                        };
+                        let _ = send_erased_reply(send, result);
+                    }),
+                )
+            }),
+        });
+        let boxed = self.submit_erased(cmd, recv).await?;
+        Ok(*boxed.downcast::<R>().expect("Db::write reply type"))
     }
 
-    async fn submit<T>(
+    #[inline(never)]
+    async fn submit_erased(
         &self,
-        command: impl FnOnce(oneshot::Sender<Result<T>>) -> Command,
-    ) -> Result<T> {
-        let (send, recv) = oneshot::channel();
+        command: Command,
+        recv: oneshot::Receiver<Result<Box<dyn std::any::Any + Send>>>,
+    ) -> Result<Box<dyn std::any::Any + Send>> {
         self.tx
-            .send(command(send))
+            .send(command)
             .await
             .map_err(|_| Error::internal("database worker stopped"))?;
         recv.await
             .map_err(|_| Error::internal("database worker stopped"))?
     }
+}
+
+#[inline(never)]
+fn send_erased_reply(
+    reply: oneshot::Sender<Result<Box<dyn std::any::Any + Send>>>,
+    res: Result<Box<dyn std::any::Any + Send>>,
+) -> bool {
+    let ok = res.is_ok();
+    let _ = reply.send(res);
+    ok
 }
 
 impl Enqueue {

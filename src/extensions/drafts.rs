@@ -183,14 +183,15 @@ async fn create_draft(
                         base_builtin = src_id.clone();
                         let mut fmap = BTreeMap::new();
                         for f in b.files {
-                            let val = match std::str::from_utf8(f.content) {
+                            let content = f.content();
+                            let val = match std::str::from_utf8(content) {
                                 Ok(s) => Value::String(s.to_owned()),
-                                Err(_) => json!({ "base64": BASE64_STANDARD.encode(f.content) }),
+                                Err(_) => json!({ "base64": BASE64_STANDARD.encode(content) }),
                             };
                             fmap.insert(f.path.to_owned(), val);
                         }
                         let mut mval: Value =
-                            serde_json::from_str(b.manifest_json).unwrap_or_else(|_| json!({}));
+                            serde_json::from_str(b.manifest_json()).unwrap_or_else(|_| json!({}));
                         let target_id = req.ext_id.clone().unwrap_or_else(|| src_id.clone());
                         validate_ext_id(&target_id)?;
                         mval["id"] = json!(target_id);

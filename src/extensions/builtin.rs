@@ -1,72 +1,38 @@
+use std::sync::OnceLock;
+
+const BUILTIN_PACK_LZ4: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/builtin_extensions.lz4"));
+
+fn blob() -> &'static [u8] {
+    static BLOB: OnceLock<Box<[u8]>> = OnceLock::new();
+    BLOB.get_or_init(|| crate::decompress_asset(BUILTIN_PACK_LZ4).into_boxed_slice())
+}
+
 pub struct BuiltinExtFile {
     pub path: &'static str,
-    pub content: &'static [u8],
+    range: (usize, usize),
+}
+
+impl BuiltinExtFile {
+    pub fn content(&self) -> &'static [u8] {
+        &blob()[self.range.0..self.range.1]
+    }
 }
 
 pub struct BuiltinExtension {
     pub id: &'static str,
-    pub manifest_json: &'static str,
+    manifest_range: (usize, usize),
     pub files: &'static [BuiltinExtFile],
 }
 
-pub const BUILTIN_EXTENSIONS: &[BuiltinExtension] = &[
-    BuiltinExtension {
-        id: "compaction",
-        manifest_json: include_str!("../../extensions/compaction/manifest.json"),
-        files: &[
-            BuiltinExtFile {
-                path: "lib.js",
-                content: include_bytes!("../../extensions/compaction/lib.js"),
-            },
-            BuiltinExtFile {
-                path: "tools.js",
-                content: include_bytes!("../../extensions/compaction/tools.js"),
-            },
-            BuiltinExtFile {
-                path: "hooks.js",
-                content: include_bytes!("../../extensions/compaction/hooks.js"),
-            },
-        ],
-    },
-    BuiltinExtension {
-        id: "node-awareness",
-        manifest_json: include_str!("../../extensions/node-awareness/manifest.json"),
-        files: &[BuiltinExtFile {
-            path: "hooks.js",
-            content: include_bytes!("../../extensions/node-awareness/hooks.js"),
-        }],
-    },
-    BuiltinExtension {
-        id: "graceful-migration",
-        manifest_json: include_str!("../../extensions/graceful-migration/manifest.json"),
-        files: &[
-            BuiltinExtFile {
-                path: "tools.js",
-                content: include_bytes!("../../extensions/graceful-migration/tools.js"),
-            },
-            BuiltinExtFile {
-                path: "hooks.js",
-                content: include_bytes!("../../extensions/graceful-migration/hooks.js"),
-            },
-            BuiltinExtFile {
-                path: "routes.js",
-                content: include_bytes!("../../extensions/graceful-migration/routes.js"),
-            },
-            BuiltinExtFile {
-                path: "ui/index.html",
-                content: include_bytes!("../../extensions/graceful-migration/ui/index.html"),
-            },
-        ],
-    },
-    BuiltinExtension {
-        id: "creator-mode",
-        manifest_json: include_str!("../../extensions/creator-mode/manifest.json"),
-        files: &[BuiltinExtFile {
-            path: "tools.js",
-            content: include_bytes!("../../extensions/creator-mode/tools.js"),
-        }],
-    },
-];
+impl BuiltinExtension {
+    pub fn manifest_json(&self) -> &'static str {
+        std::str::from_utf8(&blob()[self.manifest_range.0..self.manifest_range.1])
+            .expect("embedded builtin manifest must be valid UTF-8")
+    }
+}
+
+include!(concat!(env!("OUT_DIR"), "/builtin_extensions.rs"));
 
 pub fn find_builtin(id: &str) -> Option<&'static BuiltinExtension> {
     BUILTIN_EXTENSIONS.iter().find(|b| b.id == id)

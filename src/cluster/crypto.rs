@@ -25,7 +25,7 @@ pub const ML_DSA_65_PK_LEN: usize = 1952;
 pub const ML_DSA_65_SIG_LEN: usize = 3309;
 
 const CROCKFORD: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
-const WORDLIST_RAW: &str = include_str!("bip39_english.txt");
+const WORDLIST_LZ4: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bip39_english.txt.lz4"));
 
 const VAULT_VERSION: u8 = 1;
 const VAULT_KDF_MEM_KIB: u32 = 65_536;
@@ -220,21 +220,18 @@ pub fn generate_random_32() -> Result<Zeroizing<[u8; 32]>> {
     Ok(buf)
 }
 
-fn wordlist() -> &'static [&'static str; 2048] {
-    static WORDS: OnceLock<[&'static str; 2048]> = OnceLock::new();
+fn wordlist() -> &'static [String] {
+    static WORDS: OnceLock<Vec<String>> = OnceLock::new();
     WORDS.get_or_init(|| {
-        let mut arr = [""; 2048];
-        let mut count = 0usize;
-        for line in WORDLIST_RAW.lines() {
-            let w = line.trim();
-            if !w.is_empty() {
-                assert!(count < 2048, "BIP-39 wordlist overflow");
-                arr[count] = w;
-                count += 1;
-            }
-        }
-        assert!(count == 2048, "BIP-39 wordlist must contain 2048 words");
-        arr
+        let raw = crate::decompress_asset_str(WORDLIST_LZ4);
+        let words: Vec<String> = raw
+            .lines()
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect();
+        assert!(words.len() == 2048, "BIP-39 wordlist must contain 2048 words");
+        words
     })
 }
 
@@ -261,7 +258,7 @@ pub fn entropy_to_mnemonic(entropy: &[u8; 32]) -> Zeroizing<String> {
         if i > 0 {
             phrase.push(' ');
         }
-        phrase.push_str(words[idx]);
+        phrase.push_str(&words[idx]);
     }
     phrase
 }
@@ -279,7 +276,7 @@ pub fn mnemonic_to_entropy(phrase: &str) -> Result<Zeroizing<[u8; 32]>> {
     let mut bit_pos = 0usize;
     for tok in &tokens {
         let idx = words
-            .binary_search(&tok.as_str())
+            .binary_search_by(|w| w.as_str().cmp(tok.as_str()))
             .map_err(|_| Error::bad("invalid word in root recovery mnemonic"))?
             as u16;
         for shift in (0..11).rev() {

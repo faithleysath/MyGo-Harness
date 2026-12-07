@@ -1,6 +1,6 @@
 use axum::{Router, http::header, response::Html, routing::get};
 
-const OPENAPI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/openapi.json"));
+const OPENAPI_LZ4: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/openapi.json.lz4"));
 
 const PAGE: &str = r#"<!doctype html>
 <html lang="zh-CN">
@@ -55,7 +55,12 @@ const PAGE: &str = r#"<!doctype html>
 pub fn openapi_route() -> Router {
     Router::new().route(
         "/openapi.json",
-        get(|| async { ([(header::CONTENT_TYPE, "application/json")], OPENAPI) }),
+        get(|| async {
+            (
+                [(header::CONTENT_TYPE, "application/json")],
+                crate::decompress_asset(OPENAPI_LZ4),
+            )
+        }),
     )
 }
 
