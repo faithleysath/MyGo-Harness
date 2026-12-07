@@ -737,12 +737,44 @@ async fn read_exec_frame<T: DeserializeOwned>(
 }
 
 fn wire_error(status: u16, message: String) -> Error {
-    let code = reqwest::StatusCode::from_u16(status)
+    let code = axum::http::StatusCode::from_u16(status)
         .ok()
         .filter(|s| s.is_client_error() || s.is_server_error())
-        .map(|s| axum::http::StatusCode::from_u16(s.as_u16()).unwrap())
         .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
     Error(code, message)
+}
+
+async fn db_list_tasks(db: &Db, sid: SessionId, include_output: bool) -> Result<Value> {
+    db.call(move |s| {
+        session(&s.conn, sid)?;
+        Ok(codemode::session_tasks_snapshot(s, sid, include_output))
+    })
+    .await
+}
+
+async fn db_get_task(db: &Db, sid: SessionId, tid: &str) -> Result<Value> {
+    let id = ItemId::from_task_id(tid).map_err(Error::bad)?;
+    db.call(move |s| {
+        session(&s.conn, sid)?;
+        codemode::get_task_status(s, sid, id)?.ok_or_else(|| {
+            Error(
+                axum::http::StatusCode::NOT_FOUND,
+                "unknown codemode task in this session".into(),
+            )
+        })
+    })
+    .await
+}
+
+async fn db_kill_task(db: &Db, sid: SessionId, tid: &str) -> Result<Value> {
+    let id = ItemId::from_task_id(tid).map_err(Error::bad)?;
+    db.call(move |s| {
+        session(&s.conn, sid)?;
+        codemode::stop_task(s, sid, id).ok_or_else(|| {
+            Error(axum::http::StatusCode::NOT_FOUND, "task is not active".into())
+        })
+    })
+    .await
 }
 
 #[derive(Clone, Copy)]
@@ -2084,17 +2116,27 @@ impl ExecPlane {
         })
     }
 
+    fn remote_runner_for_task(&self, sid: SessionId) -> Result<Option<String>> {
+        if self.presence.local_owner(sid).is_some() {
+            return Ok(None);
+        }
+        let Some(peer_id) = self.remote_runner_id(sid) else {
+            return Ok(None);
+        };
+        if !self.net.is_peer_online(&peer_id) {
+            return Err(Error(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "session is active on node {peer_id}, which is not directly reachable from this node"
+                ),
+            ));
+        }
+        Ok(Some(peer_id))
+    }
+
     pub async fn list_tasks(&self, sid: SessionId, include_output: bool) -> Result<Value> {
-        if self.presence.local_owner(sid).is_none()
-            && let Some(peer_id) = self.remote_runner_id(sid)
-        {
-            if !self.net.is_peer_online(&peer_id) {
-                return Err(Error(
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    format!("session is active on node {peer_id}, which is not directly reachable from this node"),
-                ));
-            }
-            match self
+        if let Some(peer_id) = self.remote_runner_for_task(sid)? {
+            return match self
                 .exec_rpc(
                     &peer_id,
                     &ExecReq::ListTasks {
@@ -2105,30 +2147,17 @@ impl ExecPlane {
                 )
                 .await?
             {
-                ExecResp::Tasks { tasks } => return Ok(tasks),
-                _ => return Err(Error::internal("unexpected remote ListTasks response")),
-            }
+                ExecResp::Tasks { tasks } => Ok(tasks),
+                _ => Err(Error::internal("unexpected remote ListTasks response")),
+            };
         }
-        self.db
-            .call(move |s| {
-                session(&s.conn, sid)?;
-                Ok(codemode::session_tasks_snapshot(s, sid, include_output))
-            })
-            .await
+        db_list_tasks(&self.db, sid, include_output).await
     }
 
     pub async fn get_task(&self, sid: SessionId, tid: String) -> Result<Value> {
-        let id = ItemId::from_task_id(&tid).map_err(Error::bad)?;
-        if self.presence.local_owner(sid).is_none()
-            && let Some(peer_id) = self.remote_runner_id(sid)
-        {
-            if !self.net.is_peer_online(&peer_id) {
-                return Err(Error(
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    format!("session is active on node {peer_id}, which is not directly reachable from this node"),
-                ));
-            }
-            match self
+        ItemId::from_task_id(&tid).map_err(Error::bad)?;
+        if let Some(peer_id) = self.remote_runner_for_task(sid)? {
+            return match self
                 .exec_rpc(
                     &peer_id,
                     &ExecReq::GetTask {
@@ -2139,35 +2168,17 @@ impl ExecPlane {
                 )
                 .await?
             {
-                ExecResp::Task { task } => return Ok(task),
-                _ => return Err(Error::internal("unexpected remote GetTask response")),
-            }
+                ExecResp::Task { task } => Ok(task),
+                _ => Err(Error::internal("unexpected remote GetTask response")),
+            };
         }
-        self.db
-            .call(move |s| {
-                session(&s.conn, sid)?;
-                codemode::get_task_status(s, sid, id)?.ok_or_else(|| {
-                    Error(
-                        axum::http::StatusCode::NOT_FOUND,
-                        "unknown codemode task in this session".into(),
-                    )
-                })
-            })
-            .await
+        db_get_task(&self.db, sid, &tid).await
     }
 
     pub async fn kill_task(&self, sid: SessionId, tid: String) -> Result<Value> {
-        let id = ItemId::from_task_id(&tid).map_err(Error::bad)?;
-        if self.presence.local_owner(sid).is_none()
-            && let Some(peer_id) = self.remote_runner_id(sid)
-        {
-            if !self.net.is_peer_online(&peer_id) {
-                return Err(Error(
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    format!("session is active on node {peer_id}, which is not directly reachable from this node"),
-                ));
-            }
-            match self
+        ItemId::from_task_id(&tid).map_err(Error::bad)?;
+        if let Some(peer_id) = self.remote_runner_for_task(sid)? {
+            return match self
                 .exec_rpc(
                     &peer_id,
                     &ExecReq::KillTask {
@@ -2178,18 +2189,11 @@ impl ExecPlane {
                 )
                 .await?
             {
-                ExecResp::TaskKilled { result } => return Ok(result),
-                _ => return Err(Error::internal("unexpected remote KillTask response")),
-            }
+                ExecResp::TaskKilled { result } => Ok(result),
+                _ => Err(Error::internal("unexpected remote KillTask response")),
+            };
         }
-        self.db
-            .call(move |s| {
-                session(&s.conn, sid)?;
-                codemode::stop_task(s, sid, id).ok_or_else(|| {
-                    Error(axum::http::StatusCode::NOT_FOUND, "task is not active".into())
-                })
-            })
-            .await
+        db_kill_task(&self.db, sid, &tid).await
     }
 
     pub(crate) async fn run_event_relay(
@@ -2478,6 +2482,25 @@ impl ExecServer {
         let _ = send.finish();
     }
 
+    async fn send_err(send: &mut SendStream, status: u16, message: impl Into<String>) {
+        Self::send_reply(
+            send,
+            &ExecResp::Error {
+                status,
+                message: message.into(),
+            },
+        )
+        .await;
+    }
+
+    async fn send_result<T>(send: &mut SendStream, res: Result<T>, ok: impl FnOnce(T) -> ExecResp) {
+        let resp = match res {
+            Ok(v) => ok(v),
+            Err(e) => Self::to_wire_err(e),
+        };
+        Self::send_reply(send, &resp).await;
+    }
+
     fn to_wire_err(err: Error) -> ExecResp {
         ExecResp::Error {
             status: err.0.as_u16(),
@@ -2563,17 +2586,6 @@ impl ExecServer {
             }
         };
 
-        async fn deny(mut s: SendStream, msg: &str) {
-            ExecServer::send_reply(
-                &mut s,
-                &ExecResp::Error {
-                    status: 403,
-                    message: msg.to_owned(),
-                },
-            )
-            .await;
-        }
-
         match req {
             ExecReq::PresenceSync {
                 mut presence,
@@ -2583,25 +2595,22 @@ impl ExecServer {
                     presence.sessions.clear();
                 }
                 self.app.exec.apply_remote_presence(&from_peer, presence);
-                if want_reply {
+                let resp = if want_reply {
                     let mut reply_presence = self.app.exec.presence().local_snapshot();
                     if !peer_acl.data.sessions_read && !peer_acl.exec.control {
                         reply_presence.sessions.clear();
                     }
-                    Self::send_reply(
-                        &mut send,
-                        &ExecResp::Presence {
-                            presence: reply_presence,
-                        },
-                    )
-                    .await;
+                    ExecResp::Presence {
+                        presence: reply_presence,
+                    }
                 } else {
-                    Self::send_reply(&mut send, &ExecResp::Ack).await;
-                }
+                    ExecResp::Ack
+                };
+                Self::send_reply(&mut send, &resp).await;
             }
             ExecReq::CheckOccupancy { session_id, claim } => {
                 if !peer_acl.exec.run && !peer_acl.exec.control {
-                    deny(send, "peer lacks exec permission").await;
+                    Self::send_err(&mut send, 403, "peer lacks exec permission").await;
                     return;
                 }
                 let resp = self
@@ -2615,7 +2624,7 @@ impl ExecServer {
                 claim_id,
             } => {
                 if !peer_acl.exec.run && !peer_acl.exec.control {
-                    deny(send, "peer lacks exec permission").await;
+                    Self::send_err(&mut send, 403, "peer lacks exec permission").await;
                     return;
                 }
                 self.app
@@ -2626,33 +2635,29 @@ impl ExecServer {
             }
             ExecReq::StartRun { session_id } => {
                 if !peer_acl.exec.control {
-                    deny(send, "peer lacks exec.control permission").await;
+                    Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
                     return;
                 }
                 if !self_acl.exec.run {
-                    deny(send, "target node lacks exec.run permission").await;
+                    Self::send_err(&mut send, 403, "target node lacks exec.run permission").await;
                     return;
                 }
-                let resp = match self.app.exec.start_run_local(&self.app, session_id).await {
-                    Ok(session) => ExecResp::Session {
-                        session: json!(session),
-                    },
-                    Err(e) => Self::to_wire_err(e),
-                };
-                Self::send_reply(&mut send, &resp).await;
+                let res = self.app.exec.start_run_local(&self.app, session_id).await;
+                Self::send_result(&mut send, res, |session| ExecResp::Session {
+                    session: json!(session),
+                })
+                .await;
             }
             ExecReq::PauseRun { session_id, hard } => {
                 if !peer_acl.exec.control {
-                    deny(send, "peer lacks exec.control permission").await;
+                    Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
                     return;
                 }
-                let resp = match self.handle_pause_local(session_id, hard).await {
-                    Ok(session) => ExecResp::Session {
-                        session: json!(session),
-                    },
-                    Err(e) => Self::to_wire_err(e),
-                };
-                Self::send_reply(&mut send, &resp).await;
+                let res = self.handle_pause_local(session_id, hard).await;
+                Self::send_result(&mut send, res, |session| ExecResp::Session {
+                    session: json!(session),
+                })
+                .await;
             }
             ExecReq::EnqueueMessage {
                 session_id,
@@ -2661,157 +2666,85 @@ impl ExecServer {
                 attachments,
             } => {
                 if !peer_acl.exec.control {
-                    deny(send, "peer lacks exec.control permission").await;
+                    Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
                     return;
                 }
-                let resp = match self
+                let res = self
                     .handle_enqueue_local(session_id, content, idempotency_key, attachments)
-                    .await
-                {
-                    Ok((created, id)) => ExecResp::MessageEnqueued { id, created },
-                    Err(e) => Self::to_wire_err(e),
-                };
-                Self::send_reply(&mut send, &resp).await;
+                    .await;
+                Self::send_result(&mut send, res, |(created, id)| ExecResp::MessageEnqueued {
+                    id,
+                    created,
+                })
+                .await;
             }
             ExecReq::WithdrawMessage {
                 session_id,
                 message_id,
             } => {
                 if !peer_acl.exec.control {
-                    deny(send, "peer lacks exec.control permission").await;
+                    Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
                     return;
                 }
-                let resp = match self.handle_withdraw_local(session_id, message_id).await {
-                    Ok(()) => ExecResp::Ack,
-                    Err(e) => Self::to_wire_err(e),
-                };
-                Self::send_reply(&mut send, &resp).await;
+                let res = self.handle_withdraw_local(session_id, message_id).await;
+                Self::send_result(&mut send, res, |()| ExecResp::Ack).await;
             }
             ExecReq::PatchSession { session_id, fields } => {
                 if !peer_acl.exec.control {
-                    deny(send, "peer lacks exec.control permission").await;
+                    Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
                     return;
                 }
-                let resp = match self.handle_patch_local(session_id, fields).await {
-                    Ok(session) => ExecResp::Session {
-                        session: json!(session),
-                    },
-                    Err(e) => Self::to_wire_err(e),
-                };
-                Self::send_reply(&mut send, &resp).await;
+                let res = self.handle_patch_local(session_id, fields).await;
+                Self::send_result(&mut send, res, |session| ExecResp::Session {
+                    session: json!(session),
+                })
+                .await;
             }
             ExecReq::ListTasks {
                 session_id,
                 include_output,
             } => {
                 if !peer_acl.exec.control && !peer_acl.data.sessions_read {
-                    deny(send, "peer lacks session read/control permission").await;
+                    Self::send_err(&mut send, 403, "peer lacks session read/control permission").await;
                     return;
                 }
-                let resp = match self
-                    .app
-                    .db
-                    .call(move |s| {
-                        session(&s.conn, session_id)?;
-                        Ok(codemode::session_tasks_snapshot(
-                            s,
-                            session_id,
-                            include_output,
-                        ))
-                    })
-                    .await
-                {
-                    Ok(tasks) => ExecResp::Tasks { tasks },
-                    Err(e) => Self::to_wire_err(e),
-                };
-                Self::send_reply(&mut send, &resp).await;
+                let res = db_list_tasks(&self.app.db, session_id, include_output).await;
+                Self::send_result(&mut send, res, |tasks| ExecResp::Tasks { tasks }).await;
             }
             ExecReq::GetTask {
                 session_id,
                 task_id,
             } => {
                 if !peer_acl.exec.control && !peer_acl.data.sessions_read {
-                    deny(send, "peer lacks session read/control permission").await;
+                    Self::send_err(&mut send, 403, "peer lacks session read/control permission").await;
                     return;
                 }
-                let resp = match ItemId::from_task_id(&task_id).map_err(Error::bad) {
-                    Err(e) => Self::to_wire_err(e),
-                    Ok(id) => match self
-                        .app
-                        .db
-                        .call(move |s| {
-                            session(&s.conn, session_id)?;
-                            codemode::get_task_status(s, session_id, id)?.ok_or_else(|| {
-                                Error(
-                                    axum::http::StatusCode::NOT_FOUND,
-                                    "unknown codemode task in this session".into(),
-                                )
-                            })
-                        })
-                        .await
-                    {
-                        Ok(task) => ExecResp::Task { task },
-                        Err(e) => Self::to_wire_err(e),
-                    },
-                };
-                Self::send_reply(&mut send, &resp).await;
+                let res = db_get_task(&self.app.db, session_id, &task_id).await;
+                Self::send_result(&mut send, res, |task| ExecResp::Task { task }).await;
             }
             ExecReq::KillTask {
                 session_id,
                 task_id,
             } => {
                 if !peer_acl.exec.control {
-                    deny(send, "peer lacks exec.control permission").await;
+                    Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
                     return;
                 }
-                let resp = match ItemId::from_task_id(&task_id).map_err(Error::bad) {
-                    Err(e) => Self::to_wire_err(e),
-                    Ok(id) => match self
-                        .app
-                        .db
-                        .call(move |s| {
-                            session(&s.conn, session_id)?;
-                            codemode::stop_task(s, session_id, id).ok_or_else(|| {
-                                Error(
-                                    axum::http::StatusCode::NOT_FOUND,
-                                    "task is not active".into(),
-                                )
-                            })
-                        })
-                        .await
-                    {
-                        Ok(result) => ExecResp::TaskKilled { result },
-                        Err(e) => Self::to_wire_err(e),
-                    },
-                };
-                Self::send_reply(&mut send, &resp).await;
+                let res = db_kill_task(&self.app.db, session_id, &task_id).await;
+                Self::send_result(&mut send, res, |result| ExecResp::TaskKilled { result }).await;
             }
             ExecReq::SubscribeSessionEvents { session_id } => {
                 if !peer_acl.data.sessions_read && !peer_acl.exec.control {
-                    deny(send, "peer lacks sessions_read permission").await;
+                    Self::send_err(&mut send, 403, "peer lacks sessions_read permission").await;
                     return;
                 }
                 let Ok(_sse_permit) = self.sse_sem.try_acquire() else {
-                    Self::send_reply(
-                        &mut send,
-                        &ExecResp::Error {
-                            status: 429,
-                            message: "remote SSE relay limit reached".into(),
-                        },
-                    )
-                    .await;
+                    Self::send_err(&mut send, 429, "remote SSE relay limit reached").await;
                     return;
                 };
                 let peer_sse_sem = self.peer_sse_sem(&from_peer);
                 let Ok(_peer_sse_permit) = peer_sse_sem.try_acquire() else {
-                    Self::send_reply(
-                        &mut send,
-                        &ExecResp::Error {
-                            status: 429,
-                            message: "remote SSE relay per-peer limit reached".into(),
-                        },
-                    )
-                    .await;
+                    Self::send_err(&mut send, 429, "remote SSE relay per-peer limit reached").await;
                     return;
                 };
                 // Long-lived SSE streams use their own semaphores and must not hold short-RPC permits.
@@ -2822,16 +2755,11 @@ impl ExecServer {
             }
             ExecReq::OAuthCallback { server_id, url } => {
                 if !peer_acl.data.secrets_write || !self_acl.data.secrets_write {
-                    deny(send, "peer lacks secrets_write permission").await;
+                    Self::send_err(&mut send, 403, "peer lacks secrets_write permission").await;
                     return;
                 }
-                let resp = match crate::mcp::oauth::complete_local(&self.app.db, server_id, &url)
-                    .await
-                {
-                    Ok(()) => ExecResp::Ack,
-                    Err(e) => Self::to_wire_err(e),
-                };
-                Self::send_reply(&mut send, &resp).await;
+                let res = crate::mcp::oauth::complete_local(&self.app.db, server_id, &url).await;
+                Self::send_result(&mut send, res, |()| ExecResp::Ack).await;
             }
         }
     }

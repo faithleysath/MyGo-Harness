@@ -613,6 +613,26 @@ pub struct SessionDelta {
     pub advanced_mut_vector: BTreeMap<String, i64>,
 }
 
+impl SessionDelta {
+    fn empty(session_id: SessionId, deleted: bool) -> Self {
+        Self {
+            session_id,
+            deleted,
+            has_more: false,
+            attachments: Vec::new(),
+            items: Vec::new(),
+            context_nodes: Vec::new(),
+            context_edges: Vec::new(),
+            node_layout: Vec::new(),
+            turn_settled: Vec::new(),
+            invalidated_warnings: Vec::new(),
+            pruned_context_nodes: Vec::new(),
+            advanced_vector: BTreeMap::new(),
+            advanced_mut_vector: BTreeMap::new(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct CatalogMergeOutcome {
     pub changed: bool,
@@ -1561,34 +1581,24 @@ fn cleanup_deleted_session_data(tx: &mut DbTx<'_>, sid: SessionId) -> Result<()>
     let conn = tx.conn;
     conn.prepare_cached("UPDATE llm_calls SET session_id=NULL WHERE session_id=?")?
         .execute([sid])?;
-    conn.prepare_cached("DELETE FROM active_context WHERE session_id=?")?
-        .execute([sid])?;
-    conn.prepare_cached("DELETE FROM active_system_blocks WHERE session_id=?")?
-        .execute([sid])?;
-    conn.prepare_cached("DELETE FROM pending_inputs WHERE session_id=?")?
-        .execute([sid])?;
-    conn.prepare_cached("DELETE FROM session_leaves WHERE session_id=?")?
-        .execute([sid])?;
-    conn.prepare_cached("DELETE FROM turn_settled WHERE session_id=?")?
-        .execute([sid])?;
-    conn.prepare_cached("DELETE FROM invalidated_warnings WHERE session_id=?")?
-        .execute([sid])?;
-    conn.prepare_cached("DELETE FROM pruned_context_nodes WHERE session_id=?")?
-        .execute([sid])?;
-    conn.prepare_cached("DELETE FROM context_edges WHERE session_id=?")?
-        .execute([sid])?;
-    conn.prepare_cached("DELETE FROM node_layout WHERE session_id=?")?
-        .execute([sid])?;
-    conn.prepare_cached("DELETE FROM context_nodes WHERE session_id=?")?
-        .execute([sid])?;
-    conn.prepare_cached("DELETE FROM unattached_items WHERE session_id=?")?
-        .execute([sid])?;
-    conn.prepare_cached("DELETE FROM items WHERE session_id=?")?
-        .execute([sid])?;
-    conn.prepare_cached("DELETE FROM item_attachments WHERE session_id=?")?
-        .execute([sid])?;
-    conn.prepare_cached("DELETE FROM sync_hot_sessions WHERE session_id=?")?
-        .execute([sid])?;
+    for sql in [
+        "DELETE FROM active_context WHERE session_id=?",
+        "DELETE FROM active_system_blocks WHERE session_id=?",
+        "DELETE FROM pending_inputs WHERE session_id=?",
+        "DELETE FROM session_leaves WHERE session_id=?",
+        "DELETE FROM turn_settled WHERE session_id=?",
+        "DELETE FROM invalidated_warnings WHERE session_id=?",
+        "DELETE FROM pruned_context_nodes WHERE session_id=?",
+        "DELETE FROM context_edges WHERE session_id=?",
+        "DELETE FROM node_layout WHERE session_id=?",
+        "DELETE FROM context_nodes WHERE session_id=?",
+        "DELETE FROM unattached_items WHERE session_id=?",
+        "DELETE FROM items WHERE session_id=?",
+        "DELETE FROM item_attachments WHERE session_id=?",
+        "DELETE FROM sync_hot_sessions WHERE session_id=?",
+    ] {
+        conn.prepare_cached(sql)?.execute([sid])?;
+    }
     conn.prepare_cached("DELETE FROM sync_vectors WHERE scope=?1 OR scope=?2")?
         .execute(params![session_scope(sid), session_mut_scope(sid)])?;
     Ok(())
@@ -1697,6 +1707,22 @@ pub fn load_mcp_wire(conn: &Connection, id: McpServerId) -> Result<Option<McpSer
 
 macro_rules! provider_wire_sql {
     ($from:literal) => { concat!("SELECT llm_providers.id,name,name_ts,base_url,api_key,endpoint_ts,protocol,protocol_ts,archived_at,archived_ts,sync_rev", $from) };
+}
+
+macro_rules! model_wire_sql {
+    ($from:literal) => { concat!("SELECT llm_models.id,provider_id,model_key,identity_ts,context_window_tokens,context_window_ts,max_output_tokens,max_output_ts,input_modalities,input_modalities_ts,reasoning_efforts,reasoning_efforts_ts,cache_ttls,cache_ttls_ts,pricing,pricing_ts,archived_at,archived_ts,sync_rev", $from) };
+}
+
+macro_rules! profile_wire_sql {
+    ($from:literal) => { concat!("SELECT profiles.id,name,name_ts,description,description_ts,model_id,reasoning_effort,cache_ttl,selection_ts,system_blocks_json,system_blocks_ts,content_blocks_json,content_blocks_ts,extensions_json,extensions_ts,deleted,deleted_ts,sync_rev", $from) };
+}
+
+macro_rules! session_wire_sql {
+    ($from:literal) => { concat!("SELECT sessions.id,title,title_ts,created_at,updated_at,status,last_error,status_ts,model_id,reasoning_effort,cache_ttl,selection_ts,profile_id,extensions_json,extensions_ts,active_head,active_head_ts,deleted,sync_rev", $from) };
+}
+
+macro_rules! context_node_wire_sql {
+    ($from:literal) => { concat!("SELECT context_nodes.id,session_id,depth,kind,item_id,turn_group_id,payload,send_to_llm,payload_ts,mut_node_id,mut_seq,origin_node_id,origin_seq", $from) };
 }
 
 fn provider_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderWire> {
@@ -1809,160 +1835,57 @@ pub fn merge_model_wire(tx: &mut DbTx<'_>, w: &ModelWire) -> Result<(bool, Optio
         "[]".to_owned()
     };
 
-    let local = conn
-        .prepare_cached(
-            "SELECT provider_id, model_key, identity_ts,
-                    context_window_tokens, context_window_ts,
-                    max_output_tokens, max_output_ts,
-                    input_modalities, input_modalities_ts,
-                    reasoning_efforts, reasoning_efforts_ts,
-                    cache_ttls, cache_ttls_ts,
-                    pricing, pricing_ts, archived_at, archived_ts
-             FROM llm_models WHERE id=?",
-        )?
-        .query_row([w.id], |r| {
-            Ok((
-                r.get::<_, ProviderId>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<i64>>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, Option<i64>>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
-                r.get::<_, String>(8)?,
-                r.get::<_, String>(9)?,
-                r.get::<_, String>(10)?,
-                r.get::<_, String>(11)?,
-                r.get::<_, String>(12)?,
-                r.get::<_, Option<String>>(13)?,
-                r.get::<_, String>(14)?,
-                r.get::<_, Option<i64>>(15)?,
-                r.get::<_, String>(16)?,
-            ))
-        })
+    let mut local = conn
+        .prepare_cached(model_wire_sql!(" FROM llm_models WHERE id=?1"))?
+        .query_row([w.id], model_wire_from_row)
         .optional()?;
-
-    let (
-        provider_id,
-        model_key,
-        identity_ts,
-        cw,
-        cw_ts,
-        max_output,
-        max_output_ts,
-        modalities,
-        modalities_ts,
-        efforts,
-        efforts_ts,
-        cache_ttls,
-        cache_ttls_ts,
-        pricing,
-        pricing_ts,
-        archived_at,
-        archived_ts,
-    ) = match local {
-        None => (
-            w.provider_id,
-            w.model_key.clone(),
-            w.identity_ts.clone(),
-            w.context_window_tokens,
-            w.context_window_ts.clone(),
-            w.max_output_tokens,
-            w.max_output_ts.clone(),
-            w.input_modalities.clone(),
-            w.input_modalities_ts.clone(),
-            w.reasoning_efforts.clone(),
-            w.reasoning_efforts_ts.clone(),
-            wire_cache_ttls,
-            w.cache_ttls_ts.clone(),
-            w.pricing.clone(),
-            w.pricing_ts.clone(),
-            w.archived_at,
-            w.archived_ts.clone(),
-        ),
-        Some((
-            mut provider_id,
-            mut model_key,
-            mut identity_ts,
-            mut cw,
-            mut cw_ts,
-            mut max_output,
-            mut max_output_ts,
-            mut modalities,
-            mut modalities_ts,
-            mut efforts,
-            mut efforts_ts,
-            mut cache_ttls,
-            mut cache_ttls_ts,
-            mut pricing,
-            mut pricing_ts,
-            mut archived_at,
-            mut archived_ts,
-        )) => {
-            let mut changed = false;
-            changed |= lww_take_pair(
-                &mut provider_id,
-                &mut model_key,
-                &mut identity_ts,
+    let mut incoming;
+    let merged = match local.as_mut() {
+        None => {
+            incoming = w.clone();
+            incoming.cache_ttls = wire_cache_ttls;
+            &incoming
+        }
+        Some(m) => {
+            let mut changed = lww_take_pair(
+                &mut m.provider_id,
+                &mut m.model_key,
+                &mut m.identity_ts,
                 w.provider_id,
                 w.model_key.clone(),
                 &w.identity_ts,
             );
-            changed |= lww_take(&mut cw, &mut cw_ts, w.context_window_tokens, &w.context_window_ts);
             changed |= lww_take(
-                &mut max_output,
-                &mut max_output_ts,
+                &mut m.context_window_tokens,
+                &mut m.context_window_ts,
+                w.context_window_tokens,
+                &w.context_window_ts,
+            );
+            changed |= lww_take(
+                &mut m.max_output_tokens,
+                &mut m.max_output_ts,
                 w.max_output_tokens,
                 &w.max_output_ts,
             );
             changed |= lww_take(
-                &mut modalities,
-                &mut modalities_ts,
+                &mut m.input_modalities,
+                &mut m.input_modalities_ts,
                 w.input_modalities.clone(),
                 &w.input_modalities_ts,
             );
             changed |= lww_take(
-                &mut efforts,
-                &mut efforts_ts,
+                &mut m.reasoning_efforts,
+                &mut m.reasoning_efforts_ts,
                 w.reasoning_efforts.clone(),
                 &w.reasoning_efforts_ts,
             );
-            changed |= lww_take(
-                &mut cache_ttls,
-                &mut cache_ttls_ts,
-                wire_cache_ttls,
-                &w.cache_ttls_ts,
-            );
-            changed |= lww_take(&mut pricing, &mut pricing_ts, w.pricing.clone(), &w.pricing_ts);
-            changed |= lww_take(
-                &mut archived_at,
-                &mut archived_ts,
-                w.archived_at,
-                &w.archived_ts,
-            );
+            changed |= lww_take(&mut m.cache_ttls, &mut m.cache_ttls_ts, wire_cache_ttls, &w.cache_ttls_ts);
+            changed |= lww_take(&mut m.pricing, &mut m.pricing_ts, w.pricing.clone(), &w.pricing_ts);
+            changed |= lww_take(&mut m.archived_at, &mut m.archived_ts, w.archived_at, &w.archived_ts);
             if !changed {
                 return Ok((false, None));
             }
-            (
-                provider_id,
-                model_key,
-                identity_ts,
-                cw,
-                cw_ts,
-                max_output,
-                max_output_ts,
-                modalities,
-                modalities_ts,
-                efforts,
-                efforts_ts,
-                cache_ttls,
-                cache_ttls_ts,
-                pricing,
-                pricing_ts,
-                archived_at,
-                archived_ts,
-            )
+            &*m
         }
     };
 
@@ -1990,23 +1913,23 @@ pub fn merge_model_wire(tx: &mut DbTx<'_>, w: &ModelWire) -> Result<(bool, Optio
     )?
     .execute(params![
         w.id,
-        provider_id,
-        model_key,
-        identity_ts,
-        cw,
-        cw_ts,
-        max_output,
-        max_output_ts,
-        modalities,
-        modalities_ts,
-        efforts,
-        efforts_ts,
-        cache_ttls,
-        cache_ttls_ts,
-        pricing,
-        pricing_ts,
-        archived_at,
-        archived_ts,
+        merged.provider_id,
+        merged.model_key,
+        merged.identity_ts,
+        merged.context_window_tokens,
+        merged.context_window_ts,
+        merged.max_output_tokens,
+        merged.max_output_ts,
+        merged.input_modalities,
+        merged.input_modalities_ts,
+        merged.reasoning_efforts,
+        merged.reasoning_efforts_ts,
+        merged.cache_ttls,
+        merged.cache_ttls_ts,
+        merged.pricing,
+        merged.pricing_ts,
+        merged.archived_at,
+        merged.archived_ts,
         rev
     ])?;
     Ok((true, Some(w.id)))
@@ -2513,96 +2436,59 @@ pub fn merge_profile_wire(tx: &mut DbTx<'_>, w: &ProfileWire) -> Result<bool> {
         tx.observe_hlc(ts)?;
     }
     let conn = tx.conn;
-    let local = conn
-        .prepare_cached(
-            "SELECT name, name_ts, description, description_ts,
-                    model_id, reasoning_effort, cache_ttl, selection_ts,
-                    system_blocks_json, system_blocks_ts,
-                    content_blocks_json, content_blocks_ts,
-                    extensions_json, extensions_ts,
-                    deleted, deleted_ts
-             FROM profiles WHERE id=?1",
-        )?
-        .query_row([w.id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, ModelId>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, String>(7)?,
-                r.get::<_, String>(8)?,
-                r.get::<_, String>(9)?,
-                r.get::<_, String>(10)?,
-                r.get::<_, String>(11)?,
-                r.get::<_, String>(12)?,
-                r.get::<_, String>(13)?,
-                r.get::<_, bool>(14)?,
-                r.get::<_, String>(15)?,
-            ))
-        })
+    let mut local = conn
+        .prepare_cached(profile_wire_sql!(" FROM profiles WHERE id=?1"))?
+        .query_row([w.id], profile_wire_from_row)
         .optional()?;
     let wire_ttl = sanitize_cache_ttl(w.cache_ttl.as_deref());
-    let merged = match local {
-        None => (
-            w.name.clone(),
-            w.name_ts.clone(),
-            w.description.clone(),
-            w.description_ts.clone(),
-            w.model_id,
-            w.reasoning_effort.clone(),
-            wire_ttl,
-            w.selection_ts.clone(),
-            w.system_blocks_json.clone(),
-            w.system_blocks_ts.clone(),
-            w.content_blocks_json.clone(),
-            w.content_blocks_ts.clone(),
-            w.extensions_json.clone(),
-            w.extensions_ts.clone(),
-            w.deleted,
-            w.deleted_ts.clone(),
-        ),
-        Some((
-            mut name,
-            mut name_ts,
-            mut desc,
-            mut desc_ts,
-            mut mid,
-            mut eff,
-            mut ttl,
-            mut sel_ts,
-            mut sb,
-            mut sb_ts,
-            mut cb,
-            mut cb_ts,
-            mut ext,
-            mut ext_ts,
-            mut del,
-            mut del_ts,
-        )) => {
-            let mut changed = false;
-            changed |= lww_take(&mut name, &mut name_ts, w.name.clone(), &w.name_ts);
-            changed |= lww_take(&mut desc, &mut desc_ts, w.description.clone(), &w.description_ts);
+    let mut incoming;
+    let merged = match local.as_mut() {
+        None => {
+            incoming = w.clone();
+            incoming.cache_ttl = wire_ttl;
+            &incoming
+        }
+        Some(p) => {
+            let mut changed = lww_take(&mut p.name, &mut p.name_ts, w.name.clone(), &w.name_ts);
+            changed |= lww_take(
+                &mut p.description,
+                &mut p.description_ts,
+                w.description.clone(),
+                &w.description_ts,
+            );
             changed |= lww_take_triple(
-                &mut mid,
-                &mut eff,
-                &mut ttl,
-                &mut sel_ts,
+                &mut p.model_id,
+                &mut p.reasoning_effort,
+                &mut p.cache_ttl,
+                &mut p.selection_ts,
                 w.model_id,
                 w.reasoning_effort.clone(),
                 wire_ttl,
                 &w.selection_ts,
             );
-            changed |= lww_take(&mut sb, &mut sb_ts, w.system_blocks_json.clone(), &w.system_blocks_ts);
-            changed |= lww_take(&mut cb, &mut cb_ts, w.content_blocks_json.clone(), &w.content_blocks_ts);
-            changed |= lww_take(&mut ext, &mut ext_ts, w.extensions_json.clone(), &w.extensions_ts);
-            changed |= lww_take(&mut del, &mut del_ts, w.deleted, &w.deleted_ts);
+            changed |= lww_take(
+                &mut p.system_blocks_json,
+                &mut p.system_blocks_ts,
+                w.system_blocks_json.clone(),
+                &w.system_blocks_ts,
+            );
+            changed |= lww_take(
+                &mut p.content_blocks_json,
+                &mut p.content_blocks_ts,
+                w.content_blocks_json.clone(),
+                &w.content_blocks_ts,
+            );
+            changed |= lww_take(
+                &mut p.extensions_json,
+                &mut p.extensions_ts,
+                w.extensions_json.clone(),
+                &w.extensions_ts,
+            );
+            changed |= lww_take(&mut p.deleted, &mut p.deleted_ts, w.deleted, &w.deleted_ts);
             if !changed {
                 return Ok(false);
             }
-            (name, name_ts, desc, desc_ts, mid, eff, ttl, sel_ts, sb, sb_ts, cb, cb_ts, ext, ext_ts, del, del_ts)
+            &*p
         }
     };
     let rev = next_catalog_rev(conn)?;
@@ -2628,22 +2514,22 @@ pub fn merge_profile_wire(tx: &mut DbTx<'_>, w: &ProfileWire) -> Result<bool> {
     )?
     .execute(params![
         w.id,
-        merged.0,
-        merged.1,
-        merged.2,
-        merged.3,
-        merged.4,
-        merged.5,
-        merged.6,
-        merged.7,
-        merged.8,
-        merged.9,
-        merged.10,
-        merged.11,
-        merged.12,
-        merged.13,
-        merged.14,
-        merged.15,
+        merged.name,
+        merged.name_ts,
+        merged.description,
+        merged.description_ts,
+        merged.model_id,
+        merged.reasoning_effort,
+        merged.cache_ttl,
+        merged.selection_ts,
+        merged.system_blocks_json,
+        merged.system_blocks_ts,
+        merged.content_blocks_json,
+        merged.content_blocks_ts,
+        merged.extensions_json,
+        merged.extensions_ts,
+        merged.deleted,
+        merged.deleted_ts,
         rev
     ])?;
     Ok(true)
@@ -2759,39 +2645,12 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
     }
     let conn = tx.conn;
 
-    let local = conn
-        .prepare_cached(
-            "SELECT title, title_ts, created_at, updated_at,
-                    status, last_error, status_ts,
-                    model_id, reasoning_effort, cache_ttl, selection_ts,
-                    profile_id, extensions_json, extensions_ts,
-                    active_head, active_head_ts, deleted
-             FROM sessions WHERE id=?",
-        )?
-        .query_row([w.id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
-                r.get::<_, Option<String>>(8)?,
-                r.get::<_, Option<String>>(9)?,
-                r.get::<_, String>(10)?,
-                r.get::<_, Option<ProfileId>>(11)?,
-                r.get::<_, String>(12)?,
-                r.get::<_, String>(13)?,
-                r.get::<_, Option<ContextNodeId>>(14)?,
-                r.get::<_, String>(15)?,
-                r.get::<_, bool>(16)?,
-            ))
-        })
+    let mut local = conn
+        .prepare_cached(session_wire_sql!(" FROM sessions WHERE id=?1"))?
+        .query_row([w.id], session_wire_from_row)
         .optional()?;
 
-    if local.as_ref().is_some_and(|r| r.16) {
+    if local.as_ref().is_some_and(|s| s.deleted) {
         return Ok(SessionMergeResult::Unchanged);
     }
     if w.deleted {
@@ -2828,144 +2687,80 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
     } else {
         "[]".to_owned()
     };
-    let bounded_wire_err = crate::calls::truncate_utf8(
-        w.last_error.as_str(),
-        crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES,
-    );
     let wire_err = if wire_status == "paused" {
-        bounded_wire_err.as_str()
+        crate::calls::truncate_utf8(
+            w.last_error.as_str(),
+            crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES,
+        )
     } else {
-        ""
+        String::new()
     };
 
-    let (
-        title,
-        title_ts,
-        created_at,
-        updated_at,
-        status,
-        last_error,
-        status_ts,
-        model_id,
-        reasoning_effort,
-        cache_ttl,
-        selection_ts,
-        profile_id,
-        extensions_json,
-        extensions_ts,
-        active_head,
-        active_head_ts,
-        check_context,
-    ) = match local {
-        None => (
-            w.title.clone(),
-            w.title_ts.clone(),
-            w.created_at,
-            w.updated_at,
-            wire_status.to_owned(),
-            wire_err.to_owned(),
-            w.status_ts.clone(),
-            w.model_id.clone(),
-            w.reasoning_effort.clone(),
-            wire_cache_ttl,
-            w.selection_ts.clone(),
-            w.profile_id,
-            wire_exts,
-            w.extensions_ts.clone(),
-            w.active_head,
-            w.active_head_ts.clone(),
-            w.active_head.is_some(),
-        ),
-        Some((
-            mut title,
-            mut title_ts,
-            created_at,
-            mut updated_at,
-            mut status,
-            mut last_error,
-            mut status_ts,
-            mut model_id,
-            mut reasoning_effort,
-            mut cache_ttl,
-            mut selection_ts,
-            mut profile_id,
-            mut extensions_json,
-            mut extensions_ts,
-            mut active_head,
-            mut active_head_ts,
-            _,
-        )) => {
-            let mut changed = lww_take(&mut title, &mut title_ts, w.title.clone(), &w.title_ts);
-            let next_created = if created_at == 0 || (w.created_at > 0 && w.created_at < created_at) {
+    let mut incoming;
+    let (merged, check_context) = match local.as_mut() {
+        None => {
+            incoming = w.clone();
+            incoming.status = wire_status.to_owned();
+            incoming.last_error = wire_err;
+            incoming.cache_ttl = wire_cache_ttl;
+            incoming.extensions_json = wire_exts;
+            (&incoming, w.active_head.is_some())
+        }
+        Some(s) => {
+            let mut changed = lww_take(&mut s.title, &mut s.title_ts, w.title.clone(), &w.title_ts);
+            let next_created = if s.created_at == 0 || (w.created_at > 0 && w.created_at < s.created_at) {
                 w.created_at
             } else {
-                created_at
+                s.created_at
             };
-            if next_created != created_at {
+            if next_created != s.created_at {
+                s.created_at = next_created;
                 changed = true;
             }
-            if w.updated_at > updated_at {
-                updated_at = w.updated_at;
+            if w.updated_at > s.updated_at {
+                s.updated_at = w.updated_at;
                 changed = true;
             }
             changed |= lww_take_pair(
-                &mut status,
-                &mut last_error,
-                &mut status_ts,
+                &mut s.status,
+                &mut s.last_error,
+                &mut s.status_ts,
                 wire_status.to_owned(),
-                wire_err.to_owned(),
+                wire_err,
                 &w.status_ts,
             );
             if !w.model_id.is_empty() {
                 changed |= lww_take_triple(
-                    &mut model_id,
-                    &mut reasoning_effort,
-                    &mut cache_ttl,
-                    &mut selection_ts,
+                    &mut s.model_id,
+                    &mut s.reasoning_effort,
+                    &mut s.cache_ttl,
+                    &mut s.selection_ts,
                     w.model_id.clone(),
                     w.reasoning_effort.clone(),
                     wire_cache_ttl,
                     &w.selection_ts,
                 );
             }
-            if profile_id.is_none() && w.profile_id.is_some() {
-                profile_id = w.profile_id;
+            if s.profile_id.is_none() && w.profile_id.is_some() {
+                s.profile_id = w.profile_id;
                 changed = true;
             }
             changed |= lww_take(
-                &mut extensions_json,
-                &mut extensions_ts,
+                &mut s.extensions_json,
+                &mut s.extensions_ts,
                 wire_exts,
                 &w.extensions_ts,
             );
             let head_changed = lww_take(
-                &mut active_head,
-                &mut active_head_ts,
+                &mut s.active_head,
+                &mut s.active_head_ts,
                 w.active_head,
                 &w.active_head_ts,
             );
             if !(changed || head_changed) {
                 return Ok(SessionMergeResult::Unchanged);
             }
-            (
-                title,
-                title_ts,
-                next_created,
-                updated_at,
-                status,
-                last_error,
-                status_ts,
-                model_id,
-                reasoning_effort,
-                cache_ttl,
-                selection_ts,
-                profile_id,
-                extensions_json,
-                extensions_ts,
-                active_head,
-                active_head_ts,
-                head_changed,
-            )
+            (&*s, head_changed)
         }
     };
 
@@ -2990,22 +2785,22 @@ pub fn merge_session_wire(tx: &mut DbTx<'_>, w: &SessionWire) -> Result<SessionM
     )?
     .execute(params![
         w.id,
-        title,
-        title_ts,
-        created_at,
-        updated_at,
-        status,
-        last_error,
-        status_ts,
-        model_id,
-        reasoning_effort,
-        cache_ttl,
-        selection_ts,
-        profile_id,
-        extensions_json,
-        extensions_ts,
-        active_head,
-        active_head_ts,
+        merged.title,
+        merged.title_ts,
+        merged.created_at,
+        merged.updated_at,
+        merged.status,
+        merged.last_error,
+        merged.status_ts,
+        merged.model_id,
+        merged.reasoning_effort,
+        merged.cache_ttl,
+        merged.selection_ts,
+        merged.profile_id,
+        merged.extensions_json,
+        merged.extensions_ts,
+        merged.active_head,
+        merged.active_head_ts,
         rev
     ])?;
 
@@ -3594,15 +3389,7 @@ pub fn apply_session_delta(
                     ])?;
                 if ins > 0 {
                     if node.kind == "content_block" {
-                        let mut att_refs = HashSet::new();
-                        collect_attachment_refs_from_item(&node.payload, &mut att_refs);
-                        for aid in att_refs {
-                            tx.prepare_cached(
-                                "INSERT INTO item_attachments(session_id, item_id, attachment_id)
-                                 VALUES(?1, ?2, ?3) ON CONFLICT DO NOTHING",
-                            )?
-                            .execute(params![sid, node.id.as_str(), aid])?;
-                        }
+                        index_content_block_attachments(tx.conn, sid, node.id, &node.payload, false)?;
                     }
                     on_context_node_inserted(tx.conn, sid, node.item_id, &mut keys)?;
                     out.changed = true;
@@ -3627,19 +3414,7 @@ pub fn apply_session_delta(
                     node.mut_seq
                 ])?;
                 if node.kind == "content_block" {
-                    tx.prepare_cached(
-                        "DELETE FROM item_attachments WHERE session_id=?1 AND item_id=?2",
-                    )?
-                    .execute(params![sid, node.id.as_str()])?;
-                    let mut att_refs = HashSet::new();
-                    collect_attachment_refs_from_item(&node.payload, &mut att_refs);
-                    for aid in att_refs {
-                        tx.prepare_cached(
-                            "INSERT INTO item_attachments(session_id, item_id, attachment_id)
-                             VALUES(?1, ?2, ?3) ON CONFLICT DO NOTHING",
-                        )?
-                        .execute(params![sid, node.id.as_str(), aid])?;
-                    }
+                    index_content_block_attachments(tx.conn, sid, node.id, &node.payload, true)?;
                 }
                 tx.invalidate_validation(sid);
                 out.changed = true;
@@ -4112,6 +3887,47 @@ fn call_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LlmCallWire> {
     })
 }
 
+fn context_node_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ContextNodeWire> {
+    Ok(ContextNodeWire {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        depth: r.get(2)?,
+        kind: r.get(3)?,
+        item_id: r.get(4)?,
+        turn_group_id: r.get(5)?,
+        payload: r.get(6)?,
+        send_to_llm: r.get::<_, i64>(7)? != 0,
+        payload_ts: r.get(8)?,
+        mut_node_id: r.get(9)?,
+        mut_seq: r.get(10)?,
+        origin_node_id: r.get(11)?,
+        origin_seq: r.get(12)?,
+    })
+}
+
+fn est_wire_bytes(raw_bytes: i64, fallback: usize, mul: usize, add: usize) -> usize {
+    usize::try_from(raw_bytes)
+        .unwrap_or(fallback)
+        .saturating_mul(mul)
+        .saturating_add(add)
+}
+
+fn push_catalog_metas<P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+    decode: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<CatalogMeta>,
+    metas: &mut Vec<CatalogMeta>,
+    safe_ceiling: &mut i64,
+) -> Result<()> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let list = stmt
+        .query_map(params, decode)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    collect_bounded_metas(list, |m| m.sync_rev, metas, safe_ceiling);
+    Ok(())
+}
+
 pub fn read_catalog_delta(
     conn: &Connection,
     has_octet_length: bool,
@@ -4132,183 +3948,177 @@ pub fn read_catalog_delta(
     }
     let mut metas: Vec<CatalogMeta> = Vec::new();
     let mut safe_ceiling = i64::MAX;
+    let page = params![since_rev, DELTA_PAGE_LIMIT as i64];
 
     if peer_scopes.catalog_read || peer_scopes.secrets_read {
-        let mut stmt = conn.prepare_cached(size_sql!(has_octet_length,
-            "SELECT id, sync_rev,
-                    octet_length(name) + octet_length(base_url)
-                    + coalesce(octet_length(api_key), 0) + length(protocol) + length(protocol_ts) + 192
-             FROM llm_providers WHERE sync_rev > ?1
-             ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"))?;
-        let list = stmt
-            .query_map(params![since_rev, DELTA_PAGE_LIMIT as i64], |r| {
-                let raw_bytes: i64 = r.get(2)?;
-                Ok(CatalogMeta {
-                    sync_rev: r.get(1)?,
-                    est_bytes: usize::try_from(raw_bytes).unwrap_or(256).saturating_mul(2).saturating_add(192),
-                    key: CatalogKey::Provider(r.get(0)?),
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        collect_bounded_metas(list, |m| m.sync_rev, &mut metas, &mut safe_ceiling);
+        push_catalog_metas(
+            conn,
+            size_sql!(
+                has_octet_length,
+                "SELECT id, sync_rev,
+                        octet_length(name) + octet_length(base_url)
+                        + coalesce(octet_length(api_key), 0) + length(protocol) + length(protocol_ts) + 192
+                 FROM llm_providers WHERE sync_rev > ?1
+                 ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
+            ),
+            page,
+            |r| Ok(CatalogMeta {
+                sync_rev: r.get(1)?,
+                est_bytes: est_wire_bytes(r.get(2)?, 256, 2, 192),
+                key: CatalogKey::Provider(r.get(0)?),
+            }),
+            &mut metas,
+            &mut safe_ceiling,
+        )?;
     }
 
     if peer_scopes.catalog_read {
-        let mut stmt = conn.prepare_cached(size_sql!(
-            has_octet_length,
-            "SELECT id, sync_rev,
-                    octet_length(model_key) + octet_length(input_modalities)
-                    + octet_length(reasoning_efforts) + octet_length(max_output_ts)
-                    + coalesce(octet_length(pricing), 0) + 320
-             FROM llm_models WHERE sync_rev > ?1
-             ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
-        ))?;
-        let list = stmt
-            .query_map(params![since_rev, DELTA_PAGE_LIMIT as i64], |r| {
-                let raw_bytes: i64 = r.get(2)?;
-                Ok(CatalogMeta {
-                    sync_rev: r.get(1)?,
-                    est_bytes: usize::try_from(raw_bytes).unwrap_or(256).saturating_mul(2).saturating_add(256),
-                    key: CatalogKey::Model(r.get(0)?),
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        collect_bounded_metas(list, |m| m.sync_rev, &mut metas, &mut safe_ceiling);
-
-        let mut pstmt = conn.prepare_cached(size_sql!(
-            has_octet_length,
-            "SELECT id, sync_rev,
-                    octet_length(name) + octet_length(description)
-                    + octet_length(system_blocks_json) + octet_length(content_blocks_json)
-                    + octet_length(extensions_json) + 512
-             FROM profiles WHERE sync_rev > ?1
-             ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
-        ))?;
-        let plist = pstmt
-            .query_map(params![since_rev, DELTA_PAGE_LIMIT as i64], |r| {
-                let raw_bytes: i64 = r.get(2)?;
-                Ok(CatalogMeta {
-                    sync_rev: r.get(1)?,
-                    est_bytes: usize::try_from(raw_bytes).unwrap_or(512).saturating_mul(2).saturating_add(256),
-                    key: CatalogKey::Profile(r.get(0)?),
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        collect_bounded_metas(plist, |m| m.sync_rev, &mut metas, &mut safe_ceiling);
-
-        let mut estmt = conn.prepare_cached(size_sql!(
-            has_octet_length,
-            "SELECT id, sync_rev,
-                    octet_length(manifest_json) + octet_length(config_json) + 384
-             FROM extensions WHERE scope = 'cluster' AND sync_rev > ?1
-             ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
-        ))?;
-        let elist = estmt
-            .query_map(params![since_rev, DELTA_PAGE_LIMIT as i64], |r| {
-                let raw_bytes: i64 = r.get(2)?;
-                Ok(CatalogMeta {
-                    sync_rev: r.get(1)?,
-                    est_bytes: usize::try_from(raw_bytes).unwrap_or(512).saturating_mul(2).saturating_add(256),
-                    key: CatalogKey::Extension(r.get(0)?),
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        collect_bounded_metas(elist, |m| m.sync_rev, &mut metas, &mut safe_ceiling);
-
-        let mut fstmt = conn.prepare_cached(
+        push_catalog_metas(
+            conn,
+            size_sql!(
+                has_octet_length,
+                "SELECT id, sync_rev,
+                        octet_length(model_key) + octet_length(input_modalities)
+                        + octet_length(reasoning_efforts) + octet_length(max_output_ts)
+                        + coalesce(octet_length(pricing), 0) + 320
+                 FROM llm_models WHERE sync_rev > ?1
+                 ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
+            ),
+            page,
+            |r| Ok(CatalogMeta {
+                sync_rev: r.get(1)?,
+                est_bytes: est_wire_bytes(r.get(2)?, 256, 2, 256),
+                key: CatalogKey::Model(r.get(0)?),
+            }),
+            &mut metas,
+            &mut safe_ceiling,
+        )?;
+        push_catalog_metas(
+            conn,
+            size_sql!(
+                has_octet_length,
+                "SELECT id, sync_rev,
+                        octet_length(name) + octet_length(description)
+                        + octet_length(system_blocks_json) + octet_length(content_blocks_json)
+                        + octet_length(extensions_json) + 512
+                 FROM profiles WHERE sync_rev > ?1
+                 ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
+            ),
+            page,
+            |r| Ok(CatalogMeta {
+                sync_rev: r.get(1)?,
+                est_bytes: est_wire_bytes(r.get(2)?, 512, 2, 256),
+                key: CatalogKey::Profile(r.get(0)?),
+            }),
+            &mut metas,
+            &mut safe_ceiling,
+        )?;
+        push_catalog_metas(
+            conn,
+            size_sql!(
+                has_octet_length,
+                "SELECT id, sync_rev,
+                        octet_length(manifest_json) + octet_length(config_json) + 384
+                 FROM extensions WHERE scope = 'cluster' AND sync_rev > ?1
+                 ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
+            ),
+            page,
+            |r| Ok(CatalogMeta {
+                sync_rev: r.get(1)?,
+                est_bytes: est_wire_bytes(r.get(2)?, 512, 2, 256),
+                key: CatalogKey::Extension(r.get(0)?),
+            }),
+            &mut metas,
+            &mut safe_ceiling,
+        )?;
+        push_catalog_metas(
+            conn,
             "SELECT f.ext_id, f.path, f.sync_rev, length(f.content) + 256
              FROM extension_files f
              JOIN extensions e ON e.id = f.ext_id AND e.scope = 'cluster'
              WHERE f.sync_rev > ?1
              ORDER BY f.sync_rev ASC, f.ext_id ASC, f.path ASC LIMIT (?2+0)",
+            page,
+            |r| Ok(CatalogMeta {
+                sync_rev: r.get(2)?,
+                est_bytes: est_wire_bytes(r.get(3)?, 512, 1, 256),
+                key: CatalogKey::ExtensionFile(r.get(0)?, r.get(1)?),
+            }),
+            &mut metas,
+            &mut safe_ceiling,
         )?;
-        let flist = fstmt
-            .query_map(params![since_rev, DELTA_PAGE_LIMIT as i64], |r| {
-                let raw_bytes: i64 = r.get(3)?;
-                Ok(CatalogMeta {
-                    sync_rev: r.get(2)?,
-                    est_bytes: usize::try_from(raw_bytes).unwrap_or(512).saturating_add(256),
-                    key: CatalogKey::ExtensionFile(r.get(0)?, r.get(1)?),
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        collect_bounded_metas(flist, |m| m.sync_rev, &mut metas, &mut safe_ceiling);
-
-        let mut kvstmt = conn.prepare_cached(size_sql!(
-            has_octet_length,
-            "SELECT ext_id, key, sync_rev, octet_length(value_json) + 256
-             FROM ext_kv WHERE sync_rev > ?1
-             ORDER BY sync_rev ASC, ext_id ASC, key ASC LIMIT (?2+0)"
-        ))?;
-        let kvlist = kvstmt
-            .query_map(params![since_rev, DELTA_PAGE_LIMIT as i64], |r| {
-                let raw_bytes: i64 = r.get(3)?;
-                Ok(CatalogMeta {
-                    sync_rev: r.get(2)?,
-                    est_bytes: usize::try_from(raw_bytes).unwrap_or(256).saturating_mul(2).saturating_add(192),
-                    key: CatalogKey::ExtKv(r.get(0)?, r.get(1)?),
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        collect_bounded_metas(kvlist, |m| m.sync_rev, &mut metas, &mut safe_ceiling);
+        push_catalog_metas(
+            conn,
+            size_sql!(
+                has_octet_length,
+                "SELECT ext_id, key, sync_rev, octet_length(value_json) + 256
+                 FROM ext_kv WHERE sync_rev > ?1
+                 ORDER BY sync_rev ASC, ext_id ASC, key ASC LIMIT (?2+0)"
+            ),
+            page,
+            |r| Ok(CatalogMeta {
+                sync_rev: r.get(2)?,
+                est_bytes: est_wire_bytes(r.get(3)?, 256, 2, 192),
+                key: CatalogKey::ExtKv(r.get(0)?, r.get(1)?),
+            }),
+            &mut metas,
+            &mut safe_ceiling,
+        )?;
     }
 
     if peer_scopes.secrets_read {
-        let mut stmt = conn.prepare_cached(size_sql!(
-            has_octet_length,
-            "SELECT m.id, m.sync_rev,
-                    octet_length(m.name) + octet_length(m.description)
-                    + octet_length(m.config_json)
-                    + octet_length(m.headers_json)
-                    + coalesce(octet_length(m.allowed_tools), 0)
-                    + coalesce(octet_length(o.binding), 0)
-                    + coalesce(octet_length(o.credentials), 0) + 512
-             FROM mcp_servers m
-             LEFT JOIN mcp_oauth o ON o.server_id = m.id
-             WHERE m.shared = 1 AND m.sync_rev > ?1
-             ORDER BY m.sync_rev ASC, m.id ASC LIMIT (?2+0)"
-        ))?;
-        let list = stmt
-            .query_map(params![since_rev, DELTA_PAGE_LIMIT as i64], |r| {
-                let raw_bytes: i64 = r.get(2)?;
-                Ok(CatalogMeta {
-                    sync_rev: r.get(1)?,
-                    est_bytes: usize::try_from(raw_bytes).unwrap_or(512).saturating_mul(2).saturating_add(512),
-                    key: CatalogKey::Mcp(r.get(0)?),
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        collect_bounded_metas(list, |m| m.sync_rev, &mut metas, &mut safe_ceiling);
+        push_catalog_metas(
+            conn,
+            size_sql!(
+                has_octet_length,
+                "SELECT m.id, m.sync_rev,
+                        octet_length(m.name) + octet_length(m.description)
+                        + octet_length(m.config_json)
+                        + octet_length(m.headers_json)
+                        + coalesce(octet_length(m.allowed_tools), 0)
+                        + coalesce(octet_length(o.binding), 0)
+                        + coalesce(octet_length(o.credentials), 0) + 512
+                 FROM mcp_servers m
+                 LEFT JOIN mcp_oauth o ON o.server_id = m.id
+                 WHERE m.shared = 1 AND m.sync_rev > ?1
+                 ORDER BY m.sync_rev ASC, m.id ASC LIMIT (?2+0)"
+            ),
+            page,
+            |r| Ok(CatalogMeta {
+                sync_rev: r.get(1)?,
+                est_bytes: est_wire_bytes(r.get(2)?, 512, 2, 512),
+                key: CatalogKey::Mcp(r.get(0)?),
+            }),
+            &mut metas,
+            &mut safe_ceiling,
+        )?;
     }
 
     if peer_scopes.sessions_read {
-        let mut stmt = conn.prepare_cached(size_sql!(
-            has_octet_length,
-            "SELECT id, sync_rev,
-                    octet_length(title)
-                    + min(octet_length(last_error), ?1)
-                    + coalesce(octet_length(reasoning_effort), 0) + 512
-             FROM sessions WHERE sync_rev > ?2
-             ORDER BY sync_rev ASC, id ASC LIMIT (?3+0)"
-        ))?;
-        let list = stmt
-            .query_map(
-                params![
-                    crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES as i64,
-                    since_rev,
-                    DELTA_PAGE_LIMIT as i64
-                ],
-                |r| {
-                    let raw_bytes: i64 = r.get(2)?;
-                    Ok(CatalogMeta {
-                        sync_rev: r.get(1)?,
-                        est_bytes: usize::try_from(raw_bytes).unwrap_or(512).saturating_mul(2).saturating_add(512),
-                        key: CatalogKey::Session(r.get(0)?),
-                    })
-                },
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        collect_bounded_metas(list, |m| m.sync_rev, &mut metas, &mut safe_ceiling);
+        push_catalog_metas(
+            conn,
+            size_sql!(
+                has_octet_length,
+                "SELECT id, sync_rev,
+                        octet_length(title)
+                        + min(octet_length(last_error), ?1)
+                        + coalesce(octet_length(reasoning_effort), 0) + 512
+                 FROM sessions WHERE sync_rev > ?2
+                 ORDER BY sync_rev ASC, id ASC LIMIT (?3+0)"
+            ),
+            params![
+                crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES as i64,
+                since_rev,
+                DELTA_PAGE_LIMIT as i64
+            ],
+            |r| Ok(CatalogMeta {
+                sync_rev: r.get(1)?,
+                est_bytes: est_wire_bytes(r.get(2)?, 512, 2, 512),
+                key: CatalogKey::Session(r.get(0)?),
+            }),
+            &mut metas,
+            &mut safe_ceiling,
+        )?;
     }
 
     metas.retain(|r| r.sync_rev <= safe_ceiling);
@@ -4364,14 +4174,9 @@ pub fn read_catalog_delta(
     }
     delta.models = page_rows(
         conn,
-        "SELECT llm_models.id, provider_id, model_key, identity_ts,
-                context_window_tokens, context_window_ts,
-                max_output_tokens, max_output_ts,
-                input_modalities, input_modalities_ts,
-                reasoning_efforts, reasoning_efforts_ts,
-                cache_ttls, cache_ttls_ts,
-                pricing, pricing_ts, archived_at, archived_ts, sync_rev, j.key
-         FROM json_each(?1) j CROSS JOIN llm_models WHERE llm_models.id=j.value",
+        model_wire_sql!(
+            ", j.key FROM json_each(?1) j CROSS JOIN llm_models WHERE llm_models.id=j.value"
+        ),
         &models,
         model_wire_from_row,
     )?;
@@ -4387,13 +4192,9 @@ pub fn read_catalog_delta(
     }
     delta.profiles = page_rows(
         conn,
-        "SELECT p.id, name, name_ts, description, description_ts,
-                model_id, reasoning_effort, cache_ttl, selection_ts,
-                system_blocks_json, system_blocks_ts,
-                content_blocks_json, content_blocks_ts,
-                extensions_json, extensions_ts,
-                deleted, deleted_ts, sync_rev, j.key
-         FROM json_each(?1) j CROSS JOIN profiles p WHERE p.id=j.value",
+        profile_wire_sql!(
+            ", j.key FROM json_each(?1) j CROSS JOIN profiles WHERE profiles.id=j.value"
+        ),
         &profiles,
         profile_wire_from_row,
     )?;
@@ -4450,11 +4251,9 @@ pub fn read_catalog_delta(
     }
     delta.sessions = page_rows(
         conn,
-        "SELECT sessions.id, title, title_ts, created_at, updated_at,
-                status, last_error, status_ts, model_id, reasoning_effort, cache_ttl, selection_ts,
-                profile_id, extensions_json, extensions_ts,
-                active_head, active_head_ts, deleted, sync_rev, j.key
-         FROM json_each(?1) j CROSS JOIN sessions WHERE sessions.id=j.value",
+        session_wire_sql!(
+            ", j.key FROM json_each(?1) j CROSS JOIN sessions WHERE sessions.id=j.value"
+        ),
         &sessions,
         session_wire_from_row,
     )?;
@@ -4593,6 +4392,48 @@ fn collect_attachment_refs_from_item(payload: &str, out: &mut HashSet<Attachment
     collect_attachment_ids_from_value(&val, out);
 }
 
+fn index_content_block_attachments(
+    conn: &Connection,
+    sid: SessionId,
+    node_id: ContextNodeId,
+    payload: &str,
+    clear_first: bool,
+) -> Result<()> {
+    if clear_first {
+        conn.prepare_cached("DELETE FROM item_attachments WHERE session_id=?1 AND item_id=?2")?
+            .execute(params![sid, node_id.as_str()])?;
+    }
+    let mut att_refs = HashSet::new();
+    collect_attachment_refs_from_item(payload, &mut att_refs);
+    for aid in att_refs {
+        conn.prepare_cached(
+            "INSERT INTO item_attachments(session_id, item_id, attachment_id)
+             VALUES(?1, ?2, ?3) ON CONFLICT DO NOTHING",
+        )?
+        .execute(params![sid, node_id.as_str(), aid])?;
+    }
+    Ok(())
+}
+
+fn push_session_events(
+    stmt: &mut rusqlite::CachedStatement<'_>,
+    sid: SessionId,
+    origin_node_id: &str,
+    remote_seq: i64,
+    decode: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<SessionEventMeta>,
+    events: &mut Vec<SessionEventMeta>,
+    safe_ceiling: &mut i64,
+) -> Result<()> {
+    let list = stmt
+        .query_map(
+            params![sid, origin_node_id, remote_seq, DELTA_PAGE_LIMIT as i64],
+            decode,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    collect_bounded_metas(list, |e| e.origin_seq, events, safe_ceiling);
+    Ok(())
+}
+
 pub fn read_session_delta(
     conn: &Connection,
     has_octet_length: bool,
@@ -4604,42 +4445,14 @@ pub fn read_session_delta(
         .prepare_cached("SELECT coalesce((SELECT deleted FROM sessions WHERE id=?), 0)")?
         .query_row([sid], |r| r.get(0))?;
     if deleted {
-        return Ok(SessionDelta {
-            session_id: sid,
-            deleted: true,
-            has_more: false,
-            attachments: Vec::new(),
-            items: Vec::new(),
-            context_nodes: Vec::new(),
-            context_edges: Vec::new(),
-            node_layout: Vec::new(),
-            turn_settled: Vec::new(),
-            invalidated_warnings: Vec::new(),
-            pruned_context_nodes: Vec::new(),
-            advanced_vector: BTreeMap::new(),
-            advanced_mut_vector: BTreeMap::new(),
-        });
+        return Ok(SessionDelta::empty(sid, true));
     }
 
     let scope = session_scope(sid);
     let mut_scope = session_mut_scope(sid);
     let local_vec = read_vector(conn, &scope)?;
     let local_mut_vec = read_vector(conn, &mut_scope)?;
-    let mut delta = SessionDelta {
-        session_id: sid,
-        deleted: false,
-        has_more: false,
-        attachments: Vec::new(),
-        items: Vec::new(),
-        context_nodes: Vec::new(),
-        context_edges: Vec::new(),
-        node_layout: Vec::new(),
-        turn_settled: Vec::new(),
-        invalidated_warnings: Vec::new(),
-        pruned_context_nodes: Vec::new(),
-        advanced_vector: BTreeMap::new(),
-        advanced_mut_vector: BTreeMap::new(),
-    };
+    let mut delta = SessionDelta::empty(sid, false);
     let mut total_bytes = 0usize;
     let append_caught_up = local_vec
         .iter()
@@ -4700,87 +4513,71 @@ pub fn read_session_delta(
         let mut events: Vec<SessionEventMeta> = Vec::new();
         let mut safe_ceiling = i64::MAX;
 
-        {
-            let list = item_meta_stmt
-                .query_map(
-                    params![sid, &origin_node_id, remote_seq, DELTA_PAGE_LIMIT as i64],
-                    |r| {
-                        let raw_len = usize::try_from(r.get::<_, i64>(2)?).unwrap_or(0);
-                        Ok(SessionEventMeta {
-                            origin_seq: r.get(1)?,
-                            unpacked_bytes: raw_len.saturating_add(512),
-                            key: SessionEventKey::Item(r.get(0)?),
-                        })
-                    },
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            collect_bounded_metas(list, |e| e.origin_seq, &mut events, &mut safe_ceiling);
-        }
-
-        {
-            let list = node_meta_stmt
-                .query_map(
-                    params![sid, &origin_node_id, remote_seq, DELTA_PAGE_LIMIT as i64],
-                    |r| {
-                        let plen = usize::try_from(r.get::<_, i64>(2)?).unwrap_or(0);
-                        Ok(SessionEventMeta {
-                            origin_seq: r.get(1)?,
-                            unpacked_bytes: plen.saturating_add(384),
-                            key: SessionEventKey::ContextNode(r.get(0)?),
-                        })
-                    },
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            collect_bounded_metas(list, |e| e.origin_seq, &mut events, &mut safe_ceiling);
-        }
-
-        {
-            let list = settled_meta_stmt
-                .query_map(
-                    params![sid, &origin_node_id, remote_seq, DELTA_PAGE_LIMIT as i64],
-                    |r| {
-                        Ok(SessionEventMeta {
-                            origin_seq: r.get(1)?,
-                            unpacked_bytes: 192,
-                            key: SessionEventKey::TurnSettled(r.get(0)?),
-                        })
-                    },
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            collect_bounded_metas(list, |e| e.origin_seq, &mut events, &mut safe_ceiling);
-        }
-
-        {
-            let list = warn_meta_stmt
-                .query_map(
-                    params![sid, &origin_node_id, remote_seq, DELTA_PAGE_LIMIT as i64],
-                    |r| {
-                        Ok(SessionEventMeta {
-                            origin_seq: r.get(1)?,
-                            unpacked_bytes: 192,
-                            key: SessionEventKey::InvalidatedWarning(r.get(0)?),
-                        })
-                    },
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            collect_bounded_metas(list, |e| e.origin_seq, &mut events, &mut safe_ceiling);
-        }
-
-        {
-            let list = pruned_meta_stmt
-                .query_map(
-                    params![sid, &origin_node_id, remote_seq, DELTA_PAGE_LIMIT as i64],
-                    |r| {
-                        Ok(SessionEventMeta {
-                            origin_seq: r.get(1)?,
-                            unpacked_bytes: 192,
-                            key: SessionEventKey::PrunedContextNode(r.get(0)?),
-                        })
-                    },
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            collect_bounded_metas(list, |e| e.origin_seq, &mut events, &mut safe_ceiling);
-        }
+        push_session_events(
+            &mut item_meta_stmt,
+            sid,
+            &origin_node_id,
+            remote_seq,
+            |r| Ok(SessionEventMeta {
+                origin_seq: r.get(1)?,
+                unpacked_bytes: est_wire_bytes(r.get(2)?, 0, 1, 512),
+                key: SessionEventKey::Item(r.get(0)?),
+            }),
+            &mut events,
+            &mut safe_ceiling,
+        )?;
+        push_session_events(
+            &mut node_meta_stmt,
+            sid,
+            &origin_node_id,
+            remote_seq,
+            |r| Ok(SessionEventMeta {
+                origin_seq: r.get(1)?,
+                unpacked_bytes: est_wire_bytes(r.get(2)?, 0, 1, 384),
+                key: SessionEventKey::ContextNode(r.get(0)?),
+            }),
+            &mut events,
+            &mut safe_ceiling,
+        )?;
+        push_session_events(
+            &mut settled_meta_stmt,
+            sid,
+            &origin_node_id,
+            remote_seq,
+            |r| Ok(SessionEventMeta {
+                origin_seq: r.get(1)?,
+                unpacked_bytes: 192,
+                key: SessionEventKey::TurnSettled(r.get(0)?),
+            }),
+            &mut events,
+            &mut safe_ceiling,
+        )?;
+        push_session_events(
+            &mut warn_meta_stmt,
+            sid,
+            &origin_node_id,
+            remote_seq,
+            |r| Ok(SessionEventMeta {
+                origin_seq: r.get(1)?,
+                unpacked_bytes: 192,
+                key: SessionEventKey::InvalidatedWarning(r.get(0)?),
+            }),
+            &mut events,
+            &mut safe_ceiling,
+        )?;
+        push_session_events(
+            &mut pruned_meta_stmt,
+            sid,
+            &origin_node_id,
+            remote_seq,
+            |r| Ok(SessionEventMeta {
+                origin_seq: r.get(1)?,
+                unpacked_bytes: 192,
+                key: SessionEventKey::PrunedContextNode(r.get(0)?),
+            }),
+            &mut events,
+            &mut safe_ceiling,
+        )?;
 
         events.retain(|e| e.origin_seq <= safe_ceiling);
         events.sort_by_key(|e| e.origin_seq);
@@ -4879,27 +4676,11 @@ pub fn read_session_delta(
         }
         let loaded_nodes = page_rows(
             conn,
-            "SELECT n.id, session_id, depth, kind, item_id, turn_group_id,
-                    payload, send_to_llm, payload_ts, mut_node_id, mut_seq, origin_node_id, origin_seq, j.key
-             FROM json_each(?1) j CROSS JOIN context_nodes n WHERE n.id=j.value",
+            context_node_wire_sql!(
+                ", j.key FROM json_each(?1) j CROSS JOIN context_nodes WHERE context_nodes.id=j.value"
+            ),
             &nodes,
-            |r| {
-                Ok(ContextNodeWire {
-                    id: r.get(0)?,
-                    session_id: r.get(1)?,
-                    depth: r.get(2)?,
-                    kind: r.get(3)?,
-                    item_id: r.get(4)?,
-                    turn_group_id: r.get(5)?,
-                    payload: r.get(6)?,
-                    send_to_llm: r.get::<_, i64>(7)? != 0,
-                    payload_ts: r.get(8)?,
-                    mut_node_id: r.get(9)?,
-                    mut_seq: r.get(10)?,
-                    origin_node_id: r.get(11)?,
-                    origin_seq: r.get(12)?,
-                })
-            },
+            context_node_wire_from_row,
         )?;
         for n in loaded_nodes {
             if n.kind == "content_block" {
@@ -4934,13 +4715,9 @@ pub fn read_session_delta(
              WHERE session_id=?1 AND origin_node_id=?2 AND origin_seq>?3
              ORDER BY origin_seq ASC, node_id ASC LIMIT (?4+0)",
         )?;
-        let mut mut_node_stmt = conn.prepare_cached(
-            "SELECT id, session_id, depth, kind, item_id, turn_group_id,
-                    payload, send_to_llm, payload_ts, mut_node_id, mut_seq, origin_node_id, origin_seq
-             FROM context_nodes
-             WHERE session_id=?1 AND mut_node_id=?2 AND mut_seq>?3
-             ORDER BY mut_seq ASC, id ASC LIMIT (?4+0)",
-        )?;
+        let mut mut_node_stmt = conn.prepare_cached(context_node_wire_sql!(
+            " FROM context_nodes WHERE session_id=?1 AND mut_node_id=?2 AND mut_seq>?3 ORDER BY mut_seq ASC, id ASC LIMIT (?4+0)"
+        ))?;
         for (origin_node_id, local_max) in local_mut_vec {
             let remote_seq = remote_mut_vector.get(&origin_node_id).copied().unwrap_or(0);
             if local_max <= remote_seq {
@@ -5001,23 +4778,7 @@ pub fn read_session_delta(
             let mut_nodes: Vec<ContextNodeWire> = mut_node_stmt
                 .query_map(
                     params![sid, &origin_node_id, remote_seq, DELTA_PAGE_LIMIT as i64],
-                    |r| {
-                        Ok(ContextNodeWire {
-                            id: r.get(0)?,
-                            session_id: r.get(1)?,
-                            depth: r.get(2)?,
-                            kind: r.get(3)?,
-                            item_id: r.get(4)?,
-                            turn_group_id: r.get(5)?,
-                            payload: r.get(6)?,
-                            send_to_llm: r.get::<_, i64>(7)? != 0,
-                            payload_ts: r.get(8)?,
-                            mut_node_id: r.get(9)?,
-                            mut_seq: r.get(10)?,
-                            origin_node_id: r.get(11)?,
-                            origin_seq: r.get(12)?,
-                        })
-                    },
+                    context_node_wire_from_row,
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             if mut_nodes.len() == DELTA_PAGE_LIMIT

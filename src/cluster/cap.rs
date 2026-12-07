@@ -405,6 +405,43 @@ pub struct CapServer {
     byte_budget: Arc<Semaphore>,
 }
 
+fn unzip_permitted(
+    data: Option<PermittedBytes>,
+) -> (Option<Vec<u8>>, Option<tokio::sync::OwnedSemaphorePermit>) {
+    match data {
+        Some(pb) => {
+            let (v, p) = pb.into_parts();
+            (Some(v), p)
+        }
+        None => (None, None),
+    }
+}
+
+async fn write_chunked_frames<T: Serialize>(
+    send: &mut SendStream,
+    msg: &T,
+    mut bytes: Bytes,
+) -> std::result::Result<(), String> {
+    while !bytes.is_empty() {
+        let piece = bytes.split_to(bytes.len().min(CAP_CHUNK_MAX));
+        write_cap_frame(send, msg, Some(piece)).await?;
+    }
+    Ok(())
+}
+
+async fn write_end_and_finish(send: &mut SendStream) {
+    if write_cap_frame(send, &CapServerMsg::End, None).await.is_ok() {
+        let _ = send.finish();
+    }
+}
+
+async fn sleep_deadline(deadline: &Option<(tokio::time::Instant, String)>) {
+    match deadline {
+        Some((at, _)) => tokio::time::sleep_until(*at).await,
+        None => std::future::pending().await,
+    }
+}
+
 impl CapServer {
     pub const MAX_INBOUND: usize = MAX_GLOBAL_INBOUND_CAP;
 
@@ -430,6 +467,21 @@ impl CapServer {
         let wire: HostErrorWire = err.into().into();
         let _ = write_cap_frame(send, &CapServerMsg::Err(wire), None).await;
         let _ = send.finish();
+    }
+
+    async fn send_reply(send: &mut SendStream, res: std::result::Result<Reply, HostError>) {
+        match res {
+            Ok(reply) => {
+                let msg = CapServerMsg::Reply {
+                    value: reply.value,
+                    has_data: reply.data.is_some(),
+                };
+                if write_cap_frame(send, &msg, reply.data).await.is_ok() {
+                    let _ = send.finish();
+                }
+            }
+            Err(e) => Self::send_err(send, e).await,
+        }
     }
 
     pub async fn handle_stream(
@@ -623,13 +675,7 @@ impl CapServer {
             self.handle_proc_call(args, data, send, recv, call_cancel).await;
             return;
         }
-        let (data_vec, _data_permit) = match data {
-            Some(pb) => {
-                let (v, p) = pb.into_parts();
-                (Some(v), p)
-            }
-            None => (None, None),
-        };
+        let (data_vec, _data_permit) = unzip_permitted(data);
         self.spawn_passive_cancel_watcher(&send, recv, call_cancel.clone());
         let reply = if method.starts_with("fs.") {
             tokio::select! {
@@ -683,20 +729,7 @@ impl CapServer {
             Err(format!("unsupported remote capability operation {method}").into())
         };
 
-        match reply {
-            Ok(reply) => {
-                let msg = CapServerMsg::Reply {
-                    value: reply.value,
-                    has_data: reply.data.is_some(),
-                };
-                if write_cap_frame(&mut send, &msg, reply.data).await.is_ok() {
-                    let _ = send.finish();
-                }
-            }
-            Err(e) => {
-                Self::send_err(&mut send, e).await;
-            }
-        }
+        Self::send_reply(&mut send, reply).await;
     }
 
     async fn handle_proc_call(
@@ -707,13 +740,7 @@ impl CapServer {
         mut recv: RecvStream,
         call_cancel: CancellationToken,
     ) {
-        let (stdin_vec, _stdin_permit) = match stdin {
-            Some(pb) => {
-                let (v, p) = pb.into_parts();
-                (Some(v), p)
-            }
-            None => (None, None),
-        };
+        let (stdin_vec, _stdin_permit) = unzip_permitted(stdin);
         let (program, argv, cwd) = match cm_io::validate_command(&self.app, &args) {
             Ok(validated) => validated,
             Err(e) => {
@@ -920,23 +947,14 @@ impl CapServer {
                     None => break,
                 }
             };
-            let mut bytes = bytes;
-            while !bytes.is_empty() {
-                let piece = bytes.split_to(bytes.len().min(CAP_CHUNK_MAX));
-                if write_cap_frame(&mut send, &CapServerMsg::Chunk, Some(piece))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
+            if write_chunked_frames(&mut send, &CapServerMsg::Chunk, bytes)
+                .await
+                .is_err()
+            {
+                return;
             }
         }
-        if write_cap_frame(&mut send, &CapServerMsg::End, None)
-            .await
-            .is_ok()
-        {
-            let _ = send.finish();
-        }
+        write_end_and_finish(&mut send).await;
     }
 
     async fn handle_fs_write_stream(
@@ -982,12 +1000,7 @@ impl CapServer {
                         let _ = recv.stop(1u32.into());
                         return;
                     }
-                    if write_cap_frame(&mut send, &CapServerMsg::End, None)
-                        .await
-                        .is_ok()
-                    {
-                        let _ = send.finish();
-                    }
+                    write_end_and_finish(&mut send).await;
                     return;
                 }
                 Ok((CapClientMsg::Cancel | CapClientMsg::UploadAbort, _)) => return,
@@ -1043,12 +1056,7 @@ impl CapServer {
                 return;
             }
         }
-        if write_cap_frame(&mut send, &CapServerMsg::End, None)
-            .await
-            .is_ok()
-        {
-            let _ = send.finish();
-        }
+        write_end_and_finish(&mut send).await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1071,13 +1079,7 @@ impl CapServer {
             Self::send_err(&mut send, format!("{method} expects an options object")).await;
             return;
         }
-        let (data_vec, _data_permit) = match data {
-            Some(pb) => {
-                let (v, p) = pb.into_parts();
-                (Some(v), p)
-            }
-            None => (None, None),
-        };
+        let (data_vec, _data_permit) = unzip_permitted(data);
         let upload: Option<(cm_io::BoxUploadStream, Option<CancellationToken>)> = if has_upload {
             let (tx, rx) = mpsc::channel::<std::result::Result<PermittedBytes, io::Error>>(2);
             let upload_cancel = call_cancel.clone();
@@ -1191,20 +1193,7 @@ impl CapServer {
                 _ = call_cancel.cancelled() => Err(HostError::from("cancelled")),
                 res = cm_io::collect_http_body(&method, prep) => res,
             };
-            match collected {
-                Ok(reply) => {
-                    let msg = CapServerMsg::Reply {
-                        value: reply.value,
-                        has_data: reply.data.is_some(),
-                    };
-                    if write_cap_frame(&mut send, &msg, reply.data).await.is_ok() {
-                        let _ = send.finish();
-                    }
-                }
-                Err(e) => {
-                    Self::send_err(&mut send, e).await;
-                }
-            }
+            Self::send_reply(&mut send, collected).await;
             return;
         }
 
@@ -1219,12 +1208,7 @@ impl CapServer {
             let next: Option<std::result::Result<Bytes, HostError>> = tokio::select! {
                 biased;
                 _ = call_cancel.cancelled() => return,
-                _ = async {
-                    match &prep.stream_deadline {
-                        Some((at, _)) => tokio::time::sleep_until(*at).await,
-                        None => std::future::pending().await,
-                    }
-                } => {
+                _ = sleep_deadline(&prep.stream_deadline) => {
                     let msg = prep
                         .stream_deadline
                         .map_or_else(|| "timeout".to_owned(), |(_, m)| m);
@@ -1243,23 +1227,14 @@ impl CapServer {
                     return;
                 }
             };
-            let mut bytes = bytes;
-            while !bytes.is_empty() {
-                let piece = bytes.split_to(bytes.len().min(CAP_CHUNK_MAX));
-                if write_cap_frame(&mut send, &CapServerMsg::Chunk, Some(piece))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
+            if write_chunked_frames(&mut send, &CapServerMsg::Chunk, bytes)
+                .await
+                .is_err()
+            {
+                return;
             }
         }
-        if write_cap_frame(&mut send, &CapServerMsg::End, None)
-            .await
-            .is_ok()
-        {
-            let _ = send.finish();
-        }
+        write_end_and_finish(&mut send).await;
     }
 }
 
@@ -1360,18 +1335,29 @@ pub(crate) async fn execute_remote(
     }
 }
 
+async fn open_and_send_cap(
+    net: &Arc<ClusterNet>,
+    peer: &PeerInfo,
+    cancel: &CancellationToken,
+    req: &CapReq,
+    body: Option<Bytes>,
+) -> std::result::Result<(Connection, CancellationToken, SendStream, RecvStream), HostError> {
+    let (conn, peer_cancel, mut send, mut recv) = open_cap_bi(net, peer, cancel).await?;
+    if let Err(e) = write_cap_frame(&mut send, req, body).await {
+        let _ = send.reset(1u32.into());
+        let _ = recv.stop(1u32.into());
+        return Err(HostError::coded("ENODEUNREACH", e));
+    }
+    Ok((conn, peer_cancel, send, recv))
+}
+
 async fn open_remote_fs_stream(
     host: &Host,
     peer: &PeerInfo,
     req: &CapReq,
 ) -> std::result::Result<(Option<SendStream>, RecvStream, Arc<Semaphore>), HostError> {
-    let (_conn, peer_cancel, mut send, mut recv) =
-        open_cap_bi(&host.app.cluster.net, peer, &host.cancel).await?;
-    if let Err(e) = write_cap_frame(&mut send, req, None).await {
-        let _ = send.reset(1u32.into());
-        let _ = recv.stop(1u32.into());
-        return Err(HostError::coded("ENODEUNREACH", e));
-    }
+    let (_conn, peer_cancel, send, recv) =
+        open_and_send_cap(&host.app.cluster.net, peer, &host.cancel, req, None).await?;
     let mut guard = CapStreamGuard::new(Some(send), recv);
     let budget = client_byte_budget();
     read_opened(
@@ -1431,8 +1417,6 @@ async fn execute_remote_simple_call(
             }),
         _ => None,
     };
-    let (_conn, peer_cancel, mut send, mut recv) =
-        open_cap_bi(&host.app.cluster.net, peer, &host.cancel).await?;
     let req = CapReq::Call {
         method: op.to_owned(),
         args,
@@ -1444,11 +1428,14 @@ async fn execute_remote_simple_call(
         },
         origin: None,
     };
-    if let Err(e) = write_cap_frame(&mut send, &req, data.map(Bytes::from)).await {
-        let _ = send.reset(1u32.into());
-        let _ = recv.stop(1u32.into());
-        return Err(HostError::coded("ENODEUNREACH", e));
-    }
+    let (_conn, peer_cancel, send, recv) = open_and_send_cap(
+        &host.app.cluster.net,
+        peer,
+        &host.cancel,
+        &req,
+        data.map(Bytes::from),
+    )
+    .await?;
     let mut guard = CapStreamGuard::new(Some(send), recv);
     let budget = client_byte_budget();
     tokio::select! {
@@ -1458,12 +1445,7 @@ async fn execute_remote_simple_call(
             "ENODEUNREACH",
             format!("node {} disconnected during {op}", peer.name),
         )),
-        _ = async {
-            match &http_deadline {
-                Some((at, _)) => tokio::time::sleep_until(*at).await,
-                None => std::future::pending().await,
-            }
-        } => Err(HostError::coded(
+        _ = sleep_deadline(&http_deadline) => Err(HostError::coded(
             "ETIMEDOUT",
             http_deadline.map_or_else(|| "timeout".to_owned(), |(_, m)| m),
         )),
@@ -1601,8 +1583,6 @@ async fn execute_remote_proc(
         )
     });
 
-    let (_conn, peer_cancel, mut send, mut recv) =
-        open_cap_bi(&host.app.cluster.net, peer, &host.cancel).await?;
     let req = CapReq::Call {
         method: "proc.exec".to_owned(),
         args,
@@ -1610,11 +1590,14 @@ async fn execute_remote_proc(
         sid: None,
         origin: None,
     };
-    if let Err(e) = write_cap_frame(&mut send, &req, stdin.map(Bytes::from)).await {
-        let _ = send.reset(1u32.into());
-        let _ = recv.stop(1u32.into());
-        return Err(HostError::coded("ENODEUNREACH", e));
-    }
+    let (_conn, peer_cancel, mut send, mut recv) = open_and_send_cap(
+        &host.app.cluster.net,
+        peer,
+        &host.cancel,
+        &req,
+        stdin.map(Bytes::from),
+    )
+    .await?;
 
     let budget = client_byte_budget();
     let mut cancel_armed = !host.cancel.is_cancelled();
@@ -1811,8 +1794,6 @@ async fn execute_remote_http_stream(
         None
     };
 
-    let (_conn, peer_cancel, mut send, mut recv) =
-        open_cap_bi(&host.app.cluster.net, peer, &host.cancel).await?;
     let inline = (!has_upload).then_some(data).flatten();
     let req = CapReq::HttpStream {
         method: op.to_owned(),
@@ -1821,11 +1802,14 @@ async fn execute_remote_http_stream(
         has_upload,
         stream_response,
     };
-    if let Err(e) = write_cap_frame(&mut send, &req, inline.map(Bytes::from)).await {
-        let _ = send.reset(1u32.into());
-        let _ = recv.stop(1u32.into());
-        return Err(HostError::coded("ENODEUNREACH", e));
-    }
+    let (_conn, peer_cancel, send, mut recv) = open_and_send_cap(
+        &host.app.cluster.net,
+        peer,
+        &host.cancel,
+        &req,
+        inline.map(Bytes::from),
+    )
+    .await?;
 
     let budget = client_byte_budget();
     let max_body = if stream_response {
@@ -1868,11 +1852,8 @@ async fn execute_remote_http_stream(
             };
             match next {
                 Some(Ok(bytes)) => {
-                    let mut bytes = Bytes::from(bytes);
-                    while !bytes.is_empty() {
-                        let chunk = bytes.split_to(bytes.len().min(CAP_CHUNK_MAX));
-                        write_cap_frame(&mut send, &CapClientMsg::Chunk, Some(chunk)).await?;
-                    }
+                    write_chunked_frames(&mut send, &CapClientMsg::Chunk, Bytes::from(bytes))
+                        .await?;
                 }
                 Some(Err(_)) => {
                     upload_stopped = true;
@@ -1908,12 +1889,7 @@ async fn execute_remote_http_stream(
                     format!("node {} disconnected during {op}", peer.name),
                 ));
             }
-            _ = async {
-                match &wait_deadline {
-                    Some((at, _)) => tokio::time::sleep_until(*at).await,
-                    None => std::future::pending().await,
-                }
-            } => {
+            _ = sleep_deadline(&wait_deadline) => {
                 abort_upload.notify_one();
                 upload_task.abort();
                 break Err(HostError::coded(
@@ -2068,12 +2044,7 @@ async fn finish_remote_http_wait(
             "ENODEUNREACH",
             format!("node {} disconnected during {op}", peer.name),
         )),
-        _ = async {
-            match &wait_deadline {
-                Some((at, _)) => tokio::time::sleep_until(*at).await,
-                None => std::future::pending().await,
-            }
-        } => Err(HostError::coded(
+        _ = sleep_deadline(&wait_deadline) => Err(HostError::coded(
             "ETIMEDOUT",
             wait_deadline.map_or_else(|| "timeout".to_owned(), |(_, m)| m),
         )),
@@ -2140,8 +2111,6 @@ pub(crate) async fn proxy_remote_http(
         "headers": req_headers,
     });
 
-    let (_conn, peer_cancel, mut send, mut recv) =
-        open_cap_bi(&app.cluster.net, peer, &app.stopping).await?;
     let req = CapReq::HttpStream {
         method: "mygo.request".to_owned(),
         args,
@@ -2150,11 +2119,8 @@ pub(crate) async fn proxy_remote_http(
         stream_response: true,
     };
     let inline_bytes = has_data.then(|| Bytes::from(inline_buf.clone()));
-    if let Err(e) = write_cap_frame(&mut send, &req, inline_bytes).await {
-        let _ = send.reset(1u32.into());
-        let _ = recv.stop(1u32.into());
-        return Err(HostError::coded("ENODEUNREACH", e));
-    }
+    let (_conn, peer_cancel, send, recv) =
+        open_and_send_cap(&app.cluster.net, peer, &app.stopping, &req, inline_bytes).await?;
 
     let budget = client_byte_budget();
     let stopping = app.stopping.clone();
@@ -2204,16 +2170,9 @@ pub(crate) async fn proxy_remote_http(
         let abort_sig = abort_upload.clone();
         let mut upload_task = tokio::spawn(async move {
             let mut send = send;
-            let mut initial = Bytes::from(inline_buf);
-            while !initial.is_empty() {
-                let piece = initial.split_to(initial.len().min(CAP_CHUNK_MAX));
-                write_cap_frame(&mut send, &CapClientMsg::Chunk, Some(piece)).await?;
-            }
-            if let Some(mut extra) = overflow_chunk {
-                while !extra.is_empty() {
-                    let piece = extra.split_to(extra.len().min(CAP_CHUNK_MAX));
-                    write_cap_frame(&mut send, &CapClientMsg::Chunk, Some(piece)).await?;
-                }
+            write_chunked_frames(&mut send, &CapClientMsg::Chunk, Bytes::from(inline_buf)).await?;
+            if let Some(extra) = overflow_chunk {
+                write_chunked_frames(&mut send, &CapClientMsg::Chunk, extra).await?;
             }
             loop {
                 let next = tokio::select! {
@@ -2224,11 +2183,8 @@ pub(crate) async fn proxy_remote_http(
                     part = body_stream.next() => part,
                 };
                 match next {
-                    Some(Ok(mut bytes)) => {
-                        while !bytes.is_empty() {
-                            let piece = bytes.split_to(bytes.len().min(CAP_CHUNK_MAX));
-                            write_cap_frame(&mut send, &CapClientMsg::Chunk, Some(piece)).await?;
-                        }
+                    Some(Ok(bytes)) => {
+                        write_chunked_frames(&mut send, &CapClientMsg::Chunk, bytes).await?;
                     }
                     Some(Err(e)) => {
                         let _ = write_cap_frame(&mut send, &CapClientMsg::UploadAbort, None).await;
