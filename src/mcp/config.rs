@@ -432,6 +432,18 @@ fn validate(c: &mut McpServerConfig) -> Result<()> {
     }
     Ok(())
 }
+fn ensure_name_available(tx: &Connection, name: &str, exclude_id: McpServerId) -> Result<()> {
+    let taken: bool = tx
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM mcp_servers WHERE name=?1 AND deleted=0 AND id!=?2)",
+        )?
+        .query_row(params![name, exclude_id], |r| r.get(0))?;
+    if taken {
+        return Err(Error::conflict("MCP server name already exists"));
+    }
+    Ok(())
+}
+
 fn save(
     tx: &mut crate::store::DbTx<'_>,
     update: Option<(McpServerId, &mut super::Connections)>,
@@ -523,14 +535,7 @@ fn save(
         };
         crate::cluster::ledger::tombstone_shared_mcp(tx, old_id)?;
         let new_id = McpServerId::new()?;
-        let name_taken: bool = tx
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM mcp_servers WHERE name=?1 AND deleted=0 AND id!=?2)",
-            )?
-            .query_row(params![&c.name, new_id], |r| r.get(0))?;
-        if name_taken {
-            return Err(Error::conflict("MCP server name already exists"));
-        }
+        ensure_name_available(tx, &c.name, new_id)?;
         let ts = tx.tick_hlc()?;
         tx.execute(
             "INSERT INTO mcp_servers(
@@ -565,14 +570,7 @@ fn save(
         Some(id) => id,
         None => McpServerId::new()?,
     };
-    let name_taken: bool = tx
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM mcp_servers WHERE name=?1 AND deleted=0 AND id!=?2)",
-        )?
-        .query_row(params![&c.name, id], |r| r.get(0))?;
-    if name_taken {
-        return Err(Error::conflict("MCP server name already exists"));
-    }
+    ensure_name_available(tx, &c.name, id)?;
     let ts = tx.tick_hlc()?;
     let sync_rev = if c.shared {
         crate::cluster::ledger::next_catalog_rev(tx)?

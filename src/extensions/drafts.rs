@@ -7,9 +7,8 @@ use axum::{
     http::StatusCode,
     routing::{get, post, put},
 };
-use base64::prelude::{BASE64_STANDARD, Engine as _};
 use rquickjs::{Context, Runtime, qjs};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -18,8 +17,9 @@ use crate::{Json, App, Error, Result};
 use super::{
     builtin::find_builtin,
     registry::{
-        ExtensionManifest, ExtensionSummary, compute_content_hash, load_extension, upsert_extension,
-        validate_ext_id, validate_file_path, validate_manifest,
+        ExtensionManifest, ExtensionSummary, compute_content_hash, decode_file_map,
+        encode_file_value, load_extension, upsert_extension, validate_ext_id, validate_file_path,
+        validate_manifest,
     },
 };
 
@@ -62,63 +62,45 @@ fn new_draft_id() -> Result<String> {
     Ok(format!("drf_{hex}"))
 }
 
-fn load_draft_row(conn: &rusqlite::Connection, draft_id: &str) -> Result<DraftView> {
-    let row: Option<(String, String, String, String, String, String, String, String, i64)> = conn
-        .prepare_cached(
-            "SELECT ext_id, scope, base_builtin, manifest_json, files_json, status, content_hash, validation_json, updated_at
-             FROM extension_drafts WHERE draft_id=?1",
-        )?
-        .query_row([draft_id], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-                r.get(8)?,
-            ))
-        })
-        .optional()?;
-    let Some((ext_id, scope, base_builtin, manifest_json, files_json, status, content_hash, validation_json, updated_at)) = row else {
-        return Err(Error(StatusCode::NOT_FOUND, "draft not found".into()));
-    };
-    let manifest: Value = serde_json::from_str(&manifest_json).unwrap_or_else(|_| json!({}));
-    let files: BTreeMap<String, Value> = serde_json::from_str(&files_json).unwrap_or_default();
-    let validation: Value = serde_json::from_str(&validation_json).unwrap_or_else(|_| json!({}));
+const DRAFT_COLS: &str = "draft_id, ext_id, scope, base_builtin, manifest_json, files_json, status, content_hash, validation_json, updated_at";
+
+fn draft_from_row(r: &Row<'_>) -> rusqlite::Result<DraftView> {
+    let manifest_json: String = r.get(4)?;
+    let files_json: String = r.get(5)?;
+    let validation_json: String = r.get(8)?;
     Ok(DraftView {
-        draft_id: draft_id.to_owned(),
-        ext_id,
-        scope,
-        base_builtin,
-        manifest,
-        files,
-        status,
-        content_hash,
-        validation,
-        updated_at,
+        draft_id: r.get(0)?,
+        ext_id: r.get(1)?,
+        scope: r.get(2)?,
+        base_builtin: r.get(3)?,
+        manifest: serde_json::from_str(&manifest_json).unwrap_or_else(|_| json!({})),
+        files: serde_json::from_str(&files_json).unwrap_or_default(),
+        status: r.get(6)?,
+        content_hash: r.get(7)?,
+        validation: serde_json::from_str(&validation_json).unwrap_or_else(|_| json!({})),
+        updated_at: r.get(9)?,
     })
+}
+
+fn load_draft_row(conn: &rusqlite::Connection, draft_id: &str) -> Result<DraftView> {
+    conn.prepare_cached(&format!(
+        "SELECT {DRAFT_COLS} FROM extension_drafts WHERE draft_id=?1"
+    ))?
+    .query_row([draft_id], draft_from_row)
+    .optional()?
+    .ok_or_else(|| Error(StatusCode::NOT_FOUND, "draft not found".into()))
 }
 
 async fn list_drafts(State(app): State<App>) -> Result<Json<Vec<DraftView>>> {
     let drafts = app
         .db
         .call(|s| {
-            let mut ids = Vec::new();
-            let mut stmt = s
-                .conn
-                .prepare_cached("SELECT draft_id FROM extension_drafts ORDER BY updated_at DESC")?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                ids.push(r.get::<_, String>(0)?);
-            }
-            let mut out = Vec::with_capacity(ids.len());
-            for id in ids {
-                out.push(load_draft_row(&s.conn, &id)?);
-            }
-            Ok(out)
+            let mut stmt = s.conn.prepare_cached(&format!(
+                "SELECT {DRAFT_COLS} FROM extension_drafts ORDER BY updated_at DESC"
+            ))?;
+            Ok(stmt
+                .query_map([], draft_from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await?;
     Ok(Json(drafts))
@@ -161,44 +143,33 @@ async fn create_draft(
                 let mut base_builtin = String::new();
                 let (ext_id, mut manifest_val, mut files_map) = if let Some(ref src_id) = req.from_ext_id {
                     validate_ext_id(src_id)?;
-                    if let Some(loaded) = load_extension(tx, src_id, &ceiling)? {
+                    let (src_manifest, fmap) = if let Some(loaded) = load_extension(tx, src_id, &ceiling)? {
                         if loaded.is_builtin {
                             base_builtin = src_id.clone();
                         }
-                        let mut fmap = BTreeMap::new();
-                        for (p, bytes) in loaded.files {
-                            let val = match std::str::from_utf8(&bytes) {
-                                Ok(s) => Value::String(s.to_owned()),
-                                Err(_) => json!({ "base64": BASE64_STANDARD.encode(bytes) }),
-                            };
-                            fmap.insert(p, val);
-                        }
-                        let mut mval: Value =
-                            serde_json::from_str(&loaded.manifest_json).unwrap_or_else(|_| json!({}));
-                        let target_id = req.ext_id.clone().unwrap_or_else(|| src_id.clone());
-                        validate_ext_id(&target_id)?;
-                        mval["id"] = json!(target_id);
-                        (target_id, mval, fmap)
+                        let fmap = loaded
+                            .files
+                            .into_iter()
+                            .map(|(p, bytes)| (p, encode_file_value(&bytes)))
+                            .collect();
+                        (loaded.manifest_json, fmap)
                     } else if let Some(b) = find_builtin(src_id) {
                         base_builtin = src_id.clone();
-                        let mut fmap = BTreeMap::new();
-                        for f in b.files {
-                            let content = f.content();
-                            let val = match std::str::from_utf8(content) {
-                                Ok(s) => Value::String(s.to_owned()),
-                                Err(_) => json!({ "base64": BASE64_STANDARD.encode(content) }),
-                            };
-                            fmap.insert(f.path.to_owned(), val);
-                        }
-                        let mut mval: Value =
-                            serde_json::from_str(b.manifest_json()).unwrap_or_else(|_| json!({}));
-                        let target_id = req.ext_id.clone().unwrap_or_else(|| src_id.clone());
-                        validate_ext_id(&target_id)?;
-                        mval["id"] = json!(target_id);
-                        (target_id, mval, fmap)
+                        let fmap = b
+                            .files
+                            .iter()
+                            .map(|f| (f.path.to_owned(), encode_file_value(f.content())))
+                            .collect();
+                        (b.manifest_json().to_owned(), fmap)
                     } else {
                         return Err(Error(StatusCode::NOT_FOUND, format!("source extension {src_id} not found")));
-                    }
+                    };
+                    let mut mval: Value =
+                        serde_json::from_str(&src_manifest).unwrap_or_else(|_| json!({}));
+                    let target_id = req.ext_id.clone().unwrap_or_else(|| src_id.clone());
+                    validate_ext_id(&target_id)?;
+                    mval["id"] = json!(target_id);
+                    (target_id, mval, fmap)
                 } else {
                     let target_id = req
                         .ext_id
@@ -314,11 +285,7 @@ async fn put_draft_file(
                     }
                     draft.manifest = parsed;
                 } else {
-                    let val = match std::str::from_utf8(&body) {
-                        Ok(s) => Value::String(s.to_owned()),
-                        Err(_) => json!({ "base64": BASE64_STANDARD.encode(&body) }),
-                    };
-                    draft.files.insert(path, val);
+                    draft.files.insert(path, encode_file_value(&body));
                 }
                 let m_str = serde_json::to_string(&draft.manifest).unwrap();
                 let f_str = serde_json::to_string(&draft.files).unwrap();
@@ -359,24 +326,6 @@ async fn delete_draft_file(
         )
         .await?;
     Ok(Json(updated))
-}
-
-fn decode_draft_files(files: &BTreeMap<String, Value>) -> Result<BTreeMap<String, Vec<u8>>> {
-    let mut out = BTreeMap::new();
-    for (p, v) in files {
-        validate_file_path(p)?;
-        let bytes = match v {
-            Value::String(s) => s.as_bytes().to_vec(),
-            Value::Object(map) if map.get("base64").and_then(Value::as_str).is_some() => {
-                BASE64_STANDARD
-                    .decode(map["base64"].as_str().unwrap())
-                    .map_err(|e| Error::bad(format!("invalid base64 for {p}: {e}")))?
-            }
-            _ => return Err(Error::bad(format!("invalid file value for {p}"))),
-        };
-        out.insert(p.clone(), bytes);
-    }
-    Ok(out)
 }
 
 /// Syntax-only QuickJS compilation check (uses `JS_EVAL_FLAG_COMPILE_ONLY`, ZERO code execution!).
@@ -493,7 +442,7 @@ async fn run_validation(
         }
     };
 
-    let files = match decode_draft_files(&draft.files) {
+    let files = match decode_file_map(&draft.files) {
         Ok(f) => f,
         Err(e) => {
             errors.push(e.1);

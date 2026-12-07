@@ -497,18 +497,31 @@ pub(crate) const INSTRUCTIONS: &str = concat!(
 );
 
 #[derive(Default)]
+struct PhaseTiming {
+    first_ms: Option<i64>,
+    last_ms: Option<i64>,
+    chars: u64,
+}
+
+impl PhaseTiming {
+    fn observe(&mut self, now_ms: i64, chars: u64) {
+        self.first_ms.get_or_insert(now_ms);
+        self.last_ms = Some(now_ms);
+        self.chars = self.chars.saturating_add(chars);
+    }
+
+    fn duration_ms(&self) -> Option<i64> {
+        Some((self.last_ms? - self.first_ms?).max(0))
+    }
+}
+
+#[derive(Default)]
 struct StreamTiming {
     send_start: Option<std::time::Instant>,
     ttft_ms: Option<i64>,
-    first_reasoning_ms: Option<i64>,
-    last_reasoning_ms: Option<i64>,
-    reasoning_chars: u64,
-    first_answer_ms: Option<i64>,
-    last_answer_ms: Option<i64>,
-    answer_chars: u64,
-    first_tool_ms: Option<i64>,
-    last_tool_ms: Option<i64>,
-    tool_args_chars: u64,
+    reasoning: PhaseTiming,
+    answer: PhaseTiming,
+    tool: PhaseTiming,
     last_chunk_ms: Option<i64>,
     max_chunk_gap_ms: i64,
     gap_sum_ms: i64,
@@ -526,42 +539,21 @@ impl StreamTiming {
     fn observe(&mut self, field: &'static str, delta: &str) {
         let Some(start) = self.send_start else { return };
         let now_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
-        if self.ttft_ms.is_none() {
-            self.ttft_ms = Some(now_ms);
-        }
+        self.ttft_ms.get_or_insert(now_ms);
         if let Some(prev) = self.last_chunk_ms {
             let gap = (now_ms - prev).max(0);
-            if gap > self.max_chunk_gap_ms {
-                self.max_chunk_gap_ms = gap;
-            }
+            self.max_chunk_gap_ms = self.max_chunk_gap_ms.max(gap);
             self.gap_sum_ms = self.gap_sum_ms.saturating_add(gap);
             self.gap_count = self.gap_count.saturating_add(1);
         }
         self.last_chunk_ms = Some(now_ms);
         let chars = delta.chars().count() as u64;
-        match field {
-            "reasoning" => {
-                if self.first_reasoning_ms.is_none() {
-                    self.first_reasoning_ms = Some(now_ms);
-                }
-                self.last_reasoning_ms = Some(now_ms);
-                self.reasoning_chars = self.reasoning_chars.saturating_add(chars);
-            }
-            "arguments" => {
-                if self.first_tool_ms.is_none() {
-                    self.first_tool_ms = Some(now_ms);
-                }
-                self.last_tool_ms = Some(now_ms);
-                self.tool_args_chars = self.tool_args_chars.saturating_add(chars);
-            }
-            _ => {
-                if self.first_answer_ms.is_none() {
-                    self.first_answer_ms = Some(now_ms);
-                }
-                self.last_answer_ms = Some(now_ms);
-                self.answer_chars = self.answer_chars.saturating_add(chars);
-            }
-        }
+        let phase = match field {
+            "reasoning" => &mut self.reasoning,
+            "arguments" => &mut self.tool,
+            _ => &mut self.answer,
+        };
+        phase.observe(now_ms, chars);
     }
 }
 
@@ -777,26 +769,26 @@ impl CallTelemetry {
             if let (Some(ttft), Some(first_sse)) = (t.ttft_ms, self.first_sse_ms) {
                 m.insert("prefill_wait_ms".into(), json!((ttft - first_sse).max(0)));
             }
-            if let (Some(a), Some(b)) = (t.first_reasoning_ms, t.last_reasoning_ms) {
-                m.insert("reasoning_ms".into(), json!((b - a).max(0)));
+            if let Some(ms) = t.reasoning.duration_ms() {
+                m.insert("reasoning_ms".into(), json!(ms));
             }
-            if let Some(fa) = t.first_answer_ms {
+            if let Some(fa) = t.answer.first_ms {
                 m.insert("first_answer_ms".into(), json!(fa));
-                if let Some(la) = t.last_answer_ms {
-                    m.insert("answer_ms".into(), json!((la - fa).max(0)));
+                if let Some(ms) = t.answer.duration_ms() {
+                    m.insert("answer_ms".into(), json!(ms));
                 }
             }
-            if let (Some(a), Some(b)) = (t.first_tool_ms, t.last_tool_ms) {
-                m.insert("tool_gen_ms".into(), json!((b - a).max(0)));
+            if let Some(ms) = t.tool.duration_ms() {
+                m.insert("tool_gen_ms".into(), json!(ms));
             }
-            if t.reasoning_chars > 0 {
-                m.insert("reasoning_chars".into(), json!(t.reasoning_chars));
-            }
-            if t.answer_chars > 0 {
-                m.insert("answer_chars".into(), json!(t.answer_chars));
-            }
-            if t.tool_args_chars > 0 {
-                m.insert("tool_args_chars".into(), json!(t.tool_args_chars));
+            for (k, chars) in [
+                ("reasoning_chars", t.reasoning.chars),
+                ("answer_chars", t.answer.chars),
+                ("tool_args_chars", t.tool.chars),
+            ] {
+                if chars > 0 {
+                    m.insert(k.into(), json!(chars));
+                }
             }
             if t.gap_count > 0 {
                 m.insert("max_chunk_gap_ms".into(), json!(t.max_chunk_gap_ms));
@@ -880,6 +872,20 @@ fn has_answer(item: &Value) -> bool {
                 .iter()
                 .any(|p| matches!(p["type"].as_str(), Some("output_text" | "refusal")))
         })
+}
+
+fn assert_active_head(
+    conn: &rusqlite::Connection,
+    sid: SessionId,
+    expected_head: Option<ContextNodeId>,
+) -> Result<()> {
+    let cur_head: Option<ContextNodeId> = conn
+        .prepare_cached("SELECT active_head FROM sessions WHERE id=? AND deleted=0")?
+        .query_row([sid], |r| r.get(0))?;
+    if cur_head != expected_head {
+        return Err(Error::conflict("session branch changed during execution"));
+    }
+    Ok(())
 }
 
 impl App {
@@ -1299,14 +1305,7 @@ impl App {
                 sid,
                 run_gen,
                 move |conn| {
-                    let cur_head: Option<ContextNodeId> = conn
-                        .prepare_cached(
-                            "SELECT active_head FROM sessions WHERE id=? AND deleted=0",
-                        )?
-                        .query_row([sid], |r| r.get(0))?;
-                    if cur_head != expected_head {
-                        return Err(Error::conflict("session branch changed during execution"));
-                    }
+                    assert_active_head(conn, sid, expected_head)?;
                     let existing: Option<crate::id::ItemId> = conn
                         .query_row(
                             "SELECT id FROM items WHERE session_id=? AND kind='function_call'
@@ -1393,14 +1392,7 @@ impl App {
                     sid,
                     run_gen,
                     move |conn| {
-                        let cur_head: Option<ContextNodeId> = conn
-                            .prepare_cached(
-                                "SELECT active_head FROM sessions WHERE id=? AND deleted=0",
-                            )?
-                            .query_row([sid], |r| r.get(0))?;
-                        if cur_head != expected_head {
-                            return Err(Error::conflict("session branch changed during execution"));
-                        }
+                        assert_active_head(conn, sid, expected_head)?;
                         let sql =
                             "SELECT payload FROM items WHERE session_id=? AND kind='function_call'
                            AND json_extract(payload,'$.call_id')=? LIMIT 1";

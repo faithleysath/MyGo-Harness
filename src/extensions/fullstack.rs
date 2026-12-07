@@ -13,7 +13,10 @@ use serde_json::{Map, Value, json};
 
 use crate::{App, Error, Result};
 
-use super::registry::{load_extension, validate_ext_id, validate_file_path};
+use super::{
+    load_trusted_ext,
+    registry::{validate_ext_id, validate_file_path},
+};
 
 const ROUTE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -49,25 +52,7 @@ async fn dispatch_ext_api(
     req: Request,
 ) -> Result<Response> {
     validate_ext_id(&ext_id)?;
-    let ceiling = app.cluster.net.local_cap_ceiling().clone();
-    let eid = ext_id.clone();
-    let ext = app
-        .db
-        .call(move |s| load_extension(&s.conn, &eid, &ceiling))
-        .await?
-        .ok_or_else(|| Error(StatusCode::NOT_FOUND, "extension not found".into()))?;
-
-    if !ext.is_trusted() {
-        return Err(Error::forbidden(format!(
-            "extension {ext_id} is not trusted ({:?})",
-            ext.trust_status
-        )));
-    }
-    if !ext.has_perm("http.routes") {
-        return Err(Error::forbidden(format!(
-            "extension {ext_id} lacks http.routes permission"
-        )));
-    }
+    let ext = load_trusted_ext(&app, &ext_id, "http.routes").await?;
     if ext.manifest.entry.routes.is_none() {
         return Err(Error(
             StatusCode::NOT_FOUND,
@@ -266,17 +251,16 @@ fn inject_importmap_and_meta(html: &str, ext_id: &str) -> String {
             r#"<script type="importmap">{"imports":{"preact":"./__mygo_sdk/preact.mjs","preact/hooks":"./__mygo_sdk/preact.mjs","mygo/preact":"./__mygo_sdk/preact.mjs","mygo/sdk":"./__mygo_sdk/sdk.mjs"}}</script>"#,
         );
     }
-    if let Some(pos) = html.to_ascii_lowercase().find("<head>") {
-        let idx = pos + "<head>".len();
-        let mut out = String::with_capacity(html.len() + inject.len());
-        out.push_str(&html[..idx]);
-        out.push_str(&inject);
-        out.push_str(&html[idx..]);
-        out
-    } else if let Some(pos) = html.to_ascii_lowercase().find("<head ")
-        && let Some(end) = html[pos..].find('>')
-    {
-        let idx = pos + end + 1;
+    let lower = html.to_ascii_lowercase();
+    let head_end = lower
+        .find("<head>")
+        .map(|pos| pos + "<head>".len())
+        .or_else(|| {
+            lower
+                .find("<head ")
+                .and_then(|pos| html[pos..].find('>').map(|end| pos + end + 1))
+        });
+    if let Some(idx) = head_end {
         let mut out = String::with_capacity(html.len() + inject.len());
         out.push_str(&html[..idx]);
         out.push_str(&inject);
@@ -304,25 +288,7 @@ async fn serve_ext_ui(
         return Ok(crate::webui::serve_ext_sdk_host(&headers));
     }
 
-    let ceiling = app.cluster.net.local_cap_ceiling().clone();
-    let eid = ext_id.clone();
-    let ext = app
-        .db
-        .call(move |s| load_extension(&s.conn, &eid, &ceiling))
-        .await?
-        .ok_or_else(|| Error(StatusCode::NOT_FOUND, "extension not found".into()))?;
-
-    if !ext.is_trusted() {
-        return Err(Error::forbidden(format!(
-            "extension {ext_id} is not trusted ({:?})",
-            ext.trust_status
-        )));
-    }
-    if !ext.has_perm("ui.panel") {
-        return Err(Error::forbidden(format!(
-            "extension {ext_id} lacks ui.panel permission"
-        )));
-    }
+    let ext = load_trusted_ext(&app, &ext_id, "ui.panel").await?;
 
     let rel = req_path.trim_start_matches('/');
     let resolved_path = if rel.is_empty() {

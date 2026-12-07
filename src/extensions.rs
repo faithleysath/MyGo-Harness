@@ -19,7 +19,6 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
-use base64::prelude::{BASE64_STANDARD, Engine as _};
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -27,15 +26,15 @@ use zeroize::Zeroizing;
 
 use crate::{Query, Json, 
     App, Error, Result,
-    cluster::{gov::GovAction, ledger::next_catalog_rev},
+    cluster::gov::GovAction,
     id::SessionId,
     store::{Db, session},
 };
 
 use registry::{
-    ExtensionManifest, ExtensionSummary, LoadedExtension, list_extensions, load_extension,
-    resolve_optional_session_extensions, resolve_session_extensions, upsert_extension,
-    validate_ext_id,
+    ExtensionManifest, ExtensionSummary, LoadedExtension, decode_file_map, encode_file_value,
+    list_extensions, load_extension, resolve_optional_session_extensions,
+    resolve_session_extensions, scope_sync_rev, upsert_extension, validate_ext_id,
 };
 use runtime::{DEFAULT_HOOK_TIMEOUT, ExtRunner, SANDBOX_HEADER};
 use service::{ServiceManager, StartServiceSpec};
@@ -290,9 +289,16 @@ impl ExtensionManager {
 
     // ─── L2: Lifecycle Hooks ───────────────────────────────────────────────────
 
-    pub async fn run_before_step(&self, app: &App, sid: SessionId) -> Result<()> {
+    async fn run_session_hooks(
+        &self,
+        app: &App,
+        sid: SessionId,
+        perm: &str,
+        hook: &str,
+        extra: Option<(&str, Value)>,
+    ) -> Result<Vec<Value>> {
         let ceiling = app.cluster.net.local_cap_ceiling().clone();
-        let (exts, hook_ctx) = app
+        let (exts, mut hook_ctx) = app
             .db
             .call(move |s| {
                 let exts = resolve_session_extensions(&s.conn, sid, &ceiling)?;
@@ -300,15 +306,28 @@ impl ExtensionManager {
                 Ok((exts, ctx))
             })
             .await?;
+        if let Some((k, v)) = extra {
+            hook_ctx[k] = v;
+        }
+        let mut results = Vec::new();
         for ext in exts {
-            if !ext.has_perm("hooks.lifecycle") || ext.manifest.entry.hooks.is_none() {
+            if !ext.has_perm(perm) || ext.manifest.entry.hooks.is_none() {
                 continue;
             }
-            let _ = self
+            if let Some(res) = self
                 .runner
-                .call_hook(app, &ext, "before_step", hook_ctx.clone(), Some(sid), DEFAULT_HOOK_TIMEOUT)
-                .await;
+                .call_hook(app, &ext, hook, hook_ctx.clone(), Some(sid), DEFAULT_HOOK_TIMEOUT)
+                .await
+            {
+                results.push(res);
+            }
         }
+        Ok(results)
+    }
+
+    pub async fn run_before_step(&self, app: &App, sid: SessionId) -> Result<()> {
+        self.run_session_hooks(app, sid, "hooks.lifecycle", "before_step", None)
+            .await?;
         Ok(())
     }
 
@@ -318,57 +337,34 @@ impl ExtensionManager {
         sid: SessionId,
         model_key: &str,
     ) -> Result<Option<Vec<Value>>> {
-        let ceiling = app.cluster.net.local_cap_ceiling().clone();
-        let model_owned = model_key.to_owned();
-        let (exts, mut hook_ctx) = app
-            .db
-            .call(move |s| {
-                let exts = resolve_session_extensions(&s.conn, sid, &ceiling)?;
-                let ctx = build_step_hook_context(&s.conn, sid)?;
-                Ok((exts, ctx))
-            })
+        let results = self
+            .run_session_hooks(
+                app,
+                sid,
+                "hooks.context",
+                "transform_context",
+                Some(("model", json!(model_key))),
+            )
             .await?;
-        hook_ctx["model"] = json!(model_owned);
-
         let mut tail_blocks: Vec<Value> = Vec::new();
-        for ext in exts {
-            if !ext.has_perm("hooks.context") || ext.manifest.entry.hooks.is_none() {
-                continue;
-            }
-            if let Some(res) = self
-                .runner
-                .call_hook(
-                    app,
-                    &ext,
-                    "transform_context",
-                    hook_ctx.clone(),
-                    Some(sid),
-                    DEFAULT_HOOK_TIMEOUT,
-                )
-                .await
-            {
-                if let Some(arr) = res.get("ephemeral_tail").and_then(Value::as_array) {
-                    for blk in arr {
-                        if blk.is_object() {
-                            tail_blocks.push(blk.clone());
-                        } else if let Some(s) = blk.as_str()
-                            && !s.trim().is_empty()
-                        {
-                            tail_blocks.push(json!({ "type": "text", "text": s.trim() }));
-                        }
+        for res in results {
+            if let Some(arr) = res.get("ephemeral_tail").and_then(Value::as_array) {
+                for blk in arr {
+                    if blk.is_object() {
+                        tail_blocks.push(blk.clone());
+                    } else if let Some(s) = blk.as_str()
+                        && !s.trim().is_empty()
+                    {
+                        tail_blocks.push(json!({ "type": "text", "text": s.trim() }));
                     }
-                } else if let Some(s) = res.get("ephemeral_tail").and_then(Value::as_str)
-                    && !s.trim().is_empty()
-                {
-                    tail_blocks.push(json!({ "type": "text", "text": s.trim() }));
                 }
+            } else if let Some(s) = res.get("ephemeral_tail").and_then(Value::as_str)
+                && !s.trim().is_empty()
+            {
+                tail_blocks.push(json!({ "type": "text", "text": s.trim() }));
             }
         }
-        if tail_blocks.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(tail_blocks))
-        }
+        Ok((!tail_blocks.is_empty()).then_some(tail_blocks))
     }
 
     pub async fn run_on_context_overflow(
@@ -377,78 +373,33 @@ impl ExtensionManager {
         sid: SessionId,
         error_message: &str,
     ) -> Result<bool> {
-        let ceiling = app.cluster.net.local_cap_ceiling().clone();
-        let err_owned = error_message.to_owned();
-        let (exts, mut hook_ctx) = app
-            .db
-            .call(move |s| {
-                let exts = resolve_session_extensions(&s.conn, sid, &ceiling)?;
-                let ctx = build_step_hook_context(&s.conn, sid)?;
-                Ok((exts, ctx))
-            })
+        let results = self
+            .run_session_hooks(
+                app,
+                sid,
+                "hooks.lifecycle",
+                "on_context_overflow",
+                Some(("error", json!(error_message))),
+            )
             .await?;
-        hook_ctx["error"] = json!(err_owned);
-
-        let mut should_retry = false;
-        for ext in exts {
-            if !ext.has_perm("hooks.lifecycle") || ext.manifest.entry.hooks.is_none() {
-                continue;
-            }
-            if let Some(res) = self
-                .runner
-                .call_hook(
-                    app,
-                    &ext,
-                    "on_context_overflow",
-                    hook_ctx.clone(),
-                    Some(sid),
-                    DEFAULT_HOOK_TIMEOUT,
-                )
-                .await
-                && res.get("retry").and_then(Value::as_bool) == Some(true)
-            {
-                should_retry = true;
-            }
-        }
-        Ok(should_retry)
+        Ok(results
+            .iter()
+            .any(|res| res.get("retry").and_then(Value::as_bool) == Some(true)))
     }
 
     pub async fn run_before_settle(&self, app: &App, sid: SessionId) -> Result<BeforeSettleOutcome> {
-        let ceiling = app.cluster.net.local_cap_ceiling().clone();
-        let (exts, hook_ctx) = app
-            .db
-            .call(move |s| {
-                let exts = resolve_session_extensions(&s.conn, sid, &ceiling)?;
-                let ctx = build_step_hook_context(&s.conn, sid)?;
-                Ok((exts, ctx))
-            })
+        let results = self
+            .run_session_hooks(app, sid, "hooks.lifecycle", "before_settle", None)
             .await?;
-
         let mut outcome = BeforeSettleOutcome::default();
-        for ext in exts {
-            if !ext.has_perm("hooks.lifecycle") || ext.manifest.entry.hooks.is_none() {
-                continue;
+        for res in results {
+            if res.get("continue_run").and_then(Value::as_bool) == Some(true) {
+                outcome.continue_run = true;
             }
-            if let Some(res) = self
-                .runner
-                .call_hook(
-                    app,
-                    &ext,
-                    "before_settle",
-                    hook_ctx.clone(),
-                    Some(sid),
-                    DEFAULT_HOOK_TIMEOUT,
-                )
-                .await
+            if let Some(node) = res.get("handoff_node").and_then(Value::as_str)
+                && !node.trim().is_empty()
             {
-                if res.get("continue_run").and_then(Value::as_bool) == Some(true) {
-                    outcome.continue_run = true;
-                }
-                if let Some(node) = res.get("handoff_node").and_then(Value::as_str)
-                    && !node.trim().is_empty()
-                {
-                    outcome.handoff_node = Some(node.trim().to_owned());
-                }
+                outcome.handoff_node = Some(node.trim().to_owned());
             }
         }
         Ok(outcome)
@@ -456,36 +407,16 @@ impl ExtensionManager {
 
     pub fn spawn_after_turn(&self, app: App, sid: SessionId, summary: Value) {
         app.workers.clone().spawn(async move {
-            let ceiling = app.cluster.net.local_cap_ceiling().clone();
-            let Ok((exts, mut hook_ctx)) = app
-                .db
-                .call(move |s| {
-                    let exts = resolve_session_extensions(&s.conn, sid, &ceiling)?;
-                    let ctx = build_step_hook_context(&s.conn, sid)?;
-                    Ok((exts, ctx))
-                })
-                .await
-            else {
-                return;
-            };
-            hook_ctx["turn"] = summary;
-            for ext in exts {
-                if !ext.has_perm("hooks.lifecycle") || ext.manifest.entry.hooks.is_none() {
-                    continue;
-                }
-                let _ = app
-                    .extensions
-                    .runner
-                    .call_hook(
-                        &app,
-                        &ext,
-                        "after_turn",
-                        hook_ctx.clone(),
-                        Some(sid),
-                        DEFAULT_HOOK_TIMEOUT,
-                    )
-                    .await;
-            }
+            let _ = app
+                .extensions
+                .run_session_hooks(
+                    &app,
+                    sid,
+                    "hooks.lifecycle",
+                    "after_turn",
+                    Some(("turn", summary)),
+                )
+                .await;
         });
     }
 
@@ -495,27 +426,10 @@ impl ExtensionManager {
         ext_id: &str,
         event: Value,
     ) -> Result<Value> {
-        let ceiling = app.cluster.net.local_cap_ceiling().clone();
-        let eid = ext_id.to_owned();
-        let ext = app
-            .db
-            .call(move |s| load_extension(&s.conn, &eid, &ceiling))
-            .await?
-            .ok_or_else(|| Error(StatusCode::NOT_FOUND, format!("extension {ext_id} not found")))?;
-        if !ext.is_trusted() {
-            return Err(Error::forbidden(format!(
-                "extension {ext_id} is not trusted ({:?})",
-                ext.trust_status
-            )));
-        }
+        let ext = load_trusted_ext(app, ext_id, "hooks.lifecycle").await?;
         let Some(hooks_entry) = ext.manifest.entry.hooks.as_deref() else {
             return Err(Error::bad(format!("extension {ext_id} has no hooks entry")));
         };
-        if !ext.has_perm("hooks.lifecycle") {
-            return Err(Error::forbidden(format!(
-                "extension {ext_id} lacks hooks.lifecycle permission"
-            )));
-        }
         let sid_opt = event
             .get("session_id")
             .and_then(Value::as_str)
@@ -533,6 +447,35 @@ impl ExtensionManager {
             )
             .await
     }
+}
+
+pub(super) async fn load_ext_or_404(app: &App, ext_id: &str) -> Result<LoadedExtension> {
+    let ceiling = app.cluster.net.local_cap_ceiling().clone();
+    let eid = ext_id.to_owned();
+    app.db
+        .call(move |s| load_extension(&s.conn, &eid, &ceiling))
+        .await?
+        .ok_or_else(|| Error(StatusCode::NOT_FOUND, "extension not found".into()))
+}
+
+pub(super) async fn load_trusted_ext(
+    app: &App,
+    ext_id: &str,
+    perm: &str,
+) -> Result<LoadedExtension> {
+    let ext = load_ext_or_404(app, ext_id).await?;
+    if !ext.is_trusted() {
+        return Err(Error::forbidden(format!(
+            "extension {ext_id} is not trusted ({:?})",
+            ext.trust_status
+        )));
+    }
+    if !ext.has_perm(perm) {
+        return Err(Error::forbidden(format!(
+            "extension {ext_id} lacks {perm} permission"
+        )));
+    }
+    Ok(ext)
 }
 
 fn build_step_hook_context(conn: &rusqlite::Connection, sid: SessionId) -> Result<Value> {
@@ -651,26 +594,12 @@ async fn http_get(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>> {
     validate_ext_id(&id)?;
-    let ceiling = app.cluster.net.local_cap_ceiling().clone();
-    let ext = app
-        .db
-        .call(move |s| load_extension(&s.conn, &id, &ceiling))
-        .await?
-        .ok_or_else(|| Error(StatusCode::NOT_FOUND, "extension not found".into()))?;
-    let mut files_json = serde_json::Map::new();
-    for (p, bytes) in &ext.files {
-        match std::str::from_utf8(bytes) {
-            Ok(s) => {
-                files_json.insert(p.clone(), Value::String(s.to_owned()));
-            }
-            Err(_) => {
-                files_json.insert(
-                    p.clone(),
-                    json!({ "base64": BASE64_STANDARD.encode(bytes) }),
-                );
-            }
-        }
-    }
+    let ext = load_ext_or_404(&app, &id).await?;
+    let files_json: serde_json::Map<String, Value> = ext
+        .files
+        .iter()
+        .map(|(p, bytes)| (p.clone(), encode_file_value(bytes)))
+        .collect();
     let summary = ExtensionSummary::from(&ext);
     let mut val = serde_json::to_value(summary)
         .map_err(|e| Error::internal(format!("serialize extension summary failed: {e}")))?;
@@ -699,27 +628,6 @@ fn default_local_scope() -> String {
     "local".into()
 }
 
-fn decode_file_map(raw: BTreeMap<String, Value>) -> Result<BTreeMap<String, Vec<u8>>> {
-    let mut out = BTreeMap::new();
-    for (path, v) in raw {
-        let bytes = match v {
-            Value::String(s) => s.into_bytes(),
-            Value::Object(ref map) if map.get("base64").and_then(Value::as_str).is_some() => {
-                BASE64_STANDARD
-                    .decode(map["base64"].as_str().unwrap())
-                    .map_err(|e| Error::bad(format!("invalid base64 for {path}: {e}")))?
-            }
-            _ => {
-                return Err(Error::bad(format!(
-                    "file {path} must be a UTF-8 string or {{ base64 }}"
-                )));
-            }
-        };
-        out.insert(path, bytes);
-    }
-    Ok(out)
-}
-
 async fn http_install(
     State(app): State<App>,
     Json(req): Json<InstallExtReq>,
@@ -728,7 +636,7 @@ async fn http_install(
         .map_err(|e| Error::bad(format!("invalid manifest JSON: {e}")))?;
     let manifest: ExtensionManifest = serde_json::from_str(&manifest_json)
         .map_err(|e| Error::bad(format!("invalid manifest schema: {e}")))?;
-    let files = decode_file_map(req.files)?;
+    let files = decode_file_map(&req.files)?;
     let cfg_json = req
         .config
         .map(|v| serde_json::to_string(&v))
@@ -817,11 +725,7 @@ async fn http_patch(
                     None => cur_cfg,
                 };
                 let ts = tx.tick_hlc()?;
-                let rev = if scope == "cluster" {
-                    next_catalog_rev(tx)?
-                } else {
-                    0
-                };
+                let rev = scope_sync_rev(tx, &scope)?;
                 tx.prepare_cached(
                     "UPDATE extensions SET enabled_default=?2, pin_node_id=?3, config_json=?4, hlc_ts=?5, sync_rev=?6
                      WHERE id=?1",
@@ -880,11 +784,7 @@ async fn http_delete(
                     return Err(Error(StatusCode::NOT_FOUND, "extension not found".into()));
                 };
                 let ts = tx.tick_hlc()?;
-                let rev = if scope == "cluster" {
-                    next_catalog_rev(tx)?
-                } else {
-                    0
-                };
+                let rev = scope_sync_rev(tx, &scope)?;
                 tx.prepare_cached(
                     "UPDATE extensions SET deleted=1, hlc_ts=?2, sync_rev=?3 WHERE id=?1",
                 )?
@@ -925,6 +825,21 @@ struct ApproveExtReq {
     admin_passphrase: Option<String>,
 }
 
+async fn reload_and_publish_trust(
+    app: &App,
+    id: &str,
+    stop_services: bool,
+) -> Result<Json<ExtensionSummary>> {
+    if stop_services {
+        app.extensions.services.stop_ext(id);
+    }
+    app.extensions.runner.reset_ext(id);
+    let updated = ExtensionSummary::from(&load_ext_or_404(app, id).await?);
+    app.streams
+        .publish_global("extension.updated", json!({ "id": id, "trust": updated.trust_status }));
+    Ok(Json(updated))
+}
+
 async fn http_approve(
     State(app): State<App>,
     headers: HeaderMap,
@@ -933,14 +848,7 @@ async fn http_approve(
 ) -> Result<Json<ExtensionSummary>> {
     reject_if_sandbox(&headers)?;
     validate_ext_id(&id)?;
-
-    let ceiling = app.cluster.net.local_cap_ceiling().clone();
-    let eid = id.clone();
-    let loaded = app
-        .db
-        .call(move |s| load_extension(&s.conn, &eid, &ceiling))
-        .await?
-        .ok_or_else(|| Error(StatusCode::NOT_FOUND, "extension not found".into()))?;
+    let loaded = load_ext_or_404(&app, &id).await?;
 
     if loaded.content_hash != loaded.actual_hash {
         return Err(Error::conflict(
@@ -1001,20 +909,7 @@ async fn http_approve(
         _ => return Err(Error::bad("mode must be 'local' or 'cluster'")),
     }
 
-    app.extensions.runner.reset_ext(&id);
-    let ceiling2 = app.cluster.net.local_cap_ceiling().clone();
-    let eid3 = id.clone();
-    let updated = app
-        .db
-        .call(move |s| {
-            let ext = load_extension(&s.conn, &eid3, &ceiling2)?
-                .ok_or_else(|| Error::internal("extension vanished"))?;
-            Ok(ExtensionSummary::from(&ext))
-        })
-        .await?;
-    app.streams
-        .publish_global("extension.updated", json!({ "id": id, "trust": updated.trust_status }));
-    Ok(Json(updated))
+    reload_and_publish_trust(&app, &id, false).await
 }
 
 #[derive(Deserialize, Default)]
@@ -1072,21 +967,7 @@ async fn http_revoke(
         _ => return Err(Error::bad("mode must be 'local' or 'cluster'")),
     }
 
-    app.extensions.services.stop_ext(&id);
-    app.extensions.runner.reset_ext(&id);
-    let ceiling = app.cluster.net.local_cap_ceiling().clone();
-    let eid = id.clone();
-    let updated = app
-        .db
-        .call(move |s| {
-            let ext = load_extension(&s.conn, &eid, &ceiling)?
-                .ok_or_else(|| Error(StatusCode::NOT_FOUND, "extension not found".into()))?;
-            Ok(ExtensionSummary::from(&ext))
-        })
-        .await?;
-    app.streams
-        .publish_global("extension.updated", json!({ "id": id, "trust": updated.trust_status }));
-    Ok(Json(updated))
+    reload_and_publish_trust(&app, &id, true).await
 }
 
 #[derive(Deserialize)]
@@ -1166,18 +1047,7 @@ async fn http_start_service(
     Json(spec): Json<StartServiceSpec>,
 ) -> Result<Json<Value>> {
     validate_ext_id(&id)?;
-    let ceiling = app.cluster.net.local_cap_ceiling().clone();
-    let eid = id.clone();
-    let ext = app
-        .db
-        .call(move |s| load_extension(&s.conn, &eid, &ceiling))
-        .await?
-        .ok_or_else(|| Error(StatusCode::NOT_FOUND, "extension not found".into()))?;
-    if !ext.has_perm("proc.service") {
-        return Err(Error::forbidden(format!(
-            "extension {id} lacks proc.service permission or is not trusted"
-        )));
-    }
+    let ext = load_trusted_ext(&app, &id, "proc.service").await?;
     let res = app
         .extensions
         .services

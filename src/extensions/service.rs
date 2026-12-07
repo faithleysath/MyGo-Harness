@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    future::Future,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -7,7 +8,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     sync::mpsc,
 };
 use tokio_util::sync::CancellationToken;
@@ -53,6 +54,26 @@ struct RunningService {
     stdin_tx: mpsc::Sender<String>,
 }
 
+impl RunningService {
+    fn view(&self) -> ServiceStatusView {
+        ServiceStatusView {
+            ext_id: self.ext_id.clone(),
+            name: self.name.clone(),
+            program: self.program.clone(),
+            running: self.running,
+            pid: self.pid,
+            started_at: self.started_at,
+            events_emitted: self.events_emitted,
+            last_error: self.last_error.clone(),
+        }
+    }
+
+    fn stop(&mut self) {
+        self.running = false;
+        self.cancel.cancel();
+    }
+}
+
 #[derive(Default)]
 pub struct ServiceManager {
     services: Mutex<HashMap<(String, String), Arc<Mutex<RunningService>>>>,
@@ -61,25 +82,11 @@ pub struct ServiceManager {
 impl ServiceManager {
     pub fn list(&self, ext_id: Option<&str>) -> Vec<ServiceStatusView> {
         let map = self.services.lock().unwrap();
-        let mut out = Vec::new();
-        for ((eid, _), entry) in map.iter() {
-            if let Some(filter) = ext_id
-                && eid != filter
-            {
-                continue;
-            }
-            let s = entry.lock().unwrap();
-            out.push(ServiceStatusView {
-                ext_id: s.ext_id.clone(),
-                name: s.name.clone(),
-                program: s.program.clone(),
-                running: s.running,
-                pid: s.pid,
-                started_at: s.started_at,
-                events_emitted: s.events_emitted,
-                last_error: s.last_error.clone(),
-            });
-        }
+        let mut out: Vec<_> = map
+            .iter()
+            .filter(|((eid, _), _)| ext_id.is_none_or(|filter| eid == filter))
+            .map(|(_, entry)| entry.lock().unwrap().view())
+            .collect();
         out.sort_by(|a, b| a.ext_id.cmp(&b.ext_id).then_with(|| a.name.cmp(&b.name)));
         out
     }
@@ -87,17 +94,7 @@ impl ServiceManager {
     pub fn status(&self, ext_id: &str, name: &str) -> Option<ServiceStatusView> {
         let map = self.services.lock().unwrap();
         let entry = map.get(&(ext_id.to_owned(), name.to_owned()))?;
-        let s = entry.lock().unwrap();
-        Some(ServiceStatusView {
-            ext_id: s.ext_id.clone(),
-            name: s.name.clone(),
-            program: s.program.clone(),
-            running: s.running,
-            pid: s.pid,
-            started_at: s.started_at,
-            events_emitted: s.events_emitted,
-            last_error: s.last_error.clone(),
-        })
+        Some(entry.lock().unwrap().view())
     }
 
     pub async fn send(&self, ext_id: &str, name: &str, payload: Value) -> Result<()> {
@@ -121,14 +118,13 @@ impl ServiceManager {
     }
 
     pub fn stop(&self, ext_id: &str, name: &str) -> bool {
-        let removed = {
-            let mut map = self.services.lock().unwrap();
-            map.remove(&(ext_id.to_owned(), name.to_owned()))
-        };
+        let removed = self
+            .services
+            .lock()
+            .unwrap()
+            .remove(&(ext_id.to_owned(), name.to_owned()));
         if let Some(entry) = removed {
-            let mut s = entry.lock().unwrap();
-            s.running = false;
-            s.cancel.cancel();
+            entry.lock().unwrap().stop();
             true
         } else {
             false
@@ -140,11 +136,7 @@ impl ServiceManager {
         let mut ids: Vec<String> = map
             .iter()
             .filter_map(|((eid, _), entry)| {
-                entry
-                    .lock()
-                    .unwrap()
-                    .running
-                    .then(|| eid.clone())
+                entry.lock().unwrap().running.then(|| eid.clone())
             })
             .collect();
         ids.sort();
@@ -153,9 +145,9 @@ impl ServiceManager {
     }
 
     pub fn stop_ext(&self, ext_id: &str) -> usize {
-        let entries: Vec<Arc<Mutex<RunningService>>> = {
+        let entries: Vec<_> = {
             let mut map = self.services.lock().unwrap();
-            let keys: Vec<(String, String)> = map
+            let keys: Vec<_> = map
                 .keys()
                 .filter(|(eid, _)| eid == ext_id)
                 .cloned()
@@ -164,22 +156,15 @@ impl ServiceManager {
         };
         let count = entries.len();
         for entry in entries {
-            let mut s = entry.lock().unwrap();
-            s.running = false;
-            s.cancel.cancel();
+            entry.lock().unwrap().stop();
         }
         count
     }
 
     pub fn shutdown_all(&self) {
-        let entries: Vec<Arc<Mutex<RunningService>>> = {
-            let mut map = self.services.lock().unwrap();
-            map.drain().map(|(_, v)| v).collect()
-        };
+        let entries: Vec<_> = self.services.lock().unwrap().drain().map(|(_, v)| v).collect();
         for entry in entries {
-            let mut s = entry.lock().unwrap();
-            s.running = false;
-            s.cancel.cancel();
+            entry.lock().unwrap().stop();
         }
     }
 
@@ -282,70 +267,25 @@ impl ServiceManager {
         }))
     }
 
-    #[cfg(unix)]
     #[allow(clippy::too_many_arguments)]
-    async fn spawn_unix(
+    fn spawn_service_pump<W, R1, R2, F, Fut>(
         self: &Arc<Self>,
         app: App,
         ext_id: String,
         name: String,
-        spec: StartServiceSpec,
-        cwd: PathBuf,
         cancel: CancellationToken,
         mut stdin_rx: mpsc::Receiver<String>,
-    ) -> Result<Option<u32>> {
-        use std::os::unix::process::CommandExt;
-        use std::process::{Command, Stdio};
-
-        let prog = spec.program.clone();
-        let args = spec.args.clone();
-        let env_map = spec.env.clone();
-        let (mut child, watcher) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let watcher = crate::codemode::try_watcher();
-            let mut cmd = Command::new(&prog);
-            cmd.args(&args)
-                .current_dir(&cwd)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .process_group(watcher.as_ref().map_or(0, |w| w.group_raw()));
-            for (k, v) in env_map {
-                cmd.env(k, v);
-            }
-            let child = cmd
-                .spawn()
-                .map_err(|e| Error::bad(format!("failed to spawn service {prog}: {e}")))?;
-            Ok((child, watcher))
-        })
-        .await
-        .map_err(|e| Error::internal(format!("service spawn task failed: {e}")))??;
-
-        let child_pid = child.id();
-        let pgid = watcher
-            .as_ref()
-            .map_or_else(|| rustix::process::Pid::from_child(&child), |w| w.group());
-
-        let stdin_raw = child.stdin.take().ok_or_else(|| Error::internal("missing child stdin"))?;
-        let stdout_raw = child.stdout.take().ok_or_else(|| Error::internal("missing child stdout"))?;
-        let stderr_raw = child.stderr.take().ok_or_else(|| Error::internal("missing child stderr"))?;
-
-        // Set nonblocking for tokio async pipe wrappers
-        fn to_tokio_pipe<F: std::os::fd::AsRawFd>(f: &F) -> std::io::Result<()> {
-            let flags = rustix::fs::fcntl_getfl(unsafe { std::os::fd::BorrowedFd::borrow_raw(f.as_raw_fd()) })?;
-            rustix::fs::fcntl_setfl(
-                unsafe { std::os::fd::BorrowedFd::borrow_raw(f.as_raw_fd()) },
-                flags | rustix::fs::OFlags::NONBLOCK,
-            )?;
-            Ok(())
-        }
-        to_tokio_pipe(&stdin_raw)?;
-        to_tokio_pipe(&stdout_raw)?;
-        to_tokio_pipe(&stderr_raw)?;
-
-        let mut stdin = tokio::net::unix::pipe::Sender::from_owned_fd(stdin_raw.into())?;
-        let stdout = tokio::net::unix::pipe::Receiver::from_owned_fd(stdout_raw.into())?;
-        let stderr = tokio::net::unix::pipe::Receiver::from_owned_fd(stderr_raw.into())?;
-
+        mut stdin: W,
+        stdout: R1,
+        stderr: R2,
+        cleanup: F,
+    ) where
+        W: AsyncWrite + Unpin + Send + 'static,
+        R1: AsyncRead + Unpin + Send + 'static,
+        R2: AsyncRead + Unpin + Send + 'static,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
         let mgr = Arc::clone(self);
         app.workers.clone().spawn(async move {
             let stdin_cancel = cancel.clone();
@@ -379,6 +319,7 @@ impl ServiceManager {
                                 Ok(Some(l)) if !l.trim().is_empty() => {
                                     tracing::debug!(ext_id = %eid_err, service = %name_err, stderr = %l, "ext service stderr");
                                 }
+                                Ok(Some(_)) => {}
                                 _ => break,
                             }
                         }
@@ -432,14 +373,88 @@ impl ServiceManager {
             cancel.cancel();
             stdin_task.abort();
             stderr_task.abort();
-
-            let _ = crate::codemode::reap_group(child, pgid, watcher).await;
+            cleanup().await;
 
             if let Some(entry) = mgr.services.lock().unwrap().get(&(ext_id, name)).cloned() {
                 entry.lock().unwrap().running = false;
             }
         });
+    }
 
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn_unix(
+        self: &Arc<Self>,
+        app: App,
+        ext_id: String,
+        name: String,
+        spec: StartServiceSpec,
+        cwd: PathBuf,
+        cancel: CancellationToken,
+        stdin_rx: mpsc::Receiver<String>,
+    ) -> Result<Option<u32>> {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let prog = spec.program.clone();
+        let args = spec.args.clone();
+        let env_map = spec.env.clone();
+        let (mut child, watcher) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let watcher = crate::codemode::try_watcher();
+            let mut cmd = Command::new(&prog);
+            cmd.args(&args)
+                .current_dir(&cwd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(watcher.as_ref().map_or(0, |w| w.group_raw()));
+            for (k, v) in env_map {
+                cmd.env(k, v);
+            }
+            let child = cmd
+                .spawn()
+                .map_err(|e| Error::bad(format!("failed to spawn service {prog}: {e}")))?;
+            Ok((child, watcher))
+        })
+        .await
+        .map_err(|e| Error::internal(format!("service spawn task failed: {e}")))??;
+
+        let child_pid = child.id();
+        let pgid = watcher
+            .as_ref()
+            .map_or_else(|| rustix::process::Pid::from_child(&child), |w| w.group());
+
+        let stdin_raw = child.stdin.take().ok_or_else(|| Error::internal("missing child stdin"))?;
+        let stdout_raw = child.stdout.take().ok_or_else(|| Error::internal("missing child stdout"))?;
+        let stderr_raw = child.stderr.take().ok_or_else(|| Error::internal("missing child stderr"))?;
+
+        fn to_tokio_pipe<F: std::os::fd::AsRawFd>(f: &F) -> std::io::Result<()> {
+            let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(f.as_raw_fd()) };
+            let flags = rustix::fs::fcntl_getfl(fd)?;
+            rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK)?;
+            Ok(())
+        }
+        to_tokio_pipe(&stdin_raw)?;
+        to_tokio_pipe(&stdout_raw)?;
+        to_tokio_pipe(&stderr_raw)?;
+
+        let stdin = tokio::net::unix::pipe::Sender::from_owned_fd(stdin_raw.into())?;
+        let stdout = tokio::net::unix::pipe::Receiver::from_owned_fd(stdout_raw.into())?;
+        let stderr = tokio::net::unix::pipe::Receiver::from_owned_fd(stderr_raw.into())?;
+
+        self.spawn_service_pump(
+            app,
+            ext_id,
+            name,
+            cancel,
+            stdin_rx,
+            stdin,
+            stdout,
+            stderr,
+            move || async move {
+                let _ = crate::codemode::reap_group(child, pgid, watcher).await;
+            },
+        );
         Ok(Some(child_pid))
     }
 
@@ -453,14 +468,14 @@ impl ServiceManager {
         spec: StartServiceSpec,
         cwd: PathBuf,
         cancel: CancellationToken,
-        mut stdin_rx: mpsc::Receiver<String>,
+        stdin_rx: mpsc::Receiver<String>,
     ) -> Result<Option<u32>> {
         let env_entries: Vec<(std::ffi::OsString, std::ffi::OsString)> = spec
             .env
             .into_iter()
             .map(|(k, v)| (k.into(), v.into()))
             .collect();
-        let (job, mut stdin, stdout, stderr) = crate::codemode::spawn_stdio_in_job(
+        let (job, stdin, stdout, stderr) = crate::codemode::spawn_stdio_in_job(
             &spec.program,
             &spec.args,
             &cwd,
@@ -468,80 +483,19 @@ impl ServiceManager {
         )
         .map_err(|e| Error::bad(format!("failed to spawn service {}: {e}", spec.program)))?;
 
-        let mgr = Arc::clone(self);
-        app.workers.clone().spawn(async move {
-            let stdin_cancel = cancel.clone();
-            let stdin_task = tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = stdin_cancel.cancelled() => break,
-                        msg = stdin_rx.recv() => {
-                            let Some(line) = msg else { break; };
-                            if stdin.write_all(line.as_bytes()).await.is_err() {
-                                break;
-                            }
-                            let _ = stdin.flush().await;
-                        }
-                    }
-                }
-            });
-
-            let stderr_cancel = cancel.clone();
-            let stderr_task = tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr).lines();
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = stderr_cancel.cancelled() => break,
-                        line = reader.next_line() => {
-                            if !matches!(line, Ok(Some(_))) { break; }
-                        }
-                    }
-                }
-            });
-
-            let mut reader = BufReader::new(stdout).lines();
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => break,
-                    line = reader.next_line() => {
-                        match line {
-                            Ok(Some(raw)) => {
-                                let trimmed = raw.trim();
-                                if trimmed.is_empty() { continue; }
-                                let payload: Value = serde_json::from_str(trimmed)
-                                    .unwrap_or_else(|_| json!({ "line": trimmed }));
-                                if let Some(entry) = mgr.services.lock().unwrap().get(&(ext_id.clone(), name.clone())).cloned() {
-                                    entry.lock().unwrap().events_emitted += 1;
-                                }
-                                let ev = json!({
-                                    "type": "service.message",
-                                    "service": name,
-                                    "payload": payload,
-                                });
-                                let app_c = app.clone();
-                                let eid_c = ext_id.clone();
-                                tokio::spawn(async move {
-                                    let _ = app_c.extensions.dispatch_event(&app_c, &eid_c, ev).await;
-                                });
-                            }
-                            _ => break,
-                        }
-                    }
-                }
-            }
-
-            cancel.cancel();
-            stdin_task.abort();
-            stderr_task.abort();
-            let _ = job.terminate().await;
-            if let Some(entry) = mgr.services.lock().unwrap().get(&(ext_id, name)).cloned() {
-                entry.lock().unwrap().running = false;
-            }
-        });
-
+        self.spawn_service_pump(
+            app,
+            ext_id,
+            name,
+            cancel,
+            stdin_rx,
+            stdin,
+            stdout,
+            stderr,
+            move || async move {
+                let _ = job.terminate().await;
+            },
+        );
         Ok(None)
     }
 }

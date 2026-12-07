@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{
     Error, Result,
@@ -308,6 +309,57 @@ fn apply_local_ceiling(perms: &mut HashSet<String>, ceiling: &LocalCapCeiling) {
     }
 }
 
+pub(super) fn encode_file_value(bytes: &[u8]) -> Value {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Value::String(s.to_owned()),
+        Err(_) => json!({ "base64": BASE64_STANDARD.encode(bytes) }),
+    }
+}
+
+pub(super) fn decode_file_map(files: &BTreeMap<String, Value>) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut out = BTreeMap::new();
+    for (path, v) in files {
+        validate_file_path(path)?;
+        let bytes = match v {
+            Value::String(s) => s.as_bytes().to_vec(),
+            Value::Object(map) if map.get("base64").and_then(Value::as_str).is_some() => {
+                BASE64_STANDARD
+                    .decode(map["base64"].as_str().unwrap())
+                    .map_err(|e| Error::bad(format!("invalid base64 for {path}: {e}")))?
+            }
+            _ => {
+                return Err(Error::bad(format!(
+                    "file {path} must be a UTF-8 string or {{ base64 }}"
+                )));
+            }
+        };
+        out.insert(path.clone(), bytes);
+    }
+    Ok(out)
+}
+
+pub(super) fn scope_sync_rev(conn: &Connection, scope: &str) -> Result<i64> {
+    if scope == "cluster" {
+        next_catalog_rev(conn)
+    } else {
+        Ok(0)
+    }
+}
+
+fn intersect_approved_perms(
+    requested: &HashSet<String>,
+    perms_json: &str,
+    ceiling: &LocalCapCeiling,
+) -> HashSet<String> {
+    let approved: HashSet<String> = serde_json::from_str::<Vec<String>>(perms_json)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let mut eff: HashSet<String> = requested.intersection(&approved).cloned().collect();
+    apply_local_ceiling(&mut eff, ceiling);
+    eff
+}
+
 /// Evaluates fail-closed dual-track trust (builtin / gov_ext_approvals / local_ext_trust)
 /// intersected with `manifest.permissions` and `LocalCapCeiling`.
 pub fn resolve_trust(
@@ -348,11 +400,11 @@ pub fn resolve_trust(
             return Ok((TrustStatus::Revoked, HashSet::new(), false));
         }
         if scope == "cluster" && revoked == 0 && gov_hash == actual_hash {
-            let approved: Vec<String> = serde_json::from_str(&perms_json).unwrap_or_default();
-            let approved_set: HashSet<String> = approved.into_iter().collect();
-            let mut eff: HashSet<String> = requested.intersection(&approved_set).cloned().collect();
-            apply_local_ceiling(&mut eff, ceiling);
-            return Ok((TrustStatus::TrustedGov, eff, false));
+            return Ok((
+                TrustStatus::TrustedGov,
+                intersect_approved_perms(&requested, &perms_json, ceiling),
+                false,
+            ));
         }
     }
 
@@ -367,104 +419,26 @@ pub fn resolve_trust(
     if let Some((local_hash, perms_json)) = local_row
         && local_hash == actual_hash
     {
-        let approved: Vec<String> = serde_json::from_str(&perms_json).unwrap_or_default();
-        let approved_set: HashSet<String> = approved.into_iter().collect();
-        let mut eff: HashSet<String> = requested.intersection(&approved_set).cloned().collect();
-        apply_local_ceiling(&mut eff, ceiling);
-        return Ok((TrustStatus::TrustedLocal, eff, false));
+        return Ok((
+            TrustStatus::TrustedLocal,
+            intersect_approved_perms(&requested, &perms_json, ceiling),
+            false,
+        ));
     }
 
     Ok((TrustStatus::PendingApproval, HashSet::new(), false))
 }
 
-/// Seeds built-in JS extensions on daemon startup (or upgrades untouched builtins when binary updates).
-/// If a user has overridden or explicitly deleted a builtin extension, their choice is preserved.
-pub fn ensure_builtins_seeded(tx: &mut DbTx<'_>) -> Result<()> {
-    for b in BUILTIN_EXTENSIONS {
-        let hash = builtin_content_hash(b);
-        let manifest_json = b.manifest_json();
-        let manifest: ExtensionManifest = serde_json::from_str(manifest_json)
-            .map_err(|e| Error::internal(format!("invalid builtin manifest {}: {e}", b.id)))?;
-        validate_manifest(&manifest)?;
-
-        let existing: Option<(String, i64, String)> = tx
-            .prepare_cached("SELECT content_hash, deleted, scope FROM extensions WHERE id=?1")?
-            .query_row([b.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .optional()?;
-
-        let should_seed = match existing {
-            None => true,
-            Some((old_hash, deleted, _)) => {
-                if deleted != 0 {
-                    false
-                } else {
-                    // Only auto-refresh if previously marked builtin in local_ext_trust and hash changed.
-                    let prev_builtin: Option<String> = tx
-                        .prepare_cached(
-                            "SELECT approved_by FROM local_ext_trust WHERE ext_id=?1",
-                        )?
-                        .query_row([b.id], |r| r.get(0))
-                        .optional()?;
-                    prev_builtin.as_deref() == Some("builtin") && old_hash != hash
-                }
-            }
-        };
-
-        if should_seed {
-            let ts = tx.tick_hlc()?;
-            tx.prepare_cached(
-                "INSERT INTO extensions(id, scope, content_hash, manifest_json, enabled_default, pin_node_id, config_json, deleted, hlc_ts, sync_rev)
-                 VALUES(?1, 'local', ?2, ?3, ?4, '', '{}', 0, ?5, 0)
-                 ON CONFLICT(id) DO UPDATE SET
-                   content_hash=excluded.content_hash,
-                   manifest_json=excluded.manifest_json,
-                   deleted=0,
-                   hlc_ts=excluded.hlc_ts",
-            )?
-            .execute(params![
-                b.id,
-                hash,
-                manifest_json,
-                i64::from(manifest.enabled_default),
-                ts
-            ])?;
-
-            tx.prepare_cached("DELETE FROM extension_files WHERE ext_id=?1")?
-                .execute([b.id])?;
-            let mut ins_f = tx.prepare_cached(
-                "INSERT INTO extension_files(ext_id, path, content, deleted, hlc_ts, sync_rev)
-                 VALUES(?1, ?2, ?3, 0, ?4, 0)",
-            )?;
-            for f in b.files {
-                ins_f.execute(params![b.id, f.path, f.content(), ts])?;
-            }
-
-            let perms_json = serde_json::to_string(&manifest.permissions).unwrap_or_else(|_| "[]".into());
-            let now = crate::utc::now_ms();
-            tx.prepare_cached(
-                "INSERT INTO local_ext_trust(ext_id, content_hash, approved_perms_json, approved_at, approved_by)
-                 VALUES(?1, ?2, ?3, ?4, 'builtin')
-                 ON CONFLICT(ext_id) DO UPDATE SET
-                   content_hash=excluded.content_hash,
-                   approved_perms_json=excluded.approved_perms_json,
-                   approved_at=excluded.approved_at,
-                   approved_by='builtin'",
-            )?
-            .execute(params![b.id, hash, perms_json, now])?;
-        }
-    }
-    Ok(())
-}
-
-/// Restores a built-in extension back to its embedded factory copy.
-pub fn reset_builtin(tx: &mut DbTx<'_>, ext_id: &str) -> Result<String> {
-    let b = find_builtin(ext_id).ok_or_else(|| Error::bad(format!("{ext_id} is not a built-in extension")))?;
-    let hash = builtin_content_hash(b);
-    let manifest_json = b.manifest_json();
-    let manifest: ExtensionManifest = serde_json::from_str(manifest_json)
-        .map_err(|e| Error::internal(format!("invalid builtin manifest: {e}")))?;
+fn write_builtin(
+    tx: &mut DbTx<'_>,
+    b: &BuiltinExtension,
+    manifest: &ExtensionManifest,
+    manifest_json: &str,
+    hash: &str,
+    reset: bool,
+) -> Result<()> {
     let ts = tx.tick_hlc()?;
-    tx.prepare_cached(
+    let upsert_sql = if reset {
         "INSERT INTO extensions(id, scope, content_hash, manifest_json, enabled_default, pin_node_id, config_json, deleted, hlc_ts, sync_rev)
          VALUES(?1, 'local', ?2, ?3, ?4, '', '{}', 0, ?5, 0)
          ON CONFLICT(id) DO UPDATE SET
@@ -475,15 +449,24 @@ pub fn reset_builtin(tx: &mut DbTx<'_>, ext_id: &str) -> Result<String> {
            config_json='{}',
            deleted=0,
            hlc_ts=excluded.hlc_ts,
-           sync_rev=0",
-    )?
-    .execute(params![
+           sync_rev=0"
+    } else {
+        "INSERT INTO extensions(id, scope, content_hash, manifest_json, enabled_default, pin_node_id, config_json, deleted, hlc_ts, sync_rev)
+         VALUES(?1, 'local', ?2, ?3, ?4, '', '{}', 0, ?5, 0)
+         ON CONFLICT(id) DO UPDATE SET
+           content_hash=excluded.content_hash,
+           manifest_json=excluded.manifest_json,
+           deleted=0,
+           hlc_ts=excluded.hlc_ts"
+    };
+    tx.prepare_cached(upsert_sql)?.execute(params![
         b.id,
         hash,
         manifest_json,
         i64::from(manifest.enabled_default),
         ts
     ])?;
+
     tx.prepare_cached("DELETE FROM extension_files WHERE ext_id=?1")?
         .execute([b.id])?;
     let mut ins_f = tx.prepare_cached(
@@ -493,6 +476,7 @@ pub fn reset_builtin(tx: &mut DbTx<'_>, ext_id: &str) -> Result<String> {
     for f in b.files {
         ins_f.execute(params![b.id, f.path, f.content(), ts])?;
     }
+
     let perms_json = serde_json::to_string(&manifest.permissions).unwrap_or_else(|_| "[]".into());
     let now = crate::utc::now_ms();
     tx.prepare_cached(
@@ -505,6 +489,53 @@ pub fn reset_builtin(tx: &mut DbTx<'_>, ext_id: &str) -> Result<String> {
            approved_by='builtin'",
     )?
     .execute(params![b.id, hash, perms_json, now])?;
+    Ok(())
+}
+
+/// Seeds built-in JS extensions on daemon startup (or upgrades untouched builtins when binary updates).
+/// If a user has overridden or explicitly deleted a builtin extension, their choice is preserved.
+pub fn ensure_builtins_seeded(tx: &mut DbTx<'_>) -> Result<()> {
+    for b in BUILTIN_EXTENSIONS {
+        let hash = builtin_content_hash(b);
+        let manifest_json = b.manifest_json();
+        let manifest: ExtensionManifest = serde_json::from_str(manifest_json)
+            .map_err(|e| Error::internal(format!("invalid builtin manifest {}: {e}", b.id)))?;
+        validate_manifest(&manifest)?;
+
+        let existing: Option<(String, i64)> = tx
+            .prepare_cached("SELECT content_hash, deleted FROM extensions WHERE id=?1")?
+            .query_row([b.id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+
+        let should_seed = match existing {
+            None => true,
+            Some((_, deleted)) if deleted != 0 => false,
+            Some((old_hash, _)) => {
+                // Only auto-refresh if previously marked builtin in local_ext_trust and hash changed.
+                let prev_builtin: Option<String> = tx
+                    .prepare_cached("SELECT approved_by FROM local_ext_trust WHERE ext_id=?1")?
+                    .query_row([b.id], |r| r.get(0))
+                    .optional()?;
+                prev_builtin.as_deref() == Some("builtin") && old_hash != hash
+            }
+        };
+
+        if should_seed {
+            write_builtin(tx, b, &manifest, manifest_json, &hash, false)?;
+        }
+    }
+    Ok(())
+}
+
+/// Restores a built-in extension back to its embedded factory copy.
+pub fn reset_builtin(tx: &mut DbTx<'_>, ext_id: &str) -> Result<String> {
+    let b = find_builtin(ext_id)
+        .ok_or_else(|| Error::bad(format!("{ext_id} is not a built-in extension")))?;
+    let hash = builtin_content_hash(b);
+    let manifest_json = b.manifest_json();
+    let manifest: ExtensionManifest = serde_json::from_str(manifest_json)
+        .map_err(|e| Error::internal(format!("invalid builtin manifest: {e}")))?;
+    write_builtin(tx, b, &manifest, manifest_json, &hash, true)?;
     Ok(hash)
 }
 
@@ -705,11 +736,7 @@ pub fn upsert_extension(
     }
     let content_hash = compute_content_hash(manifest_json, files);
     let ts = tx.tick_hlc()?;
-    let rev = if scope == "cluster" {
-        next_catalog_rev(tx)?
-    } else {
-        0
-    };
+    let rev = scope_sync_rev(tx, scope)?;
     let enabled = enabled_default.unwrap_or(manifest.enabled_default);
     let pin = pin_node_id.unwrap_or("");
     let cfg = config_json.unwrap_or("{}");
@@ -756,11 +783,7 @@ pub fn upsert_extension(
     }
     for old_path in existing_paths {
         if !files.contains_key(&old_path) {
-            let frev = if scope == "cluster" {
-                next_catalog_rev(tx)?
-            } else {
-                0
-            };
+            let frev = scope_sync_rev(tx, scope)?;
             tx.prepare_cached(
                 "UPDATE extension_files SET deleted=1, content=X'', hlc_ts=?3, sync_rev=?4
                  WHERE ext_id=?1 AND path=?2",
@@ -780,11 +803,7 @@ pub fn upsert_extension(
                sync_rev=excluded.sync_rev",
         )?;
         for (path, bytes) in files {
-            let frev = if scope == "cluster" {
-                next_catalog_rev(tx)?
-            } else {
-                0
-            };
+            let frev = scope_sync_rev(tx, scope)?;
             ins.execute(params![manifest.id, path, bytes, ts, frev])?;
         }
     }
