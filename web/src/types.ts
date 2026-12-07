@@ -210,6 +210,14 @@ export interface RelayLatencyView {
   rtt_ms: number;
 }
 
+export interface PortMapView {
+  protocol: "pcp" | "natpmp" | "upnp" | string;
+  external_v4: string | null;
+  v4_is_global: boolean;
+  ipv6_pinhole: boolean;
+  witness_ports_mapped: boolean;
+}
+
 export interface SelfNetReport {
   udp_v4: boolean;
   udp_v6: boolean;
@@ -222,6 +230,10 @@ export interface SelfNetReport {
   preferred_relay: string | null;
   relay_latencies: RelayLatencyView[];
   captive_portal: boolean | null;
+  nat4_profile?: string | null;
+  nat_filter?: "nat1_full_cone" | "nat2_addr_restricted" | "nat3_port_restricted" | string | null;
+  witness_capable?: boolean;
+  port_map?: PortMapView | null;
 }
 
 export interface IrohMetricsSnapshot {
@@ -255,7 +267,7 @@ export interface PeerNetSummary {
 }
 
 export interface PeerPathView {
-  kind: "direct" | "relay" | "custom" | string;
+  kind: "direct" | "direct_nat4" | "relay" | "peer_relay" | "custom" | string;
   addr: string;
   local_addr: string | null;
   selected: boolean;
@@ -270,7 +282,7 @@ export interface PeerPathView {
 }
 
 export interface PeerConnectionInfo {
-  path_type: "direct" | "relay" | "mixed" | "none" | string;
+  path_type: "direct" | "direct_nat4" | "relay" | "peer_relay" | "mixed" | "none" | string;
   selected_addr: string | null;
   selected_local_addr: string | null;
   rtt_ms: number | null;
@@ -285,6 +297,7 @@ export interface PeerConnectionInfo {
   congestion_events: number;
   spurious_congestion_events: number;
   connected_since: number;
+  nat4_strategy?: string | null;
   paths: PeerPathView[];
 }
 

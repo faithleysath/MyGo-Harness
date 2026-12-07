@@ -18,8 +18,11 @@ import {
   Kv,
   RemotePasswordHint,
   defaultAclForPreset,
+  formatLossPct,
   formatMs,
+  natLabelKey,
   parseExpirySecs,
+  pathKindLabelKey,
   presetLabelKey,
   presetPillCls,
   type RunBusyFn,
@@ -193,14 +196,8 @@ export function ClusterPeerRow({
 }) {
   const { locale, t } = useI18n();
   const conn = peer.connection;
-  const pathLabel =
-    conn?.path_type === "direct"
-      ? t("Direct")
-      : conn?.path_type === "relay"
-        ? t("Relay")
-        : conn?.path_type === "peer_relay"
-          ? t("Peer relay")
-          : conn?.path_type || "";
+  const pathKey = pathKindLabelKey(conn?.path_type);
+  const pathLabel = pathKey ? t(pathKey) : conn?.path_type || "";
   const noData =
     !peer.acl.data.catalog_read && !peer.acl.data.secrets_read && !peer.acl.data.sessions_read;
   const canAdminManage = isSelfAdmin && !peer.is_admin;
@@ -329,12 +326,32 @@ export function ClusterPeerRow({
               {conn && (
                 <>
                   <Kv label="Path"><span>{conn.selected_addr || "—"}</span></Kv>
+                  {conn.nat4_strategy && (
+                    <Kv label={t("Punch strategy")}><span>{conn.nat4_strategy}</span></Kv>
+                  )}
+                  {conn.selected_local_addr && (
+                    <Kv label={t("Local addr")}><span>{conn.selected_local_addr}</span></Kv>
+                  )}
                   <Kv label="RTT / MTU"><span>{formatMs(conn.rtt_ms)} / {conn.mtu ?? "—"}</span></Kv>
                   <Kv label="TX / RX">
                     <span>{formatBytesCompact(conn.tx_bytes)} / {formatBytesCompact(conn.rx_bytes)}</span>
                   </Kv>
                   <Kv label="BW"><span>{formatRate(conn.bandwidth_bps)}</span></Kv>
+                  {conn.sent_packets > 0 && (
+                    <Kv label={t("Loss / Pkts")}>
+                      <span>
+                        {formatLossPct(conn.loss_rate)} ({conn.lost_packets}/{conn.sent_packets})
+                      </span>
+                    </Kv>
+                  )}
                 </>
+              )}
+              {peer.net && (
+                <Kv label={t("Peer NAT")}>
+                  <span>
+                    {t(natLabelKey(peer.net.nat_v4))} / {t(natLabelKey(peer.net.nat_v6))}
+                  </span>
+                </Kv>
               )}
               {peer.sync?.last_sync_at != null && (
                 <Kv label={t("Sync status")}>
@@ -347,6 +364,49 @@ export function ClusterPeerRow({
                 </Kv>
               )}
             </div>
+            {conn && conn.paths.length > 0 && (
+              <div class="obs-section" style="margin-top:8px">
+                <div class="muted xs">{t("Paths")} ({conn.paths.length})</div>
+                <div class="obs-table-wrap">
+                  <table class="obs-table mono xs">
+                    <thead>
+                      <tr>
+                        <th scope="col">Type</th>
+                        <th scope="col">Addr</th>
+                        <th scope="col">RTT</th>
+                        <th scope="col">TX / RX</th>
+                        <th scope="col">Loss</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {conn.paths.map((p, idx) => {
+                        const pk = pathKindLabelKey(p.kind);
+                        const kindLabel = pk ? t(pk) : p.kind;
+                        const lossRate =
+                          p.sent_packets > 0 ? p.lost_packets / p.sent_packets : 0;
+                        return (
+                          <tr
+                            key={`${p.kind}-${p.addr}-${idx}`}
+                            class={p.selected ? "is-selected" : undefined}
+                          >
+                            <td>
+                              {p.selected ? "● " : ""}
+                              {kindLabel}
+                            </td>
+                            <td>{p.addr}</td>
+                            <td>{formatMs(p.rtt_ms)}</td>
+                            <td>
+                              {formatBytesCompact(p.tx_bytes)} / {formatBytesCompact(p.rx_bytes)}
+                            </td>
+                            <td>{formatLossPct(lossRate)}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </div>
         </details>
       )}

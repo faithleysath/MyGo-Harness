@@ -18,6 +18,9 @@ import {
   HelpTip,
   Kv,
   LabelWithTip,
+  formatMs,
+  formatPortMap,
+  natFilterLabelKey,
   natLabelKey,
   presetLabelKey,
   presetPillCls,
@@ -220,16 +223,56 @@ function SelfDevicePanel({
             {status.self.public_addrs.length > 0 && (
               <Kv label={t("Public addrs")}><span>{status.self.public_addrs.join(", ")}</span></Kv>
             )}
-            {status.self.net && (
-              <>
-                <Kv label="NATv4 / NATv6">
-                  <span>{t(natLabelKey(status.self.net.nat_v4))} / {status.self.net.nat_v6}</span>
-                </Kv>
-                {status.self.net.preferred_relay && (
-                  <Kv label={t("Relay")}><span>{shortRelayHost(status.self.net.preferred_relay)}</span></Kv>
-                )}
-              </>
-            )}
+            {status.self.net && (() => {
+              const net = status.self.net;
+              const filterKey = natFilterLabelKey(net.nat_filter);
+              const observedIps = [net.global_v4, net.global_v6].filter(Boolean) as string[];
+              const prefRelayLat = net.preferred_relay
+                ? net.relay_latencies.find((r) => r.url === net.preferred_relay)?.rtt_ms
+                : undefined;
+              return (
+                <>
+                  <Kv label="NATv4 / NATv6">
+                    <span>
+                      {t(natLabelKey(net.nat_v4))} / {t(natLabelKey(net.nat_v6))}
+                    </span>
+                  </Kv>
+                  {net.nat_filter && (
+                    <Kv label={t("NAT filter")}>
+                      <span>{filterKey ? t(filterKey) : net.nat_filter}</span>
+                    </Kv>
+                  )}
+                  {net.nat4_profile && (
+                    <Kv label={t("NAT4 profile")}>
+                      <span>{net.nat4_profile}</span>
+                    </Kv>
+                  )}
+                  {net.port_map && (
+                    <Kv label={t("Port mapping")}>
+                      <span>{formatPortMap(net.port_map, t)}</span>
+                    </Kv>
+                  )}
+                  {net.witness_capable != null && (
+                    <Kv label={t("STUN witness")}>
+                      <span>{net.witness_capable ? t("Ready") : t("Unavailable")}</span>
+                    </Kv>
+                  )}
+                  {observedIps.length > 0 && (
+                    <Kv label={t("Observed IP")}>
+                      <span>{observedIps.join(", ")}</span>
+                    </Kv>
+                  )}
+                  {net.preferred_relay && (
+                    <Kv label={t("Relay")}>
+                      <span>
+                        {shortRelayHost(net.preferred_relay)}
+                        {prefRelayLat != null ? ` (${formatMs(prefRelayLat)})` : ""}
+                      </span>
+                    </Kv>
+                  )}
+                </>
+              );
+            })()}
             {status.self.hlc_drift_ms != null && (
               <Kv label={t("HLC drift")}>
                 <span>{status.self.hlc_drift_ms >= 0 ? "+" : ""}{status.self.hlc_drift_ms}ms</span>
