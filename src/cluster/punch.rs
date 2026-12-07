@@ -25,6 +25,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::cluster::{
     identity::is_global_ip,
+    portmap::is_cgnat_v4,
     stun::{
         PrivateWitness, StunSample, WitnessSet, probe_alloc_sequence_private_v4,
         probe_alloc_sequence_v4, probe_batch_v4, probe_batch_v4_with_private,
@@ -167,11 +168,19 @@ pub struct Nat4WireProfile {
     pub mod_step: u8,
     pub mod_rem: u8,
     pub sample_age_ms: u16,
+    /// Optional router-mapped `100.64.0.0/10` CGNAT WAN endpoint for intra-pool sidecar racing.
+    pub cgnat_wan: Option<([u8; 4], u16)>,
 }
 
 impl Nat4WireProfile {
     pub fn primary_ipv4(&self) -> Ipv4Addr {
         Ipv4Addr::from(self.primary_ip)
+    }
+
+    pub fn cgnat_wan_addr(&self) -> Option<SocketAddrV4> {
+        let (ip, port) = self.cgnat_wan?;
+        let v4 = Ipv4Addr::from(ip);
+        (port != 0 && is_cgnat_v4(v4)).then_some(SocketAddrV4::new(v4, port))
     }
 
     pub fn is_cone_like(&self) -> bool {
@@ -221,6 +230,11 @@ impl Nat4WireProfile {
             if bl.port == 0 || !is_global_ip(IpAddr::V4(Ipv4Addr::from(bl.ip))) {
                 return false;
             }
+        }
+        if let Some((ip, port)) = self.cgnat_wan
+            && (port == 0 || !is_cgnat_v4(Ipv4Addr::from(ip)))
+        {
+            return false;
         }
         true
     }
@@ -975,6 +989,7 @@ fn classify_catalog(
             mod_step: 0,
             mod_rem: 0,
             sample_age_ms: 0,
+            cgnat_wan: None,
         };
         return Some(Nat4Catalog {
             measured_at: now,
@@ -1011,6 +1026,7 @@ fn classify_catalog(
             mod_step: 0,
             mod_rem: 0,
             sample_age_ms: 0,
+            cgnat_wan: None,
         };
         return Some(Nat4Catalog {
             measured_at: now,
@@ -1041,6 +1057,7 @@ fn classify_catalog(
             mod_step: 0,
             mod_rem: 0,
             sample_age_ms: 0,
+            cgnat_wan: None,
         };
         return Some(Nat4Catalog {
             measured_at: now,
@@ -1122,6 +1139,7 @@ fn classify_catalog(
             mod_step,
             mod_rem,
             sample_age_ms: 0,
+            cgnat_wan: None,
         };
         return Some(Nat4Catalog {
             measured_at: now,
@@ -1190,6 +1208,7 @@ fn classify_catalog(
             mod_step,
             mod_rem,
             sample_age_ms: 0,
+            cgnat_wan: None,
         };
         return Some(Nat4Catalog {
             measured_at: now,
@@ -1220,6 +1239,7 @@ fn classify_catalog(
             mod_step,
             mod_rem,
             sample_age_ms: 0,
+            cgnat_wan: None,
         };
         return Some(Nat4Catalog {
             measured_at: now,
@@ -1246,6 +1266,7 @@ fn classify_catalog(
             mod_step,
             mod_rem,
             sample_age_ms: 0,
+            cgnat_wan: None,
         };
         return Some(Nat4Catalog {
             measured_at: now,
@@ -1274,6 +1295,7 @@ fn classify_catalog(
             mod_step,
             mod_rem,
             sample_age_ms: 0,
+            cgnat_wan: None,
         };
         return Some(Nat4Catalog {
             measured_at: now,
@@ -1305,6 +1327,7 @@ fn classify_catalog(
         mod_step,
         mod_rem,
         sample_age_ms: 0,
+        cgnat_wan: None,
     };
     Some(Nat4Catalog {
         measured_at: now,
@@ -1329,6 +1352,7 @@ pub enum PunchStrategy {
     PbaVsSeq,
     ConeVsSym,
     DyadicComb,
+    SeqVsRandom,
     BirthdayFallback,
 }
 
@@ -1343,6 +1367,7 @@ impl PunchStrategy {
             Self::PbaVsSeq => "pba_vs_seq",
             Self::ConeVsSym => "cone_vs_sym",
             Self::DyadicComb => "dyadic_comb",
+            Self::SeqVsRandom => "seq_vs_random",
             Self::BirthdayFallback => "birthday",
         }
     }
@@ -1376,6 +1401,9 @@ fn select_strategy(own: &Nat4WireProfile, peer: &Nat4WireProfile) -> PunchStrate
     }
     if own.kind == Nat4WireKind::DestHashed || peer.kind == Nat4WireKind::DestHashed {
         return PunchStrategy::DyadicComb;
+    }
+    if own_seq || peer_seq {
+        return PunchStrategy::SeqVsRandom;
     }
     PunchStrategy::BirthdayFallback
 }
@@ -2631,6 +2659,15 @@ fn desired_candidate_sockets(
                 0
             }
         }
+        PunchStrategy::SeqVsRandom => {
+            // Sequential side stays on 1 primary socket so its ports advance predictably through
+            // the window; random/large-PBA side opens a dense multi-socket wall aimed at that window.
+            if matches!(own.kind, Nat4WireKind::Stepped | Nat4WireKind::MultiQueue) {
+                0
+            } else {
+                95
+            }
+        }
         PunchStrategy::BirthdayFallback => 63,
     };
     let capped = pba_cap.map_or(raw, |c| raw.min(c.saturating_sub(1)));
@@ -3100,6 +3137,76 @@ async fn run_strategy_tx(
                 }
             }
         }
+        PunchStrategy::SeqVsRandom => {
+            let own_seq = matches!(own.kind, Nat4WireKind::Stepped | Nat4WireKind::MultiQueue);
+            if own_seq {
+                // Sequential side sprays peer's PBA / Multi-PBA / mod-residue / birthday space
+                // from its single primary socket so its own source ports walk cleanly through the window.
+                let per_pass = if own.addr_only_dep { 256u32 } else { 128u32 };
+                for pass in 0..6u32 {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let targets = (0..per_pass).map(|i| {
+                        let p = birthday_or_focused_port(peer, seed, round, pass, i, initiator);
+                        SocketAddr::V4(SocketAddrV4::new(peer_ip, p))
+                    });
+                    total_sent += send_paced(primary, &probe, targets, &cancel).await;
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(380)) => {}
+                    }
+                }
+            } else {
+                // Random / large-PBA side aims all candidate sockets directly into the sequential
+                // peer's predicted window (rather than spraying random ports blindly).
+                let win_len = if peer.addr_only_dep { 64usize } else { 128usize };
+                let per_sock = if peer.addr_only_dep { 4usize } else { 16usize };
+                for pass in 0..6u32 {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let win = build_peer_predicted_targets(
+                        peer,
+                        seed,
+                        round,
+                        pass,
+                        elapsed_now(),
+                        initiator,
+                        win_len,
+                        preferred_half,
+                    );
+                    if win.is_empty() {
+                        break;
+                    }
+                    for (si, sock) in sockets.iter().enumerate() {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        let base = (si * per_sock) % win.len();
+                        for k in 0..per_sock {
+                            let dst = win[(base + k) % win.len()];
+                            if sock.send_to(&probe, dst).await.is_ok() {
+                                total_sent += 1;
+                            }
+                        }
+                        if (si + 1) % 4 == 0 {
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => break,
+                                _ = tokio::time::sleep(MICRO_BURST_GAP) => {}
+                            }
+                        }
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(380)) => {}
+                    }
+                }
+            }
+        }
         PunchStrategy::BirthdayFallback => {
             for pass in 0..6u32 {
                 if cancel.is_cancelled() {
@@ -3149,12 +3256,23 @@ fn build_peer_predicted_targets(
     match peer.kind {
         Nat4WireKind::Stepped => {
             let step = if peer.step != 0 { i32::from(peer.step) } else { 1 };
-            let dir = if step >= 0 { 1i32 } else { -1i32 };
-            let drift = (f64::from(peer.drift_rate_pps) * elapsed_s.clamp(0.0, 6.0)).round() as i32;
-            let start = port_wrap_add(peer.base_port, dir * (drift - 16), peer.wrap_mode);
+            let step_mag = step.unsigned_abs().max(1) as i32;
+            let drift_ports =
+                (f64::from(peer.drift_rate_pps) * elapsed_s.clamp(0.0, 6.0)).round() as i32;
+            let drift_steps = (drift_ports + step_mag / 2) / step_mag;
+            let self_shift = if peer.addr_only_dep {
+                0i32
+            } else {
+                (pass as i32) * (budget as i32)
+            };
+            let start = port_wrap_add(
+                peer.base_port,
+                step.saturating_mul(drift_steps + self_shift - 16),
+                peer.wrap_mode,
+            );
             (0..budget)
                 .map(|i| {
-                    let p = port_wrap_add(start, dir * (i as i32), peer.wrap_mode);
+                    let p = port_wrap_add(start, step.saturating_mul(i as i32), peer.wrap_mode);
                     SocketAddr::V4(SocketAddrV4::new(ip, p))
                 })
                 .collect()

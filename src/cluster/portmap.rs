@@ -77,6 +77,13 @@ impl PortMapLease {
             .map(SocketAddr::V4)
     }
 
+    /// Return the router-mapped `100.64.0.0/10` CGNAT WAN address when the gateway sits inside
+    /// an ISP carrier-grade NAT pool (used for intra-pool sidecar direct racing).
+    pub fn cgnat_v4_addr(&self) -> Option<SocketAddrV4> {
+        self.external_v4
+            .filter(|a| a.port() != 0 && is_cgnat_v4(*a.ip()))
+    }
+
     pub fn global_witness_v4(&self) -> Option<(Ipv4Addr, MappedWitnessPorts)> {
         let ext = self.external_v4?;
         if !is_global_ip(IpAddr::V4(*ext.ip())) {
@@ -115,13 +122,18 @@ struct RouterEndpoint {
     path: String,
 }
 
+/// RFC 6598 Shared Address Space (`100.64.0.0/10`), commonly used on carrier CGNAT WAN links.
+pub fn is_cgnat_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (o[1] & 0xC0) == 64
+}
+
 /// Only allow RFC 1918 private, RFC 6598 CGNAT, or link-local IPv4 router addresses.
 pub(crate) fn is_lan_gateway_v4(ip: Ipv4Addr) -> bool {
     if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() {
         return false;
     }
-    let o = ip.octets();
-    ip.is_private() || ip.is_link_local() || (o[0] == 100 && (o[1] & 0xC0) == 64)
+    ip.is_private() || ip.is_link_local() || is_cgnat_v4(ip)
 }
 
 /// Discover primary outbound local IPv4 and global IPv6 addresses without transmitting packets.

@@ -3838,6 +3838,7 @@ impl ClusterNet {
             .elapsed()
             .as_millis()
             .min(u128::from(u16::MAX)) as u16;
+        own_profile.cgnat_wan = self.local_cgnat_wan();
 
         let offer = PunchOffer {
             session_id,
@@ -3878,65 +3879,143 @@ impl ClusterNet {
 
         let peer_learned_at = std::time::Instant::now();
         let start_at = tokio::time::Instant::now() + Duration::from_millis(lead_ms);
+        let sidecar_target = if own_profile.cgnat_wan.is_some() {
+            peer_profile.cgnat_wan_addr()
+        } else {
+            None
+        };
         tracing::info!(
             peer = %peer_node_id,
             own = %own_profile.label(),
             remote = %peer_profile.label(),
+            cgnat_sidecar = ?sidecar_target,
             round,
             "starting coordinated NAT4 UDP hole punch"
         );
 
-        let outcome = self
-            .punch_hub
-            .clone()
-            .run_punch(
-                peer_ep,
-                session_id,
-                punch_token,
-                true,
-                round,
-                seed,
-                start_at,
-                own_sock,
-                own_profile,
-                peer_profile,
-                peer_learned_at,
-                gen_cancel,
-                &self.tasks,
-            )
-            .await;
-
-        let Some(outcome) = outcome else {
-            tracing::debug!(peer = %peer_node_id, round, "NAT4 UDP hole punch round did not lock");
-            self.punch_hub
-                .record_attempt_result(&peer_node_id, false, None);
-            return;
+        let race_cancel = gen_cancel.child_token();
+        let punch_cancel = race_cancel.clone();
+        let punch_fut = async {
+            let outcome = self
+                .punch_hub
+                .clone()
+                .run_punch(
+                    peer_ep,
+                    session_id,
+                    punch_token,
+                    true,
+                    round,
+                    seed,
+                    start_at,
+                    own_sock,
+                    own_profile,
+                    peer_profile,
+                    peer_learned_at,
+                    punch_cancel,
+                    &self.tasks,
+                )
+                .await?;
+            tracing::info!(
+                peer = %peer_node_id,
+                remote = %outcome.remote,
+                local = %outcome.local,
+                strategy = outcome.strategy,
+                "NAT4 UDP hole punched; upgrading QUIC connection"
+            );
+            match self
+                .upgrade_peer_to_addr(
+                    endpoint,
+                    &peer_node_id,
+                    peer_ep,
+                    TransportAddr::Custom(outcome.nat4_addr),
+                    "NAT4",
+                )
+                .await
+            {
+                Ok(()) => Some(outcome.strategy),
+                Err(err) => {
+                    tracing::debug!(
+                        peer = %peer_node_id,
+                        strategy = outcome.strategy,
+                        error = %err,
+                        "NAT4 QUIC upgrade dial failed; keeping existing relay connection"
+                    );
+                    None
+                }
+            }
         };
 
-        tracing::info!(
-            peer = %peer_node_id,
-            remote = %outcome.remote,
-            local = %outcome.local,
-            strategy = outcome.strategy,
-            "NAT4 UDP hole punched; upgrading QUIC connection"
-        );
-        match self
-            .upgrade_peer_to_nat4(endpoint, &peer_node_id, peer_ep, outcome.nat4_addr)
-            .await
-        {
-            Ok(()) => {
-                self.punch_hub
-                    .record_attempt_result(&peer_node_id, true, Some(outcome.strategy));
+        // Same-CGNAT-pool 100.64.0.0/10 sidecar race: deliberately delayed +50ms after punch start
+        // so it never perturbs public +1 port prediction; if the ISP permits intra-pool traffic,
+        // whoever connects first wins and cancels the other branch immediately.
+        let sidecar_fut = async {
+            let Some(cgnat_sa) = sidecar_target else {
+                std::future::pending::<()>().await;
+                return false;
+            };
+            tokio::select! {
+                _ = race_cancel.cancelled() => return false,
+                _ = tokio::time::sleep_until(start_at + Duration::from_millis(50)) => {}
             }
-            Err(err) => {
-                tracing::debug!(
-                    peer = %peer_node_id,
-                    strategy = outcome.strategy,
-                    error = %err,
-                    "NAT4 QUIC upgrade dial failed; keeping existing relay connection"
-                );
+            match self
+                .upgrade_peer_to_addr(
+                    endpoint,
+                    &peer_node_id,
+                    peer_ep,
+                    TransportAddr::Ip(SocketAddr::V4(cgnat_sa)),
+                    "CGNAT sidecar",
+                )
+                .await
+            {
+                Ok(()) => {
+                    tracing::info!(
+                        peer = %peer_node_id,
+                        cgnat = %cgnat_sa,
+                        "CGNAT 100.64.0.0/10 intra-pool sidecar direct connection succeeded"
+                    );
+                    true
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        peer = %peer_node_id,
+                        cgnat = %cgnat_sa,
+                        error = %err,
+                        "CGNAT 100.64.0.0/10 sidecar did not connect; continuing public NAT4 punch"
+                    );
+                    // Yield forever so the public NAT4 punch branch completes without interruption.
+                    std::future::pending::<()>().await;
+                    false
+                }
+            }
+        };
+
+        tokio::pin!(punch_fut);
+        tokio::pin!(sidecar_fut);
+        let winner = tokio::select! {
+            biased;
+            ok = &mut sidecar_fut => {
+                if ok {
+                    race_cancel.cancel();
+                    Some("cgnat_sidecar")
+                } else {
+                    None
+                }
+            }
+            res = &mut punch_fut => {
+                race_cancel.cancel();
+                res
+            }
+        };
+
+        match winner {
+            Some(strat) => {
                 self.punch_hub
-                    .record_attempt_result(&peer_node_id, false, Some(outcome.strategy));
+                    .record_attempt_result(&peer_node_id, true, Some(strat));
+            }
+            None => {
+                tracing::debug!(peer = %peer_node_id, round, "NAT4 UDP hole punch round did not lock");
+                self.punch_hub
+                    .record_attempt_result(&peer_node_id, false, None);
             }
         }
     }
@@ -3979,6 +4058,7 @@ impl ClusterNet {
             .elapsed()
             .as_millis()
             .min(u128::from(u16::MAX)) as u16;
+        own_profile.cgnat_wan = self.local_cgnat_wan();
         let reply_profile = own_profile.clone();
 
         let start_at =
@@ -4022,25 +4102,35 @@ impl ClusterNet {
         }
     }
 
-    async fn upgrade_peer_to_nat4(
+    fn local_cgnat_wan(&self) -> Option<([u8; 4], u16)> {
+        self.portmap_lease
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(PortMapLease::cgnat_v4_addr)
+            .map(|a| (a.ip().octets(), a.port()))
+    }
+
+    async fn upgrade_peer_to_addr(
         self: &Arc<Self>,
         endpoint: &Endpoint,
         peer_node_id: &str,
         peer_ep: EndpointId,
-        nat4_addr: iroh_base::CustomAddr,
+        target_addr: TransportAddr,
+        label: &str,
     ) -> Result<()> {
         let (mgen, cluster_id, root_pubkey, gen_cancel) = self.auth_context();
         let Some(root_pk) = root_pubkey else {
             return Err(Error::bad("node not in cluster"));
         };
-        let addr = EndpointAddr::new(peer_ep).with_addrs([TransportAddr::Custom(nat4_addr)]);
+        let addr = EndpointAddr::new(peer_ep).with_addrs([target_addr]);
         let conn = tokio::select! {
-            _ = gen_cancel.cancelled() => return Err(Error::conflict("membership changed during NAT4 upgrade")),
+            _ = gen_cancel.cancelled() => return Err(Error::conflict(format!("membership changed during {label} upgrade"))),
             res = tokio::time::timeout(Duration::from_secs(5), endpoint.connect(addr, CLUSTER_ALPN)) => {
                 match res {
                     Ok(Ok(conn)) => conn,
-                    Ok(Err(e)) => return Err(Error::internal(format!("NAT4 connect failed: {e}"))),
-                    Err(_) => return Err(Error::internal("NAT4 connect timed out")),
+                    Ok(Err(e)) => return Err(Error::internal(format!("{label} connect failed: {e}"))),
+                    Err(_) => return Err(Error::internal(format!("{label} connect timed out"))),
                 }
             }
         };
@@ -4051,7 +4141,7 @@ impl ClusterNet {
         let res = tokio::select! {
             _ = gen_cancel.cancelled() => {
                 conn.close(2u32.into(), b"cluster changed");
-                return Err(Error::conflict("membership changed during NAT4 handshake"));
+                return Err(Error::conflict(format!("membership changed during {label} handshake")));
             }
             r = tokio::time::timeout(
                 HANDSHAKE_TIMEOUT,
@@ -4074,7 +4164,7 @@ impl ClusterNet {
             }
             Err(_) => {
                 conn.close(1u32.into(), b"auth timeout");
-                return Err(Error::internal("NAT4 auth timed out"));
+                return Err(Error::internal(format!("{label} auth timed out")));
             }
         };
         self.record_observed_addr(observed.as_deref()).await;
