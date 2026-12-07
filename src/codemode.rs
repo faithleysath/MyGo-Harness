@@ -12,7 +12,7 @@ pub(crate) use lifeline::{Watcher, try_watcher};
 #[cfg(unix)]
 pub(crate) use process::{observe_exit, reap_group};
 mod streams;
-mod vm;
+pub(crate) mod vm;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

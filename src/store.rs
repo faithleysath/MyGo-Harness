@@ -336,7 +336,7 @@ impl Db {
         }
         options.open(path)?;
         let mut conn = Connection::open(path)?;
-        conn.set_prepared_statement_cache_capacity(64);
+        conn.set_prepared_statement_cache_capacity(256);
         let has_octet_length = conn
             .query_row("SELECT octet_length('')", [], |r| r.get::<_, i64>(0))
             .is_ok();
@@ -360,7 +360,7 @@ impl Db {
         };
         let tx = conn.transaction()?;
         if is_fresh {
-            tx.execute_batch(include_str!("../schema.sql"))?;
+            tx.execute_batch(include_str!(concat!(env!("OUT_DIR"), "/schema.sql")))?;
         } else {
             migrate_schema(&tx, version)?;
             crate::id::seed_from_db(&tx)?;
@@ -370,7 +370,7 @@ impl Db {
         hlc.seed_from_db(&tx)?;
         let local = crate::cluster::identity::load_local_node(&tx)?;
         let local_node_id = local.node_id.clone();
-        presence.set_local_node_id(local_node_id.clone());
+        presence.set_local_node_identity(local_node_id.clone(), local.name.clone());
         let peer_count = crate::cluster::identity::count_peers(&tx)?;
         presence.set_known_peer_count(peer_count);
         presence.set_has_null_attachments(crate::media::has_missing_attachments(&tx)?);

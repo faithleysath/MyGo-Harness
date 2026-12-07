@@ -110,6 +110,7 @@ struct RemoteClaim {
 
 struct PresenceInner {
     local_node_id: String,
+    local_node_name: String,
     instance_id: u64,
     local_seq: u64,
     local: HashMap<SessionId, SessionOccupancy>,
@@ -144,6 +145,7 @@ impl PresenceState {
             cluster_active_tx,
             inner: Mutex::new(PresenceInner {
                 local_node_id: String::new(),
+                local_node_name: String::new(),
                 instance_id,
                 local_seq: 1,
                 local: HashMap::new(),
@@ -157,12 +159,23 @@ impl PresenceState {
         })
     }
 
-    pub fn set_local_node_id(&self, node_id: String) {
-        self.inner.lock().unwrap().local_node_id = node_id;
+    pub fn set_local_node_identity(&self, node_id: String, name: String) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.local_node_id = node_id;
+        guard.local_node_name = name;
+    }
+
+    pub fn set_local_node_name(&self, name: String) {
+        self.inner.lock().unwrap().local_node_name = name;
     }
 
     pub fn local_node_id(&self) -> String {
         self.inner.lock().unwrap().local_node_id.clone()
+    }
+
+    pub fn local_node_identity(&self) -> (String, String) {
+        let guard = self.inner.lock().unwrap();
+        (guard.local_node_id.clone(), guard.local_node_name.clone())
     }
 
     pub fn set_known_peer_count(&self, count: usize) {

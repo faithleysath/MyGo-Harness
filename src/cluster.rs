@@ -276,7 +276,7 @@ pub struct Cluster {
     db: Db,
     workers: TaskTracker,
     join_gate: Arc<AsyncMutex<()>>,
-    presence: Arc<exec::PresenceState>,
+    pub(crate) presence: Arc<exec::PresenceState>,
     pub net: Arc<net::ClusterNet>,
     pub sync: Arc<sync::SyncEngine>,
 }
@@ -769,6 +769,9 @@ impl Cluster {
                                 if changed {
                                     presence.clear_all_remote();
                                 }
+                                if let Some(rn) = &outcome.renamed.node {
+                                    presence.set_local_node_name(rn.to.clone());
+                                }
                                 if !outcome.renamed.providers.is_empty() {
                                     s.publish_global("catalog.updated", serde_json::json!({}));
                                 }
@@ -812,6 +815,9 @@ impl Cluster {
                             move |s, (changed, next_gen, outcome)| {
                                 if changed {
                                     presence.clear_all_remote();
+                                }
+                                if let Some(rn) = &outcome.renamed.node {
+                                    presence.set_local_node_name(rn.to.clone());
                                 }
                                 s.publish_global("cluster.updated", serde_json::json!({}));
                                 Ok((changed, next_gen, outcome))

@@ -483,6 +483,7 @@ async fn patch_self(
         .write(
             move |conn| update_self_meta(conn, body.name, body.description, body.domain),
             move |s, updated| {
+                s.presence.set_local_node_name(updated.name.clone());
                 s.sync_tx.notify_self_meta();
                 let admins = gov::list_gov_admins(&s.conn)?;
                 let self_gov = gov::load_gov_node(&s.conn, &updated.node_id)?;

@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -38,9 +38,8 @@ const MAX_RECURSION_DEPTH: u8 = 4;
 pub const SANDBOX_HEADER: &str = "x-mygo-from-sandbox";
 
 const EXT_BOOTSTRAP_JS: &str = r#"
-(function(metaJson, filesJson) {
+(function(metaJson) {
   const meta = JSON.parse(metaJson);
-  const files = JSON.parse(filesJson);
   const moduleCache = Object.create(null);
 
   function callHost(op, args) {
@@ -56,16 +55,6 @@ const EXT_BOOTSTRAP_JS: &str = r#"
     }
   }
 
-  function normalizeModuleSource(src) {
-    // Allow simple ESM `export default` / `export async function` / `export function` in creator-mode scripts.
-    let s = String(src || '');
-    s = s.replace(/(^|\n)\s*export\s+default\s+/g, '$1module.exports = ');
-    s = s.replace(/(^|\n)\s*export\s+async\s+function\s+([A-Za-z0-9_$]+)/g, '$1exports.$2 = async function $2');
-    s = s.replace(/(^|\n)\s*export\s+function\s+([A-Za-z0-9_$]+)/g, '$1exports.$2 = function $2');
-    s = s.replace(/(^|\n)\s*export\s+(const|let|var)\s+([A-Za-z0-9_$]+)\s*=/g, '$1exports.$3 =');
-    return s;
-  }
-
   function resolvePath(baseDir, rel) {
     let p = String(rel || '');
     if (p.startsWith('./')) p = (baseDir ? baseDir + '/' : '') + p.slice(2);
@@ -77,9 +66,9 @@ const EXT_BOOTSTRAP_JS: &str = r#"
       }
       p = parts.join('/');
     }
-    if (Object.prototype.hasOwnProperty.call(files, p)) return p;
-    if (Object.prototype.hasOwnProperty.call(files, p + '.js')) return p + '.js';
-    if (Object.prototype.hasOwnProperty.call(files, p + '.json')) return p + '.json';
+    if (__ext_has_file(p)) return p;
+    if (__ext_has_file(p + '.js')) return p + '.js';
+    if (__ext_has_file(p + '.json')) return p + '.json';
     return null;
   }
 
@@ -87,13 +76,13 @@ const EXT_BOOTSTRAP_JS: &str = r#"
     if (Object.prototype.hasOwnProperty.call(moduleCache, path)) {
       return moduleCache[path].exports;
     }
-    if (!Object.prototype.hasOwnProperty.call(files, path)) {
+    if (!__ext_has_file(path)) {
       throw new Error('extension file not found: ' + path);
     }
     const mod = { exports: {} };
     moduleCache[path] = mod;
     if (path.endsWith('.json')) {
-      mod.exports = JSON.parse(files[path]);
+      mod.exports = JSON.parse(__ext_load_json(path));
       return mod.exports;
     }
     const idx = path.lastIndexOf('/');
@@ -103,8 +92,7 @@ const EXT_BOOTSTRAP_JS: &str = r#"
       if (!resolved) throw new Error('cannot resolve module: ' + rel);
       return loadModule(resolved);
     };
-    const body = normalizeModuleSource(files[path]);
-    const fn = new Function('module', 'exports', 'require', 'ext', body);
+    const fn = __ext_load_js(path);
     fn(mod, mod.exports, localRequire, globalThis.ext);
     return mod.exports;
   }
@@ -198,6 +186,133 @@ const EXT_BOOTSTRAP_JS: &str = r#"
 })
 "#;
 
+pub(crate) fn normalize_esm_to_cjs(src: &str) -> String {
+    fn ident_prefix(s: &str) -> Option<(&str, &str)> {
+        let end = s
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$')
+            .count();
+        (end > 0).then(|| s.split_at(end))
+    }
+    let mut out = String::with_capacity(src.len() + 64);
+    for (idx, line) in src.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim_start();
+        if let Some(after_export) = trimmed
+            .strip_prefix("export")
+            .filter(|s| s.starts_with(char::is_whitespace))
+        {
+            let rest = after_export.trim_start();
+            if let Some(after_def) = rest
+                .strip_prefix("default")
+                .filter(|s| s.starts_with(char::is_whitespace))
+            {
+                out.push_str("module.exports = ");
+                out.push_str(after_def.trim_start());
+                continue;
+            }
+            if let Some(after_async) = rest
+                .strip_prefix("async")
+                .filter(|s| s.starts_with(char::is_whitespace))
+                && let Some(after_fn) = after_async
+                    .trim_start()
+                    .strip_prefix("function")
+                    .filter(|s| s.starts_with(char::is_whitespace))
+                && let Some((name, tail)) = ident_prefix(after_fn.trim_start())
+            {
+                out.push_str("exports.");
+                out.push_str(name);
+                out.push_str(" = async function ");
+                out.push_str(name);
+                out.push_str(tail);
+                continue;
+            }
+            if let Some(after_fn) = rest
+                .strip_prefix("function")
+                .filter(|s| s.starts_with(char::is_whitespace))
+                && let Some((name, tail)) = ident_prefix(after_fn.trim_start())
+            {
+                out.push_str("exports.");
+                out.push_str(name);
+                out.push_str(" = function ");
+                out.push_str(name);
+                out.push_str(tail);
+                continue;
+            }
+            let mut rewritten_var = false;
+            for kw in ["const", "let", "var"] {
+                if let Some(after_kw) = rest
+                    .strip_prefix(kw)
+                    .filter(|s| s.starts_with(char::is_whitespace))
+                    && let Some((name, tail)) = ident_prefix(after_kw.trim_start())
+                    && let Some(after_eq) = tail.trim_start().strip_prefix('=')
+                {
+                    out.push_str("exports.");
+                    out.push_str(name);
+                    out.push_str(" =");
+                    out.push_str(after_eq);
+                    rewritten_var = true;
+                    break;
+                }
+            }
+            if rewritten_var {
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+const MAX_BYTECODE_CACHE_ENTRIES: usize = 32;
+
+struct CompiledExt {
+    js_modules: HashMap<String, std::result::Result<Box<[u8]>, String>>,
+    json_files: HashMap<String, String>,
+}
+
+impl CompiledExt {
+    fn compile(ctx: &Ctx<'_>, files: &BTreeMap<String, Vec<u8>>) -> Self {
+        let mut js_modules = HashMap::new();
+        let mut json_files = HashMap::new();
+        for (path, bytes) in files {
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                continue;
+            };
+            if path.ends_with(".json") {
+                json_files.insert(path.clone(), text.to_owned());
+            } else if !path.starts_with("ui/") {
+                let normalized = normalize_esm_to_cjs(text);
+                let wrapped = format!("(function(module,exports,require,ext){{\n{normalized}\n}})");
+                let compiled = crate::codemode::vm::compile_factory_with(ctx, &wrapped, false)
+                    .map_err(|e| format_js_err(ctx, e));
+                js_modules.insert(path.clone(), compiled);
+            }
+        }
+        Self {
+            js_modules,
+            json_files,
+        }
+    }
+
+    fn has_file(&self, path: &str) -> bool {
+        self.js_modules.contains_key(path) || self.json_files.contains_key(path)
+    }
+}
+
+fn bootstrap_bytecode(ctx: &Ctx<'_>) -> Result<&'static [u8]> {
+    static CACHE: OnceLock<std::result::Result<Box<[u8]>, String>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            crate::codemode::vm::compile_factory(ctx, EXT_BOOTSTRAP_JS)
+                .map_err(|e| format_js_err(ctx, e))
+        })
+        .as_deref()
+        .map_err(|e| Error::internal(format!("ext bootstrap compile failed: {e}")))
+}
+
 #[derive(Default)]
 struct CircuitState {
     consecutive_failures: u32,
@@ -208,6 +323,7 @@ pub struct ExtRunner {
     semaphore: Arc<Semaphore>,
     breaker: Mutex<HashMap<(String, String), CircuitState>>,
     methods_cache: Mutex<HashMap<(String, String), Vec<String>>>,
+    bytecode_cache: Arc<Mutex<HashMap<(String, String), Arc<CompiledExt>>>>,
 }
 
 impl Default for ExtRunner {
@@ -216,6 +332,7 @@ impl Default for ExtRunner {
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_EXT_CALLS)),
             breaker: Mutex::default(),
             methods_cache: Mutex::default(),
+            bytecode_cache: Arc::default(),
         }
     }
 }
@@ -229,6 +346,10 @@ impl ExtRunner {
         {
             let mut c = self.methods_cache.lock().unwrap();
             c.retain(|(eid, _), _| eid != ext_id);
+        }
+        {
+            let mut bc = self.bytecode_cache.lock().unwrap();
+            bc.retain(|(eid, _), _| eid != ext_id);
         }
     }
 
@@ -427,42 +548,25 @@ impl ExtRunner {
             .map_err(|_| Error::internal("extension worker pool timed out"))?
             .map_err(|_| Error::internal("extension worker pool closed"))?;
 
-        let node_meta = app
-            .db
-            .call(|s| {
-                let (nid, name): (String, String) = s
-                    .conn
-                    .query_row("SELECT node_id, name FROM local_node WHERE id=1", [], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })?;
-                Ok(json!({
-                    "node_id": nid,
-                    "name": name,
-                    "os": std::env::consts::OS,
-                    "arch": std::env::consts::ARCH,
-                }))
-            })
-            .await?;
-
-        // Extract UTF-8 JS/JSON source files for QuickJS virtual FS
-        let mut files_map: BTreeMap<String, String> = BTreeMap::new();
-        for (p, bytes) in &ext.files {
-            if let Ok(text) = std::str::from_utf8(bytes) {
-                files_map.insert(p.clone(), text.to_owned());
-            }
-        }
-        let files_json = serde_json::to_string(&files_map)
-            .map_err(|e| Error::internal(format!("serialize ext files failed: {e}")))?;
+        let (nid, name) = app.cluster.presence.local_node_identity();
         let meta_json = serde_json::to_string(&json!({
             "id": ext.id,
             "config": ext.config,
-            "node": node_meta,
+            "node": {
+                "node_id": nid,
+                "name": name,
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+            },
             "session_id": sid.map(|s| s.to_string()),
         }))
         .map_err(|e| Error::internal(format!("serialize ext meta failed: {e}")))?;
         let args_json = serde_json::to_string(&args)
             .map_err(|e| Error::bad(format!("serialize ext args failed: {e}")))?;
 
+        let cache_key = (ext.id.clone(), ext.content_hash.clone());
+        let cached_compiled = self.bytecode_cache.lock().unwrap().get(&cache_key).cloned();
+        let bytecode_cache = Arc::clone(&self.bytecode_cache);
         let entry_path = entry_path.to_owned();
         let export_name = export_name.to_owned();
         let host_ctx = Arc::new(ExtHostContext {
@@ -491,6 +595,19 @@ impl ExtRunner {
                 .map_err(|e| Error::internal(format!("QuickJS context init failed: {e}")))?;
 
             ctx.with(|ctx| -> Result<()> {
+                let compiled = match cached_compiled {
+                    Some(c) => c,
+                    None => {
+                        let c = Arc::new(CompiledExt::compile(&ctx, &host_ctx.ext.files));
+                        let mut map = bytecode_cache.lock().unwrap();
+                        if map.len() >= MAX_BYTECODE_CACHE_ENTRIES {
+                            map.clear();
+                        }
+                        map.insert(cache_key, Arc::clone(&c));
+                        c
+                    }
+                };
+
                 let host_c = Arc::clone(&host_ctx);
                 let handle_c = handle.clone();
                 let host_fn = Function::new(ctx.clone(), move |op: String, args_str: String| -> String {
@@ -511,19 +628,80 @@ impl ExtRunner {
                 })
                 .map_err(|e| Error::internal(format!("bind __ext_host failed: {e}")))?;
 
-                ctx.globals()
+                let compiled_has = Arc::clone(&compiled);
+                let has_file_fn = Function::new(ctx.clone(), move |path: String| -> bool {
+                    compiled_has.has_file(&path)
+                })
+                .map_err(|e| Error::internal(format!("bind __ext_has_file failed: {e}")))?;
+
+                let compiled_json = Arc::clone(&compiled);
+                let load_json_fn = Function::new(ctx.clone(), move |path: String| -> String {
+                    compiled_json
+                        .json_files
+                        .get(&path)
+                        .cloned()
+                        .unwrap_or_else(|| "null".to_owned())
+                })
+                .map_err(|e| Error::internal(format!("bind __ext_load_json failed: {e}")))?;
+
+                let compiled_js = Arc::clone(&compiled);
+                let load_js_fn = {
+                    fn bind<'js>(
+                        ctx: &Ctx<'js>,
+                        compiled_js: Arc<CompiledExt>,
+                    ) -> rquickjs::Result<Function<'js>> {
+                        Function::new(
+                            ctx.clone(),
+                            move |ctx: Ctx<'js>, path: String| -> rquickjs::Result<JsValue<'js>> {
+                                match compiled_js.js_modules.get(&path) {
+                                    Some(Ok(bc)) => crate::codemode::vm::load_factory(&ctx, bc)
+                                        .map(Function::into_value),
+                                    Some(Err(msg)) => {
+                                        let exc =
+                                            rquickjs::Exception::from_message(ctx.clone(), msg)?;
+                                        Err(ctx.throw(exc.into_value()))
+                                    }
+                                    None => {
+                                        let exc = rquickjs::Exception::from_message(
+                                            ctx.clone(),
+                                            &format!("extension file not found: {path}"),
+                                        )?;
+                                        Err(ctx.throw(exc.into_value()))
+                                    }
+                                }
+                            },
+                        )
+                    }
+                    bind(&ctx, compiled_js)
+                }
+                .map_err(|e| Error::internal(format!("bind __ext_load_js failed: {e}")))?;
+
+                let globals = ctx.globals();
+                globals
                     .set("__ext_host", host_fn)
                     .map_err(|e| Error::internal(format!("set __ext_host failed: {e}")))?;
+                globals
+                    .set("__ext_has_file", has_file_fn)
+                    .map_err(|e| Error::internal(format!("set __ext_has_file failed: {e}")))?;
+                globals
+                    .set("__ext_load_json", load_json_fn)
+                    .map_err(|e| Error::internal(format!("set __ext_load_json failed: {e}")))?;
+                globals
+                    .set("__ext_load_js", load_js_fn)
+                    .map_err(|e| Error::internal(format!("set __ext_load_js failed: {e}")))?;
 
-                let bootstrap: Function = ctx
-                    .eval(EXT_BOOTSTRAP_JS)
-                    .map_err(|e| Error::internal(format!("ext bootstrap eval failed: {}", format_js_err(&ctx, e))))?;
+                let boot_bc = bootstrap_bytecode(&ctx)?;
+                let bootstrap = crate::codemode::vm::load_factory(&ctx, boot_bc).map_err(|e| {
+                    Error::internal(format!(
+                        "ext bootstrap load failed: {}",
+                        format_js_err(&ctx, e)
+                    ))
+                })?;
                 let _: JsValue = bootstrap
-                    .call((meta_json, files_json))
+                    .call((meta_json,))
                     .map_err(|e| Error::internal(format!("ext bootstrap init failed: {}", format_js_err(&ctx, e))))?;
 
-                let invoke: Function = ctx
-                    .globals()
+                let invoke: Function = globals
                     .get("__ext_invoke")
                     .map_err(|e| Error::internal(format!("missing __ext_invoke: {e}")))?;
                 let _: JsValue = invoke

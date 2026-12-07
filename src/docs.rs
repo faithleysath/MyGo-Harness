@@ -1,6 +1,6 @@
 use axum::{Router, http::header, response::Html, routing::get};
 
-const OPENAPI: &[u8] = include_bytes!("openapi.json");
+const OPENAPI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/openapi.json"));
 
 const PAGE: &str = r#"<!doctype html>
 <html lang="zh-CN">

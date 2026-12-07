@@ -411,10 +411,7 @@ fn check_js_syntax(files: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
             let source = if is_ui_module {
                 text.to_owned()
             } else {
-                let mut s = text.to_owned();
-                if s.contains("export default ") {
-                    s = s.replace("export default ", "module.exports = ");
-                }
+                let s = super::runtime::normalize_esm_to_cjs(text);
                 format!("(function(module,exports,require,ext){{\n{s}\n}})")
             };
             let Ok(c_src) = std::ffi::CString::new(source) else {

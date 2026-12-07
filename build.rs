@@ -203,9 +203,93 @@ fn ensure_webui() {
     }
 }
 
+fn minify_json(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() / 2);
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in input.chars() {
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else if ch == '"' {
+            in_string = true;
+            out.push(ch);
+        } else if !ch.is_ascii_whitespace() {
+            out.push(ch);
+        }
+    }
+    assert!(!in_string, "unterminated JSON string in src/openapi.json");
+    out
+}
+
+fn minify_sql(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_string = false;
+    for line in input.lines() {
+        let mut clean = String::new();
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if in_string {
+                let ch = line[i..].chars().next().unwrap();
+                clean.push(ch);
+                i += ch.len_utf8();
+                if ch == '\'' {
+                    if i < bytes.len() && bytes[i] == b'\'' {
+                        clean.push('\'');
+                        i += 1;
+                    } else {
+                        in_string = false;
+                    }
+                }
+            } else if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+                break;
+            } else {
+                let ch = line[i..].chars().next().unwrap();
+                if ch == '\'' {
+                    in_string = true;
+                }
+                clean.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        let trimmed = if in_string {
+            clean.as_str()
+        } else {
+            clean.trim()
+        };
+        if !trimmed.is_empty() || in_string {
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+    assert!(!in_string, "unterminated SQL string literal in schema.sql");
+    out
+}
+
+fn embed_static_text() {
+    let out = env::var_os("OUT_DIR").expect("Cargo OUT_DIR");
+    println!("cargo::rerun-if-changed=src/openapi.json");
+    let openapi = std::fs::read_to_string("src/openapi.json").expect("read src/openapi.json");
+    std::fs::write(Path::new(&out).join("openapi.json"), minify_json(&openapi))
+        .expect("write minified openapi.json");
+
+    println!("cargo::rerun-if-changed=schema.sql");
+    let schema = std::fs::read_to_string("schema.sql").expect("read schema.sql");
+    std::fs::write(Path::new(&out).join("schema.sql"), minify_sql(&schema))
+        .expect("write minified schema.sql");
+}
+
 fn main() {
     ensure_webui();
     embed_codemode();
+    embed_static_text();
     println!("cargo::rerun-if-env-changed=MYGO_RELEASE_SOURCE");
     let source = env::var("MYGO_RELEASE_SOURCE")
         .ok()

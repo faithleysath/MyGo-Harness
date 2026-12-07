@@ -100,10 +100,20 @@ impl Scripts {
     }
 }
 
-fn compile_factory(ctx: &Ctx<'_>, source: &str) -> JsResult<Box<[u8]>> {
+pub(crate) fn compile_factory(ctx: &Ctx<'_>, source: &str) -> JsResult<Box<[u8]>> {
+    compile_factory_with(ctx, source, true)
+}
+
+pub(crate) fn compile_factory_with(
+    ctx: &Ctx<'_>,
+    source: &str,
+    strict: bool,
+) -> JsResult<Box<[u8]>> {
     let source = std::ffi::CString::new(source)?;
-    let flags =
-        qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_STRICT | qjs::JS_EVAL_FLAG_COMPILE_ONLY;
+    let mut flags = qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY;
+    if strict {
+        flags |= qjs::JS_EVAL_FLAG_STRICT;
+    }
     // SAFETY: Eval requires a NUL terminator. The compiled value is owned by this
     // context. JS_WriteObject borrows it and returns a separately owned buffer.
     unsafe {
@@ -135,7 +145,7 @@ fn compile_factory(ctx: &Ctx<'_>, source: &str) -> JsResult<Box<[u8]>> {
     }
 }
 
-fn load_factory<'js>(ctx: &Ctx<'js>, bytes: &'static [u8]) -> JsResult<Function<'js>> {
+pub(crate) fn load_factory<'js>(ctx: &Ctx<'js>, bytes: &[u8]) -> JsResult<Function<'js>> {
     // SAFETY: the only callers pass immutable bytecode compiled in this process.
     // EvalFunction consumes the ReadObject reference even when execution throws.
     unsafe {
