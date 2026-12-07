@@ -294,19 +294,27 @@ async fn load_cluster_status(app: &App) -> Result<ClusterStatus> {
         .collect();
     let mut peer_map: BTreeMap<String, ClusterPeerView> = BTreeMap::new();
 
+    let can_proxy_peer = |nid: &str, acl: &NodeAcl, revoked: bool, expired: bool| {
+        !revoked
+            && !expired
+            && !self_gov_summary.revoked
+            && gov::effective_remote_capabilities(
+                &self_gov_summary.acl,
+                acl,
+                &self_id,
+                nid,
+                &LocalCapCeiling::default(),
+            )
+            .mygo_api
+    };
+
     for p in peers {
         if p.node_id == self_id {
             continue;
         }
         let gov_rec = gov_by_id.remove(&p.node_id);
         let online = online_set.contains(&p.node_id);
-        let connection = if online {
-            app.cluster.net.peer_connection_info(&p.node_id)
-        } else {
-            None
-        };
-        let net = app.exec.presence().peer_net(&p.node_id);
-        let workload = app.exec.presence().peer_workload(&p.node_id);
+        let connection = online.then(|| app.cluster.net.peer_connection_info(&p.node_id)).flatten();
         let st = app.cluster.sync.peer_sync_stats(&p.node_id);
         let sync = PeerSyncView {
             last_sync_at: st.as_ref().and_then(|v| v.last_sync_at),
@@ -314,68 +322,25 @@ async fn load_cluster_status(app: &App) -> Result<ClusterStatus> {
             last_sync_error: st.and_then(|v| v.last_sync_error),
             catalog_rev_cursor: cursors.get(&p.node_id).copied(),
         };
-        let (iroh_endpoint_id, preset, acl, expires_at, revoked, expired) = match gov_rec {
-            Some(g) => {
-                let expired = g.expires_at.is_some_and(|exp| now_ms >= exp);
-                (
-                    if !p.iroh_endpoint_id.is_empty() {
-                        p.iroh_endpoint_id
-                    } else {
-                        g.iroh_endpoint_id
-                    },
-                    g.preset,
-                    g.acl,
-                    g.expires_at,
-                    g.revoked,
-                    expired,
-                )
-            }
-            None => (
-                p.iroh_endpoint_id,
-                AclPreset::Custom,
-                NodeAcl::worker(),
-                None,
-                false,
-                false,
+        let (iroh_endpoint_id, preset, acl, expires_at, revoked) = match gov_rec {
+            Some(g) => (
+                if p.iroh_endpoint_id.is_empty() { g.iroh_endpoint_id } else { p.iroh_endpoint_id },
+                g.preset, g.acl, g.expires_at, g.revoked,
             ),
+            None => (p.iroh_endpoint_id, AclPreset::Custom, NodeAcl::worker(), None, false),
         };
+        let expired = expires_at.is_some_and(|exp| now_ms >= exp);
         let is_admin = active_admin_nodes.contains(p.node_id.as_str());
-        let can_proxy_api = !revoked
-            && !expired
-            && !self_gov_summary.revoked
-            && gov::effective_remote_capabilities(
-                &self_gov_summary.acl,
-                &acl,
-                &self_id,
-                &p.node_id,
-                &LocalCapCeiling::default(),
-            )
-            .mygo_api;
+        let can_proxy_api = can_proxy_peer(&p.node_id, &acl, revoked, expired);
+        let net = app.exec.presence().peer_net(&p.node_id);
+        let workload = app.exec.presence().peer_workload(&p.node_id);
         peer_map.insert(
             p.node_id.clone(),
             ClusterPeerView {
-                node_id: p.node_id,
-                iroh_endpoint_id,
-                name: p.name,
-                description: p.description,
-                domain: p.domain,
-                os: p.os,
-                arch: p.arch,
-                meta_seq: p.meta_seq,
-                addrs: p.addrs,
-                last_seen_at: p.last_seen_at,
-                online,
-                preset,
-                acl,
-                expires_at,
-                revoked,
-                expired,
-                is_admin,
-                can_proxy_api,
-                net,
-                connection,
-                workload,
-                sync,
+                node_id: p.node_id, iroh_endpoint_id, name: p.name, description: p.description,
+                domain: p.domain, os: p.os, arch: p.arch, meta_seq: p.meta_seq, addrs: p.addrs,
+                last_seen_at: p.last_seen_at, online, preset, acl, expires_at, revoked, expired,
+                is_admin, can_proxy_api, net, connection, workload, sync,
             },
         );
     }
@@ -387,52 +352,18 @@ async fn load_cluster_status(app: &App) -> Result<ClusterStatus> {
         }
         let expired = g.expires_at.is_some_and(|exp| now_ms >= exp);
         let is_admin = active_admin_nodes.contains(nid.as_str());
-        let can_proxy_api = !g.revoked
-            && !expired
-            && !self_gov_summary.revoked
-            && gov::effective_remote_capabilities(
-                &self_gov_summary.acl,
-                &g.acl,
-                &self_id,
-                &nid,
-                &LocalCapCeiling::default(),
-            )
-            .mygo_api;
-        let short_name = if nid.len() > 12 {
-            format!("{}…", &nid[..12])
-        } else {
-            nid.clone()
-        };
+        let can_proxy_api = can_proxy_peer(&nid, &g.acl, g.revoked, expired);
+        let name = if nid.len() > 12 { format!("{}…", &nid[..12]) } else { nid.clone() };
         peer_map.insert(
             nid.clone(),
             ClusterPeerView {
-                node_id: nid,
-                iroh_endpoint_id: g.iroh_endpoint_id,
-                name: short_name,
-                description: String::new(),
-                domain: String::new(),
-                os: String::new(),
-                arch: String::new(),
-                meta_seq: 0,
-                addrs: Vec::new(),
-                last_seen_at: 0,
-                online: false,
-                preset: g.preset,
-                acl: g.acl,
-                expires_at: g.expires_at,
-                revoked: g.revoked,
-                expired,
-                is_admin,
-                can_proxy_api,
-                net: None,
-                connection: None,
+                node_id: nid, iroh_endpoint_id: g.iroh_endpoint_id, name,
+                description: String::new(), domain: String::new(), os: String::new(), arch: String::new(),
+                meta_seq: 0, addrs: Vec::new(), last_seen_at: 0, online: false,
+                preset: g.preset, acl: g.acl, expires_at: g.expires_at, revoked: g.revoked, expired,
+                is_admin, can_proxy_api, net: None, connection: None,
                 workload: PeerWorkload::default(),
-                sync: PeerSyncView {
-                    last_sync_at: None,
-                    last_sync_duration_ms: None,
-                    last_sync_error: None,
-                    catalog_rev_cursor: None,
-                },
+                sync: PeerSyncView { last_sync_at: None, last_sync_duration_ms: None, last_sync_error: None, catalog_rev_cursor: None },
             },
         );
     }
@@ -647,19 +578,21 @@ struct UpdateNodeAclBody {
     expires_in_secs: Option<i64>,
 }
 
+fn resolve_expires_at(expires_in_secs: Option<i64>, expires_at: Option<i64>) -> Result<Option<i64>> {
+    match expires_in_secs {
+        Some(secs) if secs <= 0 => Err(Error::bad("expires_in_secs must be positive")),
+        Some(secs) => Ok(Some(crate::utc::now_ms() + secs * 1000)),
+        None => Ok(expires_at),
+    }
+}
+
 async fn update_node_acl(
     State(app): State<App>,
     Path(node_id): Path<String>,
     Json(body): Json<UpdateNodeAclBody>,
 ) -> Result<Json<Value>> {
     let passphrase = Zeroizing::new(body.admin_passphrase);
-    let expires_at = match body.expires_in_secs {
-        Some(secs) if secs <= 0 => {
-            return Err(Error::bad("expires_in_secs must be positive"));
-        }
-        Some(secs) => Some(crate::utc::now_ms() + secs * 1000),
-        None => body.expires_at,
-    };
+    let expires_at = resolve_expires_at(body.expires_in_secs, body.expires_at)?;
     app.cluster
         .update_node_acl(passphrase, node_id, body.preset, body.acl, expires_at)
         .await?;
@@ -787,18 +720,8 @@ async fn root_override_node(
                 .preset
                 .ok_or_else(|| Error::bad("preset is required when action is set_acl"))?;
             let acl = body.acl.unwrap_or_else(|| preset.default_acl());
-            let expires_at = match body.expires_in_secs {
-                Some(secs) if secs <= 0 => {
-                    return Err(Error::bad("expires_in_secs must be positive"));
-                }
-                Some(secs) => Some(crate::utc::now_ms() + secs * 1000),
-                None => body.expires_at,
-            };
-            RootNodeOverride::SetAcl {
-                preset,
-                acl,
-                expires_at,
-            }
+            let expires_at = resolve_expires_at(body.expires_in_secs, body.expires_at)?;
+            RootNodeOverride::SetAcl { preset, acl, expires_at }
         }
         RootOverrideAction::Revoke => RootNodeOverride::Revoke {
             reason: body.reason,

@@ -772,32 +772,46 @@ pub fn decode_admin_request(s: &str) -> Result<AdminRequestExport> {
     Ok(req)
 }
 
+fn encode_postcard<T: Serialize>(label: &str, val: &T) -> Result<Vec<u8>> {
+    postcard::to_allocvec(val).map_err(|e| Error::internal(format!("failed to encode {label}: {e}")))
+}
+
+fn decode_postcard<T: for<'de> Deserialize<'de>>(label: &str, bytes: &[u8]) -> Result<T> {
+    let (val, rest): (T, &[u8]) = postcard::take_from_bytes(bytes)
+        .map_err(|e| Error::bad(format!("invalid {label}: {e}")))?;
+    if !rest.is_empty() {
+        return Err(Error::bad(format!("trailing bytes in {label}")));
+    }
+    Ok(val)
+}
+
 pub fn encode_gov_body(body: &GovEventBody) -> Result<Vec<u8>> {
-    postcard::to_allocvec(body)
-        .map_err(|e| Error::internal(format!("failed to encode governance body: {e}")))
+    encode_postcard("governance body", body)
 }
 
 pub fn decode_gov_body(bytes: &[u8]) -> Result<GovEventBody> {
-    let (body, rest): (GovEventBody, &[u8]) = postcard::take_from_bytes(bytes)
-        .map_err(|e| Error::bad(format!("invalid governance body: {e}")))?;
-    if !rest.is_empty() {
-        return Err(Error::bad("trailing bytes in governance body"));
-    }
-    Ok(body)
+    decode_postcard("governance body", bytes)
 }
 
 pub fn encode_enrollment_auth_body(body: &EnrollmentAuthBody) -> Result<Vec<u8>> {
-    postcard::to_allocvec(body)
-        .map_err(|e| Error::internal(format!("failed to encode enrollment auth: {e}")))
+    encode_postcard("enrollment auth", body)
 }
 
 pub fn decode_enrollment_auth_body(bytes: &[u8]) -> Result<EnrollmentAuthBody> {
-    let (body, rest): (EnrollmentAuthBody, &[u8]) = postcard::take_from_bytes(bytes)
-        .map_err(|e| Error::bad(format!("invalid enrollment auth body: {e}")))?;
-    if !rest.is_empty() {
-        return Err(Error::bad("trailing bytes in enrollment auth body"));
-    }
-    Ok(body)
+    decode_postcard("enrollment auth body", bytes)
+}
+
+fn sign_gov_event(
+    cluster_id: String,
+    signer: SignerAuthority,
+    hlc_ts: String,
+    action: GovAction,
+    sign: impl FnOnce(&[u8]) -> Result<TaggedSig>,
+) -> Result<SignedGovEvent> {
+    let body_bytes = encode_gov_body(&GovEventBody { cluster_id, signer, hlc_ts, action })?;
+    let signature = sign(&body_bytes)?;
+    let event_id = derive_gov_event_id(&body_bytes);
+    Ok(SignedGovEvent { event_id, body_bytes, signature })
 }
 
 pub fn sign_gov_event_root(
@@ -807,19 +821,8 @@ pub fn sign_gov_event_root(
     hlc_ts: String,
     action: GovAction,
 ) -> Result<SignedGovEvent> {
-    let body = GovEventBody {
-        cluster_id,
-        signer: SignerAuthority::Root { root_seq },
-        hlc_ts,
-        action,
-    };
-    let body_bytes = encode_gov_body(&body)?;
-    let signature = root.sign(GOV_EVENT_DOMAIN, &body_bytes)?;
-    let event_id = derive_gov_event_id(&body_bytes);
-    Ok(SignedGovEvent {
-        event_id,
-        body_bytes,
-        signature,
+    sign_gov_event(cluster_id, SignerAuthority::Root { root_seq }, hlc_ts, action, |b| {
+        root.sign(GOV_EVENT_DOMAIN, b)
     })
 }
 
@@ -832,24 +835,13 @@ pub fn sign_gov_event_admin(
     hlc_ts: String,
     action: GovAction,
 ) -> Result<SignedGovEvent> {
-    let body = GovEventBody {
+    sign_gov_event(
         cluster_id,
-        signer: SignerAuthority::Admin {
-            admin_key_id,
-            admin_seq,
-            base_root_epoch,
-        },
+        SignerAuthority::Admin { admin_key_id, admin_seq, base_root_epoch },
         hlc_ts,
         action,
-    };
-    let body_bytes = encode_gov_body(&body)?;
-    let signature = admin.sign(GOV_EVENT_DOMAIN, &body_bytes)?;
-    let event_id = derive_gov_event_id(&body_bytes);
-    Ok(SignedGovEvent {
-        event_id,
-        body_bytes,
-        signature,
-    })
+        |b| admin.sign(GOV_EVENT_DOMAIN, b),
+    )
 }
 
 pub fn sign_enrollment_auth(
@@ -869,37 +861,35 @@ pub fn sign_gov_event_ticket(
     hlc_ts: String,
     action: GovAction,
 ) -> Result<SignedGovEvent> {
-    let body = GovEventBody {
+    sign_gov_event(
         cluster_id,
-        signer: SignerAuthority::EnrollmentTicket {
-            auth_body_bytes,
-            admin_sig,
-        },
+        SignerAuthority::EnrollmentTicket { auth_body_bytes, admin_sig },
         hlc_ts,
         action,
-    };
-    let body_bytes = encode_gov_body(&body)?;
-    let signature = enroll_kp.sign(GOV_EVENT_DOMAIN, &body_bytes)?;
-    let event_id = derive_gov_event_id(&body_bytes);
-    Ok(SignedGovEvent {
-        event_id,
-        body_bytes,
-        signature,
-    })
+        |b| enroll_kp.sign(GOV_EVENT_DOMAIN, b),
+    )
+}
+
+fn valid_reason(reason: &str) -> bool {
+    reason.len() <= MAX_REASON_BYTES && !reason.contains('\0')
+}
+
+fn valid_ext_id_str(ext_id: &str) -> bool {
+    !ext_id.is_empty()
+        && ext_id.len() <= 64
+        && ext_id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn valid_hex_64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn validate_action(action: &GovAction) -> Result<()> {
     match action {
-        GovAction::ClusterGenesis { root_pubkey, .. } => {
-            root_pubkey.validate_root()?;
-        }
-        GovAction::GrantAdmin {
-            admin_key_id,
-            admin_pubkey,
-            bound_node_id,
-            label,
-            ..
-        } => {
+        GovAction::ClusterGenesis { root_pubkey, .. } => root_pubkey.validate_root()?,
+        GovAction::GrantAdmin { admin_key_id, admin_pubkey, bound_node_id, label, .. } => {
             admin_pubkey.validate_ml_dsa()?;
             if derive_admin_key_id(admin_pubkey)? != *admin_key_id {
                 return Err(Error::bad("GrantAdmin admin_key_id mismatch"));
@@ -911,15 +901,11 @@ fn validate_action(action: &GovAction) -> Result<()> {
                 return Err(Error::bad("GrantAdmin invalid label"));
             }
         }
-        GovAction::RevokeAdmin {
-            admin_key_id,
-            reason,
-            ..
-        } => {
+        GovAction::RevokeAdmin { admin_key_id, reason, .. } => {
             if !is_valid_admin_key_id(admin_key_id) {
                 return Err(Error::bad("RevokeAdmin invalid admin_key_id"));
             }
-            if reason.len() > MAX_REASON_BYTES || reason.contains('\0') {
+            if !valid_reason(reason) {
                 return Err(Error::bad("RevokeAdmin invalid reason"));
             }
         }
@@ -929,32 +915,20 @@ fn validate_action(action: &GovAction) -> Result<()> {
             }
             match state {
                 RootNodeOverride::SetAcl { acl, .. } => acl.validate()?,
-                RootNodeOverride::Revoke { reason } => {
-                    if reason.len() > MAX_REASON_BYTES || reason.contains('\0') {
-                        return Err(Error::bad("RootOverrideNode invalid reason"));
-                    }
+                RootNodeOverride::Revoke { reason } if !valid_reason(reason) => {
+                    return Err(Error::bad("RootOverrideNode invalid reason"));
                 }
+                RootNodeOverride::Revoke { .. } => {}
             }
         }
-        GovAction::AdmitNode {
-            node_id,
-            node_pq_pubkey,
-            iroh_endpoint_id,
-            acl,
-            ticket_id,
-            ..
-        } => {
+        GovAction::AdmitNode { node_id, node_pq_pubkey, iroh_endpoint_id, acl, ticket_id, .. } => {
             node_pq_pubkey.validate_ml_dsa()?;
             if derive_node_id(node_pq_pubkey)? != *node_id {
                 return Err(Error::bad("AdmitNode node_id mismatch"));
             }
-            iroh_endpoint_id
-                .parse::<EndpointId>()
-                .map_err(|_| Error::bad("AdmitNode invalid iroh_endpoint_id"))?;
+            iroh_endpoint_id.parse::<EndpointId>().map_err(|_| Error::bad("AdmitNode invalid iroh_endpoint_id"))?;
             acl.validate()?;
-            if let Some(tid) = ticket_id
-                && !is_valid_ticket_id(tid)
-            {
+            if ticket_id.as_deref().is_some_and(|tid| !is_valid_ticket_id(tid)) {
                 return Err(Error::bad("AdmitNode invalid ticket_id"));
             }
         }
@@ -964,68 +938,39 @@ fn validate_action(action: &GovAction) -> Result<()> {
             }
             acl.validate()?;
         }
-        GovAction::UpdateNodeTransport {
-            node_id,
-            iroh_endpoint_id,
-        } => {
+        GovAction::UpdateNodeTransport { node_id, iroh_endpoint_id } => {
             if !is_valid_node_id(node_id) {
                 return Err(Error::bad("UpdateNodeTransport invalid node_id"));
             }
-            iroh_endpoint_id
-                .parse::<EndpointId>()
-                .map_err(|_| Error::bad("UpdateNodeTransport invalid iroh_endpoint_id"))?;
+            iroh_endpoint_id.parse::<EndpointId>().map_err(|_| Error::bad("UpdateNodeTransport invalid iroh_endpoint_id"))?;
         }
         GovAction::RevokeNode { node_id, reason } => {
             if !is_valid_node_id(node_id) {
                 return Err(Error::bad("RevokeNode invalid node_id"));
             }
-            if reason.len() > MAX_REASON_BYTES || reason.contains('\0') {
+            if !valid_reason(reason) {
                 return Err(Error::bad("RevokeNode invalid reason"));
             }
         }
-        GovAction::ExtApprove {
-            ext_id,
-            content_hash,
-            permissions,
-        } => {
-            if ext_id.is_empty()
-                || ext_id.len() > 64
-                || !ext_id
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-            {
+        GovAction::ExtApprove { ext_id, content_hash, permissions } => {
+            if !valid_ext_id_str(ext_id) {
                 return Err(Error::bad("ExtApprove invalid ext_id"));
             }
-            if content_hash.len() != 64 || !content_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !valid_hex_64(content_hash) {
                 return Err(Error::bad("ExtApprove invalid content_hash"));
             }
-            if permissions.len() > 64
-                || permissions
-                    .iter()
-                    .any(|p| p.is_empty() || p.len() > 64 || p.contains('\0'))
-            {
+            if permissions.len() > 64 || permissions.iter().any(|p| p.is_empty() || p.len() > 64 || p.contains('\0')) {
                 return Err(Error::bad("ExtApprove invalid permissions"));
             }
         }
-        GovAction::ExtRevoke {
-            ext_id,
-            content_hash,
-            reason,
-        } => {
-            if ext_id.is_empty()
-                || ext_id.len() > 64
-                || !ext_id
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-            {
+        GovAction::ExtRevoke { ext_id, content_hash, reason } => {
+            if !valid_ext_id_str(ext_id) {
                 return Err(Error::bad("ExtRevoke invalid ext_id"));
             }
-            if let Some(h) = content_hash
-                && (h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
-            {
+            if content_hash.as_deref().is_some_and(|h| !valid_hex_64(h)) {
                 return Err(Error::bad("ExtRevoke invalid content_hash"));
             }
-            if reason.len() > MAX_REASON_BYTES || reason.contains('\0') {
+            if !valid_reason(reason) {
                 return Err(Error::bad("ExtRevoke invalid reason"));
             }
         }
@@ -1354,19 +1299,102 @@ struct ProjectedNode {
     last_is_revoke: bool,
 }
 
-fn admin_event_wins(
-    node: &ProjectedNode,
+impl ProjectedNode {
+    #[allow(clippy::too_many_arguments)]
+    fn admitted(
+        node_id: String,
+        node_pq_pubkey: TaggedPubKey,
+        iroh_endpoint_id: String,
+        preset: AclPreset,
+        acl: NodeAcl,
+        expires_at: Option<i64>,
+        root_epoch: u64,
+        hlc_ts: String,
+        event_id: String,
+    ) -> Self {
+        Self {
+            node_id,
+            node_pq_pubkey,
+            iroh_endpoint_id,
+            preset,
+            acl,
+            expires_at,
+            revoked: false,
+            root_epoch,
+            last_hlc_ts: hlc_ts,
+            last_event_id: event_id,
+            last_is_revoke: false,
+        }
+    }
+
+    fn admin_can_update(
+        &self,
+        base_root_epoch: u64,
+        hlc_ts: &str,
+        is_revoke: bool,
+        event_id: &str,
+    ) -> bool {
+        base_root_epoch >= self.root_epoch
+            && lww_gov_event_wins(
+                &self.last_hlc_ts,
+                self.last_is_revoke,
+                &self.last_event_id,
+                hlc_ts,
+                is_revoke,
+                event_id,
+            )
+    }
+
+    fn set_acl(
+        &mut self,
+        preset: AclPreset,
+        acl: NodeAcl,
+        expires_at: Option<i64>,
+        root_epoch: Option<u64>,
+        hlc_ts: String,
+        event_id: String,
+        clear_revoked: bool,
+    ) {
+        self.preset = preset;
+        self.acl = acl;
+        self.expires_at = expires_at;
+        if clear_revoked {
+            self.revoked = false;
+        }
+        if let Some(ep) = root_epoch {
+            self.root_epoch = ep;
+        }
+        self.last_hlc_ts = hlc_ts;
+        self.last_event_id = event_id;
+        self.last_is_revoke = false;
+    }
+
+    fn set_revoked(&mut self, root_epoch: Option<u64>, hlc_ts: String, event_id: String) {
+        self.revoked = true;
+        if let Some(ep) = root_epoch {
+            self.root_epoch = ep;
+        }
+        self.last_hlc_ts = hlc_ts;
+        self.last_event_id = event_id;
+        self.last_is_revoke = true;
+    }
+}
+
+fn lww_gov_event_wins(
+    cur_hlc: &str,
+    cur_is_revoke: bool,
+    cur_event_id: &str,
     hlc_ts: &str,
     is_revoke: bool,
     event_id: &str,
 ) -> bool {
-    match hlc_ts.cmp(node.last_hlc_ts.as_str()) {
+    match hlc_ts.cmp(cur_hlc) {
         std::cmp::Ordering::Greater => true,
         std::cmp::Ordering::Less => false,
-        std::cmp::Ordering::Equal => match (is_revoke, node.last_is_revoke) {
+        std::cmp::Ordering::Equal => match (is_revoke, cur_is_revoke) {
             (true, false) => true,
             (false, true) => false,
-            _ => event_id > node.last_event_id.as_str(),
+            _ => event_id > cur_event_id,
         },
     }
 }
@@ -1383,31 +1411,89 @@ struct ProjectedExtApproval {
     last_is_revoke: bool,
 }
 
-fn ext_event_wins(
-    cur: &ProjectedExtApproval,
-    hlc_ts: &str,
-    is_revoke: bool,
-    event_id: &str,
-) -> bool {
-    match hlc_ts.cmp(cur.last_hlc_ts.as_str()) {
-        std::cmp::Ordering::Greater => true,
-        std::cmp::Ordering::Less => false,
-        std::cmp::Ordering::Equal => match (is_revoke, cur.last_is_revoke) {
-            (true, false) => true,
-            (false, true) => false,
-            _ => event_id > cur.last_event_id.as_str(),
-        },
+impl ProjectedExtApproval {
+    fn admin_can_update(
+        &self,
+        base_root_epoch: u64,
+        hlc_ts: &str,
+        is_revoke: bool,
+        event_id: &str,
+    ) -> bool {
+        base_root_epoch >= self.root_epoch
+            && lww_gov_event_wins(
+                &self.last_hlc_ts,
+                self.last_is_revoke,
+                &self.last_event_id,
+                hlc_ts,
+                is_revoke,
+                event_id,
+            )
     }
+}
+
+fn apply_ext_revoke(
+    ext_approvals: &mut BTreeMap<String, ProjectedExtApproval>,
+    ext_id: String,
+    content_hash: Option<String>,
+    root_epoch: Option<u64>,
+    hlc_ts: String,
+    event_id: String,
+) {
+    let prev = ext_approvals.get(&ext_id);
+    let epoch = root_epoch.unwrap_or_else(|| prev.map_or(0, |e| e.root_epoch));
+    let hash = content_hash.unwrap_or_else(|| prev.map(|e| e.content_hash.clone()).unwrap_or_default());
+    ext_approvals.insert(
+        ext_id.clone(),
+        ProjectedExtApproval {
+            ext_id,
+            content_hash: hash,
+            permissions: Vec::new(),
+            revoked: true,
+            root_epoch: epoch,
+            last_hlc_ts: hlc_ts,
+            last_event_id: event_id,
+            last_is_revoke: true,
+        },
+    );
+}
+
+fn clear_gov_projections(conn: &Connection) -> Result<()> {
+    for table in ["gov_admins", "gov_nodes", "gov_consumed_tickets", "gov_ext_approvals"] {
+        conn.execute(&format!("DELETE FROM {table}"), [])?;
+    }
+    Ok(())
+}
+
+fn signed_gov_event_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SignedGovEvent> {
+    let sig_alg: i64 = r.get(2)?;
+    Ok(SignedGovEvent {
+        event_id: r.get(0)?,
+        body_bytes: r.get(1)?,
+        signature: TaggedSig { alg: sig_alg as u8, bytes: r.get(3)? },
+    })
+}
+
+fn admin_is_valid_for_seq<'a>(
+    admins: &'a BTreeMap<String, ProjectedAdmin>,
+    admin_key_id: &str,
+    seq: u64,
+    event_wall_i64: i64,
+) -> Option<&'a ProjectedAdmin> {
+    let admin = admins.get(admin_key_id)?;
+    if admin.revoked && seq > admin.valid_through_seq.unwrap_or(0) {
+        return None;
+    }
+    if admin.expires_at.is_some_and(|exp| event_wall_i64 > exp) {
+        return None;
+    }
+    Some(admin)
 }
 
 pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
     let (cluster_id, root_pk_opt, self_node_id, old_read_mask) =
         load_cluster_root_binding(tx.conn)?;
     if cluster_id.is_empty() {
-        tx.conn.execute("DELETE FROM gov_admins", [])?;
-        tx.conn.execute("DELETE FROM gov_nodes", [])?;
-        tx.conn.execute("DELETE FROM gov_consumed_tickets", [])?;
-        tx.conn.execute("DELETE FROM gov_ext_approvals", [])?;
+        clear_gov_projections(tx.conn)?;
         return Ok(ReplayOutcome::default());
     }
     let root_pk = root_pk_opt.ok_or_else(|| Error::internal("missing cluster root_pubkey"))?;
@@ -1434,18 +1520,7 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
         )?;
         let mut rows = stmt.query([&cluster_id])?;
         while let Some(r) = rows.next()? {
-            let event_id: String = r.get(0)?;
-            let body_bytes: Vec<u8> = r.get(1)?;
-            let sig_alg: i64 = r.get(2)?;
-            let sig_bytes: Vec<u8> = r.get(3)?;
-            let ev = SignedGovEvent {
-                event_id,
-                body_bytes,
-                signature: TaggedSig {
-                    alg: sig_alg as u8,
-                    bytes: sig_bytes,
-                },
-            };
+            let ev = signed_gov_event_from_row(r)?;
             if derive_gov_event_id(&ev.body_bytes) != ev.event_id {
                 continue;
             }
@@ -1481,18 +1556,22 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
 
     // Pass 1: Authoritative Root events in strict root_seq order.
     for (root_seq, ev, body) in root_events {
-        if verify_tagged(&root_pk, GOV_EVENT_DOMAIN, &ev.body_bytes, &ev.signature).is_err() {
+        if verify_tagged(&root_pk, GOV_EVENT_DOMAIN, &ev.body_bytes, &ev.signature).is_err()
+            || !seen_root_seqs.insert(root_seq)
+        {
             continue;
         }
-        if !seen_root_seqs.insert(root_seq) {
+        if let GovAction::ClusterGenesis { root_pubkey, .. } = body.action {
+            if root_seq == 1 && root_pubkey == root_pk {
+                genesis_ok = true;
+            }
+            continue;
+        }
+        if !genesis_ok {
             continue;
         }
         match body.action {
-            GovAction::ClusterGenesis { root_pubkey, .. } => {
-                if root_seq == 1 && root_pubkey == root_pk {
-                    genesis_ok = true;
-                }
-            }
+            GovAction::ClusterGenesis { .. } => unreachable!(),
             GovAction::GrantAdmin {
                 admin_key_id,
                 admin_pubkey,
@@ -1500,21 +1579,9 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                 label,
                 expires_at,
             } => {
-                if !genesis_ok {
-                    continue;
-                }
-                admins
-                    .entry(admin_key_id.clone())
-                    .and_modify(|a| {
-                        a.bound_node_id = bound_node_id.clone();
-                        a.public_key = admin_pubkey.clone();
-                        a.label = label.clone();
-                        a.expires_at = expires_at;
-                        a.revoked = false;
-                        a.valid_through_seq = None;
-                        a.granted_root_seq = root_seq;
-                    })
-                    .or_insert(ProjectedAdmin {
+                admins.insert(
+                    admin_key_id.clone(),
+                    ProjectedAdmin {
                         admin_key_id,
                         bound_node_id,
                         public_key: admin_pubkey,
@@ -1523,22 +1590,14 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                         revoked: false,
                         valid_through_seq: None,
                         granted_root_seq: root_seq,
-                    });
+                    },
+                );
             }
-            GovAction::RevokeAdmin {
-                admin_key_id,
-                valid_through_seq,
-                ..
-            } => {
-                if !genesis_ok {
-                    continue;
-                }
+            GovAction::RevokeAdmin { admin_key_id, valid_through_seq, .. } => {
                 if let Some(a) = admins.get_mut(&admin_key_id) {
                     a.revoked = true;
-                    a.valid_through_seq = Some(match a.valid_through_seq {
-                        Some(prev) => prev.min(valid_through_seq),
-                        None => valid_through_seq,
-                    });
+                    a.valid_through_seq =
+                        Some(a.valid_through_seq.map_or(valid_through_seq, |prev| prev.min(valid_through_seq)));
                 }
             }
             GovAction::AdmitNode {
@@ -1550,9 +1609,6 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                 expires_at,
                 ticket_id,
             } => {
-                if !genesis_ok {
-                    continue;
-                }
                 if let Some(tid) = ticket_id {
                     consumed_tickets
                         .entry(tid)
@@ -1560,47 +1616,18 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                 }
                 nodes.insert(
                     node_id.clone(),
-                    ProjectedNode {
-                        node_id,
-                        node_pq_pubkey,
-                        iroh_endpoint_id,
-                        preset,
-                        acl,
-                        expires_at,
-                        revoked: false,
-                        root_epoch: root_seq,
-                        last_hlc_ts: body.hlc_ts,
-                        last_event_id: ev.event_id,
-                        last_is_revoke: false,
-                    },
+                    ProjectedNode::admitted(
+                        node_id, node_pq_pubkey, iroh_endpoint_id, preset, acl, expires_at,
+                        root_seq, body.hlc_ts, ev.event_id,
+                    ),
                 );
             }
-            GovAction::UpdateNodeAcl {
-                node_id,
-                preset,
-                acl,
-                expires_at,
-            } => {
-                if !genesis_ok {
-                    continue;
-                }
+            GovAction::UpdateNodeAcl { node_id, preset, acl, expires_at } => {
                 if let Some(n) = nodes.get_mut(&node_id) {
-                    n.preset = preset;
-                    n.acl = acl;
-                    n.expires_at = expires_at;
-                    n.root_epoch = root_seq;
-                    n.last_hlc_ts = body.hlc_ts;
-                    n.last_event_id = ev.event_id;
-                    n.last_is_revoke = false;
+                    n.set_acl(preset, acl, expires_at, Some(root_seq), body.hlc_ts, ev.event_id, false);
                 }
             }
-            GovAction::UpdateNodeTransport {
-                node_id,
-                iroh_endpoint_id,
-            } => {
-                if !genesis_ok {
-                    continue;
-                }
+            GovAction::UpdateNodeTransport { node_id, iroh_endpoint_id } => {
                 if let Some(n) = nodes.get_mut(&node_id) {
                     n.iroh_endpoint_id = iroh_endpoint_id;
                     n.root_epoch = root_seq;
@@ -1609,52 +1636,23 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                 }
             }
             GovAction::RevokeNode { node_id, .. } => {
-                if !genesis_ok {
-                    continue;
-                }
                 if let Some(n) = nodes.get_mut(&node_id) {
-                    n.revoked = true;
-                    n.root_epoch = root_seq;
-                    n.last_hlc_ts = body.hlc_ts;
-                    n.last_event_id = ev.event_id;
-                    n.last_is_revoke = true;
+                    n.set_revoked(Some(root_seq), body.hlc_ts, ev.event_id);
                 }
             }
             GovAction::RootOverrideNode { node_id, state } => {
-                if !genesis_ok {
-                    continue;
-                }
                 if let Some(n) = nodes.get_mut(&node_id) {
-                    n.root_epoch = root_seq;
-                    n.last_hlc_ts = body.hlc_ts;
-                    n.last_event_id = ev.event_id;
                     match state {
-                        RootNodeOverride::SetAcl {
-                            preset,
-                            acl,
-                            expires_at,
-                        } => {
-                            n.preset = preset;
-                            n.acl = acl;
-                            n.expires_at = expires_at;
-                            n.revoked = false;
-                            n.last_is_revoke = false;
+                        RootNodeOverride::SetAcl { preset, acl, expires_at } => {
+                            n.set_acl(preset, acl, expires_at, Some(root_seq), body.hlc_ts, ev.event_id, true);
                         }
                         RootNodeOverride::Revoke { .. } => {
-                            n.revoked = true;
-                            n.last_is_revoke = true;
+                            n.set_revoked(Some(root_seq), body.hlc_ts, ev.event_id);
                         }
                     }
                 }
             }
-            GovAction::ExtApprove {
-                ext_id,
-                content_hash,
-                permissions,
-            } => {
-                if !genesis_ok {
-                    continue;
-                }
+            GovAction::ExtApprove { ext_id, content_hash, permissions } => {
                 ext_approvals.insert(
                     ext_id.clone(),
                     ProjectedExtApproval {
@@ -1669,56 +1667,27 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                     },
                 );
             }
-            GovAction::ExtRevoke {
-                ext_id,
-                content_hash,
-                ..
-            } => {
-                if !genesis_ok {
-                    continue;
-                }
+            GovAction::ExtRevoke { ext_id, content_hash, .. } => {
                 let hash_matches = content_hash.as_deref().is_none_or(|h| {
-                    ext_approvals
-                        .get(&ext_id)
-                        .is_none_or(|cur| cur.content_hash == h)
+                    ext_approvals.get(&ext_id).is_none_or(|cur| cur.content_hash == h)
                 });
                 if hash_matches {
-                    ext_approvals
-                        .entry(ext_id.clone())
-                        .and_modify(|cur| {
-                            cur.revoked = true;
-                            cur.root_epoch = root_seq;
-                            cur.last_hlc_ts = body.hlc_ts.clone();
-                            cur.last_event_id = ev.event_id.clone();
-                            cur.last_is_revoke = true;
-                        })
-                        .or_insert(ProjectedExtApproval {
-                            ext_id,
-                            content_hash: content_hash.unwrap_or_default(),
-                            permissions: Vec::new(),
-                            revoked: true,
-                            root_epoch: root_seq,
-                            last_hlc_ts: body.hlc_ts,
-                            last_event_id: ev.event_id,
-                            last_is_revoke: true,
-                        });
+                    apply_ext_revoke(
+                        &mut ext_approvals, ext_id, content_hash, Some(root_seq), body.hlc_ts, ev.event_id,
+                    );
                 }
             }
         }
     }
 
     // Active admin bound nodes are protected against modification/revocation by peer Admins.
-    let active_admin_nodes: HashMap<String, HashSet<String>> = {
-        let mut map: HashMap<String, HashSet<String>> = HashMap::new();
-        for a in admins.values() {
-            if !a.revoked {
-                map.entry(a.bound_node_id.clone())
-                    .or_default()
-                    .insert(a.admin_key_id.clone());
-            }
-        }
-        map
-    };
+    let mut active_admin_nodes: HashMap<String, HashSet<String>> = HashMap::new();
+    for a in admins.values().filter(|a| !a.revoked) {
+        active_admin_nodes
+            .entry(a.bound_node_id.clone())
+            .or_default()
+            .insert(a.admin_key_id.clone());
+    }
 
     // Pass 2: Admin & EnrollmentTicket events in deterministic (hlc_ts, event_id) order.
     if genesis_ok {
@@ -1729,31 +1698,17 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
             let event_wall_i64 = i64::try_from(event_wall_ms).unwrap_or(i64::MAX);
 
             match &body.signer {
-                SignerAuthority::Admin {
-                    admin_key_id,
-                    admin_seq,
-                    base_root_epoch,
-                } => {
-                    let Some(admin) = admins.get(admin_key_id) else {
+                SignerAuthority::Admin { admin_key_id, admin_seq, base_root_epoch } => {
+                    let Some(admin) = admin_is_valid_for_seq(&admins, admin_key_id, *admin_seq, event_wall_i64) else {
                         continue;
                     };
-                    if admin.revoked && *admin_seq > admin.valid_through_seq.unwrap_or(0) {
-                        continue;
-                    }
-                    if let Some(exp) = admin.expires_at
-                        && event_wall_i64 > exp
-                    {
-                        continue;
-                    }
-                    if verify_tagged(&admin.public_key, GOV_EVENT_DOMAIN, &ev.body_bytes, &ev.signature)
-                        .is_err()
-                    {
+                    if verify_tagged(&admin.public_key, GOV_EVENT_DOMAIN, &ev.body_bytes, &ev.signature).is_err() {
                         continue;
                     }
                     let is_protected_other_admin = |target_node_id: &str| {
-                        active_admin_nodes.get(target_node_id).is_some_and(|keys| {
-                            keys.iter().any(|k| k != admin_key_id)
-                        })
+                        active_admin_nodes
+                            .get(target_node_id)
+                            .is_some_and(|keys| keys.iter().any(|k| k != admin_key_id))
                     };
                     match body.action {
                         GovAction::ClusterGenesis { .. }
@@ -1769,22 +1724,10 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                             expires_at,
                             ticket_id,
                         } => {
-                            if nodes.contains_key(&node_id) && is_protected_other_admin(&node_id) {
-                                continue;
-                            }
-                            if let Some(tid) = &ticket_id
-                                && consumed_tickets.contains_key(tid)
+                            if (nodes.contains_key(&node_id) && is_protected_other_admin(&node_id))
+                                || ticket_id.as_ref().is_some_and(|tid| consumed_tickets.contains_key(tid))
+                                || nodes.get(&node_id).is_some_and(|cur| !cur.admin_can_update(*base_root_epoch, &body.hlc_ts, false, &ev.event_id))
                             {
-                                continue;
-                            }
-                            let allow = match nodes.get(&node_id) {
-                                None => true,
-                                Some(existing) => {
-                                    *base_root_epoch >= existing.root_epoch
-                                        && admin_event_wins(existing, &body.hlc_ts, false, &ev.event_id)
-                                }
-                            };
-                            if !allow {
                                 continue;
                             }
                             if let Some(tid) = ticket_id {
@@ -1793,87 +1736,43 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                             let root_epoch = nodes.get(&node_id).map_or(0, |n| n.root_epoch);
                             nodes.insert(
                                 node_id.clone(),
-                                ProjectedNode {
-                                    node_id,
-                                    node_pq_pubkey,
-                                    iroh_endpoint_id,
-                                    preset,
-                                    acl,
-                                    expires_at,
-                                    revoked: false,
-                                    root_epoch,
-                                    last_hlc_ts: body.hlc_ts,
-                                    last_event_id: ev.event_id,
-                                    last_is_revoke: false,
-                                },
+                                ProjectedNode::admitted(
+                                    node_id, node_pq_pubkey, iroh_endpoint_id, preset, acl, expires_at,
+                                    root_epoch, body.hlc_ts, ev.event_id,
+                                ),
                             );
                         }
-                        GovAction::UpdateNodeAcl {
-                            node_id,
-                            preset,
-                            acl,
-                            expires_at,
-                        } => {
-                            if nodes.contains_key(&node_id) && is_protected_other_admin(&node_id) {
-                                continue;
-                            }
-                            if let Some(existing) = nodes.get_mut(&node_id)
-                                && *base_root_epoch >= existing.root_epoch
-                                && admin_event_wins(existing, &body.hlc_ts, false, &ev.event_id)
+                        GovAction::UpdateNodeAcl { node_id, preset, acl, expires_at } => {
+                            if !is_protected_other_admin(&node_id)
+                                && let Some(n) = nodes.get_mut(&node_id)
+                                && n.admin_can_update(*base_root_epoch, &body.hlc_ts, false, &ev.event_id)
                             {
-                                existing.preset = preset;
-                                existing.acl = acl;
-                                existing.expires_at = expires_at;
-                                existing.last_hlc_ts = body.hlc_ts;
-                                existing.last_event_id = ev.event_id;
-                                existing.last_is_revoke = false;
+                                n.set_acl(preset, acl, expires_at, None, body.hlc_ts, ev.event_id, false);
                             }
                         }
-                        GovAction::UpdateNodeTransport {
-                            node_id,
-                            iroh_endpoint_id,
-                        } => {
-                            if nodes.contains_key(&node_id) && is_protected_other_admin(&node_id) {
-                                continue;
-                            }
-                            if let Some(existing) = nodes.get_mut(&node_id)
-                                && *base_root_epoch >= existing.root_epoch
-                                && admin_event_wins(existing, &body.hlc_ts, false, &ev.event_id)
+                        GovAction::UpdateNodeTransport { node_id, iroh_endpoint_id } => {
+                            if !is_protected_other_admin(&node_id)
+                                && let Some(n) = nodes.get_mut(&node_id)
+                                && n.admin_can_update(*base_root_epoch, &body.hlc_ts, false, &ev.event_id)
                             {
-                                existing.iroh_endpoint_id = iroh_endpoint_id;
-                                existing.last_hlc_ts = body.hlc_ts;
-                                existing.last_event_id = ev.event_id;
+                                n.iroh_endpoint_id = iroh_endpoint_id;
+                                n.last_hlc_ts = body.hlc_ts;
+                                n.last_event_id = ev.event_id;
                             }
                         }
                         GovAction::RevokeNode { node_id, .. } => {
-                            if active_admin_nodes.contains_key(&node_id) {
-                                continue;
-                            }
-                            if let Some(existing) = nodes.get_mut(&node_id)
-                                && *base_root_epoch >= existing.root_epoch
-                                && admin_event_wins(existing, &body.hlc_ts, true, &ev.event_id)
+                            if !active_admin_nodes.contains_key(&node_id)
+                                && let Some(n) = nodes.get_mut(&node_id)
+                                && n.admin_can_update(*base_root_epoch, &body.hlc_ts, true, &ev.event_id)
                             {
-                                existing.revoked = true;
-                                existing.last_hlc_ts = body.hlc_ts;
-                                existing.last_event_id = ev.event_id;
-                                existing.last_is_revoke = true;
+                                n.set_revoked(None, body.hlc_ts, ev.event_id);
                             }
                         }
-                        GovAction::ExtApprove {
-                            ext_id,
-                            content_hash,
-                            permissions,
-                        } => {
-                            let allow = match ext_approvals.get(&ext_id) {
-                                None => true,
-                                Some(cur) => {
-                                    *base_root_epoch >= cur.root_epoch
-                                        && ext_event_wins(cur, &body.hlc_ts, false, &ev.event_id)
-                                }
-                            };
-                            if allow {
-                                let root_epoch =
-                                    ext_approvals.get(&ext_id).map_or(0, |e| e.root_epoch);
+                        GovAction::ExtApprove { ext_id, content_hash, permissions } => {
+                            if ext_approvals.get(&ext_id).is_none_or(|cur| {
+                                cur.admin_can_update(*base_root_epoch, &body.hlc_ts, false, &ev.event_id)
+                            }) {
+                                let root_epoch = ext_approvals.get(&ext_id).map_or(0, |e| e.root_epoch);
                                 ext_approvals.insert(
                                     ext_id.clone(),
                                     ProjectedExtApproval {
@@ -1889,77 +1788,30 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                                 );
                             }
                         }
-                        GovAction::ExtRevoke {
-                            ext_id,
-                            content_hash,
-                            ..
-                        } => {
-                            let allow = match ext_approvals.get(&ext_id) {
-                                None => true,
-                                Some(cur) => {
-                                    *base_root_epoch >= cur.root_epoch
-                                        && content_hash
-                                            .as_deref()
-                                            .is_none_or(|h| cur.content_hash == h)
-                                        && ext_event_wins(cur, &body.hlc_ts, true, &ev.event_id)
-                                }
-                            };
-                            if allow {
-                                let root_epoch =
-                                    ext_approvals.get(&ext_id).map_or(0, |e| e.root_epoch);
-                                let prev_hash = ext_approvals
-                                    .get(&ext_id)
-                                    .map(|e| e.content_hash.clone())
-                                    .unwrap_or_default();
-                                ext_approvals.insert(
-                                    ext_id.clone(),
-                                    ProjectedExtApproval {
-                                        ext_id,
-                                        content_hash: content_hash.unwrap_or(prev_hash),
-                                        permissions: Vec::new(),
-                                        revoked: true,
-                                        root_epoch,
-                                        last_hlc_ts: body.hlc_ts,
-                                        last_event_id: ev.event_id,
-                                        last_is_revoke: true,
-                                    },
+                        GovAction::ExtRevoke { ext_id, content_hash, .. } => {
+                            if ext_approvals.get(&ext_id).is_none_or(|cur| {
+                                content_hash.as_deref().is_none_or(|h| cur.content_hash == h)
+                                    && cur.admin_can_update(*base_root_epoch, &body.hlc_ts, true, &ev.event_id)
+                            }) {
+                                apply_ext_revoke(
+                                    &mut ext_approvals, ext_id, content_hash, None, body.hlc_ts, ev.event_id,
                                 );
                             }
                         }
                     }
                 }
-                SignerAuthority::EnrollmentTicket {
-                    auth_body_bytes,
-                    admin_sig,
-                } => {
+                SignerAuthority::EnrollmentTicket { auth_body_bytes, admin_sig } => {
                     let Ok(auth) = decode_enrollment_auth_body(auth_body_bytes) else {
                         continue;
                     };
-                    if auth.cluster_id != cluster_id {
+                    if auth.cluster_id != cluster_id || event_wall_i64 > auth.ticket_expires_at {
                         continue;
                     }
-                    let Some(admin) = admins.get(&auth.issuer_admin_key_id) else {
+                    let Some(admin) = admin_is_valid_for_seq(&admins, &auth.issuer_admin_key_id, auth.issuer_admin_seq, event_wall_i64) else {
                         continue;
                     };
-                    if admin.revoked && auth.issuer_admin_seq > admin.valid_through_seq.unwrap_or(0)
-                    {
-                        continue;
-                    }
-                    if let Some(exp) = admin.expires_at
-                        && event_wall_i64 > exp
-                    {
-                        continue;
-                    }
-                    if event_wall_i64 > auth.ticket_expires_at {
-                        continue;
-                    }
-                    if verify_tagged(&admin.public_key, ENROLLMENT_AUTH_DOMAIN, auth_body_bytes, admin_sig)
-                        .is_err()
-                    {
-                        continue;
-                    }
-                    if verify_tagged(&auth.enroll_pubkey, GOV_EVENT_DOMAIN, &ev.body_bytes, &ev.signature)
-                        .is_err()
+                    if verify_tagged(&admin.public_key, ENROLLMENT_AUTH_DOMAIN, auth_body_bytes, admin_sig).is_err()
+                        || verify_tagged(&auth.enroll_pubkey, GOV_EVENT_DOMAIN, &ev.body_bytes, &ev.signature).is_err()
                     {
                         continue;
                     }
@@ -1979,41 +1831,20 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
                         || preset != auth.preset
                         || acl != auth.acl
                         || expires_at != auth.node_expires_at
-                    {
-                        continue;
-                    }
-                    if consumed_tickets.contains_key(&tid)
+                        || consumed_tickets.contains_key(&tid)
                         || (nodes.contains_key(&node_id) && active_admin_nodes.contains_key(&node_id))
+                        || nodes.get(&node_id).is_some_and(|cur| !cur.admin_can_update(auth.base_root_epoch, &body.hlc_ts, false, &ev.event_id))
                     {
-                        continue;
-                    }
-                    let allow = match nodes.get(&node_id) {
-                        None => true,
-                        Some(existing) => {
-                            auth.base_root_epoch >= existing.root_epoch
-                                && admin_event_wins(existing, &body.hlc_ts, false, &ev.event_id)
-                        }
-                    };
-                    if !allow {
                         continue;
                     }
                     consumed_tickets.insert(tid, (node_id.clone(), ev.event_id.clone()));
                     let root_epoch = nodes.get(&node_id).map_or(0, |n| n.root_epoch);
                     nodes.insert(
                         node_id.clone(),
-                        ProjectedNode {
-                            node_id,
-                            node_pq_pubkey,
-                            iroh_endpoint_id,
-                            preset,
-                            acl,
-                            expires_at,
-                            revoked: false,
-                            root_epoch,
-                            last_hlc_ts: body.hlc_ts,
-                            last_event_id: ev.event_id,
-                            last_is_revoke: false,
-                        },
+                        ProjectedNode::admitted(
+                            node_id, node_pq_pubkey, iroh_endpoint_id, preset, acl, expires_at,
+                            root_epoch, body.hlc_ts, ev.event_id,
+                        ),
                     );
                 }
                 SignerAuthority::Root { .. } => {}
@@ -2022,7 +1853,7 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
     }
 
     // Rewrite projected tables atomically inside the caller's DB transaction.
-    tx.conn.execute("DELETE FROM gov_admins", [])?;
+    clear_gov_projections(tx.conn)?;
     {
         let mut stmt = tx.conn.prepare_cached(
             "INSERT INTO gov_admins(
@@ -2032,20 +1863,12 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
         )?;
         for a in admins.values() {
             stmt.execute(params![
-                a.admin_key_id,
-                a.bound_node_id,
-                a.public_key.alg as i64,
-                a.public_key.bytes,
-                a.label,
-                a.expires_at,
-                i64::from(a.revoked),
-                a.valid_through_seq.map(|v| v as i64),
-                a.granted_root_seq as i64,
+                a.admin_key_id, a.bound_node_id, a.public_key.alg as i64, a.public_key.bytes,
+                a.label, a.expires_at, i64::from(a.revoked),
+                a.valid_through_seq.map(|v| v as i64), a.granted_root_seq as i64,
             ])?;
         }
     }
-
-    tx.conn.execute("DELETE FROM gov_nodes", [])?;
     {
         let mut stmt = tx.conn.prepare_cached(
             "INSERT INTO gov_nodes(
@@ -2058,33 +1881,20 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
             let acl_json = serde_json::to_string(&n.acl)
                 .map_err(|e| Error::internal(format!("serialize ACL failed: {e}")))?;
             stmt.execute(params![
-                n.node_id,
-                n.node_pq_pubkey.alg as i64,
-                n.node_pq_pubkey.bytes,
-                n.iroh_endpoint_id,
-                n.preset.as_str(),
-                acl_json,
-                n.expires_at,
-                i64::from(n.revoked),
-                n.root_epoch as i64,
-                n.last_hlc_ts,
-                n.last_event_id,
+                n.node_id, n.node_pq_pubkey.alg as i64, n.node_pq_pubkey.bytes, n.iroh_endpoint_id,
+                n.preset.as_str(), acl_json, n.expires_at, i64::from(n.revoked),
+                n.root_epoch as i64, n.last_hlc_ts, n.last_event_id,
             ])?;
         }
     }
-
-    tx.conn.execute("DELETE FROM gov_consumed_tickets", [])?;
     {
         let mut stmt = tx.conn.prepare_cached(
-            "INSERT INTO gov_consumed_tickets(ticket_id, admitted_node_id, event_id)
-             VALUES(?1,?2,?3)",
+            "INSERT INTO gov_consumed_tickets(ticket_id, admitted_node_id, event_id) VALUES(?1,?2,?3)",
         )?;
         for (tid, (nid, eid)) in consumed_tickets {
             stmt.execute(params![tid, nid, eid])?;
         }
     }
-
-    tx.conn.execute("DELETE FROM gov_ext_approvals", [])?;
     {
         let mut stmt = tx.conn.prepare_cached(
             "INSERT INTO gov_ext_approvals(
@@ -2095,12 +1905,8 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
             let perms_json = serde_json::to_string(&ext.permissions)
                 .map_err(|e| Error::internal(format!("serialize ext permissions failed: {e}")))?;
             stmt.execute(params![
-                ext.ext_id,
-                ext.content_hash,
-                perms_json,
-                i64::from(ext.revoked),
-                ext.last_hlc_ts,
-                ext.last_event_id,
+                ext.ext_id, ext.content_hash, perms_json, i64::from(ext.revoked),
+                ext.last_hlc_ts, ext.last_event_id,
             ])?;
         }
     }
@@ -2170,12 +1976,9 @@ pub fn read_gov_delta(conn: &Connection, since_rev: i64) -> Result<GovDelta> {
     let mut total_bytes = 0usize;
     let mut has_more = false;
     while let Some(r) = rows.next()? {
-        let event_id: String = r.get(0)?;
-        let body_bytes: Vec<u8> = r.get(1)?;
-        let sig_alg: i64 = r.get(2)?;
-        let sig_bytes: Vec<u8> = r.get(3)?;
+        let ev = signed_gov_event_from_row(r)?;
         let sync_rev: i64 = r.get(4)?;
-        let est = event_id.len() + body_bytes.len() + sig_bytes.len() + 32;
+        let est = ev.event_id.len() + ev.body_bytes.len() + ev.signature.bytes.len() + 32;
         if !events.is_empty()
             && (events.len() >= MAX_GOV_EVENTS_PER_PAGE || total_bytes + est > MAX_GOV_PAGE_BYTES)
         {
@@ -2184,21 +1987,9 @@ pub fn read_gov_delta(conn: &Connection, since_rev: i64) -> Result<GovDelta> {
         }
         total_bytes += est;
         next_gov_rev = next_gov_rev.max(sync_rev);
-        events.push(SignedGovEvent {
-            event_id,
-            body_bytes,
-            signature: TaggedSig {
-                alg: sig_alg as u8,
-                bytes: sig_bytes,
-            },
-        });
+        events.push(ev);
     }
-    Ok(GovDelta {
-        db_epoch,
-        next_gov_rev,
-        has_more,
-        events,
-    })
+    Ok(GovDelta { db_epoch, next_gov_rev, has_more, events })
 }
 
 pub fn load_all_gov_events(conn: &Connection, cluster_id: &str) -> Result<Vec<SignedGovEvent>> {
@@ -2206,17 +1997,7 @@ pub fn load_all_gov_events(conn: &Connection, cluster_id: &str) -> Result<Vec<Si
         "SELECT event_id, body_bytes, sig_alg, sig_bytes
          FROM gov_events WHERE cluster_id=?1 ORDER BY sync_rev ASC, event_id ASC",
     )?;
-    let rows = stmt.query_map([cluster_id], |r| {
-        let sig_alg: i64 = r.get(2)?;
-        Ok(SignedGovEvent {
-            event_id: r.get(0)?,
-            body_bytes: r.get(1)?,
-            signature: TaggedSig {
-                alg: sig_alg as u8,
-                bytes: r.get(3)?,
-            },
-        })
-    })?;
+    let rows = stmt.query_map([cluster_id], signed_gov_event_from_row)?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
 }
 
@@ -2236,22 +2017,11 @@ pub fn load_self_admission_proof(
     let mut proof = Vec::new();
     let mut added = HashSet::new();
 
-    // Helper to fetch one event by id.
     let fetch_ev = |eid: &str| -> Result<Option<SignedGovEvent>> {
         conn.prepare_cached(
             "SELECT event_id, body_bytes, sig_alg, sig_bytes FROM gov_events WHERE event_id=?1",
         )?
-        .query_row([eid], |r| {
-            let sig_alg: i64 = r.get(2)?;
-            Ok(SignedGovEvent {
-                event_id: r.get(0)?,
-                body_bytes: r.get(1)?,
-                signature: TaggedSig {
-                    alg: sig_alg as u8,
-                    bytes: r.get(3)?,
-                },
-            })
-        })
+        .query_row([eid], signed_gov_event_from_row)
         .optional()
         .map_err(Into::into)
     };

@@ -684,6 +684,40 @@ pub fn collect_occupied_names(
     })
 }
 
+fn resolve_entity_collisions<T>(
+    local_items: Vec<(String, String, T)>,
+    remote_occupied: &[NamedEntry],
+    node_name: &str,
+    mut on_rename: impl FnMut(&str, &str, T) -> Result<()>,
+) -> Result<Vec<EntryRename>> {
+    if local_items.is_empty() || remote_occupied.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut remote_by_name: HashMap<&str, HashSet<&str>> = HashMap::new();
+    let mut taken: HashSet<String> = HashSet::new();
+    for entry in remote_occupied {
+        remote_by_name.entry(entry.name.as_str()).or_default().insert(entry.id.as_str());
+        taken.insert(entry.name.clone());
+    }
+    for (_, name, _) in &local_items {
+        taken.insert(name.clone());
+    }
+    let mut renames = Vec::new();
+    for (id, name, extra) in local_items {
+        let collides = remote_by_name
+            .get(name.as_str())
+            .is_some_and(|ids| ids.iter().any(|rid| *rid != id.as_str()));
+        if !collides {
+            continue;
+        }
+        let new_name = unique_scoped_name(&name, node_name, &taken);
+        taken.insert(new_name.clone());
+        on_rename(&id, &new_name, extra)?;
+        renames.push(EntryRename { id, from: name, to: new_name });
+    }
+    Ok(renames)
+}
+
 fn resolve_join_collisions(
     tx: &mut DbTx<'_>,
     local: &mut LocalNode,
@@ -700,48 +734,22 @@ fn resolve_join_collisions(
             "UPDATE local_node SET name=?1, meta_seq=?2 WHERE id=1",
             params![new_name, next_meta_seq],
         )?;
-        renamed.node = Some(NameRename {
-            from: local.name.clone(),
-            to: new_name.clone(),
-        });
+        renamed.node = Some(NameRename { from: local.name.clone(), to: new_name.clone() });
         local.name = new_name;
         local.meta_seq = next_meta_seq;
     }
 
     // 2. Disambiguate active LLM providers whose name collides with a different remote provider ID.
-    let local_providers: Vec<(String, String)> = {
-        let mut stmt = tx.conn.prepare_cached(
-            "SELECT id, name FROM llm_providers WHERE archived_at IS NULL ORDER BY id",
-        )?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        out
-    };
-    if !local_providers.is_empty() && !occupied.providers.is_empty() {
-        let mut remote_by_name: HashMap<&str, HashSet<&str>> = HashMap::new();
-        let mut taken: HashSet<String> = HashSet::new();
-        for entry in &occupied.providers {
-            remote_by_name
-                .entry(entry.name.as_str())
-                .or_default()
-                .insert(entry.id.as_str());
-            taken.insert(entry.name.clone());
-        }
-        for (_, name) in &local_providers {
-            taken.insert(name.clone());
-        }
-        for (id, name) in local_providers {
-            let collides = remote_by_name
-                .get(name.as_str())
-                .is_some_and(|ids| ids.iter().any(|rid| *rid != id.as_str()));
-            if !collides {
-                continue;
-            }
-            let new_name = unique_scoped_name(&name, &local.name, &taken);
-            taken.insert(new_name.clone());
+    let local_providers: Vec<(String, String, ())> = tx
+        .conn
+        .prepare_cached("SELECT id, name FROM llm_providers WHERE archived_at IS NULL ORDER BY id")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, ())))?
+        .collect::<rusqlite::Result<_>>()?;
+    renamed.providers = resolve_entity_collisions(
+        local_providers,
+        &occupied.providers,
+        &local.name,
+        |id, new_name, ()| {
             let ts = tx.tick_hlc()?;
             let rev = crate::cluster::ledger::next_catalog_rev(tx.conn)?;
             tx.conn.execute(
@@ -749,51 +757,21 @@ fn resolve_join_collisions(
                 params![id, new_name, ts, rev],
             )?;
             tx.stage_catalog();
-            renamed.providers.push(EntryRename {
-                id,
-                from: name,
-                to: new_name,
-            });
-        }
-    }
+            Ok(())
+        },
+    )?;
 
     // 3. Disambiguate non-deleted MCP servers (both shared and local-only) against incoming shared MCPs.
-    let local_mcps: Vec<(String, String, bool)> = {
-        let mut stmt = tx
-            .conn
-            .prepare_cached("SELECT id, name, shared FROM mcp_servers WHERE deleted = 0 ORDER BY id")?;
-        let rows = stmt.query_map([], |r| {
-            let shared: i64 = r.get(2)?;
-            Ok((r.get(0)?, r.get(1)?, shared != 0))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        out
-    };
-    if !local_mcps.is_empty() && !occupied.mcp_servers.is_empty() {
-        let mut remote_by_name: HashMap<&str, HashSet<&str>> = HashMap::new();
-        let mut taken: HashSet<String> = HashSet::new();
-        for entry in &occupied.mcp_servers {
-            remote_by_name
-                .entry(entry.name.as_str())
-                .or_default()
-                .insert(entry.id.as_str());
-            taken.insert(entry.name.clone());
-        }
-        for (_, name, _) in &local_mcps {
-            taken.insert(name.clone());
-        }
-        for (id, name, shared) in local_mcps {
-            let collides = remote_by_name
-                .get(name.as_str())
-                .is_some_and(|ids| ids.iter().any(|rid| *rid != id.as_str()));
-            if !collides {
-                continue;
-            }
-            let new_name = unique_scoped_name(&name, &local.name, &taken);
-            taken.insert(new_name.clone());
+    let local_mcps: Vec<(String, String, bool)> = tx
+        .conn
+        .prepare_cached("SELECT id, name, shared FROM mcp_servers WHERE deleted = 0 ORDER BY id")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)))?
+        .collect::<rusqlite::Result<_>>()?;
+    renamed.mcp_servers = resolve_entity_collisions(
+        local_mcps,
+        &occupied.mcp_servers,
+        &local.name,
+        |id, new_name, shared| {
             let ts = tx.tick_hlc()?;
             if shared {
                 let rev = crate::cluster::ledger::next_catalog_rev(tx.conn)?;
@@ -808,26 +786,26 @@ fn resolve_join_collisions(
                     params![id, new_name, ts],
                 )?;
             }
-            renamed.mcp_servers.push(EntryRename {
-                id,
-                from: name,
-                to: new_name,
-            });
-        }
-    }
+            Ok(())
+        },
+    )?;
 
     Ok(renamed)
 }
 
 fn clear_cluster_state_tables(conn: &Connection) -> Result<()> {
-    conn.execute("DELETE FROM local_admin_vault", [])?;
-    conn.execute("DELETE FROM gov_events", [])?;
-    conn.execute("DELETE FROM gov_admins", [])?;
-    conn.execute("DELETE FROM gov_nodes", [])?;
-    conn.execute("DELETE FROM gov_consumed_tickets", [])?;
-    conn.execute("DELETE FROM cluster_peers", [])?;
-    conn.execute("DELETE FROM peer_catalog_cursors", [])?;
-    conn.execute("DELETE FROM peer_gov_cursors", [])?;
+    for table in [
+        "local_admin_vault",
+        "gov_events",
+        "gov_admins",
+        "gov_nodes",
+        "gov_consumed_tickets",
+        "cluster_peers",
+        "peer_catalog_cursors",
+        "peer_gov_cursors",
+    ] {
+        conn.execute(&format!("DELETE FROM {table}"), [])?;
+    }
     crate::mcp::oauth::clear_all_pending_refreshes(conn)?;
     Ok(())
 }

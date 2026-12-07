@@ -744,6 +744,36 @@ fn wire_error(status: u16, message: String) -> Error {
     Error(code, message)
 }
 
+fn decode_remote_session(resp: ExecResp, op: &str) -> Result<Session> {
+    match resp {
+        ExecResp::Session { session } => serde_json::from_value(session)
+            .map_err(|e| Error::internal(format!("invalid remote {op} reply: {e}"))),
+        _ => Err(Error::internal(format!("unexpected remote {op} response"))),
+    }
+}
+
+async fn broadcast_release_claim(
+    plane: &Arc<ExecPlane>,
+    sid: SessionId,
+    peers: Vec<String>,
+    holder_node_id: String,
+    claim_id: String,
+) {
+    let req = ExecReq::ReleaseClaim {
+        session_id: sid,
+        holder_node_id,
+        claim_id,
+    };
+    futures_util::future::join_all(peers.into_iter().map(|peer_id| {
+        let req_ref = &req;
+        let plane = plane.clone();
+        async move {
+            let _ = plane.exec_rpc(&peer_id, req_ref, EXEC_PROBE_TIMEOUT).await;
+        }
+    }))
+    .await;
+}
+
 async fn db_list_tasks(db: &Db, sid: SessionId, include_output: bool) -> Result<Value> {
     db.call(move |s| {
         session(&s.conn, sid)?;
@@ -1416,18 +1446,10 @@ impl ExecPlane {
                             format!("target node '{}' is offline", peer.name),
                         ));
                     }
-                    match self
-                        .exec_rpc(
-                            &peer.node_id,
-                            &ExecReq::StartRun { session_id: sid },
-                            EXEC_OP_TIMEOUT,
-                        )
-                        .await?
-                    {
-                        ExecResp::Session { session } => serde_json::from_value(session)
-                            .map_err(|e| Error::internal(format!("invalid remote session reply: {e}"))),
-                        _ => Err(Error::internal("unexpected remote StartRun response")),
-                    }
+                    let resp = self
+                        .exec_rpc(&peer.node_id, &ExecReq::StartRun { session_id: sid }, EXEC_OP_TIMEOUT)
+                        .await?;
+                    decode_remote_session(resp, "StartRun")
                 }
             }
         } else {
@@ -1577,20 +1599,7 @@ impl ExecPlane {
                         plane.broadcast_presence_to(&presence_peers).await;
                     }
                     if let Some((peers, holder_node_id, claim_id)) = remote_release {
-                        let req = ExecReq::ReleaseClaim {
-                            session_id: sid,
-                            holder_node_id,
-                            claim_id,
-                        };
-                        futures_util::future::join_all(peers.into_iter().map(|peer_id| {
-                            let req_ref = &req;
-                            let plane = plane.clone();
-                            async move {
-                                let _ =
-                                    plane.exec_rpc(&peer_id, req_ref, EXEC_PROBE_TIMEOUT).await;
-                            }
-                        }))
-                        .await;
+                        broadcast_release_claim(&plane, sid, peers, holder_node_id, claim_id).await;
                     }
                 });
             }
@@ -1954,25 +1963,26 @@ impl ExecPlane {
                     format!("session is running on node {peer_id}, which is not directly reachable from this node"),
                 ));
             }
-            match self
+            let resp = self
                 .exec_rpc(
                     &peer_id,
-                    &ExecReq::PauseRun {
-                        session_id: sid,
-                        hard,
-                    },
+                    &ExecReq::PauseRun { session_id: sid, hard },
                     EXEC_SHORT_TIMEOUT,
                 )
-                .await?
-            {
-                ExecResp::Session { session } => {
-                    return serde_json::from_value(session)
-                        .map_err(|e| Error::internal(format!("invalid remote pause reply: {e}")));
-                }
-                _ => return Err(Error::internal("unexpected remote PauseRun response")),
-            }
+                .await?;
+            return decode_remote_session(resp, "PauseRun");
         }
         app.pause_local(sid, hard).await
+    }
+
+    fn remote_writer_or_unreach(&self, peer_id: String) -> Result<WriterTarget> {
+        if self.net.is_peer_online(&peer_id) {
+            Ok(WriterTarget::Remote(peer_id))
+        } else {
+            Err(Error::conflict(format!(
+                "session is currently occupied on node {peer_id} (not directly reachable)"
+            )))
+        }
     }
 
     pub async fn resolve_session_writer(
@@ -1980,44 +1990,24 @@ impl ExecPlane {
         sid: SessionId,
         probe_remote: bool,
     ) -> Result<WriterTarget> {
-        if self.presence.known_peer_count() == 0 {
-            return Ok(WriterTarget::Local);
-        }
-        if self.presence.local_owner(sid).is_some() {
+        if self.presence.known_peer_count() == 0 || self.presence.local_owner(sid).is_some() {
             return Ok(WriterTarget::Local);
         }
         if let Some((peer_id, _)) = self.presence.remote_owner(sid) {
-            if self.net.is_peer_online(&peer_id) {
-                return Ok(WriterTarget::Remote(peer_id));
-            }
-            return Err(Error::conflict(format!(
-                "session is currently occupied on node {peer_id} (not directly reachable)"
-            )));
+            return self.remote_writer_or_unreach(peer_id);
         }
         let local_id = self.presence.local_node_id();
-        if let Some((holder, by_claim)) = self.presence.active_claim_holder_excluding(sid, &local_id)
-        {
+        if let Some((holder, by_claim)) = self.presence.active_claim_holder_excluding(sid, &local_id) {
             if by_claim {
-                return Err(Error::conflict(format!(
-                    "session run is starting on node {holder}"
-                )));
+                return Err(Error::conflict(format!("session run is starting on node {holder}")));
             }
-            if self.net.is_peer_online(&holder) {
-                return Ok(WriterTarget::Remote(holder));
-            }
-            return Err(Error::conflict(format!(
-                "session is currently occupied on node {holder} (not directly reachable)"
-            )));
+            return self.remote_writer_or_unreach(holder);
         }
-        if probe_remote && !self.net.online_peer_ids().is_empty() {
-            if let Some(peer_id) = self.probe_online_occupancy(sid).await? {
-                if self.net.is_peer_online(&peer_id) {
-                    return Ok(WriterTarget::Remote(peer_id));
-                }
-                return Err(Error::conflict(format!(
-                    "session is currently occupied on node {peer_id} (not directly reachable)"
-                )));
-            }
+        if probe_remote
+            && !self.net.online_peer_ids().is_empty()
+            && let Some(peer_id) = self.probe_online_occupancy(sid).await?
+        {
+            return self.remote_writer_or_unreach(peer_id);
         }
         self.sync.sync_session_on_demand(sid).await?;
         Ok(WriterTarget::Local)
@@ -2076,21 +2066,14 @@ impl ExecPlane {
         sid: SessionId,
         fields: Map<String, Value>,
     ) -> Result<Session> {
-        match self
+        let resp = self
             .exec_rpc(
                 peer_id,
-                &ExecReq::PatchSession {
-                    session_id: sid,
-                    fields,
-                },
+                &ExecReq::PatchSession { session_id: sid, fields },
                 EXEC_SHORT_TIMEOUT,
             )
-            .await?
-        {
-            ExecResp::Session { session } => serde_json::from_value(session)
-                .map_err(|e| Error::internal(format!("invalid remote PatchSession reply: {e}"))),
-            _ => Err(Error::internal("unexpected remote PatchSession response")),
-        }
+            .await?;
+        decode_remote_session(resp, "PatchSession")
     }
 
     pub async fn acquire_delete_gate(&self, sid: SessionId) -> Result<DeleteGateGuard> {
@@ -2372,31 +2355,13 @@ impl ClaimReleaseGuard {
     }
 
     async fn release_now(mut self) {
-        if !self.armed {
-            return;
+        let sid = self.sid;
+        let plane = self.plane.take();
+        if let Some((peers, holder, claim_id)) = self.release_local_and_take_remote()
+            && let Some(plane) = plane
+        {
+            broadcast_release_claim(&plane, sid, peers, holder, claim_id).await;
         }
-        self.armed = false;
-        self.presence.release_local_claim(self.sid, &self.claim_id);
-        let peers = std::mem::take(&mut self.peers);
-        if peers.is_empty() {
-            return;
-        }
-        let Some(plane) = self.plane.take() else {
-            return;
-        };
-        let req = ExecReq::ReleaseClaim {
-            session_id: self.sid,
-            holder_node_id: std::mem::take(&mut self.holder_node_id),
-            claim_id: std::mem::take(&mut self.claim_id),
-        };
-        futures_util::future::join_all(peers.into_iter().map(|peer_id| {
-            let req_ref = &req;
-            let plane = plane.clone();
-            async move {
-                let _ = plane.exec_rpc(&peer_id, req_ref, EXEC_PROBE_TIMEOUT).await;
-            }
-        }))
-        .await;
     }
 }
 
@@ -2414,23 +2379,10 @@ impl Drop for ClaimReleaseGuard {
         };
         let peers = std::mem::take(&mut self.peers);
         let sid = self.sid;
-        let holder_node_id = std::mem::take(&mut self.holder_node_id);
+        let holder = std::mem::take(&mut self.holder_node_id);
         let claim_id = std::mem::take(&mut self.claim_id);
-        let workers = plane.workers.clone();
-        workers.spawn(async move {
-            let req = ExecReq::ReleaseClaim {
-                session_id: sid,
-                holder_node_id,
-                claim_id,
-            };
-            futures_util::future::join_all(peers.into_iter().map(|peer_id| {
-                let req_ref = &req;
-                let plane = plane.clone();
-                async move {
-                    let _ = plane.exec_rpc(&peer_id, req_ref, EXEC_PROBE_TIMEOUT).await;
-                }
-            }))
-            .await;
+        plane.workers.clone().spawn(async move {
+            broadcast_release_claim(&plane, sid, peers, holder, claim_id).await;
         });
     }
 }
@@ -2516,50 +2468,24 @@ impl ExecServer {
         peer_cancel: CancellationToken,
     ) {
         let Ok(global_permit) = self.global_sem.try_acquire() else {
-            Self::send_reply(
-                &mut send,
-                &ExecResp::Error {
-                    status: 429,
-                    message: "remote exec global concurrency limit reached".into(),
-                },
-            )
-            .await;
+            Self::send_err(&mut send, 429, "remote exec global concurrency limit reached").await;
             return;
         };
         let peer_sem = self.peer_sem(&from_peer);
         let Ok(peer_permit) = peer_sem.try_acquire() else {
-            Self::send_reply(
-                &mut send,
-                &ExecResp::Error {
-                    status: 429,
-                    message: "remote exec peer concurrency limit reached".into(),
-                },
-            )
-            .await;
+            Self::send_err(&mut send, 429, "remote exec peer concurrency limit reached").await;
             return;
         };
 
         let req = match tokio::time::timeout(
             EXEC_REQ_READ_TIMEOUT,
-            read_exec_frame::<ExecReq>(
-                &mut recv,
-                EXEC_REQ_HEADER_MAX,
-                EXEC_REQ_BODY_MAX,
-                &self.byte_budget,
-            ),
+            read_exec_frame::<ExecReq>(&mut recv, EXEC_REQ_HEADER_MAX, EXEC_REQ_BODY_MAX, &self.byte_budget),
         )
         .await
         {
             Ok(Ok(req)) => req,
             Ok(Err(ReadExecErr::Protocol(message))) => {
-                Self::send_reply(
-                    &mut send,
-                    &ExecResp::Error {
-                        status: 400,
-                        message,
-                    },
-                )
-                .await;
+                Self::send_err(&mut send, 400, message).await;
                 return;
             }
             Ok(Err(ReadExecErr::Transport(_))) | Err(_) => return,
@@ -2813,69 +2739,34 @@ impl ExecServer {
                 let session_vector = read_vector(&s.conn, &session_scope(sid))?;
                 let local_occ = presence.local_owner(sid);
                 let local_active_tasks = codemode::count_session_tasks(s, sid);
-                if s.is_local_busy(sid) || local_occ.is_some() {
-                    let status = local_occ
-                        .map(|o| o.status)
-                        .or_else(|| session(&s.conn, sid).ok().map(|r| r.status));
-                    return Ok(ExecResp::Occupancy {
-                        occupied: true,
-                        runner_node_id: Some(s.local_node_id.clone()),
-                        status,
-                        active_tasks: local_active_tasks,
-                        occupied_by_claim: false,
-                        session_deleted: false,
-                        session_active_head_ts,
-                        session_vector,
-                    });
-                }
-                if let Some((owner_id, remote_occ)) = presence.remote_owner(sid)
-                    && owner_id != claim_owner
-                {
-                    return Ok(ExecResp::Occupancy {
-                        occupied: true,
-                        runner_node_id: Some(owner_id),
-                        status: Some(remote_occ.status),
-                        active_tasks: remote_occ.active_tasks,
-                        occupied_by_claim: false,
-                        session_deleted: false,
-                        session_active_head_ts,
-                        session_vector,
-                    });
-                }
-                if let Some(ref c) = claim {
-                    if let Err((holder, by_claim)) = presence.check_or_register_remote_claim(sid, c)
+                let (occupied, runner_node_id, status, active_tasks, occupied_by_claim) =
+                    if s.is_local_busy(sid) || local_occ.is_some() {
+                        let status = local_occ
+                            .map(|o| o.status)
+                            .or_else(|| session(&s.conn, sid).ok().map(|r| r.status));
+                        (true, Some(s.local_node_id.clone()), status, local_active_tasks, false)
+                    } else if let Some((owner_id, remote_occ)) = presence.remote_owner(sid)
+                        && owner_id != claim_owner
                     {
-                        return Ok(ExecResp::Occupancy {
-                            occupied: true,
-                            runner_node_id: Some(holder),
-                            status: None,
-                            active_tasks: 0,
-                            occupied_by_claim: by_claim,
-                            session_deleted: false,
-                            session_active_head_ts,
-                            session_vector,
-                        });
-                    }
-                } else if let Some((holder, by_claim)) =
-                    presence.active_claim_holder_excluding(sid, &claim_owner)
-                {
-                    return Ok(ExecResp::Occupancy {
-                        occupied: true,
-                        runner_node_id: Some(holder),
-                        status: None,
-                        active_tasks: 0,
-                        occupied_by_claim: by_claim,
-                        session_deleted: false,
-                        session_active_head_ts,
-                        session_vector,
-                    });
-                }
+                        (true, Some(owner_id), Some(remote_occ.status), remote_occ.active_tasks, false)
+                    } else if let Some(ref c) = claim {
+                        match presence.check_or_register_remote_claim(sid, c) {
+                            Err((holder, by_claim)) => (true, Some(holder), None, 0, by_claim),
+                            Ok(()) => (false, None, None, 0, false),
+                        }
+                    } else if let Some((holder, by_claim)) =
+                        presence.active_claim_holder_excluding(sid, &claim_owner)
+                    {
+                        (true, Some(holder), None, 0, by_claim)
+                    } else {
+                        (false, None, None, 0, false)
+                    };
                 Ok(ExecResp::Occupancy {
-                    occupied: false,
-                    runner_node_id: None,
-                    status: None,
-                    active_tasks: 0,
-                    occupied_by_claim: false,
+                    occupied,
+                    runner_node_id,
+                    status,
+                    active_tasks,
+                    occupied_by_claim,
                     session_deleted: false,
                     session_active_head_ts,
                     session_vector,
@@ -2883,24 +2774,20 @@ impl ExecServer {
             })
             .await;
 
-        match res {
-            Ok(resp) => resp,
-            Err(e) => Self::to_wire_err(e),
-        }
+        res.unwrap_or_else(Self::to_wire_err)
     }
 
-    async fn ensure_local_writer_allowed(&self, sid: SessionId) -> Result<()> {
+    async fn prepare_local_write(&self, sid: SessionId) -> Result<()> {
         if let Some((owner_id, _)) = self.app.exec.presence().remote_owner(sid) {
             return Err(Error::conflict(format!(
                 "session is currently occupied on node {owner_id}"
             )));
         }
-        Ok(())
+        self.app.cluster.sync_session_on_demand(sid).await
     }
 
     async fn handle_pause_local(&self, sid: SessionId, hard: bool) -> Result<Session> {
-        self.ensure_local_writer_allowed(sid).await?;
-        self.app.cluster.sync_session_on_demand(sid).await?;
+        self.prepare_local_write(sid).await?;
         self.app.pause_local(sid, hard).await
     }
 
@@ -2911,8 +2798,7 @@ impl ExecServer {
         key: Option<String>,
         attachments: Vec<AttachmentRef>,
     ) -> Result<(bool, ItemId)> {
-        self.ensure_local_writer_allowed(sid).await?;
-        self.app.cluster.sync_session_on_demand(sid).await?;
+        self.prepare_local_write(sid).await?;
         match self
             .app
             .db
@@ -2925,8 +2811,7 @@ impl ExecServer {
     }
 
     async fn handle_withdraw_local(&self, sid: SessionId, mid: ItemId) -> Result<()> {
-        self.ensure_local_writer_allowed(sid).await?;
-        self.app.cluster.sync_session_on_demand(sid).await?;
+        self.prepare_local_write(sid).await?;
         crate::api::withdraw_local(&self.app, sid, mid).await
     }
 
@@ -2935,8 +2820,7 @@ impl ExecServer {
         sid: SessionId,
         fields: Map<String, Value>,
     ) -> Result<Session> {
-        self.ensure_local_writer_allowed(sid).await?;
-        self.app.cluster.sync_session_on_demand(sid).await?;
+        self.prepare_local_write(sid).await?;
         crate::api::patch_session_local(&self.app, sid, fields).await
     }
 
@@ -2949,14 +2833,7 @@ impl ExecServer {
         let mut stream = match SessionEventStream::open(&self.app, sid, true).await {
             Ok(Some(s)) => s,
             Ok(None) => {
-                Self::send_reply(
-                    &mut send,
-                    &ExecResp::Error {
-                        status: 404,
-                        message: "not found".into(),
-                    },
-                )
-                .await;
+                Self::send_err(&mut send, 404, "not found").await;
                 return;
             }
             Err(e) => {

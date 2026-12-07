@@ -850,6 +850,40 @@ impl SyncEngine {
         }
     }
 
+    async fn load_peer_sync_scopes(
+        &self,
+        peer_id: &str,
+        expected_mgen: i64,
+    ) -> Result<(gov::DataScopes, gov::DataScopes)> {
+        let ceiling = self.net.local_cap_ceiling().clone();
+        let pid = peer_id.to_owned();
+        self.db
+            .call(move |s| {
+                assert_membership_gen(&s.conn, expected_mgen)?;
+                let self_scopes = gov::self_effective_acl(&s.conn, &ceiling)?.data;
+                let peer_scopes = gov::load_gov_node(&s.conn, &pid)?
+                    .filter(gov::GovNodeRecord::is_active)
+                    .map(|g| g.acl.data)
+                    .unwrap_or_default();
+                Ok((self_scopes, peer_scopes))
+            })
+            .await
+    }
+
+    async fn acquire_staging_budget(
+        &self,
+        units: u32,
+        label: &str,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        tokio::time::timeout(
+            RPC_TIMEOUT_DATA,
+            self.att_byte_budget.clone().acquire_many_owned(units),
+        )
+        .await
+        .map_err(|_| Error::conflict(format!("{label} staging budget saturated")))?
+        .map_err(|_| Error::internal(format!("{label} budget closed")))
+    }
+
     async fn dispatch_rpc(
         self: &Arc<Self>,
         from_peer: &str,
@@ -872,12 +906,16 @@ impl SyncEngine {
                 Ok((peer_gov, self_acl))
             })
             .await?;
+        let require_sessions_read = || {
+            if !peer_gov.acl.data.sessions_read || !self_acl.data.sessions_read {
+                Err(Error::forbidden("peer lacks sessions_read permission"))
+            } else {
+                Ok(())
+            }
+        };
 
         match req {
-            RpcReq::GovSync {
-                peer_db_epoch,
-                since_gov_rev,
-            } => {
+            RpcReq::GovSync { peer_db_epoch, since_gov_rev } => {
                 let delta = self
                     .db
                     .call(move |s| {
@@ -885,12 +923,8 @@ impl SyncEngine {
                         if local.membership_gen != conn_gen {
                             return Err(Error::conflict("membership changed"));
                         }
-                        let effective_rev = if peer_db_epoch == local.db_epoch {
-                            since_gov_rev.max(0)
-                        } else {
-                            0
-                        };
-                        gov::read_gov_delta(&s.conn, effective_rev)
+                        let rev = if peer_db_epoch == local.db_epoch { since_gov_rev.max(0) } else { 0 };
+                        gov::read_gov_delta(&s.conn, rev)
                     })
                     .await?;
                 Ok((RpcResp::GovDelta(delta), None))
@@ -901,60 +935,33 @@ impl SyncEngine {
                 direct_peers,
                 observed_addr,
             } => {
-                if peers.len() > MAX_PEX_PEERS {
-                    peers.truncate(MAX_PEX_PEERS);
-                }
+                peers.truncate(MAX_PEX_PEERS);
                 self.net.record_observed_addr(observed_addr.as_deref()).await;
                 let live_direct = self.net.peer_direct_remote_addr(from_peer);
-                let helper_found = if peer_gov.acl.allow_relay {
-                    self.net.update_peer_helpers(from_peer, direct_peers)
-                } else {
-                    false
-                };
+                let helper_found =
+                    peer_gov.acl.allow_relay && self.net.update_peer_helpers(from_peer, direct_peers);
                 let addr = self.net.endpoint_addr();
                 let my_direct_peers = if self_acl.allow_relay {
                     self.net.direct_peer_ids(Some(from_peer))
                 } else {
                     Vec::new()
                 };
-                let reply_observed = self
-                    .net
-                    .peer_global_remote_addr(from_peer)
-                    .map(|sa| sa.to_string());
+                let reply_observed = self.net.peer_global_remote_addr(from_peer).map(|sa| sa.to_string());
                 let (my_info, my_peers, discovered) = self
                     .db
                     .call(move |s| {
-                        let now = crate::utc::now_ms();
                         let (local, changed) = s.transaction(|tx| {
                             let local = load_local_node(tx.conn)?;
                             if local.membership_gen != conn_gen {
                                 return Err(Error::conflict("membership changed during PEX"));
                             }
-                            let mut changed = upsert_peer_if_gen_with_live(
-                                tx,
-                                &local.node_id,
-                                &self_info,
-                                now,
-                                true,
-                                live_direct,
-                                conn_gen,
+                            let changed = apply_pex_peers(
+                                tx, &local.node_id, &self_info, &peers, live_direct, conn_gen,
                             )?;
-                            for p in peers {
-                                changed |= upsert_peer_if_gen(
-                                    tx,
-                                    &local.node_id,
-                                    &p,
-                                    now,
-                                    false,
-                                    conn_gen,
-                                )?;
-                            }
                             Ok((local, changed))
                         })?;
-                        let my_info = self_peer_info(&local, &addr);
-                        let peers = list_peers(&s.conn)?;
-                        let my_peers = sample_peers_for_pex(peers, MAX_PEX_PEERS);
-                        Ok((my_info, my_peers, changed))
+                        let my_peers = sample_peers_for_pex(list_peers(&s.conn)?, MAX_PEX_PEERS);
+                        Ok((self_peer_info(&local, &addr), my_peers, changed))
                     })
                     .await?;
                 if discovered || helper_found {
@@ -970,35 +977,20 @@ impl SyncEngine {
                     None,
                 ))
             }
-            RpcReq::NotifyDirty {
-                gov,
-                catalog,
-                sessions,
-            } => {
+            RpcReq::NotifyDirty { gov, catalog, sessions } => {
                 let peer_can_push_catalog = peer_gov.acl.data.catalog_write
                     || peer_gov.acl.data.secrets_write
                     || peer_gov.acl.data.sessions_write;
                 let want_catalog = catalog && peer_can_push_catalog && self_acl.data.any_read();
-                let want_sessions = if peer_gov.acl.data.sessions_write && self_acl.data.sessions_read
-                {
+                let want_sessions = if peer_gov.acl.data.sessions_write && self_acl.data.sessions_read {
                     sessions.into_iter().take(256).collect()
                 } else {
                     Vec::new()
                 };
-                self.enqueue_inbound_dirty(
-                    conn_gen,
-                    from_peer.to_owned(),
-                    gov,
-                    want_catalog,
-                    want_sessions,
-                );
+                self.enqueue_inbound_dirty(conn_gen, from_peer.to_owned(), gov, want_catalog, want_sessions);
                 Ok((RpcResp::Ack, None))
             }
-            RpcReq::CatalogSync {
-                peer_db_epoch,
-                since_rev,
-                calls_vector,
-            } => {
+            RpcReq::CatalogSync { peer_db_epoch, since_rev, calls_vector } => {
                 let effective_scopes = gov::DataScopes {
                     catalog_read: peer_gov.acl.data.catalog_read && self_acl.data.catalog_read,
                     catalog_write: false,
@@ -1014,59 +1006,29 @@ impl SyncEngine {
                         if local.membership_gen != conn_gen {
                             return Err(Error::conflict("membership changed"));
                         }
-                        let effective_rev = if peer_db_epoch == local.db_epoch {
-                            since_rev.max(0)
-                        } else {
-                            0
-                        };
-                        read_catalog_delta(
-                            &s.conn,
-                            s.has_octet_length,
-                            effective_rev,
-                            &calls_vector,
-                            &effective_scopes,
-                        )
+                        let rev = if peer_db_epoch == local.db_epoch { since_rev.max(0) } else { 0 };
+                        read_catalog_delta(&s.conn, s.has_octet_length, rev, &calls_vector, &effective_scopes)
                     })
                     .await?;
                 Ok((RpcResp::CatalogDelta(delta), None))
             }
-            RpcReq::SessionSync {
-                session_id,
-                vector,
-                mut_vector,
-            } => {
-                if !peer_gov.acl.data.sessions_read || !self_acl.data.sessions_read {
-                    return Err(Error::forbidden("peer lacks sessions_read permission"));
-                }
+            RpcReq::SessionSync { session_id, vector, mut_vector } => {
+                require_sessions_read()?;
                 let mut delta = self
                     .db
                     .call(move |s| {
                         assert_membership_gen(&s.conn, conn_gen)?;
-                        read_session_delta(
-                            &s.conn,
-                            s.has_octet_length,
-                            session_id,
-                            &vector,
-                            &mut_vector,
-                        )
+                        read_session_delta(&s.conn, s.has_octet_length, session_id, &vector, &mut_vector)
                     })
                     .await?;
-                let len = delta.items.iter().map(|i| i.payload.len()).sum();
-                let mut body = Vec::with_capacity(len);
+                let mut body = Vec::with_capacity(delta.items.iter().map(|i| i.payload.len()).sum());
                 for item in &mut delta.items {
                     body.extend_from_slice(std::mem::take(&mut item.payload).as_bytes());
                 }
                 Ok((RpcResp::SessionDelta(delta), Some(body)))
             }
-            RpcReq::GetItemPayloadChunk {
-                session_id,
-                item_id,
-                offset,
-                len,
-            } => {
-                if !peer_gov.acl.data.sessions_read || !self_acl.data.sessions_read {
-                    return Err(Error::forbidden("peer lacks sessions_read permission"));
-                }
+            RpcReq::GetItemPayloadChunk { session_id, item_id, offset, len } => {
+                require_sessions_read()?;
                 let req_len = usize::try_from(len).unwrap_or(0);
                 if req_len == 0 || req_len > RPC_BODY_MAX || offset > MAX_ITEM_PAYLOAD_BYTES {
                     return Err(Error::bad("invalid item payload chunk request"));
@@ -1077,9 +1039,7 @@ impl SyncEngine {
                         assert_membership_gen(&s.conn, conn_gen)?;
                         let deleted: bool = s
                             .conn
-                            .prepare_cached(
-                                "SELECT coalesce((SELECT deleted FROM sessions WHERE id=?), 0)",
-                            )?
+                            .prepare_cached("SELECT coalesce((SELECT deleted FROM sessions WHERE id=?), 0)")?
                             .query_row([session_id], |r| r.get(0))?;
                         if deleted {
                             return Err(rusqlite::Error::QueryReturnedNoRows.into());
@@ -1090,63 +1050,41 @@ impl SyncEngine {
                             .conn
                             .prepare_cached("SELECT rowid FROM items WHERE id=?1 AND session_id=?2")?
                             .query_row(params![item_id, session_id], |r| r.get(0))?;
-                        let blob = s.conn.blob_open(
-                            rusqlite::MAIN_DB,
-                            "items",
-                            "payload",
-                            rowid,
-                            true,
-                        )?;
+                        let blob = s.conn.blob_open(rusqlite::MAIN_DB, "items", "payload", rowid, true)?;
                         let total = blob.len();
                         if start >= total {
                             return Err(Error::bad("item payload chunk out of range"));
                         }
-                        let n = req_len.min(total - start);
-                        let mut chunk = vec![0u8; n];
+                        let mut chunk = vec![0u8; req_len.min(total - start)];
                         blob.read_at_exact(&mut chunk, start)?;
                         Ok(chunk)
                     })
                     .await?;
                 Ok((RpcResp::ItemPayloadChunk, Some(chunk)))
             }
-            RpcReq::HasAttachments { hashes } => {
-                if !peer_gov.acl.data.sessions_read || !self_acl.data.sessions_read {
-                    return Err(Error::forbidden("peer lacks sessions_read permission"));
-                }
-                let mut limited = hashes;
-                limited.truncate(ATTACHMENT_HASH_BATCH);
+            RpcReq::HasAttachments { mut hashes } => {
+                require_sessions_read()?;
+                hashes.truncate(ATTACHMENT_HASH_BATCH);
                 let available = self
                     .db
                     .call(move |s| {
-                        if limited.is_empty() {
+                        if hashes.is_empty() {
                             return Ok(Vec::new());
                         }
-                        let values = std::iter::repeat_n("(?)", limited.len())
-                            .collect::<Vec<_>>()
-                            .join(",");
+                        let values = std::iter::repeat_n("(?)", hashes.len()).collect::<Vec<_>>().join(",");
                         let sql = format!(
                             "WITH requested(hash) AS (VALUES {values}) SELECT hash FROM requested
                              WHERE EXISTS(SELECT 1 FROM attachment_blobs WHERE content_hash=hash)"
                         );
                         let mut stmt = s.conn.prepare_cached(&sql)?;
-                        let rows =
-                            stmt.query_map(rusqlite::params_from_iter(limited), |r| r.get(0))?;
+                        let rows = stmt.query_map(rusqlite::params_from_iter(hashes), |r| r.get(0))?;
                         Ok(rows.collect::<rusqlite::Result<_>>()?)
                     })
                     .await?;
-                Ok((
-                    RpcResp::AttachmentsAvailable { hashes: available },
-                    None,
-                ))
+                Ok((RpcResp::AttachmentsAvailable { hashes: available }, None))
             }
-            RpcReq::GetAttachmentChunk {
-                content_hash,
-                offset,
-                len,
-            } => {
-                if !peer_gov.acl.data.sessions_read || !self_acl.data.sessions_read {
-                    return Err(Error::forbidden("peer lacks sessions_read permission"));
-                }
+            RpcReq::GetAttachmentChunk { content_hash, offset, len } => {
+                require_sessions_read()?;
                 let req_len = usize::try_from(len).unwrap_or(0);
                 if req_len == 0 || req_len > RPC_BODY_MAX {
                     return Err(Error::bad("invalid attachment chunk length"));
@@ -1156,24 +1094,14 @@ impl SyncEngine {
                     .call(move |s| {
                         let (rowid, byte_len): (i64, i64) = s
                             .conn
-                            .prepare_cached(
-                                "SELECT rowid, byte_len FROM attachment_blobs WHERE content_hash=?",
-                            )?
+                            .prepare_cached("SELECT rowid, byte_len FROM attachment_blobs WHERE content_hash=?")?
                             .query_row([content_hash.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))?;
                         let total = usize::try_from(byte_len).unwrap_or(0);
-                        let start = usize::try_from(offset)
-                            .map_err(|_| Error::bad("invalid chunk offset"))?;
-                        let end = start.saturating_add(req_len);
-                        if start >= total || end > total {
+                        let start = usize::try_from(offset).map_err(|_| Error::bad("invalid chunk offset"))?;
+                        if start >= total || start.saturating_add(req_len) > total {
                             return Err(Error::bad("attachment chunk out of range"));
                         }
-                        let blob = s.conn.blob_open(
-                            rusqlite::MAIN_DB,
-                            "attachment_blobs",
-                            "data",
-                            rowid,
-                            true,
-                        )?;
+                        let blob = s.conn.blob_open(rusqlite::MAIN_DB, "attachment_blobs", "data", rowid, true)?;
                         let mut buf = vec![0u8; req_len];
                         blob.read_at_exact(&mut buf, start)?;
                         Ok(buf)
@@ -1214,13 +1142,7 @@ impl SyncEngine {
                     return Err(Error::forbidden("peer lacks secrets permission for OAuth refresh"));
                 }
                 match crate::mcp::oauth::coord::handle_refresh_rpc(
-                    self,
-                    conn_gen,
-                    server_id,
-                    generation,
-                    caller_server,
-                    rejected_token_hash,
-                    hops_left,
+                    self, conn_gen, server_id, generation, caller_server, rejected_token_hash, hops_left,
                 )
                 .await
                 {
@@ -1311,39 +1233,20 @@ impl SyncEngine {
             observed_addr,
         } = resp
         {
-            if peers.len() > MAX_PEX_PEERS {
-                peers.truncate(MAX_PEX_PEERS);
-            }
+            peers.truncate(MAX_PEX_PEERS);
             self.net.record_observed_addr(observed_addr.as_deref()).await;
             let live_direct = self.net.peer_direct_remote_addr(peer_id);
-            let helper_found = if peer_allow_relay {
-                self.net.update_peer_helpers(peer_id, direct_peers)
-            } else {
-                false
-            };
+            let helper_found =
+                peer_allow_relay && self.net.update_peer_helpers(peer_id, direct_peers);
             let discovered = self
                 .db
                 .call(move |s| {
-                    let now = crate::utc::now_ms();
                     s.transaction(|tx| {
                         let local = load_local_node(tx.conn)?;
                         if local.membership_gen != mgen {
                             return Ok(false);
                         }
-                        let mut changed = upsert_peer_if_gen_with_live(
-                            tx,
-                            &local.node_id,
-                            &self_info,
-                            now,
-                            true,
-                            live_direct,
-                            mgen,
-                        )?;
-                        for p in peers {
-                            changed |=
-                                upsert_peer_if_gen(tx, &local.node_id, &p, now, false, mgen)?;
-                        }
-                        Ok(changed)
+                        apply_pex_peers(tx, &local.node_id, &self_info, &peers, live_direct, mgen)
                     })
                 })
                 .await?;
@@ -1696,21 +1599,8 @@ impl SyncEngine {
         expected_mgen: i64,
         queue_subscribers: bool,
     ) -> Result<(usize, bool, Vec<SessionId>)> {
-        let ceiling = self.net.local_cap_ceiling().clone();
-        let pid_check = peer_id.to_owned();
-        let (self_any_read, sender_scopes) = self
-            .db
-            .call(move |s| {
-                assert_membership_gen(&s.conn, expected_mgen)?;
-                let self_acl = gov::self_effective_acl(&s.conn, &ceiling)?;
-                let peer_scopes = gov::load_gov_node(&s.conn, &pid_check)?
-                    .filter(gov::GovNodeRecord::is_active)
-                    .map(|g| g.acl.data)
-                    .unwrap_or_default();
-                Ok((self_acl.data.any_read(), peer_scopes))
-            })
-            .await?;
-        if !self_any_read
+        let (self_scopes, sender_scopes) = self.load_peer_sync_scopes(peer_id, expected_mgen).await?;
+        if !self_scopes.any_read()
             || (!sender_scopes.catalog_write
                 && !sender_scopes.secrets_write
                 && !sender_scopes.sessions_write)
@@ -1768,7 +1658,6 @@ impl SyncEngine {
                 + delta.calls.len();
             let same_cursor = row_count == 0 && cur_epoch == stored_epoch && next_rev == since_rev;
             let pid_w = peer_id.to_owned();
-            let streams = self.streams.clone();
             let scopes_w = sender_scopes.clone();
             let (outcome, next_cursor) = self
                 .db
@@ -1798,7 +1687,7 @@ impl SyncEngine {
                         }
                         Ok(outcome)
                     })?;
-                    publish_catalog_merge(s, &streams, &outcome)?;
+                    publish_catalog_merge(s, &outcome)?;
                     Ok((outcome, has_more.then(|| catalog_cursor(&s.conn, &pid_w)).transpose()?))
                 })
                 .await?;
@@ -1848,21 +1737,8 @@ impl SyncEngine {
         peer_id: &str,
         expected_mgen: i64,
     ) -> Result<(bool, bool)> {
-        let ceiling = self.net.local_cap_ceiling().clone();
-        let pid_check = peer_id.to_owned();
-        let (self_sess_read, sender_scopes) = self
-            .db
-            .call(move |s| {
-                assert_membership_gen(&s.conn, expected_mgen)?;
-                let self_acl = gov::self_effective_acl(&s.conn, &ceiling)?;
-                let peer_scopes = gov::load_gov_node(&s.conn, &pid_check)?
-                    .filter(gov::GovNodeRecord::is_active)
-                    .map(|g| g.acl.data)
-                    .unwrap_or_default();
-                Ok((self_acl.data.sessions_read, peer_scopes))
-            })
-            .await?;
-        if !self_sess_read || !sender_scopes.sessions_write {
+        let (self_scopes, sender_scopes) = self.load_peer_sync_scopes(peer_id, expected_mgen).await?;
+        if !self_scopes.sessions_read || !sender_scopes.sessions_write {
             return Ok((false, true));
         }
 
@@ -1918,17 +1794,7 @@ impl SyncEngine {
             let total_oversized_units = Self::unpack_session_delta(&mut delta, &body)?;
             drop(body);
             let page_budget = if total_oversized_units > 0 {
-                Some(
-                    tokio::time::timeout(
-                        RPC_TIMEOUT_DATA,
-                        self.att_byte_budget
-                            .clone()
-                            .acquire_many_owned(total_oversized_units),
-                    )
-                    .await
-                    .map_err(|_| Error::conflict("item payload staging budget saturated"))?
-                    .map_err(|_| Error::internal("item payload budget closed"))?,
-                )
+                Some(self.acquire_staging_budget(total_oversized_units, "item payload").await?)
             } else {
                 None
             };
@@ -1943,7 +1809,6 @@ impl SyncEngine {
             let has_more = delta.has_more;
             let deleted = delta.deleted;
             let empty = delta.advanced_vector.is_empty() && delta.advanced_mut_vector.is_empty();
-            let streams = self.streams.clone();
             let scopes_w = sender_scopes.clone();
             let (outcome, next_cursor) = self
                 .db
@@ -1954,7 +1819,7 @@ impl SyncEngine {
                     if outcome.has_null_attachments {
                         s.presence.set_has_null_attachments(true);
                     }
-                    publish_session_merge(s, &streams, sid, &outcome)?;
+                    publish_session_merge(s, sid, &outcome)?;
                     Ok((
                         outcome,
                         (has_more && !deleted)
@@ -2509,15 +2374,7 @@ impl SyncEngine {
         let total_len = att.len as usize;
         let buffered = total_len.min(RPC_BODY_MAX * MAX_CHUNK_CONCURRENCY);
         let units = (total_len + buffered).div_ceil(RPC_BYTE_UNIT);
-        let budget = tokio::time::timeout(
-            RPC_TIMEOUT_DATA,
-            self.att_byte_budget
-                .clone()
-                .acquire_many_owned(units as u32),
-        )
-        .await
-        .map_err(|_| Error::conflict("attachment staging budget saturated"))?
-        .map_err(|_| Error::internal("attachment budget closed"))?;
+        let budget = self.acquire_staging_budget(units as u32, "attachment").await?;
         let chunks = ordered_chunks(total_len, |offset, len| {
             let mut sources = holders.clone();
             async move {
@@ -2770,11 +2627,43 @@ fn abort_active_session_worker(s: &mut Store, sid: SessionId) {
     s.bump_reset_gen(sid);
 }
 
-fn publish_catalog_merge(
-    s: &mut Store,
-    _streams: &Hub,
-    outcome: &ledger::CatalogMergeOutcome,
-) -> Result<()> {
+fn apply_pex_peers(
+    tx: &mut crate::store::DbTx<'_>,
+    local_node_id: &str,
+    self_info: &PeerInfo,
+    peers: &[PeerInfo],
+    live_direct: Option<std::net::SocketAddr>,
+    mgen: i64,
+) -> Result<bool> {
+    let now = crate::utc::now_ms();
+    let mut changed =
+        upsert_peer_if_gen_with_live(tx, local_node_id, self_info, now, true, live_direct, mgen)?;
+    for p in peers {
+        changed |= upsert_peer_if_gen(tx, local_node_id, p, now, false, mgen)?;
+    }
+    Ok(changed)
+}
+
+fn cleanup_deleted_session(s: &mut Store, sid: SessionId) {
+    abort_active_session_worker(s, sid);
+    s.mcp.forget_session(sid);
+    s.streams.remove_session(sid);
+    s.wake_sequences.remove(&sid);
+    s.publish_global("session.deleted", json!({ "id": sid }));
+}
+
+fn publish_session_updated(s: &mut Store, sid: SessionId, also_created: bool) {
+    if let Ok(info) = session(&s.conn, sid) {
+        let data = json!(s.session_view(info));
+        s.streams.publish_session(sid, "session.updated", data.clone());
+        if also_created {
+            s.publish_global("session.created", data.clone());
+        }
+        s.publish_global("session.updated", data);
+    }
+}
+
+fn publish_catalog_merge(s: &mut Store, outcome: &ledger::CatalogMergeOutcome) -> Result<()> {
     // Every catalog touch invalidates older in-flight proofs, even for identical cover fields.
     for sid in &outcome.touched_sessions {
         s.note_session_sync_hint(*sid);
@@ -2793,57 +2682,35 @@ fn publish_catalog_merge(
     }
     for &sid in &outcome.deleted_sessions {
         s.pending_stream_sync.remove(&sid);
-        abort_active_session_worker(s, sid);
-        s.mcp.forget_session(sid);
-        s.streams.remove_session(sid);
-        s.wake_sequences.remove(&sid);
-        s.publish_global("session.deleted", json!({ "id": sid }));
+        cleanup_deleted_session(s, sid);
     }
     for &sid in &outcome.changed_sessions {
         s.wake_waiters(sid);
         if outcome.switched_sessions.contains(&sid) {
             abort_active_session_worker(s, sid);
             let view = s.bump_view_rev(sid);
-            s.streams
-                .publish_session(sid, "session.reset", json!({ "view": view }));
+            s.streams.publish_session(sid, "session.reset", json!({ "view": view }));
         } else if outcome.resync_sessions.contains(&sid) {
             let view = s.bump_view_rev(sid);
-            s.streams
-                .publish_session(sid, "resync", json!({ "view": view }));
+            s.streams.publish_session(sid, "resync", json!({ "view": view }));
         }
-        if let Ok(info) = session(&s.conn, sid) {
-            let view = s.session_view(info);
-            let data = json!(view);
-            s.streams.publish_session(sid, "session.updated", data.clone());
-            s.publish_global("session.created", data.clone());
-            s.publish_global("session.updated", data);
-        }
+        publish_session_updated(s, sid, true);
     }
     Ok(())
 }
 
-fn publish_session_merge(
-    s: &mut Store,
-    _streams: &Hub,
-    sid: SessionId,
-    outcome: &ledger::SessionMergeOutcome,
-) -> Result<()> {
+fn publish_session_merge(s: &mut Store, sid: SessionId, outcome: &ledger::SessionMergeOutcome) -> Result<()> {
     if !outcome.changed {
         return Ok(());
     }
     if outcome.deleted {
-        abort_active_session_worker(s, sid);
-        s.mcp.forget_session(sid);
-        s.streams.remove_session(sid);
-        s.wake_sequences.remove(&sid);
-        s.publish_global("session.deleted", json!({ "id": sid }));
+        cleanup_deleted_session(s, sid);
         return Ok(());
     }
     s.wake_waiters(sid);
     if outcome.reset_view {
         let view = s.bump_view_rev(sid);
-        s.streams
-            .publish_session(sid, "session.reset", json!({ "view": view }));
+        s.streams.publish_session(sid, "session.reset", json!({ "view": view }));
     } else {
         if outcome.out_of_order_view {
             let _ = s.bump_view_rev(sid);
@@ -2852,11 +2719,6 @@ fn publish_session_merge(
             let _ = s.item_saved(sid, id);
         }
     }
-    if let Ok(info) = session(&s.conn, sid) {
-        let view = s.session_view(info);
-        let data = json!(view);
-        s.streams.publish_session(sid, "session.updated", data.clone());
-        s.publish_global("session.updated", data);
-    }
+    publish_session_updated(s, sid, false);
     Ok(())
 }

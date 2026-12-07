@@ -196,13 +196,35 @@ impl CapStreamGuard {
         }
     }
 
-    fn mark_finished(&mut self) {
+    fn finish_send(&mut self) {
         self.finished = true;
+        if let Some(s) = self.send.as_mut() {
+            let _ = s.finish();
+        }
     }
 
     fn take_halves(&mut self) -> (Option<SendStream>, RecvStream) {
         self.finished = true;
         (self.send.take(), self.recv.take().expect("recv present"))
+    }
+}
+
+fn finish_opt_send(send: Option<SendStream>) {
+    if let Some(mut s) = send {
+        let _ = s.finish();
+    }
+}
+
+fn reset_opt_send(send: Option<SendStream>) {
+    if let Some(mut s) = send {
+        let _ = s.reset(1u32.into());
+    }
+}
+
+fn reply_from_wire(value: Value, has_data: bool, body: PermittedBytes) -> Reply {
+    Reply {
+        value,
+        data: has_data.then(|| body.into_vec().into()),
     }
 }
 
@@ -231,17 +253,11 @@ async fn next_stream_frame(
         .await
     {
         Ok((CapServerMsg::End, _)) => {
-            guard.mark_finished();
-            if let Some(send) = guard.send.as_mut() {
-                let _ = send.finish();
-            }
+            guard.finish_send();
             Ok(None)
         }
         Ok((CapServerMsg::Err(e), _)) => {
-            guard.mark_finished();
-            if let Some(send) = guard.send.as_mut() {
-                let _ = send.finish();
-            }
+            guard.finish_send();
             Err(e.into())
         }
         Ok(frame) => Ok(Some(frame)),
@@ -327,7 +343,7 @@ impl RemoteByteWriter {
         )
         .await
         {
-            self.guard.mark_finished();
+            self.guard.finished = true;
             return e.into();
         }
         HostError::coded("ENODEUNREACH", write_err)
@@ -383,11 +399,11 @@ impl ByteWriter for RemoteByteWriter {
             .await
             {
                 Ok((CapServerMsg::End, _)) => {
-                    self.guard.mark_finished();
+                    self.guard.finished = true;
                     Ok(())
                 }
                 Ok((CapServerMsg::Err(e), _)) => {
-                    self.guard.mark_finished();
+                    self.guard.finished = true;
                     Err(e.into())
                 }
                 Ok(_) => Err("unexpected remote stream finish response".into()),
@@ -696,22 +712,17 @@ impl CapServer {
         ) {
             self.handle_mcp_call(&method, args, sid, origin, &mut send, &call_cancel)
                 .await
-        } else if method == "http.request" {
+        } else if matches!(method.as_str(), "http.request" | "mygo.request") {
             tokio::select! {
                 biased;
                 _ = call_cancel.cancelled() => Err("cancelled".into()),
                 res = async {
-                    let prep = cm_io::execute_http_prepared(self.app.codemode.client(), &args, None, data_vec, false).await?;
-                    cm_io::collect_http_body("http.request", prep).await
-                } => res,
-            }
-        } else if method == "mygo.request" {
-            tokio::select! {
-                biased;
-                _ = call_cancel.cancelled() => Err("cancelled".into()),
-                res = async {
-                    let prep = cm_io::execute_mygo_prepared(&self.app, &args, None, data_vec, false).await?;
-                    cm_io::collect_http_body("mygo.request", prep).await
+                    let prep = if method == "http.request" {
+                        cm_io::execute_http_prepared(self.app.codemode.client(), &args, None, data_vec, false).await?
+                    } else {
+                        cm_io::execute_mygo_prepared(&self.app, &args, None, data_vec, false).await?
+                    };
+                    cm_io::collect_http_body(&method, prep).await
                 } => res,
             }
         } else if matches!(method.as_str(), "ext.list" | "ext.describe" | "ext.call") {
@@ -1456,20 +1467,11 @@ async fn execute_remote_simple_call(
             &budget,
         ) => match frame {
             Ok((CapServerMsg::Reply { value, has_data }, body)) => {
-                guard.mark_finished();
-                if let Some(s) = guard.send.as_mut() {
-                    let _ = s.finish();
-                }
-                Ok(Reply {
-                    value,
-                    data: has_data.then(|| body.into_vec().into()),
-                })
+                guard.finish_send();
+                Ok(reply_from_wire(value, has_data, body))
             }
             Ok((CapServerMsg::Err(e), _)) => {
-                guard.mark_finished();
-                if let Some(s) = guard.send.as_mut() {
-                    let _ = s.finish();
-                }
+                guard.finish_send();
                 Err(e.into())
             }
             Ok(_) => Err(format!("unexpected remote reply for {op}").into()),
@@ -1524,20 +1526,11 @@ async fn execute_remote_mcp(
                 mcp_guard.set_phase(phase);
             }
             Ok((CapServerMsg::Reply { value, has_data }, body)) => {
-                guard.mark_finished();
-                if let Some(s) = guard.send.as_mut() {
-                    let _ = s.finish();
-                }
-                return Ok(Reply {
-                    value,
-                    data: has_data.then(|| body.into_vec().into()),
-                });
+                guard.finish_send();
+                return Ok(reply_from_wire(value, has_data, body));
             }
             Ok((CapServerMsg::Err(e), _)) => {
-                guard.mark_finished();
-                if let Some(s) = guard.send.as_mut() {
-                    let _ = s.finish();
-                }
+                guard.finish_send();
                 return Err(e.into());
             }
             Ok(_) => return Err(format!("unexpected remote reply for {op}").into()),
@@ -1678,9 +1671,7 @@ async fn execute_remote_proc(
                         },
                         body,
                     )) => {
-                        if let Some(mut s) = send.take() {
-                            let _ = s.finish();
-                        }
+                        finish_opt_send(send.take());
                         if host.cancel.is_cancelled() {
                             return Err("cancelled".into());
                         }
@@ -1695,50 +1686,32 @@ async fn execute_remote_proc(
                         let stderr =
                             String::from_utf8_lossy(&bytes[stdout_len..expected_total]).into_owned();
                         return Ok(Reply::value(cm_io::command_output(
-                            exit_code,
-                            signal,
-                            timed_out,
-                            stdout,
-                            stderr,
-                            truncated,
+                            exit_code, signal, timed_out, stdout, stderr, truncated,
                         )));
                     }
                     Ok((CapServerMsg::Reply { value, has_data }, body)) => {
-                        if let Some(mut s) = send.take() {
-                            let _ = s.finish();
-                        }
+                        finish_opt_send(send.take());
                         if host.cancel.is_cancelled() {
                             return Err("cancelled".into());
                         }
-                        return Ok(Reply {
-                            value,
-                            data: has_data.then(|| body.into_vec().into()),
-                        });
+                        return Ok(reply_from_wire(value, has_data, body));
                     }
                     Ok((CapServerMsg::Err(e), _)) => {
-                        if let Some(mut s) = send.take() {
-                            let _ = s.finish();
-                        }
+                        finish_opt_send(send.take());
                         return Err(e.into());
                     }
                     Ok(_) => {
-                        if let Some(mut s) = send.take() {
-                            let _ = s.reset(1u32.into());
-                        }
+                        reset_opt_send(send.take());
                         let _ = recv.stop(1u32.into());
                         return Err("unexpected remote proc.exec response".into());
                     }
                     Err(ReadFrameErr::Protocol(e)) => {
-                        if let Some(mut s) = send.take() {
-                            let _ = s.reset(1u32.into());
-                        }
+                        reset_opt_send(send.take());
                         let _ = recv.stop(1u32.into());
                         return Err(e.into());
                     }
                     Err(ReadFrameErr::Transport(e)) => {
-                        if let Some(mut s) = send.take() {
-                            let _ = s.reset(1u32.into());
-                        }
+                        reset_opt_send(send.take());
                         return Err(if cancel_armed {
                             HostError::coded(
                                 "ENODEUNREACH",
@@ -1984,38 +1957,25 @@ fn decode_remote_http_reply(
             })))
         }
         Ok((CapServerMsg::Reply { value, has_data }, body)) => {
-            if let Some(mut s) = maybe_send {
-                let _ = s.finish();
-            }
-            Ok(Reply {
-                value,
-                data: has_data.then(|| body.into_vec().into()),
-            })
+            finish_opt_send(maybe_send);
+            Ok(reply_from_wire(value, has_data, body))
         }
         Ok((CapServerMsg::Err(e), _)) => {
-            if let Some(mut s) = maybe_send {
-                let _ = s.finish();
-            }
+            finish_opt_send(maybe_send);
             Err(e.into())
         }
         Ok(_) => {
-            if let Some(mut s) = maybe_send {
-                let _ = s.reset(1u32.into());
-            }
+            reset_opt_send(maybe_send);
             let _ = recv.stop(1u32.into());
             Err(format!("unexpected remote reply for {op}").into())
         }
         Err(ReadFrameErr::Protocol(e)) => {
-            if let Some(mut s) = maybe_send {
-                let _ = s.reset(1u32.into());
-            }
+            reset_opt_send(maybe_send);
             let _ = recv.stop(1u32.into());
             Err(e.into())
         }
         Err(ReadFrameErr::Transport(e)) => {
-            if let Some(mut s) = maybe_send {
-                let _ = s.reset(1u32.into());
-            }
+            reset_opt_send(maybe_send);
             Err(HostError::coded(
                 "ENODEUNREACH",
                 format!("node {peer_name} disconnected during {op}: {e}"),
@@ -2146,10 +2106,7 @@ pub(crate) async fn proxy_remote_http(
         match frame {
             Ok((CapServerMsg::HttpHead { status, headers }, _)) => (status, headers, guard, None),
             Ok((CapServerMsg::Err(e), _)) => {
-                guard.mark_finished();
-                if let Some(s) = guard.send.as_mut() {
-                    let _ = s.finish();
-                }
+                guard.finish_send();
                 return Err(e.into());
             }
             Ok(_) => return Err("unexpected remote proxy reply".into()),
