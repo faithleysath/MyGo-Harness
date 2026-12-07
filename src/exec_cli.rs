@@ -30,12 +30,7 @@ pub struct Options {
     node: Option<String>,
     timeout: Option<Duration>,
     json: bool,
-    url: Option<String>,
-    token: Option<String>,
-    #[cfg(unix)]
-    socket: Option<PathBuf>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    system: bool,
+    connect: ConnectArgs,
     prompt_parts: Vec<String>,
 }
 
@@ -73,12 +68,7 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
         node: None,
         timeout: None,
         json: false,
-        url: None,
-        token: None,
-        #[cfg(unix)]
-        socket: None,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        system: false,
+        connect: ConnectArgs::default(),
         prompt_parts: Vec::new(),
     };
     let mut positional_only = false;
@@ -101,10 +91,7 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
             options.prompt_parts.push(s.to_owned());
             continue;
         }
-        let (flag, inline) = match s.split_once('=') {
-            Some((k, v)) => (k, Some(v.to_owned())),
-            None => (s, None),
-        };
+        let (flag, inline) = split_flag_eq(s);
         let mut take_val = |flag_name: &str, inline: Option<String>| -> Result<String, String> {
             match inline {
                 Some(v) => Ok(v),
@@ -117,6 +104,12 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                 }
             }
         };
+        if options
+            .connect
+            .try_parse_flag(flag, inline.clone(), &mut take_val)?
+        {
+            continue;
+        }
         match flag {
             "-h" | "--help" if inline.is_none() => {
                 help();
@@ -169,42 +162,29 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
             "--json" if inline.is_none() && !options.json => {
                 options.json = true;
             }
-            "--url" if options.url.is_none() => {
-                let v = take_val(flag, inline)?;
-                if v.trim().is_empty() {
-                    return Err("--url requires a base URL".into());
-                }
-                options.url = Some(v);
-            }
-            "--token" if options.token.is_none() => {
-                options.token = Some(take_val(flag, inline)?);
-            }
-            #[cfg(unix)]
-            "--unix-socket" | "--socket" if options.socket.is_none() => {
-                let v = take_val(flag, inline)?;
-                if v.is_empty() {
-                    return Err(format!("{flag} requires a socket path"));
-                }
-                options.socket = Some(PathBuf::from(v));
-            }
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            "--system" if inline.is_none() && !options.system => {
-                options.system = true;
-            }
             _ => return Err(format!("unexpected or duplicate option {flag:?} for exec")),
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if options.system && (options.socket.is_some() || options.url.is_some()) {
-        return Err("--system cannot be combined with --unix-socket or --url".into());
-    }
-    #[cfg(unix)]
-    if options.socket.is_some() && options.url.is_some() {
-        return Err("--unix-socket and --url cannot be used together".into());
-    }
-
+    options.connect.validate()?;
     Ok(Cli::Exec(options))
+}
+
+pub(crate) fn split_flag_eq(s: &str) -> (&str, Option<String>) {
+    match s.split_once('=') {
+        Some((k, v)) => (k, Some(v.to_owned())),
+        None => (s, None),
+    }
+}
+
+pub(crate) fn run_cli_async<R>(fut: impl std::future::Future<Output = R>) -> Result<R, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to start runtime: {e}"))?;
+    let res = runtime.block_on(fut);
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    Ok(res)
 }
 
 pub(crate) struct Endpoint {
@@ -223,6 +203,55 @@ pub(crate) struct ConnectArgs {
 }
 
 impl ConnectArgs {
+    pub(crate) fn try_parse_flag(
+        &mut self,
+        flag: &str,
+        inline: Option<String>,
+        take_val: &mut impl FnMut(&str, Option<String>) -> Result<String, String>,
+    ) -> Result<bool, String> {
+        match flag {
+            "--url" => {
+                if self.url.is_some() {
+                    return Err("duplicate option '--url'".into());
+                }
+                let v = take_val(flag, inline)?;
+                if v.trim().is_empty() {
+                    return Err("--url requires a base URL".into());
+                }
+                self.url = Some(v);
+                Ok(true)
+            }
+            "--token" => {
+                if self.token.is_some() {
+                    return Err("duplicate option '--token'".into());
+                }
+                self.token = Some(take_val(flag, inline)?);
+                Ok(true)
+            }
+            #[cfg(unix)]
+            "--unix-socket" | "--socket" => {
+                if self.socket.is_some() {
+                    return Err(format!("duplicate option '{flag}'"));
+                }
+                let v = take_val(flag, inline)?;
+                if v.is_empty() {
+                    return Err(format!("{flag} requires a socket path"));
+                }
+                self.socket = Some(PathBuf::from(v));
+                Ok(true)
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            "--system" if inline.is_none() => {
+                if self.system {
+                    return Err("duplicate option '--system'".into());
+                }
+                self.system = true;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<(), String> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if self.system && (self.socket.is_some() || self.url.is_some()) {
@@ -319,7 +348,7 @@ impl ConnectArgs {
     }
 }
 
-fn normalize_local_addr(mut addr: SocketAddr) -> SocketAddr {
+pub(crate) fn normalize_local_addr(mut addr: SocketAddr) -> SocketAddr {
     if addr.ip().is_unspecified() {
         addr = SocketAddr::new(
             match addr.ip() {
@@ -366,18 +395,6 @@ impl Options {
         ))
     }
 
-    fn resolve_endpoint(&self) -> io::Result<Endpoint> {
-        let args = ConnectArgs {
-            url: self.url.clone(),
-            token: self.token.clone(),
-            #[cfg(unix)]
-            socket: self.socket.clone(),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            system: self.system,
-        };
-        args.resolve_endpoint()
-    }
-
     pub fn run(self) -> ExitCode {
         let prompt = match self.resolve_prompt() {
             Ok(p) => p,
@@ -386,26 +403,20 @@ impl Options {
                 return ExitCode::from(2);
             }
         };
-        let endpoint = match self.resolve_endpoint() {
+        let endpoint = match self.connect.resolve_endpoint() {
             Ok(ep) => ep,
             Err(e) => {
                 eprintln!("{} {e}", Style::stderr().error("error:"));
                 return ExitCode::FAILURE;
             }
         };
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt,
+        match run_cli_async(exec_async(self, endpoint, prompt)) {
+            Ok(code) => code,
             Err(e) => {
-                eprintln!("{} failed to start runtime: {e}", Style::stderr().error("error:"));
-                return ExitCode::FAILURE;
+                eprintln!("{} {e}", Style::stderr().error("error:"));
+                ExitCode::FAILURE
             }
-        };
-        let code = runtime.block_on(exec_async(self, endpoint, prompt));
-        runtime.shutdown_timeout(Duration::from_secs(1));
-        code
+        }
     }
 }
 
@@ -429,19 +440,23 @@ struct ApiErrorBody {
     error: String,
 }
 
-struct ApiClient {
+pub(crate) struct ApiClient {
     http: reqwest::Client,
     base_url: String,
     token: Option<String>,
 }
 
 impl ApiClient {
-    fn new(endpoint: Endpoint) -> io::Result<Self> {
-        let http = reqwest::Client::builder()
+    pub(crate) fn new(endpoint: Endpoint, timeout: Option<Duration>) -> Result<Self, String> {
+        let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(t) = timeout {
+            builder = builder.timeout(t);
+        }
+        let http = builder
             .build()
-            .map_err(io::Error::other)?;
+            .map_err(|e| format!("init HTTP client: {e}"))?;
         Ok(Self {
             http,
             base_url: endpoint.base_url,
@@ -473,7 +488,10 @@ impl ApiClient {
         }
     }
 
-    async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, String> {
+    pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<T, String> {
         let res = self
             .request(reqwest::Method::GET, path)
             .send()
@@ -489,29 +507,55 @@ impl ApiClient {
         serde_json::from_slice::<T>(&bytes).map_err(|e| format!("decode GET {path}: {e}"))
     }
 
-    async fn send_json<T: serde::de::DeserializeOwned>(
+    pub(crate) async fn send_json<T: serde::de::DeserializeOwned>(
         &self,
         method: reqwest::Method,
         path: &str,
         body: &Value,
     ) -> Result<T, String> {
-        let encoded =
-            serde_json::to_vec(body).map_err(|e| format!("encode {method} {path}: {e}"))?;
-        let res = self
-            .request(method.clone(), path)
-            .header("Content-Type", "application/json")
-            .body(encoded)
+        let bytes = self.send_raw(method.clone(), path, Some(body)).await?;
+        serde_json::from_slice::<T>(&bytes).map_err(|e| format!("decode {method} {path}: {e}"))
+    }
+
+    pub(crate) async fn send_opt_value(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Option<Value>, String> {
+        let bytes = self.send_raw(method.clone(), path, body).await?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        serde_json::from_slice::<Value>(&bytes)
+            .map(Some)
+            .map_err(|e| format!("decode {method} {path}: {e}"))
+    }
+
+    async fn send_raw(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<axum::body::Bytes, String> {
+        let mut req = self.request(method.clone(), path);
+        if let Some(b) = body {
+            let encoded =
+                serde_json::to_vec(b).map_err(|e| format!("encode {method} {path}: {e}"))?;
+            req = req
+                .header("Content-Type", "application/json")
+                .body(encoded);
+        }
+        let res = req
             .send()
             .await
             .map_err(|e| format!("{method} {path} failed: {e}"))?;
         if !res.status().is_success() {
             return Err(Self::read_api_error(res).await);
         }
-        let bytes = res
-            .bytes()
+        res.bytes()
             .await
-            .map_err(|e| format!("read {method} {path}: {e}"))?;
-        serde_json::from_slice::<T>(&bytes).map_err(|e| format!("decode {method} {path}: {e}"))
+            .map_err(|e| format!("read {method} {path}: {e}"))
     }
 
     async fn soft_pause(&self, sid: &str) {
@@ -729,7 +773,7 @@ impl HumanPrinter {
 }
 
 async fn exec_async(options: Options, endpoint: Endpoint, prompt: Option<String>) -> ExitCode {
-    let client = match ApiClient::new(endpoint) {
+    let client = match ApiClient::new(endpoint, None) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{} {e}", Style::stderr().error("error:"));

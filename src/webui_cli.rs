@@ -2,7 +2,7 @@ use crate::{Cli, install::Scope, service, style::Style};
 use std::{
     ffi::OsString,
     io::{self, IsTerminal},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::SocketAddr,
     process::ExitCode,
 };
 #[cfg(unix)]
@@ -139,22 +139,14 @@ pub(crate) struct WebLink {
 }
 
 impl WebLink {
-    pub(crate) fn new(mut address: SocketAddr, token: &str) -> io::Result<Self> {
+    pub(crate) fn new(address: SocketAddr, token: &str) -> io::Result<Self> {
         if address.port() == 0 || token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid WebUI address or token",
             ));
         }
-        if address.ip().is_unspecified() {
-            address = SocketAddr::new(
-                match address.ip() {
-                    IpAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
-                    IpAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
-                },
-                address.port(),
-            );
-        }
+        let address = crate::exec_cli::normalize_local_addr(address);
         let encoded: String = form_urlencoded::byte_serialize(token.as_bytes()).collect();
         Ok(Self {
             address,

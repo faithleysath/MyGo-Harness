@@ -4392,6 +4392,31 @@ fn collect_attachment_refs_from_item(payload: &str, out: &mut HashSet<Attachment
     collect_attachment_ids_from_value(&val, out);
 }
 
+pub(crate) fn index_content_block_attachments_value(
+    conn: &Connection,
+    sid: SessionId,
+    node_id: ContextNodeId,
+    payload: &Value,
+    clear_first: bool,
+) -> Result<()> {
+    if clear_first {
+        conn.prepare_cached("DELETE FROM item_attachments WHERE session_id=?1 AND item_id=?2")?
+            .execute(params![sid, node_id.as_str()])?;
+    }
+    let mut att_refs = HashSet::new();
+    collect_attachment_ids_from_value(payload, &mut att_refs);
+    if !att_refs.is_empty() {
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO item_attachments(session_id, item_id, attachment_id)
+             VALUES(?1, ?2, ?3) ON CONFLICT DO NOTHING",
+        )?;
+        for aid in att_refs {
+            stmt.execute(params![sid, node_id.as_str(), aid])?;
+        }
+    }
+    Ok(())
+}
+
 fn index_content_block_attachments(
     conn: &Connection,
     sid: SessionId,
@@ -4403,14 +4428,8 @@ fn index_content_block_attachments(
         conn.prepare_cached("DELETE FROM item_attachments WHERE session_id=?1 AND item_id=?2")?
             .execute(params![sid, node_id.as_str()])?;
     }
-    let mut att_refs = HashSet::new();
-    collect_attachment_refs_from_item(payload, &mut att_refs);
-    for aid in att_refs {
-        conn.prepare_cached(
-            "INSERT INTO item_attachments(session_id, item_id, attachment_id)
-             VALUES(?1, ?2, ?3) ON CONFLICT DO NOTHING",
-        )?
-        .execute(params![sid, node_id.as_str(), aid])?;
+    if let Ok(val) = serde_json::from_str::<Value>(payload) {
+        index_content_block_attachments_value(conn, sid, node_id, &val, false)?;
     }
     Ok(())
 }

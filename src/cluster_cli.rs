@@ -4,8 +4,6 @@ use std::{
     process::ExitCode,
     time::Duration,
 };
-#[cfg(unix)]
-use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -14,7 +12,7 @@ use zeroize::Zeroizing;
 use crate::{
     Cli,
     cluster::gov::{AclPreset, CapPrimitives, DataScopes, ExecScopes, NodeAcl, NodeSelector},
-    exec_cli::{ConnectArgs, Endpoint},
+    exec_cli::{ApiClient, ConnectArgs, Endpoint, run_cli_async, split_flag_eq},
     style::Style,
 };
 
@@ -465,13 +463,6 @@ fn parse_expiry_spec(raw: &str, flag: &str) -> Result<ExpirySpec, String> {
     Ok(ExpirySpec::Secs(parse_duration_secs(&s, flag)?))
 }
 
-fn split_flag_eq(s: &str) -> (&str, Option<String>) {
-    match s.split_once('=') {
-        Some((k, v)) => (k, Some(v.to_owned())),
-        None => (s, None),
-    }
-}
-
 fn take_val(
     iter: &mut std::vec::IntoIter<String>,
     flag: &str,
@@ -492,48 +483,50 @@ fn try_parse_common_flag(
     connect: &mut ConnectArgs,
     json_out: &mut bool,
 ) -> Result<bool, String> {
-    match flag {
-        "--json" if inline.is_none() => {
-            *json_out = true;
-            Ok(true)
-        }
-        "--url" => {
-            if connect.url.is_some() {
-                return Err("duplicate option '--url'".into());
-            }
-            let v = take_val(iter, flag, inline)?;
-            if v.trim().is_empty() {
-                return Err("--url requires a base URL".into());
-            }
-            connect.url = Some(v);
-            Ok(true)
-        }
-        "--token" => {
-            if connect.token.is_some() {
-                return Err("duplicate option '--token'".into());
-            }
-            connect.token = Some(take_val(iter, flag, inline)?);
-            Ok(true)
-        }
-        #[cfg(unix)]
-        "--unix-socket" | "--socket" => {
-            if connect.socket.is_some() {
-                return Err(format!("duplicate option '{flag}'"));
-            }
-            let v = take_val(iter, flag, inline)?;
-            if v.is_empty() {
-                return Err(format!("{flag} requires a socket path"));
-            }
-            connect.socket = Some(PathBuf::from(v));
-            Ok(true)
-        }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        "--system" if inline.is_none() => {
-            connect.system = true;
-            Ok(true)
-        }
-        _ => Ok(false),
+    if flag == "--json" && inline.is_none() {
+        *json_out = true;
+        return Ok(true);
     }
+    let mut take = |f: &str, v: Option<String>| take_val(iter, f, v);
+    connect.try_parse_flag(flag, inline, &mut take)
+}
+
+fn set_single_pos(slot: &mut Option<String>, arg: String, cmd: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("unexpected extra argument {arg:?} for '{cmd}'"));
+    }
+    *slot = Some(arg);
+    Ok(())
+}
+
+fn parse_optional_expires(
+    iter: &mut std::vec::IntoIter<String>,
+    flag: &str,
+    inline: Option<String>,
+    slot: &mut Option<i64>,
+) -> Result<(), String> {
+    let v = take_val(iter, flag, inline)?;
+    match parse_expiry_spec(&v, "--expires")? {
+        ExpirySpec::Never => *slot = None,
+        ExpirySpec::Secs(s) => *slot = Some(s),
+        ExpirySpec::Keep => {}
+    }
+    Ok(())
+}
+
+fn parse_no_args(
+    iter: &mut std::vec::IntoIter<String>,
+    connect: &mut ConnectArgs,
+    json_out: &mut bool,
+    cmd: &str,
+) -> Result<(), String> {
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = split_flag_eq(&arg);
+        if !try_parse_common_flag(flag, inline, iter, connect, json_out)? {
+            return Err(format!("unexpected argument {arg:?} for '{cmd}'"));
+        }
+    }
+    Ok(())
 }
 
 fn try_parse_acl_flag(
@@ -626,18 +619,11 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
     let mut iter = rest.into_iter();
     let command = match cmd_name.as_str() {
         "status" => {
-            while let Some(arg) = iter.next() {
-                let (flag, inline) = split_flag_eq(&arg);
-                if !try_parse_common_flag(flag, inline, &mut iter, &mut connect, &mut json_out)? {
-                    return Err(format!("unexpected argument {arg:?} for 'cluster status'"));
-                }
-            }
+            parse_no_args(&mut iter, &mut connect, &mut json_out, "cluster status")?;
             Command::Status
         }
         "self" => {
-            let mut name = None;
-            let mut description = None;
-            let mut domain = None;
+            let (mut name, mut description, mut domain) = (None, None, None);
             while let Some(arg) = iter.next() {
                 let (flag, inline) = split_flag_eq(&arg);
                 if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)? {
@@ -645,9 +631,7 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                 }
                 match flag {
                     "--name" => name = Some(take_val(&mut iter, flag, inline)?),
-                    "--desc" | "--description" => {
-                        description = Some(take_val(&mut iter, flag, inline)?)
-                    }
+                    "--desc" | "--description" => description = Some(take_val(&mut iter, flag, inline)?),
                     "--domain" => domain = Some(take_val(&mut iter, flag, inline)?),
                     _ => return Err(format!("unexpected argument {arg:?} for 'cluster self'")),
                 }
@@ -655,19 +639,10 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
             if name.is_none() && description.is_none() && domain.is_none() {
                 return Err("cluster self requires at least one of --name, --desc, or --domain".into());
             }
-            Command::SelfMeta {
-                name,
-                description,
-                domain,
-            }
+            Command::SelfMeta { name, description, domain }
         }
         "identity" => {
-            while let Some(arg) = iter.next() {
-                let (flag, inline) = split_flag_eq(&arg);
-                if !try_parse_common_flag(flag, inline, &mut iter, &mut connect, &mut json_out)? {
-                    return Err(format!("unexpected argument {arg:?} for 'cluster identity'"));
-                }
-            }
+            parse_no_args(&mut iter, &mut connect, &mut json_out, "cluster identity")?;
             Command::Identity
         }
         "init" => {
@@ -684,20 +659,14 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                     _ => return Err(format!("unexpected argument {arg:?} for 'cluster init'")),
                 }
             }
-            Command::Init {
-                label,
-                passphrase_stdin,
-            }
+            Command::Init { label, passphrase_stdin }
         }
         "join" => {
             let mut token = None;
             let mut force = false;
             while let Some(arg) = iter.next() {
                 if arg == "-" || !arg.starts_with('-') {
-                    if token.is_some() {
-                        return Err(format!("unexpected extra argument {arg:?} for 'cluster join'"));
-                    }
-                    token = Some(arg);
+                    set_single_pos(&mut token, arg, "cluster join")?;
                     continue;
                 }
                 let (flag, inline) = split_flag_eq(&arg);
@@ -741,26 +710,16 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
         }
         "ticket" => {
             let mut acl = AclOverrides::default();
-            let mut node_expires_secs = None;
-            let mut ticket_ttl_secs = None;
-            let mut passphrase_stdin = false;
+            let (mut node_expires_secs, mut ticket_ttl_secs, mut passphrase_stdin) = (None, None, false);
             while let Some(arg) = iter.next() {
                 let (flag, inline) = split_flag_eq(&arg);
-                if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)? {
-                    continue;
-                }
-                if try_parse_acl_flag(flag, inline.clone(), &mut iter, &mut acl)? {
+                if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)?
+                    || try_parse_acl_flag(flag, inline.clone(), &mut iter, &mut acl)?
+                {
                     continue;
                 }
                 match flag {
-                    "--expires" => {
-                        let v = take_val(&mut iter, flag, inline)?;
-                        match parse_expiry_spec(&v, "--expires")? {
-                            ExpirySpec::Never => node_expires_secs = None,
-                            ExpirySpec::Secs(s) => node_expires_secs = Some(s),
-                            ExpirySpec::Keep => {}
-                        }
-                    }
+                    "--expires" => parse_optional_expires(&mut iter, flag, inline, &mut node_expires_secs)?,
                     "--ttl" => {
                         let v = take_val(&mut iter, flag, inline)?;
                         ticket_ttl_secs = Some(parse_duration_secs(&v, "--ttl")?);
@@ -769,42 +728,25 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                     _ => return Err(format!("unexpected argument {arg:?} for 'cluster ticket'")),
                 }
             }
-            Command::Ticket {
-                acl,
-                node_expires_secs,
-                ticket_ttl_secs,
-                passphrase_stdin,
-            }
+            Command::Ticket { acl, node_expires_secs, ticket_ttl_secs, passphrase_stdin }
         }
         "grant" => {
             let mut target_identity = None;
             let mut acl = AclOverrides::default();
-            let mut node_expires_secs = None;
-            let mut passphrase_stdin = false;
+            let (mut node_expires_secs, mut passphrase_stdin) = (None, false);
             while let Some(arg) = iter.next() {
                 if arg == "-" || !arg.starts_with('-') {
-                    if target_identity.is_some() {
-                        return Err(format!("unexpected extra argument {arg:?} for 'cluster grant'"));
-                    }
-                    target_identity = Some(arg);
+                    set_single_pos(&mut target_identity, arg, "cluster grant")?;
                     continue;
                 }
                 let (flag, inline) = split_flag_eq(&arg);
-                if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)? {
-                    continue;
-                }
-                if try_parse_acl_flag(flag, inline.clone(), &mut iter, &mut acl)? {
+                if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)?
+                    || try_parse_acl_flag(flag, inline.clone(), &mut iter, &mut acl)?
+                {
                     continue;
                 }
                 match flag {
-                    "--expires" => {
-                        let v = take_val(&mut iter, flag, inline)?;
-                        match parse_expiry_spec(&v, "--expires")? {
-                            ExpirySpec::Never => node_expires_secs = None,
-                            ExpirySpec::Secs(s) => node_expires_secs = Some(s),
-                            ExpirySpec::Keep => {}
-                        }
-                    }
+                    "--expires" => parse_optional_expires(&mut iter, flag, inline, &mut node_expires_secs)?,
                     "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
                     _ => return Err(format!("unexpected option {arg:?} for 'cluster grant'")),
                 }
@@ -815,12 +757,7 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                         .into(),
                 );
             }
-            Command::Grant {
-                target_identity,
-                acl,
-                node_expires_secs,
-                passphrase_stdin,
-            }
+            Command::Grant { target_identity, acl, node_expires_secs, passphrase_stdin }
         }
         "acl" => {
             let mut target = None;
@@ -829,17 +766,13 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
             let mut passphrase_stdin = false;
             while let Some(arg) = iter.next() {
                 if !arg.starts_with('-') {
-                    if target.is_some() {
-                        return Err(format!("unexpected extra argument {arg:?} for 'cluster acl'"));
-                    }
-                    target = Some(arg);
+                    set_single_pos(&mut target, arg, "cluster acl")?;
                     continue;
                 }
                 let (flag, inline) = split_flag_eq(&arg);
-                if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)? {
-                    continue;
-                }
-                if try_parse_acl_flag(flag, inline.clone(), &mut iter, &mut acl)? {
+                if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)?
+                    || try_parse_acl_flag(flag, inline.clone(), &mut iter, &mut acl)?
+                {
                     continue;
                 }
                 match flag {
@@ -862,24 +795,15 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                         .into(),
                 );
             }
-            Command::Acl {
-                target,
-                acl,
-                expires,
-                passphrase_stdin,
-            }
+            Command::Acl { target, acl, expires, passphrase_stdin }
         }
         "revoke" => {
             let mut target = None;
             let mut reason = String::new();
-            let mut yes = false;
-            let mut passphrase_stdin = false;
+            let (mut yes, mut passphrase_stdin) = (false, false);
             while let Some(arg) = iter.next() {
                 if !arg.starts_with('-') {
-                    if target.is_some() {
-                        return Err(format!("unexpected extra argument {arg:?} for 'cluster revoke'"));
-                    }
-                    target = Some(arg);
+                    set_single_pos(&mut target, arg, "cluster revoke")?;
                     continue;
                 }
                 let (flag, inline) = split_flag_eq(&arg);
@@ -893,14 +817,8 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                     _ => return Err(format!("unexpected option {arg:?} for 'cluster revoke'")),
                 }
             }
-            let target =
-                target.ok_or_else(|| "cluster revoke requires a target <NODE>".to_owned())?;
-            Command::Revoke {
-                target,
-                reason,
-                yes,
-                passphrase_stdin,
-            }
+            let target = target.ok_or_else(|| "cluster revoke requires a target <NODE>".to_owned())?;
+            Command::Revoke { target, reason, yes, passphrase_stdin }
         }
         "admin" => {
             let sub = iter
@@ -908,53 +826,24 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                 .ok_or_else(|| "cluster admin requires a subcommand: 'list' or 'prepare'".to_owned())?;
             match sub.as_str() {
                 "list" => {
-                    while let Some(arg) = iter.next() {
-                        let (flag, inline) = split_flag_eq(&arg);
-                        if !try_parse_common_flag(
-                            flag,
-                            inline,
-                            &mut iter,
-                            &mut connect,
-                            &mut json_out,
-                        )? {
-                            return Err(format!(
-                                "unexpected argument {arg:?} for 'cluster admin list'"
-                            ));
-                        }
-                    }
+                    parse_no_args(&mut iter, &mut connect, &mut json_out, "cluster admin list")?;
                     Command::AdminList
                 }
                 "prepare" => {
-                    let mut label = None;
-                    let mut cluster_id = None;
-                    let mut passphrase_stdin = false;
+                    let (mut label, mut cluster_id, mut passphrase_stdin) = (None, None, false);
                     while let Some(arg) = iter.next() {
                         let (flag, inline) = split_flag_eq(&arg);
-                        if try_parse_common_flag(
-                            flag,
-                            inline.clone(),
-                            &mut iter,
-                            &mut connect,
-                            &mut json_out,
-                        )? {
+                        if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)? {
                             continue;
                         }
                         match flag {
                             "--label" => label = Some(take_val(&mut iter, flag, inline)?),
                             "--cluster-id" => cluster_id = Some(take_val(&mut iter, flag, inline)?),
                             "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
-                            _ => {
-                                return Err(format!(
-                                    "unexpected argument {arg:?} for 'cluster admin prepare'"
-                                ));
-                            }
+                            _ => return Err(format!("unexpected argument {arg:?} for 'cluster admin prepare'")),
                         }
                     }
-                    Command::AdminPrepare {
-                        label,
-                        cluster_id,
-                        passphrase_stdin,
-                    }
+                    Command::AdminPrepare { label, cluster_id, passphrase_stdin }
                 }
                 other => {
                     return Err(format!(
@@ -970,44 +859,20 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
             })?;
             match sub.as_str() {
                 "grant-admin" => {
-                    let mut request = None;
-                    let mut expires_secs = None;
-                    let mut mnemonic_stdin = false;
+                    let (mut request, mut expires_secs, mut mnemonic_stdin) = (None, None, false);
                     while let Some(arg) = iter.next() {
                         if arg == "-" || !arg.starts_with('-') {
-                            if request.is_some() {
-                                return Err(format!(
-                                    "unexpected extra argument {arg:?} for 'cluster root grant-admin'"
-                                ));
-                            }
-                            request = Some(arg);
+                            set_single_pos(&mut request, arg, "cluster root grant-admin")?;
                             continue;
                         }
                         let (flag, inline) = split_flag_eq(&arg);
-                        if try_parse_common_flag(
-                            flag,
-                            inline.clone(),
-                            &mut iter,
-                            &mut connect,
-                            &mut json_out,
-                        )? {
+                        if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)? {
                             continue;
                         }
                         match flag {
-                            "--expires" => {
-                                let v = take_val(&mut iter, flag, inline)?;
-                                match parse_expiry_spec(&v, "--expires")? {
-                                    ExpirySpec::Never => expires_secs = None,
-                                    ExpirySpec::Secs(s) => expires_secs = Some(s),
-                                    ExpirySpec::Keep => {}
-                                }
-                            }
+                            "--expires" => parse_optional_expires(&mut iter, flag, inline, &mut expires_secs)?,
                             "--mnemonic-stdin" if inline.is_none() => mnemonic_stdin = true,
-                            _ => {
-                                return Err(format!(
-                                    "unexpected option {arg:?} for 'cluster root grant-admin'"
-                                ));
-                            }
+                            _ => return Err(format!("unexpected option {arg:?} for 'cluster root grant-admin'")),
                         }
                     }
                     if mnemonic_stdin && request.as_deref().is_none_or(|r| r == "-") {
@@ -1016,63 +881,40 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                                 .into(),
                         );
                     }
-                    Command::RootGrantAdmin {
-                        request,
-                        expires_secs,
-                        mnemonic_stdin,
-                    }
+                    Command::RootGrantAdmin { request, expires_secs, mnemonic_stdin }
                 }
                 "revoke-admin" => {
                     let mut target = None;
                     let mut valid_through_seq = None;
-                    let mut all = false;
-                    let mut keep_node = false;
+                    let (mut all, mut keep_node, mut yes, mut mnemonic_stdin) = (false, false, false, false);
                     let mut reason = String::new();
-                    let mut yes = false;
-                    let mut mnemonic_stdin = false;
                     while let Some(arg) = iter.next() {
                         if !arg.starts_with('-') {
-                            if target.is_some() {
-                                return Err(format!(
-                                    "unexpected extra argument {arg:?} for 'cluster root revoke-admin'"
-                                ));
-                            }
-                            target = Some(arg);
+                            set_single_pos(&mut target, arg, "cluster root revoke-admin")?;
                             continue;
                         }
                         let (flag, inline) = split_flag_eq(&arg);
-                        if try_parse_common_flag(
-                            flag,
-                            inline.clone(),
-                            &mut iter,
-                            &mut connect,
-                            &mut json_out,
-                        )? {
+                        if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)? {
                             continue;
                         }
                         match flag {
                             "--all" if inline.is_none() => all = true,
                             "--valid-through" => {
                                 let v = take_val(&mut iter, flag, inline)?;
-                                let seq: u64 = v.parse().map_err(|_| {
-                                    format!("invalid --valid-through value {v:?}")
-                                })?;
+                                let seq: u64 = v
+                                    .parse()
+                                    .map_err(|_| format!("invalid --valid-through value {v:?}"))?;
                                 valid_through_seq = Some(seq);
                             }
                             "--keep-node" if inline.is_none() => keep_node = true,
                             "--reason" => reason = take_val(&mut iter, flag, inline)?,
                             "-y" | "--yes" if inline.is_none() => yes = true,
                             "--mnemonic-stdin" if inline.is_none() => mnemonic_stdin = true,
-                            _ => {
-                                return Err(format!(
-                                    "unexpected option {arg:?} for 'cluster root revoke-admin'"
-                                ));
-                            }
+                            _ => return Err(format!("unexpected option {arg:?} for 'cluster root revoke-admin'")),
                         }
                     }
                     let target = target.ok_or_else(|| {
-                        "cluster root revoke-admin requires <ADMIN> (label or admin_key_id)"
-                            .to_owned()
+                        "cluster root revoke-admin requires <ADMIN> (label or admin_key_id)".to_owned()
                     })?;
                     Command::RootRevokeAdmin {
                         target,
@@ -1086,33 +928,19 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                 }
                 "override" => {
                     let mut target = None;
-                    let mut revoke = false;
                     let mut acl = AclOverrides::default();
                     let mut expires = ExpirySpec::Keep;
                     let mut reason = String::new();
-                    let mut yes = false;
-                    let mut mnemonic_stdin = false;
+                    let (mut revoke, mut yes, mut mnemonic_stdin) = (false, false, false);
                     while let Some(arg) = iter.next() {
                         if !arg.starts_with('-') {
-                            if target.is_some() {
-                                return Err(format!(
-                                    "unexpected extra argument {arg:?} for 'cluster root override'"
-                                ));
-                            }
-                            target = Some(arg);
+                            set_single_pos(&mut target, arg, "cluster root override")?;
                             continue;
                         }
                         let (flag, inline) = split_flag_eq(&arg);
-                        if try_parse_common_flag(
-                            flag,
-                            inline.clone(),
-                            &mut iter,
-                            &mut connect,
-                            &mut json_out,
-                        )? {
-                            continue;
-                        }
-                        if try_parse_acl_flag(flag, inline.clone(), &mut iter, &mut acl)? {
+                        if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)?
+                            || try_parse_acl_flag(flag, inline.clone(), &mut iter, &mut acl)?
+                        {
                             continue;
                         }
                         match flag {
@@ -1124,23 +952,19 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                             "--reason" => reason = take_val(&mut iter, flag, inline)?,
                             "-y" | "--yes" if inline.is_none() => yes = true,
                             "--mnemonic-stdin" if inline.is_none() => mnemonic_stdin = true,
-                            _ => {
-                                return Err(format!(
-                                    "unexpected option {arg:?} for 'cluster root override'"
-                                ));
-                            }
+                            _ => return Err(format!("unexpected option {arg:?} for 'cluster root override'")),
                         }
                     }
-                    let target = target.ok_or_else(|| {
-                        "cluster root override requires a target <NODE>".to_owned()
-                    })?;
-                    if revoke && (acl.role.is_some() || acl.tools.is_some() || acl.has_non_tool_overrides()) {
+                    let target =
+                        target.ok_or_else(|| "cluster root override requires a target <NODE>".to_owned())?;
+                    if revoke
+                        && (acl.role.is_some() || acl.tools.is_some() || acl.has_non_tool_overrides())
+                    {
                         return Err("--revoke cannot be combined with --role or ACL flags".into());
                     }
                     if !revoke && acl.role.is_none() {
                         return Err(
-                            "cluster root override requires either --revoke or --role <ROLE>"
-                                .into(),
+                            "cluster root override requires either --revoke or --role <ROLE>".into(),
                         );
                     }
                     Command::RootOverride {
@@ -1327,37 +1151,32 @@ fn obtain_mnemonic(from_stdin: bool) -> Result<Zeroizing<String>, String> {
     Ok(Zeroizing::new(trimmed))
 }
 
+fn read_token_from_stdin() -> Result<String, String> {
+    let mut buf = String::new();
+    io::stdin()
+        .read_to_string(&mut buf)
+        .map_err(|e| format!("failed to read token from stdin: {e}"))?;
+    let trimmed = buf.trim().to_owned();
+    if trimmed.is_empty() {
+        return Err("empty token from stdin".into());
+    }
+    Ok(trimmed)
+}
+
 fn obtain_public_token(arg: Option<String>, prompt: &str) -> Result<String, String> {
     if let Some(val) = arg {
-        if val != "-" {
-            let trimmed = val.trim().to_owned();
-            if trimmed.is_empty() {
-                return Err("token cannot be empty".into());
-            }
-            return Ok(trimmed);
+        if val == "-" {
+            return read_token_from_stdin();
         }
-        let mut buf = String::new();
-        io::stdin()
-            .read_to_string(&mut buf)
-            .map_err(|e| format!("failed to read token from stdin: {e}"))?;
-        let trimmed = buf.trim().to_owned();
+        let trimmed = val.trim().to_owned();
         if trimmed.is_empty() {
-            return Err("empty token from stdin".into());
+            return Err("token cannot be empty".into());
         }
         return Ok(trimmed);
     }
     let stdin = io::stdin();
     if !stdin.is_terminal() {
-        let mut buf = String::new();
-        stdin
-            .lock()
-            .read_to_string(&mut buf)
-            .map_err(|e| format!("failed to read token from stdin: {e}"))?;
-        let trimmed = buf.trim().to_owned();
-        if trimmed.is_empty() {
-            return Err("empty token from stdin".into());
-        }
-        return Ok(trimmed);
+        return read_token_from_stdin();
     }
     let mut stderr = io::stderr();
     write!(stderr, "{prompt}").map_err(|e| e.to_string())?;
@@ -1397,105 +1216,39 @@ fn confirm_action(prompt: &str, yes: bool) -> Result<(), String> {
     }
 }
 
-// --- Thin HTTP Client ---
+// --- Thin HTTP Client Helpers (shared with exec_cli::ApiClient) ---
 
-struct Client {
-    http: reqwest::Client,
-    base_url: String,
-    token: Option<String>,
+async fn fetch_status(client: &ApiClient) -> Result<ClusterStatusView, String> {
+    client.get_json("/cluster").await
 }
 
-#[derive(Deserialize)]
-struct ErrBody {
-    error: String,
+async fn send_required(
+    client: &ApiClient,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<Value, String> {
+    client
+        .send_opt_value(method, path, body)
+        .await?
+        .ok_or_else(|| format!("empty response from {path}"))
 }
 
-impl Client {
-    fn new(ep: Endpoint) -> Result<Self, String> {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(60))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| format!("init HTTP client: {e}"))?;
-        Ok(Self {
-            http,
-            base_url: ep.base_url,
-            token: ep.token,
-        })
-    }
-
-    fn req(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        let mut r = self.http.request(method, format!("{}{path}", self.base_url));
-        if let Some(tok) = &self.token {
-            r = r.bearer_auth(tok);
+fn insert_expiry_field(
+    body: &mut serde_json::Map<String, Value>,
+    expires: ExpirySpec,
+    current_expires_at: Option<i64>,
+) {
+    match expires {
+        ExpirySpec::Keep => {
+            body.insert("expires_at".into(), json!(current_expires_at));
         }
-        r
-    }
-
-    async fn read_err(res: reqwest::Response) -> String {
-        let status = res.status();
-        let text = res.text().await.unwrap_or_default();
-        if let Ok(parsed) = serde_json::from_str::<ErrBody>(&text)
-            && !parsed.error.trim().is_empty()
-        {
-            return format!("HTTP {}: {}", status.as_u16(), parsed.error);
+        ExpirySpec::Never => {
+            body.insert("expires_at".into(), Value::Null);
         }
-        let t = text.trim();
-        if t.is_empty() {
-            format!("HTTP {status}")
-        } else {
-            format!("HTTP {}: {t}", status.as_u16())
+        ExpirySpec::Secs(s) => {
+            body.insert("expires_in_secs".into(), json!(s));
         }
-    }
-
-    async fn get_value(&self, path: &str) -> Result<Value, String> {
-        let res = self
-            .req(reqwest::Method::GET, path)
-            .send()
-            .await
-            .map_err(|e| format!("GET {path} failed: {e}"))?;
-        if !res.status().is_success() {
-            return Err(Self::read_err(res).await);
-        }
-        let bytes = res
-            .bytes()
-            .await
-            .map_err(|e| format!("read GET {path}: {e}"))?;
-        serde_json::from_slice::<Value>(&bytes)
-            .map_err(|e| format!("decode GET {path}: {e}"))
-    }
-
-    async fn send_value(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-        body: Option<&Value>,
-    ) -> Result<Option<Value>, String> {
-        let mut req = self.req(method.clone(), path);
-        if let Some(b) = body {
-            let encoded = serde_json::to_vec(b).map_err(|e| format!("encode request: {e}"))?;
-            req = req
-                .header("Content-Type", "application/json")
-                .body(encoded);
-        }
-        let res = req
-            .send()
-            .await
-            .map_err(|e| format!("{method} {path} failed: {e}"))?;
-        if !res.status().is_success() {
-            return Err(Self::read_err(res).await);
-        }
-        let bytes = res
-            .bytes()
-            .await
-            .map_err(|e| format!("read {method} {path}: {e}"))?;
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        let v = serde_json::from_slice::<Value>(&bytes)
-            .map_err(|e| format!("decode {method} {path}: {e}"))?;
-        Ok(Some(v))
     }
 }
 
@@ -1565,78 +1318,70 @@ struct AdminView {
     granted_root_seq: u64,
 }
 
-fn resolve_peer<'a>(status: &'a ClusterStatusView, query: &str) -> Result<&'a PeerView, String> {
+fn resolve_by_query<'a, T>(
+    items: &'a [T],
+    query: &str,
+    id_of: impl Fn(&T) -> &str,
+    name_of: impl Fn(&T) -> Option<&str>,
+    noun: &str,
+    name_kind: &str,
+    id_kind: &str,
+) -> Result<&'a T, String> {
     let q = query.trim();
-    if let Some(p) = status.peers.iter().find(|p| p.node_id == q) {
-        return Ok(p);
+    if let Some(hit) = items.iter().find(|item| id_of(item) == q) {
+        return Ok(hit);
     }
-    let name_hits: Vec<&PeerView> = status.peers.iter().filter(|p| p.name == q).collect();
+    let name_hits: Vec<&T> = items.iter().filter(|item| name_of(item) == Some(q)).collect();
     if name_hits.len() == 1 {
         return Ok(name_hits[0]);
     }
     if name_hits.len() > 1 {
         let choices: Vec<String> = name_hits
             .iter()
-            .map(|p| format!("{} ({})", p.name, p.node_id))
+            .map(|item| format!("{} ({})", name_of(item).unwrap_or(""), id_of(item)))
             .collect();
         return Err(format!(
-            "ambiguous device name {q:?}; specify full node_id: {}",
+            "ambiguous {name_kind} {q:?}; specify {id_kind}: {}",
             choices.join(", ")
         ));
     }
-    let prefix_hits: Vec<&PeerView> = status
-        .peers
+    let prefix_hits: Vec<&T> = items
         .iter()
-        .filter(|p| p.node_id.starts_with(q))
+        .filter(|item| id_of(item).starts_with(q))
         .collect();
     if prefix_hits.len() == 1 {
         return Ok(prefix_hits[0]);
     }
     if prefix_hits.len() > 1 {
         return Err(format!(
-            "ambiguous node_id prefix {q:?}; provide more characters"
+            "ambiguous {id_kind} prefix {q:?}; provide more characters"
         ));
     }
-    Err(format!("device {q:?} not found in cluster"))
+    Err(format!("{noun} {q:?} not found in cluster"))
+}
+
+fn resolve_peer<'a>(status: &'a ClusterStatusView, query: &str) -> Result<&'a PeerView, String> {
+    resolve_by_query(
+        &status.peers,
+        query,
+        |p| &p.node_id,
+        |p| Some(p.name.as_str()),
+        "device",
+        "device name",
+        "node_id",
+    )
 }
 
 fn resolve_admin<'a>(status: &'a ClusterStatusView, query: &str) -> Result<&'a AdminView, String> {
-    let q = query.trim();
-    if let Some(a) = status.admins.iter().find(|a| a.admin_key_id == q) {
-        return Ok(a);
-    }
-    let label_hits: Vec<&AdminView> = status
-        .admins
-        .iter()
-        .filter(|a| !a.revoked && a.label == q)
-        .collect();
-    if label_hits.len() == 1 {
-        return Ok(label_hits[0]);
-    }
-    if label_hits.len() > 1 {
-        let choices: Vec<String> = label_hits
-            .iter()
-            .map(|a| format!("{} ({})", a.label, a.admin_key_id))
-            .collect();
-        return Err(format!(
-            "ambiguous admin label {q:?}; specify admin_key_id: {}",
-            choices.join(", ")
-        ));
-    }
-    let prefix_hits: Vec<&AdminView> = status
-        .admins
-        .iter()
-        .filter(|a| a.admin_key_id.starts_with(q))
-        .collect();
-    if prefix_hits.len() == 1 {
-        return Ok(prefix_hits[0]);
-    }
-    if prefix_hits.len() > 1 {
-        return Err(format!(
-            "ambiguous admin_key_id prefix {q:?}; provide more characters"
-        ));
-    }
-    Err(format!("admin {q:?} not found in cluster"))
+    resolve_by_query(
+        &status.admins,
+        query,
+        |a| &a.admin_key_id,
+        |a| (!a.revoked).then_some(a.label.as_str()),
+        "admin",
+        "admin label",
+        "admin_key_id",
+    )
 }
 
 fn short_id(id: &str) -> String {
@@ -1824,21 +1569,10 @@ impl Options {
                 return ExitCode::FAILURE;
             }
         };
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(e) => {
-                eprintln!(
-                    "{} failed to start runtime: {e}",
-                    Style::stderr().error("error:")
-                );
-                return ExitCode::FAILURE;
-            }
+        let res = match run_cli_async(run_async(self, endpoint)) {
+            Ok(r) => r,
+            Err(msg) => Err(msg),
         };
-        let res = runtime.block_on(run_async(self, endpoint));
-        runtime.shutdown_timeout(Duration::from_secs(1));
         match res {
             Ok(()) => ExitCode::SUCCESS,
             Err(msg) => {
@@ -1850,13 +1584,13 @@ impl Options {
 }
 
 async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
-    let client = Client::new(ep)?;
+    let client = ApiClient::new(ep, Some(Duration::from_secs(60)))?;
     let json_out = opts.json;
     let se = Style::stderr();
 
     match opts.command {
         Command::Status => {
-            let val = client.get_value("/cluster").await?;
+            let val: Value = client.get_json("/cluster").await?;
             if json_out {
                 print_json(&val);
                 return Ok(());
@@ -1881,10 +1615,13 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             if let Some(v) = domain {
                 body.insert("domain".into(), json!(v));
             }
-            let resp = client
-                .send_value(reqwest::Method::PATCH, "/cluster/self", Some(&Value::Object(body)))
-                .await?
-                .ok_or_else(|| "empty response from /cluster/self".to_owned())?;
+            let resp = send_required(
+                &client,
+                reqwest::Method::PATCH,
+                "/cluster/self",
+                Some(&Value::Object(body)),
+            )
+            .await?;
             if json_out {
                 print_json(&resp);
                 return Ok(());
@@ -1902,7 +1639,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             Ok(())
         }
         Command::Identity => {
-            let val = client.get_value("/cluster/identity").await?;
+            let val: Value = client.get_json("/cluster/identity").await?;
             if json_out {
                 print_json(&val);
                 return Ok(());
@@ -1923,10 +1660,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 "label": label,
             });
             drop(pass);
-            let resp = client
-                .send_value(reqwest::Method::POST, "/cluster/init", Some(&body))
-                .await?
-                .ok_or_else(|| "empty response from /cluster/init".to_owned())?;
+            let resp = send_required(&client, reqwest::Method::POST, "/cluster/init", Some(&body)).await?;
             if json_out {
                 print_json(&resp);
                 return Ok(());
@@ -1957,10 +1691,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             } else {
                 json!({ "token": tok })
             };
-            let resp = client
-                .send_value(reqwest::Method::POST, "/cluster/join", Some(&body))
-                .await?
-                .ok_or_else(|| "empty response from /cluster/join".to_owned())?;
+            let resp = send_required(&client, reqwest::Method::POST, "/cluster/join", Some(&body)).await?;
             if json_out {
                 print_json(&resp);
                 return Ok(());
@@ -1986,10 +1717,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 "Leave the current cluster and return to standalone mode? (local data is kept)",
                 yes,
             )?;
-            let resp = client
-                .send_value(reqwest::Method::POST, "/cluster/leave", None)
-                .await?
-                .ok_or_else(|| "empty response from /cluster/leave".to_owned())?;
+            let resp = send_required(&client, reqwest::Method::POST, "/cluster/leave", None).await?;
             if json_out {
                 print_json(&resp);
                 return Ok(());
@@ -2002,10 +1730,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 Some(sid) => json!({ "session_id": sid }),
                 None => json!({}),
             };
-            let resp = client
-                .send_value(reqwest::Method::POST, "/cluster/sync", Some(&body))
-                .await?
-                .ok_or_else(|| "empty response from /cluster/sync".to_owned())?;
+            let resp = send_required(&client, reqwest::Method::POST, "/cluster/sync", Some(&body)).await?;
             if json_out {
                 print_json(&resp);
                 return Ok(());
@@ -2034,10 +1759,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 "ticket_ttl_secs": ticket_ttl_secs,
             });
             drop(pass);
-            let resp = client
-                .send_value(reqwest::Method::POST, "/cluster/tickets", Some(&body))
-                .await?
-                .ok_or_else(|| "empty response from /cluster/tickets".to_owned())?;
+            let resp = send_required(&client, reqwest::Method::POST, "/cluster/tickets", Some(&body)).await?;
             if json_out {
                 print_json(&resp);
                 return Ok(());
@@ -2077,10 +1799,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 "node_expires_in_secs": node_expires_secs,
             });
             drop(pass);
-            let resp = client
-                .send_value(reqwest::Method::POST, "/cluster/grants", Some(&body))
-                .await?
-                .ok_or_else(|| "empty response from /cluster/grants".to_owned())?;
+            let resp = send_required(&client, reqwest::Method::POST, "/cluster/grants", Some(&body)).await?;
             if json_out {
                 print_json(&resp);
                 return Ok(());
@@ -2106,8 +1825,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             expires,
             passphrase_stdin,
         } => {
-            let st: ClusterStatusView = serde_json::from_value(client.get_value("/cluster").await?)
-                .map_err(|e| format!("parse status: {e}"))?;
+            let st = fetch_status(&client).await?;
             let peer = resolve_peer(&st, &target)?;
             let (preset, acl) = acl_ov.build(peer.preset, Some(peer.acl.clone()));
             let pass = obtain_passphrase("Local admin password: ", false, passphrase_stdin)?;
@@ -2115,21 +1833,11 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             body.insert("admin_passphrase".into(), json!(&*pass));
             body.insert("preset".into(), json!(preset));
             body.insert("acl".into(), json!(acl));
-            match expires {
-                ExpirySpec::Keep => {
-                    body.insert("expires_at".into(), json!(peer.expires_at));
-                }
-                ExpirySpec::Never => {
-                    body.insert("expires_at".into(), Value::Null);
-                }
-                ExpirySpec::Secs(s) => {
-                    body.insert("expires_in_secs".into(), json!(s));
-                }
-            }
+            insert_expiry_field(&mut body, expires, peer.expires_at);
             drop(pass);
             let path = format!("/cluster/nodes/{}/acl", peer.node_id);
             let resp = client
-                .send_value(reqwest::Method::PATCH, &path, Some(&Value::Object(body)))
+                .send_opt_value(reqwest::Method::PATCH, &path, Some(&Value::Object(body)))
                 .await?
                 .unwrap_or_else(|| json!({ "ok": true }));
             if json_out {
@@ -2150,8 +1858,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             yes,
             passphrase_stdin,
         } => {
-            let st: ClusterStatusView = serde_json::from_value(client.get_value("/cluster").await?)
-                .map_err(|e| format!("parse status: {e}"))?;
+            let st = fetch_status(&client).await?;
             let peer = resolve_peer(&st, &target)?;
             confirm_action(
                 &format!("Permanently revoke device '{}' ({})?", peer.name, short_id(&peer.node_id)),
@@ -2165,7 +1872,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             drop(pass);
             let path = format!("/cluster/nodes/{}", peer.node_id);
             let _ = client
-                .send_value(reqwest::Method::DELETE, &path, Some(&body))
+                .send_opt_value(reqwest::Method::DELETE, &path, Some(&body))
                 .await?;
             if json_out {
                 print_json(&json!({ "revoked": true, "node_id": peer.node_id }));
@@ -2175,7 +1882,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             Ok(())
         }
         Command::AdminList => {
-            let val = client.get_value("/cluster").await?;
+            let val: Value = client.get_json("/cluster").await?;
             if json_out {
                 print_json(&val["admins"]);
                 return Ok(());
@@ -2201,10 +1908,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 "label": label,
             });
             drop(pass);
-            let resp = client
-                .send_value(reqwest::Method::POST, "/cluster/admin/prepare", Some(&body))
-                .await?
-                .ok_or_else(|| "empty response from /cluster/admin/prepare".to_owned())?;
+            let resp = send_required(&client, reqwest::Method::POST, "/cluster/admin/prepare", Some(&body)).await?;
             if json_out {
                 print_json(&resp);
                 return Ok(());
@@ -2237,10 +1941,13 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 "expires_in_secs": expires_secs,
             });
             drop(mnemonic);
-            let resp = client
-                .send_value(reqwest::Method::POST, "/cluster/root/grant-admin", Some(&body))
-                .await?
-                .ok_or_else(|| "empty response from /cluster/root/grant-admin".to_owned())?;
+            let resp = send_required(
+                &client,
+                reqwest::Method::POST,
+                "/cluster/root/grant-admin",
+                Some(&body),
+            )
+            .await?;
             if json_out {
                 print_json(&resp);
                 return Ok(());
@@ -2261,8 +1968,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             yes,
             mnemonic_stdin,
         } => {
-            let st: ClusterStatusView = serde_json::from_value(client.get_value("/cluster").await?)
-                .map_err(|e| format!("parse status: {e}"))?;
+            let st = fetch_status(&client).await?;
             let admin = resolve_admin(&st, &target)?;
             let also_revoke_node = !keep_node;
             confirm_action(
@@ -2286,7 +1992,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             });
             drop(mnemonic);
             let resp = client
-                .send_value(reqwest::Method::POST, "/cluster/root/revoke-admin", Some(&body))
+                .send_opt_value(reqwest::Method::POST, "/cluster/root/revoke-admin", Some(&body))
                 .await?
                 .unwrap_or_else(|| json!({ "ok": true }));
             if json_out {
@@ -2309,8 +2015,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             yes,
             mnemonic_stdin,
         } => {
-            let st: ClusterStatusView = serde_json::from_value(client.get_value("/cluster").await?)
-                .map_err(|e| format!("parse status: {e}"))?;
+            let st = fetch_status(&client).await?;
             let peer = resolve_peer(&st, &target)?;
             confirm_action(
                 &format!(
@@ -2333,21 +2038,11 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 body.insert("action".into(), json!("set_acl"));
                 body.insert("preset".into(), json!(preset));
                 body.insert("acl".into(), json!(acl));
-                match expires {
-                    ExpirySpec::Keep => {
-                        body.insert("expires_at".into(), json!(peer.expires_at));
-                    }
-                    ExpirySpec::Never => {
-                        body.insert("expires_at".into(), Value::Null);
-                    }
-                    ExpirySpec::Secs(s) => {
-                        body.insert("expires_in_secs".into(), json!(s));
-                    }
-                }
+                insert_expiry_field(&mut body, expires, peer.expires_at);
             }
             drop(mnemonic);
             let resp = client
-                .send_value(
+                .send_opt_value(
                     reqwest::Method::POST,
                     "/cluster/root/override-node",
                     Some(&Value::Object(body)),

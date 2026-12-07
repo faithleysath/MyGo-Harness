@@ -2155,45 +2155,7 @@ pub fn fork_session_from_node(
             ));
         }
         // Load all nodes, edges, layouts for src_sid and traverse reachable DAG in topological order.
-        let mut raw_nodes: HashMap<
-            ContextNodeId,
-            (i64, String, Option<ItemId>, Option<String>, String, bool),
-        > = HashMap::new();
-        {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, depth, kind, item_id, turn_group_id, payload, send_to_llm
-                 FROM context_nodes WHERE session_id=?1",
-            )?;
-            let mut rows = stmt.query([src_sid])?;
-            while let Some(r) = rows.next()? {
-                raw_nodes.insert(
-                    r.get(0)?,
-                    (
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get::<_, i64>(6)? != 0,
-                    ),
-                );
-            }
-        }
-        let mut raw_edges: HashMap<ContextNodeId, Vec<(i64, ContextNodeId)>> = HashMap::new();
-        {
-            let mut stmt = conn.prepare_cached(
-                "SELECT child_id, ord, parent_id FROM context_edges
-                 WHERE session_id=?1 AND deleted=0
-                 ORDER BY child_id, ord ASC, parent_id ASC",
-            )?;
-            let mut rows = stmt.query([src_sid])?;
-            while let Some(r) = rows.next()? {
-                raw_edges
-                    .entry(r.get(0)?)
-                    .or_default()
-                    .push((r.get(1)?, r.get(2)?));
-            }
-        }
+        let mut graph = crate::graph::LoadedGraph::load(conn, src_sid)?;
         let mut raw_layouts: HashMap<ContextNodeId, (f64, f64, bool, String)> = HashMap::new();
         {
             let mut stmt = conn.prepare_cached(
@@ -2224,16 +2186,18 @@ pub fn fork_session_from_node(
             }
             topo.push(u);
         }
-        dfs_clone(head_id, &raw_edges, &mut visited, &mut topo);
+        dfs_clone(head_id, &graph.edges, &mut visited, &mut topo);
 
         let mut item_stmt = conn.prepare_cached(
             "SELECT kind, payload, target_id, codemode_call_item_id FROM items WHERE id=?1 AND session_id=?2",
         )?;
         for nid in topo {
-            let (depth, kind, old_item_id, old_turn_group_id, payload, send_to_llm) =
-                raw_nodes.remove(&nid).ok_or_else(|| Error::conflict("missing graph node"))?;
-            let parents = raw_edges.get(&nid).cloned().unwrap_or_default();
-            let item = if let Some(iid) = old_item_id {
+            let node = graph
+                .nodes
+                .remove(&nid)
+                .ok_or_else(|| Error::conflict("missing graph node"))?;
+            let parents = graph.edges.get(&nid).cloned().unwrap_or_default();
+            let item = if let Some(iid) = node.item_id {
                 Some(item_stmt.query_row(params![iid, src_sid], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 })?)
@@ -2243,12 +2207,12 @@ pub fn fork_session_from_node(
             cloned_nodes.push(ClonedGraphNode {
                 old_id: nid,
                 parents,
-                depth,
-                kind,
-                old_item_id,
-                old_turn_group_id,
-                payload,
-                send_to_llm,
+                depth: node.depth,
+                kind: node.kind,
+                old_item_id: node.item_id,
+                old_turn_group_id: node.turn_group_id,
+                payload: node.payload,
+                send_to_llm: node.send_to_llm,
                 item,
                 layout: raw_layouts.remove(&nid),
             });

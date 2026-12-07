@@ -14,7 +14,7 @@ use crate::{Json,
     cluster::{
         exec::WriterTarget,
         ledger::{
-            ActiveContextChange, collect_attachment_ids_from_value, next_catalog_rev,
+            ActiveContextChange, index_content_block_attachments_value, next_catalog_rev,
             next_origin_seq, on_item_inserted, rebuild_session_leaves, session_mut_scope,
             session_scope, touch_hot_session, touch_session_body,
         },
@@ -73,25 +73,27 @@ pub struct BranchProjection {
 }
 
 #[derive(Clone)]
-struct RawGraphNode {
-    kind: String,
-    item_id: Option<ItemId>,
-    payload: String,
-    send_to_llm: bool,
+pub(crate) struct RawGraphNode {
+    pub(crate) depth: i64,
+    pub(crate) kind: String,
+    pub(crate) item_id: Option<ItemId>,
+    pub(crate) turn_group_id: Option<String>,
+    pub(crate) payload: String,
+    pub(crate) send_to_llm: bool,
 }
 
-struct LoadedGraph {
-    nodes: HashMap<ContextNodeId, RawGraphNode>,
-    edges: HashMap<ContextNodeId, Vec<(i64, ContextNodeId)>>,
-    pruned: HashSet<ContextNodeId>,
+pub(crate) struct LoadedGraph {
+    pub(crate) nodes: HashMap<ContextNodeId, RawGraphNode>,
+    pub(crate) edges: HashMap<ContextNodeId, Vec<(i64, ContextNodeId)>>,
+    pub(crate) pruned: HashSet<ContextNodeId>,
 }
 
 impl LoadedGraph {
-    fn load(conn: &Connection, sid: SessionId) -> Result<Self> {
+    pub(crate) fn load(conn: &Connection, sid: SessionId) -> Result<Self> {
         let mut nodes = HashMap::new();
         {
             let mut stmt = conn.prepare_cached(
-                "SELECT id, kind, item_id, payload, send_to_llm
+                "SELECT id, depth, kind, item_id, turn_group_id, payload, send_to_llm
                  FROM context_nodes WHERE session_id=?1",
             )?;
             let mut rows = stmt.query([sid])?;
@@ -100,10 +102,12 @@ impl LoadedGraph {
                 nodes.insert(
                     id,
                     RawGraphNode {
-                        kind: r.get(1)?,
-                        item_id: r.get(2)?,
-                        payload: r.get(3)?,
-                        send_to_llm: r.get::<_, i64>(4)? != 0,
+                        depth: r.get(1)?,
+                        kind: r.get(2)?,
+                        item_id: r.get(3)?,
+                        turn_group_id: r.get(4)?,
+                        payload: r.get(5)?,
+                        send_to_llm: r.get::<_, i64>(6)? != 0,
                     },
                 );
             }
@@ -118,10 +122,10 @@ impl LoadedGraph {
             )?;
             let mut rows = stmt.query([sid])?;
             while let Some(r) = rows.next()? {
-                let child: ContextNodeId = r.get(0)?;
-                let ord: i64 = r.get(1)?;
-                let parent: ContextNodeId = r.get(2)?;
-                edges.entry(child).or_default().push((ord, parent));
+                edges
+                    .entry(r.get(0)?)
+                    .or_default()
+                    .push((r.get(1)?, r.get(2)?));
             }
         }
         let mut pruned = HashSet::new();
@@ -604,6 +608,81 @@ pub fn effective_system_prompt(conn: &Connection, sid: SessionId) -> Result<(Str
     Ok((out, hash))
 }
 
+fn validate_block_payload(
+    conn: &Connection,
+    model_id: crate::id::ModelId,
+    kind: &str,
+    payload: &Value,
+) -> Result<()> {
+    match kind {
+        "content_block" => {
+            let (modalities, _, _, protocol) =
+                crate::catalog::available_capabilities(conn, model_id)?;
+            let content = payload
+                .get("content")
+                .ok_or_else(|| Error::bad("content_block requires payload.content"))?;
+            crate::media::validate_message(conn, content, protocol, &modalities)?;
+        }
+        "system_block" => {
+            let text = payload
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::bad("system_block requires payload.text string"))?;
+            if text.trim().is_empty() || text.len() > 256 * 1024 {
+                return Err(Error::bad(
+                    "system_block text must be nonempty and at most 256 KiB",
+                ));
+            }
+        }
+        "checkpoint" => {
+            let summary = payload
+                .get("summary")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::bad("checkpoint requires payload.summary string"))?;
+            if summary.trim().is_empty() {
+                return Err(Error::bad("checkpoint summary must be nonempty"));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn insert_parent_edges(
+    tx: &mut DbTx<'_>,
+    sid: SessionId,
+    child_id: ContextNodeId,
+    parents: &[ContextNodeId],
+    ts: &str,
+) -> Result<()> {
+    let mut_scope = session_mut_scope(sid);
+    for (ord, pid) in parents.iter().enumerate() {
+        let eseq = next_origin_seq(tx, &mut_scope, tx.node_id)?;
+        tx.prepare_cached(
+            "INSERT INTO context_edges(session_id, child_id, parent_id, ord, deleted, hlc_ts, origin_node_id, origin_seq)
+             VALUES(?1, ?2, ?3, ?4, 0, ?5, ?6, ?7)",
+        )?
+        .execute(params![sid, child_id, pid, ord as i64, ts, tx.node_id, eseq])?;
+    }
+    Ok(())
+}
+
+fn set_session_active_head_row(
+    tx: &mut DbTx<'_>,
+    sid: SessionId,
+    nid: ContextNodeId,
+    ts: &str,
+    now: i64,
+) -> Result<()> {
+    let rev = next_catalog_rev(tx)?;
+    tx.prepare_cached(
+        "UPDATE sessions SET active_head=?2, active_head_ts=?3, updated_at=max(updated_at,?4), sync_rev=?5
+         WHERE id=?1 AND deleted=0",
+    )?
+    .execute(params![sid, nid, ts, now, rev])?;
+    Ok(())
+}
+
 /// Inserts a non-message graph node (`system_block`, `content_block`, `checkpoint`, `custom`)
 /// with optional ordered parent edges and optional initial layout.
 #[allow(clippy::too_many_arguments)]
@@ -624,32 +703,7 @@ pub fn insert_graph_node(
         return Err(Error::bad(format!("invalid graph node kind {kind}")));
     }
     let cur_sess = session(tx, sid)?;
-    if kind == "content_block" {
-        let (modalities, _, _, protocol) =
-            crate::catalog::available_capabilities(tx, cur_sess.model_id)?;
-        let content = payload
-            .get("content")
-            .ok_or_else(|| Error::bad("content_block requires payload.content"))?;
-        crate::media::validate_message(tx, content, protocol, &modalities)?;
-    } else if kind == "system_block" {
-        let text = payload
-            .get("text")
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::bad("system_block requires payload.text string"))?;
-        if text.trim().is_empty() || text.len() > 256 * 1024 {
-            return Err(Error::bad(
-                "system_block text must be nonempty and at most 256 KiB",
-            ));
-        }
-    } else if kind == "checkpoint" {
-        let summary = payload
-            .get("summary")
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::bad("checkpoint requires payload.summary string"))?;
-        if summary.trim().is_empty() {
-            return Err(Error::bad("checkpoint summary must be nonempty"));
-        }
-    }
+    validate_block_payload(tx, cur_sess.model_id, kind, payload)?;
 
     let mut dedup_parents = Vec::with_capacity(parent_ids.len());
     let mut seen = HashSet::new();
@@ -693,14 +747,7 @@ pub fn insert_graph_node(
         seq
     ])?;
 
-    for (ord, pid) in dedup_parents.iter().enumerate() {
-        let eseq = next_origin_seq(tx, &mut_scope, tx.node_id)?;
-        tx.prepare_cached(
-            "INSERT INTO context_edges(session_id, child_id, parent_id, ord, deleted, hlc_ts, origin_node_id, origin_seq)
-             VALUES(?1, ?2, ?3, ?4, 0, ?5, ?6, ?7)",
-        )?
-        .execute(params![sid, nid, pid, ord as i64, ts, tx.node_id, eseq])?;
-    }
+    insert_parent_edges(tx, sid, nid, &dedup_parents, &ts)?;
 
     if let Some((x, y)) = layout {
         let lseq = next_origin_seq(tx, &mut_scope, tx.node_id)?;
@@ -713,18 +760,8 @@ pub fn insert_graph_node(
     }
 
     if kind == "content_block" {
-        let mut att_refs = HashSet::new();
-        collect_attachment_ids_from_value(payload, &mut att_refs);
-        if !att_refs.is_empty() {
-            // Track attachment references so cluster sync knows which blobs belong to this session.
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO item_attachments(session_id, item_id, attachment_id)
-                 VALUES(?1, ?2, ?3) ON CONFLICT DO NOTHING",
-            )?;
-            for aid in att_refs {
-                stmt.execute(params![sid, nid.as_str(), aid])?;
-            }
-        }
+        // Track attachment references so cluster sync knows which blobs belong to this session.
+        index_content_block_attachments_value(tx.conn, sid, nid, payload, false)?;
     }
 
     // Non-conversation checkpoints/custom/blocks attached as active head inherit their primary
@@ -749,12 +786,7 @@ pub fn insert_graph_node(
             .execute(params![nid, sid, tx.node_id, sseq])?;
         }
         let now = crate::utc::now_ms();
-        let rev = next_catalog_rev(tx)?;
-        tx.prepare_cached(
-            "UPDATE sessions SET active_head=?2, active_head_ts=?3, updated_at=max(updated_at,?4), sync_rev=?5
-             WHERE id=?1 AND deleted=0",
-        )?
-        .execute(params![sid, nid, ts, now, rev])?;
+        set_session_active_head_row(tx, sid, nid, &ts, now)?;
         tx.stage_catalog();
     }
 
@@ -838,15 +870,7 @@ pub fn enqueue_message_with_parents(
         nseq
     ])?;
 
-    let mut_scope = session_mut_scope(sid);
-    for (ord, pid) in dedup_parents.iter().enumerate() {
-        let eseq = next_origin_seq(tx, &mut_scope, tx.node_id)?;
-        tx.prepare_cached(
-            "INSERT INTO context_edges(session_id, child_id, parent_id, ord, deleted, hlc_ts, origin_node_id, origin_seq)
-             VALUES(?1, ?2, ?3, ?4, 0, ?5, ?6, ?7)",
-        )?
-        .execute(params![sid, nid, pid, ord as i64, ts, tx.node_id, eseq])?;
-    }
+    insert_parent_edges(tx, sid, nid, &dedup_parents, &ts)?;
 
     // Remove item from pending/unattached now that it is placed in the graph.
     tx.prepare_cached("DELETE FROM unattached_items WHERE session_id=?1 AND item_id=?2")?
@@ -855,12 +879,7 @@ pub fn enqueue_message_with_parents(
         .execute(params![sid, item_id])?;
 
     let now = crate::utc::now_ms();
-    let rev = next_catalog_rev(tx)?;
-    tx.prepare_cached(
-        "UPDATE sessions SET active_head=?2, active_head_ts=?3, updated_at=max(updated_at,?4), sync_rev=?5
-         WHERE id=?1 AND deleted=0",
-    )?
-    .execute(params![sid, nid, ts, now, rev])?;
+    set_session_active_head_row(tx, sid, nid, &ts, now)?;
 
     rebuild_session_leaves(tx, sid)?;
     crate::cluster::ledger::reconcile_active_context(tx, sid)?;
@@ -1096,65 +1115,11 @@ fn build_session_graph_view(
     ceiling: &crate::cluster::gov::LocalCapCeiling,
 ) -> Result<SessionGraphView> {
     let sess = session(conn, sid)?;
-
-    struct NodeRow {
-        depth: i64,
-        kind: String,
-        item_id: Option<ItemId>,
-        turn_group_id: Option<String>,
-        payload: String,
-        send_to_llm: bool,
-    }
-
-    let mut nodes: HashMap<ContextNodeId, NodeRow> = HashMap::new();
-    {
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, depth, kind, item_id, turn_group_id, payload, send_to_llm
-             FROM context_nodes WHERE session_id=?1",
-        )?;
-        let mut rows = stmt.query([sid])?;
-        while let Some(r) = rows.next()? {
-            let id: ContextNodeId = r.get(0)?;
-            nodes.insert(
-                id,
-                NodeRow {
-                    depth: r.get(1)?,
-                    kind: r.get(2)?,
-                    item_id: r.get(3)?,
-                    turn_group_id: r.get(4)?,
-                    payload: r.get(5)?,
-                    send_to_llm: r.get::<_, i64>(6)? != 0,
-                },
-            );
-        }
-    }
-
-    let mut raw_edges: HashMap<ContextNodeId, Vec<(i64, ContextNodeId)>> = HashMap::new();
-    {
-        let mut stmt = conn.prepare_cached(
-            "SELECT child_id, ord, parent_id FROM context_edges
-             WHERE session_id=?1 AND deleted=0
-             ORDER BY child_id, ord ASC, parent_id ASC",
-        )?;
-        let mut rows = stmt.query([sid])?;
-        while let Some(r) = rows.next()? {
-            raw_edges
-                .entry(r.get(0)?)
-                .or_default()
-                .push((r.get(1)?, r.get(2)?));
-        }
-    }
-
-    let mut pruned_roots: HashSet<ContextNodeId> = HashSet::new();
-    {
-        let mut stmt = conn.prepare_cached(
-            "SELECT context_node_id FROM pruned_context_nodes WHERE session_id=?1",
-        )?;
-        let mut rows = stmt.query([sid])?;
-        while let Some(r) = rows.next()? {
-            pruned_roots.insert(r.get(0)?);
-        }
-    }
+    let LoadedGraph {
+        nodes,
+        edges: raw_edges,
+        pruned: pruned_roots,
+    } = LoadedGraph::load(conn, sid)?;
 
     let parents_of = |nid: ContextNodeId| -> Vec<(i64, ContextNodeId)> {
         raw_edges.get(&nid).cloned().unwrap_or_default()
@@ -1883,24 +1848,7 @@ async fn update_node(
                         "only system_block and content_block nodes can be edited in place",
                     ));
                 }
-                if kind == "content_block" {
-                    let (modalities, _, _, protocol) =
-                        crate::catalog::available_capabilities(tx, cur.model_id)?;
-                    let content = payload
-                        .get("content")
-                        .ok_or_else(|| Error::bad("content_block requires payload.content"))?;
-                    crate::media::validate_message(tx, content, protocol, &modalities)?;
-                } else {
-                    let text = payload
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| Error::bad("system_block requires payload.text string"))?;
-                    if text.trim().is_empty() || text.len() > 256 * 1024 {
-                        return Err(Error::bad(
-                            "system_block text must be nonempty and at most 256 KiB",
-                        ));
-                    }
-                }
+                validate_block_payload(tx, cur.model_id, &kind, &payload)?;
                 let ts = tx.tick_hlc()?;
                 let mseq = next_origin_seq(tx, &session_mut_scope(sid), tx.node_id)?;
                 tx.prepare_cached(
@@ -1910,21 +1858,7 @@ async fn update_node(
                 )?
                 .execute(params![nid, sid, payload, ts, tx.node_id, mseq])?;
                 if kind == "content_block" {
-                    tx.prepare_cached(
-                        "DELETE FROM item_attachments WHERE session_id=?1 AND item_id=?2",
-                    )?
-                    .execute(params![sid, nid.as_str()])?;
-                    let mut att_refs = HashSet::new();
-                    collect_attachment_ids_from_value(&payload, &mut att_refs);
-                    if !att_refs.is_empty() {
-                        let mut stmt = tx.prepare_cached(
-                            "INSERT INTO item_attachments(session_id, item_id, attachment_id)
-                             VALUES(?1, ?2, ?3) ON CONFLICT DO NOTHING",
-                        )?;
-                        for aid in att_refs {
-                            stmt.execute(params![sid, nid.as_str(), aid])?;
-                        }
-                    }
+                    index_content_block_attachments_value(tx.conn, sid, nid, &payload, true)?;
                 }
                 tx.invalidate_validation(sid);
                 touch_session_body(tx, sid)?;
@@ -2102,14 +2036,7 @@ async fn put_edge(
                 ))
             },
             move |s, (val, reset)| {
-                let view = s.bump_view_rev(sid);
-                if reset {
-                    s.bump_reset_gen(sid);
-                    s.streams
-                        .publish_session(sid, "session.reset", json!({ "view": view }));
-                }
-                s.streams
-                    .publish_session(sid, "graph.updated", json!({ "view": view }));
+                publish_edge_change(s, sid, reset);
                 Ok(val)
             },
         )
@@ -2166,19 +2093,23 @@ async fn delete_edge(
                 Ok(!matches!(changed, ActiveContextChange::Unchanged))
             },
             move |s, reset| {
-                let view = s.bump_view_rev(sid);
-                if reset {
-                    s.bump_reset_gen(sid);
-                    s.streams
-                        .publish_session(sid, "session.reset", json!({ "view": view }));
-                }
-                s.streams
-                    .publish_session(sid, "graph.updated", json!({ "view": view }));
+                publish_edge_change(s, sid, reset);
                 Ok(())
             },
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn publish_edge_change(s: &mut store::Store, sid: SessionId, reset: bool) {
+    let view = s.bump_view_rev(sid);
+    if reset {
+        s.bump_reset_gen(sid);
+        s.streams
+            .publish_session(sid, "session.reset", json!({ "view": view }));
+    }
+    s.streams
+        .publish_session(sid, "graph.updated", json!({ "view": view }));
 }
 
 async fn patch_layout(
