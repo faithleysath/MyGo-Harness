@@ -10276,7 +10276,8 @@
           "global_v6",
           "preferred_relay",
           "relay_latencies",
-          "captive_portal"
+          "captive_portal",
+          "nat4_profile"
         ],
         "properties": {
           "udp_v4": {
@@ -10366,6 +10367,17 @@
                 "type": "null"
               }
             ]
+          },
+          "nat4_profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "按需 STUN 探测得到的本机 IPv4 NAT4 细粒度硬件画像（如 step/multi_queue/pba/multi_blade/quasi_cone/split_eim）。"
           }
         }
       },
@@ -10561,6 +10573,7 @@
             "type": "string",
             "enum": [
               "direct",
+              "direct_nat4",
               "relay",
               "peer_relay",
               "custom",
@@ -10648,6 +10661,7 @@
           "congestion_events",
           "spurious_congestion_events",
           "connected_since",
+          "nat4_strategy",
           "paths"
         ],
         "properties": {
@@ -10655,6 +10669,7 @@
             "type": "string",
             "enum": [
               "direct",
+              "direct_nat4",
               "relay",
               "peer_relay",
               "mixed",
@@ -10762,6 +10777,17 @@
           "connected_since": {
             "type": "integer",
             "format": "int64"
+          },
+          "nat4_strategy": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "当使用 direct_nat4 直连路径时命中的 UDP 打洞策略名。"
           },
           "paths": {
             "type": "array",

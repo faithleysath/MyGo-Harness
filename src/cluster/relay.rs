@@ -21,6 +21,8 @@ use n0_watcher::Watchable;
 use tokio::sync::mpsc;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+use crate::cluster::punch::MYGO_NAT4_DIRECT_TRANSPORT_ID;
+
 /// Custom transport ID for MyGo 1-hop peer-assisted signaling and relay ("MYGORLY1").
 pub const MYGO_PEER_RELAY_TRANSPORT_ID: u64 = 0x4D59_474F_524C_5931;
 pub const RELAY_STREAM_MAGIC: u8 = 0x52; // 'R'
@@ -33,6 +35,7 @@ const OP_FORWARD: u8 = 1;
 const OP_DELIVER: u8 = 2;
 
 const IPV6_RTT_ADVANTAGE: Duration = Duration::from_millis(3);
+const NAT4_CUSTOM_TIEBREAK: Duration = Duration::from_millis(1);
 const RTT_SWITCHING_MIN: Duration = Duration::from_millis(5);
 
 #[derive(Debug)]
@@ -532,6 +535,10 @@ impl ClusterPathSelector {
             AddrKind::Custom(id) if id == MYGO_PEER_RELAY_TRANSPORT_ID => {
                 (PathTier::BackupPeerRelay, 0)
             }
+            AddrKind::Custom(id) if id == MYGO_NAT4_DIRECT_TRANSPORT_ID => (
+                PathTier::PrimaryIp,
+                NAT4_CUSTOM_TIEBREAK.as_nanos() as i128,
+            ),
             AddrKind::Custom(_) => (PathTier::PrimaryIp, 0),
         };
         (tier, (rtt.as_nanos() as i128).saturating_add(bias))

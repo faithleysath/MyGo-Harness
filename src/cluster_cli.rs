@@ -1383,6 +1383,9 @@ fn print_status(st: &Value) {
     if !pub_addrs.is_empty() {
         println!("  Public:     {}", pub_addrs.join(", "));
     }
+    if let Some(nat4) = me["net"]["nat4_profile"].as_str().filter(|v| !v.is_empty()) {
+        println!("  NAT4:       {nat4}");
+    }
     let desc = v_str(me, "description");
     if !desc.is_empty() {
         println!("  Desc:       {desc}");
@@ -1425,9 +1428,17 @@ fn print_status(st: &Value) {
             } else if online {
                 if let Some(c) = p["connection"].as_object() {
                     let pt = c.get("path_type").and_then(Value::as_str).unwrap_or("");
+                    let strat = c
+                        .get("nat4_strategy")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    let label = match strat {
+                        Some(st) if pt == "direct_nat4" => format!("{pt}({st})"),
+                        _ => pt.to_owned(),
+                    };
                     match c.get("rtt_ms").and_then(Value::as_f64) {
-                        Some(ms) => format!("online {pt} {ms:.0}ms"),
-                        None => format!("online {pt}"),
+                        Some(ms) => format!("online {label} {ms:.0}ms"),
+                        None => format!("online {label}"),
                     }
                 } else {
                     "online".to_owned()

@@ -7,6 +7,7 @@ pub mod gov;
 pub mod identity;
 pub mod ledger;
 pub mod net;
+pub mod punch;
 pub mod relay;
 pub mod stun;
 pub mod sync;

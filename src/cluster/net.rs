@@ -42,6 +42,9 @@ use crate::{
             encode_endpoint_addrs, extract_known_ports, is_global_ip, list_peers, load_local_node,
             sanitize_addrs, save_local_public_addrs, self_peer_info, upsert_peer_if_gen_with_live,
         },
+        punch::{
+            Nat4DirectHub, Nat4DirectTransport, PunchAnswer, PunchOffer, is_nat4_addr,
+        },
         relay::{ClusterPathSelector, PeerRelayHub, PeerRelayTransport, format_peer_relay_addr},
         stun::probe_public_ips,
         sync::SyncEngine,
@@ -53,7 +56,7 @@ pub const CLUSTER_ALPN: &[u8] = b"mygo/cluster/1";
 pub const CAP_ALPN: &[u8] = b"mygo/cap/1";
 pub const EXEC_ALPN: &[u8] = b"mygo/exec/1";
 const JOIN_ALPN: &[u8] = b"mygo/join/1";
-pub const CLUSTER_WIRE_VERSION: u16 = 6;
+pub const CLUSTER_WIRE_VERSION: u16 = 7;
 const INCOMPATIBLE_WIRE: &str = "incompatible wire version; upgrade all nodes";
 const MAX_CAP_CONNS_PER_PEER: usize = 4;
 const MAX_EXEC_CONNS_PER_PEER: usize = 2;
@@ -160,6 +163,7 @@ pub struct SelfNetReport {
     pub preferred_relay: Option<String>,
     pub relay_latencies: Vec<RelayLatencyView>,
     pub captive_portal: Option<bool>,
+    pub nat4_profile: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -217,6 +221,7 @@ pub struct PeerConnectionInfo {
     pub congestion_events: u64,
     pub spurious_congestion_events: u64,
     pub connected_since: i64,
+    pub nat4_strategy: Option<String>,
     pub paths: Vec<PeerPathView>,
 }
 
@@ -232,13 +237,24 @@ fn round2(ms: f64) -> f64 {
     (ms * 100.0).round() / 100.0
 }
 
-fn format_transport_addr(addr: &TransportAddr) -> (&'static str, String) {
+fn path_is_nat4(addr: &TransportAddr) -> bool {
+    matches!(addr, TransportAddr::Custom(c) if is_nat4_addr(c))
+}
+
+fn format_transport_addr(addr: &TransportAddr, punch_hub: &Nat4DirectHub) -> (&'static str, String) {
     match addr {
         TransportAddr::Ip(sa) => ("direct", sa.to_string()),
         TransportAddr::Relay(url) => ("relay", url.to_string()),
         TransportAddr::Custom(c) => {
             if let Some(via) = format_peer_relay_addr(c) {
                 ("peer_relay", via)
+            } else if is_nat4_addr(c) {
+                (
+                    "direct_nat4",
+                    punch_hub
+                        .format_addr(c)
+                        .unwrap_or_else(|| format!("nat4:{c:?}")),
+                )
             } else {
                 ("custom", format!("{c:?}"))
             }
@@ -281,7 +297,7 @@ fn ticket_mac_input(ticket_id: &str, transcript: &[u8]) -> Vec<u8> {
 fn conn_direct_rtt_ms(conn: &Connection) -> Option<f64> {
     let mut best: Option<f64> = None;
     for p in conn.paths().iter() {
-        if p.is_ip() {
+        if p.is_ip() || path_is_nat4(p.remote_addr()) {
             let ms = round2(p.stats().rtt.as_secs_f64() * 1000.0);
             if p.is_selected() {
                 return Some(ms);
@@ -290,6 +306,20 @@ fn conn_direct_rtt_ms(conn: &Connection) -> Option<f64> {
         }
     }
     best
+}
+
+fn conn_selected_rtt_ms(conn: &Connection) -> f64 {
+    for p in conn.paths().iter() {
+        if p.is_selected() {
+            return p.stats().rtt.as_secs_f64() * 1000.0;
+        }
+    }
+    let min_ms = conn
+        .paths()
+        .iter()
+        .map(|p| p.stats().rtt.as_secs_f64() * 1000.0)
+        .fold(f64::INFINITY, f64::min);
+    if min_ms.is_finite() { min_ms } else { 150.0 }
 }
 
 fn endpoint_udp_ports(endpoint: &Endpoint) -> (Option<u16>, Option<u16>) {
@@ -325,7 +355,7 @@ fn summarize_net_report(r: &NetReport) -> PeerNetSummary {
     }
 }
 
-fn format_self_net_report(r: &NetReport) -> SelfNetReport {
+fn format_self_net_report(r: &NetReport, nat4_profile: Option<String>) -> SelfNetReport {
     let mut best: BTreeMap<String, Duration> = BTreeMap::new();
     for (_, url, lat) in r.relay_latency.iter() {
         let key = url.to_string();
@@ -357,6 +387,7 @@ fn format_self_net_report(r: &NetReport) -> SelfNetReport {
         preferred_relay: r.preferred_relay.as_ref().map(ToString::to_string),
         relay_latencies,
         captive_portal: r.captive_portal,
+        nat4_profile,
     }
 }
 
@@ -450,6 +481,7 @@ pub struct ClusterNet {
     membership_gen_fast: AtomicI64,
     local_node_id: String,
     relay_hub: Arc<PeerRelayHub>,
+    punch_hub: Arc<Nat4DirectHub>,
     dns: Arc<DomainResolver>,
     external_addrs: Mutex<ExternalAddrState>,
     peers: Mutex<HashMap<String, PeerEntry>>,
@@ -746,6 +778,7 @@ impl ClusterNet {
         let secret_key = local.iroh_secret_key_obj();
         let local_iroh_id = secret_key.public().to_string();
         let relay_hub = PeerRelayHub::new(secret_key.public());
+        let punch_hub = Nat4DirectHub::new();
         Arc::new(Self {
             db,
             endpoint: OnceCell::new(),
@@ -763,6 +796,7 @@ impl ClusterNet {
             active_tickets: Mutex::default(),
             local_node_id: local.node_id,
             relay_hub,
+            punch_hub,
             dns: Arc::new(DomainResolver::default()),
             external_addrs: Mutex::default(),
             peers: Mutex::default(),
@@ -802,6 +836,7 @@ impl ClusterNet {
         .secret_key(self.secret_key.clone())
         .transport_config(transport)
         .add_custom_transport(PeerRelayTransport::new(self.relay_hub.clone()))
+        .add_custom_transport(Nat4DirectTransport::new(self.punch_hub.clone()))
         .path_selector(Arc::new(ClusterPathSelector))
         .alpns(vec![
             CLUSTER_ALPN.to_vec(),
@@ -917,6 +952,8 @@ impl ClusterNet {
             if !self.config.local_only {
                 self.tasks
                     .spawn(self.clone().stun_fallback_loop(endpoint.clone()));
+                self.tasks
+                    .spawn(self.clone().punch_upgrade_loop(endpoint.clone()));
             }
         }
         Ok(endpoint)
@@ -1086,7 +1123,11 @@ impl ClusterNet {
     async fn net_report_watch_loop(self: Arc<Self>, endpoint: Endpoint) {
         use iroh::Watcher as _;
         let mut watcher = endpoint.net_report();
+        let mut last_v4 = None;
+        let mut last_varies = None;
         if let Some(ref rep) = watcher.get() {
+            last_v4 = rep.global_v4.map(|a| *a.ip());
+            last_varies = rep.mapping_varies_by_dest_ipv4;
             self.presence.set_local_net(Some(summarize_net_report(rep)));
             self.on_net_report_addrs(&endpoint, rep).await;
         }
@@ -1103,6 +1144,13 @@ impl ClusterNet {
             self.presence
                 .set_local_net(next.as_ref().map(summarize_net_report));
             if let Some(ref rep) = next {
+                let cur_v4 = rep.global_v4.map(|a| *a.ip());
+                let cur_varies = rep.mapping_varies_by_dest_ipv4;
+                if cur_v4 != last_v4 || cur_varies != last_varies {
+                    last_v4 = cur_v4;
+                    last_varies = cur_varies;
+                    self.punch_hub.on_network_change();
+                }
                 self.on_net_report_addrs(&endpoint, rep).await;
             }
         }
@@ -1127,7 +1175,10 @@ impl ClusterNet {
         use iroh::Watcher as _;
         let ep = self.endpoint.get().and_then(|e| e.as_ref())?;
         let rep = ep.net_report().get()?;
-        Some(format_self_net_report(&rep))
+        Some(format_self_net_report(
+            &rep,
+            self.punch_hub.cached_profile_label(),
+        ))
     }
 
     pub fn iroh_metrics(&self) -> Option<IrohMetricsSnapshot> {
@@ -1174,6 +1225,7 @@ impl ClusterNet {
         let mut cwnd_bytes: Option<u64> = None;
         let mut mtu: Option<u16> = None;
         let mut has_direct = false;
+        let mut has_nat4 = false;
         let mut has_relay = false;
         let mut has_peer_relay = false;
         let mut tx_bytes = 0u64;
@@ -1184,8 +1236,11 @@ impl ClusterNet {
         let mut spurious_congestion_events = 0u64;
         for p in path_list.iter() {
             let st = p.stats();
-            let (kind, addr) = format_transport_addr(p.remote_addr());
-            let local_addr = format_local_addr(p.local_addr());
+            let (kind, addr) = format_transport_addr(p.remote_addr(), &self.punch_hub);
+            let local_addr = format_local_addr(p.local_addr()).or_else(|| match p.remote_addr() {
+                TransportAddr::Custom(c) if is_nat4_addr(c) => self.punch_hub.local_addr_for(c),
+                _ => None,
+            });
             let p_rtt = round2(st.rtt.as_secs_f64() * 1000.0);
             let p_tx = st.udp_tx.bytes;
             let p_rx = st.udp_rx.bytes;
@@ -1198,6 +1253,8 @@ impl ClusterNet {
                 spurious_congestion_events.saturating_add(st.spurious_congestion_events);
             if kind == "direct" {
                 has_direct = true;
+            } else if kind == "direct_nat4" {
+                has_nat4 = true;
             } else if kind == "relay" {
                 has_relay = true;
             } else if kind == "peer_relay" {
@@ -1230,13 +1287,22 @@ impl ClusterNet {
         }
         let path_type = match selected_kind {
             Some("direct") => "direct",
+            Some("direct_nat4") => "direct_nat4",
             Some("relay") => "relay",
             Some("peer_relay") => "peer_relay",
-            _ if has_direct && (has_relay || has_peer_relay) => "mixed",
+            _ if (has_direct || has_nat4) && (has_relay || has_peer_relay) => "mixed",
             _ if has_direct => "direct",
+            _ if has_nat4 => "direct_nat4",
             _ if has_relay => "relay",
             _ if has_peer_relay => "peer_relay",
             _ => "unknown",
+        };
+        let nat4_strategy = if has_nat4 {
+            self.punch_hub
+                .peer_strategy(entry.conn.remote_id())
+                .map(ToOwned::to_owned)
+        } else {
+            None
         };
         let loss_rate = if sent_packets > 0 {
             ((lost_packets as f64 / sent_packets as f64) * 10000.0).round() / 10000.0
@@ -1259,6 +1325,7 @@ impl ClusterNet {
             congestion_events,
             spurious_congestion_events,
             connected_since: entry.connected_since,
+            nat4_strategy,
             paths,
         })
     }
@@ -1530,6 +1597,11 @@ impl ClusterNet {
             }
         }
         if include_peer_relay {
+            if let Ok(peer_ep) = peer.iroh_endpoint_id.parse::<EndpointId>()
+                && let Some(nat4_addr) = self.punch_hub.active_addr_for_peer(peer_ep)
+            {
+                addr = addr.with_addrs([TransportAddr::Custom(nat4_addr)]);
+            }
             let relay_addrs = self
                 .relay_hub
                 .pick_relay_addrs(&peer.iroh_endpoint_id, |h| self.peer_direct_rtt_by_iroh(h));
@@ -1618,6 +1690,7 @@ impl ClusterNet {
         if let Some(ep) = remote_ep {
             self.relay_hub.unregister_peer(&ep.to_string());
         }
+        self.punch_hub.unregister_peer(node_id, remote_ep);
         self.connected_peers.lock().unwrap().peers.remove(node_id);
         self.peer_rpc_sems.remove(node_id);
         let plane = self.exec_plane.lock().unwrap().as_ref().and_then(Weak::upgrade);
@@ -1655,6 +1728,7 @@ impl ClusterNet {
         self.drain_aux_all(AuxKind::Cap, 2, b"cluster changed");
         self.drain_aux_all(AuxKind::Exec, 2, b"cluster changed");
         self.relay_hub.clear_all();
+        self.punch_hub.clear_all();
         self.dialing.lock().unwrap().clear();
         self.peer_rpc_sems.clear();
         self.connected_peers.lock().unwrap().peers.clear();
@@ -1702,6 +1776,7 @@ impl ClusterNet {
         self.drain_aux_all(AuxKind::Cap, 0, b"shutdown");
         self.drain_aux_all(AuxKind::Exec, 0, b"shutdown");
         self.relay_hub.clear_all();
+        self.punch_hub.clear_all();
         if let Some(endpoint) = self.endpoint.get_or_init(|| async { None }).await {
             endpoint.close().await;
         }
@@ -2926,7 +3001,9 @@ impl ClusterNet {
                 && prev.membership_gen == mgen
                 && prev.conn.close_reason().is_none()
             {
-                if prev.is_outbound != is_outbound {
+                let upgrades_to_direct =
+                    conn_direct_rtt_ms(&prev.conn).is_none() && conn_direct_rtt_ms(&conn).is_some();
+                if !upgrades_to_direct && prev.is_outbound != is_outbound {
                     let keep_prev = (self.local_node_id < remote_id) == prev.is_outbound;
                     if keep_prev {
                         conn.close(4u32.into(), b"duplicate connection");
@@ -3041,5 +3118,337 @@ impl ClusterNet {
         if let Some(plane) = plane {
             plane.on_peer_connected(remote_id).await;
         }
+    }
+
+    async fn punch_upgrade_loop(self: Arc<Self>, endpoint: Endpoint) {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.stopping.cancelled() => return,
+                _ = endpoint.closed() => return,
+                _ = tick.tick() => {}
+            }
+            let current_gen = self.membership_gen();
+            let now_ms = crate::utc::now_ms();
+            let candidates: Vec<(String, EndpointId, f64, u16)> = {
+                let peers = self.peers.lock().unwrap();
+                let mut out = Vec::new();
+                for (node_id, entry) in peers.iter() {
+                    if entry.membership_gen != current_gen
+                        || entry.conn.close_reason().is_some()
+                        || self.local_node_id >= *node_id
+                        || now_ms.saturating_sub(entry.connected_since) < 5_000
+                    {
+                        continue;
+                    }
+                    if conn_direct_rtt_ms(&entry.conn).is_some() {
+                        continue;
+                    }
+                    let peer_ep = entry.conn.remote_id();
+                    if let Some(round) = self.punch_hub.can_attempt_peer(node_id, peer_ep) {
+                        out.push((
+                            node_id.clone(),
+                            peer_ep,
+                            conn_selected_rtt_ms(&entry.conn),
+                            round,
+                        ));
+                    }
+                }
+                out
+            };
+            for (peer_node_id, peer_ep, rtt_ms, round) in candidates {
+                let net = self.clone();
+                let ep = endpoint.clone();
+                self.tasks.spawn(async move {
+                    net.initiate_nat4_punch(&ep, peer_node_id, peer_ep, rtt_ms, round)
+                        .await;
+                });
+            }
+        }
+    }
+
+    async fn initiate_nat4_punch(
+        self: &Arc<Self>,
+        endpoint: &Endpoint,
+        peer_node_id: String,
+        peer_ep: EndpointId,
+        current_rtt_ms: f64,
+        round: u16,
+    ) {
+        let Some(sync) = self.handler.lock().unwrap().as_ref().and_then(Weak::upgrade) else {
+            return;
+        };
+        let (_, _, _, gen_cancel) = self.auth_context();
+        let Some((own_sock, mut own_profile, sampled_at)) =
+            self.punch_hub.sample_fresh_for_punch().await
+        else {
+            self.punch_hub
+                .record_attempt_result(&peer_node_id, false, None);
+            return;
+        };
+
+        let mut rand_buf = [0u8; 28];
+        if getrandom::fill(&mut rand_buf).is_err() {
+            self.punch_hub
+                .record_attempt_result(&peer_node_id, false, None);
+            return;
+        }
+        let mut session_id = u64::from_be_bytes(rand_buf[0..8].try_into().unwrap());
+        if session_id == 0 {
+            session_id = 1;
+        }
+        let punch_token: [u8; 16] = rand_buf[8..24].try_into().unwrap();
+        let seed = u32::from_be_bytes(rand_buf[24..28].try_into().unwrap());
+
+        let half_rtt_ms = ((current_rtt_ms / 2.0).round() as u64).clamp(15, 350);
+        let lead_ms = 60u64;
+        let start_delay_ms = (half_rtt_ms + lead_ms) as u16;
+        own_profile.sample_age_ms = sampled_at
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u16::MAX)) as u16;
+
+        let offer = PunchOffer {
+            session_id,
+            punch_token,
+            round,
+            seed,
+            start_delay_ms,
+            profile: own_profile.clone(),
+        };
+
+        let ans = match sync.send_punch_offer_rpc(&peer_node_id, offer).await {
+            Ok(a) => a,
+            Err(err) => {
+                tracing::debug!(peer = %peer_node_id, error = %err, "NAT4 PunchOffer RPC failed");
+                self.punch_hub
+                    .record_attempt_result(&peer_node_id, false, None);
+                return;
+            }
+        };
+        if !ans.accepted {
+            tracing::debug!(
+                peer = %peer_node_id,
+                reason = ans.reject_reason.as_deref().unwrap_or("rejected"),
+                "NAT4 PunchOffer declined by peer"
+            );
+            self.punch_hub
+                .record_attempt_result(&peer_node_id, false, None);
+            return;
+        }
+        let Some(mut peer_profile) = ans.profile.filter(|p| p.validate()) else {
+            self.punch_hub
+                .record_attempt_result(&peer_node_id, false, None);
+            return;
+        };
+        peer_profile.sample_age_ms = peer_profile
+            .sample_age_ms
+            .saturating_add(half_rtt_ms as u16);
+
+        let peer_learned_at = std::time::Instant::now();
+        let start_at = tokio::time::Instant::now() + Duration::from_millis(lead_ms);
+        tracing::info!(
+            peer = %peer_node_id,
+            own = %own_profile.label(),
+            remote = %peer_profile.label(),
+            round,
+            "starting coordinated NAT4 UDP hole punch"
+        );
+
+        let outcome = self
+            .punch_hub
+            .clone()
+            .run_punch(
+                peer_ep,
+                session_id,
+                punch_token,
+                true,
+                round,
+                seed,
+                start_at,
+                own_sock,
+                own_profile,
+                peer_profile,
+                peer_learned_at,
+                gen_cancel,
+                &self.tasks,
+            )
+            .await;
+
+        let Some(outcome) = outcome else {
+            tracing::debug!(peer = %peer_node_id, round, "NAT4 UDP hole punch round did not lock");
+            self.punch_hub
+                .record_attempt_result(&peer_node_id, false, None);
+            return;
+        };
+
+        tracing::info!(
+            peer = %peer_node_id,
+            remote = %outcome.remote,
+            local = %outcome.local,
+            strategy = outcome.strategy,
+            "NAT4 UDP hole punched; upgrading QUIC connection"
+        );
+        match self
+            .upgrade_peer_to_nat4(endpoint, &peer_node_id, peer_ep, outcome.nat4_addr)
+            .await
+        {
+            Ok(()) => {
+                self.punch_hub
+                    .record_attempt_result(&peer_node_id, true, Some(outcome.strategy));
+            }
+            Err(err) => {
+                tracing::debug!(
+                    peer = %peer_node_id,
+                    strategy = outcome.strategy,
+                    error = %err,
+                    "NAT4 QUIC upgrade dial failed; keeping existing relay connection"
+                );
+                self.punch_hub
+                    .record_attempt_result(&peer_node_id, false, Some(outcome.strategy));
+            }
+        }
+    }
+
+    pub(crate) async fn handle_punch_offer(
+        self: &Arc<Self>,
+        from_peer: &str,
+        offer: PunchOffer,
+    ) -> PunchAnswer {
+        let reject = |reason: &str| PunchAnswer {
+            accepted: false,
+            profile: None,
+            reject_reason: Some(reason.to_owned()),
+        };
+        if self.config.local_only {
+            return reject("local_only");
+        }
+        if offer.session_id == 0 || offer.start_delay_ms > 2000 || !offer.profile.validate() {
+            return reject("invalid_offer");
+        }
+        let offer_rx_at = std::time::Instant::now();
+        let (_, _, _, gen_cancel) = self.auth_context();
+        let Some((peer_ep, already_direct)) = self.with_active_peer(from_peer, |e| {
+            (e.conn.remote_id(), conn_direct_rtt_ms(&e.conn).is_some())
+        }) else {
+            return reject("peer_not_active");
+        };
+        if already_direct {
+            return reject("already_direct");
+        }
+        let Some((own_sock, mut own_profile, sampled_at)) =
+            self.punch_hub.sample_fresh_for_punch().await
+        else {
+            return reject("stun_unavailable");
+        };
+        own_profile.sample_age_ms = sampled_at
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u16::MAX)) as u16;
+        let reply_profile = own_profile.clone();
+
+        let start_at =
+            tokio::time::Instant::now() + Duration::from_millis(u64::from(offer.start_delay_ms));
+        let hub = self.punch_hub.clone();
+        let tasks = self.tasks.clone();
+        let peer_label = from_peer.to_owned();
+        self.tasks.spawn(async move {
+            if let Some(outcome) = hub
+                .run_punch(
+                    peer_ep,
+                    offer.session_id,
+                    offer.punch_token,
+                    false,
+                    offer.round,
+                    offer.seed,
+                    start_at,
+                    own_sock,
+                    own_profile,
+                    offer.profile,
+                    offer_rx_at,
+                    gen_cancel,
+                    &tasks,
+                )
+                .await
+            {
+                tracing::info!(
+                    peer = %peer_label,
+                    remote = %outcome.remote,
+                    local = %outcome.local,
+                    strategy = outcome.strategy,
+                    "NAT4 UDP hole punched (responder ready for QUIC upgrade)"
+                );
+            }
+        });
+
+        PunchAnswer {
+            accepted: true,
+            profile: Some(reply_profile),
+            reject_reason: None,
+        }
+    }
+
+    async fn upgrade_peer_to_nat4(
+        self: &Arc<Self>,
+        endpoint: &Endpoint,
+        peer_node_id: &str,
+        peer_ep: EndpointId,
+        nat4_addr: iroh_base::CustomAddr,
+    ) -> Result<()> {
+        let (mgen, cluster_id, root_pubkey, gen_cancel) = self.auth_context();
+        let Some(root_pk) = root_pubkey else {
+            return Err(Error::bad("node not in cluster"));
+        };
+        let addr = EndpointAddr::new(peer_ep).with_addrs([TransportAddr::Custom(nat4_addr)]);
+        let conn = tokio::select! {
+            _ = gen_cancel.cancelled() => return Err(Error::conflict("membership changed during NAT4 upgrade")),
+            res = tokio::time::timeout(Duration::from_secs(5), endpoint.connect(addr, CLUSTER_ALPN)) => {
+                match res {
+                    Ok(Ok(conn)) => conn,
+                    Ok(Err(e)) => return Err(Error::internal(format!("NAT4 connect failed: {e}"))),
+                    Err(_) => return Err(Error::internal("NAT4 connect timed out")),
+                }
+            }
+        };
+        if conn.remote_id() != peer_ep {
+            conn.close(1u32.into(), b"endpoint id mismatch");
+            return Err(Error::bad("peer transport identity mismatch"));
+        }
+        let res = tokio::select! {
+            _ = gen_cancel.cancelled() => {
+                conn.close(2u32.into(), b"cluster changed");
+                return Err(Error::conflict("membership changed during NAT4 handshake"));
+            }
+            r = tokio::time::timeout(
+                HANDSHAKE_TIMEOUT,
+                self.authenticate_outbound(
+                    &conn,
+                    CLUSTER_ALPN,
+                    &cluster_id,
+                    &root_pk,
+                    Some(peer_node_id),
+                    b"mygo-auth-srv",
+                    b"mygo-auth-cli",
+                ),
+            ) => r,
+        };
+        let (remote_peer, observed) = match res {
+            Ok(Ok(info)) => info,
+            Ok(Err(e)) => {
+                close_auth_failure(&conn, &e);
+                return Err(e);
+            }
+            Err(_) => {
+                conn.close(1u32.into(), b"auth timeout");
+                return Err(Error::internal("NAT4 auth timed out"));
+            }
+        };
+        self.record_observed_addr(observed.as_deref()).await;
+        self.register_peer_conn(conn, remote_peer, true, mgen, gen_cancel)
+            .await;
+        Ok(())
     }
 }

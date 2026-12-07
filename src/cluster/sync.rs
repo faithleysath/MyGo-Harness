@@ -34,6 +34,7 @@ use crate::{
             ClusterNet, RPC_BODY_MAX, RPC_BYTE_UNIT, RPC_READ_DEADLINE, RPC_REQ_HEADER_MAX,
             RPC_RESP_HEADER_MAX, RPC_WRITE_DEADLINE, read_frame_bounded, write_frame_timed,
         },
+        punch::{PunchAnswer, PunchOffer},
     },
     events::Hub,
     id::{AttachmentId, ItemId, McpServerId, SessionId},
@@ -106,6 +107,7 @@ enum RpcReq {
         rejected_token_hash: Option<[u8; 32]>,
         hops_left: u8,
     },
+    PunchOffer(PunchOffer),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +142,7 @@ enum RpcResp {
         server: Option<McpServerWire>,
         error: Option<String>,
     },
+    PunchAnswer(PunchAnswer),
     Error {
         message: String,
     },
@@ -1156,6 +1159,10 @@ impl SyncEngine {
                     )),
                     Err(err) => Ok((RpcResp::Error { message: err.1 }, None)),
                 }
+            }
+            RpcReq::PunchOffer(offer) => {
+                let ans = self.net.handle_punch_offer(from_peer, offer).await;
+                Ok((RpcResp::PunchAnswer(ans), None))
             }
         }
     }
@@ -2545,6 +2552,26 @@ impl SyncEngine {
                 error,
             }),
             _ => Err(Error::internal("unexpected OAuthRefresh RPC response")),
+        }
+    }
+
+    pub(crate) async fn send_punch_offer_rpc(
+        &self,
+        peer_id: &str,
+        offer: PunchOffer,
+    ) -> Result<PunchAnswer> {
+        match self
+            .rpc(
+                peer_id,
+                self.net.membership_gen(),
+                &RpcReq::PunchOffer(offer),
+                RPC_TIMEOUT_SHORT,
+            )
+            .await?
+        {
+            (RpcResp::PunchAnswer(ans), _) => Ok(ans),
+            (RpcResp::Error { message }, _) => Err(Error::bad(message)),
+            _ => Err(Error::internal("unexpected PunchOffer RPC response")),
         }
     }
 
