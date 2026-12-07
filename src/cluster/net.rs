@@ -52,9 +52,10 @@ use crate::{
         },
         relay::{ClusterPathSelector, PeerRelayHub, PeerRelayTransport, format_peer_relay_addr},
         stun::{
-            PrivateWitness, WitnessEchoReq, WitnessEchoResp, WitnessKind, WitnessOpenReq,
-            WitnessOpenResp, await_cross_ip_witness_echo, probe_filter_port_change_v4,
-            probe_public_ips, send_cross_ip_witness_echo, serve_dual_port_witness,
+            PrivateWitness, WitnessBindMode, WitnessEchoReq, WitnessEchoResp, WitnessKind,
+            WitnessOpenReq, WitnessOpenResp, await_cross_ip_witness_echo,
+            probe_filter_port_change_v4, probe_public_ips, probe_single_private_witness_v4,
+            send_cross_ip_witness_echo, serve_dual_port_witness,
         },
         sync::SyncEngine,
     },
@@ -509,6 +510,8 @@ pub struct ClusterNet {
     portmap_wake: Notify,
     nat1_probe_wake: Notify,
     direct_public_v4: Mutex<Option<Ipv4Addr>>,
+    verified_nat1_ip: Mutex<Option<Ipv4Addr>>,
+    known_public_witness_peers: Mutex<HashSet<String>>,
     witness_sem: Arc<Semaphore>,
     echo_rate: Mutex<HashMap<String, std::time::Instant>>,
     dns: Arc<DomainResolver>,
@@ -830,6 +833,8 @@ impl ClusterNet {
             portmap_wake: Notify::new(),
             nat1_probe_wake: Notify::new(),
             direct_public_v4: Mutex::default(),
+            verified_nat1_ip: Mutex::default(),
+            known_public_witness_peers: Mutex::default(),
             witness_sem: Arc::new(Semaphore::new(MAX_WITNESS_SESSIONS)),
             echo_rate: Mutex::default(),
             dns: Arc::new(DomainResolver::default()),
@@ -1188,6 +1193,7 @@ impl ClusterNet {
                 if cur_v4 != last_v4 || cur_varies != last_varies {
                     last_v4 = cur_v4;
                     last_varies = cur_varies;
+                    *self.verified_nat1_ip.lock().unwrap() = None;
                     self.punch_hub.on_network_change();
                     self.portmap_wake.notify_one();
                     self.nat1_probe_wake.notify_one();
@@ -1741,6 +1747,10 @@ impl ClusterNet {
             self.relay_hub.unregister_peer(&ep.to_string());
         }
         self.punch_hub.unregister_peer(node_id, remote_ep);
+        self.known_public_witness_peers
+            .lock()
+            .unwrap()
+            .remove(node_id);
         self.connected_peers.lock().unwrap().peers.remove(node_id);
         self.peer_rpc_sems.remove(node_id);
         let plane = self.exec_plane.lock().unwrap().as_ref().and_then(Weak::upgrade);
@@ -1779,6 +1789,8 @@ impl ClusterNet {
         self.drain_aux_all(AuxKind::Exec, 2, b"cluster changed");
         self.relay_hub.clear_all();
         self.punch_hub.clear_all();
+        self.known_public_witness_peers.lock().unwrap().clear();
+        *self.verified_nat1_ip.lock().unwrap() = None;
         self.dialing.lock().unwrap().clear();
         self.peer_rpc_sems.clear();
         self.connected_peers.lock().unwrap().peers.clear();
@@ -1827,6 +1839,8 @@ impl ClusterNet {
         self.drain_aux_all(AuxKind::Exec, 0, b"shutdown");
         self.relay_hub.clear_all();
         self.punch_hub.clear_all();
+        self.known_public_witness_peers.lock().unwrap().clear();
+        *self.verified_nat1_ip.lock().unwrap() = None;
         let active_lease = self.portmap_lease.lock().unwrap().take();
         if let Some(lease) = active_lease {
             release_port_mapping(&lease).await;
@@ -3628,36 +3642,146 @@ impl ClusterNet {
         }
     }
 
-    fn witness_capability(&self) -> Option<(WitnessKind, Ipv4Addr)> {
+    fn witness_capability(&self) -> Option<WitnessBindMode> {
         if self.config.local_only {
             return None;
         }
+        let preferred_ports = self
+            .bound_p2p_port()
+            .and_then(|p| Some((p.checked_add(1)?, p.checked_add(2)?)));
+
         // 1. Explicit --cluster-public-addr global IPv4 (ideal for cloud VPSes with 1:1 EIP).
         for sa in &self.config.public_addrs {
             if let SocketAddr::V4(v4) = sa
                 && is_global_ip(IpAddr::V4(*v4.ip()))
             {
-                return Some((WitnessKind::PublicIp, *v4.ip()));
+                return Some(WitnessBindMode::PublicDirect {
+                    ip: *v4.ip(),
+                    preferred_ports,
+                });
             }
         }
-        // 2. Host NIC directly carries a global IPv4 (no NAT layer).
+        // 2. Host NIC directly carries a global IPv4 (no NAT layer; dynamically refreshed every 60s).
         if let Some(ip) = *self.direct_public_v4.lock().unwrap()
             && is_global_ip(IpAddr::V4(ip))
         {
-            return Some((WitnessKind::PublicIp, ip));
+            return Some(WitnessBindMode::PublicDirect {
+                ip,
+                preferred_ports,
+            });
         }
-        // 3. Verified NAT1 (Full Cone: EIM + cross-IP EIF proven via cluster witnesses).
+        // 3. Home/office router with genuine global IPv4 and mapped dual witness ports (PCP/NAT-PMP/UPnP).
+        if let Some((ip, mapped)) = self
+            .portmap_lease
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(PortMapLease::global_witness_v4)
+        {
+            return Some(WitnessBindMode::PortMapped {
+                ip,
+                local_ports: mapped.local,
+                external_ports: mapped.external,
+            });
+        }
+        // 4. Verified NAT1 (Full Cone: EIM + cross-IP EIF proven via cluster witnesses).
+        //    Works even when iroh net_report is unavailable by falling back to verified_nat1_ip / peer_v4.
         if self.punch_hub.is_verified_nat1() {
-            use iroh::Watcher as _;
-            let ep = self.endpoint()?;
-            let rep = ep.net_report().get()?;
-            if let Some(v4) = rep.global_v4
+            let mut nat1_ip = *self.verified_nat1_ip.lock().unwrap();
+            if nat1_ip.is_none()
+                && let Some(ep) = self.endpoint()
+            {
+                use iroh::Watcher as _;
+                if let Some(rep) = ep.net_report().get()
+                    && let Some(v4) = rep.global_v4
+                    && is_global_ip(IpAddr::V4(*v4.ip()))
+                {
+                    nat1_ip = Some(*v4.ip());
+                }
+            }
+            if nat1_ip.is_none()
+                && let Some(SocketAddr::V4(v4)) = self.external_addrs.lock().unwrap().peer_v4
                 && is_global_ip(IpAddr::V4(*v4.ip()))
             {
-                return Some((WitnessKind::Nat1FullCone, *v4.ip()));
+                nat1_ip = Some(*v4.ip());
+            }
+            if let Some(ip) = nat1_ip {
+                return Some(WitnessBindMode::Nat1FullCone {
+                    ip,
+                    preferred_ports,
+                });
             }
         }
         None
+    }
+
+    /// Ask up to 1 known `PublicIp` cluster peer for a short-lived witness socket so a verified
+    /// `Nat1FullCone` node can open its own Full Cone mappings even when all public STUN servers are down.
+    /// Strictly 1-hop DAG (`Nat1FullCone -> PublicIp`), so recursion is impossible.
+    async fn gather_public_witness_helpers(&self, exclude_peer: Option<&str>) -> Vec<PrivateWitness> {
+        let Some(sync) = self.handler.lock().unwrap().as_ref().and_then(Weak::upgrade) else {
+            return Vec::new();
+        };
+        let pub_peers: Vec<String> = {
+            let known = self.known_public_witness_peers.lock().unwrap();
+            let peers = self.peers.lock().unwrap();
+            let current_gen = self.membership_gen();
+            let mut list: Vec<(String, f64)> = known
+                .iter()
+                .filter(|nid| exclude_peer != Some(nid.as_str()))
+                .filter_map(|nid| {
+                    let e = peers.get(nid)?;
+                    if e.membership_gen != current_gen || e.conn.close_reason().is_some() {
+                        return None;
+                    }
+                    Some((nid.clone(), conn_selected_rtt_ms(&e.conn)))
+                })
+                .collect();
+            list.sort_by(|a, b| a.1.total_cmp(&b.1));
+            list.into_iter().take(2).map(|(nid, _)| nid).collect()
+        };
+        if pub_peers.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for pid in pub_peers {
+            let mut token = [0u8; 16];
+            if getrandom::fill(&mut token).is_err() {
+                continue;
+            }
+            let req = WitnessOpenReq {
+                token,
+                ttl_ms: 2000,
+                want_port_change_probe: false,
+            };
+            let Ok(Ok(resp)) = tokio::time::timeout(
+                Duration::from_millis(650),
+                sync.send_witness_open_rpc(&pid, req),
+            )
+            .await
+            else {
+                continue;
+            };
+            if resp.accepted
+                && resp.witness_kind == WitnessKind::PublicIp
+                && resp.port1 != 0
+                && resp.port2 != 0
+            {
+                let ip = Ipv4Addr::from(resp.public_ip);
+                if is_global_ip(IpAddr::V4(ip)) {
+                    out.push(PrivateWitness {
+                        peer_node_id: pid,
+                        public_ip: ip,
+                        port1: resp.port1,
+                        port2: resp.port2,
+                        token,
+                        kind: WitnessKind::PublicIp,
+                    });
+                    break;
+                }
+            }
+        }
+        out
     }
 
     pub(crate) async fn handle_witness_open(
@@ -3675,26 +3799,19 @@ impl ClusterNet {
         if self.config.local_only || !self.is_peer_online(from_peer) {
             return reject();
         }
-        let Some((kind, pub_ip)) = self.witness_capability() else {
+        let Some(mode) = self.witness_capability() else {
             return reject();
         };
         let Ok(permit) = self.witness_sem.clone().try_acquire_owned() else {
             return reject();
         };
+        let nat1_helpers = if matches!(mode, WitnessBindMode::Nat1FullCone { .. }) {
+            self.gather_public_witness_helpers(Some(from_peer)).await
+        } else {
+            Vec::new()
+        };
         let (_, _, _, gen_cancel) = self.auth_context();
-        let preferred_ports = self
-            .bound_p2p_port()
-            .and_then(|p| Some((p.checked_add(1)?, p.checked_add(2)?)));
-        serve_dual_port_witness(
-            kind,
-            pub_ip,
-            preferred_ports,
-            req,
-            permit,
-            gen_cancel,
-            &self.tasks,
-        )
-        .await
+        serve_dual_port_witness(mode, &nat1_helpers, req, permit, gen_cancel, &self.tasks).await
     }
 
     pub(crate) async fn handle_witness_echo(
@@ -3840,9 +3957,17 @@ impl ClusterNet {
         let results = futures_util::future::join_all(futs).await;
         let mut seen_ips = HashSet::new();
         let mut out = Vec::new();
-        for w in results.into_iter().flatten() {
-            if seen_ips.insert(w.public_ip) {
-                out.push(w);
+        {
+            let mut known_pub = self.known_public_witness_peers.lock().unwrap();
+            for w in results.into_iter().flatten() {
+                if w.kind == WitnessKind::PublicIp {
+                    known_pub.insert(w.peer_node_id.clone());
+                } else {
+                    known_pub.remove(&w.peer_node_id);
+                }
+                if seen_ips.insert(w.public_ip) {
+                    out.push(w);
+                }
             }
         }
         // Prefer direct PublicIp peers ahead of Nat1FullCone peers, preserving RTT ordering within each tier.
@@ -3859,36 +3984,58 @@ impl ClusterNet {
 
         let mut initial_delay = Duration::from_secs(6);
         loop {
-            tokio::select! {
+            let woken_by_net_change = tokio::select! {
                 biased;
                 _ = self.stopping.cancelled() => return,
                 _ = endpoint.closed() => return,
-                _ = self.nat1_probe_wake.notified() => {
-                    let d = Self::detect_direct_public_v4().await;
-                    *self.direct_public_v4.lock().unwrap() = d;
-                    initial_delay = Duration::from_secs(3);
-                    continue;
-                }
-                _ = tokio::time::sleep(initial_delay) => {}
+                _ = self.nat1_probe_wake.notified() => true,
+                _ = tokio::time::sleep(initial_delay) => false,
+            };
+
+            // Always refresh direct NIC public IPv4 on every wake cycle so dynamic public IPs
+            // stay accurate even when iroh net_report is completely offline.
+            let fresh_direct = Self::detect_direct_public_v4().await;
+            let direct_changed = {
+                let mut cur = self.direct_public_v4.lock().unwrap();
+                let changed = *cur != fresh_direct;
+                *cur = fresh_direct;
+                changed
+            };
+            if direct_changed {
+                *self.verified_nat1_ip.lock().unwrap() = None;
+                self.punch_hub.on_network_change();
+                self.portmap_wake.notify_one();
+            }
+            if woken_by_net_change {
+                initial_delay = Duration::from_secs(3);
+                continue;
             }
 
-            // Direct public IP nodes already have WitnessKind::PublicIp; no NAT1 probe needed.
-            if matches!(self.witness_capability(), Some((WitnessKind::PublicIp, _))) {
-                initial_delay = Duration::from_secs(600);
+            // Direct public IP / router-mapped global IPv4 nodes already have WitnessKind::PublicIp.
+            // Recheck local NIC IP every 60s in case of dynamic public IP redial while offline from iroh.
+            if matches!(
+                self.witness_capability(),
+                Some(WitnessBindMode::PublicDirect { .. } | WitnessBindMode::PortMapped { .. })
+            ) {
+                initial_delay = Duration::from_secs(60);
                 continue;
             }
-            // Already classified on the current network; sleep until network change.
+            // Already classified on the current network; recheck NIC IP every 60s.
             if self.punch_hub.filter_level().is_some() {
-                initial_delay = Duration::from_secs(600);
+                initial_delay = Duration::from_secs(60);
                 continue;
             }
-            // Only probe NAT1/NAT2/NAT3 filtering when iroh observes non-symmetric IPv4 mapping
-            // (Cone/EIM) and we have at least one online cluster peer.
-            let is_cone_mapping = endpoint
+            // Skip NAT1 probe only when iroh explicitly proved symmetric mapping; if iroh net_report
+            // is unavailable (`None`), still probe via private cluster witnesses (zero external infra!).
+            let known_symmetric = endpoint
+                .net_report()
+                .get()
+                .is_some_and(|r| r.mapping_varies_by_dest_ipv4 == Some(true));
+            let iroh_confirmed_cone = endpoint
                 .net_report()
                 .get()
                 .is_some_and(|r| r.mapping_varies_by_dest_ipv4 == Some(false));
-            if !is_cone_mapping || self.online_peer_ids().is_empty() {
+            if known_symmetric || self.online_peer_ids().is_empty() {
                 initial_delay = Duration::from_secs(20);
                 continue;
             }
@@ -3940,7 +4087,24 @@ impl ClusterNet {
                         )
                         .await
                     {
-                        NatFilterLevel::FullCone
+                        // Also confirm Endpoint-Independent Mapping (EIM) across w1 & w2 when iroh
+                        // net_report hasn't confirmed Cone, so zero-iroh Full Cone proof is airtight.
+                        let eim_ok = if iroh_confirmed_cone {
+                            true
+                        } else {
+                            probe_single_private_witness_v4(
+                                &virgin_sock,
+                                w2,
+                                Duration::from_millis(700),
+                            )
+                            .await
+                            .is_some_and(|m2| m2 == mapped)
+                        };
+                        if eim_ok {
+                            NatFilterLevel::FullCone
+                        } else {
+                            NatFilterLevel::AddrRestricted
+                        }
                     } else {
                         NatFilterLevel::AddrRestricted
                     }
@@ -3952,6 +4116,9 @@ impl ClusterNet {
             };
             drop(virgin_sock);
 
+            if level == NatFilterLevel::FullCone {
+                *self.verified_nat1_ip.lock().unwrap() = Some(*mapped.ip());
+            }
             self.punch_hub.set_filter_level(Some(level));
             tracing::info!(
                 nat_filter = level.as_str(),
@@ -3959,7 +4126,7 @@ impl ClusterNet {
                 witnesses = witnesses.len(),
                 "NAT filtering behavior classified via private cluster witnesses"
             );
-            initial_delay = Duration::from_secs(600);
+            initial_delay = Duration::from_secs(60);
         }
     }
 }

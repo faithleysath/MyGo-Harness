@@ -10421,7 +10421,8 @@
           "protocol",
           "external_v4",
           "v4_is_global",
-          "ipv6_pinhole"
+          "ipv6_pinhole",
+          "witness_ports_mapped"
         ],
         "properties": {
           "protocol": {
@@ -10446,6 +10447,9 @@
             "type": "boolean"
           },
           "ipv6_pinhole": {
+            "type": "boolean"
+          },
+          "witness_ports_mapped": {
             "type": "boolean"
           }
         }

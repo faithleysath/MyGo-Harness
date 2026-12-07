@@ -34,6 +34,13 @@ pub struct PortMapView {
     pub external_v4: Option<String>,
     pub v4_is_global: bool,
     pub ipv6_pinhole: bool,
+    pub witness_ports_mapped: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MappedWitnessPorts {
+    pub local: (u16, u16),
+    pub external: (u16, u16),
 }
 
 #[derive(Clone, Debug)]
@@ -45,6 +52,7 @@ pub struct PortMapLease {
     pub internal_v4_port: Option<u16>,
     pub internal_v6_port: Option<u16>,
     pub external_v4: Option<SocketAddrV4>,
+    pub witness_v4_ports: Option<MappedWitnessPorts>,
     pub ipv6_pinhole: bool,
     pub renew_after: Duration,
     backend: LeaseBackend,
@@ -59,6 +67,7 @@ impl PortMapLease {
                 .external_v4
                 .is_some_and(|a| is_global_ip(IpAddr::V4(*a.ip()))),
             ipv6_pinhole: self.ipv6_pinhole,
+            witness_ports_mapped: self.global_witness_v4().is_some(),
         }
     }
 
@@ -67,6 +76,14 @@ impl PortMapLease {
             .filter(|a| a.port() != 0 && is_global_ip(IpAddr::V4(*a.ip())))
             .map(SocketAddr::V4)
     }
+
+    pub fn global_witness_v4(&self) -> Option<(Ipv4Addr, MappedWitnessPorts)> {
+        let ext = self.external_v4?;
+        if !is_global_ip(IpAddr::V4(*ext.ip())) {
+            return None;
+        }
+        Some((*ext.ip(), self.witness_v4_ports?))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +91,8 @@ enum LeaseBackend {
     Pcp {
         nonce_v4: [u8; 12],
         nonce_v6: [u8; 12],
+        nonce_w1: [u8; 12],
+        nonce_w2: [u8; 12],
         mapped_v4_port: Option<u16>,
     },
     NatPmp {
@@ -236,22 +255,24 @@ pub async fn acquire_port_mapping(
 
     // 1. Try PCP (RFC 6887) first: supports both IPv4 NAT mapping and IPv6 firewall pinhole.
     if let Some(gw) = gateway {
-        let mut nonce_v4 = [0u8; 12];
-        let mut nonce_v6 = [0u8; 12];
-        if getrandom::fill(&mut nonce_v4).is_ok() && getrandom::fill(&mut nonce_v6).is_ok() {
+        let mut nonces = [0u8; 48];
+        if getrandom::fill(&mut nonces).is_ok() {
+            let nonce_v4: [u8; 12] = nonces[0..12].try_into().unwrap();
+            let nonce_v6: [u8; 12] = nonces[12..24].try_into().unwrap();
+            let nonce_w1: [u8; 12] = nonces[24..36].try_into().unwrap();
+            let nonce_w2: [u8; 12] = nonces[36..48].try_into().unwrap();
             match try_pcp_map(
                 gw,
                 local_v4,
                 local_v6,
                 need_v4_map,
                 need_v6_pinhole,
-                nonce_v4,
-                nonce_v6,
+                [nonce_v4, nonce_v6, nonce_w1, nonce_w2],
                 DEFAULT_LEASE_SECS,
             )
             .await
             {
-                PcpOutcome::Ok(lease) => return Some(lease),
+                PcpOutcome::Ok(lease) => return Some(*lease),
                 PcpOutcome::TryNatPmp | PcpOutcome::Unsupported => {}
             }
         }
@@ -259,7 +280,7 @@ pub async fn acquire_port_mapping(
         // 2. Try NAT-PMP (RFC 6886) for IPv4 mapping.
         if let Some(port) = need_v4_map
             && let Some(lease) =
-                try_natpmp_map(gw, local_v4, port, port, DEFAULT_LEASE_SECS).await
+                try_natpmp_map(gw, local_v4, port, port, None, DEFAULT_LEASE_SECS).await
         {
             return Some(lease);
         }
@@ -283,6 +304,8 @@ pub async fn renew_port_mapping(lease: &PortMapLease) -> Option<PortMapLease> {
         LeaseBackend::Pcp {
             nonce_v4,
             nonce_v6,
+            nonce_w1,
+            nonce_w2,
             ..
         } => {
             if let PcpOutcome::Ok(next) = try_pcp_map(
@@ -291,13 +314,12 @@ pub async fn renew_port_mapping(lease: &PortMapLease) -> Option<PortMapLease> {
                 lease.local_v6,
                 lease.internal_v4_port,
                 lease.internal_v6_port,
-                *nonce_v4,
-                *nonce_v6,
+                [*nonce_v4, *nonce_v6, *nonce_w1, *nonce_w2],
                 DEFAULT_LEASE_SECS,
             )
             .await
             {
-                return Some(next);
+                return Some(*next);
             }
         }
         LeaseBackend::NatPmp { mapped_v4_port } => {
@@ -307,6 +329,7 @@ pub async fn renew_port_mapping(lease: &PortMapLease) -> Option<PortMapLease> {
                     lease.local_v4,
                     internal,
                     *mapped_v4_port,
+                    lease.witness_v4_ports.map(|w| w.external),
                     DEFAULT_LEASE_SECS,
                 )
                 .await
@@ -338,6 +361,20 @@ pub async fn renew_port_mapping(lease: &PortMapLease) -> Option<PortMapLease> {
                 {
                     if let Some(ext_ip) = upnp_get_external_ip(ctrl, svc).await {
                         next.external_v4 = Some(SocketAddrV4::new(ext_ip, ext));
+                        if is_global_ip(IpAddr::V4(ext_ip)) {
+                            next.witness_v4_ports = upnp_map_witness_pair(
+                                ctrl,
+                                svc,
+                                local_v4,
+                                internal,
+                                ext,
+                                dur,
+                                lease.witness_v4_ports.map(|w| w.external),
+                            )
+                            .await;
+                        } else {
+                            next.witness_v4_ports = None;
+                        }
                     }
                     any_ok = true;
                 }
@@ -380,6 +417,8 @@ pub async fn release_port_mapping(lease: &PortMapLease) {
             LeaseBackend::Pcp {
                 nonce_v4,
                 nonce_v6,
+                nonce_w1,
+                nonce_w2,
                 mapped_v4_port,
             } => {
                 let Ok(sock) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await
@@ -396,6 +435,12 @@ pub async fn release_port_mapping(lease: &PortMapLease) {
                         0,
                     );
                     let _ = sock.send_to(&pkt, dst).await;
+                    if let Some(w) = lease.witness_v4_ports {
+                        let p1 = build_pcp_map_req(IpAddr::V4(lv4), *nonce_w1, w.local.0, w.external.0, 0);
+                        let p2 = build_pcp_map_req(IpAddr::V4(lv4), *nonce_w2, w.local.1, w.external.1, 0);
+                        let _ = sock.send_to(&p1, dst).await;
+                        let _ = sock.send_to(&p2, dst).await;
+                    }
                 }
                 if lease.ipv6_pinhole
                     && let (Some(lv6), Some(int_p)) = (lease.local_v6, lease.internal_v6_port)
@@ -409,10 +454,15 @@ pub async fn release_port_mapping(lease: &PortMapLease) {
                     && let Ok(sock) =
                         UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await
                 {
+                    let dst = SocketAddrV4::new(lease.gateway, PMP_PCP_PORT);
                     let pkt = build_natpmp_map_req(int_p, *mapped_v4_port, 0);
-                    let _ = sock
-                        .send_to(&pkt, SocketAddrV4::new(lease.gateway, PMP_PCP_PORT))
-                        .await;
+                    let _ = sock.send_to(&pkt, dst).await;
+                    if let Some(w) = lease.witness_v4_ports {
+                        let p1 = build_natpmp_map_req(w.local.0, w.external.0, 0);
+                        let p2 = build_natpmp_map_req(w.local.1, w.external.1, 0);
+                        let _ = sock.send_to(&p1, dst).await;
+                        let _ = sock.send_to(&p2, dst).await;
+                    }
                 }
             }
             LeaseBackend::Upnp {
@@ -427,6 +477,10 @@ pub async fn release_port_mapping(lease: &PortMapLease) {
                     (v4_control.as_ref(), v4_service.as_deref(), *v4_external_port)
                 {
                     let _ = upnp_delete_port_mapping(ctrl, svc, ext).await;
+                    if let Some(w) = lease.witness_v4_ports {
+                        let _ = upnp_delete_port_mapping(ctrl, svc, w.external.0).await;
+                        let _ = upnp_delete_port_mapping(ctrl, svc, w.external.1).await;
+                    }
                 }
                 if let (Some(ctrl), Some(uid)) = (v6_control.as_ref(), v6_pinhole_id.as_deref()) {
                     let _ = upnp_delete_pinhole(ctrl, uid).await;
@@ -442,7 +496,7 @@ pub async fn release_port_mapping(lease: &PortMapLease) {
 // ---------------------------------------------------------------------------
 
 enum PcpOutcome {
-    Ok(PortMapLease),
+    Ok(Box<PortMapLease>),
     TryNatPmp,
     Unsupported,
 }
@@ -584,16 +638,17 @@ async fn try_pcp_map(
     local_v6: Option<Ipv6Addr>,
     v4_port: Option<u16>,
     v6_port: Option<u16>,
-    nonce_v4: [u8; 12],
-    nonce_v6: [u8; 12],
+    nonces: [[u8; 12]; 4],
     lifetime_secs: u32,
 ) -> PcpOutcome {
+    let [nonce_v4, nonce_v6, nonce_w1, nonce_w2] = nonces;
     let Ok(sock) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await else {
         return PcpOutcome::Unsupported;
     };
     let gw = SocketAddrV4::new(gateway, PMP_PCP_PORT);
     let mut external_v4 = None;
     let mut mapped_v4_port = None;
+    let mut witness_v4_ports = None;
     let mut ipv6_pinhole = false;
     let mut min_life = lifetime_secs;
 
@@ -615,6 +670,33 @@ async fn try_pcp_map(
             if rep.lifetime > 0 {
                 min_life = min_life.min(rep.lifetime);
             }
+            // When the gateway holds a genuine global public IPv4, also map the dual witness ports
+            // (p2p+1, p2p+2) so this host can serve as a zero-infra private dual-port STUN witness.
+            if is_global_ip(IpAddr::V4(ext_ip))
+                && let (Some(lp1), Some(lp2)) = (port.checked_add(1), port.checked_add(2))
+                && let Some(r1) =
+                    send_pcp_single(&sock, gw, IpAddr::V4(lv4), nonce_w1, lp1, lifetime_secs).await
+                && r1.result_code == 0
+                && r1.external_port != 0
+                && r1.external_port != rep.external_port
+                && let Some(r2) =
+                    send_pcp_single(&sock, gw, IpAddr::V4(lv4), nonce_w2, lp2, lifetime_secs).await
+                && r2.result_code == 0
+                && r2.external_port != 0
+                && r2.external_port != rep.external_port
+                && r2.external_port != r1.external_port
+            {
+                witness_v4_ports = Some(MappedWitnessPorts {
+                    local: (lp1, lp2),
+                    external: (r1.external_port, r2.external_port),
+                });
+                if r1.lifetime > 0 {
+                    min_life = min_life.min(r1.lifetime);
+                }
+                if r2.lifetime > 0 {
+                    min_life = min_life.min(r2.lifetime);
+                }
+            }
         }
     }
 
@@ -634,7 +716,7 @@ async fn try_pcp_map(
         return PcpOutcome::Unsupported;
     }
 
-    PcpOutcome::Ok(PortMapLease {
+    PcpOutcome::Ok(Box::new(PortMapLease {
         protocol: "pcp",
         gateway,
         local_v4,
@@ -642,14 +724,17 @@ async fn try_pcp_map(
         internal_v4_port: v4_port,
         internal_v6_port: v6_port,
         external_v4,
+        witness_v4_ports,
         ipv6_pinhole,
         renew_after: renew_interval(min_life),
         backend: LeaseBackend::Pcp {
             nonce_v4,
             nonce_v6,
+            nonce_w1,
+            nonce_w2,
             mapped_v4_port,
         },
-    })
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -695,11 +780,39 @@ fn parse_natpmp_map_reply(buf: &[u8], expected_internal: u16) -> Option<(u16, u3
     Some((external, lifetime))
 }
 
+async fn natpmp_map_one(
+    sock: &UdpSocket,
+    gw: SocketAddrV4,
+    internal_port: u16,
+    suggested_port: u16,
+    lifetime_secs: u32,
+) -> Option<(u16, u32)> {
+    let req = build_natpmp_map_req(internal_port, suggested_port, lifetime_secs);
+    let mut buf = [0u8; 64];
+    for _ in 0..2 {
+        if sock.send_to(&req, gw).await.is_err() {
+            return None;
+        }
+        let deadline = tokio::time::Instant::now() + UDP_PROBE_TIMEOUT;
+        while let Ok(Ok((n, from))) =
+            tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await
+        {
+            if from == SocketAddr::V4(gw)
+                && let Some(m) = parse_natpmp_map_reply(&buf[..n], internal_port)
+            {
+                return Some(m);
+            }
+        }
+    }
+    None
+}
+
 async fn try_natpmp_map(
     gateway: Ipv4Addr,
     local_v4: Option<Ipv4Addr>,
     internal_port: u16,
     suggested_port: u16,
+    suggested_witness: Option<(u16, u16)>,
     lifetime_secs: u32,
 ) -> Option<PortMapLease> {
     let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
@@ -731,29 +844,37 @@ async fn try_natpmp_map(
     }
     let ext_ip = ext_ip?;
 
-    // 2. Request UDP port mapping.
-    let req = build_natpmp_map_req(internal_port, suggested_port, lifetime_secs);
-    let mut mapped = None;
-    for _ in 0..2 {
-        if sock.send_to(&req, gw).await.is_err() {
-            return None;
-        }
-        let deadline = tokio::time::Instant::now() + UDP_PROBE_TIMEOUT;
-        while let Ok(Ok((n, from))) =
-            tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await
+    // 2. Request primary UDP port mapping.
+    let (ext_port, mut min_life) =
+        natpmp_map_one(&sock, gw, internal_port, suggested_port, lifetime_secs).await?;
+    if min_life == 0 {
+        min_life = lifetime_secs;
+    }
+
+    // 3. When gateway has a global public IPv4, also map dual witness ports (p2p+1, p2p+2).
+    let mut witness_v4_ports = None;
+    if is_global_ip(IpAddr::V4(ext_ip))
+        && let (Some(lp1), Some(lp2)) = (internal_port.checked_add(1), internal_port.checked_add(2))
+    {
+        let (sp1, sp2) = suggested_witness.unwrap_or((lp1, lp2));
+        if let Some((ep1, l1)) = natpmp_map_one(&sock, gw, lp1, sp1, lifetime_secs).await
+            && ep1 != ext_port
+            && let Some((ep2, l2)) = natpmp_map_one(&sock, gw, lp2, sp2, lifetime_secs).await
+            && ep2 != ext_port
+            && ep2 != ep1
         {
-            if from == SocketAddr::V4(gw)
-                && let Some(m) = parse_natpmp_map_reply(&buf[..n], internal_port)
-            {
-                mapped = Some(m);
-                break;
+            witness_v4_ports = Some(MappedWitnessPorts {
+                local: (lp1, lp2),
+                external: (ep1, ep2),
+            });
+            if l1 > 0 {
+                min_life = min_life.min(l1);
+            }
+            if l2 > 0 {
+                min_life = min_life.min(l2);
             }
         }
-        if mapped.is_some() {
-            break;
-        }
     }
-    let (ext_port, granted) = mapped?;
 
     Some(PortMapLease {
         protocol: "natpmp",
@@ -763,8 +884,9 @@ async fn try_natpmp_map(
         internal_v4_port: Some(internal_port),
         internal_v6_port: None,
         external_v4: Some(SocketAddrV4::new(ext_ip, ext_port)),
+        witness_v4_ports,
         ipv6_pinhole: false,
-        renew_after: renew_interval(if granted > 0 { granted } else { lifetime_secs }),
+        renew_after: renew_interval(min_life),
         backend: LeaseBackend::NatPmp {
             mapped_v4_port: ext_port,
         },
@@ -1135,6 +1257,40 @@ async fn upnp_delete_pinhole(ep: &RouterEndpoint, uid: &str) -> bool {
         .is_some_and(|(code, _)| code == 200)
 }
 
+async fn upnp_map_witness_pair(
+    ctrl: &RouterEndpoint,
+    svc: &str,
+    local_v4: Ipv4Addr,
+    internal_main_port: u16,
+    ext_main_port: u16,
+    lease_secs: u32,
+    prev_ext: Option<(u16, u16)>,
+) -> Option<MappedWitnessPorts> {
+    let lp1 = internal_main_port.checked_add(1)?;
+    let lp2 = internal_main_port.checked_add(2)?;
+    let (ep1, ep2) = prev_ext.unwrap_or((lp1, lp2));
+    if ep1 == ext_main_port || ep2 == ext_main_port || ep1 == ep2 {
+        return None;
+    }
+    if upnp_add_port_mapping(ctrl, svc, local_v4, lp1, ep1, lease_secs)
+        .await
+        .is_err()
+    {
+        return None;
+    }
+    if upnp_add_port_mapping(ctrl, svc, local_v4, lp2, ep2, lease_secs)
+        .await
+        .is_err()
+    {
+        let _ = upnp_delete_port_mapping(ctrl, svc, ep1).await;
+        return None;
+    }
+    Some(MappedWitnessPorts {
+        local: (lp1, lp2),
+        external: (ep1, ep2),
+    })
+}
+
 async fn try_upnp_map(
     gateway: Ipv4Addr,
     base: &RouterEndpoint,
@@ -1146,6 +1302,7 @@ async fn try_upnp_map(
 ) -> Option<PortMapLease> {
     let services = parse_igd_services(xml, base);
     let mut external_v4 = None;
+    let mut witness_v4_ports = None;
     let mut v4_control = None;
     let mut v4_service = None;
     let mut v4_external_port = None;
@@ -1188,6 +1345,11 @@ async fn try_upnp_map(
                 .unwrap_or(Ipv4Addr::UNSPECIFIED);
             if !ext_ip.is_unspecified() {
                 external_v4 = Some(SocketAddrV4::new(ext_ip, ext_p));
+                if is_global_ip(IpAddr::V4(ext_ip)) {
+                    let dur = if v4_permanent { 0 } else { DEFAULT_LEASE_SECS };
+                    witness_v4_ports =
+                        upnp_map_witness_pair(&ctrl, &svc, lv4, int_p, ext_p, dur, None).await;
+                }
             }
             v4_control = Some(ctrl);
             v4_service = Some(svc);
@@ -1216,6 +1378,7 @@ async fn try_upnp_map(
         internal_v4_port: v4_port,
         internal_v6_port: v6_port,
         external_v4,
+        witness_v4_ports,
         ipv6_pinhole: v6_pinhole_id.is_some(),
         renew_after: renew_interval(DEFAULT_LEASE_SECS),
         backend: LeaseBackend::Upnp {

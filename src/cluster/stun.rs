@@ -542,26 +542,75 @@ async fn bind_witness_pair_public(preferred_p1: Option<u16>, preferred_p2: Optio
     Some((s1, s2))
 }
 
-/// Probe one public STUN server from `sock` so a verified NAT1 (Full Cone) node learns the exact
-/// external port of `sock` AND simultaneously opens its Full Cone inbound mapping.
-async fn stun_open_nat1_socket(sock: &UdpSocket, stun_targets: &[SocketAddrV4]) -> Option<SocketAddrV4> {
-    let samples = probe_batch_v4(sock, stun_targets, Duration::from_millis(450), false).await;
-    samples.into_iter().next().map(|s| s.mapped)
+#[derive(Clone, Copy, Debug)]
+pub enum WitnessBindMode {
+    /// Direct public IPv4 (prefers `(p2p+1, p2p+2)` with ephemeral fallback).
+    PublicDirect {
+        ip: Ipv4Addr,
+        preferred_ports: Option<(u16, u16)>,
+    },
+    /// Router-forwarded global IPv4 (strictly binds `local_ports` and advertises `external_ports`).
+    PortMapped {
+        ip: Ipv4Addr,
+        local_ports: (u16, u16),
+        external_ports: (u16, u16),
+    },
+    /// Verified NAT1 (Full Cone): opens two sockets and discovers external ports via private
+    /// cluster helpers and/or public STUN (works even if all public STUN servers are unreachable).
+    Nat1FullCone {
+        ip: Ipv4Addr,
+        preferred_ports: Option<(u16, u16)>,
+    },
 }
 
-/// Open a temporary authenticated dual-port UDP witness reflector on this node (Public IP or
-/// verified NAT1 Full Cone). Runs for at most `ttl_ms` (clamped 1.5s..=8s) and drops both sockets
-/// immediately afterwards.
+impl WitnessBindMode {
+    pub fn kind(self) -> WitnessKind {
+        match self {
+            Self::PublicDirect { .. } | Self::PortMapped { .. } => WitnessKind::PublicIp,
+            Self::Nat1FullCone { .. } => WitnessKind::Nat1FullCone,
+        }
+    }
+
+    pub fn ip(self) -> Ipv4Addr {
+        match self {
+            Self::PublicDirect { ip, .. }
+            | Self::PortMapped { ip, .. }
+            | Self::Nat1FullCone { ip, .. } => ip,
+        }
+    }
+}
+
+/// Probe private cluster helpers and/or public STUN from `sock` so a verified NAT1 (Full Cone)
+/// node learns the exact external port of `sock` AND simultaneously opens its Full Cone mapping.
+async fn open_nat1_socket_mapping(
+    sock: &UdpSocket,
+    private_helpers: &[PrivateWitness],
+    stun_targets: &[SocketAddrV4],
+) -> Option<SocketAddrV4> {
+    let res = probe_batch_v4_with_private(
+        sock,
+        private_helpers,
+        stun_targets,
+        Duration::from_millis(450),
+        false,
+    )
+    .await;
+    res.samples.into_iter().next().map(|s| s.mapped)
+}
+
+/// Open a temporary authenticated dual-port UDP witness reflector on this node (Public IP,
+/// router-mapped global IPv4, or verified NAT1 Full Cone). Runs for at most `ttl_ms` (clamped
+/// 1.5s..=8s) and drops both sockets immediately afterwards.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_dual_port_witness(
-    kind: WitnessKind,
-    known_public_ip: Ipv4Addr,
-    preferred_ports: Option<(u16, u16)>,
+    mode: WitnessBindMode,
+    nat1_helpers: &[PrivateWitness],
     req: WitnessOpenReq,
     permit: OwnedSemaphorePermit,
     cancel: CancellationToken,
     tasks: &TaskTracker,
 ) -> WitnessOpenResp {
+    let kind = mode.kind();
     let reject = || WitnessOpenResp {
         accepted: false,
         public_ip: [0; 4],
@@ -569,12 +618,15 @@ pub async fn serve_dual_port_witness(
         port2: 0,
         witness_kind: kind,
     };
-    if !is_global_ip(IpAddr::V4(known_public_ip)) {
+    if !is_global_ip(IpAddr::V4(mode.ip())) {
         return reject();
     }
 
-    let (s1, s2, pub_ip, port1, port2) = match kind {
-        WitnessKind::PublicIp => {
+    let (s1, s2, pub_ip, port1, port2) = match mode {
+        WitnessBindMode::PublicDirect {
+            ip,
+            preferred_ports,
+        } => {
             let (pref1, pref2) = preferred_ports.map_or((None, None), |(a, b)| (Some(a), Some(b)));
             let Some((s1, s2)) = bind_witness_pair_public(pref1, pref2).await else {
                 return reject();
@@ -585,23 +637,51 @@ pub async fn serve_dual_port_witness(
             let Ok(SocketAddr::V4(a2)) = s2.local_addr() else {
                 return reject();
             };
-            (s1, s2, known_public_ip, a1.port(), a2.port())
+            (s1, s2, ip, a1.port(), a2.port())
         }
-        WitnessKind::Nat1FullCone => {
+        WitnessBindMode::PortMapped {
+            ip,
+            local_ports: (lp1, lp2),
+            external_ports: (ep1, ep2),
+        } => {
+            if lp1 == 0 || lp2 == 0 || lp1 == lp2 || ep1 == 0 || ep2 == 0 || ep1 == ep2 {
+                return reject();
+            }
+            // Strictly bind the router-forwarded local ports (ephemeral ports are not forwarded).
+            let Ok(s1) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, lp1)).await else {
+                return reject();
+            };
+            let Ok(s2) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, lp2)).await else {
+                return reject();
+            };
+            (s1, s2, ip, ep1, ep2)
+        }
+        WitnessBindMode::Nat1FullCone {
+            preferred_ports, ..
+        } => {
             // Prefer (p2p+1, p2p+2) when available so 1:1 EIP cloud VPSes with narrow Security Groups
             // (e.g. UDP 26947-26949) work out of the box, falling back to ephemeral ports if busy.
             let (pref1, pref2) = preferred_ports.map_or((None, None), |(a, b)| (Some(a), Some(b)));
             let Some((s1, s2)) = bind_witness_pair_public(pref1, pref2).await else {
                 return reject();
             };
-            let witnesses = resolve_nat4_witnesses().await;
-            let targets: Vec<SocketAddrV4> = witnesses.primary.into_iter().take(3).collect();
-            if targets.is_empty() {
+            // Only fall back to public STUN if no private PublicIp cluster helper was supplied.
+            let stun_targets: Vec<SocketAddrV4> = if nat1_helpers.is_empty() {
+                resolve_nat4_witnesses()
+                    .await
+                    .primary
+                    .into_iter()
+                    .take(3)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if nat1_helpers.is_empty() && stun_targets.is_empty() {
                 return reject();
             }
             let (m1, m2) = tokio::join!(
-                stun_open_nat1_socket(&s1, &targets),
-                stun_open_nat1_socket(&s2, &targets),
+                open_nat1_socket_mapping(&s1, nat1_helpers, &stun_targets),
+                open_nat1_socket_mapping(&s2, nat1_helpers, &stun_targets),
             );
             let (Some(m1), Some(m2)) = (m1, m2) else {
                 return reject();
@@ -736,6 +816,40 @@ pub async fn send_cross_ip_witness_echo(
         target.port(),
     );
     sock.send_to(&pkt, SocketAddr::V4(target)).await.is_ok()
+}
+
+/// Probe a single private cluster witness from an already-bound `sock` (e.g. to verify
+/// Endpoint-Independent Mapping across two distinct witness IPs without iroh net_report or public STUN).
+pub async fn probe_single_private_witness_v4(
+    sock: &UdpSocket,
+    witness: &PrivateWitness,
+    timeout: Duration,
+) -> Option<SocketAddrV4> {
+    if witness.port1 == 0 {
+        return None;
+    }
+    let mut req_id = [0u8; 4];
+    getrandom::fill(&mut req_id).ok()?;
+    let dst = SocketAddrV4::new(witness.public_ip, witness.port1);
+    let pkt = encode_witness_frame(WITNESS_OP_REQ, &witness.token, &req_id, [0; 4], 0);
+    sock.send_to(&pkt, SocketAddr::V4(dst)).await.ok()?;
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut buf = [0u8; 128];
+    while let Ok(Ok((n, _))) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await {
+        if let Some(f) = decode_witness_frame(&buf[..n])
+            && f.op == WITNESS_OP_REPLY_SAME
+            && f.token == witness.token
+            && f.req_id == req_id
+            && f.port != 0
+        {
+            let ip = Ipv4Addr::from(f.ip);
+            if is_global_ip(IpAddr::V4(ip)) {
+                return Some(SocketAddrV4::new(ip, f.port));
+            }
+        }
+    }
+    None
 }
 
 /// Wait briefly on `sock` for a cross-IP `WITNESS_OP_ECHO_CROSS_IP` packet from an IP other than

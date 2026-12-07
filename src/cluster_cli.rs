@@ -1388,6 +1388,10 @@ fn print_status(st: &Value) {
         let ext = pm.get("external_v4").and_then(Value::as_str);
         let global = pm.get("v4_is_global").and_then(Value::as_bool).unwrap_or(false);
         let v6_pin = pm.get("ipv6_pinhole").and_then(Value::as_bool).unwrap_or(false);
+        let w_ports = pm
+            .get("witness_ports_mapped")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let mut parts = Vec::new();
         if let Some(addr) = ext {
             if global {
@@ -1395,6 +1399,9 @@ fn print_status(st: &Value) {
             } else {
                 parts.push(format!("{addr} (cgnat)"));
             }
+        }
+        if w_ports {
+            parts.push("+witness-ports".to_owned());
         }
         if v6_pin {
             parts.push("ipv6-pinhole".to_owned());
