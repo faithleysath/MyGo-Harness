@@ -1,0 +1,1635 @@
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::{Arc, Mutex, OnceLock, Weak},
+    time::{Duration, Instant},
+};
+
+use axum::body::Bytes;
+use iroh::endpoint::{Connection, RecvStream, SendStream};
+use rusqlite::OptionalExtension;
+use serde_json::{Map, Value};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore, watch};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+use crate::{
+    App, Error, Result,
+    cluster::{
+        WeakMap,
+        identity::{ResolvedNode, get_peer, resolve_node_target},
+        ledger::{read_vector, session_branch_complete, session_scope},
+        net::{ClusterNet, FrameReadErr as ReadExecErr, write_framed_chunks},
+        sync::SyncEngine,
+    },
+    events::Hub,
+    id::{AttachmentId, ItemId, McpServerId, SessionId},
+    media,
+    store::{Db, Session, SessionStatus, session},
+};
+use super::{
+    EXEC_OP_TIMEOUT, EXEC_PROBE_TIMEOUT, EXEC_RESP_BODY_MAX, EXEC_RESP_HEADER_MAX,
+    EXEC_SHORT_TIMEOUT, ExecReq, ExecResp, MAX_EXEC_BYTE_PERMITS, MAX_REMOTE_SSE_SUBS,
+    NodePresence, PresenceState, RunClaim,
+    db_get_task, db_kill_task, db_list_tasks, decode_remote_session, read_exec_frame,
+    wire_error, write_exec_frame,
+};
+
+#[derive(Clone, Debug)]
+pub enum WriterTarget {
+    Local,
+    Remote(String),
+}
+
+async fn broadcast_release_claim(
+    plane: &Arc<ExecPlane>,
+    sid: SessionId,
+    peers: Vec<String>,
+    holder_node_id: String,
+    claim_id: String,
+) {
+    let req = ExecReq::ReleaseClaim {
+        session_id: sid,
+        holder_node_id,
+        claim_id,
+    };
+    futures_util::future::join_all(peers.into_iter().map(|peer_id| {
+        let req_ref = &req;
+        let plane = plane.clone();
+        async move {
+            let _ = plane.exec_rpc(&peer_id, req_ref, EXEC_PROBE_TIMEOUT).await;
+        }
+    }))
+    .await;
+}
+
+#[derive(Clone, Copy)]
+enum GatePurpose {
+    Run { require_model_caps: bool },
+    Delete,
+}
+
+struct ConnectedGate {
+    online_peers: Vec<String>,
+    claim_guard: Option<ClaimReleaseGuard>,
+}
+
+pub struct DeleteGateGuard {
+    guard: Option<ClaimReleaseGuard>,
+    _lock: Option<OwnedMutexGuard<()>>,
+}
+
+impl DeleteGateGuard {
+    pub async fn release_now(mut self) {
+        if let Some(guard) = self.guard.take() {
+            guard.release_now().await;
+        }
+    }
+}
+
+pub struct ExecPlane {
+    db: Db,
+    net: Arc<ClusterNet>,
+    presence: Arc<PresenceState>,
+    sync: Arc<SyncEngine>,
+    stopping: CancellationToken,
+    workers: TaskTracker,
+    byte_budget: Arc<Semaphore>,
+    outbound_sse: Semaphore,
+    start_locks: WeakMap<SessionId, AsyncMutex<()>>,
+    pending_peer_sync: Mutex<HashSet<String>>,
+    acked_seq: Mutex<HashMap<String, u64>>,
+    self_weak: OnceLock<Weak<ExecPlane>>,
+}
+
+pub(crate) fn is_membership_changed_err(err: &Error) -> bool {
+    err.0 == axum::http::StatusCode::CONFLICT
+        && err.1 == "cluster membership changed while starting session"
+}
+
+impl ExecPlane {
+    pub fn new(
+        db: Db,
+        net: Arc<ClusterNet>,
+        presence: Arc<PresenceState>,
+        sync: Arc<SyncEngine>,
+        stopping: CancellationToken,
+        workers: TaskTracker,
+    ) -> Arc<Self> {
+        let arc = Arc::new(Self {
+            db,
+            net,
+            presence,
+            sync,
+            stopping,
+            workers,
+            byte_budget: Arc::new(Semaphore::new(MAX_EXEC_BYTE_PERMITS)),
+            outbound_sse: Semaphore::new(MAX_REMOTE_SSE_SUBS),
+            start_locks: WeakMap::default(),
+            pending_peer_sync: Mutex::default(),
+            acked_seq: Mutex::default(),
+            self_weak: OnceLock::new(),
+        });
+        let _ = arc.self_weak.set(Arc::downgrade(&arc));
+        arc
+    }
+
+    pub fn spawn_loops(self: &Arc<Self>) {
+        let plane = self.clone();
+        self.workers.spawn(async move {
+            plane.presence_loop().await;
+        });
+    }
+
+    pub fn presence(&self) -> &Arc<PresenceState> {
+        &self.presence
+    }
+
+    pub fn remote_runner_id(&self, sid: SessionId) -> Option<String> {
+        self.presence.remote_owner(sid).map(|(id, _)| id)
+    }
+
+    fn start_lock(&self, sid: SessionId) -> Arc<AsyncMutex<()>> {
+        self.start_locks
+            .get_or_insert_with(&sid, || AsyncMutex::new(()))
+    }
+
+    pub async fn on_peer_connected(&self, peer_id: String) {
+        self.acked_seq.lock().unwrap().remove(&peer_id);
+        self.pending_peer_sync.lock().unwrap().insert(peer_id);
+        self.presence.local_changed.notify_one();
+    }
+
+    pub fn on_peer_offline(&self, peer_id: &str) {
+        self.pending_peer_sync.lock().unwrap().remove(peer_id);
+        self.acked_seq.lock().unwrap().remove(peer_id);
+        let changed = self.presence.clear_peer(peer_id);
+        self.publish_presence_changes(changed);
+    }
+
+    pub fn on_membership_switched(&self) {
+        self.pending_peer_sync.lock().unwrap().clear();
+        self.acked_seq.lock().unwrap().clear();
+        let changed = self.presence.clear_all_remote();
+        self.publish_presence_changes(changed);
+    }
+
+    async fn online_exec_run_peers(&self) -> Vec<String> {
+        let online = self.net.online_peer_ids();
+        if online.is_empty() {
+            return online;
+        }
+        let ceiling = self.net.local_cap_ceiling().clone();
+        self.db
+            .call(move |s| {
+                let self_acl = crate::cluster::gov::self_effective_acl(&s.conn, &ceiling)?;
+                if !self_acl.exec.run && !self_acl.exec.control {
+                    return Ok(Vec::new());
+                }
+                let mut out = Vec::new();
+                for pid in online {
+                    if let Some(g) = crate::cluster::gov::load_gov_node(&s.conn, &pid)?
+                        && g.is_active()
+                        && g.acl.exec.run
+                    {
+                        out.push(pid);
+                    }
+                }
+                Ok(out)
+            })
+            .await
+            .unwrap_or_default()
+    }
+
+    async fn push_presence_round(
+        &self,
+        targets: Vec<(String, bool)>,
+        timeout: Duration,
+    ) -> Vec<(String, bool)> {
+        let full_snapshot = self.presence.local_snapshot();
+        let seq = full_snapshot.seq;
+        let mut minimal_snapshot = full_snapshot.clone();
+        minimal_snapshot.sessions.clear();
+        let target_ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
+        let can_see_sessions: HashSet<String> = self
+            .db
+            .call(move |s| {
+                let mut set = HashSet::new();
+                for pid in target_ids {
+                    if let Some(g) = crate::cluster::gov::load_gov_node(&s.conn, &pid)?
+                        && g.is_active()
+                        && (g.acl.data.sessions_read || g.acl.exec.control)
+                    {
+                        set.insert(pid);
+                    }
+                }
+                Ok(set)
+            })
+            .await
+            .unwrap_or_default();
+        let mut full_frames = [None, None];
+        let mut min_frames = [None, None];
+        for reply in [false, true] {
+            let full_req = ExecReq::PresenceSync {
+                presence: full_snapshot.clone(),
+                want_reply: reply,
+            };
+            full_frames[usize::from(reply)] = serde_json::to_vec(&full_req).ok().map(Bytes::from);
+            let min_req = ExecReq::PresenceSync {
+                presence: minimal_snapshot.clone(),
+                want_reply: reply,
+            };
+            min_frames[usize::from(reply)] = serde_json::to_vec(&min_req).ok().map(Bytes::from);
+        }
+        futures_util::future::join_all(targets.into_iter().map(|(peer, reply)| {
+            let bytes = if can_see_sessions.contains(&peer) {
+                full_frames[usize::from(reply)].clone()
+            } else {
+                min_frames[usize::from(reply)].clone()
+            };
+            async move {
+                let ok = match bytes {
+                    Some(bytes) => self.push_presence(&peer, bytes, seq, timeout).await,
+                    None => false,
+                };
+                (peer, ok)
+            }
+        }))
+        .await
+    }
+
+    async fn push_presence(
+        &self,
+        peer_id: &str,
+        bytes: Bytes,
+        sent_seq: u64,
+        timeout: Duration,
+    ) -> bool {
+        match self.exec_rpc_encoded(peer_id, bytes, timeout).await {
+            Ok(ExecResp::Presence { mut presence }) => {
+                if self.net.is_peer_online(peer_id) {
+                    let mut acked = self.acked_seq.lock().unwrap();
+                    let cur = acked.entry(peer_id.to_owned()).or_insert(0);
+                    *cur = (*cur).max(sent_seq);
+                }
+                let pid_check = peer_id.to_owned();
+                let peer_can_run = self
+                    .db
+                    .call(move |s| {
+                        Ok(crate::cluster::gov::load_gov_node(&s.conn, &pid_check)?
+                            .is_some_and(|g| g.is_active() && g.acl.exec.run))
+                    })
+                    .await
+                    .unwrap_or(false);
+                if !peer_can_run {
+                    presence.sessions.clear();
+                }
+                let changed = self.presence.apply_remote_presence(peer_id, presence);
+                self.publish_presence_changes(changed);
+                true
+            }
+            Ok(_) => {
+                if self.net.is_peer_online(peer_id) {
+                    let mut acked = self.acked_seq.lock().unwrap();
+                    let cur = acked.entry(peer_id.to_owned()).or_insert(0);
+                    *cur = (*cur).max(sent_seq);
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn publish_presence_changes(&self, changed: Vec<SessionId>) {
+        if changed.is_empty() || self.stopping.is_cancelled() {
+            return;
+        }
+        let db = self.db.clone();
+        self.workers.spawn(async move {
+            let _ = db
+                .call(move |s| {
+                    for sid in changed {
+                        if let Ok(info) = session(&s.conn, sid) {
+                            let view = s.session_view(info);
+                            s.notify_status(
+                                sid,
+                                view.status.as_str(),
+                                &view.last_error,
+                                view.updated_at,
+                            );
+                        }
+                    }
+                    Ok(())
+                })
+                .await;
+        });
+    }
+
+    pub(super) fn apply_remote_presence(&self, from_peer: &str, incoming: NodePresence) {
+        let changed = self.presence.apply_remote_presence(from_peer, incoming);
+        self.publish_presence_changes(changed);
+    }
+
+    async fn presence_loop(&self) {
+        let mut backoff: HashMap<String, (Instant, Duration)> = HashMap::new();
+        let mut need_reply: HashSet<String> = HashSet::new();
+        let mut last_seen_seq = 0u64;
+        loop {
+            if self.stopping.is_cancelled() {
+                return;
+            }
+            let seq = self.presence.local_seq();
+            if seq != last_seen_seq {
+                backoff.clear();
+                last_seen_seq = seq;
+            }
+            {
+                let mut pending = self.pending_peer_sync.lock().unwrap();
+                for peer_id in pending.drain() {
+                    backoff.remove(&peer_id);
+                    need_reply.insert(peer_id);
+                }
+            }
+            let online = self.net.online_peer_ids();
+            let online_set: HashSet<&str> = online.iter().map(String::as_str).collect();
+            backoff.retain(|k, _| online_set.contains(k.as_str()));
+            need_reply.retain(|k| online_set.contains(k.as_str()));
+
+            let targets: Vec<(String, bool)> = {
+                let acked = self.acked_seq.lock().unwrap();
+                online
+                    .into_iter()
+                    .filter_map(|p| {
+                        let wants = need_reply.contains(&p);
+                        let behind = acked.get(&p).copied().unwrap_or(0) < seq;
+                        (wants || behind).then_some((p, wants))
+                    })
+                    .collect()
+            };
+
+            let now = Instant::now();
+            let mut due = Vec::new();
+            let mut earliest: Option<Instant> = None;
+            for (peer_id, want_reply) in targets {
+                match backoff.get(&peer_id) {
+                    Some(&(next_at, _)) if now < next_at => {
+                        earliest = Some(earliest.map_or(next_at, |e| e.min(next_at)));
+                    }
+                    _ => due.push((peer_id, want_reply)),
+                }
+            }
+
+            if !due.is_empty() {
+                let results = self.push_presence_round(due, EXEC_SHORT_TIMEOUT).await;
+                let retry_base = Instant::now();
+                for (peer_id, ok) in results {
+                    if ok {
+                        backoff.remove(&peer_id);
+                        need_reply.remove(&peer_id);
+                    } else if self.net.is_peer_online(&peer_id) {
+                        let next_delay = backoff
+                            .get(&peer_id)
+                            .map(|(_, prev)| (*prev * 2).min(Duration::from_millis(3200)))
+                            .unwrap_or_else(|| Duration::from_millis(200));
+                        let next_at = retry_base + next_delay;
+                        backoff.insert(peer_id, (next_at, next_delay));
+                        earliest = Some(earliest.map_or(next_at, |e| e.min(next_at)));
+                    }
+                }
+            }
+
+            let wait_for = earliest.map(|at| at.saturating_duration_since(Instant::now()));
+            match wait_for {
+                Some(dur) => {
+                    tokio::select! {
+                        biased;
+                        _ = self.stopping.cancelled() => return,
+                        _ = self.presence.local_changed.notified() => {}
+                        _ = tokio::time::sleep(dur) => (),
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        biased;
+                        _ = self.stopping.cancelled() => return,
+                        _ = self.presence.local_changed.notified() => {}
+                    }
+                }
+            }
+        }
+    }
+
+    async fn broadcast_presence_to(&self, peers: &[String]) {
+        let mut seen = HashSet::new();
+        let targets: Vec<_> = peers
+            .iter()
+            .filter(|p| self.net.is_peer_online(p) && seen.insert(*p))
+            .map(|p| (p.clone(), false))
+            .collect();
+        if !targets.is_empty() {
+            self.push_presence_round(targets, EXEC_PROBE_TIMEOUT).await;
+        }
+    }
+
+    pub async fn forward_oauth_callback(
+        &self,
+        peer_id: &str,
+        server_id: McpServerId,
+        url: String,
+    ) -> Result<()> {
+        match self
+            .exec_rpc(
+                peer_id,
+                &ExecReq::OAuthCallback { server_id, url },
+                EXEC_OP_TIMEOUT,
+            )
+            .await?
+        {
+            ExecResp::Ack => Ok(()),
+            _ => Err(Error::internal("unexpected remote OAuthCallback response")),
+        }
+    }
+
+    async fn peer_info(&self, peer_id: &str) -> Result<crate::cluster::identity::PeerInfo> {
+        let target = peer_id.to_owned();
+        self.db
+            .call(move |s| get_peer(&s.conn, &target))
+            .await?
+            .ok_or_else(|| Error::conflict(format!("unknown cluster node {peer_id}")))
+    }
+
+    async fn open_exec_stream(
+        &self,
+        peer_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(Connection, SendStream, RecvStream)> {
+        let peer = self.peer_info(peer_id).await?;
+        if !self.net.is_peer_online(&peer.node_id) {
+            return Err(Error(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                format!("target node '{}' is offline", peer.name),
+            ));
+        }
+        let (conn, peer_cancel) = self
+            .net
+            .get_or_dial_exec_connection(&peer, cancel)
+            .await
+            .map_err(|e| Error(axum::http::StatusCode::SERVICE_UNAVAILABLE, e))?;
+        let combined = cancel.child_token();
+        if peer_cancel.is_cancelled() {
+            return Err(Error(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                format!("connection to '{}' closed", peer.name),
+            ));
+        }
+        let (send, recv) = tokio::select! {
+            biased;
+            _ = combined.cancelled() => {
+                return Err(Error(axum::http::StatusCode::SERVICE_UNAVAILABLE, "cancelled".into()));
+            }
+            _ = peer_cancel.cancelled() => {
+                return Err(Error(axum::http::StatusCode::SERVICE_UNAVAILABLE, "peer disconnected".into()));
+            }
+            r = conn.open_bi() => r.map_err(|e| {
+                self.net.evict_exec_conn(&peer.node_id, &conn);
+                Error(axum::http::StatusCode::SERVICE_UNAVAILABLE, format!("exec stream open failed: {e}"))
+            })?,
+        };
+        Ok((conn, send, recv))
+    }
+
+    async fn exec_rpc(
+        &self,
+        peer_id: &str,
+        req: &ExecReq,
+        timeout_dur: Duration,
+    ) -> Result<ExecResp> {
+        let bytes = serde_json::to_vec(req)
+            .map_err(|e| Error::internal(format!("exec encode failed: {e}")))?;
+        self.exec_rpc_encoded(peer_id, bytes.into(), timeout_dur)
+            .await
+    }
+
+    async fn exec_rpc_encoded(
+        &self,
+        peer_id: &str,
+        bytes: Bytes,
+        timeout_dur: Duration,
+    ) -> Result<ExecResp> {
+        let cancel = self.stopping.child_token();
+        let active_conn: Mutex<Option<Connection>> = Mutex::new(None);
+        let res = tokio::time::timeout(timeout_dur, async {
+            let (conn, mut send, mut recv) = self.open_exec_stream(peer_id, &cancel).await?;
+            *active_conn.lock().unwrap() = Some(conn.clone());
+            if let Err(e) = write_framed_chunks(&mut send, bytes, Bytes::new(), "exec").await {
+                self.net.evict_exec_conn(peer_id, &conn);
+                return Err(Error(axum::http::StatusCode::SERVICE_UNAVAILABLE, e));
+            }
+            let _ = send.finish();
+            match read_exec_frame::<ExecResp>(
+                &mut recv,
+                EXEC_RESP_HEADER_MAX,
+                EXEC_RESP_BODY_MAX,
+                &self.byte_budget,
+            )
+            .await
+            {
+                Ok(ExecResp::Error { status, message }) => Err(wire_error(status, message)),
+                Ok(resp) => Ok(resp),
+                Err(ReadExecErr::Protocol(msg)) => Err(Error::internal(msg)),
+                Err(ReadExecErr::Transport(msg)) => {
+                    self.net.evict_exec_conn(peer_id, &conn);
+                    Err(Error(axum::http::StatusCode::SERVICE_UNAVAILABLE, msg))
+                }
+            }
+        })
+        .await;
+        match res {
+            Ok(inner) => inner,
+            Err(_) => {
+                cancel.cancel();
+                // Do not evict a healthy pooled connection on an application-level RPC timeout;
+                // dropping the future resets only this QUIC stream and preserves unrelated SSE relays.
+                if let Some(conn) = active_conn.into_inner().unwrap()
+                    && conn.close_reason().is_some()
+                {
+                    self.net.evict_exec_conn(peer_id, &conn);
+                }
+                Err(Error(
+                    axum::http::StatusCode::GATEWAY_TIMEOUT,
+                    format!("remote exec request to {peer_id} timed out"),
+                ))
+            }
+        }
+    }
+
+    async fn probe_online_occupancy(&self, sid: SessionId) -> Result<Option<String>> {
+        let local_id = self.presence.local_node_id();
+        if let Some((holder, by_claim)) = self.presence.active_claim_holder_excluding(sid, &local_id)
+        {
+            if by_claim {
+                return Err(Error::conflict(format!(
+                    "session run is starting on node {holder}"
+                )));
+            }
+            return Ok(Some(holder));
+        }
+        if let Some((owner, _)) = self.presence.remote_owner(sid) {
+            return Ok(Some(owner));
+        }
+        let online = self.online_exec_run_peers().await;
+        if online.is_empty() {
+            return Ok(None);
+        }
+        let req = ExecReq::CheckOccupancy {
+            session_id: sid,
+            claim: None,
+        };
+        let replies = futures_util::future::join_all(online.into_iter().map(|peer_id| {
+            let req_ref = &req;
+            async move { (peer_id.clone(), self.exec_rpc(&peer_id, req_ref, EXEC_PROBE_TIMEOUT).await) }
+        }))
+        .await;
+        let local_state = self
+            .db
+            .call(move |s| {
+                let head_ts: Option<String> = s
+                    .conn
+                    .prepare_cached(
+                        "SELECT active_head_ts FROM sessions WHERE id=? AND deleted=0",
+                    )?
+                    .query_row([sid], |r| r.get(0))
+                    .optional()?;
+                let Some(head_ts) = head_ts else {
+                    return Ok(None);
+                };
+                let vector = read_vector(&s.conn, &session_scope(sid))?;
+                Ok(Some((head_ts, vector)))
+            })
+            .await?;
+        let mut best: Option<String> = None;
+        let mut starting_holder: Option<String> = None;
+        let mut deleted_peers = Vec::new();
+        let mut ahead_peers = Vec::new();
+        for (peer_id, res) in replies {
+            if let Ok(ExecResp::Occupancy {
+                occupied,
+                runner_node_id,
+                status,
+                occupied_by_claim,
+                session_deleted,
+                session_active_head_ts,
+                session_vector,
+                ..
+            }) = res
+            {
+                if session_deleted {
+                    deleted_peers.push(peer_id);
+                    continue;
+                }
+                let is_ahead = match &local_state {
+                    Some((local_head_ts, local_vector)) => peer_ahead_of_local(
+                        &session_active_head_ts,
+                        &session_vector,
+                        local_head_ts,
+                        local_vector,
+                    ),
+                    None => !session_active_head_ts.is_empty() || !session_vector.is_empty(),
+                };
+                if is_ahead {
+                    ahead_peers.push(peer_id.clone());
+                }
+                if occupied {
+                    let owner = runner_node_id.unwrap_or(peer_id);
+                    if owner == local_id {
+                        continue;
+                    }
+                    if status.is_none() || occupied_by_claim {
+                        starting_holder.get_or_insert(owner);
+                        continue;
+                    }
+                    if best.as_ref().is_none_or(|b| owner.as_str() < b.as_str()) {
+                        best = Some(owner);
+                    }
+                }
+            }
+        }
+        if !deleted_peers.is_empty() {
+            let _ = self.sync.sync_session_strict(sid, &deleted_peers).await;
+            return Err(rusqlite::Error::QueryReturnedNoRows.into());
+        }
+        if let Some(owner) = best {
+            return Ok(Some(owner));
+        }
+        if let Some(holder) = starting_holder {
+            return Err(Error::conflict(format!(
+                "session run is starting on node {holder}"
+            )));
+        }
+        if !ahead_peers.is_empty() {
+            let _ = self.sync.sync_session_strict(sid, &ahead_peers).await;
+        }
+        Ok(None)
+    }
+
+    pub async fn start_run(
+        &self,
+        app: &App,
+        sid: SessionId,
+        node: Option<String>,
+    ) -> Result<Session> {
+        if let Some(raw_target) = node {
+            let trimmed = raw_target.trim();
+            if trimmed.is_empty() {
+                return Err(Error::bad("node must be a nonempty node id or name"));
+            }
+            let target = trimmed.to_owned();
+            let resolved = self
+                .db
+                .call(move |s| Ok(resolve_node_target(&s.conn, &target)))
+                .await?
+                .map_err(|(code, msg)| match code {
+                    "ENODENOTFOUND" => Error(axum::http::StatusCode::NOT_FOUND, msg),
+                    "ENODEAMBIGUOUS" => Error::conflict(msg),
+                    _ => Error::internal(msg),
+                })?;
+            match resolved {
+                ResolvedNode::Local { .. } => self.start_run_local(app, sid).await,
+                ResolvedNode::Remote(peer) => {
+                    if !self.net.is_peer_online(&peer.node_id) {
+                        return Err(Error(
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            format!("target node '{}' is offline", peer.name),
+                        ));
+                    }
+                    let resp = self
+                        .exec_rpc(&peer.node_id, &ExecReq::StartRun { session_id: sid }, EXEC_OP_TIMEOUT)
+                        .await?;
+                    decode_remote_session(resp, "StartRun")
+                }
+            }
+        } else {
+            self.start_run_local(app, sid).await
+        }
+    }
+
+    pub async fn start_run_local(&self, app: &App, sid: SessionId) -> Result<Session> {
+        if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
+            match app.start_local_checked(sid, true).await {
+                Err(err) if is_membership_changed_err(&err) => {}
+                other => return other,
+            }
+        }
+
+        let lock = self.start_lock(sid);
+        let _guard = lock.lock().await;
+
+        if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
+            match app.start_local_checked(sid, true).await {
+                Err(err) if is_membership_changed_err(&err) => {}
+                other => return other,
+            }
+        }
+
+        // Fast idempotent path if this node already owns an active session worker.
+        let fast_local = self
+            .db
+            .call(move |s| {
+                if s.active.contains_key(&sid) {
+                    let current = session(&s.conn, sid)?;
+                    if current.status == SessionStatus::Pausing {
+                        return Err(Error::conflict("session is pausing"));
+                    }
+                    return Ok(Some(s.session_view(current)));
+                }
+                Ok(None)
+            })
+            .await?;
+        if let Some(view) = fast_local {
+            return Ok(view);
+        }
+
+        // Fast local path when this node already occupies the session (e.g., background tasks).
+        if self.presence.local_owner(sid).is_some() {
+            self.validate_pre_probe_preconditions(
+                sid,
+                GatePurpose::Run {
+                    require_model_caps: true,
+                },
+                true,
+            )
+            .await?;
+            self.sync.ensure_session_attachments(sid).await?;
+            let started = app.start_local_checked(sid, false).await?;
+            let peers = self.net.online_peer_ids();
+            if !peers.is_empty()
+                && let Some(plane) = self.self_weak.get().and_then(Weak::upgrade)
+            {
+                self.workers.spawn(async move {
+                    plane.broadcast_presence_to(&peers).await;
+                });
+            }
+            return Ok(started);
+        }
+
+        let gate = self
+            .acquire_connected_gate(
+                sid,
+                GatePurpose::Run {
+                    require_model_caps: true,
+                },
+            )
+            .await?;
+        let started = app.start_local_checked(sid, false).await;
+        self.finish_connected_start(sid, gate, started).await
+    }
+
+    pub async fn start_wake_run(
+        &self,
+        app: &App,
+        sid: SessionId,
+        ticket: crate::id::ItemId,
+    ) -> Result<Session> {
+        if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
+            match app.start_wake_checked(sid, ticket, true).await {
+                Err(err) if is_membership_changed_err(&err) => {}
+                other => return other,
+            }
+        }
+
+        let lock = self.start_lock(sid);
+        let _guard = lock.lock().await;
+
+        if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
+            match app.start_wake_checked(sid, ticket, true).await {
+                Err(err) if is_membership_changed_err(&err) => {}
+                other => return other,
+            }
+        }
+        if self.presence.local_owner(sid).is_some() {
+            return app.start_wake_checked(sid, ticket, false).await;
+        }
+
+        let gate = self
+            .acquire_connected_gate(
+                sid,
+                GatePurpose::Run {
+                    require_model_caps: true,
+                },
+            )
+            .await?;
+        let started = app.start_wake_checked(sid, ticket, false).await;
+        self.finish_connected_start(sid, gate, started).await
+    }
+
+    async fn finish_connected_start(
+        &self,
+        sid: SessionId,
+        mut gate: ConnectedGate,
+        started: Result<Session>,
+    ) -> Result<Session> {
+        let Ok(session) = started else {
+            if let Some(cg) = gate.claim_guard.take() {
+                // Local claim releases synchronously on drop; remote ReleaseClaim runs in background.
+                drop(cg);
+            }
+            return started;
+        };
+        let should_broadcast =
+            !gate.online_peers.is_empty() && self.presence.local_owner(sid).is_some();
+        let remote_release = gate
+            .claim_guard
+            .take()
+            .and_then(|cg| cg.release_local_and_take_remote());
+        if should_broadcast || remote_release.is_some() {
+            let plane = self.self_weak.get().and_then(Weak::upgrade);
+            let presence_peers = if should_broadcast {
+                gate.online_peers
+            } else {
+                Vec::new()
+            };
+            if let Some(plane) = plane {
+                self.workers.spawn(async move {
+                    // Preserve order: peers observe PresenceSync (owner=self) BEFORE ReleaseClaim.
+                    if !presence_peers.is_empty() {
+                        plane.broadcast_presence_to(&presence_peers).await;
+                    }
+                    if let Some((peers, holder_node_id, claim_id)) = remote_release {
+                        broadcast_release_claim(&plane, sid, peers, holder_node_id, claim_id).await;
+                    }
+                });
+            }
+        }
+        Ok(session)
+    }
+
+    async fn validate_pre_probe_preconditions(
+        &self,
+        sid: SessionId,
+        purpose: GatePurpose,
+        require_branch_complete: bool,
+    ) -> Result<(String, String, BTreeMap<String, i64>)> {
+        let presence = self.presence.clone();
+        self.db
+            .call(move |s| {
+                let current = session(&s.conn, sid)?;
+                match purpose {
+                    GatePurpose::Delete => {
+                        if s.is_local_busy(sid)
+                            || matches!(
+                                current.status,
+                                SessionStatus::Running | SessionStatus::Pausing
+                            )
+                            || presence.local_owner(sid).is_some()
+                            || presence.remote_owner(sid).is_some()
+                        {
+                            return Err(Error::conflict(
+                                "pause the session and stop active tasks before deleting",
+                            ));
+                        }
+                    }
+                    GatePurpose::Run { require_model_caps } => {
+                        if require_model_caps {
+                            crate::catalog::available_capabilities(&s.conn, current.model_id)?;
+                            if current.status == SessionStatus::Pausing {
+                                return Err(Error::conflict("session is pausing"));
+                            }
+                        }
+                        if require_branch_complete && !session_branch_complete(&s.conn, sid)? {
+                            return Err(Error::conflict(
+                                "session branch history is incomplete locally; sync before running",
+                            ));
+                        }
+                    }
+                }
+                let head_ts: String = s
+                    .conn
+                    .prepare_cached("SELECT active_head_ts FROM sessions WHERE id=? AND deleted=0")?
+                    .query_row([sid], |r| r.get(0))?;
+                let vector = read_vector(&s.conn, &session_scope(sid))?;
+                Ok((s.local_node_id.clone(), head_ts, vector))
+            })
+            .await
+    }
+
+    async fn validate_post_probe_run_ready(&self, sid: SessionId) -> Result<Vec<AttachmentId>> {
+        self.db
+            .call(move |s| {
+                let current = session(&s.conn, sid)?;
+                if current.status == SessionStatus::Pausing {
+                    return Err(Error::conflict("session is pausing"));
+                }
+                if !session_branch_complete(&s.conn, sid)? {
+                    return Err(Error::conflict(
+                        "session branch history is incomplete locally; sync before running",
+                    ));
+                }
+                crate::media::missing_session_context_attachments(&s.conn, sid)
+            })
+            .await
+    }
+
+    async fn acquire_connected_gate(
+        &self,
+        sid: SessionId,
+        purpose: GatePurpose,
+    ) -> Result<ConnectedGate> {
+        let require_model_caps =
+            matches!(purpose, GatePurpose::Run { require_model_caps: true });
+        let is_delete = matches!(purpose, GatePurpose::Delete);
+        let max_attempts = if is_delete { 4 } else { 6 };
+
+        for attempt in 0..max_attempts {
+            let known_pre = self.presence.known_peer_count();
+            let online = self.online_exec_run_peers().await;
+
+            if online.is_empty() {
+                self.validate_pre_probe_preconditions(sid, purpose, true)
+                    .await?;
+                if known_pre > 0 && require_model_caps {
+                    self.sync.ensure_session_attachments(sid).await?;
+                }
+                if self.online_exec_run_peers().await.is_empty() {
+                    return Ok(ConnectedGate {
+                        online_peers: Vec::new(),
+                        claim_guard: None,
+                    });
+                }
+                continue;
+            }
+
+            // Run on-demand sync BEFORE acquiring the short-lived claim (0 RTT when hot & clean;
+            // pulls dirty/cold/incomplete sessions upfront so slow syncs never burn CLAIM_TTL).
+            // Any unseen remote advance is still caught by CheckOccupancy's vector comparison below.
+            self.sync.sync_session_on_demand(sid).await?;
+
+            if self.presence.local_owner(sid).is_some()
+                || self.presence.remote_owner(sid).is_some()
+            {
+                let err_msg = if is_delete {
+                    "pause the session and stop active tasks before deleting".to_owned()
+                } else if let Some((owner_id, _)) = self.presence.remote_owner(sid) {
+                    format!("session is currently occupied on node {owner_id}")
+                } else {
+                    "session is already occupied on this node".to_owned()
+                };
+                return Err(Error::conflict(err_msg));
+            }
+
+            let local_id_pre = self.presence.local_node_id();
+            let claim_id = match self.presence.try_acquire_local_claim(sid) {
+                Ok(id) => id,
+                Err((_msg, true)) if !is_delete && attempt + 1 < max_attempts => {
+                    sleep_jitter(true).await;
+                    continue;
+                }
+                Err((msg, _)) => return Err(Error::conflict(msg)),
+            };
+            let mut claim_guard = ClaimReleaseGuard::new(
+                self.presence.clone(),
+                self.self_weak.get().and_then(Weak::upgrade),
+                sid,
+                local_id_pre,
+                claim_id.clone(),
+            );
+
+            let (local_id, local_head_ts, local_vector) =
+                match self.validate_pre_probe_preconditions(sid, purpose, false).await {
+                    Ok(v) => v,
+                    Err(err)
+                        if attempt == 0
+                            && err.0 == axum::http::StatusCode::NOT_FOUND
+                            && !online.is_empty() =>
+                    {
+                        claim_guard.release_now().await;
+                        // Model or provider referenced by this session may not have arrived yet.
+                        let _ = self.sync.sync_session_best_effort(sid).await;
+                        continue;
+                    }
+                    Err(err) => {
+                        claim_guard.release_now().await;
+                        return Err(err);
+                    }
+                };
+
+            let online = self.online_exec_run_peers().await;
+            if online.is_empty() {
+                claim_guard.release_now().await;
+                return Ok(ConnectedGate {
+                    online_peers: Vec::new(),
+                    claim_guard: None,
+                });
+            }
+
+            claim_guard.track_peers(&online);
+            let req = ExecReq::CheckOccupancy {
+                session_id: sid,
+                claim: Some(RunClaim {
+                    claim_id: claim_id.clone(),
+                    node_id: local_id.clone(),
+                }),
+            };
+            let replies = futures_util::future::join_all(online.iter().cloned().map(|peer_id| {
+                let req_ref = &req;
+                async move {
+                    (
+                        peer_id.clone(),
+                        self.exec_rpc(&peer_id, req_ref, EXEC_PROBE_TIMEOUT).await,
+                    )
+                }
+            }))
+            .await;
+
+            let idle_confirmers: HashSet<String> = replies
+                .iter()
+                .filter_map(|(peer_id, r)| match r {
+                    Ok(ExecResp::Occupancy {
+                        occupied: false, ..
+                    }) => Some(peer_id.clone()),
+                    _ => None,
+                })
+                .collect();
+
+            let mut deleted_peers = Vec::new();
+            let mut ahead_peers = Vec::new();
+            let mut retry_by_claim: Option<String> = None;
+            let mut hard_occupied: Option<String> = None;
+            let mut online_probe_errors = Vec::new();
+
+            for (peer_id, reply) in replies {
+                match reply {
+                    Ok(ExecResp::Occupancy {
+                        occupied,
+                        runner_node_id,
+                        occupied_by_claim,
+                        session_deleted,
+                        session_active_head_ts,
+                        session_vector,
+                        ..
+                    }) => {
+                        if session_deleted {
+                            deleted_peers.push(peer_id);
+                            continue;
+                        }
+                        if peer_ahead_of_local(
+                            &session_active_head_ts,
+                            &session_vector,
+                            &local_head_ts,
+                            &local_vector,
+                        ) {
+                            ahead_peers.push(peer_id.clone());
+                        }
+                        if occupied {
+                            let holder = runner_node_id.unwrap_or(peer_id);
+                            if !is_delete
+                                && (occupied_by_claim || idle_confirmers.contains(&holder))
+                            {
+                                retry_by_claim.get_or_insert(holder);
+                            } else {
+                                hard_occupied.get_or_insert(holder);
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        if self.net.is_peer_online(&peer_id) {
+                            tracing::warn!(%sid, %peer_id, error = %err, "online peer probe failed during occupancy check");
+                            online_probe_errors.push(peer_id);
+                        } else {
+                            tracing::debug!(%sid, %peer_id, error = %err, "peer unreachable during occupancy check");
+                        }
+                    }
+                }
+            }
+
+            if !deleted_peers.is_empty() {
+                claim_guard.release_now().await;
+                let _ = self.sync.sync_session_strict(sid, &deleted_peers).await;
+                return Err(rusqlite::Error::QueryReturnedNoRows.into());
+            }
+            if let Some(holder) = hard_occupied {
+                claim_guard.release_now().await;
+                return Err(Error::conflict(if is_delete {
+                    "pause the session and stop active tasks before deleting".to_owned()
+                } else {
+                    format!("session is currently occupied on node {holder}")
+                }));
+            }
+            if !ahead_peers.is_empty() {
+                claim_guard.release_now().await;
+                match self.sync.sync_session_strict(sid, &ahead_peers).await {
+                    Ok(()) => {}
+                    Err(err) if err.0 == axum::http::StatusCode::NOT_FOUND => return Err(err),
+                    Err(err) if attempt + 1 >= max_attempts => return Err(err),
+                    Err(err) => {
+                        tracing::debug!(%sid, error = %err, "strict sync from ahead peers failed; retrying gate");
+                    }
+                }
+                if attempt + 1 < max_attempts {
+                    sleep_jitter(false).await;
+                    continue;
+                }
+                return Err(Error::conflict(if is_delete {
+                    "session state advanced on cluster peers during delete gate; retry"
+                } else {
+                    "session state advanced on cluster peers while starting; retry"
+                }));
+            }
+            if let Some(holder) = retry_by_claim {
+                claim_guard.release_now().await;
+                if attempt + 1 < max_attempts {
+                    sleep_jitter(local_id < holder).await;
+                    continue;
+                }
+                return Err(Error::conflict("concurrent cluster start detected; retry"));
+            }
+            if !online_probe_errors.is_empty() {
+                claim_guard.release_now().await;
+                if attempt + 1 < max_attempts {
+                    sleep_jitter(false).await;
+                    continue;
+                }
+                return Err(Error(
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "timed out verifying session occupancy with online cluster peers; retry".into(),
+                ));
+            }
+
+            if matches!(purpose, GatePurpose::Run { .. }) {
+                let missing_atts = match self.validate_post_probe_run_ready(sid).await {
+                    Ok(v) => v,
+                    Err(err) => {
+                        claim_guard.release_now().await;
+                        return Err(err);
+                    }
+                };
+                if require_model_caps && !missing_atts.is_empty() {
+                    claim_guard.release_now().await;
+                    self.sync.ensure_session_attachments(sid).await?;
+                    if attempt + 1 < max_attempts {
+                        continue;
+                    }
+                    return Err(Error::conflict(
+                        "attachments fetched; retry starting session",
+                    ));
+                }
+            }
+
+            match self.presence.promote_local_claim_to_committing(sid, &claim_id) {
+                Ok(()) => {}
+                Err((msg, retryable)) => {
+                    claim_guard.release_now().await;
+                    if retryable && attempt + 1 < max_attempts {
+                        sleep_jitter(false).await;
+                        continue;
+                    }
+                    return Err(Error::conflict(msg));
+                }
+            }
+
+            return Ok(ConnectedGate {
+                online_peers: online,
+                claim_guard: Some(claim_guard),
+            });
+        }
+
+        Err(Error::conflict(if is_delete {
+            "failed to acquire delete gate"
+        } else {
+            "concurrent cluster start conflict; retry"
+        }))
+    }
+
+    pub async fn pause_run(&self, app: &App, sid: SessionId, hard: bool) -> Result<Session> {
+        if self.presence.known_peer_count() == 0 {
+            return app.pause_local(sid, hard).await;
+        }
+        self.sync.sync_session_on_demand(sid).await?;
+        if self.presence.local_owner(sid).is_some() {
+            return app.pause_local(sid, hard).await;
+        }
+        let target = match self.presence.remote_owner(sid) {
+            Some((peer_id, _)) => Some(peer_id),
+            None => self.probe_online_occupancy(sid).await?,
+        };
+        if let Some(peer_id) = target {
+            if !self.net.is_peer_online(&peer_id) {
+                return Err(Error(
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    format!("session is running on node {peer_id}, which is not directly reachable from this node"),
+                ));
+            }
+            let resp = self
+                .exec_rpc(
+                    &peer_id,
+                    &ExecReq::PauseRun { session_id: sid, hard },
+                    EXEC_SHORT_TIMEOUT,
+                )
+                .await?;
+            return decode_remote_session(resp, "PauseRun");
+        }
+        app.pause_local(sid, hard).await
+    }
+
+    fn remote_writer_or_unreach(&self, peer_id: String) -> Result<WriterTarget> {
+        if self.net.is_peer_online(&peer_id) {
+            Ok(WriterTarget::Remote(peer_id))
+        } else {
+            Err(Error::conflict(format!(
+                "session is currently occupied on node {peer_id} (not directly reachable)"
+            )))
+        }
+    }
+
+    pub async fn resolve_session_writer(
+        &self,
+        sid: SessionId,
+        probe_remote: bool,
+    ) -> Result<WriterTarget> {
+        if self.presence.known_peer_count() == 0 || self.presence.local_owner(sid).is_some() {
+            return Ok(WriterTarget::Local);
+        }
+        if let Some((peer_id, _)) = self.presence.remote_owner(sid) {
+            return self.remote_writer_or_unreach(peer_id);
+        }
+        let local_id = self.presence.local_node_id();
+        if let Some((holder, by_claim)) = self.presence.active_claim_holder_excluding(sid, &local_id) {
+            if by_claim {
+                return Err(Error::conflict(format!("session run is starting on node {holder}")));
+            }
+            return self.remote_writer_or_unreach(holder);
+        }
+        if probe_remote
+            && !self.net.online_peer_ids().is_empty()
+            && let Some(peer_id) = self.probe_online_occupancy(sid).await?
+        {
+            return self.remote_writer_or_unreach(peer_id);
+        }
+        self.sync.sync_session_on_demand(sid).await?;
+        Ok(WriterTarget::Local)
+    }
+
+    pub async fn enqueue_remote(
+        &self,
+        peer_id: &str,
+        sid: SessionId,
+        content: Value,
+        key: Option<String>,
+    ) -> Result<(bool, ItemId)> {
+        let content_for_scan = content.clone();
+        let attachments = self
+            .db
+            .call(move |s| media::collect_content_attachment_meta(&s.conn, &content_for_scan))
+            .await?;
+        match self
+            .exec_rpc(
+                peer_id,
+                &ExecReq::EnqueueMessage {
+                    session_id: sid,
+                    content,
+                    idempotency_key: key,
+                    attachments,
+                },
+                EXEC_OP_TIMEOUT,
+            )
+            .await?
+        {
+            ExecResp::MessageEnqueued { id, created } => Ok((created, id)),
+            _ => Err(Error::internal("unexpected remote EnqueueMessage response")),
+        }
+    }
+
+    pub async fn withdraw_remote(&self, peer_id: &str, sid: SessionId, mid: ItemId) -> Result<()> {
+        match self
+            .exec_rpc(
+                peer_id,
+                &ExecReq::WithdrawMessage {
+                    session_id: sid,
+                    message_id: mid,
+                },
+                EXEC_SHORT_TIMEOUT,
+            )
+            .await?
+        {
+            ExecResp::Ack => Ok(()),
+            _ => Err(Error::internal("unexpected remote WithdrawMessage response")),
+        }
+    }
+
+    pub async fn patch_session_remote(
+        &self,
+        peer_id: &str,
+        sid: SessionId,
+        fields: Map<String, Value>,
+    ) -> Result<Session> {
+        let resp = self
+            .exec_rpc(
+                peer_id,
+                &ExecReq::PatchSession { session_id: sid, fields },
+                EXEC_SHORT_TIMEOUT,
+            )
+            .await?;
+        decode_remote_session(resp, "PatchSession")
+    }
+
+    pub async fn acquire_delete_gate(&self, sid: SessionId) -> Result<DeleteGateGuard> {
+        if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
+            return Ok(DeleteGateGuard {
+                guard: None,
+                _lock: None,
+            });
+        }
+        let lock_guard = self.start_lock(sid).lock_owned().await;
+        if self.presence.known_peer_count() == 0 && self.net.online_peer_ids().is_empty() {
+            return Ok(DeleteGateGuard {
+                guard: None,
+                _lock: Some(lock_guard),
+            });
+        }
+        let mut gate = self
+            .acquire_connected_gate(sid, GatePurpose::Delete)
+            .await?;
+        Ok(DeleteGateGuard {
+            guard: gate.claim_guard.take(),
+            _lock: Some(lock_guard),
+        })
+    }
+
+    fn remote_runner_for_task(&self, sid: SessionId) -> Result<Option<String>> {
+        if self.presence.local_owner(sid).is_some() {
+            return Ok(None);
+        }
+        let Some(peer_id) = self.remote_runner_id(sid) else {
+            return Ok(None);
+        };
+        if !self.net.is_peer_online(&peer_id) {
+            return Err(Error(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "session is active on node {peer_id}, which is not directly reachable from this node"
+                ),
+            ));
+        }
+        Ok(Some(peer_id))
+    }
+
+    pub async fn list_tasks(&self, sid: SessionId, include_output: bool) -> Result<Value> {
+        if let Some(peer_id) = self.remote_runner_for_task(sid)? {
+            return match self
+                .exec_rpc(
+                    &peer_id,
+                    &ExecReq::ListTasks {
+                        session_id: sid,
+                        include_output,
+                    },
+                    EXEC_SHORT_TIMEOUT,
+                )
+                .await?
+            {
+                ExecResp::Tasks { tasks } => Ok(tasks),
+                _ => Err(Error::internal("unexpected remote ListTasks response")),
+            };
+        }
+        db_list_tasks(&self.db, sid, include_output).await
+    }
+
+    pub async fn get_task(&self, sid: SessionId, tid: String) -> Result<Value> {
+        ItemId::from_task_id(&tid).map_err(Error::bad)?;
+        if let Some(peer_id) = self.remote_runner_for_task(sid)? {
+            return match self
+                .exec_rpc(
+                    &peer_id,
+                    &ExecReq::GetTask {
+                        session_id: sid,
+                        task_id: tid,
+                    },
+                    EXEC_SHORT_TIMEOUT,
+                )
+                .await?
+            {
+                ExecResp::Task { task } => Ok(task),
+                _ => Err(Error::internal("unexpected remote GetTask response")),
+            };
+        }
+        db_get_task(&self.db, sid, &tid).await
+    }
+
+    pub async fn kill_task(&self, sid: SessionId, tid: String) -> Result<Value> {
+        ItemId::from_task_id(&tid).map_err(Error::bad)?;
+        if let Some(peer_id) = self.remote_runner_for_task(sid)? {
+            return match self
+                .exec_rpc(
+                    &peer_id,
+                    &ExecReq::KillTask {
+                        session_id: sid,
+                        task_id: tid,
+                    },
+                    EXEC_SHORT_TIMEOUT,
+                )
+                .await?
+            {
+                ExecResp::TaskKilled { result } => Ok(result),
+                _ => Err(Error::internal("unexpected remote KillTask response")),
+            };
+        }
+        db_kill_task(&self.db, sid, &tid).await
+    }
+
+    pub(crate) async fn run_event_relay(
+        &self,
+        hub: Hub,
+        sid: SessionId,
+        mut runner: watch::Receiver<Option<String>>,
+        mut peer: Option<String>,
+        cancel: CancellationToken,
+    ) {
+        let mut failures = 0u32;
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                changed = runner.changed() => {
+                    if changed.is_err() { break; }
+                    peer = runner.borrow_and_update().clone();
+                    failures = 0;
+                }
+                _ = async {
+                    if let Some(id) = &peer {
+                        if failures > 0 {
+                            tokio::time::sleep(Duration::from_millis(250 << (failures - 1).min(3))).await;
+                        }
+                        let Ok(_slot) = self.outbound_sse.acquire().await else { return; };
+                        self.relay_events(&hub, sid, id, &cancel, &mut failures).await;
+                    }
+                }, if peer.is_some() => { failures = failures.saturating_add(1); }
+            }
+            // Dropping relay_events stops its QUIC receive stream, including while idle.
+            hub.reset_relay(sid, &cancel, peer.clone());
+        }
+        drop(runner);
+        self.presence.prune_session_watcher(sid);
+    }
+
+    async fn relay_events(
+        &self,
+        hub: &Hub,
+        sid: SessionId,
+        peer: &str,
+        cancel: &CancellationToken,
+        failures: &mut u32,
+    ) {
+        let Ok((conn, mut send, mut recv)) = self.open_exec_stream(peer, cancel).await else {
+            return;
+        };
+        if write_exec_frame(
+            &mut send,
+            &ExecReq::SubscribeSessionEvents { session_id: sid },
+        )
+        .await
+        .is_err()
+        {
+            self.net.evict_exec_conn(peer, &conn);
+            return;
+        }
+        let _ = send.finish();
+        loop {
+            match read_exec_frame(
+                &mut recv,
+                EXEC_RESP_HEADER_MAX,
+                EXEC_RESP_BODY_MAX,
+                &self.byte_budget,
+            )
+            .await
+            {
+                Ok(ExecResp::SseEvent {
+                    event,
+                    data,
+                    item_id,
+                }) => {
+                    if hub
+                        .relay_event(sid, cancel, &event, &data, item_id)
+                        .is_err()
+                    {
+                        break;
+                    }
+                    *failures = 0;
+                }
+                Err(ReadExecErr::Transport(_)) => {
+                    if conn.close_reason().is_some() {
+                        self.net.evict_exec_conn(peer, &conn);
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+}
+
+async fn sleep_jitter(prefer_early: bool) {
+    let mut raw = [0u8; 1];
+    let _ = getrandom::fill(&mut raw);
+    let ms = if prefer_early {
+        15 + u64::from(raw[0] % 16)
+    } else {
+        65 + u64::from(raw[0] % 46)
+    };
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+}
+
+fn peer_ahead_of_local(
+    peer_head_ts: &str,
+    peer_vec: &BTreeMap<String, i64>,
+    local_head_ts: &str,
+    local_vec: &BTreeMap<String, i64>,
+) -> bool {
+    peer_head_ts > local_head_ts
+        || peer_vec
+            .iter()
+            .any(|(node, &seq)| seq > local_vec.get(node).copied().unwrap_or(0))
+}
+
+struct ClaimReleaseGuard {
+    presence: Arc<PresenceState>,
+    plane: Option<Arc<ExecPlane>>,
+    sid: SessionId,
+    holder_node_id: String,
+    claim_id: String,
+    peers: Vec<String>,
+    armed: bool,
+}
+
+impl ClaimReleaseGuard {
+    fn new(
+        presence: Arc<PresenceState>,
+        plane: Option<Arc<ExecPlane>>,
+        sid: SessionId,
+        holder_node_id: String,
+        claim_id: String,
+    ) -> Self {
+        Self {
+            presence,
+            plane,
+            sid,
+            holder_node_id,
+            claim_id,
+            peers: Vec::new(),
+            armed: true,
+        }
+    }
+
+    fn track_peers(&mut self, peers: &[String]) {
+        for peer_id in peers {
+            if !self.peers.contains(peer_id) {
+                self.peers.push(peer_id.clone());
+            }
+        }
+    }
+
+    fn release_local_and_take_remote(mut self) -> Option<(Vec<String>, String, String)> {
+        if !self.armed {
+            return None;
+        }
+        self.armed = false;
+        self.presence.release_local_claim(self.sid, &self.claim_id);
+        let peers = std::mem::take(&mut self.peers);
+        if peers.is_empty() {
+            return None;
+        }
+        Some((
+            peers,
+            std::mem::take(&mut self.holder_node_id),
+            std::mem::take(&mut self.claim_id),
+        ))
+    }
+
+    async fn release_now(mut self) {
+        let sid = self.sid;
+        let plane = self.plane.take();
+        if let Some((peers, holder, claim_id)) = self.release_local_and_take_remote()
+            && let Some(plane) = plane
+        {
+            broadcast_release_claim(&plane, sid, peers, holder, claim_id).await;
+        }
+    }
+}
+
+impl Drop for ClaimReleaseGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.presence.release_local_claim(self.sid, &self.claim_id);
+        if self.peers.is_empty() {
+            return;
+        }
+        let Some(plane) = self.plane.take() else {
+            return;
+        };
+        let peers = std::mem::take(&mut self.peers);
+        let sid = self.sid;
+        let holder = std::mem::take(&mut self.holder_node_id);
+        let claim_id = std::mem::take(&mut self.claim_id);
+        plane.workers.clone().spawn(async move {
+            broadcast_release_claim(&plane, sid, peers, holder, claim_id).await;
+        });
+    }
+}
