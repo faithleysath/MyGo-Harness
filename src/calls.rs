@@ -13,7 +13,7 @@ use axum::{
 };
 use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 // Called inside the transaction which pins the session's input prefix.
 pub fn begin(tx: &mut DbTx<'_>, sid: SessionId, end: i64) -> Result<Input> {
@@ -336,45 +336,6 @@ pub fn routes() -> Router<App> {
         .route("/calls/{id}", get(one))
 }
 
-#[derive(Serialize)]
-struct Call {
-    id: CallId,
-    session_id: Option<SessionId>,
-    model_id: ModelId,
-    origin_node_id: String,
-    reasoning_effort: Option<String>,
-    cache_ttl: Option<String>,
-    input_end_position: Option<i64>,
-    started_at: i64,
-    finished_at: Option<i64>,
-    duration_ms: Option<i64>,
-    status: String,
-    upstream_response_id: Option<String>,
-    http_status: Option<i64>,
-    error_summary: Option<String>,
-    raw_usage: Option<Value>,
-    input_uncached_tokens: Option<i64>,
-    cache_read_tokens: Option<i64>,
-    cache_write_tokens: Option<i64>,
-    cache_write_1h_tokens: Option<i64>,
-    output_tokens: Option<i64>,
-    reasoning_tokens: Option<i64>,
-    pricing_snapshot: Option<Value>,
-    cost_nano_usd: Option<i64>,
-    cache_hit_ratio: Option<f64>,
-    cache_saved_nano_usd: Option<i64>,
-    request_bytes: Option<i64>,
-    response_bytes: Option<i64>,
-    ttfb_ms: Option<i64>,
-    ttft_ms: Option<i64>,
-    retry_count: i64,
-    net_tps: Option<f64>,
-    effective_tps: Option<f64>,
-    tx_bytes_per_sec: Option<f64>,
-    rx_bytes_per_sec: Option<f64>,
-    metrics: Option<Value>,
-}
-
 fn rate_per_sec(quantity: i64, ms: i64) -> Option<f64> {
     if quantity <= 0 || ms <= 0 {
         return None;
@@ -382,7 +343,7 @@ fn rate_per_sec(quantity: i64, ms: i64) -> Option<f64> {
     Some(((quantity as f64) * 1000.0 / (ms as f64) * 100.0).round() / 100.0)
 }
 
-fn row(r: &Row<'_>) -> rusqlite::Result<Call> {
+fn row(r: &Row<'_>) -> rusqlite::Result<Value> {
     let started_at: i64 = r.get("started_at")?;
     let finished_at: Option<i64> = r.get("finished_at")?;
     let duration_ms = finished_at.map(|f| (f - started_at).max(0));
@@ -423,43 +384,43 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Call> {
             .and_then(|ms| rate_per_sec(b, ms))
     });
 
-    Ok(Call {
-        id: r.get("id")?,
-        session_id: r.get("session_id")?,
-        model_id: r.get("model_id")?,
-        origin_node_id: r.get("origin_node_id")?,
-        reasoning_effort: r.get("reasoning_effort")?,
-        cache_ttl: r.get("cache_ttl")?,
-        input_end_position: r.get("input_end_position")?,
-        started_at,
-        finished_at,
-        duration_ms,
-        status: r.get("status")?,
-        upstream_response_id: r.get("upstream_response_id")?,
-        http_status: r.get("http_status")?,
-        error_summary: r.get("error_summary")?,
-        raw_usage: r.get("raw_usage")?,
-        input_uncached_tokens,
-        cache_read_tokens,
-        cache_write_tokens,
-        cache_write_1h_tokens: r.get("cache_write_1h_tokens")?,
-        output_tokens,
-        reasoning_tokens: r.get("reasoning_tokens")?,
-        pricing_snapshot,
-        cost_nano_usd: r.get("cost_nano_usd")?,
-        cache_hit_ratio,
-        cache_saved_nano_usd,
-        request_bytes,
-        response_bytes,
-        ttfb_ms,
-        ttft_ms,
-        retry_count: r.get("retry_count")?,
-        net_tps,
-        effective_tps,
-        tx_bytes_per_sec,
-        rx_bytes_per_sec,
-        metrics,
-    })
+    Ok(json!({
+        "id": r.get::<_, CallId>("id")?,
+        "session_id": r.get::<_, Option<SessionId>>("session_id")?,
+        "model_id": r.get::<_, ModelId>("model_id")?,
+        "origin_node_id": r.get::<_, String>("origin_node_id")?,
+        "reasoning_effort": r.get::<_, Option<String>>("reasoning_effort")?,
+        "cache_ttl": r.get::<_, Option<String>>("cache_ttl")?,
+        "input_end_position": r.get::<_, Option<i64>>("input_end_position")?,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "duration_ms": duration_ms,
+        "status": r.get::<_, String>("status")?,
+        "upstream_response_id": r.get::<_, Option<String>>("upstream_response_id")?,
+        "http_status": r.get::<_, Option<i64>>("http_status")?,
+        "error_summary": r.get::<_, Option<String>>("error_summary")?,
+        "raw_usage": r.get::<_, Option<Value>>("raw_usage")?,
+        "input_uncached_tokens": input_uncached_tokens,
+        "cache_read_tokens": cache_read_tokens,
+        "cache_write_tokens": cache_write_tokens,
+        "cache_write_1h_tokens": r.get::<_, Option<i64>>("cache_write_1h_tokens")?,
+        "output_tokens": output_tokens,
+        "reasoning_tokens": r.get::<_, Option<i64>>("reasoning_tokens")?,
+        "pricing_snapshot": pricing_snapshot,
+        "cost_nano_usd": r.get::<_, Option<i64>>("cost_nano_usd")?,
+        "cache_hit_ratio": cache_hit_ratio,
+        "cache_saved_nano_usd": cache_saved_nano_usd,
+        "request_bytes": request_bytes,
+        "response_bytes": response_bytes,
+        "ttfb_ms": ttfb_ms,
+        "ttft_ms": ttft_ms,
+        "retry_count": r.get::<_, i64>("retry_count")?,
+        "net_tps": net_tps,
+        "effective_tps": effective_tps,
+        "tx_bytes_per_sec": tx_bytes_per_sec,
+        "rx_bytes_per_sec": rx_bytes_per_sec,
+        "metrics": metrics,
+    }))
 }
 
 fn check_time_range(since: Option<i64>, until: Option<i64>) -> Result<()> {
@@ -576,7 +537,7 @@ fn bind_filters(stmt: &mut rusqlite::Statement<'_>, q: &SummaryFilter) -> rusqli
     Ok(())
 }
 
-async fn list(State(app): State<App>, Query(q): Query<Filter>) -> Result<Json<Vec<Call>>> {
+async fn list(State(app): State<App>, Query(q): Query<Filter>) -> Result<Json<Vec<Value>>> {
     check_time_range(q.since, q.until)?;
     if let Some(raw_ids) = q.ids {
         if q.after.is_some() || q.limit.is_some() || q.since.is_some() || q.until.is_some() {
@@ -663,7 +624,7 @@ async fn list(State(app): State<App>, Query(q): Query<Filter>) -> Result<Json<Ve
         .await
 }
 
-async fn one(State(app): State<App>, Path(id): Path<CallId>) -> Result<Json<Call>> {
+async fn one(State(app): State<App>, Path(id): Path<CallId>) -> Result<Json<Value>> {
     app.db
         .call(move |s| {
             Ok(Json(
@@ -684,29 +645,6 @@ struct SummaryFilter {
     until: Option<i64>,
 }
 
-#[derive(Serialize)]
-struct CallsSummary {
-    call_count: i64,
-    succeeded_count: i64,
-    failed_count: i64,
-    input_uncached_tokens: i64,
-    cache_read_tokens: i64,
-    cache_write_tokens: i64,
-    cache_write_1h_tokens: i64,
-    output_tokens: i64,
-    reasoning_tokens: i64,
-    cost_nano_usd: i64,
-    cache_saved_nano_usd: i64,
-    unpriced_succeeded_count: i64,
-    last_input_tokens: Option<i64>,
-    retry_count: i64,
-    total_request_bytes: i64,
-    total_response_bytes: i64,
-    avg_ttfb_ms: Option<f64>,
-    avg_ttft_ms: Option<f64>,
-    avg_net_tps: Option<f64>,
-}
-
 fn round2(v: Option<f64>) -> Option<f64> {
     v.filter(|x| x.is_finite()).map(|x| (x * 100.0).round() / 100.0)
 }
@@ -714,7 +652,7 @@ fn round2(v: Option<f64>) -> Option<f64> {
 async fn summary(
     State(app): State<App>,
     Query(q): Query<SummaryFilter>,
-) -> Result<Json<CallsSummary>> {
+) -> Result<Json<Value>> {
     check_time_range(q.since, q.until)?;
     app.db
         .call(move |s| {
@@ -747,34 +685,34 @@ async fn summary(
                 " ORDER BY rowid)");
             let mut stmt = s.conn.prepare_cached(aggregate_sql)?;
             bind_filters(&mut stmt, &q)?;
-            let mut summary = stmt.raw_query().next()?.map(|r| -> rusqlite::Result<CallsSummary> {
-                Ok(CallsSummary {
-                    call_count: r.get(0)?,
-                    succeeded_count: r.get(1)?,
-                    failed_count: r.get(2)?,
-                    input_uncached_tokens: r.get(3)?,
-                    cache_read_tokens: r.get(4)?,
-                    cache_write_tokens: r.get(5)?,
-                    cache_write_1h_tokens: r.get(6)?,
-                    output_tokens: r.get(7)?,
-                    reasoning_tokens: r.get(8)?,
-                    cost_nano_usd: r.get(9)?,
-                    cache_saved_nano_usd: 0,
-                    unpriced_succeeded_count: r.get(10)?,
-                    last_input_tokens: None,
-                    retry_count: r.get(11)?,
-                    total_request_bytes: r.get(12)?,
-                    total_response_bytes: r.get(13)?,
-                    avg_ttfb_ms: round2(r.get(14)?),
-                    avg_ttft_ms: round2(r.get(15)?),
-                    avg_net_tps: round2(r.get(16)?),
-                })
+            let mut summary = stmt.raw_query().next()?.map(|r| -> rusqlite::Result<Value> {
+                Ok(json!({
+                    "call_count": r.get::<_, i64>(0)?,
+                    "succeeded_count": r.get::<_, i64>(1)?,
+                    "failed_count": r.get::<_, i64>(2)?,
+                    "input_uncached_tokens": r.get::<_, i64>(3)?,
+                    "cache_read_tokens": r.get::<_, i64>(4)?,
+                    "cache_write_tokens": r.get::<_, i64>(5)?,
+                    "cache_write_1h_tokens": r.get::<_, i64>(6)?,
+                    "output_tokens": r.get::<_, i64>(7)?,
+                    "reasoning_tokens": r.get::<_, i64>(8)?,
+                    "cost_nano_usd": r.get::<_, i64>(9)?,
+                    "cache_saved_nano_usd": 0i64,
+                    "unpriced_succeeded_count": r.get::<_, i64>(10)?,
+                    "last_input_tokens": Value::Null,
+                    "retry_count": r.get::<_, i64>(11)?,
+                    "total_request_bytes": r.get::<_, i64>(12)?,
+                    "total_response_bytes": r.get::<_, i64>(13)?,
+                    "avg_ttfb_ms": round2(r.get(14)?),
+                    "avg_ttft_ms": round2(r.get(15)?),
+                    "avg_net_tps": round2(r.get(16)?),
+                }))
             }).transpose()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             let mut last = s.conn.prepare_cached(call_query!(q, small,
                 "SELECT coalesce(input_uncached_tokens,0)+coalesce(cache_read_tokens,0)+coalesce(cache_write_tokens,0)",
                 " AND status='succeeded' AND (input_uncached_tokens IS NOT NULL OR cache_read_tokens IS NOT NULL OR cache_write_tokens IS NOT NULL) ORDER BY id DESC LIMIT 1"))?;
             bind_filters(&mut last, &q)?;
-            summary.last_input_tokens = last.raw_query().next()?.map(|r| r.get(0)).transpose()?;
+            summary["last_input_tokens"] = json!(last.raw_query().next()?.map(|r| r.get::<_, i64>(0)).transpose()?);
             let mut saved_stmt = s.conn.prepare_cached(call_query!(q, small, "SELECT pricing_snapshot,cache_read_tokens",
                 " AND cache_read_tokens>0 AND pricing_snapshot IS NOT NULL"))?;
             bind_filters(&mut saved_stmt, &q)?;
@@ -787,7 +725,7 @@ async fn summary(
                     saved_total = saved_total.saturating_add(saved);
                 }
             }
-            summary.cache_saved_nano_usd = saved_total;
+            summary["cache_saved_nano_usd"] = json!(saved_total);
             Ok(Json(summary))
         })
         .await

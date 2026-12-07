@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 use crate::{Json, 
     App, Error, Result,
     cluster::{
-        exec::{PeerNetSummary, PeerWorkload},
+        exec::PeerWorkload,
         gov::{
             self, AclPreset, GovAdminRecord, GovNodeRecord, LocalCapCeiling, NodeAcl,
             NodeIdentityExport, RootNodeOverride, encode_identity_export,
@@ -23,7 +23,6 @@ use crate::{Json,
             LocalNode, current_arch, current_os, encode_endpoint_addrs, list_peers,
             load_local_node, update_self_meta,
         },
-        net::{IrohMetricsSnapshot, PeerConnectionInfo, SelfNetReport},
         sync::SyncSummary,
     },
     id::SessionId,
@@ -52,81 +51,6 @@ fn no_store_json<T: Serialize>(status: StatusCode, body: T) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
-#[derive(Serialize)]
-struct SelfNodeStatus {
-    node_id: String,
-    iroh_endpoint_id: String,
-    name: String,
-    description: String,
-    domain: String,
-    os: &'static str,
-    arch: &'static str,
-    meta_seq: i64,
-    addrs: Vec<String>,
-    p2p_port: Option<u16>,
-    default_p2p_port: u16,
-    bound_addrs: Vec<String>,
-    public_addrs: Vec<String>,
-    local_only: bool,
-    hlc_drift_ms: i64,
-    preset: AclPreset,
-    acl: NodeAcl,
-    expires_at: Option<i64>,
-    revoked: bool,
-    has_admin_vault: bool,
-    local_admin_key_id: Option<String>,
-    is_active_admin: bool,
-    cap_ceiling: LocalCapCeiling,
-    net: Option<SelfNetReport>,
-    iroh_metrics: Option<IrohMetricsSnapshot>,
-}
-
-#[derive(Serialize)]
-struct PeerSyncView {
-    last_sync_at: Option<i64>,
-    last_sync_duration_ms: Option<i64>,
-    last_sync_error: Option<String>,
-    catalog_rev_cursor: Option<i64>,
-}
-
-#[derive(Serialize)]
-struct ClusterPeerView {
-    node_id: String,
-    iroh_endpoint_id: String,
-    name: String,
-    description: String,
-    domain: String,
-    os: String,
-    arch: String,
-    meta_seq: i64,
-    addrs: Vec<String>,
-    last_seen_at: i64,
-    online: bool,
-    preset: AclPreset,
-    acl: NodeAcl,
-    expires_at: Option<i64>,
-    revoked: bool,
-    expired: bool,
-    is_admin: bool,
-    can_proxy_api: bool,
-    net: Option<PeerNetSummary>,
-    connection: Option<PeerConnectionInfo>,
-    workload: PeerWorkload,
-    sync: PeerSyncView,
-}
-
-#[derive(Serialize)]
-struct ClusterStatus {
-    mode: &'static str,
-    cluster_id: String,
-    gov_rev: i64,
-    active_ticket_count: usize,
-    #[serde(rename = "self")]
-    self_node: SelfNodeStatus,
-    peers: Vec<ClusterPeerView>,
-    admins: Vec<GovAdminRecord>,
-}
-
 struct SelfGovernanceSummary {
     preset: AclPreset,
     acl: NodeAcl,
@@ -142,11 +66,7 @@ fn build_self_node_status(
     local: LocalNode,
     hlc_drift_ms: i64,
     gov_summary: SelfGovernanceSummary,
-) -> SelfNodeStatus {
-    let addrs = encode_endpoint_addrs(&app.cluster.net.endpoint_addr());
-    let p2p_port = app.cluster.net.bound_p2p_port();
-    let default_p2p_port = app.cluster.net.default_p2p_port();
-    let bound_addrs = app.cluster.net.bound_addrs();
+) -> Value {
     let mut public_addrs = app.cluster.net.public_addrs();
     if public_addrs.is_empty() && !local.last_public_addrs.is_empty() {
         public_addrs = local
@@ -155,34 +75,33 @@ fn build_self_node_status(
             .map(ToString::to_string)
             .collect();
     }
-    let ceiling = app.cluster.net.local_cap_ceiling().clone();
-    SelfNodeStatus {
-        node_id: local.node_id,
-        iroh_endpoint_id: local.iroh_endpoint_id,
-        name: local.name,
-        description: local.description,
-        domain: local.domain,
-        os: current_os(),
-        arch: current_arch(),
-        meta_seq: local.meta_seq,
-        addrs,
-        p2p_port,
-        default_p2p_port,
-        bound_addrs,
-        public_addrs,
-        local_only: app.cluster.net.is_local_only(),
-        hlc_drift_ms,
-        preset: gov_summary.preset,
-        acl: gov_summary.acl,
-        expires_at: gov_summary.expires_at,
-        revoked: gov_summary.revoked,
-        has_admin_vault: gov_summary.has_admin_vault,
-        local_admin_key_id: gov_summary.local_admin_key_id,
-        is_active_admin: gov_summary.is_active_admin,
-        cap_ceiling: ceiling,
-        net: app.cluster.net.self_net_report(),
-        iroh_metrics: app.cluster.net.iroh_metrics(),
-    }
+    json!({
+        "node_id": local.node_id,
+        "iroh_endpoint_id": local.iroh_endpoint_id,
+        "name": local.name,
+        "description": local.description,
+        "domain": local.domain,
+        "os": current_os(),
+        "arch": current_arch(),
+        "meta_seq": local.meta_seq,
+        "addrs": encode_endpoint_addrs(&app.cluster.net.endpoint_addr()),
+        "p2p_port": app.cluster.net.bound_p2p_port(),
+        "default_p2p_port": app.cluster.net.default_p2p_port(),
+        "bound_addrs": app.cluster.net.bound_addrs(),
+        "public_addrs": public_addrs,
+        "local_only": app.cluster.net.is_local_only(),
+        "hlc_drift_ms": hlc_drift_ms,
+        "preset": gov_summary.preset,
+        "acl": gov_summary.acl,
+        "expires_at": gov_summary.expires_at,
+        "revoked": gov_summary.revoked,
+        "has_admin_vault": gov_summary.has_admin_vault,
+        "local_admin_key_id": gov_summary.local_admin_key_id,
+        "is_active_admin": gov_summary.is_active_admin,
+        "cap_ceiling": app.cluster.net.local_cap_ceiling(),
+        "net": app.cluster.net.self_net_report(),
+        "iroh_metrics": app.cluster.net.iroh_metrics(),
+    })
 }
 
 fn load_self_gov_summary(
@@ -238,7 +157,7 @@ fn load_self_gov_summary(
     })
 }
 
-async fn load_cluster_status(app: &App) -> Result<ClusterStatus> {
+async fn load_cluster_status(app: &App) -> Result<Value> {
     let online_set: HashSet<String> = app.cluster.net.online_peer_ids().into_iter().collect();
     let ceiling = app.cluster.net.local_cap_ceiling().clone();
     let (local, gov_rev, peers, gov_nodes, admins, self_gov_summary, hlc_drift_ms, cursors) = app
@@ -292,7 +211,7 @@ async fn load_cluster_status(app: &App) -> Result<ClusterStatus> {
         .into_iter()
         .map(|n| (n.node_id.clone(), n))
         .collect();
-    let mut peer_map: BTreeMap<String, ClusterPeerView> = BTreeMap::new();
+    let mut peer_map: BTreeMap<String, ((bool, bool, String, String), Value)> = BTreeMap::new();
 
     let can_proxy_peer = |nid: &str, acl: &NodeAcl, revoked: bool, expired: bool| {
         !revoked
@@ -314,34 +233,71 @@ async fn load_cluster_status(app: &App) -> Result<ClusterStatus> {
         }
         let gov_rec = gov_by_id.remove(&p.node_id);
         let online = online_set.contains(&p.node_id);
-        let connection = online.then(|| app.cluster.net.peer_connection_info(&p.node_id)).flatten();
+        let connection = online
+            .then(|| app.cluster.net.peer_connection_info(&p.node_id))
+            .flatten();
         let st = app.cluster.sync.peer_sync_stats(&p.node_id);
-        let sync = PeerSyncView {
-            last_sync_at: st.as_ref().and_then(|v| v.last_sync_at),
-            last_sync_duration_ms: st.as_ref().and_then(|v| v.last_sync_duration_ms),
-            last_sync_error: st.and_then(|v| v.last_sync_error),
-            catalog_rev_cursor: cursors.get(&p.node_id).copied(),
-        };
+        let sync = json!({
+            "last_sync_at": st.as_ref().and_then(|v| v.last_sync_at),
+            "last_sync_duration_ms": st.as_ref().and_then(|v| v.last_sync_duration_ms),
+            "last_sync_error": st.and_then(|v| v.last_sync_error),
+            "catalog_rev_cursor": cursors.get(&p.node_id).copied(),
+        });
         let (iroh_endpoint_id, preset, acl, expires_at, revoked) = match gov_rec {
             Some(g) => (
-                if p.iroh_endpoint_id.is_empty() { g.iroh_endpoint_id } else { p.iroh_endpoint_id },
-                g.preset, g.acl, g.expires_at, g.revoked,
+                if p.iroh_endpoint_id.is_empty() {
+                    g.iroh_endpoint_id
+                } else {
+                    p.iroh_endpoint_id
+                },
+                g.preset,
+                g.acl,
+                g.expires_at,
+                g.revoked,
             ),
-            None => (p.iroh_endpoint_id, AclPreset::Custom, NodeAcl::worker(), None, false),
+            None => (
+                p.iroh_endpoint_id,
+                AclPreset::Custom,
+                NodeAcl::worker(),
+                None,
+                false,
+            ),
         };
         let expired = expires_at.is_some_and(|exp| now_ms >= exp);
         let is_admin = active_admin_nodes.contains(p.node_id.as_str());
         let can_proxy_api = can_proxy_peer(&p.node_id, &acl, revoked, expired);
         let net = app.exec.presence().peer_net(&p.node_id);
         let workload = app.exec.presence().peer_workload(&p.node_id);
+        let sort_key = (revoked, !online, p.name.clone(), p.node_id.clone());
         peer_map.insert(
             p.node_id.clone(),
-            ClusterPeerView {
-                node_id: p.node_id, iroh_endpoint_id, name: p.name, description: p.description,
-                domain: p.domain, os: p.os, arch: p.arch, meta_seq: p.meta_seq, addrs: p.addrs,
-                last_seen_at: p.last_seen_at, online, preset, acl, expires_at, revoked, expired,
-                is_admin, can_proxy_api, net, connection, workload, sync,
-            },
+            (
+                sort_key,
+                json!({
+                    "node_id": p.node_id,
+                    "iroh_endpoint_id": iroh_endpoint_id,
+                    "name": p.name,
+                    "description": p.description,
+                    "domain": p.domain,
+                    "os": p.os,
+                    "arch": p.arch,
+                    "meta_seq": p.meta_seq,
+                    "addrs": p.addrs,
+                    "last_seen_at": p.last_seen_at,
+                    "online": online,
+                    "preset": preset,
+                    "acl": acl,
+                    "expires_at": expires_at,
+                    "revoked": revoked,
+                    "expired": expired,
+                    "is_admin": is_admin,
+                    "can_proxy_api": can_proxy_api,
+                    "net": net,
+                    "connection": connection,
+                    "workload": workload,
+                    "sync": sync,
+                }),
+            ),
         );
     }
 
@@ -353,43 +309,65 @@ async fn load_cluster_status(app: &App) -> Result<ClusterStatus> {
         let expired = g.expires_at.is_some_and(|exp| now_ms >= exp);
         let is_admin = active_admin_nodes.contains(nid.as_str());
         let can_proxy_api = can_proxy_peer(&nid, &g.acl, g.revoked, expired);
-        let name = if nid.len() > 12 { format!("{}…", &nid[..12]) } else { nid.clone() };
+        let name = if nid.len() > 12 {
+            format!("{}…", &nid[..12])
+        } else {
+            nid.clone()
+        };
+        let sort_key = (g.revoked, true, name.clone(), nid.clone());
         peer_map.insert(
             nid.clone(),
-            ClusterPeerView {
-                node_id: nid, iroh_endpoint_id: g.iroh_endpoint_id, name,
-                description: String::new(), domain: String::new(), os: String::new(), arch: String::new(),
-                meta_seq: 0, addrs: Vec::new(), last_seen_at: 0, online: false,
-                preset: g.preset, acl: g.acl, expires_at: g.expires_at, revoked: g.revoked, expired,
-                is_admin, can_proxy_api, net: None, connection: None,
-                workload: PeerWorkload::default(),
-                sync: PeerSyncView { last_sync_at: None, last_sync_duration_ms: None, last_sync_error: None, catalog_rev_cursor: None },
-            },
+            (
+                sort_key,
+                json!({
+                    "node_id": nid,
+                    "iroh_endpoint_id": g.iroh_endpoint_id,
+                    "name": name,
+                    "description": "",
+                    "domain": "",
+                    "os": "",
+                    "arch": "",
+                    "meta_seq": 0,
+                    "addrs": [],
+                    "last_seen_at": 0,
+                    "online": false,
+                    "preset": g.preset,
+                    "acl": g.acl,
+                    "expires_at": g.expires_at,
+                    "revoked": g.revoked,
+                    "expired": expired,
+                    "is_admin": is_admin,
+                    "can_proxy_api": can_proxy_api,
+                    "net": null,
+                    "connection": null,
+                    "workload": PeerWorkload::default(),
+                    "sync": {
+                        "last_sync_at": null,
+                        "last_sync_duration_ms": null,
+                        "last_sync_error": null,
+                        "catalog_rev_cursor": null,
+                    },
+                }),
+            ),
         );
     }
 
-    let mut peer_list: Vec<ClusterPeerView> = peer_map.into_values().collect();
-    peer_list.sort_by(|a, b| {
-        a.revoked
-            .cmp(&b.revoked)
-            .then_with(|| b.online.cmp(&a.online))
-            .then_with(|| a.name.cmp(&b.name))
-            .then_with(|| a.node_id.cmp(&b.node_id))
-    });
+    let mut peers_sorted: Vec<_> = peer_map.into_values().collect();
+    peers_sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let peer_list: Vec<Value> = peers_sorted.into_iter().map(|(_, v)| v).collect();
 
-    let self_node = build_self_node_status(app, local, hlc_drift_ms, self_gov_summary);
-    Ok(ClusterStatus {
-        mode,
-        cluster_id,
-        gov_rev,
-        active_ticket_count: app.cluster.net.active_ticket_count(),
-        self_node,
-        peers: peer_list,
-        admins,
-    })
+    Ok(json!({
+        "mode": mode,
+        "cluster_id": cluster_id,
+        "gov_rev": gov_rev,
+        "active_ticket_count": app.cluster.net.active_ticket_count(),
+        "self": build_self_node_status(app, local, hlc_drift_ms, self_gov_summary),
+        "peers": peer_list,
+        "admins": admins,
+    }))
 }
 
-async fn status(State(app): State<App>) -> Result<Json<ClusterStatus>> {
+async fn status(State(app): State<App>) -> Result<Json<Value>> {
     Ok(Json(load_cluster_status(&app).await?))
 }
 
@@ -404,7 +382,7 @@ struct PatchSelf {
 async fn patch_self(
     State(app): State<App>,
     Json(body): Json<PatchSelf>,
-) -> Result<Json<SelfNodeStatus>> {
+) -> Result<Json<Value>> {
     if body.name.is_none() && body.description.is_none() && body.domain.is_none() {
         return Err(Error::bad("expected name, description, or domain"));
     }
@@ -432,15 +410,7 @@ async fn patch_self(
     )))
 }
 
-#[derive(Serialize)]
-struct IdentityResponse {
-    node_id: String,
-    iroh_endpoint_id: String,
-    name: String,
-    identity: String,
-}
-
-async fn get_identity(State(app): State<App>) -> Result<Json<IdentityResponse>> {
+async fn get_identity(State(app): State<App>) -> Result<Json<Value>> {
     let local = app.db.call(|s| load_local_node(&s.conn)).await?;
     let export = NodeIdentityExport {
         node_id: local.node_id.clone(),
@@ -449,12 +419,12 @@ async fn get_identity(State(app): State<App>) -> Result<Json<IdentityResponse>> 
         name: local.name.clone(),
     };
     let identity = encode_identity_export(&export)?;
-    Ok(Json(IdentityResponse {
-        node_id: local.node_id,
-        iroh_endpoint_id: local.iroh_endpoint_id,
-        name: local.name,
-        identity,
-    }))
+    Ok(Json(json!({
+        "node_id": local.node_id,
+        "iroh_endpoint_id": local.iroh_endpoint_id,
+        "name": local.name,
+        "identity": identity,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -563,7 +533,7 @@ async fn join(State(app): State<App>, Json(body): Json<JoinBody>) -> Result<Json
     })))
 }
 
-async fn leave(State(app): State<App>) -> Result<Json<ClusterStatus>> {
+async fn leave(State(app): State<App>) -> Result<Json<Value>> {
     let _ = app.cluster.leave_cluster().await?;
     Ok(Json(load_cluster_status(&app).await?))
 }

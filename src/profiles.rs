@@ -93,26 +93,8 @@ fn validate_profile_fields(
     if description.len() > 2048 || description.contains('\0') {
         return Err(Error::bad("profile description exceeds 2048 bytes"));
     }
-    let (modalities, efforts, cache_ttls, protocol) =
-        crate::catalog::available_capabilities(conn, model_id)?;
-    if let Some(effort) = reasoning_effort
-        && !efforts
-            .as_array()
-            .is_some_and(|opts| opts.iter().any(|v| v.as_str() == Some(effort)))
-    {
-        return Err(Error::bad(format!(
-            "model {model_id} does not support effort {effort}; available: {efforts}"
-        )));
-    }
-    if let Some(ttl) = cache_ttl
-        && !cache_ttls
-            .as_array()
-            .is_some_and(|opts| opts.iter().any(|v| v.as_str() == Some(ttl)))
-    {
-        return Err(Error::bad(format!(
-            "model {model_id} does not support cache_ttl {ttl}; available: {cache_ttls}"
-        )));
-    }
+    let (modalities, protocol) =
+        crate::catalog::validate_model_selection(conn, model_id, reasoning_effort, cache_ttl)?;
     if system_blocks.len() > 64 {
         return Err(Error::bad("at most 64 system blocks per profile"));
     }
@@ -250,6 +232,19 @@ async fn read_profile(
     Ok(Json(profile))
 }
 
+fn encode_profile_blocks(
+    system_blocks: &[ProfileSystemBlock],
+    content_blocks: &[ProfileContentBlock],
+    extensions: &[Value],
+) -> Result<(String, String, String)> {
+    let to_json = |r: serde_json::Result<String>| r.map_err(|e| Error::internal(e.to_string()));
+    Ok((
+        to_json(serde_json::to_string(system_blocks))?,
+        to_json(serde_json::to_string(content_blocks))?,
+        to_json(serde_json::to_string(extensions))?,
+    ))
+}
+
 async fn create_profile(
     State(app): State<App>,
     Json(req): Json<CreateProfileReq>,
@@ -272,12 +267,8 @@ async fn create_profile(
                 let id = ProfileId::new()?;
                 let ts = tx.tick_hlc()?;
                 let rev = next_catalog_rev(tx)?;
-                let sys_json = serde_json::to_string(&req.system_blocks)
-                    .map_err(|e| Error::internal(e.to_string()))?;
-                let content_json = serde_json::to_string(&req.content_blocks)
-                    .map_err(|e| Error::internal(e.to_string()))?;
-                let ext_json = serde_json::to_string(&req.extensions)
-                    .map_err(|e| Error::internal(e.to_string()))?;
+                let (sys_json, content_json, ext_json) =
+                    encode_profile_blocks(&req.system_blocks, &req.content_blocks, &req.extensions)?;
                 tx.prepare_cached(
                     "INSERT INTO profiles(
                         id, name, name_ts, description, description_ts,
@@ -324,44 +315,17 @@ async fn patch_profile(
         .write(
             move |tx| {
                 let mut cur = get_profile(tx, pid)?;
-                let mut name_changed = false;
-                let mut desc_changed = false;
-                let mut sel_changed = false;
-                let mut sys_changed = false;
-                let mut content_changed = false;
-                let mut ext_changed = false;
-                if let Some(n) = req.name {
-                    cur.name = n;
-                    name_changed = true;
+                fn apply<T>(slot: &mut T, next: Option<T>) -> bool {
+                    next.map(|v| *slot = v).is_some()
                 }
-                if let Some(d) = req.description {
-                    cur.description = d;
-                    desc_changed = true;
-                }
-                if let Some(m) = req.model_id {
-                    cur.model_id = m;
-                    sel_changed = true;
-                }
-                if let Some(e) = req.reasoning_effort {
-                    cur.reasoning_effort = e;
-                    sel_changed = true;
-                }
-                if let Some(t) = req.cache_ttl {
-                    cur.cache_ttl = t;
-                    sel_changed = true;
-                }
-                if let Some(sb) = req.system_blocks {
-                    cur.system_blocks = sb;
-                    sys_changed = true;
-                }
-                if let Some(cb) = req.content_blocks {
-                    cur.content_blocks = cb;
-                    content_changed = true;
-                }
-                if let Some(ex) = req.extensions {
-                    cur.extensions = ex;
-                    ext_changed = true;
-                }
+                let name_changed = apply(&mut cur.name, req.name);
+                let desc_changed = apply(&mut cur.description, req.description);
+                let sel_changed = apply(&mut cur.model_id, req.model_id)
+                    | apply(&mut cur.reasoning_effort, req.reasoning_effort)
+                    | apply(&mut cur.cache_ttl, req.cache_ttl);
+                let sys_changed = apply(&mut cur.system_blocks, req.system_blocks);
+                let content_changed = apply(&mut cur.content_blocks, req.content_blocks);
+                let ext_changed = apply(&mut cur.extensions, req.extensions);
                 validate_profile_fields(
                     tx,
                     &cur.name,
@@ -375,12 +339,8 @@ async fn patch_profile(
                 )?;
                 let ts = tx.tick_hlc()?;
                 let rev = next_catalog_rev(tx)?;
-                let sys_json = serde_json::to_string(&cur.system_blocks)
-                    .map_err(|e| Error::internal(e.to_string()))?;
-                let content_json = serde_json::to_string(&cur.content_blocks)
-                    .map_err(|e| Error::internal(e.to_string()))?;
-                let ext_json = serde_json::to_string(&cur.extensions)
-                    .map_err(|e| Error::internal(e.to_string()))?;
+                let (sys_json, content_json, ext_json) =
+                    encode_profile_blocks(&cur.system_blocks, &cur.content_blocks, &cur.extensions)?;
                 tx.prepare_cached(
                     "UPDATE profiles SET
                         name=?2, name_ts=coalesce(?3, name_ts),

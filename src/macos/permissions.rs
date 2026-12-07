@@ -434,32 +434,23 @@ fn check_accessibility(prompt: bool) -> &'static str {
     "unknown"
 }
 
-fn check_screen_recording(prompt: bool) -> &'static str {
-    let fw = frameworks();
-    let granted = if prompt {
-        fw.cg_request_screen.map(|f| unsafe { f() })
-    } else {
-        fw.cg_preflight_screen.map(|f| unsafe { f() })
-    };
-    match granted {
+fn check_cg_access(preflight: Option<FnCgBool>, request: Option<FnCgBool>, prompt: bool) -> &'static str {
+    let f = if prompt { request } else { preflight };
+    match f.map(|f| unsafe { f() }) {
         Some(true) => "granted",
         Some(false) => "denied",
         None => "unknown",
     }
 }
 
+fn check_screen_recording(prompt: bool) -> &'static str {
+    let fw = frameworks();
+    check_cg_access(fw.cg_preflight_screen, fw.cg_request_screen, prompt)
+}
+
 fn check_input_monitoring(prompt: bool) -> &'static str {
     let fw = frameworks();
-    let granted = if prompt {
-        fw.cg_request_listen.map(|f| unsafe { f() })
-    } else {
-        fw.cg_preflight_listen.map(|f| unsafe { f() })
-    };
-    match granted {
-        Some(true) => "granted",
-        Some(false) => "denied",
-        None => "unknown",
-    }
+    check_cg_access(fw.cg_preflight_listen, fw.cg_request_listen, prompt)
 }
 
 fn ae_inflight() -> &'static Mutex<HashSet<String>> {
@@ -699,86 +690,26 @@ pub fn collect_snapshot(scope: Option<Scope>, running_mode: &'static str, extra_
         .unwrap_or_else(|| PathBuf::from(&bundle.executable_path));
     let signing = signing::inspect_signing(&sign_target);
     let can_prompt_gui = running_mode != "service_system";
-
-    let fda = check_full_disk_access();
-    let ax = check_accessibility(false);
     let (auto_targets, auto_summary) = probe_automation(extra_targets, false);
-    let screen = check_screen_recording(false);
-    let listen = check_input_monitoring(false);
 
+    let entry = |id, group, status, trigger_mode, needs_restart, targets| PermissionEntry {
+        id,
+        group,
+        status,
+        trigger_mode,
+        needs_restart,
+        settings_url: settings_url_for(id).unwrap(),
+        targets,
+    };
     let permissions = vec![
-        PermissionEntry {
-            id: "full_disk_access",
-            group: "core",
-            status: fda,
-            trigger_mode: "settings_only",
-            needs_restart: true,
-            settings_url: settings_url_for("full_disk_access").unwrap(),
-            targets: None,
-        },
-        PermissionEntry {
-            id: "accessibility",
-            group: "core",
-            status: ax,
-            trigger_mode: "prompt_and_settings",
-            needs_restart: false,
-            settings_url: settings_url_for("accessibility").unwrap(),
-            targets: None,
-        },
-        PermissionEntry {
-            id: "automation",
-            group: "core",
-            status: auto_summary,
-            trigger_mode: "direct_dialog",
-            needs_restart: false,
-            settings_url: settings_url_for("automation").unwrap(),
-            targets: Some(auto_targets),
-        },
-        PermissionEntry {
-            id: "local_network",
-            group: "core",
-            status: "manual",
-            trigger_mode: "prompt_and_settings",
-            needs_restart: false,
-            settings_url: settings_url_for("local_network").unwrap(),
-            targets: None,
-        },
-        PermissionEntry {
-            id: "screen_recording",
-            group: "core",
-            status: screen,
-            trigger_mode: "prompt_and_settings",
-            needs_restart: true,
-            settings_url: settings_url_for("screen_recording").unwrap(),
-            targets: None,
-        },
-        PermissionEntry {
-            id: "developer_tools",
-            group: "core",
-            status: "manual",
-            trigger_mode: "settings_only",
-            needs_restart: false,
-            settings_url: settings_url_for("developer_tools").unwrap(),
-            targets: None,
-        },
-        PermissionEntry {
-            id: "app_management",
-            group: "core",
-            status: "manual",
-            trigger_mode: "settings_only",
-            needs_restart: false,
-            settings_url: settings_url_for("app_management").unwrap(),
-            targets: None,
-        },
-        PermissionEntry {
-            id: "input_monitoring",
-            group: "optional",
-            status: listen,
-            trigger_mode: "prompt_and_settings",
-            needs_restart: true,
-            settings_url: settings_url_for("input_monitoring").unwrap(),
-            targets: None,
-        },
+        entry("full_disk_access", "core", check_full_disk_access(), "settings_only", true, None),
+        entry("accessibility", "core", check_accessibility(false), "prompt_and_settings", false, None),
+        entry("automation", "core", auto_summary, "direct_dialog", false, Some(auto_targets)),
+        entry("local_network", "core", "manual", "prompt_and_settings", false, None),
+        entry("screen_recording", "core", check_screen_recording(false), "prompt_and_settings", true, None),
+        entry("developer_tools", "core", "manual", "settings_only", false, None),
+        entry("app_management", "core", "manual", "settings_only", false, None),
+        entry("input_monitoring", "optional", check_input_monitoring(false), "prompt_and_settings", true, None),
     ];
 
     PermissionsSnapshot {
@@ -819,36 +750,27 @@ pub fn request_permissions(
     let mut opened_settings = Vec::new();
     let mut notes = Vec::new();
 
+    let prompt_if_needed = |check: fn(bool) -> &'static str| {
+        if check(false) != "granted" {
+            let _ = check(true);
+        }
+    };
     for id in &targets {
         requested.push(id.clone());
         match id.as_str() {
-            "accessibility" => {
-                if check_accessibility(false) != "granted" {
-                    let _ = check_accessibility(true);
-                }
-            }
-            "screen_recording" => {
-                if check_screen_recording(false) != "granted" {
-                    let _ = check_screen_recording(true);
-                }
-            }
-            "input_monitoring" => {
-                if check_input_monitoring(false) != "granted" {
-                    let _ = check_input_monitoring(true);
-                }
-            }
+            "accessibility" => prompt_if_needed(check_accessibility),
+            "screen_recording" => prompt_if_needed(check_screen_recording),
+            "input_monitoring" => prompt_if_needed(check_input_monitoring),
             "automation" => {
                 let _ = probe_automation(&input.automation_targets, true);
             }
             "local_network" => {
-                let res = trigger_local_network_prompt();
-                if res == "denied" {
+                if trigger_local_network_prompt() == "denied" {
                     notes.push(
                         "Local Network packet was rejected by macOS; toggle MyGo Harness on in System Settings -> Privacy & Security -> Local Network.".into(),
                     );
                 }
             }
-            "full_disk_access" | "developer_tools" | "app_management" => {}
             _ => {}
         }
     }

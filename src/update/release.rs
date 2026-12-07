@@ -316,17 +316,6 @@ fn checksum(body: &[u8], asset: &str) -> io::Result<blake3::Hash> {
     expected.ok_or_else(|| invalid("asset checksum is missing"))
 }
 
-fn truncate_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
-}
-
 fn sanitize_html_url(raw: Option<&str>) -> Option<String> {
     let url = Url::parse(raw?.trim()).ok()?;
     matches!(url.scheme(), "https" | "http").then(|| url.into())
@@ -451,7 +440,7 @@ pub(crate) async fn check(
                         body: release
                             .body
                             .as_deref()
-                            .map(|b| truncate_utf8(b.trim(), MAX_BODY_BYTES))
+                            .map(|b| crate::calls::truncate_utf8(b.trim(), MAX_BODY_BYTES))
                             .unwrap_or_default(),
                         has_asset,
                     });
