@@ -858,7 +858,7 @@ function App() {
   const isChatEmpty =
     Boolean(activeSession) &&
     items.length === 0 &&
-    !store.draft &&
+    !store.hasDraft &&
     !activeIsBusy &&
     !store.hasMore &&
     !store.loadingMore &&
@@ -1120,7 +1120,6 @@ function App() {
                       hasMore={store.hasMore}
                       loadingMore={store.loadingMore}
                       queuedIds={store.queuedIds}
-                      draft={store.draft}
                       retryNotice={store.retryNotice}
                       callsById={store.callsById}
                       activeModel={activeModel}
@@ -1170,7 +1169,6 @@ function App() {
                     refreshNonce={store.graphRefreshNonce + store.contextRefreshNonce}
                     callsById={store.callsById}
                     activeModel={activeModel}
-                    draft={store.draft}
                     retryNotice={store.retryNotice}
                     runNode={store.runNodeBySid[activeSession.id] || ""}
                     nodeNameById={nodeNameById}
@@ -1188,7 +1186,6 @@ function App() {
                     hasMore={store.hasMore}
                     loadingMore={store.loadingMore}
                     queuedIds={store.queuedIds}
-                    draft={store.draft}
                     nodeNameById={nodeNameById}
                     multiNode={clusterNodes.length > 1}
                     onLoadMore={loadMore}

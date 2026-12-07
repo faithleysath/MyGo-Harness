@@ -11,6 +11,7 @@ import {
   invalidateMediaUrl,
   totalCallTokens,
 } from "./api.ts";
+import { useDraft } from "./appStore.ts";
 import { CallTelemetryDetail } from "./CallTelemetry.tsx";
 import { HighlightedCode } from "./highlight.tsx";
 import { formatShortTimeLoc, type Locale, statusText, useI18n } from "./i18n.ts";
@@ -18,7 +19,6 @@ import { BrandMark, Icon } from "./Icons.tsx";
 import { Lightbox } from "./Inspector.tsx";
 import { Markdown } from "./markdown.tsx";
 import type {
-  ActiveDraft,
   ContentBlock,
   DraftItem,
   HistoryItem,
@@ -890,7 +890,7 @@ export interface TimelineProps {
   hasMore: boolean;
   loadingMore: boolean;
   queuedIds: Set<string>;
-  draft: ActiveDraft | null;
+  liveDraft?: boolean;
   retryNotice: RetryNotice | null;
   callsById: Map<string, LlmCallInfo>;
   activeModel?: ModelInfo;
@@ -910,7 +910,7 @@ export function Timeline({
   hasMore,
   loadingMore,
   queuedIds,
-  draft,
+  liveDraft = true,
   retryNotice,
   callsById,
   activeModel,
@@ -924,6 +924,7 @@ export function Timeline({
   onForkFromItem,
 }: TimelineProps) {
   const { locale, t } = useI18n();
+  const draft = useDraft(liveDraft);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const rafRef = useRef(0);
@@ -1005,7 +1006,15 @@ export function Timeline({
     }
     prevFirstIdRef.current = firstId;
     updateActiveTurn();
-  }, [session?.id, items, draft, retryNotice]);
+  }, [session?.id, items, retryNotice]);
+
+  // Pin scroll bottom during streaming deltas without triggering turn-rail layout reads.
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (el && stickRef.current && draft) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [draft]);
 
   const handleLoadMore = () => {
     stickRef.current = false;
@@ -1277,7 +1286,7 @@ export function Timeline({
     } else {
       tailNodes.push(
         <div key={`d-${d.output_index}`} class="msg-row msg-assistant streaming">
-          {d.text ? <Markdown text={d.text} /> : <span class="cursor" />}
+          {d.text ? <Markdown text={d.text} streaming /> : <span class="cursor" />}
         </div>
       );
     }

@@ -3,11 +3,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { acquireMediaUrl, apiFetch, errorMessage, formatAbsTime, formatTokens } from "./api.ts";
 import { HighlightedCode } from "./highlight.tsx";
 import { formatBytes, formatShortTimeLoc, useI18n, utf8ByteLength } from "./i18n.ts";
+import { useDraft } from "./appStore.ts";
 import { Icon } from "./Icons.tsx";
 import { ContentBlocks, CopyBtn, extractMessageText, extractReasoningText } from "./Timeline.tsx";
 import { ModalDialog } from "./ui.tsx";
 import type {
-  ActiveDraft,
   CallsSummary,
   ContentBlock,
   ContextItem,
@@ -349,7 +349,6 @@ export function TraceView({
   hasMore,
   loadingMore,
   queuedIds,
-  draft,
   nodeNameById,
   multiNode,
   onLoadMore,
@@ -359,13 +358,13 @@ export function TraceView({
   hasMore: boolean;
   loadingMore: boolean;
   queuedIds: Set<string>;
-  draft: ActiveDraft | null;
   nodeNameById?: Map<string, string>;
   multiNode?: boolean;
   onLoadMore: () => void;
   onWithdraw: (mid: string) => void;
 }) {
   const { locale, t } = useI18n();
+  const draft = useDraft();
   const withdrawn = useMemo(() => {
     const s = new Set<string>();
     for (const it of items) if (it.kind === "withdrawal" && it.target_id) s.add(it.target_id);

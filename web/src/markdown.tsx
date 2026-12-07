@@ -161,13 +161,14 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
-function parseMarkdownBlocks(text: string): ComponentChildren[] {
+function parseMarkdownBlocks(text: string, keyPrefix = "b"): ComponentChildren[] {
   const lines = String(text).replace(/\r\n?/g, "\n").split("\n");
   const blocks: ComponentChildren[] = [];
   let i = 0;
 
   while (i < lines.length) {
     const start = i;
+    const key = `${keyPrefix}${start}`;
     const line = lines[i];
     if (!line.trim()) {
       i += 1;
@@ -184,20 +185,20 @@ function parseMarkdownBlocks(text: string): ComponentChildren[] {
         i += 1;
       }
       if (i < lines.length) i += 1;
-      blocks.push(<CodeBlock key={`b${start}`} lang={lang} code={buf.join("\n")} />);
+      blocks.push(<CodeBlock key={key} lang={lang} code={buf.join("\n")} />);
       continue;
     }
 
     const heading = line.match(HEADING_RE);
     if (heading) {
       const Tag = `h${heading[1].length}` as HeadingTag;
-      blocks.push(<Tag key={`b${start}`}>{renderInline(heading[2] || "", `h${start}`)}</Tag>);
+      blocks.push(<Tag key={key}>{renderInline(heading[2] || "", `h${key}`)}</Tag>);
       i += 1;
       continue;
     }
 
     if (HR_RE.test(line)) {
-      blocks.push(<hr key={`b${start}`} />);
+      blocks.push(<hr key={key} />);
       i += 1;
       continue;
     }
@@ -209,7 +210,7 @@ function parseMarkdownBlocks(text: string): ComponentChildren[] {
         i += 1;
       }
       blocks.push(
-        <blockquote key={`b${start}`}>
+        <blockquote key={key}>
           <Markdown text={q.join("\n")} />
         </blockquote>
       );
@@ -232,12 +233,12 @@ function parseMarkdownBlocks(text: string): ComponentChildren[] {
         i += 1;
       }
       blocks.push(
-        <div key={`b${start}`} class="md-table-wrap">
+        <div key={key} class="md-table-wrap">
           <table>
             <thead>
               <tr>
                 {head.map((c, j) => (
-                  <th key={j}>{renderInline(c, `th${start}-${j}`)}</th>
+                  <th key={j}>{renderInline(c, `th${key}-${j}`)}</th>
                 ))}
               </tr>
             </thead>
@@ -245,7 +246,7 @@ function parseMarkdownBlocks(text: string): ComponentChildren[] {
               {rows.map((r, ri) => (
                 <tr key={ri}>
                   {head.map((_, ci) => (
-                    <td key={ci}>{renderInline(r[ci] || "", `td${start}-${ri}-${ci}`)}</td>
+                    <td key={ci}>{renderInline(r[ci] || "", `td${key}-${ri}-${ci}`)}</td>
                   ))}
                 </tr>
               ))}
@@ -270,7 +271,7 @@ function parseMarkdownBlocks(text: string): ComponentChildren[] {
       }
       const hasTask = !ordered && items.some((it) => TASK_RE.test(it));
       blocks.push(
-        <Tag key={`b${start}`} class={hasTask ? "md-task-list" : undefined}>
+        <Tag key={key} class={hasTask ? "md-task-list" : undefined}>
           {items.map((item, j) => {
             const tm = !ordered ? item.match(TASK_RE) : null;
             if (tm) {
@@ -280,11 +281,11 @@ function parseMarkdownBlocks(text: string): ComponentChildren[] {
                   <span class={`md-checkbox ${checked ? "checked" : ""}`} aria-hidden="true">
                     {checked && <Icon n="check" s={11} />}
                   </span>
-                  <span>{renderInline(tm[2], `li${start}-${j}`)}</span>
+                  <span>{renderInline(tm[2], `li${key}-${j}`)}</span>
                 </li>
               );
             }
-            return <li key={j}>{renderInline(item, `li${start}-${j}`)}</li>;
+            return <li key={j}>{renderInline(item, `li${key}-${j}`)}</li>;
           })}
         </Tag>
       );
@@ -298,11 +299,11 @@ function parseMarkdownBlocks(text: string): ComponentChildren[] {
     } while (i < lines.length && !isBlockStart(lines[i], lines[i + 1]));
 
     blocks.push(
-      <p key={`b${start}`}>
+      <p key={key}>
         {para.map((p, pi) => (
           <span key={pi}>
             {pi > 0 && <br />}
-            {renderInline(p, `p${start}-${pi}`)}
+            {renderInline(p, `p${key}-${pi}`)}
           </span>
         ))}
       </p>
@@ -312,8 +313,38 @@ function parseMarkdownBlocks(text: string): ComponentChildren[] {
   return blocks;
 }
 
-export function Markdown({ text }: { text: string }) {
-  const blocks = useMemo(() => (text ? parseMarkdownBlocks(text) : null), [text]);
-  if (!blocks) return null;
-  return <div class="md">{blocks}</div>;
+function splitStableMarkdown(text: string): [string, string] {
+  let inFence = false;
+  let lastSplit = 0;
+  let pos = 0;
+  while (pos < text.length) {
+    const nl = text.indexOf("\n", pos);
+    const end = nl === -1 ? text.length : nl;
+    const rawLine = end > pos && text.charCodeAt(end - 1) === 13 ? text.slice(pos, end - 1) : text.slice(pos, end);
+    if (!inFence) {
+      if (FENCE_OPEN_RE.test(rawLine)) inFence = true;
+      else if (!rawLine.trim()) lastSplit = nl === -1 ? text.length : nl + 1;
+    } else if (/^```\s*$/.test(rawLine)) {
+      inFence = false;
+    }
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+  return lastSplit > 0 ? [text.slice(0, lastSplit), text.slice(lastSplit)] : ["", text];
+}
+
+export function Markdown({ text, streaming = false }: { text: string; streaming?: boolean }) {
+  const [stable, tail] = useMemo(
+    () => (streaming && text ? splitStableMarkdown(text) : ["", text]),
+    [text, streaming]
+  );
+  const stableBlocks = useMemo(() => (stable ? parseMarkdownBlocks(stable, "s") : null), [stable]);
+  const tailBlocks = useMemo(() => (tail ? parseMarkdownBlocks(tail, "t") : null), [tail]);
+  if (!stableBlocks && !tailBlocks) return null;
+  return (
+    <div class="md">
+      {stableBlocks}
+      {tailBlocks}
+    </div>
+  );
 }

@@ -4,7 +4,6 @@ import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
 import { Timeline } from "./Timeline.tsx";
 import type {
-  ActiveDraft,
   ContentBlock,
   GraphCardView,
   GraphEdgeView,
@@ -189,12 +188,14 @@ function computeAutoLayout(cards: GraphCardView[], edges: GraphEdgeView[]): Map<
   return result;
 }
 
+const EMPTY_SET = new Set<string>();
+const NOOP = () => {};
+
 export interface CanvasViewProps {
   session: SessionInfo;
   refreshNonce: number;
   callsById: Map<string, LlmCallInfo>;
   activeModel?: ModelInfo;
-  draft: ActiveDraft | null;
   retryNotice: RetryNotice | null;
   runNode: string;
   nodeNameById?: Map<string, string>;
@@ -238,7 +239,6 @@ export function CanvasView({
   refreshNonce,
   callsById,
   activeModel,
-  draft,
   retryNotice,
   runNode,
   nodeNameById,
@@ -1692,16 +1692,16 @@ export function CanvasView({
               items={detailItems}
               hasMore={false}
               loadingMore={false}
-              queuedIds={new Set()}
-              draft={detailIsLive ? draft : null}
+              queuedIds={EMPTY_SET}
+              liveDraft={detailIsLive}
               retryNotice={detailIsLive ? retryNotice : null}
               callsById={callsById}
               activeModel={activeModel}
               effortLabel={session.reasoning_effort}
               nodeNameById={nodeNameById}
               multiNode={multiNode}
-              onLoadMore={() => {}}
-              onWithdraw={() => {}}
+              onLoadMore={NOOP}
+              onWithdraw={NOOP}
             />
           )}
         </div>

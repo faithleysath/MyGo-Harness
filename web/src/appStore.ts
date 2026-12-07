@@ -80,7 +80,7 @@ export interface AppState {
   hasMore: boolean;
   loadingMore: boolean;
   queuedIds: Set<string>;
-  draft: ActiveDraft | null;
+  hasDraft: boolean;
   retryNotice: RetryNotice | null;
   tasks: ActiveTask[];
   tasksOpen: boolean;
@@ -120,7 +120,7 @@ function initialState(): AppState {
     hasMore: false,
     loadingMore: false,
     queuedIds: new Set(),
-    draft: null,
+    hasDraft: false,
     retryNotice: null,
     tasks: [],
     tasksOpen: false,
@@ -163,8 +163,35 @@ const toastTimers = new Map<number, ReturnType<typeof setTimeout>>();
 let taskPollTimer: ReturnType<typeof setInterval> | null = null;
 let taskPollKey = "";
 
+let draftState: ActiveDraft | null = null;
+const draftListeners = new Set<() => void>();
+let draftRaf = 0;
+
 function emit(): void {
   for (const fn of listeners) fn();
+}
+
+function flushDraft(): void {
+  draftRaf = 0;
+  for (const fn of draftListeners) fn();
+}
+
+function setDraft(next: ActiveDraft | null, immediate = true): void {
+  if (next === draftState) return;
+  draftState = next;
+  const has = Boolean(next?.items.length);
+  if (state.hasDraft !== has) {
+    patchState({ hasDraft: has });
+  }
+  if (immediate || typeof requestAnimationFrame !== "function") {
+    if (draftRaf) {
+      cancelAnimationFrame(draftRaf);
+      draftRaf = 0;
+    }
+    flushDraft();
+  } else if (!draftRaf) {
+    draftRaf = requestAnimationFrame(flushDraft);
+  }
 }
 
 function patchState(next: Partial<AppState> | ((cur: AppState) => Partial<AppState> | null)): void {
@@ -193,8 +220,21 @@ function revokeAttachments(attachments: ComposerAttachment[]): void {
   }
 }
 
-export function getAppState(): AppState {
-  return state;
+export function useDraft(enabled = true): ActiveDraft | null {
+  const [snap, setSnap] = useState<ActiveDraft | null>(() => (enabled ? draftState : null));
+  useEffect(() => {
+    if (!enabled) {
+      setSnap(null);
+      return;
+    }
+    const onChange = () => setSnap(draftState);
+    draftListeners.add(onChange);
+    setSnap(draftState);
+    return () => {
+      draftListeners.delete(onChange);
+    };
+  }, [enabled]);
+  return enabled ? snap : null;
 }
 
 export function useAppState(): AppState {
@@ -514,12 +554,12 @@ function startActiveSession(sid: string | null): void {
   failedCallIds.clear();
 
   if (!state.authed || !sid) {
+    setDraft(null, true);
     patchState({
       loadingMore: false,
       tasksOpen: false,
       callsById: new Map(),
       itemsState: { sid: null, list: EMPTY_ITEMS },
-      draft: null,
       retryNotice: null,
       queuedIds: new Set(),
       tasks: [],
@@ -530,12 +570,12 @@ function startActiveSession(sid: string | null): void {
     return;
   }
 
+  setDraft(null, true);
   patchState({
     loadingMore: false,
     tasksOpen: false,
     callsById: new Map(),
     itemsState: { sid, list: EMPTY_ITEMS },
-    draft: null,
     retryNotice: null,
     queuedIds: new Set(),
     tasks: [],
@@ -646,9 +686,9 @@ function startActiveSession(sid: string | null): void {
       if (name === "ready") {
         const sess = data as SessionInfo;
         globalSync?.touchSession(sid);
+        setDraft(null, true);
         patchState((cur) => ({
           sessions: cur.sessions.map((s) => (s.id === sess.id ? sess : s)),
-          draft: null,
           retryNotice: null,
         }));
         syncTaskPolling();
@@ -659,42 +699,41 @@ function startActiveSession(sid: string | null): void {
           const liveItems = Array.isArray(snap.items)
             ? snap.items.filter((d) => !closedItems.has(`${snap.llm_call_id}:${d.output_index}`))
             : [];
-          patchState({ draft: liveItems.length ? { llm_call_id: snap.llm_call_id, items: liveItems } : null });
+          setDraft(liveItems.length ? { llm_call_id: snap.llm_call_id, items: liveItems } : null, true);
         }
       } else if (name === "item.started") {
         const ev = data as DraftStartedEvent;
         if (isCallClosed(ev.llm_call_id) || closedItems.has(`${ev.llm_call_id}:${ev.output_index}`)) return;
-        patchState((cur) => ({ draft: applyDraftStarted(cur.draft, ev) }));
+        setDraft(applyDraftStarted(draftState, ev), true);
       } else if (name === "item.delta") {
         const ev = data as DraftDeltaEvent;
         if (isCallClosed(ev.llm_call_id) || closedItems.has(`${ev.llm_call_id}:${ev.output_index}`)) return;
-        patchState((cur) => ({
-          retryNotice: null,
-          draft: applyDraftDelta(cur.draft, ev),
-        }));
+        if (state.retryNotice !== null) patchState({ retryNotice: null });
+        setDraft(applyDraftDelta(draftState, ev), false);
       } else if (name === "stream.clear") {
         const ev = data as { llm_call_id?: string } | null;
         const clearId = ev?.llm_call_id;
         if (clearId != null) {
           rememberBounded(closedCalls, clearId, MAX_CLOSED_CALLS);
-          if (state.draft && state.draft.llm_call_id === clearId) {
-            patchState({ draft: null });
+          if (draftState && draftState.llm_call_id === clearId) {
+            setDraft(null, true);
           }
         }
       } else if (name === "attempt.retry") {
         const ev = data as RetryNotice;
-        if (state.draft?.llm_call_id != null) {
-          rememberBounded(closedCalls, state.draft.llm_call_id, MAX_CLOSED_CALLS);
+        if (draftState?.llm_call_id != null) {
+          rememberBounded(closedCalls, draftState.llm_call_id, MAX_CLOSED_CALLS);
         }
-        patchState({ draft: null, retryNotice: ev });
+        setDraft(null, true);
+        patchState({ retryNotice: ev });
       } else if (name === "item.saved") {
         const item = data as HistoryItem;
         sync.onLiveItem(item);
-        const { next, droppedIndex } = dropDraftForSaved(state.draft, item);
+        const { next, droppedIndex } = dropDraftForSaved(draftState, item);
         if (droppedIndex !== null && item.llm_call_id != null) {
           rememberBounded(closedItems, `${item.llm_call_id}:${droppedIndex}`, MAX_CLOSED_ITEMS);
         }
-        if (next !== state.draft) patchState({ draft: next });
+        if (next !== draftState) setDraft(next, true);
         if (item.kind === "user_message") {
           patchState((cur) => ({ queuedIds: new Set([...cur.queuedIds, item.id]) }));
         } else if (item.kind === "withdrawal" && item.target_id) {
@@ -709,17 +748,15 @@ function startActiveSession(sid: string | null): void {
         }
       } else if (name === "session.status") {
         const ev = data as SessionStatusEvent;
-        let nextDraft = state.draft;
         if (ev.status === "idle" || ev.status === "paused") {
-          if (state.draft?.llm_call_id != null) {
-            rememberBounded(closedCalls, state.draft.llm_call_id, MAX_CLOSED_CALLS);
+          if (draftState?.llm_call_id != null) {
+            rememberBounded(closedCalls, draftState.llm_call_id, MAX_CLOSED_CALLS);
           }
-          nextDraft = null;
+          setDraft(null, true);
         }
         globalSync?.touchSession(sid);
         patchState((cur) => ({
           retryNotice: null,
-          draft: nextDraft,
           sessions: cur.sessions.map((s) =>
             s.id === sid
               ? {
@@ -747,8 +784,8 @@ function startActiveSession(sid: string | null): void {
       } else if (name === "session.reset") {
         closedCalls.clear();
         closedItems.clear();
+        setDraft(null, true);
         patchState((cur) => ({
-          draft: null,
           retryNotice: null,
           graphRefreshNonce: cur.graphRefreshNonce + 1,
         }));
@@ -958,9 +995,9 @@ export function setAuthed(authed: boolean): void {
     startGlobal();
   } else {
     stopGlobal();
+    setDraft(null, true);
     patchState({
       itemsState: { sid: null, list: EMPTY_ITEMS },
-      draft: null,
       retryNotice: null,
       queuedIds: new Set(),
       tasks: [],
