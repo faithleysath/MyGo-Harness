@@ -10,8 +10,7 @@ use axum::{
     extract::{Path as AxumPath, State},
     routing::get,
 };
-use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
 use crate::{Json, 
     App, Result,
@@ -24,11 +23,10 @@ use crate::{Json,
     },
     codemode,
     events::HubStats,
-    id::{AttachmentId, CallId, ContextNodeId, ItemId, ModelId, SessionId},
-    mcp::ActiveMcpClientView,
+    id::{AttachmentId, CallId, ContextNodeId, ItemId, SessionId},
     media,
     model::Protocol,
-    store::{self, WriterStatsSnapshot, session},
+    store::{self, session},
 };
 
 static STARTED_AT_MS: OnceLock<i64> = OnceLock::new();
@@ -187,144 +185,12 @@ fn sqlite_file_sizes(db_path: &Path) -> (u64, u64, u64) {
     (db_bytes, wal_bytes, shm_bytes)
 }
 
-#[derive(Serialize)]
-struct ProcessRuntime {
-    pid: u32,
-    started_at: i64,
-    uptime_ms: i64,
-    rss_bytes: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    footprint_bytes: Option<u64>,
-    open_fds: Option<usize>,
-}
-
-#[derive(Serialize)]
-struct TokioRuntimeStats {
-    workers: usize,
-    alive_tasks: usize,
-    global_queue_depth: usize,
-}
-
-#[derive(Serialize)]
-struct HlcRuntimeStats {
-    drift_ms: i64,
-}
-
-#[derive(Clone, Copy, Serialize)]
-struct StorageRowCounts {
+#[derive(Clone, Copy)]
+pub(crate) struct LogicalCounts {
     sessions: i64,
     items: i64,
     llm_calls: i64,
     attachments: i64,
-}
-
-#[derive(Serialize)]
-struct StorageRuntimeStats {
-    db_bytes: u64,
-    wal_bytes: u64,
-    shm_bytes: u64,
-    wal_ratio: f64,
-    page_size: i64,
-    page_count: i64,
-    freelist_count: i64,
-    user_version: i64,
-    journal_mode: String,
-    rows: StorageRowCounts,
-    attachment_bytes: i64,
-    missing_attachments: i64,
-    writer: WriterStatsSnapshot,
-}
-
-#[derive(Serialize)]
-struct CodemodeTasksPool {
-    active: usize,
-    foreground: usize,
-    background: usize,
-    limit: usize,
-}
-
-#[derive(Serialize)]
-struct BoundedSlotPool {
-    used: usize,
-    limit: usize,
-}
-
-#[derive(Serialize)]
-struct UploadsPool {
-    inflight: usize,
-    limit: usize,
-    bytes_used: usize,
-    bytes_limit: usize,
-}
-
-#[derive(Serialize)]
-struct SsePool {
-    global_subscribers: usize,
-    session_subscribers: usize,
-    active_drafts: usize,
-    active_draft_bytes: usize,
-    remote_relays: usize,
-    remote_relays_limit: usize,
-    lagged_resyncs: u64,
-    relayed_dedups: u64,
-}
-
-#[derive(Serialize)]
-struct ClusterRpcPool {
-    outbound_used: usize,
-    outbound_limit: usize,
-    inbound_cap_used: usize,
-    inbound_cap_limit: usize,
-    inbound_exec_used: usize,
-    inbound_exec_limit: usize,
-    hot_sync_sessions: i64,
-}
-
-#[derive(Serialize)]
-struct PoolsRuntimeStats {
-    active_sessions: usize,
-    js_threads: usize,
-    codemode_tasks: CodemodeTasksPool,
-    io_slots: BoundedSlotPool,
-    uploads: UploadsPool,
-    sse: SsePool,
-    cluster_rpc: ClusterRpcPool,
-}
-
-#[derive(Serialize)]
-struct McpRuntimeStats {
-    configured: i64,
-    enabled: i64,
-    active_clients: Vec<ActiveMcpClientView>,
-}
-
-#[derive(Serialize)]
-struct ProxyRuntimeStats {
-    http_proxy: Option<String>,
-    https_proxy: Option<String>,
-    all_proxy: Option<String>,
-    no_proxy: Option<String>,
-}
-
-#[derive(Serialize)]
-struct RuntimeSnapshot {
-    node_id: String,
-    version: &'static str,
-    os: &'static str,
-    arch: &'static str,
-    mode: &'static str,
-    process: ProcessRuntime,
-    tokio: TokioRuntimeStats,
-    hlc: HlcRuntimeStats,
-    storage: StorageRuntimeStats,
-    pools: PoolsRuntimeStats,
-    mcp: McpRuntimeStats,
-    proxy: ProxyRuntimeStats,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct LogicalCounts {
-    rows: StorageRowCounts,
     attachment_bytes: i64,
     missing_attachments: i64,
     hot_sync_sessions: i64,
@@ -357,12 +223,10 @@ fn logical_counts(s: &mut store::Store) -> Result<LogicalCounts> {
         )?
         .query_row([], |r| {
             Ok(LogicalCounts {
-                rows: StorageRowCounts {
-                    sessions: r.get(0)?,
-                    items: r.get(1)?,
-                    llm_calls: r.get(2)?,
-                    attachments: r.get(3)?,
-                },
+                sessions: r.get(0)?,
+                items: r.get(1)?,
+                llm_calls: r.get(2)?,
+                attachments: r.get(3)?,
                 attachment_bytes: r.get(4)?,
                 missing_attachments: r.get(5)?,
                 hot_sync_sessions: r.get(6)?,
@@ -374,17 +238,16 @@ fn logical_counts(s: &mut store::Store) -> Result<LogicalCounts> {
     Ok(counts)
 }
 
-async fn runtime_snapshot(State(app): State<App>) -> Result<Json<RuntimeSnapshot>> {
+fn pragma_val<T: rusqlite::types::FromSql>(conn: &rusqlite::Connection, sql: &str) -> Result<T> {
+    Ok(conn.prepare_cached(sql)?.query_row([], |r| r.get(0))?)
+}
+
+async fn runtime_snapshot(State(app): State<App>) -> Result<Json<Value>> {
     let mode = app.system.mode().await;
     let started_at = started_at_ms();
     let uptime_ms = (crate::utc::now_ms() - started_at).max(0);
     let (rss_bytes, footprint_bytes, open_fds) = os_process_stats();
     let metrics = tokio::runtime::Handle::current().metrics();
-    let tokio_stats = TokioRuntimeStats {
-        workers: metrics.num_workers(),
-        alive_tasks: metrics.num_alive_tasks(),
-        global_queue_depth: metrics.global_queue_depth(),
-    };
     let (db_bytes, wal_bytes, shm_bytes) = sqlite_file_sizes(app.db.db_path());
     let wal_ratio = if db_bytes > 0 {
         ((wal_bytes as f64 / db_bytes as f64) * 1000.0).round() / 1000.0
@@ -401,266 +264,138 @@ async fn runtime_snapshot(State(app): State<App>) -> Result<Json<RuntimeSnapshot
     let inbound_exec_used = app.cluster.net.exec_inbound_used();
     let remote_relays = app.cluster.net.remote_sse_used();
 
-    let db_snap = app
-        .db
-        .call(|s| {
-            let page_size: i64 = s
-                .conn
-                .prepare_cached("PRAGMA page_size")?
-                .query_row([], |r| r.get(0))?;
-            let page_count: i64 = s
-                .conn
-                .prepare_cached("PRAGMA page_count")?
-                .query_row([], |r| r.get(0))?;
-            let freelist_count: i64 = s
-                .conn
-                .prepare_cached("PRAGMA freelist_count")?
-                .query_row([], |r| r.get(0))?;
-            let user_version: i64 = s
-                .conn
-                .prepare_cached("PRAGMA user_version")?
-                .query_row([], |r| r.get(0))?;
-            let journal_mode: String = s
-                .conn
-                .prepare_cached("PRAGMA journal_mode")?
-                .query_row([], |r| r.get(0))?;
-            let counts = logical_counts(s)?;
-            let active_clients = s.mcp.active_clients(&s.conn)?;
-            let (cm_active, cm_fg, cm_bg, cm_limit) = codemode::task_pool_stats(s);
-            let active_sessions = s.active.len();
-            let drift_ms = s.hlc_drift_ms();
-            let node_id = s.local_node_id.clone();
-            Ok((
-                node_id,
-                drift_ms,
-                page_size,
-                page_count,
-                freelist_count,
-                user_version,
-                journal_mode,
-                counts.rows,
-                counts.attachment_bytes,
-                counts.missing_attachments,
-                counts.hot_sync_sessions,
-                counts.mcp_configured,
-                counts.mcp_enabled,
-                active_clients,
-                (cm_active, cm_fg, cm_bg, cm_limit),
-                active_sessions,
-            ))
+    let (node_id, drift_ms, storage_json, active_sessions, cm_stats, mcp_json, hot_sync_sessions) =
+        app.db
+            .call(move |s| {
+                let page_size: i64 = pragma_val(&s.conn, "PRAGMA page_size")?;
+                let page_count: i64 = pragma_val(&s.conn, "PRAGMA page_count")?;
+                let freelist_count: i64 = pragma_val(&s.conn, "PRAGMA freelist_count")?;
+                let user_version: i64 = pragma_val(&s.conn, "PRAGMA user_version")?;
+                let journal_mode: String = pragma_val(&s.conn, "PRAGMA journal_mode")?;
+                let counts = logical_counts(s)?;
+                let active_clients = s.mcp.active_clients(&s.conn)?;
+                let cm = codemode::task_pool_stats(s);
+                let storage = json!({
+                    "db_bytes": db_bytes,
+                    "wal_bytes": wal_bytes,
+                    "shm_bytes": shm_bytes,
+                    "wal_ratio": wal_ratio,
+                    "page_size": page_size,
+                    "page_count": page_count,
+                    "freelist_count": freelist_count,
+                    "user_version": user_version,
+                    "journal_mode": journal_mode,
+                    "rows": {
+                        "sessions": counts.sessions,
+                        "items": counts.items,
+                        "llm_calls": counts.llm_calls,
+                        "attachments": counts.attachments,
+                    },
+                    "attachment_bytes": counts.attachment_bytes,
+                    "missing_attachments": counts.missing_attachments,
+                    "writer": writer,
+                });
+                let mcp = json!({
+                    "configured": counts.mcp_configured,
+                    "enabled": counts.mcp_enabled,
+                    "active_clients": active_clients,
+                });
+                Ok((
+                    s.local_node_id.clone(),
+                    s.hlc_drift_ms(),
+                    storage,
+                    s.active.len(),
+                    cm,
+                    mcp,
+                    counts.hot_sync_sessions,
+                ))
+            })
+            .await?;
+
+    let mut process = json!({
+        "pid": std::process::id(),
+        "started_at": started_at,
+        "uptime_ms": uptime_ms,
+        "rss_bytes": rss_bytes,
+        "open_fds": open_fds,
+    });
+    if let Some(fp) = footprint_bytes {
+        process["footprint_bytes"] = json!(fp);
+    }
+
+    Ok(Json(json!({
+        "node_id": node_id,
+        "version": crate::VERSION,
+        "os": current_os(),
+        "arch": current_arch(),
+        "mode": mode,
+        "process": process,
+        "tokio": {
+            "workers": metrics.num_workers(),
+            "alive_tasks": metrics.num_alive_tasks(),
+            "global_queue_depth": metrics.global_queue_depth(),
+        },
+        "hlc": { "drift_ms": drift_ms },
+        "storage": storage_json,
+        "pools": {
+            "active_sessions": active_sessions,
+            "js_threads": js_threads,
+            "codemode_tasks": {
+                "active": cm_stats.0,
+                "foreground": cm_stats.1,
+                "background": cm_stats.2,
+                "limit": cm_stats.3,
+            },
+            "io_slots": { "used": io_used, "limit": io_limit },
+            "uploads": {
+                "inflight": up_inflight,
+                "limit": up_limit,
+                "bytes_used": up_bytes_used,
+                "bytes_limit": up_bytes_limit,
+            },
+            "sse": {
+                "global_subscribers": hub.global_subscribers,
+                "session_subscribers": hub.session_subscribers,
+                "active_drafts": hub.active_drafts,
+                "active_draft_bytes": hub.active_draft_bytes,
+                "remote_relays": remote_relays,
+                "remote_relays_limit": ExecServer::MAX_REMOTE_SSE,
+                "lagged_resyncs": hub.lagged_resyncs,
+                "relayed_dedups": hub.relayed_dedups,
+            },
+            "cluster_rpc": {
+                "outbound_used": outbound_used,
+                "outbound_limit": MAX_GLOBAL_INFLIGHT_RPC,
+                "inbound_cap_used": inbound_cap_used,
+                "inbound_cap_limit": CapServer::MAX_INBOUND,
+                "inbound_exec_used": inbound_exec_used,
+                "inbound_exec_limit": ExecServer::MAX_INBOUND,
+                "hot_sync_sessions": hot_sync_sessions,
+            },
+        },
+        "mcp": mcp_json,
+        "proxy": {
+            "http_proxy": read_proxy_env("HTTP_PROXY", "http_proxy"),
+            "https_proxy": read_proxy_env("HTTPS_PROXY", "https_proxy"),
+            "all_proxy": read_proxy_env("ALL_PROXY", "all_proxy"),
+            "no_proxy": read_no_proxy_env(),
+        },
+    })))
+}
+
+fn join_text_parts(val: &Value, include_refusal: bool) -> String {
+    val.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| {
+                    p["text"]
+                        .as_str()
+                        .or_else(|| include_refusal.then(|| p["refusal"].as_str()).flatten())
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
         })
-        .await?;
-
-    let (
-        node_id,
-        drift_ms,
-        page_size,
-        page_count,
-        freelist_count,
-        user_version,
-        journal_mode,
-        rows,
-        attachment_bytes,
-        missing_attachments,
-        hot_sync_sessions,
-        mcp_configured,
-        mcp_enabled,
-        active_clients,
-        (cm_active, cm_fg, cm_bg, cm_limit),
-        active_sessions,
-    ) = db_snap;
-
-    Ok(Json(RuntimeSnapshot {
-        node_id,
-        version: crate::VERSION,
-        os: current_os(),
-        arch: current_arch(),
-        mode,
-        process: ProcessRuntime {
-            pid: std::process::id(),
-            started_at,
-            uptime_ms,
-            rss_bytes,
-            footprint_bytes,
-            open_fds,
-        },
-        tokio: tokio_stats,
-        hlc: HlcRuntimeStats { drift_ms },
-        storage: StorageRuntimeStats {
-            db_bytes,
-            wal_bytes,
-            shm_bytes,
-            wal_ratio,
-            page_size,
-            page_count,
-            freelist_count,
-            user_version,
-            journal_mode,
-            rows,
-            attachment_bytes,
-            missing_attachments,
-            writer,
-        },
-        pools: PoolsRuntimeStats {
-            active_sessions,
-            js_threads,
-            codemode_tasks: CodemodeTasksPool {
-                active: cm_active,
-                foreground: cm_fg,
-                background: cm_bg,
-                limit: cm_limit,
-            },
-            io_slots: BoundedSlotPool {
-                used: io_used,
-                limit: io_limit,
-            },
-            uploads: UploadsPool {
-                inflight: up_inflight,
-                limit: up_limit,
-                bytes_used: up_bytes_used,
-                bytes_limit: up_bytes_limit,
-            },
-            sse: SsePool {
-                global_subscribers: hub.global_subscribers,
-                session_subscribers: hub.session_subscribers,
-                active_drafts: hub.active_drafts,
-                active_draft_bytes: hub.active_draft_bytes,
-                remote_relays,
-                remote_relays_limit: ExecServer::MAX_REMOTE_SSE,
-                lagged_resyncs: hub.lagged_resyncs,
-                relayed_dedups: hub.relayed_dedups,
-            },
-            cluster_rpc: ClusterRpcPool {
-                outbound_used,
-                outbound_limit: MAX_GLOBAL_INFLIGHT_RPC,
-                inbound_cap_used,
-                inbound_cap_limit: CapServer::MAX_INBOUND,
-                inbound_exec_used,
-                inbound_exec_limit: ExecServer::MAX_INBOUND,
-                hot_sync_sessions,
-            },
-        },
-        mcp: McpRuntimeStats {
-            configured: mcp_configured,
-            enabled: mcp_enabled,
-            active_clients,
-        },
-        proxy: ProxyRuntimeStats {
-            http_proxy: read_proxy_env("HTTP_PROXY", "http_proxy"),
-            https_proxy: read_proxy_env("HTTPS_PROXY", "https_proxy"),
-            all_proxy: read_proxy_env("ALL_PROXY", "all_proxy"),
-            no_proxy: read_no_proxy_env(),
-        },
-    }))
-}
-
-#[derive(Serialize)]
-struct PendingCodemodeEventView {
-    id: ItemId,
-    created_at: i64,
-    task_id: String,
-    event: String,
-    sequence: i64,
-    notify: bool,
-}
-
-#[derive(Serialize)]
-struct SessionStateMachineDiag {
-    needs_model: bool,
-    view_token: String,
-    active_subscribers: usize,
-    active_draft_bytes: usize,
-    pending_user_messages: usize,
-    pending_codemode_events: Vec<PendingCodemodeEventView>,
-}
-
-#[derive(Serialize)]
-struct KindBreakdown {
-    count: usize,
-    payload_bytes: u64,
-}
-
-#[derive(Serialize)]
-struct SkippedReasoningDiag {
-    count: usize,
-    payload_bytes: u64,
-}
-
-#[derive(Serialize)]
-struct TopContextItemDiag {
-    position: i64,
-    item_id: ItemId,
-    kind: String,
-    payload_bytes: u64,
-    attachment_bytes: u64,
-    created_at: i64,
-    origin_node_id: String,
-    preview: String,
-}
-
-#[derive(Serialize)]
-struct CacheBreakDiag {
-    call_id: CallId,
-    started_at: i64,
-    input_end_position: Option<i64>,
-    prev_input_end_position: Option<i64>,
-    prev_cache_read_tokens: i64,
-    input_uncached_tokens: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    attribution: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    first_diff_position: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    idle_ms: Option<i64>,
-}
-
-#[derive(Serialize)]
-struct ContextBreakdownDiag {
-    total_items: usize,
-    total_payload_bytes: u64,
-    total_attachment_bytes: u64,
-    missing_attachment_ids: Vec<AttachmentId>,
-    by_kind: BTreeMap<String, KindBreakdown>,
-    skipped_reasoning: SkippedReasoningDiag,
-    top_items: Vec<TopContextItemDiag>,
-    cache_breaks: Vec<CacheBreakDiag>,
-}
-
-#[derive(Serialize)]
-struct BranchDiag {
-    head_id: ContextNodeId,
-    depth: i64,
-    last_item_id: Option<ItemId>,
-    origin_node_id: String,
-    is_active: bool,
-    lca_node_id: Option<ContextNodeId>,
-    lca_depth: i64,
-    ahead: i64,
-    behind: i64,
-}
-
-#[derive(Serialize)]
-struct SessionDagDiag {
-    pruned_roots_count: i64,
-    branches: Vec<BranchDiag>,
-}
-
-#[derive(Serialize)]
-struct SyncVectorEntry {
-    node_id: String,
-    seq: i64,
-}
-
-#[derive(Serialize)]
-struct SessionDiagnostics {
-    session_id: SessionId,
-    model_id: ModelId,
-    protocol: String,
-    active_head: Option<ContextNodeId>,
-    state_machine: SessionStateMachineDiag,
-    context_breakdown: ContextBreakdownDiag,
-    dag: SessionDagDiag,
-    sync_vectors: Vec<SyncVectorEntry>,
+        .unwrap_or_default()
 }
 
 fn preview_item(kind: &str, payload: &Value) -> String {
@@ -670,72 +405,32 @@ fn preview_item(kind: &str, payload: &Value) -> String {
             payload["name"].as_str().unwrap_or("tool"),
             payload["arguments"].as_str().unwrap_or("")
         ),
-        "function_call_output" => {
-            if let Some(s) = payload["output"].as_str() {
-                s.to_owned()
-            } else if let Some(arr) = payload["output"].as_array() {
-                arr.iter()
-                    .filter_map(|p| p["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            } else {
-                String::new()
-            }
-        }
-        "reasoning" => {
-            let mut out = String::new();
-            for key in ["summary", "content"] {
-                if let Some(arr) = payload[key].as_array() {
-                    for p in arr {
-                        if let Some(t) = p["text"].as_str() {
-                            if !out.is_empty() {
-                                out.push(' ');
-                            }
-                            out.push_str(t);
-                        }
-                    }
-                }
-            }
-            out
-        }
+        "function_call_output" => payload["output"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| join_text_parts(&payload["output"], false)),
+        "reasoning" => ["summary", "content"]
+            .iter()
+            .map(|k| join_text_parts(&payload[*k], false))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
         "codemode_event" => format!(
             "{} #{}: {}",
             payload["event"].as_str().unwrap_or(""),
             payload["sequence"].as_i64().unwrap_or(0),
-            payload["content"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|p| p["text"].as_str())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-                .unwrap_or_default()
+            join_text_parts(&payload["content"], false),
         ),
         "external_event" => format!(
             "[{} / {}]: {}",
             payload["source"].as_str().unwrap_or(""),
             payload["event_type"].as_str().unwrap_or(""),
-            payload["content"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|p| p["text"].as_str())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-                .unwrap_or_default()
+            join_text_parts(&payload["content"], false),
         ),
-        _ => {
-            if let Some(arr) = payload["content"].as_array() {
-                arr.iter()
-                    .filter_map(|p| p["text"].as_str().or_else(|| p["refusal"].as_str()))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            } else {
-                payload["content"].as_str().unwrap_or("").to_owned()
-            }
-        }
+        _ => payload["content"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| join_text_parts(&payload["content"], true)),
     };
     let clean: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     crate::calls::truncate_utf8(&clean, 140)
@@ -761,7 +456,7 @@ fn reasoning_would_skip(
 async fn session_diagnostics(
     State(app): State<App>,
     AxumPath(sid): AxumPath<SessionId>,
-) -> Result<Json<SessionDiagnostics>> {
+) -> Result<Json<Value>> {
     if app.exec.presence().known_peer_count() > 0 {
         app.cluster.sync_session_on_demand(sid).await?;
     }
@@ -793,18 +488,18 @@ async fn session_diagnostics(
                  WHERE p.session_id=?1 AND p.kind='codemode_event'
                  ORDER BY p.item_id LIMIT 128",
             )?;
-            let pending_codemode_events: Vec<PendingCodemodeEventView> = ev_stmt
+            let pending_codemode_events: Vec<Value> = ev_stmt
                 .query_map([sid], |r| {
                     let id: ItemId = r.get(0)?;
                     let payload: Value = r.get(1)?;
-                    Ok(PendingCodemodeEventView {
-                        id,
-                        created_at: id.timestamp_ms(),
-                        task_id: payload["task_id"].as_str().unwrap_or("").to_owned(),
-                        event: payload["event"].as_str().unwrap_or("").to_owned(),
-                        sequence: payload["sequence"].as_i64().unwrap_or(0),
-                        notify: payload["notify"].as_bool().unwrap_or(false),
-                    })
+                    Ok(json!({
+                        "id": id,
+                        "created_at": id.timestamp_ms(),
+                        "task_id": payload["task_id"].as_str().unwrap_or(""),
+                        "event": payload["event"].as_str().unwrap_or(""),
+                        "sequence": payload["sequence"].as_i64().unwrap_or(0),
+                        "notify": payload["notify"].as_bool().unwrap_or(false),
+                    }))
                 })?
                 .collect::<rusqlite::Result<_>>()?;
 
@@ -825,9 +520,8 @@ async fn session_diagnostics(
                 while let Some(r) = rows.next()? {
                     let item_id: String = r.get(0)?;
                     let att_id: AttachmentId = r.get(1)?;
-                    let byte_len: i64 = r.get(2)?;
+                    let len = u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0);
                     let missing: bool = r.get(3)?;
-                    let len = u64::try_from(byte_len).unwrap_or(0);
                     *att_by_item.entry(item_id).or_default() += len;
                     if seen_atts.insert(att_id) {
                         total_attachment_bytes = total_attachment_bytes.saturating_add(len);
@@ -842,12 +536,11 @@ async fn session_diagnostics(
             // Context breakdown
             let mut total_items = 0usize;
             let mut total_payload_bytes = 0u64;
-            let mut by_kind: BTreeMap<String, KindBreakdown> = BTreeMap::new();
-            let mut skipped_reasoning = SkippedReasoningDiag {
-                count: 0,
-                payload_bytes: 0,
-            };
-            let mut ranked: Vec<(u64, i64, TopContextItemDiag)> = Vec::with_capacity(11);
+            let mut by_kind: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+            let mut skipped_count = 0usize;
+            let mut skipped_bytes = 0u64;
+            let mut ranked: Vec<(u64, i64, ItemId, String, u64, u64, String)> =
+                Vec::with_capacity(11);
             {
                 macro_rules! context_sizes {
                     ($bytes:literal) => { concat!("SELECT ac.position, i.id, i.kind, ", $bytes,
@@ -868,56 +561,53 @@ async fn session_diagnostics(
                     let payload: Option<Value> = r.get(5)?;
                     total_items += 1;
                     total_payload_bytes = total_payload_bytes.saturating_add(bytes);
-                    let entry = by_kind.entry(kind.clone()).or_insert(KindBreakdown {
-                        count: 0,
-                        payload_bytes: 0,
-                    });
-                    entry.count += 1;
-                    entry.payload_bytes = entry.payload_bytes.saturating_add(bytes);
+                    let entry = by_kind.entry(kind.clone()).or_default();
+                    entry.0 += 1;
+                    entry.1 = entry.1.saturating_add(bytes);
                     if kind == "reasoning"
                         && payload.as_ref().is_some_and(|p| reasoning_would_skip(protocol, provider_id, &model_key, p))
                     {
-                        skipped_reasoning.count += 1;
-                        skipped_reasoning.payload_bytes =
-                            skipped_reasoning.payload_bytes.saturating_add(bytes);
+                        skipped_count += 1;
+                        skipped_bytes = skipped_bytes.saturating_add(bytes);
                     }
                     let att_bytes = att_by_item.get(item_id.as_str()).copied().unwrap_or(0);
                     let weight = bytes.saturating_add(att_bytes);
-                    let qualifies = ranked.len() < 10
-                        || ranked
-                            .last()
-                            .is_some_and(|(w, p, _)| (weight, position) > (*w, *p));
-                    if qualifies {
-                        ranked.push((
-                            weight,
-                            position,
-                            TopContextItemDiag {
-                                position,
-                                item_id,
-                                kind,
-                                payload_bytes: bytes,
-                                attachment_bytes: att_bytes,
-                                created_at: item_id.timestamp_ms(),
-                                origin_node_id,
-                                preview: String::new(),
-                            },
-                        ));
+                    if ranked.len() < 10
+                        || ranked.last().is_some_and(|last| (weight, position) > (last.0, last.1))
+                    {
+                        ranked.push((weight, position, item_id, kind, bytes, att_bytes, origin_node_id));
                         ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-                        if ranked.len() > 10 {
-                            ranked.pop();
-                        }
+                        ranked.truncate(10);
                     }
                 }
             }
             let mut payload_stmt = s.conn.prepare_cached("SELECT payload FROM items WHERE id=?")?;
-            let top_items = ranked.into_iter().map(|(_, _, mut item)| {
-                let payload = payload_stmt.query_row([item.item_id], |r| r.get(0))?;
-                item.preview = preview_item(&item.kind, &payload);
-                Ok(item)
-            }).collect::<rusqlite::Result<Vec<_>>>()?;
+            let top_items: Vec<Value> = ranked
+                .into_iter()
+                .map(|(_, position, item_id, kind, payload_bytes, attachment_bytes, origin_node_id)| {
+                    let payload: Value = payload_stmt.query_row([item_id], |r| r.get(0))?;
+                    Ok(json!({
+                        "position": position,
+                        "item_id": item_id,
+                        "kind": kind,
+                        "payload_bytes": payload_bytes,
+                        "attachment_bytes": attachment_bytes,
+                        "created_at": item_id.timestamp_ms(),
+                        "origin_node_id": origin_node_id,
+                        "preview": preview_item(&kind, &payload),
+                    }))
+                })
+                .collect::<rusqlite::Result<_>>()?;
+
+            let by_kind_json: Map<String, Value> = by_kind
+                .into_iter()
+                .map(|(k, (count, payload_bytes))| {
+                    (k, json!({ "count": count, "payload_bytes": payload_bytes }))
+                })
+                .collect();
 
             // Prompt cache break detection over succeeded calls
-            let mut cache_breaks = VecDeque::with_capacity(20);
+            let mut cache_breaks: VecDeque<Value> = VecDeque::with_capacity(20);
             {
                 let mut call_stmt = s.conn.prepare_cached(
                     "SELECT id, started_at, input_end_position, input_uncached_tokens, cache_read_tokens, metrics
@@ -942,22 +632,24 @@ async fn session_diagnostics(
                             let metrics: Option<Value> = r.get(5)?;
                             if cache_breaks.len() == 20 { cache_breaks.pop_front(); }
                             let diff = metrics.as_ref().and_then(|m| m.get("cache_diff"));
-                            cache_breaks.push_back(CacheBreakDiag {
-                                call_id,
-                                started_at,
-                                input_end_position: pos,
-                                prev_input_end_position: prev_pos,
-                                prev_cache_read_tokens: prev_cached,
-                                input_uncached_tokens: u,
-                                attribution: diff
-                                    .and_then(|d| d.get("reason"))
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned),
-                                first_diff_position: diff
-                                    .and_then(|d| d.get("first_diff_pos"))
-                                    .and_then(Value::as_i64),
-                                idle_ms: diff.and_then(|d| d.get("idle_ms")).and_then(Value::as_i64),
+                            let mut entry = json!({
+                                "call_id": call_id,
+                                "started_at": started_at,
+                                "input_end_position": pos,
+                                "prev_input_end_position": prev_pos,
+                                "prev_cache_read_tokens": prev_cached,
+                                "input_uncached_tokens": u,
                             });
+                            if let Some(attr) = diff.and_then(|d| d.get("reason")).and_then(Value::as_str) {
+                                entry["attribution"] = json!(attr);
+                            }
+                            if let Some(dp) = diff.and_then(|d| d.get("first_diff_pos")).and_then(Value::as_i64) {
+                                entry["first_diff_position"] = json!(dp);
+                            }
+                            if let Some(idle) = diff.and_then(|d| d.get("idle_ms")).and_then(Value::as_i64) {
+                                entry["idle_ms"] = json!(idle);
+                            }
+                            cache_breaks.push_back(entry);
                         }
                         prev = Some((pos, c));
                     }
@@ -1005,7 +697,7 @@ async fn session_diagnostics(
                 cur = parent;
             }
             let mut path = Vec::new();
-            let branches: Vec<BranchDiag> = leaves
+            let branches: Vec<Value> = leaves
                 .into_iter()
                 .map(|leaf| {
                     let is_active = info.active_head == Some(leaf.head_id);
@@ -1023,54 +715,57 @@ async fn session_diagnostics(
                         for id in path.drain(..) { nearest.insert(id, found); }
                         found
                     };
-                    BranchDiag {
-                        head_id: leaf.head_id,
-                        depth: leaf.depth,
-                        last_item_id: leaf.last_item_id,
-                        origin_node_id: leaf.origin_node_id,
-                        is_active,
-                        lca_node_id,
-                        lca_depth,
-                        ahead: (leaf.depth - lca_depth).max(0),
-                        behind: (active_depth - lca_depth).max(0),
-                    }
+                    json!({
+                        "head_id": leaf.head_id,
+                        "depth": leaf.depth,
+                        "last_item_id": leaf.last_item_id,
+                        "origin_node_id": leaf.origin_node_id,
+                        "is_active": is_active,
+                        "lca_node_id": lca_node_id,
+                        "lca_depth": lca_depth,
+                        "ahead": (leaf.depth - lca_depth).max(0),
+                        "behind": (active_depth - lca_depth).max(0),
+                    })
                 })
                 .collect();
 
-            let sync_vectors: Vec<SyncVectorEntry> = read_vector(&s.conn, &session_scope(sid))?
+            let sync_vectors: Vec<Value> = read_vector(&s.conn, &session_scope(sid))?
                 .into_iter()
-                .map(|(node_id, seq)| SyncVectorEntry { node_id, seq })
+                .map(|(node_id, seq)| json!({ "node_id": node_id, "seq": seq }))
                 .collect();
 
-            Ok(SessionDiagnostics {
-                session_id: sid,
-                model_id: info.model_id,
-                protocol: protocol.as_str().to_owned(),
-                active_head: info.active_head,
-                state_machine: SessionStateMachineDiag {
-                    needs_model,
-                    view_token,
-                    active_subscribers,
-                    active_draft_bytes,
-                    pending_user_messages: usize::try_from(pending_user_messages).unwrap_or(0),
-                    pending_codemode_events,
+            Ok(json!({
+                "session_id": sid,
+                "model_id": info.model_id,
+                "protocol": protocol.as_str(),
+                "active_head": info.active_head,
+                "state_machine": {
+                    "needs_model": needs_model,
+                    "view_token": view_token,
+                    "active_subscribers": active_subscribers,
+                    "active_draft_bytes": active_draft_bytes,
+                    "pending_user_messages": usize::try_from(pending_user_messages).unwrap_or(0),
+                    "pending_codemode_events": pending_codemode_events,
                 },
-                context_breakdown: ContextBreakdownDiag {
-                    total_items,
-                    total_payload_bytes,
-                    total_attachment_bytes,
-                    missing_attachment_ids,
-                    by_kind,
-                    skipped_reasoning,
-                    top_items,
-                    cache_breaks: cache_breaks.into(),
+                "context_breakdown": {
+                    "total_items": total_items,
+                    "total_payload_bytes": total_payload_bytes,
+                    "total_attachment_bytes": total_attachment_bytes,
+                    "missing_attachment_ids": missing_attachment_ids,
+                    "by_kind": Value::Object(by_kind_json),
+                    "skipped_reasoning": {
+                        "count": skipped_count,
+                        "payload_bytes": skipped_bytes,
+                    },
+                    "top_items": top_items,
+                    "cache_breaks": Vec::from(cache_breaks),
                 },
-                dag: SessionDagDiag {
-                    pruned_roots_count,
-                    branches,
+                "dag": {
+                    "pruned_roots_count": pruned_roots_count,
+                    "branches": branches,
                 },
-                sync_vectors,
-            })
+                "sync_vectors": sync_vectors,
+            }))
         })
         .await?;
 

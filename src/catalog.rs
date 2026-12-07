@@ -95,61 +95,33 @@ async fn set_archived<K: Prefix>(
                 let timestamp = archive.then(|| crate::utc::now_ms());
                 let ts = tx.tick_hlc()?;
                 let rev = crate::cluster::ledger::next_catalog_rev(tx)?;
-                if table == "llm_providers" {
-                    if !archive {
-                        let clash: bool = tx
-                            .prepare_cached(
-                                "SELECT EXISTS(
-                                    SELECT 1 FROM llm_providers a JOIN llm_providers b ON b.id=?1
-                                    WHERE a.id != b.id AND a.archived_at IS NULL AND a.name = b.name
-                                )",
-                            )?
-                            .query_row([id], |r| r.get(0))?;
-                        if clash {
-                            return Err(Error::conflict(
-                                "name is already in use by an active catalog entry",
-                            ));
-                        }
+                let clash_sql = match table {
+                    "llm_providers" => {
+                        "SELECT EXISTS(
+                            SELECT 1 FROM llm_providers a JOIN llm_providers b ON b.id=?1
+                            WHERE a.id != b.id AND a.archived_at IS NULL AND a.name = b.name
+                        )"
                     }
-                    let val_sql = if archive {
-                        "coalesce(archived_at, ?1)"
-                    } else {
-                        "?1"
-                    };
-                    let sql = format!(
-                        "UPDATE llm_providers SET archived_at={val_sql}, archived_ts=?2, sync_rev=?3 WHERE id=?4"
-                    );
-                    if tx.execute(&sql, params![timestamp, ts, rev, id])? == 0 {
-                        return Err(rusqlite::Error::QueryReturnedNoRows.into());
+                    "llm_models" => {
+                        "SELECT EXISTS(
+                            SELECT 1 FROM llm_models a JOIN llm_models b ON b.id=?1
+                            WHERE a.id != b.id AND a.archived_at IS NULL
+                              AND a.provider_id = b.provider_id AND a.model_key = b.model_key
+                        )"
                     }
-                } else if table == "llm_models" {
-                    if !archive {
-                        let clash: bool = tx
-                            .prepare_cached(
-                                "SELECT EXISTS(
-                                    SELECT 1 FROM llm_models a JOIN llm_models b ON b.id=?1
-                                    WHERE a.id != b.id AND a.archived_at IS NULL
-                                      AND a.provider_id = b.provider_id AND a.model_key = b.model_key
-                                )",
-                            )?
-                            .query_row([id], |r| r.get(0))?;
-                        if clash {
-                            return Err(Error::conflict(
-                                "name is already in use by an active catalog entry",
-                            ));
-                        }
-                    }
-                    let val_sql = if archive {
-                        "coalesce(archived_at, ?1)"
-                    } else {
-                        "?1"
-                    };
-                    let sql = format!(
-                        "UPDATE llm_models SET archived_at={val_sql}, archived_ts=?2, sync_rev=?3 WHERE id=?4"
-                    );
-                    if tx.execute(&sql, params![timestamp, ts, rev, id])? == 0 {
-                        return Err(rusqlite::Error::QueryReturnedNoRows.into());
-                    }
+                    _ => unreachable!("unknown catalog table {table}"),
+                };
+                if !archive && tx.prepare_cached(clash_sql)?.query_row([id], |r| r.get::<_, bool>(0))? {
+                    return Err(Error::conflict(
+                        "name is already in use by an active catalog entry",
+                    ));
+                }
+                let val_sql = if archive { "coalesce(archived_at, ?1)" } else { "?1" };
+                let sql = format!(
+                    "UPDATE {table} SET archived_at={val_sql}, archived_ts=?2, sync_rev=?3 WHERE id=?4"
+                );
+                if tx.execute(&sql, params![timestamp, ts, rev, id])? == 0 {
+                    return Err(rusqlite::Error::QueryReturnedNoRows.into());
                 }
                 tx.stage_catalog();
                 Ok(())

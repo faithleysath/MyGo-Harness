@@ -315,21 +315,7 @@ impl Host {
                 if blocks.is_empty() {
                     return Err(Error::bad("empty event"));
                 }
-                let now = Instant::now();
-                // Burst of eight events; regain one token every second.
-                let tokens =
-                    (task.tokens + now.duration_since(task.refilled).as_secs_f64()).min(8.0);
-                if tokens < 1.0 || ledger::pending_messages(&s.conn, sid)? >= 128 {
-                    return Err(Error::conflict(
-                        "backpressure: event rate or session queue limit reached",
-                    ));
-                }
-                let id = s.transaction(|tx| ledger::message(tx, sid, origin, blocks.view()))?;
-                let task = s.tasks.get_mut(&origin).expect("task checked above");
-                task.tokens = tokens - 1.0;
-                task.refilled = now;
-                event_saved(s, &worker, sid, id, true);
-                Ok(id)
+                emit_task_event(s, &worker, sid, origin, &blocks)
             })
             .await
             .map_err(|e| e.to_string())
@@ -363,40 +349,18 @@ impl Host {
                     return Err(Error::conflict("session superseded or conflicted"));
                 }
                 if task.background {
-                    if blocks.is_empty() {
-                        return Ok(json!({
-                            "id": origin.task_id(),
-                            "status": "background",
-                            "already_detached": true,
-                        }));
-                    }
-                    let now = Instant::now();
-                    let tokens =
-                        (task.tokens + now.duration_since(task.refilled).as_secs_f64()).min(8.0);
-                    if tokens < 1.0 || ledger::pending_messages(&s.conn, sid)? >= 128 {
-                        return Err(Error::conflict(
-                            "backpressure: event rate or session queue limit reached",
-                        ));
-                    }
-                    let event_id =
-                        s.transaction(|tx| ledger::message(tx, sid, origin, blocks.view()))?;
-                    let task = s.tasks.get_mut(&origin).expect("task checked above");
-                    task.tokens = tokens - 1.0;
-                    task.refilled = now;
-                    event_saved(s, &worker, sid, event_id, true);
-                    return Ok(json!({
+                    let mut reply = json!({
                         "id": origin.task_id(),
                         "status": "background",
                         "already_detached": true,
-                        "event_id": event_id,
-                    }));
+                    });
+                    if !blocks.is_empty() {
+                        reply["event_id"] =
+                            json!(emit_task_event(s, &worker, sid, origin, &blocks)?);
+                    }
+                    return Ok(reply);
                 }
-                let bg_total = s.tasks.values().filter(|t| t.background).count();
-                let bg_session = s
-                    .tasks
-                    .values()
-                    .filter(|t| t.background && t.origin.sid == sid)
-                    .count();
+                let (bg_total, bg_session) = background_task_counts(s, sid);
                 if bg_total >= MAX_TASKS || bg_session >= MAX_SESSION_TASKS {
                     return Err(Error::conflict("background task capacity reached"));
                 }
@@ -449,6 +413,52 @@ impl Call {
         Ok(())
     }
 }
+fn emit_task_event(
+    s: &mut Store,
+    worker: &App,
+    sid: SessionId,
+    origin: ItemId,
+    blocks: &Blocks,
+) -> Result<ItemId> {
+    let task = &s.tasks[&origin];
+    let now = Instant::now();
+    // Burst of eight events; regain one token every second.
+    let tokens = (task.tokens + now.duration_since(task.refilled).as_secs_f64()).min(8.0);
+    if tokens < 1.0 || ledger::pending_messages(&s.conn, sid)? >= 128 {
+        return Err(Error::conflict(
+            "backpressure: event rate or session queue limit reached",
+        ));
+    }
+    let id = s.transaction(|tx| ledger::message(tx, sid, origin, blocks.view()))?;
+    let task = s.tasks.get_mut(&origin).expect("task checked above");
+    task.tokens = tokens - 1.0;
+    task.refilled = now;
+    event_saved(s, worker, sid, id, true);
+    Ok(id)
+}
+
+fn background_task_counts(s: &Store, sid: SessionId) -> (usize, usize) {
+    let mut total = 0;
+    let mut session = 0;
+    for t in s.tasks.values().filter(|t| t.background) {
+        total += 1;
+        if t.origin.sid == sid {
+            session += 1;
+        }
+    }
+    (total, session)
+}
+
+fn notify_if_idle(s: &Store, sid: SessionId) {
+    if !s.active.contains_key(&sid)
+        && !s.pending_wakes.contains_key(&sid)
+        && !has_session_tasks(s, sid)
+        && let Ok(info) = session(&s.conn, sid)
+    {
+        s.notify_status(sid, info.status.as_str(), &info.last_error, info.updated_at);
+    }
+}
+
 fn notice(s: &mut Store, sid: SessionId, id: ItemId) {
     s.wake_waiters(sid);
     if let Err(e) = s.item_saved(sid, id) {
@@ -1114,12 +1124,7 @@ fn tick(s: &mut Store, app: &App, id: ItemId) -> Result<Option<Instant>> {
         task.can_detach(s.closing) && now >= task.created + FRONT_WAIT
     };
     if can_detach {
-        let bg_total = s.tasks.values().filter(|t| t.background).count();
-        let bg_session = s
-            .tasks
-            .values()
-            .filter(|t| t.background && t.origin.sid == sid)
-            .count();
+        let (bg_total, bg_session) = background_task_counts(s, sid);
         if bg_total >= MAX_TASKS || bg_session >= MAX_SESSION_TASKS {
             let task = s.tasks.get_mut(&id).unwrap();
             task.stop_error = Some("task capacity reached");
@@ -1245,13 +1250,7 @@ fn complete(s: &mut Store, app: &App, id: ItemId, result: &Outcome) -> Result<()
     if superseded {
         let mut task = remove_task(s, id);
         s.refresh_local_presence(sid);
-        if !s.active.contains_key(&sid)
-            && !s.pending_wakes.contains_key(&sid)
-            && !has_session_tasks(s, sid)
-            && let Ok(info) = session(&s.conn, sid)
-        {
-            s.notify_status(sid, info.status.as_str(), &info.last_error, info.updated_at);
-        }
+        notify_if_idle(s, sid);
         s.wake_waiters(sid);
         task.delivered();
         if let Some(k) = task.kill {
@@ -1366,12 +1365,6 @@ fn complete(s: &mut Store, app: &App, id: ItemId, result: &Outcome) -> Result<()
         event_saved(s, app, sid, item, wake);
     }
     s.refresh_local_presence(sid);
-    if !s.active.contains_key(&sid)
-        && !s.pending_wakes.contains_key(&sid)
-        && !has_session_tasks(s, sid)
-        && let Ok(info) = session(&s.conn, sid)
-    {
-        s.notify_status(sid, info.status.as_str(), &info.last_error, info.updated_at);
-    }
+    notify_if_idle(s, sid);
     Ok(())
 }

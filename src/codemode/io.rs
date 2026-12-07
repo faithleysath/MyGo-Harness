@@ -368,16 +368,64 @@ pub(crate) fn timeout(args: &Value) -> Result<Option<Duration>, String> {
         .transpose()
 }
 
-fn parse_method(op: &str, target: Option<&str>, args: &Value) -> Result<Method, HostError> {
+struct HttpCtx<'a> {
+    op: &'a str,
+    target: Option<&'a str>,
+}
+
+impl<'a> HttpCtx<'a> {
+    fn new(op: &'a str, target: Option<&'a str>) -> Self {
+        Self { op, target }
+    }
+    fn err(&self, code: &'static str, stage: &str, detail: &str) -> HostError {
+        http_err(code, self.op, stage, self.target, detail, None)
+    }
+    fn validate(&self, detail: &str) -> HostError {
+        self.err("EINVAL", "validate", detail)
+    }
+    fn redirect(&self, detail: &str) -> HostError {
+        self.err("EREDIRECT", "redirect", detail)
+    }
+}
+
+fn parse_method(ctx: &HttpCtx<'_>, args: &Value) -> Result<Method, HostError> {
     match args.get("method") {
         Some(v) => Method::from_bytes(
             v.as_str()
-                .ok_or_else(|| http_err("EINVAL", op, "validate", target, "method must be a string", None))?
+                .ok_or_else(|| ctx.validate("method must be a string"))?
                 .as_bytes(),
         )
-        .map_err(|e| http_err("EINVAL", op, "validate", target, &format!("invalid HTTP method: {e}"), None)),
+        .map_err(|e| ctx.validate(&format!("invalid HTTP method: {e}"))),
         None => Ok(Method::GET),
     }
+}
+
+fn parse_req_headers(
+    ctx: &HttpCtx<'_>,
+    args: &Value,
+    skip_sandbox: bool,
+) -> Result<Vec<(HeaderName, HeaderValue)>, HostError> {
+    let mut out = Vec::new();
+    let Some(headers) = args.get("headers") else {
+        return Ok(out);
+    };
+    for (name, value) in headers
+        .as_object()
+        .ok_or_else(|| ctx.validate("headers must be an object"))?
+    {
+        if skip_sandbox && name.eq_ignore_ascii_case(crate::extensions::runtime::SANDBOX_HEADER) {
+            continue;
+        }
+        let hname = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|e| ctx.validate(&format!("invalid header name: {e}")))?;
+        let raw_val = value
+            .as_str()
+            .ok_or_else(|| ctx.validate("header values must be strings"))?;
+        let hval = HeaderValue::from_str(raw_val)
+            .map_err(|e| ctx.validate(&format!("invalid header value: {e}")))?;
+        out.push((hname, hval));
+    }
+    Ok(out)
 }
 
 fn parse_stream_slot<'a>(
@@ -389,7 +437,7 @@ fn parse_stream_slot<'a>(
         None => false,
         Some(v) => v
             .as_bool()
-            .ok_or_else(|| http_err("EINVAL", op, "validate", None, "stream must be a boolean", None))?,
+            .ok_or_else(|| HttpCtx::new(op, None).validate("stream must be a boolean"))?,
     };
     let slot = stream.then(|| host.streams.reserve()).transpose()?;
     Ok((stream, slot))
@@ -472,115 +520,34 @@ pub(crate) async fn execute_http_prepared(
     data: Option<Vec<u8>>,
     stream_mode: bool,
 ) -> Result<PreparedHttpResponse, HostError> {
-    let raw_url = string(args, "url")
-        .map_err(|e| http_err("EINVAL", "http.request", "validate", None, &e, None))?;
-    let url = Url::parse(raw_url).map_err(|e| {
-        http_err(
-            "EINVAL",
-            "http.request",
-            "validate",
-            None,
-            &format!("invalid URL: {e}"),
-            None,
-        )
-    })?;
+    let pre = HttpCtx::new("http.request", None);
+    let raw_url = string(args, "url").map_err(|e| pre.validate(&e))?;
+    let url = Url::parse(raw_url).map_err(|e| pre.validate(&format!("invalid URL: {e}")))?;
     if !matches!(url.scheme(), "http" | "https") {
-        return Err(http_err(
-            "EINVAL",
-            "http.request",
-            "validate",
-            None,
-            "requires an HTTP(S) URL",
-            None,
-        ));
+        return Err(pre.validate("requires an HTTP(S) URL"));
     }
     let initial_target = sanitize_http_url(&url);
+    let ctx = HttpCtx::new("http.request", Some(&initial_target));
     let follow_redirects = match args.get("followRedirects") {
         None => false,
-        Some(v) => v.as_bool().ok_or_else(|| {
-            http_err(
-                "EINVAL",
-                "http.request",
-                "validate",
-                Some(&initial_target),
-                "followRedirects must be a boolean",
-                None,
-            )
-        })?,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| ctx.validate("followRedirects must be a boolean"))?,
     };
     if follow_redirects && upload.is_some() {
-        return Err(http_err(
-            "EINVAL",
-            "http.request",
-            "validate",
-            Some(&initial_target),
-            "followRedirects is not supported with streaming request bodies",
-            None,
-        ));
+        return Err(ctx.validate("followRedirects is not supported with streaming request bodies"));
     }
-    let mut req_headers = Vec::new();
-    if let Some(headers) = args.get("headers") {
-        for (name, value) in headers.as_object().ok_or_else(|| {
-            http_err(
-                "EINVAL",
-                "http.request",
-                "validate",
-                Some(&initial_target),
-                "headers must be an object",
-                None,
-            )
-        })? {
-            let hname = HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
-                http_err(
-                    "EINVAL",
-                    "http.request",
-                    "validate",
-                    Some(&initial_target),
-                    &format!("invalid header name: {e}"),
-                    None,
-                )
-            })?;
-            let raw_val = value.as_str().ok_or_else(|| {
-                http_err(
-                    "EINVAL",
-                    "http.request",
-                    "validate",
-                    Some(&initial_target),
-                    "header values must be strings",
-                    None,
-                )
-            })?;
-            let hval = HeaderValue::from_str(raw_val).map_err(|e| {
-                http_err(
-                    "EINVAL",
-                    "http.request",
-                    "validate",
-                    Some(&initial_target),
-                    &format!("invalid header value: {e}"),
-                    None,
-                )
-            })?;
-            req_headers.push((hname, hval));
-        }
-    }
-    let duration = timeout(args).map_err(|e| {
-        http_err(
-            "EINVAL",
-            "http.request",
-            "validate",
-            Some(&initial_target),
-            &e,
-            None,
-        )
-    })?;
+    let mut req_headers = parse_req_headers(&ctx, args, false)?;
+    let duration = timeout(args).map_err(|e| ctx.validate(&e))?;
     let deadline = duration.map(|d| tokio::time::Instant::now() + d);
     let mut current_url = url;
-    let mut current_method = parse_method("http.request", Some(&initial_target), args)?;
+    let mut current_method = parse_method(&ctx, args)?;
     let mut current_body = data.map(Bytes::from);
     let mut redirects = 0u8;
     const MAX_REDIRECTS: u8 = 10;
     let response = loop {
         let hop_target = sanitize_http_url(&current_url);
+        let hop_ctx = HttpCtx::new("http.request", Some(&hop_target));
         let mut request = client.request(current_method.clone(), current_url.clone());
         for (name, value) in &req_headers {
             request = request.header(name, value);
@@ -588,14 +555,7 @@ pub(crate) async fn execute_http_prepared(
         if let Some(at) = deadline {
             let remaining = at.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return Err(http_err(
-                    "ETIMEDOUT",
-                    "http.request",
-                    "send",
-                    Some(&hop_target),
-                    "timed out",
-                    None,
-                ));
+                return Err(hop_ctx.err("ETIMEDOUT", "send", "timed out"));
             }
             request = request.timeout(remaining);
         }
@@ -626,46 +586,18 @@ pub(crate) async fn execute_http_prepared(
             let Some(location) = resp.headers().get(header::LOCATION) else {
                 break resp;
             };
-            let location = location.to_str().map_err(|_| {
-                http_err(
-                    "EREDIRECT",
-                    "http.request",
-                    "redirect",
-                    Some(&hop_target),
-                    "invalid redirect Location header",
-                    None,
-                )
-            })?;
+            let location = location
+                .to_str()
+                .map_err(|_| hop_ctx.redirect("invalid redirect Location header"))?;
             if redirects >= MAX_REDIRECTS {
-                return Err(http_err(
-                    "EREDIRECT",
-                    "http.request",
-                    "redirect",
-                    Some(&hop_target),
-                    &format!("too many redirects (max {MAX_REDIRECTS})"),
-                    None,
-                ));
+                return Err(hop_ctx.redirect(&format!("too many redirects (max {MAX_REDIRECTS})")));
             }
             redirects += 1;
-            let next_url = current_url.join(location).map_err(|e| {
-                http_err(
-                    "EREDIRECT",
-                    "http.request",
-                    "redirect",
-                    Some(&hop_target),
-                    &format!("invalid redirect URL: {e}"),
-                    None,
-                )
-            })?;
+            let next_url = current_url
+                .join(location)
+                .map_err(|e| hop_ctx.redirect(&format!("invalid redirect URL: {e}")))?;
             if !matches!(next_url.scheme(), "http" | "https") {
-                return Err(http_err(
-                    "EREDIRECT",
-                    "http.request",
-                    "redirect",
-                    Some(&hop_target),
-                    "redirect target must be HTTP(S)",
-                    None,
-                ));
+                return Err(hop_ctx.redirect("redirect target must be HTTP(S)"));
             }
             if next_url.origin() != current_url.origin() {
                 req_headers.retain(|(name, _)| {
@@ -725,75 +657,31 @@ pub(crate) async fn execute_mygo_prepared(
     data: Option<Vec<u8>>,
     stream_mode: bool,
 ) -> Result<PreparedHttpResponse, HostError> {
-    let path = string(args, "path")
-        .map_err(|e| http_err("EINVAL", "mygo.request", "validate", None, &e, None))?;
+    let pre = HttpCtx::new("mygo.request", None);
+    let path = string(args, "path").map_err(|e| pre.validate(&e))?;
     if !path.starts_with('/')
         || path.starts_with("//")
         || path.bytes().any(|b| b.is_ascii_control() || b == b' ')
     {
-        return Err(http_err(
-            "EINVAL",
-            "mygo.request",
-            "validate",
-            None,
-            "requires a relative path starting with '/'",
-            None,
-        ));
+        return Err(pre.validate("requires a relative path starting with '/'"));
     }
-    let uri: Uri = path.parse().map_err(|e| {
-        http_err(
-            "EINVAL",
-            "mygo.request",
-            "validate",
-            None,
-            &format!("invalid path: {e}"),
-            None,
-        )
-    })?;
+    let uri: Uri = path
+        .parse()
+        .map_err(|e| pre.validate(&format!("invalid path: {e}")))?;
     if uri.scheme().is_some() || uri.authority().is_some() {
-        return Err(http_err(
-            "EINVAL",
-            "mygo.request",
-            "validate",
-            None,
-            "requires a relative path starting with '/'",
-            None,
-        ));
+        return Err(pre.validate("requires a relative path starting with '/'"));
     }
     let target = sanitize_mygo_path(path);
+    let ctx = HttpCtx::new("mygo.request", Some(&target));
     let mut builder = Request::builder()
-        .method(parse_method("mygo.request", Some(&target), args)?)
+        .method(parse_method(&ctx, args)?)
         .uri(uri)
         .header(crate::extensions::runtime::SANDBOX_HEADER, "1");
-    if let Some(headers) = args.get("headers") {
-        for (name, value) in headers.as_object().ok_or_else(|| {
-            http_err(
-                "EINVAL",
-                "mygo.request",
-                "validate",
-                Some(&target),
-                "headers must be an object",
-                None,
-            )
-        })? {
-            if name.eq_ignore_ascii_case(crate::extensions::runtime::SANDBOX_HEADER) {
-                continue;
-            }
-            let value = value.as_str().ok_or_else(|| {
-                http_err(
-                    "EINVAL",
-                    "mygo.request",
-                    "validate",
-                    Some(&target),
-                    "header values must be strings",
-                    None,
-                )
-            })?;
-            builder = builder.header(name.as_str(), value);
-        }
+    for (name, value) in parse_req_headers(&ctx, args, true)? {
+        builder = builder.header(name, value);
     }
     let deadline = timeout(args)
-        .map_err(|e| http_err("EINVAL", "mygo.request", "validate", Some(&target), &e, None))?
+        .map_err(|e| ctx.validate(&e))?
         .map(|d| tokio::time::Instant::now() + d);
     let mut upload_closed = None;
     let body = if let Some((stream, closed)) = upload {
@@ -804,16 +692,9 @@ pub(crate) async fn execute_mygo_prepared(
     } else {
         Body::empty()
     };
-    let request = builder.body(body).map_err(|e| {
-        http_err(
-            "EINVAL",
-            "mygo.request",
-            "validate",
-            Some(&target),
-            &format!("invalid request: {e}"),
-            None,
-        )
-    })?;
+    let request = builder
+        .body(body)
+        .map_err(|e| ctx.validate(&format!("invalid request: {e}")))?;
     let router = app
         .internal_router
         .upgrade()
@@ -847,7 +728,7 @@ pub(crate) async fn execute_mygo_prepared(
             match deadline {
                 Some(at) => tokio::time::timeout_at(at, dispatch)
                     .await
-                    .map_err(|_| http_err("ETIMEDOUT", "mygo.request", "send", Some(&target), "timed out", None))?,
+                    .map_err(|_| ctx.err("ETIMEDOUT", "send", "timed out"))?,
                 None => dispatch.await,
             }
         } => reply?,
@@ -862,13 +743,10 @@ pub(crate) async fn execute_mygo_prepared(
                 .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/event-stream"))
         });
     if !stream_mode && is_sse {
-        return Err(http_err(
+        return Err(ctx.err(
             "EINVAL",
-            "mygo.request",
             "body",
-            Some(&target),
             "text/event-stream responses require stream: true",
-            None,
         ));
     }
     let content_length = response
@@ -883,14 +761,7 @@ pub(crate) async fn execute_mygo_prepared(
     let headers = collect_headers(response.headers());
     let stream_target = target.clone();
     let stream = Box::pin(response.into_body().into_data_stream().map_err(move |e| {
-        http_err(
-            "EHTTP",
-            "mygo.request",
-            "body",
-            Some(&stream_target),
-            &e.to_string(),
-            None,
-        )
+        http_err("EHTTP", "mygo.request", "body", Some(&stream_target), &e.to_string(), None)
     }));
     Ok(PreparedHttpResponse {
         status,
@@ -1120,16 +991,15 @@ fn classify_reqwest_error(e: reqwest::Error, target: &str, reading_body: bool) -
         ("EDNS", "dns")
     } else if is_tls {
         ("ETLS", "tls")
-    } else if let Some(kind) = io_kind {
-        match kind {
-            io::ErrorKind::ConnectionRefused => (
-                "ECONNREFUSED",
-                if reading_body { "body" } else { "connect" },
-            ),
+    } else {
+        let io_classified = io_kind.and_then(|kind| match kind {
+            io::ErrorKind::ConnectionRefused => {
+                Some(("ECONNREFUSED", if reading_body { "body" } else { "connect" }))
+            }
             io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionAborted
             | io::ErrorKind::BrokenPipe
-            | io::ErrorKind::UnexpectedEof => (
+            | io::ErrorKind::UnexpectedEof => Some((
                 "ECONNRESET",
                 if reading_body {
                     "body"
@@ -1138,32 +1008,27 @@ fn classify_reqwest_error(e: reqwest::Error, target: &str, reading_body: bool) -
                 } else {
                     "send"
                 },
-            ),
+            )),
             io::ErrorKind::NetworkUnreachable
             | io::ErrorKind::HostUnreachable
-            | io::ErrorKind::AddrNotAvailable => (
-                "ENETUNREACH",
-                if reading_body { "body" } else { "connect" },
-            ),
-            _ if e.is_connect() => ("ENETUNREACH", "connect"),
-            _ if e.is_redirect() => ("EREDIRECT", "redirect"),
-            _ if e.is_body() || e.is_decode() || reading_body => (
-                "EHTTP",
-                if reading_body { "body" } else { "send" },
-            ),
-            _ if e.is_builder() => ("EINVAL", "validate"),
-            _ => ("EHTTP", "send"),
-        }
-    } else if e.is_connect() {
-        ("ENETUNREACH", "connect")
-    } else if e.is_redirect() {
-        ("EREDIRECT", "redirect")
-    } else if e.is_body() || e.is_decode() || reading_body {
-        ("EHTTP", if reading_body { "body" } else { "send" })
-    } else if e.is_builder() {
-        ("EINVAL", "validate")
-    } else {
-        ("EHTTP", "send")
+            | io::ErrorKind::AddrNotAvailable => {
+                Some(("ENETUNREACH", if reading_body { "body" } else { "connect" }))
+            }
+            _ => None,
+        });
+        io_classified.unwrap_or_else(|| {
+            if e.is_connect() {
+                ("ENETUNREACH", "connect")
+            } else if e.is_redirect() {
+                ("EREDIRECT", "redirect")
+            } else if e.is_body() || e.is_decode() || reading_body {
+                ("EHTTP", if reading_body { "body" } else { "send" })
+            } else if e.is_builder() {
+                ("EINVAL", "validate")
+            } else {
+                ("EHTTP", "send")
+            }
+        })
     };
 
     let detail = if !segments.is_empty() {

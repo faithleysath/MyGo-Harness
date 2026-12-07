@@ -82,11 +82,37 @@ impl SystemState {
             .clone()
     }
 
-    fn set_status(&self, app: &App, status: UpdateJobStatus) -> UpdateJobStatus {
+    fn set_phase(
+        &self,
+        app: &App,
+        phase: &str,
+        target_version: Option<String>,
+        message: Option<String>,
+        error: Option<String>,
+    ) -> UpdateJobStatus {
+        let status = UpdateJobStatus {
+            phase: phase.into(),
+            target_version,
+            message,
+            error,
+            updated_at: crate::utc::now_ms(),
+        };
         *self.status.lock().unwrap_or_else(|e| e.into_inner()) = status.clone();
         app.streams
             .publish_global_serializable("system.update", &status);
         status
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    fn try_claim_busy(&self, app: &App, conflict_msg: &'static str) -> Result<BusyGuard> {
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(Error::conflict(conflict_msg));
+        }
+        Ok(BusyGuard::new(app.clone()))
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -243,27 +269,14 @@ pub fn routes(app: App) -> Router {
 }
 
 async fn get_info(State(app): State<App>) -> Result<Json<SystemInfo>> {
+    let mode = app.system.mode().await;
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    let scope = app.system.running_scope().await;
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    let mode = match scope {
-        #[cfg(unix)]
-        Some(Scope::System) => "service_system",
-        Some(Scope::User) => "service_user",
-        None => "standalone",
-    };
+    let (can_update, can_restart) = (
+        update::platform_asset().is_ok(),
+        app.system.running_scope().await.is_some(),
+    );
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    let mode = "standalone";
-
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    let can_update = update::platform_asset().is_ok();
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    let can_update = false;
-
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    let can_restart = scope.is_some();
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    let can_restart = false;
+    let (can_update, can_restart) = (false, false);
 
     let active_sessions: i64 = app
         .db
@@ -373,6 +386,25 @@ impl Drop for BusyGuard {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+async fn blocking_io<T: Send + 'static>(
+    f: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))
+        .and_then(|r| r)
+}
+
+#[cfg(target_os = "macos")]
+fn map_input_io_err(e: std::io::Error) -> Error {
+    if e.kind() == std::io::ErrorKind::InvalidInput {
+        Error::bad(e.to_string())
+    } else {
+        Error::internal(e.to_string())
+    }
+}
+
 async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<UpdateJobStatus>)> {
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
@@ -386,157 +418,92 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
     {
         let asset = update::platform_asset()
             .map_err(|e| Error(StatusCode::NOT_IMPLEMENTED, e.to_string()))?;
-        if app
+        let mut guard = app
             .system
-            .busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(Error::conflict("an update or restart is already in progress"));
-        }
-        let mut guard = BusyGuard::new(app.clone());
+            .try_claim_busy(&app, "an update or restart is already in progress")?;
         let saved = app.db.call(|s| Ok(ReleaseSettings::read(&s.conn)?)).await?;
         let (channel, source) = update::effective_release_config(saved)
             .map_err(|e| Error::bad(e.to_string()))?;
         let sources = release_sources(&source).map_err(|e| Error::bad(e.to_string()))?;
         let scope = app.system.running_scope().await;
-        let dest = tokio::task::spawn_blocking(move || update::resolve_target_binary(scope))
+        let dest = blocking_io(move || update::resolve_target_binary(scope))
             .await
-            .map_err(|e| Error::internal(e.to_string()))?
             .map_err(|e| Error::internal(e.to_string()))?;
         let dir = update::work_dir(&dest).map_err(|e| Error::internal(e.to_string()))?;
         let dest_for_probe = dest.clone();
-        let installed_ver = tokio::task::spawn_blocking(move || {
-            update::probe_installed_version(&dest_for_probe)
-        })
-        .await
-        .map_err(|e| Error::internal(e.to_string()))?
-        .map_err(|e| Error::internal(e.to_string()))?;
+        let installed_ver = blocking_io(move || update::probe_installed_version(&dest_for_probe))
+            .await
+            .map_err(|e| Error::internal(e.to_string()))?;
 
-        let status = app.system.set_status(
-            &app,
-            UpdateJobStatus {
-                phase: "downloading".into(),
-                target_version: None,
-                message: None,
-                error: None,
-                updated_at: crate::utc::now_ms(),
-            },
-        );
+        let status = app.system.set_phase(&app, "downloading", None, None, None);
         guard.disarm();
 
         let bg_app = app.clone();
         // Run outside `app.workers` so self-restart does not deadlock `app.shutdown()`.
         tokio::spawn(async move {
             let mut bg_guard = BusyGuard::new(bg_app.clone());
-            let downloaded =
-                update::release::download(&sources, &channel, &installed_ver, &asset, &dir).await;
-            let (version, file) = match downloaded {
-                Ok(Some(pair)) => pair,
-                Ok(None) => {
-                    bg_app.system.clear_cache().await;
-                    bg_app.system.set_status(
-                        &bg_app,
-                        UpdateJobStatus {
-                            phase: "up_to_date".into(),
-                            target_version: None,
-                            message: Some(format!("Already running latest version ({installed_ver}).")),
-                            error: None,
-                            updated_at: crate::utc::now_ms(),
-                        },
-                    );
-                    return;
-                }
-                Err(err) => {
-                    tracing::warn!(%err, "webui update download failed");
-                    bg_app.system.set_status(
-                        &bg_app,
-                        UpdateJobStatus {
-                            phase: "error".into(),
-                            target_version: None,
-                            message: None,
-                            error: Some(err.to_string()),
-                            updated_at: crate::utc::now_ms(),
-                        },
-                    );
-                    return;
-                }
-            };
+            let (version, file) =
+                match update::release::download(&sources, &channel, &installed_ver, &asset, &dir)
+                    .await
+                {
+                    Ok(Some(pair)) => pair,
+                    Ok(None) => {
+                        bg_app.system.clear_cache().await;
+                        bg_app.system.set_phase(
+                            &bg_app,
+                            "up_to_date",
+                            None,
+                            Some(format!("Already running latest version ({installed_ver}).")),
+                            None,
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "webui update download failed");
+                        bg_app
+                            .system
+                            .set_phase(&bg_app, "error", None, None, Some(err.to_string()));
+                        return;
+                    }
+                };
 
-            bg_app.system.set_status(
-                &bg_app,
-                UpdateJobStatus {
-                    phase: "installing".into(),
-                    target_version: Some(version.clone()),
-                    message: None,
-                    error: None,
-                    updated_at: crate::utc::now_ms(),
-                },
-            );
+            bg_app
+                .system
+                .set_phase(&bg_app, "installing", Some(version.clone()), None, None);
 
-            let prev_path = scope
-                .map(|_| update::prev_backup_path(&dest))
-                .transpose();
-            let prev_path = match prev_path {
+            let prev_path = match scope.map(|_| update::prev_backup_path(&dest)).transpose() {
                 Ok(p) => p,
                 Err(err) => {
-                    bg_app.system.set_status(
+                    bg_app.system.set_phase(
                         &bg_app,
-                        UpdateJobStatus {
-                            phase: "error".into(),
-                            target_version: Some(version),
-                            message: None,
-                            error: Some(err.to_string()),
-                            updated_at: crate::utc::now_ms(),
-                        },
+                        "error",
+                        Some(version),
+                        None,
+                        Some(err.to_string()),
                     );
                     return;
                 }
             };
-            let dest_for_install = dest.clone();
-            let prev_for_install = prev_path.clone();
-            let installed_for_install = installed_ver.clone();
-            let version_for_install = version.clone();
-            let install_res = tokio::task::spawn_blocking(move || {
-                update::install_downloaded_binary(
-                    &dest_for_install,
-                    &installed_for_install,
-                    &version_for_install,
-                    file,
-                    prev_for_install.as_deref(),
-                )
+            let (d_inst, p_inst, i_inst, v_inst) = (
+                dest.clone(),
+                prev_path.clone(),
+                installed_ver.clone(),
+                version.clone(),
+            );
+            if let Err(err) = blocking_io(move || {
+                update::install_downloaded_binary(&d_inst, &i_inst, &v_inst, file, p_inst.as_deref())
             })
-            .await;
-
-            match install_res {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    tracing::warn!(%err, "webui update install failed");
-                    bg_app.system.set_status(
-                        &bg_app,
-                        UpdateJobStatus {
-                            phase: "error".into(),
-                            target_version: Some(version),
-                            message: None,
-                            error: Some(err.to_string()),
-                            updated_at: crate::utc::now_ms(),
-                        },
-                    );
-                    return;
-                }
-                Err(err) => {
-                    bg_app.system.set_status(
-                        &bg_app,
-                        UpdateJobStatus {
-                            phase: "error".into(),
-                            target_version: Some(version),
-                            message: None,
-                            error: Some(err.to_string()),
-                            updated_at: crate::utc::now_ms(),
-                        },
-                    );
-                    return;
-                }
+            .await
+            {
+                tracing::warn!(%err, "webui update install failed");
+                bg_app.system.set_phase(
+                    &bg_app,
+                    "error",
+                    Some(version),
+                    None,
+                    Some(err.to_string()),
+                );
+                return;
             }
 
             bg_app.system.clear_cache().await;
@@ -558,79 +525,54 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
                         attempts: 0,
                         created_at: crate::utc::now_ms(),
                     };
-                    let dir_for_write = data_dir.clone();
-                    if let Err(err) = tokio::task::spawn_blocking(move || {
-                        update::write_pending_update(&dir_for_write, &pending)
-                    })
-                    .await
-                    .map_err(|e| std::io::Error::other(e.to_string()))
-                    .and_then(|r| r)
+                    let dir_w = data_dir.clone();
+                    if let Err(err) =
+                        blocking_io(move || update::write_pending_update(&dir_w, &pending)).await
                     {
                         tracing::warn!(%err, "failed to record pending update marker");
                     }
                 }
-                bg_app.system.set_status(
-                    &bg_app,
-                    UpdateJobStatus {
-                        phase: "restarting".into(),
-                        target_version: Some(version.clone()),
-                        message: None,
-                        error: None,
-                        updated_at: crate::utc::now_ms(),
-                    },
-                );
+                bg_app
+                    .system
+                    .set_phase(&bg_app, "restarting", Some(version.clone()), None, None);
                 tokio::time::sleep(Duration::from_millis(350)).await;
-                let restart_res =
-                    tokio::task::spawn_blocking(move || service::trigger_self_restart(scope)).await;
-                if let Err(err) = restart_res
-                    .map_err(|e| std::io::Error::other(e.to_string()))
-                    .and_then(|r| r)
-                {
+                if let Err(err) = blocking_io(move || service::trigger_self_restart(scope)).await {
                     tracing::error!(%err, "failed to restart service after update");
                     let rollback_note = if let Some(prev) = prev_path.clone() {
-                        let dest_rb = dest.clone();
-                        let dir_rb = data_dir.clone();
-                        let rb = tokio::task::spawn_blocking(move || {
-                            update::clear_pending_update(&dir_rb);
-                            update::restore_backup(&dest_rb, &prev)
+                        match blocking_io(move || {
+                            update::clear_pending_update(&data_dir);
+                            update::restore_backup(&dest, &prev)
                         })
-                        .await;
-                        match rb {
-                            Ok(Ok(())) => format!("; rolled back to {installed_ver}"),
-                            Ok(Err(e)) => format!("; rollback failed: {e}"),
+                        .await
+                        {
+                            Ok(()) => format!("; rolled back to {installed_ver}"),
                             Err(e) => format!("; rollback failed: {e}"),
                         }
                     } else {
                         String::new()
                     };
-                    bg_app.system.set_status(
+                    bg_app.system.set_phase(
                         &bg_app,
-                        UpdateJobStatus {
-                            phase: "error".into(),
-                            target_version: Some(version),
-                            message: None,
-                            error: Some(format!(
-                                "Update installed, but service restart failed: {err}{rollback_note}"
-                            )),
-                            updated_at: crate::utc::now_ms(),
-                        },
+                        "error",
+                        Some(version),
+                        None,
+                        Some(format!(
+                            "Update installed, but service restart failed: {err}{rollback_note}"
+                        )),
                     );
                     return;
                 }
                 bg_guard.disarm();
             } else {
-                bg_app.system.set_status(
+                bg_app.system.set_phase(
                     &bg_app,
-                    UpdateJobStatus {
-                        phase: "updated".into(),
-                        target_version: Some(version),
-                        message: Some(
-                            "Binary updated on disk. Restart the daemon to use the new version."
-                                .into(),
-                        ),
-                        error: None,
-                        updated_at: crate::utc::now_ms(),
-                    },
+                    "updated",
+                    Some(version),
+                    Some(
+                        "Binary updated on disk. Restart the daemon to use the new version."
+                            .into(),
+                    ),
+                    None,
                 );
             }
         });
@@ -655,43 +597,23 @@ async fn trigger_restart(State(app): State<App>) -> Result<(StatusCode, Json<Upd
                 "restart from WebUI is only available when running as a managed background service",
             ));
         };
-        if app
+        let mut guard = app
             .system
-            .busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(Error::conflict("an update or restart is already in progress"));
-        }
-        let status = app.system.set_status(
-            &app,
-            UpdateJobStatus {
-                phase: "restarting".into(),
-                target_version: None,
-                message: None,
-                error: None,
-                updated_at: crate::utc::now_ms(),
-            },
-        );
+            .try_claim_busy(&app, "an update or restart is already in progress")?;
+        let status = app.system.set_phase(&app, "restarting", None, None, None);
+        guard.disarm();
         let bg_app = app.clone();
         tokio::spawn(async move {
             let mut bg_guard = BusyGuard::new(bg_app.clone());
             tokio::time::sleep(Duration::from_millis(350)).await;
-            let res = tokio::task::spawn_blocking(move || service::trigger_self_restart(scope)).await;
-            if let Err(err) = res
-                .map_err(|e| std::io::Error::other(e.to_string()))
-                .and_then(|r| r)
-            {
+            if let Err(err) = blocking_io(move || service::trigger_self_restart(scope)).await {
                 tracing::error!(%err, "failed to restart service");
-                bg_app.system.set_status(
+                bg_app.system.set_phase(
                     &bg_app,
-                    UpdateJobStatus {
-                        phase: "error".into(),
-                        target_version: None,
-                        message: None,
-                        error: Some(format!("Service restart failed: {err}")),
-                        updated_at: crate::utc::now_ms(),
-                    },
+                    "error",
+                    None,
+                    None,
+                    Some(format!("Service restart failed: {err}")),
                 );
                 return;
             }
@@ -747,18 +669,11 @@ async fn request_permissions(
         };
         let scope = app.system.running_scope().await;
         let mode = app.system.mode().await;
-        let result = tokio::task::spawn_blocking(move || {
+        let result = blocking_io(move || {
             crate::macos::permissions::request_permissions(scope, mode, input)
         })
         .await
-        .map_err(|e| Error::internal(e.to_string()))?
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::InvalidInput {
-                Error::bad(e.to_string())
-            } else {
-                Error::internal(e.to_string())
-            }
-        })?;
+        .map_err(map_input_io_err)?;
         Ok(Json(
             serde_json::to_value(result).map_err(|e| Error::internal(e.to_string()))?,
         ))
@@ -782,18 +697,11 @@ async fn open_permission_settings(
         let input: crate::macos::permissions::OpenSettingsInput =
             serde_json::from_value(body).map_err(|e| Error::bad(e.to_string()))?;
         let scope = app.system.running_scope().await;
-        tokio::task::spawn_blocking(move || {
+        blocking_io(move || {
             crate::macos::permissions::open_settings_pane(&input.id, input.reveal_app, scope)
         })
         .await
-        .map_err(|e| Error::internal(e.to_string()))?
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::InvalidInput {
-                Error::bad(e.to_string())
-            } else {
-                Error::internal(e.to_string())
-            }
-        })?;
+        .map_err(map_input_io_err)?;
         Ok(StatusCode::NO_CONTENT)
     }
 }
@@ -815,22 +723,14 @@ async fn setup_permission_signing(State(app): State<App>) -> Result<Json<serde_j
                 "local code signing is only supported for user-scope services (LaunchAgent)",
             ));
         }
-        if app
-            .system
-            .busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(Error::conflict(
-                "an update, restart, or signing task is already in progress",
-            ));
-        }
-        let mut guard = BusyGuard::new(app.clone());
-        let signing = tokio::task::spawn_blocking(move || {
+        let mut guard = app.system.try_claim_busy(
+            &app,
+            "an update, restart, or signing task is already in progress",
+        )?;
+        let signing = blocking_io(move || {
             crate::macos::permissions::setup_local_signing(Scope::User)
         })
         .await
-        .map_err(|e| Error::internal(e.to_string()))?
         .map_err(|e| Error::internal(e.to_string()))?;
 
         let restarting = scope == Some(Scope::User);
