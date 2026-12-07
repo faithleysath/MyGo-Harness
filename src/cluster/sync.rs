@@ -111,6 +111,9 @@ enum RpcReq {
     PunchOffer(PunchOffer),
     WitnessOpen(WitnessOpenReq),
     WitnessEcho(WitnessEchoReq),
+    JoinProxy {
+        joiner_iroh_id: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -829,7 +832,13 @@ impl SyncEngine {
                 .await?;
                 let req: RpcReq = self.decode_rpc(hdr).await?;
                 drop(permits);
-                self.dispatch_rpc(&from_peer, req, conn_gen).await
+                if let RpcReq::JoinProxy { joiner_iroh_id } = req {
+                    self.net
+                        .admit_proxied_join(&mut send, &mut recv, joiner_iroh_id)
+                        .await;
+                    return Ok(None);
+                }
+                self.dispatch_rpc(&from_peer, req, conn_gen).await.map(Some)
             } => r,
         };
 
@@ -837,7 +846,8 @@ impl SyncEngine {
             return;
         }
         match res {
-            Ok((resp, bin)) => {
+            Ok(None) => {}
+            Ok(Some((resp, bin))) => {
                 if let Ok(hdr) = self.encode_resp_owned(resp).await {
                     let _ = write_frame_timed(
                         &mut send,
@@ -1177,6 +1187,7 @@ impl SyncEngine {
                 let resp = self.net.handle_witness_echo(from_peer, req).await;
                 Ok((RpcResp::WitnessEcho(resp), None))
             }
+            RpcReq::JoinProxy { .. } => Err(Error::bad("unexpected JoinProxy dispatch")),
         }
     }
 
@@ -2626,6 +2637,10 @@ impl SyncEngine {
             (RpcResp::Error { message }, _) => Err(Error::bad(message)),
             _ => Err(Error::internal("unexpected WitnessEcho RPC response")),
         }
+    }
+
+    pub(crate) fn encode_join_proxy_header(joiner_iroh_id: String) -> Result<Vec<u8>> {
+        encode_rpc(&RpcReq::JoinProxy { joiner_iroh_id })
     }
 
     pub(crate) async fn merge_mcp_wire(

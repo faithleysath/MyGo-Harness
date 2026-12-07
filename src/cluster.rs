@@ -730,14 +730,16 @@ impl Cluster {
         })?;
 
         let self_info = identity::self_peer_info(&local, &endpoint_addr);
+        let (issuer_addrs, bootstrap_peers) =
+            self.net.collect_ticket_bootstrap(&self_info.addrs).await;
         let ticket = encode_ticket(&TicketWire {
-            cluster_id: local.cluster_id,
             root_pubkey: root_pk,
             issuer_node_id: local.node_id,
-            issuer_iroh_id: local.iroh_endpoint_id,
+            issuer_iroh_id: *endpoint_addr.id.as_bytes(),
             issuer_name: local.name,
             issuer_domain: local.domain,
-            issuer_addrs: self_info.addrs,
+            issuer_addrs,
+            bootstrap_peers,
             ticket_id: ticket_id.clone(),
             ticket_secret: *ticket_secret,
             preset,
@@ -789,10 +791,15 @@ impl Cluster {
             )
             .await?;
 
+        let bootstrap_peers = self
+            .net
+            .collect_bootstrap_peer_infos(gov::MAX_GRANT_BOOTSTRAP_PEERS)
+            .await;
         let grant = encode_offline_grant(&OfflineGrantWire {
             cluster_id: local.cluster_id.clone(),
             root_pubkey: root_pk,
             issuer_peer: identity::self_peer_info(&local, &endpoint_addr),
+            bootstrap_peers,
             gov_events: all_events,
         })?;
         Ok(IssuedGrantOutcome {
@@ -821,13 +828,15 @@ impl Cluster {
         self.workers
             .spawn(async move {
                 let _guard = join_gate.lock().await;
-                let (cid, rpk, issuer_peer, gov_events, occupied, ensure_ep) =
+                let (cid, rpk, issuer_peer, bootstrap_peers, gov_events, occupied, ensure_ep) =
                     if trimmed.starts_with(gov::TICKET_PREFIX) {
                         let ticket = decode_ticket(&trimmed)?;
-                        if net.is_local_only()
-                            && !identity::has_direct_ip(&ticket.issuer_addrs)
-                            && ticket.issuer_domain.is_empty()
-                        {
+                        let has_reachable_direct = identity::has_direct_ip(&ticket.issuer_addrs)
+                            || !ticket.issuer_domain.is_empty()
+                            || ticket.bootstrap_peers.iter().any(|bp| {
+                                identity::has_direct_ip(&bp.addrs) || !bp.domain.is_empty()
+                            });
+                        if net.is_local_only() && !has_reachable_direct {
                             return Err(Error::bad(
                                 "local-only cluster ticket must include at least one direct IP or domain",
                             ));
@@ -835,10 +844,11 @@ impl Cluster {
                         if ticket.issuer_node_id == net.local_node_id() {
                             return Err(Error::bad("cannot join own node ticket"));
                         }
-                        let cid_pre = ticket.cluster_id.clone();
+                        let cid_pre = ticket.cluster_id()?;
+                        let cid_check = cid_pre.clone();
                         db.call(move |s| {
                             let local = identity::load_local_node(&s.conn)?;
-                            if local.is_clustered() && local.cluster_id != cid_pre && !force {
+                            if local.is_clustered() && local.cluster_id != cid_check && !force {
                                 return Err(Error::conflict(
                                     "node already belongs to another cluster; pass force=true to switch clusters",
                                 ));
@@ -846,12 +856,28 @@ impl Cluster {
                             Ok(())
                         })
                         .await?;
-                        let (issuer_peer, gov_events, occupied) =
+                        let (issuer_peer, bootstrap_peers, gov_events, occupied) =
                             net.request_ticket_admission(&ticket).await?;
-                        (ticket.cluster_id, ticket.root_pubkey, issuer_peer, gov_events, Some(occupied), false)
+                        (
+                            cid_pre,
+                            ticket.root_pubkey,
+                            issuer_peer,
+                            bootstrap_peers,
+                            gov_events,
+                            Some(occupied),
+                            false,
+                        )
                     } else if trimmed.starts_with(gov::GRANT_PREFIX) {
                         let grant = decode_offline_grant(&trimmed)?;
-                        (grant.cluster_id, grant.root_pubkey, grant.issuer_peer, grant.gov_events, None, true)
+                        (
+                            grant.cluster_id,
+                            grant.root_pubkey,
+                            grant.issuer_peer,
+                            grant.bootstrap_peers,
+                            grant.gov_events,
+                            None,
+                            true,
+                        )
                     } else {
                         return Err(Error::bad(
                             "invalid cluster join token (expected mygo-ticket-v1:... or mygo-grant-v1:...)",
@@ -863,7 +889,14 @@ impl Cluster {
                     .write(
                         move |tx| {
                             identity::apply_join_cluster(
-                                tx, cid, rpk, issuer_peer, &gov_events, occupied.as_ref(), force,
+                                tx,
+                                cid,
+                                rpk,
+                                issuer_peer,
+                                &bootstrap_peers,
+                                &gov_events,
+                                occupied.as_ref(),
+                                force,
                             )
                         },
                         move |s, (changed, next_gen, outcome)| {

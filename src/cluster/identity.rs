@@ -865,11 +865,13 @@ pub fn apply_init_cluster(
     Ok((next_gen, updated))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn apply_join_cluster(
     tx: &mut DbTx<'_>,
     cluster_id: String,
     root_pubkey: TaggedPubKey,
     issuer_peer: PeerInfo,
+    bootstrap_peers: &[PeerInfo],
     gov_events: &[SignedGovEvent],
     occupied: Option<&OccupiedNames>,
     force: bool,
@@ -937,6 +939,14 @@ pub fn apply_join_cluster(
 
     let now = crate::utc::now_ms();
     upsert_peer(tx, &local.node_id, &issuer_peer, now, true)?;
+    for bp in bootstrap_peers {
+        if bp.node_id != local.node_id
+            && bp.node_id != issuer_peer.node_id
+            && validate_peer_fields(bp).is_ok()
+        {
+            let _ = upsert_peer(tx, &local.node_id, bp, now, true);
+        }
+    }
     tx.stage_gov();
     tx.stage_peers_changed();
     Ok((
