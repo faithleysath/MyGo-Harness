@@ -9,7 +9,7 @@
 #   MYGO_RELEASE_CHANNEL  "stable" (default) or "prerelease"
 #   MYGO_SYSTEM           Set to 1 for system-wide install/service (requires root/sudo)
 #   MYGO_NO_START         Set to 1 to skip service install/start after binary install
-#   MYGO_NO_FIREWALL      Set to 1 to skip automatic Linux firewall rule for P2P UDP 26947
+#   MYGO_NO_FIREWALL      Set to 1 to skip automatic Linux firewall rule for P2P UDP 26947-26949
 
 set -eu
 
@@ -17,6 +17,9 @@ DEFAULT_SOURCE="https://mygo.isok.dev/releases/releases.json,faithleysath/MyGo-H
 RELEASE_SOURCE="${MYGO_RELEASE_SOURCE:-$DEFAULT_SOURCE}"
 RELEASE_CHANNEL="${MYGO_RELEASE_CHANNEL:-stable}"
 DEFAULT_P2P_PORT="26947"
+DEFAULT_P2P_PORT_END="26949"
+DEFAULT_P2P_RANGE="${DEFAULT_P2P_PORT}-${DEFAULT_P2P_PORT_END}"
+DEFAULT_P2P_UFW_RANGE="${DEFAULT_P2P_PORT}:${DEFAULT_P2P_PORT_END}"
 
 say() {
     printf '%s\n' "$*"
@@ -248,26 +251,26 @@ configure_p2p_firewall() {
 
     if [ "$is_root" = "1" ] && [ "${MYGO_NO_FIREWALL:-0}" != "1" ]; then
         if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "status:[[:space:]]*active"; then
-            if ufw allow "${DEFAULT_P2P_PORT}/udp" comment "MyGo Harness P2P" >/dev/null 2>&1; then
+            if ufw allow "${DEFAULT_P2P_UFW_RANGE}/udp" comment "MyGo Harness P2P" >/dev/null 2>&1; then
                 FIREWALL_STATUS="opened"
                 FIREWALL_TOOL="ufw"
                 return 0
             fi
-            say "Warning: failed to add ufw rule for UDP ${DEFAULT_P2P_PORT}." >&2
+            say "Warning: failed to add ufw rule for UDP ${DEFAULT_P2P_RANGE}." >&2
             FIREWALL_STATUS="hint"
-            FIREWALL_HINT="sudo ufw allow ${DEFAULT_P2P_PORT}/udp comment \"MyGo Harness P2P\""
+            FIREWALL_HINT="sudo ufw allow ${DEFAULT_P2P_UFW_RANGE}/udp comment \"MyGo Harness P2P\""
             return 0
         fi
         if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-            if firewall-cmd --permanent --add-port="${DEFAULT_P2P_PORT}/udp" >/dev/null 2>&1 \
+            if firewall-cmd --permanent --add-port="${DEFAULT_P2P_RANGE}/udp" >/dev/null 2>&1 \
                 && firewall-cmd --reload >/dev/null 2>&1; then
                 FIREWALL_STATUS="opened"
                 FIREWALL_TOOL="firewalld"
                 return 0
             fi
-            say "Warning: failed to add firewalld rule for UDP ${DEFAULT_P2P_PORT}." >&2
+            say "Warning: failed to add firewalld rule for UDP ${DEFAULT_P2P_RANGE}." >&2
             FIREWALL_STATUS="hint"
-            FIREWALL_HINT="sudo firewall-cmd --permanent --add-port=${DEFAULT_P2P_PORT}/udp && sudo firewall-cmd --reload"
+            FIREWALL_HINT="sudo firewall-cmd --permanent --add-port=${DEFAULT_P2P_RANGE}/udp && sudo firewall-cmd --reload"
             return 0
         fi
         FIREWALL_STATUS="cloud_only"
@@ -276,9 +279,9 @@ configure_p2p_firewall() {
 
     FIREWALL_STATUS="hint"
     if command -v ufw >/dev/null 2>&1; then
-        FIREWALL_HINT="sudo ufw allow ${DEFAULT_P2P_PORT}/udp comment \"MyGo Harness P2P\""
+        FIREWALL_HINT="sudo ufw allow ${DEFAULT_P2P_UFW_RANGE}/udp comment \"MyGo Harness P2P\""
     elif command -v firewall-cmd >/dev/null 2>&1; then
-        FIREWALL_HINT="sudo firewall-cmd --permanent --add-port=${DEFAULT_P2P_PORT}/udp && sudo firewall-cmd --reload"
+        FIREWALL_HINT="sudo firewall-cmd --permanent --add-port=${DEFAULT_P2P_RANGE}/udp && sudo firewall-cmd --reload"
     fi
 }
 
@@ -398,18 +401,18 @@ main() {
     say "MyGo Harness $tag installed successfully."
     case "$FIREWALL_STATUS" in
         opened)
-            say "Firewall: allowed UDP ${DEFAULT_P2P_PORT} (IPv4/IPv6) via ${FIREWALL_TOOL} for P2P clustering."
-            say "Note: if this machine is behind a cloud security group, also allow inbound UDP ${DEFAULT_P2P_PORT}."
+            say "Firewall: allowed UDP ${DEFAULT_P2P_RANGE} (IPv4/IPv6) via ${FIREWALL_TOOL} for P2P clustering and private STUN witness."
+            say "Note: if this machine is behind a cloud security group, also allow inbound UDP ${DEFAULT_P2P_RANGE}."
             ;;
         hint)
-            say "P2P clustering firewall (optional, recommended on public servers; default UDP ${DEFAULT_P2P_PORT}):"
+            say "P2P clustering firewall (optional, recommended on public servers; default UDP ${DEFAULT_P2P_RANGE}):"
             if [ -n "$FIREWALL_HINT" ]; then
                 say "  $FIREWALL_HINT"
             fi
-            say "  (If behind a cloud security group, also allow inbound UDP ${DEFAULT_P2P_PORT}.)"
+            say "  (If behind a cloud security group, also allow inbound UDP ${DEFAULT_P2P_RANGE}.)"
             ;;
         cloud_only)
-            say "Note: default P2P clustering port is UDP ${DEFAULT_P2P_PORT} (allow inbound in cloud security group if public)."
+            say "Note: default P2P clustering & private STUN witness ports are UDP ${DEFAULT_P2P_RANGE} (allow inbound in cloud security group if public)."
             ;;
     esac
     say "Next steps:"
