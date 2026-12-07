@@ -11,7 +11,7 @@ import {
 } from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import type { Msg } from "./i18n.ts";
-import { CopyBtn } from "./Timeline.tsx";
+import { CopyBtn } from "./ui.tsx";
 import { Icon } from "./Icons.tsx";
 import type { LlmCallInfo } from "./types.ts";
 

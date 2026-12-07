@@ -1,0 +1,355 @@
+import type { TargetedSubmitEvent } from "preact";
+import { useState } from "preact/hooks";
+import {
+  PROXIED_NODE_ID,
+  apiFetch,
+  formatBytesCompact,
+  formatDuration,
+  formatRate,
+  nodeWebuiUrl,
+} from "../../api.ts";
+import { formatRelTimeLoc, formatShortTimeLoc, useI18n } from "../../i18n.ts";
+import { Icon } from "../../Icons.tsx";
+import type { AclPreset, ClusterPeerView, ClusterStatus, NodeAcl } from "../../types.ts";
+import { CopyBtn } from "../../ui.tsx";
+import {
+  AclPermissionGroups,
+  ExpiryOptions,
+  Kv,
+  RemotePasswordHint,
+  defaultAclForPreset,
+  formatMs,
+  parseExpirySecs,
+  presetLabelKey,
+  presetPillCls,
+  type RunBusyFn,
+} from "./shared.tsx";
+
+function PeerAclForm({
+  peer,
+  busy,
+  runBusy,
+  onClose,
+}: {
+  peer: ClusterPeerView;
+  busy: boolean;
+  runBusy: RunBusyFn;
+  onClose: () => void;
+}) {
+  const { t } = useI18n();
+  const [preset, setPreset] = useState<AclPreset>(peer.preset);
+  const [acl, setAcl] = useState<NodeAcl>(() => structuredClone(peer.acl));
+  const [expiry, setExpiry] = useState("keep");
+  const [passphrase, setPassphrase] = useState("");
+
+  const submit = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!passphrase) return;
+    await runBusy(
+      "acl",
+      async () => {
+        const body: Record<string, unknown> = {
+          admin_passphrase: passphrase,
+          preset,
+          acl,
+        };
+        if (expiry === "keep") body.expires_at = peer.expires_at;
+        else if (expiry === "never") body.expires_at = null;
+        else body.expires_in_secs = parseExpirySecs(expiry);
+        await apiFetch(`/cluster/nodes/${encodeURIComponent(peer.node_id)}/acl`, {
+          method: "PATCH",
+          body,
+        });
+        onClose();
+      },
+      { toast: "Permissions updated" }
+    );
+  };
+
+  return (
+    <form class="form-box" style="margin:6px 0" onSubmit={submit}>
+      <div class="grid-2">
+        <label class="field">
+          <span>{t("Device role")}</span>
+          <select
+            value={preset}
+            onChange={(e) => {
+              const next = e.currentTarget.value as AclPreset;
+              setPreset(next);
+              if (next !== "custom") setAcl(defaultAclForPreset(next));
+            }}
+          >
+            <option value="worker">{t("Worker only")}</option>
+            <option value="member">{t("Full member")}</option>
+            <option value="observer">{t("Read-only")}</option>
+            <option value="custom">{t("Custom")}</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>{t("Access duration")}</span>
+          <select value={expiry} onChange={(e) => setExpiry(e.currentTarget.value)}>
+            <ExpiryOptions includeKeep />
+          </select>
+        </label>
+      </div>
+      <AclPermissionGroups preset={preset} acl={acl} onChange={setAcl} />
+      <RemotePasswordHint />
+      <div class="row gap-1">
+        <input
+          type="password"
+          autocomplete="current-password"
+          style="flex:1"
+          placeholder={t("Enter local admin password")}
+          value={passphrase}
+          onInput={(e) => setPassphrase(e.currentTarget.value)}
+        />
+        <button type="submit" class="btn-primary btn-xs" disabled={busy || !passphrase}>
+          {busy ? t("Saving…") : t("Save changes")}
+        </button>
+        <button type="button" class="btn-ghost btn-xs" onClick={onClose}>
+          {t("Cancel")}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function PeerRevokeForm({
+  nodeId,
+  busy,
+  runBusy,
+  onClose,
+}: {
+  nodeId: string;
+  busy: boolean;
+  runBusy: RunBusyFn;
+  onClose: () => void;
+}) {
+  const { t } = useI18n();
+  const [passphrase, setPassphrase] = useState("");
+  const [reason, setReason] = useState("");
+
+  const submit = async (e: TargetedSubmitEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!passphrase) return;
+    await runBusy(
+      "revoke",
+      async () => {
+        await apiFetch(`/cluster/nodes/${encodeURIComponent(nodeId)}`, {
+          method: "DELETE",
+          body: { admin_passphrase: passphrase, reason: reason.trim() },
+        });
+        onClose();
+      },
+      { toast: "Device removed" }
+    );
+  };
+
+  return (
+    <form class="form-box" style="margin:6px 0" onSubmit={submit}>
+      <RemotePasswordHint />
+      <div class="grid-2">
+        <input
+          type="password"
+          autocomplete="current-password"
+          placeholder={t("Enter local admin password")}
+          value={passphrase}
+          onInput={(e) => setPassphrase(e.currentTarget.value)}
+        />
+        <input
+          placeholder={t("Optional note")}
+          value={reason}
+          onInput={(e) => setReason(e.currentTarget.value)}
+        />
+      </div>
+      <div class="row gap-1">
+        <button type="submit" class="btn-danger btn-xs" disabled={busy || !passphrase}>
+          {busy ? t("Removing…") : t("Remove")}
+        </button>
+        <button type="button" class="btn-ghost btn-xs" onClick={onClose}>
+          {t("Cancel")}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+export function ClusterPeerRow({
+  peer,
+  isSelfAdmin,
+  hostClusterStatus,
+  activeMode,
+  busyKey,
+  runBusy,
+  onToggleMode,
+}: {
+  peer: ClusterPeerView;
+  isSelfAdmin: boolean;
+  hostClusterStatus?: ClusterStatus | null;
+  activeMode: "edit" | "revoke" | null;
+  busyKey: string | null;
+  runBusy: RunBusyFn;
+  onToggleMode: (mode: "edit" | "revoke" | null) => void;
+}) {
+  const { locale, t } = useI18n();
+  const conn = peer.connection;
+  const pathLabel =
+    conn?.path_type === "direct"
+      ? t("Direct")
+      : conn?.path_type === "relay"
+        ? t("Relay")
+        : conn?.path_type === "peer_relay"
+          ? t("Peer relay")
+          : conn?.path_type || "";
+  const noData =
+    !peer.acl.data.catalog_read && !peer.acl.data.secrets_read && !peer.acl.data.sessions_read;
+  const canAdminManage = isSelfAdmin && !peer.is_admin;
+  const hasDetail = Boolean(conn || peer.net || peer.sync?.last_sync_at || peer.sync?.last_sync_error);
+  const isHostPeer = Boolean(PROXIED_NODE_ID && hostClusterStatus?.self.node_id === peer.node_id);
+  const canOpenWebui = !PROXIED_NODE_ID
+    ? peer.online && !peer.expired && Boolean(peer.can_proxy_api)
+    : !isHostPeer &&
+      Boolean(
+        hostClusterStatus?.peers.some(
+          (hp) => hp.node_id === peer.node_id && hp.online && !hp.expired && hp.can_proxy_api
+        )
+      );
+
+  return (
+    <div class="peer-row-wrap">
+      <div class="list-row">
+        <div style="min-width:0;flex:1">
+          <div class="row gap-1" style="flex-wrap:wrap">
+            <span
+              class={`status-dot ${peer.online && !peer.expired ? "dot-online" : ""}`}
+              aria-hidden="true"
+            />
+            <strong>{peer.name || peer.node_id.slice(0, 12)}</strong>
+            <span class={`pill ${presetPillCls(peer.preset, peer.is_admin)}`}>
+              {peer.is_admin ? t("Admin") : t(presetLabelKey(peer.preset))}
+            </span>
+            {peer.expired && <span class="pill pill-failed">{t("Expired")}</span>}
+            {noData && <span class="pill">{t("No data sync")}</span>}
+            {peer.expires_at != null && !peer.expired && (
+              <span class="pill mono">
+                {t("Valid until")} {formatShortTimeLoc(peer.expires_at, locale)}
+              </span>
+            )}
+            {peer.online && conn && pathLabel && (
+              <span class="muted xs mono">
+                {pathLabel}
+                {conn.rtt_ms != null ? ` ${formatMs(conn.rtt_ms)}` : ""}
+              </span>
+            )}
+          </div>
+          <div class="meta-inline muted xs">
+            {peer.os && <span class="mono">{peer.os}/{peer.arch}</span>}
+            {peer.description && <span class="truncate">{peer.description}</span>}
+            {peer.last_seen_at > 0 && !peer.online && (
+              <span>{formatRelTimeLoc(peer.last_seen_at, locale)}</span>
+            )}
+          </div>
+        </div>
+        {(isHostPeer || canOpenWebui || canAdminManage) && (
+          <div class="row gap-1">
+            {isHostPeer && (
+              <a class="btn-ghost btn-xs" href={nodeWebuiUrl(null)}>
+                {t("Back to local")}
+              </a>
+            )}
+            {canOpenWebui && (
+              <a
+                class="btn-ghost btn-xs"
+                href={nodeWebuiUrl(peer.node_id)}
+                target="_blank"
+                rel="noopener"
+                title={t("Open in new tab")}
+              >
+                <span>{t("Open WebUI")}</span>
+                <Icon n="external" s={11} />
+              </a>
+            )}
+            {canAdminManage && (
+              <>
+                <button
+                  type="button"
+                  class="btn-ghost btn-xs"
+                  onClick={() => onToggleMode(activeMode === "edit" ? null : "edit")}
+                >
+                  {t("Permissions")}
+                </button>
+                <button
+                  type="button"
+                  class="btn-danger-muted btn-xs"
+                  onClick={() => onToggleMode(activeMode === "revoke" ? null : "revoke")}
+                >
+                  {t("Remove")}
+                </button>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+
+      {activeMode === "edit" && (
+        <PeerAclForm
+          peer={peer}
+          busy={busyKey === "acl"}
+          runBusy={runBusy}
+          onClose={() => onToggleMode(null)}
+        />
+      )}
+
+      {activeMode === "revoke" && (
+        <PeerRevokeForm
+          nodeId={peer.node_id}
+          busy={busyKey === "revoke"}
+          runBusy={runBusy}
+          onClose={() => onToggleMode(null)}
+        />
+      )}
+
+      {hasDetail && (
+        <details class="peer-details">
+          <summary class="obs-l3-summary xs">
+            <Icon n="chevron" s={11} cls="chev" />
+            <span>{t("Connection & Paths")}</span>
+            {peer.sync?.last_sync_error && (
+              <span class="err-text truncate">{peer.sync.last_sync_error}</span>
+            )}
+          </summary>
+          <div class="call-detail small" style="margin:6px 0 8px">
+            <div class="obs-kv-grid mono xs">
+              <Kv label={t("Node ID")}>
+                <span class="row gap-1" style="min-width:0">
+                  <span class="truncate">{peer.node_id}</span>
+                  <CopyBtn text={peer.node_id} />
+                </span>
+              </Kv>
+              {conn && (
+                <>
+                  <Kv label="Path"><span>{conn.selected_addr || "—"}</span></Kv>
+                  <Kv label="RTT / MTU"><span>{formatMs(conn.rtt_ms)} / {conn.mtu ?? "—"}</span></Kv>
+                  <Kv label="TX / RX">
+                    <span>{formatBytesCompact(conn.tx_bytes)} / {formatBytesCompact(conn.rx_bytes)}</span>
+                  </Kv>
+                  <Kv label="BW"><span>{formatRate(conn.bandwidth_bps)}</span></Kv>
+                </>
+              )}
+              {peer.sync?.last_sync_at != null && (
+                <Kv label={t("Sync status")}>
+                  <span>
+                    {formatRelTimeLoc(peer.sync.last_sync_at, locale)}
+                    {peer.sync.last_sync_duration_ms != null
+                      ? ` · ${formatDuration(peer.sync.last_sync_duration_ms)}`
+                      : ""}
+                  </span>
+                </Kv>
+              )}
+            </div>
+          </div>
+        </details>
+      )}
+    </div>
+  );
+}

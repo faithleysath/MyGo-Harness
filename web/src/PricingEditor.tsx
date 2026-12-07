@@ -3,43 +3,16 @@ import { formatTokens } from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import type { Msg } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
+import type {
+  PriceBook,
+  PriceCalendar as Calendar,
+  PricePeriod,
+  PriceRates,
+  PriceTier,
+  PriceVersion,
+} from "./types.ts";
 
-export interface PriceRates {
-  input?: string | null;
-  output?: string | null;
-  cache_read?: string | null;
-  cache_write?: string | null;
-  cache_write_1h?: string | null;
-}
-
-export interface PriceTier {
-  up_to_input_tokens?: number | null;
-  rates: PriceRates;
-}
-
-export interface PricePeriod {
-  weekdays: number[];
-  start_minute: number;
-  end_minute: number;
-  exclude_holidays?: boolean;
-  tiers: PriceTier[];
-}
-
-interface Calendar {
-  covered_years?: number[] | null;
-  holiday_dates?: string[] | null;
-}
-
-export interface PriceVersion extends Calendar {
-  effective_from: number | string;
-  default_tiers: PriceTier[];
-  periods?: PricePeriod[];
-}
-
-export interface PriceBook extends Calendar {
-  timezone: string;
-  versions: PriceVersion[];
-}
+export type { PriceBook, PricePeriod, PriceRates, PriceTier, PriceVersion };
 
 type DraftCalendar = Omit<Calendar, "covered_years"> & { covered_years?: string[] | null };
 type DraftTier = Omit<PriceTier, "up_to_input_tokens"> & { up_to_input_tokens?: string | null };

@@ -1,5 +1,7 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { acquireMediaUrl, copyText } from "./api.ts";
+import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
 import type { IconName } from "./Icons.tsx";
 
@@ -628,5 +630,96 @@ export function ModalDialog({
     <dialog ref={dialogRef} class={`ui-dialog ${className}`} aria-label={ariaLabel} {...closedByProps}>
       {children}
     </dialog>
+  );
+}
+
+export function CopyBtn({ text, label }: { text: string; label?: string }) {
+  const { t } = useI18n();
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const onCopy = async () => {
+    if (await copyText(text)) {
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+      setCopied(true);
+      timerRef.current = setTimeout(() => {
+        setCopied(false);
+        timerRef.current = null;
+      }, 1400);
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      class="copy-btn"
+      title={copied ? t("Copied") : t("Copy")}
+      aria-label={t("Copy")}
+      onClick={onCopy}
+    >
+      <Icon n={copied ? "check" : "copy"} s={12} />
+      {label && <span>{copied ? t("Copied") : label}</span>}
+    </button>
+  );
+}
+
+export function Lightbox({
+  attachmentId,
+  onClose,
+}: {
+  attachmentId: string | null;
+  onClose: () => void;
+}) {
+  const { t } = useI18n();
+  const [url, setUrl] = useState<string | null>(null);
+  const [altId, setAltId] = useState<string>("");
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!attachmentId) return;
+    let alive = true;
+    let release: (() => void) | null = null;
+    setAltId(attachmentId);
+    acquireMediaUrl(attachmentId)
+      .then((handle) => {
+        if (!alive) {
+          handle.release();
+          return;
+        }
+        release = handle.release;
+        setUrl(handle.url);
+      })
+      .catch(() => {
+        if (alive) onCloseRef.current();
+      });
+    return () => {
+      alive = false;
+      release?.();
+    };
+  }, [attachmentId]);
+
+  const isOpen = Boolean(attachmentId && url);
+
+  return (
+    <ModalDialog
+      open={isOpen}
+      onClose={onClose}
+      ariaLabel={t("Close preview")}
+      className="lightbox-dialog"
+    >
+      <div class="lightbox-frame" onClick={onClose}>
+        <button type="button" class="lightbox-close" aria-label={t("Close preview")} onClick={onClose}>
+          <Icon n="x" s={18} />
+        </button>
+        {url && <img src={url} alt={altId} onClick={(e) => e.stopPropagation()} />}
+      </div>
+    </ModalDialog>
   );
 }

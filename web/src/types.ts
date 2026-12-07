@@ -1,4 +1,39 @@
-import type { PriceBook } from "./PricingEditor.tsx";
+export interface PriceRates {
+  input?: string | null;
+  output?: string | null;
+  cache_read?: string | null;
+  cache_write?: string | null;
+  cache_write_1h?: string | null;
+}
+
+export interface PriceTier {
+  up_to_input_tokens?: number | null;
+  rates: PriceRates;
+}
+
+export interface PricePeriod {
+  weekdays: number[];
+  start_minute: number;
+  end_minute: number;
+  exclude_holidays?: boolean;
+  tiers: PriceTier[];
+}
+
+export interface PriceCalendar {
+  covered_years?: number[] | null;
+  holiday_dates?: string[] | null;
+}
+
+export interface PriceVersion extends PriceCalendar {
+  effective_from: number | string;
+  default_tiers: PriceTier[];
+  periods?: PricePeriod[];
+}
+
+export interface PriceBook extends PriceCalendar {
+  timezone: string;
+  versions: PriceVersion[];
+}
 
 export type Theme = "light" | "dark";
 export type ThemePref = "system" | "light" | "dark";

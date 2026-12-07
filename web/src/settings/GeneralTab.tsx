@@ -12,7 +12,7 @@ import { formatRelTimeLoc, useI18n } from "../i18n.ts";
 import type { LocalePref, Msg } from "../i18n.ts";
 import { Icon } from "../Icons.tsx";
 import { Markdown } from "../markdown.tsx";
-import { CopyBtn } from "../Timeline.tsx";
+import { CopyBtn } from "../ui.tsx";
 import type {
   MacPermissionEntry,
   MacPermissionsSnapshot,

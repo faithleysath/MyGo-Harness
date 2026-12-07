@@ -13,7 +13,7 @@ import {
 } from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
-import { CopyBtn } from "./Timeline.tsx";
+import { CopyBtn } from "./ui.tsx";
 import type {
   ActiveTask,
   CallsSummary,

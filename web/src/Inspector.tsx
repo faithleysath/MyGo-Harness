@@ -1,12 +1,12 @@
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { acquireMediaUrl, apiFetch, errorMessage, formatAbsTime, formatTokens } from "./api.ts";
+import { apiFetch, errorMessage, formatAbsTime, formatTokens } from "./api.ts";
 import { HighlightedCode } from "./highlight.tsx";
 import { formatBytes, formatShortTimeLoc, useI18n, utf8ByteLength } from "./i18n.ts";
 import { useDraft } from "./appStore.ts";
 import { Icon } from "./Icons.tsx";
-import { ContentBlocks, CopyBtn, extractMessageText, extractReasoningText } from "./Timeline.tsx";
-import { ModalDialog } from "./ui.tsx";
+import { ContentBlocks, extractMessageText, extractReasoningText } from "./Timeline.tsx";
+import { CopyBtn, Lightbox } from "./ui.tsx";
 import type {
   CallsSummary,
   ContentBlock,
@@ -15,61 +15,6 @@ import type {
   HistoryPayload,
   SessionInfo,
 } from "./types.ts";
-
-export function Lightbox({
-  attachmentId,
-  onClose,
-}: {
-  attachmentId: string | null;
-  onClose: () => void;
-}) {
-  const { t } = useI18n();
-  const [url, setUrl] = useState<string | null>(null);
-  const [altId, setAltId] = useState<string>("");
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-
-  useEffect(() => {
-    if (!attachmentId) return;
-    let alive = true;
-    let release: (() => void) | null = null;
-    setAltId(attachmentId);
-    acquireMediaUrl(attachmentId)
-      .then((handle) => {
-        if (!alive) {
-          handle.release();
-          return;
-        }
-        release = handle.release;
-        setUrl(handle.url);
-      })
-      .catch(() => {
-        if (alive) onCloseRef.current();
-      });
-    return () => {
-      alive = false;
-      release?.();
-    };
-  }, [attachmentId]);
-
-  const isOpen = Boolean(attachmentId && url);
-
-  return (
-    <ModalDialog
-      open={isOpen}
-      onClose={onClose}
-      ariaLabel={t("Close preview")}
-      className="lightbox-dialog"
-    >
-      <div class="lightbox-frame" onClick={onClose}>
-        <button type="button" class="lightbox-close" aria-label={t("Close preview")} onClick={onClose}>
-          <Icon n="x" s={18} />
-        </button>
-        {url && <img src={url} alt={altId} onClick={(e) => e.stopPropagation()} />}
-      </div>
-    </ModalDialog>
-  );
-}
 
 const payloadBytesCache = new WeakMap<HistoryPayload, number>();
 

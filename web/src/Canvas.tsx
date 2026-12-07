@@ -1,21 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { apiFetch, errorMessage, formatCost, makeIdempotencyKey } from "./api.ts";
+import { apiFetch, errorMessage, formatCost } from "./api.ts";
+import {
+  CanvasBlockModal,
+  CanvasCheckpointModal,
+  CanvasPromptModal,
+  CanvasTurnDetailModal,
+  type BlockModalTarget,
+  type PromptModalState,
+} from "./CanvasModals.tsx";
 import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
-import { Timeline } from "./Timeline.tsx";
 import type {
-  ContentBlock,
   GraphCardView,
   GraphEdgeView,
-  HistoryItem,
   LlmCallInfo,
   ModelInfo,
   RetryNotice,
   SessionGraphView,
   SessionInfo,
-  TurnDetailResp,
 } from "./types.ts";
-import { InlineConfirm, ModalDialog, useImeGuard } from "./ui.tsx";
 
 const CARD_W = 300;
 const MIN_SCALE = 0.2;
@@ -188,9 +191,6 @@ function computeAutoLayout(cards: GraphCardView[], edges: GraphEdgeView[]): Map<
   return result;
 }
 
-const EMPTY_SET = new Set<string>();
-const NOOP = () => {};
-
 export interface CanvasViewProps {
   session: SessionInfo;
   refreshNonce: number;
@@ -206,22 +206,6 @@ export interface CanvasViewProps {
   ) => void;
   onToast: (text: string, tone?: "default" | "ok" | "danger") => void;
   onOpenChat: () => void;
-}
-
-interface PromptModalState {
-  parentNodeIds: string[];
-  dropPos?: { x: number; y: number };
-}
-
-interface BlockModalState {
-  mode: "create" | "edit";
-  kind: "system_block" | "content_block";
-  nodeId?: string;
-  title: string;
-  text: string;
-  attachments: Array<{ type: string; attachment_id: string }>;
-  x?: number;
-  y?: number;
 }
 
 interface WireDragState {
@@ -248,7 +232,6 @@ export function CanvasView({
   onOpenChat,
 }: CanvasViewProps) {
   const { t } = useI18n();
-  const ime = useImeGuard();
   const viewportRef = useRef<HTMLDivElement>(null);
 
   const [graph, setGraph] = useState<SessionGraphView | null>(null);
@@ -294,21 +277,10 @@ export function CanvasView({
   const [mergeSelected, setMergeSelected] = useState<string[]>([]);
   const [selectedEdge, setSelectedEdge] = useState<GraphEdgeView | null>(null);
 
-  // Modals
+  // Modals (form & fetch state live inside each modal component)
   const [promptModal, setPromptModal] = useState<PromptModalState | null>(null);
-  const [promptText, setPromptText] = useState("");
-  const [promptBusy, setPromptBusy] = useState(false);
-
-  const [blockModal, setBlockModal] = useState<BlockModalState | null>(null);
-  const [blockBusy, setBlockBusy] = useState(false);
-  const [blockUploading, setBlockUploading] = useState(false);
-  const [confirmDeleteBlock, setConfirmDeleteBlock] = useState(false);
-
+  const [blockTarget, setBlockTarget] = useState<BlockModalTarget | null>(null);
   const [detailCard, setDetailCard] = useState<GraphCardView | null>(null);
-  const [detailData, setDetailData] = useState<TurnDetailResp | null>(null);
-  const [detailLoading, setDetailLoading] = useState(false);
-  const [detailErr, setDetailErr] = useState("");
-
   const [checkpointCard, setCheckpointCard] = useState<GraphCardView | null>(null);
 
   const isBusy = session.status === "running" || session.status === "pausing";
@@ -337,6 +309,8 @@ export function CanvasView({
     setLocalPos({});
     setMergeSelected([]);
     setSelectedEdge(null);
+    setPromptModal(null);
+    setBlockTarget(null);
     setDetailCard(null);
     setCheckpointCard(null);
   }, [session.id]);
@@ -650,7 +624,6 @@ export function CanvasView({
         }
       } else if (dist > 28) {
         // Dropped on empty canvas -> open follow-up prompt anchored at dropped coordinates
-        setPromptText("");
         setPromptModal({
           parentNodeIds: [wd.fromNodeId],
           dropPos: { x: Math.round(w.x - CARD_W / 2), y: Math.round(w.y) },
@@ -726,209 +699,20 @@ export function CanvasView({
     setMergeSelected((prev) => [headNodeId, ...prev.filter((id) => id !== headNodeId)]);
   };
 
-  // Submit follow-up or merge message
-  const submitPrompt = async (runAfter: boolean) => {
-    if (!promptModal || !promptText.trim() || promptBusy) return;
-    setPromptBusy(true);
-    try {
-      const res = await apiFetch<{ id: string; node_id?: string }>(
-        `/sessions/${encodeURIComponent(session.id)}/messages`,
-        {
-          method: "POST",
-          headers: { "Idempotency-Key": makeIdempotencyKey() },
-          body: {
-            content: [{ type: "text", text: promptText.trim() }],
-            parent_ids: promptModal.parentNodeIds,
-          },
-        }
-      );
-      if (res.node_id && promptModal.dropPos) {
-        await persistLayout(
-          [{ node_id: res.node_id, x: promptModal.dropPos.x, y: promptModal.dropPos.y }],
-          true
-        );
-      }
-      if (runAfter) {
-        await apiFetch(`/sessions/${encodeURIComponent(session.id)}/run`, {
-          method: "PUT",
-          ...(runNode ? { body: { node: runNode } } : {}),
-        });
-      }
-      setPromptModal(null);
-      setPromptText("");
-      setMergeSelected([]);
-      void fetchGraph();
-    } catch (e) {
-      onToast(errorMessage(e), "danger");
-    } finally {
-      setPromptBusy(false);
-    }
-  };
-
-  // Static block create / edit / delete
+  // Static block create / edit triggers
   const openCreateBlock = (kind: "system_block" | "content_block") => {
     const c = camRef.current;
     const vw = viewportRef.current?.clientWidth || vpSize.w;
     const vh = viewportRef.current?.clientHeight || vpSize.h;
-    const cx = Math.round((vw / 2 - c.tx) / c.scale - CARD_W / 2);
-    const cy = Math.round((vh / 2 - c.ty) / c.scale - 70);
-    setConfirmDeleteBlock(false);
-    setBlockModal({
-      mode: "create",
-      kind,
-      title: "",
-      text: "",
-      attachments: [],
-      x: cx,
-      y: cy,
-    });
+    const x = Math.round((vw / 2 - c.tx) / c.scale - CARD_W / 2);
+    const y = Math.round((vh / 2 - c.ty) / c.scale - 70);
+    setBlockTarget({ mode: "create", kind, x, y });
   };
 
   const openEditBlock = (card: GraphCardView) => {
     const kind = card.kind === "system_block" ? "system_block" : "content_block";
-    const p = card.payload || {};
-    const title = typeof p.title === "string" ? p.title : card.title || "";
-    let text = "";
-    const attachments: Array<{ type: string; attachment_id: string }> = [];
-    if (kind === "system_block") {
-      text = typeof p.text === "string" ? p.text : card.text_preview || "";
-    } else if (Array.isArray(p.content)) {
-      const texts: string[] = [];
-      for (const blk of p.content as ContentBlock[]) {
-        if (blk && typeof blk === "object") {
-          if (typeof blk.text === "string") texts.push(blk.text);
-          else if (typeof blk.attachment_id === "string" && typeof blk.type === "string") {
-            attachments.push({ type: blk.type, attachment_id: blk.attachment_id });
-          }
-        }
-      }
-      text = texts.join("\n\n");
-    }
-    setConfirmDeleteBlock(false);
-    setBlockModal({
-      mode: "edit",
-      kind,
-      nodeId: card.root_node_id,
-      title,
-      text,
-      attachments,
-    });
+    setBlockTarget({ mode: "edit", kind, card });
   };
-
-  const uploadBlockMedia = async (files: FileList | null) => {
-    if (!files || !blockModal) return;
-    const valid = Array.from(files).filter((f) => /^(image|audio|video)\//.test(f.type));
-    if (valid.length === 0) {
-      onToast(t("Only image, audio, or video files are supported."), "danger");
-      return;
-    }
-    setBlockUploading(true);
-    try {
-      const added: Array<{ type: string; attachment_id: string }> = [];
-      for (const file of valid) {
-        const res = await apiFetch<{ id: string }>("/attachments", {
-          method: "POST",
-          headers: { "Content-Type": file.type },
-          body: file,
-        });
-        const kind = file.type.startsWith("image/")
-          ? "image"
-          : file.type.startsWith("audio/")
-            ? "audio"
-            : "video";
-        added.push({ type: kind, attachment_id: res.id });
-      }
-      setBlockModal((prev) =>
-        prev ? { ...prev, attachments: [...prev.attachments, ...added] } : prev
-      );
-    } catch (e) {
-      onToast(errorMessage(e), "danger");
-    } finally {
-      setBlockUploading(false);
-    }
-  };
-
-  const saveBlockModal = async () => {
-    if (!blockModal || blockBusy) return;
-    const payload =
-      blockModal.kind === "system_block"
-        ? { title: blockModal.title.trim(), text: blockModal.text }
-        : {
-            title: blockModal.title.trim(),
-            content: [
-              ...(blockModal.text.trim() ? [{ type: "text", text: blockModal.text }] : []),
-              ...blockModal.attachments,
-            ],
-          };
-    setBlockBusy(true);
-    try {
-      if (blockModal.mode === "create") {
-        await apiFetch(`/sessions/${encodeURIComponent(session.id)}/graph/nodes`, {
-          method: "POST",
-          body: {
-            kind: blockModal.kind,
-            payload,
-            x: blockModal.x,
-            y: blockModal.y,
-          },
-        });
-      } else if (blockModal.nodeId) {
-        await apiFetch(
-          `/sessions/${encodeURIComponent(session.id)}/graph/nodes/${encodeURIComponent(blockModal.nodeId)}`,
-          {
-            method: "PATCH",
-            body: { payload },
-          }
-        );
-      }
-      setBlockModal(null);
-      onToast(t("Block saved"), "ok");
-      void fetchGraph();
-    } catch (e) {
-      onToast(errorMessage(e), "danger");
-    } finally {
-      setBlockBusy(false);
-    }
-  };
-
-  const deleteBlockModal = async () => {
-    if (!blockModal?.nodeId || blockBusy) return;
-    setBlockBusy(true);
-    try {
-      await apiFetch(
-        `/sessions/${encodeURIComponent(session.id)}/graph/nodes/${encodeURIComponent(blockModal.nodeId)}`,
-        { method: "DELETE" }
-      );
-      setBlockModal(null);
-      onToast(t("Block deleted"), "ok");
-      void fetchGraph();
-    } catch (e) {
-      onToast(errorMessage(e), "danger");
-    } finally {
-      setBlockBusy(false);
-    }
-  };
-
-  // Turn detail modal fetch
-  const openTurnDetail = useCallback(
-    async (card: GraphCardView) => {
-      setDetailCard(card);
-      setDetailData(null);
-      setDetailErr("");
-      setDetailLoading(true);
-      try {
-        const resp = await apiFetch<TurnDetailResp>(
-          `/sessions/${encodeURIComponent(session.id)}/graph/turns/${encodeURIComponent(card.card_id)}`
-        );
-        setDetailData(resp);
-      } catch (e) {
-        setDetailErr(errorMessage(e));
-      } finally {
-        setDetailLoading(false);
-      }
-    },
-    [session.id]
-  );
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -991,10 +775,6 @@ export function CanvasView({
       }
     }
   }, []);
-
-  const detailItems: HistoryItem[] = detailData?.items ?? [];
-  const detailIsLive =
-    Boolean(detailCard) && detailCard?.head_node_id === session.active_head && isBusy;
 
   return (
     <div class="canvas-shell">
@@ -1193,7 +973,7 @@ export function CanvasView({
 
                 {/* Card body */}
                 {card.kind === "turn" ? (
-                  <div class="canvas-card-body is-clickable" onClick={() => void openTurnDetail(card)}>
+                  <div class="canvas-card-body is-clickable" onClick={() => setDetailCard(card)}>
                     {card.user_preview && (
                       <div class="canvas-qa-q">
                         <span class="canvas-qa-label">Q</span>
@@ -1272,10 +1052,7 @@ export function CanvasView({
                       class="btn-ghost btn-xs"
                       disabled={isBusy}
                       title={t("Follow-up from this node")}
-                      onClick={() => {
-                        setPromptText("");
-                        setPromptModal({ parentNodeIds: [card.head_node_id] });
-                      }}
+                      onClick={() => setPromptModal({ parentNodeIds: [card.head_node_id] })}
                     >
                       <Icon n="plus" s={11} />
                       <span>{t("Follow up")}</span>
@@ -1445,10 +1222,7 @@ export function CanvasView({
                 type="button"
                 class="btn-primary btn-xs"
                 disabled={isBusy}
-                onClick={() => {
-                  setPromptText("");
-                  setPromptModal({ parentNodeIds: [...mergeSelected] });
-                }}
+                onClick={() => setPromptModal({ parentNodeIds: [...mergeSelected] })}
               >
                 <Icon n="gitBranch" s={12} />
                 <span>{t("Merge selected")} ({mergeSelected.length})</span>
@@ -1468,326 +1242,60 @@ export function CanvasView({
         )}
       </div>
 
-      {/* Follow-up / Merge Prompt Modal */}
-      <ModalDialog
-        open={Boolean(promptModal)}
-        onClose={() => !promptBusy && setPromptModal(null)}
-        ariaLabel={promptModal && promptModal.parentNodeIds.length > 1 ? t("Merge branches") : t("Follow-up from this node")}
-        className="modal modal-compact"
-      >
-        <div class="modal-head">
-          <span class="modal-title">
-            {promptModal && promptModal.parentNodeIds.length > 1
-              ? t("Merge branches")
-              : t("Follow-up from this node")}
-          </span>
-          <button type="button" class="btn-icon btn-xs" aria-label={t("Close")} onClick={() => setPromptModal(null)}>
-            <Icon n="x" s={14} />
-          </button>
-        </div>
-        <div class="modal-body">
-          {promptModal && (
-            <div class="tab-stack">
-              <div class="canvas-modal-parents">
-                {promptModal.parentNodeIds.map((nid, idx) => {
-                  const c = cardByHeadNode.get(nid);
-                  return (
-                    <span
-                      key={nid}
-                      class={`pill ${idx === 0 ? "pill-running" : ""}`}
-                      title={idx === 0 ? t("Primary parent (keeps prompt cache)") : t("Secondary parent")}
-                    >
-                      {idx === 0 ? t("Primary") : `${t("Secondary")} #${idx + 1}`} ·{" "}
-                      <span class="mono">{c?.title || c?.user_preview?.slice(0, 22) || nid.slice(0, 10)}</span>
-                    </span>
-                  );
-                })}
-              </div>
-              <textarea
-                class="canvas-textarea"
-                rows={4}
-                autoFocus
-                placeholder={t("Write your follow-up or merge prompt…")}
-                value={promptText}
-                onCompositionStart={ime.onCompositionStart}
-                onCompositionEnd={ime.onCompositionEnd}
-                onInput={(e) => setPromptText(e.currentTarget.value)}
-                onKeyDown={(e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !ime.isImeEnter(e)) {
-                    e.preventDefault();
-                    void submitPrompt(true);
-                  }
-                }}
-              />
-              <div class="row" style="justify-content:flex-end;gap:8px">
-                <button
-                  type="button"
-                  class="btn-ghost btn-sm"
-                  disabled={promptBusy || !promptText.trim()}
-                  onClick={() => void submitPrompt(false)}
-                >
-                  {t("Queue only")}
-                </button>
-                <button
-                  type="button"
-                  class="btn-primary btn-sm"
-                  disabled={promptBusy || !promptText.trim()}
-                  onClick={() => void submitPrompt(true)}
-                >
-                  <Icon n="play" s={12} />
-                  <span>{promptBusy ? t("Sending…") : t("Send & Run")}</span>
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-      </ModalDialog>
+      <CanvasPromptModal
+        modal={promptModal}
+        sessionId={session.id}
+        runNode={runNode}
+        cardByHeadNode={cardByHeadNode}
+        persistLayout={persistLayout}
+        onClose={() => setPromptModal(null)}
+        onSubmitted={() => {
+          setPromptModal(null);
+          setMergeSelected([]);
+          void fetchGraph();
+        }}
+        onToast={onToast}
+      />
 
-      {/* Create / Edit Static Block Modal */}
-      <ModalDialog
-        open={Boolean(blockModal)}
-        onClose={() => !blockBusy && setBlockModal(null)}
-        ariaLabel={blockModal?.mode === "edit" ? t("Edit block") : t("Add system block")}
-        className="modal modal-compact"
-      >
-        <div class="modal-head">
-          <span class="modal-title">
-            {blockModal?.mode === "edit"
-              ? t("Edit block")
-              : blockModal?.kind === "system_block"
-                ? t("Add system block")
-                : t("Add content block")}
-          </span>
-          <button type="button" class="btn-icon btn-xs" onClick={() => setBlockModal(null)}>
-            <Icon n="x" s={14} />
-          </button>
-        </div>
-        <div class="modal-body">
-          {blockModal && (
-            <div class="tab-stack">
-              <label class="field">
-                <span>{t("Title (optional)")}</span>
-                <input
-                  type="text"
-                  value={blockModal.title}
-                  onInput={(e) =>
-                    setBlockModal((prev) => (prev ? { ...prev, title: e.currentTarget.value } : prev))
-                  }
-                />
-              </label>
-              <label class="field">
-                <span>{t("Block content")}</span>
-                <textarea
-                  class="canvas-textarea"
-                  rows={8}
-                  value={blockModal.text}
-                  onInput={(e) =>
-                    setBlockModal((prev) => (prev ? { ...prev, text: e.currentTarget.value } : prev))
-                  }
-                />
-              </label>
-              {blockModal.kind === "content_block" && (
-                <div class="tab-stack" style="gap:6px">
-                  <div class="row" style="justify-content:space-between;align-items:center">
-                    <span class="small muted">{t("Attachments")} ({blockModal.attachments.length})</span>
-                    <label class="btn-ghost btn-xs" style="cursor:pointer">
-                      <Icon n="plus" s={12} />
-                      <span>{blockUploading ? t("Uploading…") : t("Add media")}</span>
-                      <input
-                        type="file"
-                        accept="image/*,audio/*,video/*"
-                        multiple
-                        style="display:none"
-                        disabled={blockUploading}
-                        onChange={(e) => {
-                          void uploadBlockMedia(e.currentTarget.files);
-                          e.currentTarget.value = "";
-                        }}
-                      />
-                    </label>
-                  </div>
-                  {blockModal.attachments.length > 0 && (
-                    <div class="row gap-1" style="flex-wrap:wrap">
-                      {blockModal.attachments.map((att, idx) => (
-                        <span key={`${att.attachment_id}-${idx}`} class="pill mono xs">
-                          {att.type}:{att.attachment_id.slice(0, 12)}
-                          <button
-                            type="button"
-                            class="btn-icon btn-xs"
-                            onClick={() =>
-                              setBlockModal((prev) =>
-                                prev
-                                  ? {
-                                      ...prev,
-                                      attachments: prev.attachments.filter((_, j) => j !== idx),
-                                    }
-                                  : prev
-                              )
-                            }
-                          >
-                            <Icon n="x" s={10} />
-                          </button>
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-              <div class="row" style="justify-content:space-between;align-items:center;gap:8px">
-                <div>
-                  {blockModal.mode === "edit" && (
-                    confirmDeleteBlock ? (
-                      <InlineConfirm
-                        confirmLabel={t("Delete")}
-                        cancelLabel={t("Cancel")}
-                        disabled={blockBusy}
-                        onConfirm={() => void deleteBlockModal()}
-                        onCancel={() => setConfirmDeleteBlock(false)}
-                      />
-                    ) : (
-                      <button
-                        type="button"
-                        class="btn-ghost btn-sm"
-                        disabled={blockBusy}
-                        onClick={() => setConfirmDeleteBlock(true)}
-                      >
-                        <Icon n="trash" s={13} />
-                        <span>{t("Delete")}</span>
-                      </button>
-                    )
-                  )}
-                </div>
-                <div class="row gap-1">
-                  <button type="button" class="btn-ghost btn-sm" onClick={() => setBlockModal(null)}>
-                    {t("Cancel")}
-                  </button>
-                  <button
-                    type="button"
-                    class="btn-primary btn-sm"
-                    disabled={blockBusy || blockUploading}
-                    onClick={() => void saveBlockModal()}
-                  >
-                    {blockModal.mode === "create" ? t("Create") : t("Save")}
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
-      </ModalDialog>
+      <CanvasBlockModal
+        target={blockTarget}
+        sessionId={session.id}
+        onClose={() => setBlockTarget(null)}
+        onChanged={() => void fetchGraph()}
+        onToast={onToast}
+      />
 
-      {/* Turn Detail Modal (reuses Timeline component) */}
-      <ModalDialog
-        open={Boolean(detailCard)}
+      <CanvasTurnDetailModal
+        card={detailCard}
+        session={session}
+        isBusy={isBusy}
+        callsById={callsById}
+        activeModel={activeModel}
+        retryNotice={retryNotice}
+        nodeNameById={nodeNameById}
+        multiNode={multiNode}
         onClose={() => setDetailCard(null)}
-        ariaLabel={t("Turn details")}
-        className="modal canvas-detail-modal"
-      >
-        <div class="modal-head">
-          <div class="row gap-1 truncate">
-            <span class="modal-title">{t("Turn details")}</span>
-            {detailCard && (
-              <span class="mono xs muted">{detailCard.head_node_id.slice(0, 14)}</span>
-            )}
-          </div>
-          <div class="row gap-1">
-            {detailCard && !isBusy && (
-              <button
-                type="button"
-                class="btn-ghost btn-xs"
-                onClick={() => {
-                  const headId = detailCard.head_node_id;
-                  setDetailCard(null);
-                  setPromptText("");
-                  setPromptModal({ parentNodeIds: [headId] });
-                }}
-              >
-                <Icon n="plus" s={12} />
-                <span>{t("Follow up")}</span>
-              </button>
-            )}
-            {detailCard && (
-              <button
-                type="button"
-                class="btn-ghost btn-xs"
-                onClick={() => {
-                  if (!isBusy && detailCard.head_node_id !== session.active_head) {
-                    onPatchSession(session.id, { active_head: detailCard.head_node_id });
-                  }
-                  setDetailCard(null);
-                  onOpenChat();
-                }}
-              >
-                <Icon n="chat" s={12} />
-                <span>{t("Chat")}</span>
-              </button>
-            )}
-            <button type="button" class="btn-icon btn-xs" onClick={() => setDetailCard(null)}>
-              <Icon n="x" s={14} />
-            </button>
-          </div>
-        </div>
-        <div class="modal-body canvas-detail-body">
-          {detailLoading && <div class="muted" style="padding:16px">{t("Loading…")}</div>}
-          {!detailLoading && detailErr && <div class="err-inline">{detailErr}</div>}
-          {!detailLoading && !detailErr && detailItems.length === 0 && (
-            <div class="muted" style="padding:16px">{t("No items in this turn.")}</div>
-          )}
-          {!detailLoading && !detailErr && detailItems.length > 0 && (
-            <Timeline
-              session={session}
-              items={detailItems}
-              hasMore={false}
-              loadingMore={false}
-              queuedIds={EMPTY_SET}
-              liveDraft={detailIsLive}
-              retryNotice={detailIsLive ? retryNotice : null}
-              callsById={callsById}
-              activeModel={activeModel}
-              effortLabel={session.reasoning_effort}
-              nodeNameById={nodeNameById}
-              multiNode={multiNode}
-              onLoadMore={NOOP}
-              onWithdraw={NOOP}
-            />
-          )}
-        </div>
-      </ModalDialog>
+        onFollowUp={(headId) => {
+          setDetailCard(null);
+          setPromptModal({ parentNodeIds: [headId] });
+        }}
+        onOpenInChat={(headId) => {
+          if (!isBusy && headId !== session.active_head) {
+            onPatchSession(session.id, { active_head: headId });
+          }
+          setDetailCard(null);
+          onOpenChat();
+        }}
+      />
 
-      {/* Checkpoint Full Summary Modal */}
-      <ModalDialog
-        open={Boolean(checkpointCard)}
+      <CanvasCheckpointModal
+        card={checkpointCard}
         onClose={() => setCheckpointCard(null)}
-        ariaLabel={t("Checkpoint")}
-        className="modal modal-compact"
-      >
-        <div class="modal-head">
-          <span class="modal-title">{checkpointCard?.title || t("Checkpoint")}</span>
-          <div class="row gap-1">
-            <button
-              type="button"
-              class="btn-ghost btn-xs"
-              onClick={() => {
-                setCheckpointCard(null);
-                onOpenChat();
-              }}
-            >
-              <Icon n="chat" s={12} />
-              <span>{t("Recall in chat")}</span>
-            </button>
-            <button type="button" class="btn-icon btn-xs" onClick={() => setCheckpointCard(null)}>
-              <Icon n="x" s={14} />
-            </button>
-          </div>
-        </div>
-        <div class="modal-body">
-          <pre class="code-box" style="white-space:pre-wrap;max-height:60vh;overflow:auto">
-            {typeof checkpointCard?.payload?.summary === "string"
-              ? checkpointCard.payload.summary
-              : checkpointCard?.text_preview || "—"}
-          </pre>
-        </div>
-      </ModalDialog>
+        onRecallInChat={() => {
+          setCheckpointCard(null);
+          onOpenChat();
+        }}
+      />
     </div>
   );
 }

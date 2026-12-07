@@ -2,7 +2,6 @@ import { Fragment, type VNode } from "preact";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   acquireMediaUrl,
-  copyText,
   errorMessage,
   formatAbsTime,
   formatDuration,
@@ -16,8 +15,8 @@ import { CallTelemetryDetail } from "./CallTelemetry.tsx";
 import { HighlightedCode } from "./highlight.tsx";
 import { formatShortTimeLoc, type Locale, statusText, useI18n } from "./i18n.ts";
 import { BrandMark, Icon } from "./Icons.tsx";
-import { Lightbox } from "./Inspector.tsx";
 import { Markdown } from "./markdown.tsx";
+import { CopyBtn, Lightbox } from "./ui.tsx";
 import type {
   ContentBlock,
   DraftItem,
@@ -29,42 +28,6 @@ import type {
   RetryNotice,
   SessionInfo,
 } from "./types.ts";
-
-export function CopyBtn({ text, label }: { text: string; label?: string }) {
-  const { t } = useI18n();
-  const [copied, setCopied] = useState(false);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (timerRef.current !== null) clearTimeout(timerRef.current);
-    };
-  }, []);
-
-  const onCopy = async () => {
-    if (await copyText(text)) {
-      if (timerRef.current !== null) clearTimeout(timerRef.current);
-      setCopied(true);
-      timerRef.current = setTimeout(() => {
-        setCopied(false);
-        timerRef.current = null;
-      }, 1400);
-    }
-  };
-
-  return (
-    <button
-      type="button"
-      class="copy-btn"
-      title={copied ? t("Copied") : t("Copy")}
-      aria-label={t("Copy")}
-      onClick={onCopy}
-    >
-      <Icon n={copied ? "check" : "copy"} s={12} />
-      {label && <span>{copied ? t("Copied") : label}</span>}
-    </button>
-  );
-}
 
 export function extractMessageText(blocks: string | ContentBlock[] | undefined): string {
   if (typeof blocks === "string") return blocks;
