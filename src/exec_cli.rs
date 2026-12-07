@@ -1,6 +1,5 @@
 use crate::{Cli, style::Style};
 use futures_util::{StreamExt, TryStreamExt};
-use serde::Deserialize;
 use serde_json::{Map, Value, json};
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -361,29 +360,28 @@ pub(crate) fn normalize_local_addr(mut addr: SocketAddr) -> SocketAddr {
     addr
 }
 
+fn read_stdin_trimmed_end() -> io::Result<String> {
+    let mut buf = String::new();
+    io::stdin().read_to_string(&mut buf)?;
+    Ok(buf.trim_end_matches(['\r', '\n']).to_owned())
+}
+
 impl Options {
     fn resolve_prompt(&self) -> io::Result<Option<String>> {
         if self.prompt_parts.len() == 1 && self.prompt_parts[0] == "-" {
-            let mut buf = String::new();
-            io::stdin().read_to_string(&mut buf)?;
-            let trimmed = buf.trim_end_matches(['\r', '\n']);
+            let trimmed = read_stdin_trimmed_end()?;
             if trimmed.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "empty prompt from stdin",
-                ));
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty prompt from stdin"));
             }
-            return Ok(Some(trimmed.to_owned()));
+            return Ok(Some(trimmed));
         }
         if !self.prompt_parts.is_empty() {
             return Ok(Some(self.prompt_parts.join(" ")));
         }
         if !io::stdin().is_terminal() {
-            let mut buf = String::new();
-            io::stdin().read_to_string(&mut buf)?;
-            let trimmed = buf.trim_end_matches(['\r', '\n']);
+            let trimmed = read_stdin_trimmed_end()?;
             if !trimmed.is_empty() {
-                return Ok(Some(trimmed.to_owned()));
+                return Ok(Some(trimmed));
             }
         }
         if self.session.is_some() {
@@ -411,33 +409,13 @@ impl Options {
             }
         };
         match run_cli_async(exec_async(self, endpoint, prompt)) {
-            Ok(code) => code,
-            Err(e) => {
+            Ok(Ok(code)) => code,
+            Ok(Err(e)) | Err(e) => {
                 eprintln!("{} {e}", Style::stderr().error("error:"));
                 ExitCode::FAILURE
             }
         }
     }
-}
-
-#[derive(Deserialize)]
-struct ModelSummary {
-    id: String,
-    model_key: String,
-}
-
-#[derive(Deserialize)]
-struct SessionSummary {
-    id: String,
-    status: String,
-    #[serde(default)]
-    last_error: String,
-    model_id: String,
-}
-
-#[derive(Deserialize)]
-struct ApiErrorBody {
-    error: String,
 }
 
 pub(crate) struct ApiClient {
@@ -454,9 +432,7 @@ impl ApiClient {
         if let Some(t) = timeout {
             builder = builder.timeout(t);
         }
-        let http = builder
-            .build()
-            .map_err(|e| format!("init HTTP client: {e}"))?;
+        let http = builder.build().map_err(|e| format!("init HTTP client: {e}"))?;
         Ok(Self {
             http,
             base_url: endpoint.base_url,
@@ -475,10 +451,10 @@ impl ApiClient {
     async fn read_api_error(res: reqwest::Response) -> String {
         let status = res.status();
         let body = res.text().await.unwrap_or_default();
-        if let Ok(parsed) = serde_json::from_str::<ApiErrorBody>(&body)
-            && !parsed.error.trim().is_empty()
+        if let Ok(parsed) = serde_json::from_str::<Value>(&body)
+            && let Some(err) = parsed["error"].as_str().filter(|s| !s.trim().is_empty())
         {
-            return format!("HTTP {status}: {}", parsed.error);
+            return format!("HTTP {status}: {err}");
         }
         let trimmed = body.trim();
         if trimmed.is_empty() {
@@ -488,33 +464,19 @@ impl ApiClient {
         }
     }
 
-    pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(
-        &self,
-        path: &str,
-    ) -> Result<T, String> {
-        let res = self
-            .request(reqwest::Method::GET, path)
-            .send()
-            .await
-            .map_err(|e| format!("GET {path} failed: {e}"))?;
-        if !res.status().is_success() {
-            return Err(Self::read_api_error(res).await);
-        }
-        let bytes = res
-            .bytes()
-            .await
-            .map_err(|e| format!("read GET {path}: {e}"))?;
-        serde_json::from_slice::<T>(&bytes).map_err(|e| format!("decode GET {path}: {e}"))
+    pub(crate) async fn get_value(&self, path: &str) -> Result<Value, String> {
+        let bytes = self.send_raw(reqwest::Method::GET, path, None).await?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("decode GET {path}: {e}"))
     }
 
-    pub(crate) async fn send_json<T: serde::de::DeserializeOwned>(
+    pub(crate) async fn send_value(
         &self,
         method: reqwest::Method,
         path: &str,
-        body: &Value,
-    ) -> Result<T, String> {
-        let bytes = self.send_raw(method.clone(), path, Some(body)).await?;
-        serde_json::from_slice::<T>(&bytes).map_err(|e| format!("decode {method} {path}: {e}"))
+        body: Option<&Value>,
+    ) -> Result<Value, String> {
+        let bytes = self.send_raw(method.clone(), path, body).await?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("decode {method} {path}: {e}"))
     }
 
     pub(crate) async fn send_opt_value(
@@ -527,7 +489,7 @@ impl ApiClient {
         if bytes.is_empty() {
             return Ok(None);
         }
-        serde_json::from_slice::<Value>(&bytes)
+        serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(|e| format!("decode {method} {path}: {e}"))
     }
@@ -540,22 +502,14 @@ impl ApiClient {
     ) -> Result<axum::body::Bytes, String> {
         let mut req = self.request(method.clone(), path);
         if let Some(b) = body {
-            let encoded =
-                serde_json::to_vec(b).map_err(|e| format!("encode {method} {path}: {e}"))?;
-            req = req
-                .header("Content-Type", "application/json")
-                .body(encoded);
+            let encoded = serde_json::to_vec(b).map_err(|e| format!("encode {method} {path}: {e}"))?;
+            req = req.header("Content-Type", "application/json").body(encoded);
         }
-        let res = req
-            .send()
-            .await
-            .map_err(|e| format!("{method} {path} failed: {e}"))?;
+        let res = req.send().await.map_err(|e| format!("{method} {path} failed: {e}"))?;
         if !res.status().is_success() {
             return Err(Self::read_api_error(res).await);
         }
-        res.bytes()
-            .await
-            .map_err(|e| format!("read {method} {path}: {e}"))
+        res.bytes().await.map_err(|e| format!("read {method} {path}: {e}"))
     }
 
     async fn soft_pause(&self, sid: &str) {
@@ -574,19 +528,27 @@ async fn resolve_model_id(client: &ApiClient, spec: Option<&str>) -> Result<Stri
     {
         return Ok(s.to_owned());
     }
-    let models: Vec<ModelSummary> = client.get_json("/models").await?;
+    let val = client.get_value("/models").await?;
+    let models: Vec<(&str, &str)> = val
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| Some((m["id"].as_str()?, m["model_key"].as_str()?)))
+                .collect()
+        })
+        .unwrap_or_default();
     match spec {
         None => match models.as_slice() {
             [] => Err(
                 "no available models configured on the daemon; add a provider/model first or pass --model"
                     .into(),
             ),
-            [only] => Ok(only.id.clone()),
+            [(id, _)] => Ok((*id).to_owned()),
             many => {
                 let list: Vec<String> = many
                     .iter()
                     .take(10)
-                    .map(|m| format!("{} ({})", m.model_key, m.id))
+                    .map(|(id, key)| format!("{key} ({id})"))
                     .collect();
                 Err(format!(
                     "multiple models available; pass --model <ID_OR_KEY>: {}",
@@ -595,31 +557,30 @@ async fn resolve_model_id(client: &ApiClient, spec: Option<&str>) -> Result<Stri
             }
         },
         Some(target) => {
-            let exact: Vec<&ModelSummary> = models
+            let exact: Vec<&str> = models
                 .iter()
-                .filter(|m| m.id == target || m.model_key == target)
+                .filter(|&&(id, key)| id == target || key == target)
+                .map(|&(id, _)| id)
                 .collect();
             match exact.as_slice() {
-                [only] => Ok(only.id.clone()),
+                [only] => Ok((*only).to_owned()),
                 [] => {
-                    let ci: Vec<&ModelSummary> = models
+                    let ci: Vec<&str> = models
                         .iter()
-                        .filter(|m| m.model_key.eq_ignore_ascii_case(target))
+                        .filter(|&&(_, key)| key.eq_ignore_ascii_case(target))
+                        .map(|&(id, _)| id)
                         .collect();
                     if ci.len() == 1 {
-                        return Ok(ci[0].id.clone());
+                        return Ok(ci[0].to_owned());
                     }
                     Err(format!(
                         "model {target:?} not found; run against /models or pass a valid model ID/key"
                     ))
                 }
-                many => {
-                    let ids: Vec<&str> = many.iter().map(|m| m.id.as_str()).collect();
-                    Err(format!(
-                        "model key {target:?} is ambiguous ({}); pass an explicit mdl_... ID",
-                        ids.join(", ")
-                    ))
-                }
+                many => Err(format!(
+                    "model key {target:?} is ambiguous ({}); pass an explicit mdl_... ID",
+                    many.join(", ")
+                )),
             }
         }
     }
@@ -772,151 +733,116 @@ impl HumanPrinter {
     }
 }
 
-async fn exec_async(options: Options, endpoint: Endpoint, prompt: Option<String>) -> ExitCode {
-    let client = match ApiClient::new(endpoint, None) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("{} {e}", Style::stderr().error("error:"));
-            return ExitCode::FAILURE;
+fn emit_result(json_out: bool, sid: &str, status: &str, err: Option<&str>, human: Option<&str>, dim: bool) {
+    if json_out {
+        let mut obj = Map::new();
+        obj.insert("type".into(), json!("result"));
+        obj.insert("session_id".into(), json!(sid));
+        obj.insert("status".into(), json!(status));
+        if let Some(e) = err {
+            obj.insert("error".into(), json!(e));
         }
-    };
+        emit_json_line(&Value::Object(obj));
+    } else if let Some(msg) = human {
+        let se = Style::stderr();
+        if dim {
+            eprintln!("{} {msg}", se.dim("[mygo]"));
+        } else {
+            eprintln!("{} {msg}", se.error("error:"));
+        }
+    }
+}
+
+async fn exec_async(
+    options: Options,
+    endpoint: Endpoint,
+    prompt: Option<String>,
+) -> Result<ExitCode, String> {
+    let client = ApiClient::new(endpoint, None)?;
 
     // 1. Create or attach/patch session
+    let mut fields = Map::new();
+    if let Some(ref effort) = options.reasoning {
+        fields.insert("reasoning_effort".into(), json!(effort));
+    }
+    if let Some(ref ttl) = options.cache_ttl {
+        fields.insert("cache_ttl".into(), json!(ttl));
+    }
     let (session, created) = match &options.session {
         None => {
-            let model_id = match resolve_model_id(&client, options.model.as_deref()).await {
-                Ok(id) => id,
-                Err(e) => {
-                    eprintln!("{} {e}", Style::stderr().error("error:"));
-                    return ExitCode::FAILURE;
-                }
-            };
-            let mut body = Map::new();
-            body.insert("model_id".into(), json!(model_id));
-            if let Some(ref effort) = options.reasoning {
-                body.insert("reasoning_effort".into(), json!(effort));
-            }
-            if let Some(ref ttl) = options.cache_ttl {
-                body.insert("cache_ttl".into(), json!(ttl));
-            }
+            let model_id = resolve_model_id(&client, options.model.as_deref()).await?;
+            fields.insert("model_id".into(), json!(model_id));
             let title = options
                 .title
                 .clone()
                 .or_else(|| prompt.as_deref().map(default_title))
                 .unwrap_or_default();
             if !title.is_empty() {
-                body.insert("title".into(), json!(title));
+                fields.insert("title".into(), json!(title));
             }
-            match client
-                .send_json::<SessionSummary>(
-                    reqwest::Method::POST,
-                    "/sessions",
-                    &Value::Object(body),
-                )
+            let s = client
+                .send_value(reqwest::Method::POST, "/sessions", Some(&Value::Object(fields)))
                 .await
-            {
-                Ok(s) => (s, true),
-                Err(e) => {
-                    eprintln!("{} create session: {e}", Style::stderr().error("error:"));
-                    return ExitCode::FAILURE;
-                }
-            }
+                .map_err(|e| format!("create session: {e}"))?;
+            (s, true)
         }
         Some(sid) => {
-            let mut patch = Map::new();
             if let Some(ref spec) = options.model {
-                match resolve_model_id(&client, Some(spec)).await {
-                    Ok(id) => {
-                        patch.insert("model_id".into(), json!(id));
-                    }
-                    Err(e) => {
-                        eprintln!("{} {e}", Style::stderr().error("error:"));
-                        return ExitCode::FAILURE;
-                    }
-                }
-            }
-            if let Some(ref effort) = options.reasoning {
-                patch.insert("reasoning_effort".into(), json!(effort));
-            }
-            if let Some(ref ttl) = options.cache_ttl {
-                patch.insert("cache_ttl".into(), json!(ttl));
+                fields.insert("model_id".into(), json!(resolve_model_id(&client, Some(spec)).await?));
             }
             if let Some(ref title) = options.title {
-                patch.insert("title".into(), json!(title));
+                fields.insert("title".into(), json!(title));
             }
             let path = format!("/sessions/{sid}");
-            let res = if patch.is_empty() {
-                client.get_json::<SessionSummary>(&path).await
+            let s = if fields.is_empty() {
+                client.get_value(&path).await
             } else {
                 client
-                    .send_json::<SessionSummary>(
-                        reqwest::Method::PATCH,
-                        &path,
-                        &Value::Object(patch),
-                    )
+                    .send_value(reqwest::Method::PATCH, &path, Some(&Value::Object(fields)))
                     .await
-            };
-            match res {
-                Ok(s) => (s, false),
-                Err(e) => {
-                    eprintln!("{} session {sid}: {e}", Style::stderr().error("error:"));
-                    return ExitCode::FAILURE;
-                }
             }
+            .map_err(|e| format!("session {sid}: {e}"))?;
+            (s, false)
         }
     };
 
-    let sid = session.id.clone();
+    let sid = session["id"]
+        .as_str()
+        .ok_or_else(|| "missing session id in response".to_owned())?
+        .to_owned();
+    let model_id = session["model_id"].as_str().unwrap_or("");
     if options.json {
         emit_json_line(&json!({
             "type": "session",
             "session_id": sid,
-            "model_id": session.model_id,
+            "model_id": model_id,
             "created": created,
         }));
     } else {
-        eprintln!(
-            "{} session {sid} ({})",
-            Style::stderr().dim("[mygo]"),
-            session.model_id
-        );
+        eprintln!("{} session {sid} ({model_id})", Style::stderr().dim("[mygo]"));
     }
 
     // 2. Enqueue prompt message (if provided)
     if let Some(text) = prompt {
         let msg_path = format!("/sessions/{sid}/messages");
         let payload = json!({"content": [{"type": "text", "text": text}]});
-        if let Err(e) = client
-            .send_json::<Value>(reqwest::Method::POST, &msg_path, &payload)
+        client
+            .send_value(reqwest::Method::POST, &msg_path, Some(&payload))
             .await
-        {
-            eprintln!("{} enqueue message: {e}", Style::stderr().error("error:"));
-            return ExitCode::FAILURE;
-        }
+            .map_err(|e| format!("enqueue message: {e}"))?;
     }
 
     // 3. Subscribe to SSE BEFORE triggering PUT /run so fast completions are never missed
     let events_path = format!("/sessions/{sid}/events");
-    let sse_res = match client
+    let sse_res = client
         .request(reqwest::Method::GET, &events_path)
         .header("Accept", "text/event-stream")
         .send()
         .await
-    {
-        Ok(res) if res.status().is_success() => res,
-        Ok(res) => {
-            let err = ApiClient::read_api_error(res).await;
-            eprintln!(
-                "{} subscribe events: {err}",
-                Style::stderr().error("error:")
-            );
-            return ExitCode::FAILURE;
-        }
-        Err(e) => {
-            eprintln!("{} subscribe events: {e}", Style::stderr().error("error:"));
-            return ExitCode::FAILURE;
-        }
-    };
+        .map_err(|e| format!("subscribe events: {e}"))?;
+    if !sse_res.status().is_success() {
+        return Err(format!("subscribe events: {}", ApiClient::read_api_error(sse_res).await));
+    }
 
     // 4. Start (or resume) the session run
     let run_path = format!("/sessions/{sid}/run");
@@ -924,43 +850,22 @@ async fn exec_async(options: Options, endpoint: Endpoint, prompt: Option<String>
         Some(node) => json!({"node": node}),
         None => json!({}),
     };
-    let started: SessionSummary = match client
-        .send_json(reqwest::Method::PUT, &run_path, &run_body)
+    let started = client
+        .send_value(reqwest::Method::PUT, &run_path, Some(&run_body))
         .await
-    {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("{} start run: {e}", Style::stderr().error("error:"));
-            return ExitCode::FAILURE;
-        }
-    };
+        .map_err(|e| format!("start run: {e}"))?;
 
-    if started.status == "idle" {
-        if options.json {
-            emit_json_line(&json!({
-                "type": "result",
-                "session_id": sid,
-                "status": "idle",
-            }));
+    match started["status"].as_str() {
+        Some("idle") => {
+            emit_result(options.json, &sid, "idle", None, None, false);
+            return Ok(ExitCode::SUCCESS);
         }
-        return ExitCode::SUCCESS;
-    }
-    if started.status == "paused" {
-        if options.json {
-            emit_json_line(&json!({
-                "type": "result",
-                "session_id": sid,
-                "status": "paused",
-                "error": started.last_error,
-            }));
-        } else {
-            eprintln!(
-                "{} session paused: {}",
-                Style::stderr().error("error:"),
-                started.last_error
-            );
+        Some("paused") => {
+            let err = started["last_error"].as_str().unwrap_or("");
+            emit_result(options.json, &sid, "paused", Some(err), Some(&format!("session paused: {err}")), false);
+            return Ok(ExitCode::FAILURE);
         }
-        return ExitCode::FAILURE;
+        _ => {}
     }
 
     // 5. Stream SSE events until session settles, times out, or receives SIGINT/SIGTERM
@@ -982,9 +887,7 @@ async fn exec_async(options: Options, endpoint: Endpoint, prompt: Option<String>
     let outcome = loop {
         let next_line = tokio::select! {
             biased;
-            _ = tokio::signal::ctrl_c() => {
-                break RunOutcome::Interrupted(EXIT_SIGINT);
-            }
+            _ = tokio::signal::ctrl_c() => break RunOutcome::Interrupted(EXIT_SIGINT),
             _ = async {
                 #[cfg(unix)]
                 if let Some(sig) = sigterm.as_mut() {
@@ -1003,9 +906,7 @@ async fn exec_async(options: Options, endpoint: Endpoint, prompt: Option<String>
                     Some(at) => tokio::time::sleep_until(at).await,
                     None => std::future::pending().await,
                 }
-            } => {
-                break RunOutcome::Timeout;
-            }
+            } => break RunOutcome::Timeout,
             line = lines.next() => line,
         };
 
@@ -1015,15 +916,12 @@ async fn exec_async(options: Options, endpoint: Endpoint, prompt: Option<String>
             None => {
                 // Stream closed cleanly; verify final session status once.
                 let path = format!("/sessions/{sid}");
-                match client.get_json::<SessionSummary>(&path).await {
-                    Ok(s) if s.status == "idle" => break RunOutcome::Idle,
-                    Ok(s) if s.status == "paused" => break RunOutcome::Paused(s.last_error),
-                    Ok(s) => {
-                        break RunOutcome::StreamError(format!(
-                            "event stream closed while session was {}",
-                            s.status
-                        ));
-                    }
+                match client.get_value(&path).await {
+                    Ok(s) => match s["status"].as_str().unwrap_or("") {
+                        "idle" => break RunOutcome::Idle,
+                        "paused" => break RunOutcome::Paused(s["last_error"].as_str().unwrap_or("").to_owned()),
+                        st => break RunOutcome::StreamError(format!("event stream closed while session was {st}")),
+                    },
                     Err(e) => break RunOutcome::StreamError(e),
                 }
             }
@@ -1038,19 +936,11 @@ async fn exec_async(options: Options, endpoint: Endpoint, prompt: Option<String>
                 cur_event.clear();
                 continue;
             }
-            let event_name = if cur_event.is_empty() {
-                "message"
-            } else {
-                cur_event.as_str()
-            };
+            let event_name = if cur_event.is_empty() { "message" } else { cur_event.as_str() };
             if !options.json
                 && !matches!(
                     event_name,
-                    "session.status"
-                        | "item.delta"
-                        | "item.started"
-                        | "item.saved"
-                        | "attempt.retry"
+                    "session.status" | "item.delta" | "item.started" | "item.saved" | "attempt.retry"
                 )
             {
                 cur_event.clear();
@@ -1060,20 +950,7 @@ async fn exec_async(options: Options, endpoint: Endpoint, prompt: Option<String>
             let parsed = serde_json::from_str::<Value>(&cur_data)
                 .unwrap_or_else(|_| Value::String(cur_data.clone()));
             if options.json {
-                #[derive(serde::Serialize)]
-                struct Line<'a> {
-                    data: &'a Value,
-                    event: &'a str,
-                    r#type: &'static str,
-                }
-                json_line(
-                    &mut printer.out,
-                    &Line {
-                        data: &parsed,
-                        event: event_name,
-                        r#type: "event",
-                    },
-                );
+                json_line(&mut printer.out, &json!({ "type": "event", "event": event_name, "data": parsed }));
             } else {
                 printer.handle_event(event_name, &parsed);
             }
@@ -1082,8 +959,7 @@ async fn exec_async(options: Options, endpoint: Endpoint, prompt: Option<String>
                 match parsed["status"].as_str() {
                     Some("idle") => break RunOutcome::Idle,
                     Some("paused") => {
-                        let reason = parsed["reason"].as_str().unwrap_or("").to_owned();
-                        break RunOutcome::Paused(reason);
+                        break RunOutcome::Paused(parsed["reason"].as_str().unwrap_or("").to_owned());
                     }
                     _ => {}
                 }
@@ -1110,80 +986,35 @@ async fn exec_async(options: Options, endpoint: Endpoint, prompt: Option<String>
         printer.ensure_stdout_newline();
     }
 
-    match outcome {
+    Ok(match outcome {
         RunOutcome::Idle => {
-            if options.json {
-                emit_json_line(&json!({
-                    "type": "result",
-                    "session_id": sid,
-                    "status": "idle",
-                }));
-            }
+            emit_result(options.json, &sid, "idle", None, None, false);
             ExitCode::SUCCESS
         }
         RunOutcome::Paused(reason) => {
-            if options.json {
-                emit_json_line(&json!({
-                    "type": "result",
-                    "session_id": sid,
-                    "status": "paused",
-                    "error": reason,
-                }));
-            } else if !reason.is_empty() {
-                eprintln!(
-                    "{} session paused: {reason}",
-                    Style::stderr().error("error:")
-                );
+            let human = if reason.is_empty() {
+                "session paused".to_owned()
             } else {
-                eprintln!("{} session paused", Style::stderr().error("error:"));
-            }
+                format!("session paused: {reason}")
+            };
+            emit_result(options.json, &sid, "paused", Some(&reason), Some(&human), false);
             ExitCode::FAILURE
         }
         RunOutcome::Timeout => {
             client.soft_pause(&sid).await;
-            if options.json {
-                emit_json_line(&json!({
-                    "type": "result",
-                    "session_id": sid,
-                    "status": "timeout",
-                    "error": "timed out; soft pause requested",
-                }));
-            } else {
-                eprintln!(
-                    "{} timed out; soft pause requested for {sid}",
-                    Style::stderr().error("error:")
-                );
-            }
+            let human = format!("timed out; soft pause requested for {sid}");
+            emit_result(options.json, &sid, "timeout", Some("timed out; soft pause requested"), Some(&human), false);
             ExitCode::from(EXIT_TIMEOUT)
         }
         RunOutcome::Interrupted(code) => {
             client.soft_pause(&sid).await;
-            if options.json {
-                emit_json_line(&json!({
-                    "type": "result",
-                    "session_id": sid,
-                    "status": "interrupted",
-                }));
-            } else {
-                eprintln!(
-                    "{} interrupted; soft pause requested for {sid}",
-                    Style::stderr().dim("[mygo]")
-                );
-            }
+            let human = format!("interrupted; soft pause requested for {sid}");
+            emit_result(options.json, &sid, "interrupted", None, Some(&human), true);
             ExitCode::from(code)
         }
         RunOutcome::StreamError(msg) => {
-            if options.json {
-                emit_json_line(&json!({
-                    "type": "result",
-                    "session_id": sid,
-                    "status": "error",
-                    "error": msg,
-                }));
-            } else {
-                eprintln!("{} {msg}", Style::stderr().error("error:"));
-            }
+            emit_result(options.json, &sid, "error", Some(&msg), Some(&msg), false);
             ExitCode::FAILURE
         }
-    }
+    })
 }

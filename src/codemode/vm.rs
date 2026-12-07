@@ -445,8 +445,12 @@ async fn drive_in_context(
     cpu_tripped: &AtomicBool,
     unhandled: &UnhandledRejections,
 ) -> Result<(), String> {
-    let cpu_error = || {
-        "script exceeded 30s synchronous execution limit (event loop blocked)".to_owned()
+    let map_js_err = |ctx: &Ctx<'_>, e: Error| {
+        if cpu_tripped.load(Ordering::Relaxed) {
+            "script exceeded 30s synchronous execution limit (event loop blocked)".to_owned()
+        } else {
+            describe(ctx, e)
+        }
     };
     // Only weak references to these JS handles enter native functions owned by the VM.
     let resolvers = Rc::new(Resolvers::default());
@@ -463,11 +467,7 @@ async fn drive_in_context(
                 };
                 start().map_err(|e| {
                     scope.accepting.set(false);
-                    if cpu_tripped.load(Ordering::Relaxed) {
-                        cpu_error()
-                    } else {
-                        describe(&ctx, e)
-                    }
+                    map_js_err(&ctx, e)
                 })
             })
             .await?
@@ -487,13 +487,7 @@ async fn drive_in_context(
             }
             Ok(true)
         };
-        check().map_err(|e| {
-            if cpu_tripped.load(Ordering::Relaxed) {
-                cpu_error()
-            } else {
-                describe(ctx, e)
-            }
-        })
+        check().map_err(|e| map_js_err(ctx, e))
     };
 
     let mut ready = None;
@@ -534,15 +528,7 @@ async fn drive_in_context(
             {
                 let _guard = SyncTurnGuard::enter(turn_started_ms, origin);
                 context
-                    .with(|ctx| {
-                        settle(&ctx, &resolvers, done).map_err(|e| {
-                            if cpu_tripped.load(Ordering::Relaxed) {
-                                cpu_error()
-                            } else {
-                                describe(&ctx, e)
-                            }
-                        })
-                    })
+                    .with(|ctx| settle(&ctx, &resolvers, done).map_err(|e| map_js_err(&ctx, e)))
                     .await?;
             }
             let step = {
@@ -556,13 +542,7 @@ async fn drive_in_context(
                     break;
                 }
                 Err(exception) => {
-                    if cpu_tripped.load(Ordering::Relaxed) {
-                        return Err(cpu_error());
-                    }
-                    return Err(exception
-                        .0
-                        .with(|ctx| describe(&ctx, Error::Exception))
-                        .await);
+                    return Err(exception.0.with(|ctx| map_js_err(&ctx, Error::Exception)).await);
                 }
             }
         }
@@ -1373,55 +1353,35 @@ fn try_parse_block<'js>(
     strict: bool,
     skip_empty_text: bool,
 ) -> JsResult<BlockMatch> {
-    if raw_binary(value) {
-        return if strict {
-            Err(Exception::throw_type(ctx, BINARY_HINT))
+    let reject = |msg: &str| -> JsResult<BlockMatch> {
+        if strict {
+            Err(Exception::throw_type(ctx, msg))
         } else {
             Ok(BlockMatch::NotBlock)
-        };
+        }
+    };
+    if raw_binary(value) {
+        return reject(BINARY_HINT);
     }
     let Some(part) = value.as_object() else {
-        return if strict {
-            Err(Exception::throw_type(ctx, "expected a content block"))
-        } else {
-            Ok(BlockMatch::NotBlock)
-        };
+        return reject("expected a content block");
     };
     if value.is_array() || value.is_function() {
-        return if strict {
-            Err(Exception::throw_type(ctx, "expected a content block"))
-        } else {
-            Ok(BlockMatch::NotBlock)
-        };
+        return reject("expected a content block");
     }
     let kind_val: Value = part.get("type")?;
     let Some(kind_js) = kind_val.as_string() else {
-        return if strict {
-            Err(Exception::throw_type(
-                ctx,
-                "expected a text, image, audio or video block",
-            ))
-        } else {
-            Ok(BlockMatch::NotBlock)
-        };
+        return reject("expected a text, image, audio or video block");
     };
     let kind = kind_js.to_string()?;
     let result = match kind.as_str() {
         "text" => {
             if !has_exact_keys(part, &["type", "text"])? {
-                return if strict {
-                    Err(Exception::throw_type(ctx, "expected block fields type, text"))
-                } else {
-                    Ok(BlockMatch::NotBlock)
-                };
+                return reject("expected block fields type, text");
             }
             let text_val: Value = part.get("text")?;
             let Some(text_js) = text_val.as_string() else {
-                return if strict {
-                    Err(Exception::throw_type(ctx, "expected string text field"))
-                } else {
-                    Ok(BlockMatch::NotBlock)
-                };
+                return reject("expected string text field");
             };
             let text = text_js.to_string()?;
             if skip_empty_text && text.trim().is_empty() {
@@ -1433,24 +1393,10 @@ fn try_parse_block<'js>(
             let raw: Value = part.get("attachment_id")?;
             if !raw.is_undefined() && !raw.is_null() {
                 if !has_exact_keys(part, &["type", "attachment_id"])? {
-                    return if strict {
-                        Err(Exception::throw_type(
-                            ctx,
-                            "expected block fields type, attachment_id",
-                        ))
-                    } else {
-                        Ok(BlockMatch::NotBlock)
-                    };
+                    return reject("expected block fields type, attachment_id");
                 }
                 let Some(att_js) = raw.as_string() else {
-                    return if strict {
-                        Err(Exception::throw_type(
-                            ctx,
-                            "expected a valid attachment_id or media data",
-                        ))
-                    } else {
-                        Ok(BlockMatch::NotBlock)
-                    };
+                    return reject("expected a valid attachment_id or media data");
                 };
                 let id = att_js
                     .to_string()?
@@ -1461,14 +1407,7 @@ fn try_parse_block<'js>(
                 blocks.push_attachment(kind, id)
             } else {
                 if !has_exact_keys(part, &["type", "mime_type", "data"])? {
-                    return if strict {
-                        Err(Exception::throw_type(
-                            ctx,
-                            "expected block fields type, mime_type, data",
-                        ))
-                    } else {
-                        Ok(BlockMatch::NotBlock)
-                    };
+                    return reject("expected block fields type, mime_type, data");
                 }
                 let mime_val: Value = part.get("mime_type")?;
                 let data_val: Value = part.get("data")?;
@@ -1496,16 +1435,7 @@ fn try_parse_block<'js>(
                 "MCP resource blob cannot be sent as model content; use block.data in the script or save it with node.fs.write",
             ));
         }
-        _ => {
-            return if strict {
-                Err(Exception::throw_type(
-                    ctx,
-                    "expected a text, image, audio or video block",
-                ))
-            } else {
-                Ok(BlockMatch::NotBlock)
-            };
-        }
+        _ => return reject("expected a text, image, audio or video block"),
     };
     result.map_err(|e| Exception::throw_type(ctx, &e))?;
     Ok(BlockMatch::Matched)
@@ -1522,7 +1452,7 @@ fn has_exact_keys(part: &Object<'_>, expected: &[&str]) -> JsResult<bool> {
     Ok(count == expected.len())
 }
 
-fn describe(ctx: &Ctx<'_>, error: Error) -> String {
+pub(crate) fn describe(ctx: &Ctx<'_>, error: Error) -> String {
     if !matches!(error, Error::Exception) {
         return error.to_string();
     }

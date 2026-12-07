@@ -5,7 +5,6 @@ use std::{
     time::Duration,
 };
 
-use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -32,6 +31,14 @@ struct AclOverrides {
     relay: Option<bool>,
 }
 
+fn selector_for_primitives(p: &CapPrimitives) -> NodeSelector {
+    if p.fs || p.http || p.proc || p.mcp || p.mygo_api || p.ext {
+        NodeSelector::any()
+    } else {
+        NodeSelector::none()
+    }
+}
+
 impl AclOverrides {
     fn has_non_tool_overrides(&self) -> bool {
         self.data.is_some()
@@ -42,23 +49,13 @@ impl AclOverrides {
 
     fn build(&self, base_preset: AclPreset, base_acl: Option<NodeAcl>) -> (AclPreset, NodeAcl) {
         let mut preset = self.role.unwrap_or(base_preset);
-        let mut acl = if let Some(role) = self.role {
-            if role == AclPreset::Custom {
-                base_acl.unwrap_or_else(|| base_preset.default_acl())
-            } else {
-                role.default_acl()
-            }
-        } else {
-            base_acl.unwrap_or_else(|| base_preset.default_acl())
+        let mut acl = match self.role {
+            Some(role) if role != AclPreset::Custom => role.default_acl(),
+            _ => base_acl.unwrap_or_else(|| base_preset.default_acl()),
         };
         if let Some(ref tools) = self.tools {
-            let any = tools.fs || tools.http || tools.proc || tools.mcp || tools.mygo_api || tools.ext;
             acl.cap.provide_primitives = tools.clone();
-            acl.cap.provide_callers = if any {
-                NodeSelector::any()
-            } else {
-                NodeSelector::none()
-            };
+            acl.cap.provide_callers = selector_for_primitives(tools);
         }
         if let Some(ref data) = self.data {
             acl.data = data.clone();
@@ -67,13 +64,8 @@ impl AclOverrides {
             acl.exec = exec.clone();
         }
         if let Some(ref invoke) = self.invoke {
-            let any = invoke.fs || invoke.http || invoke.proc || invoke.mcp || invoke.mygo_api || invoke.ext;
             acl.cap.invoke_primitives = invoke.clone();
-            acl.cap.invoke_targets = if any {
-                NodeSelector::any()
-            } else {
-                NodeSelector::none()
-            };
+            acl.cap.invoke_targets = selector_for_primitives(invoke);
         }
         if let Some(relay) = self.relay {
             acl.allow_relay = relay;
@@ -514,19 +506,51 @@ fn parse_optional_expires(
     Ok(())
 }
 
+enum PosMode<'a> {
+    None,
+    Arg(&'a mut Option<String>, bool),
+}
+
+fn scan_args(
+    iter: &mut std::vec::IntoIter<String>,
+    connect: &mut ConnectArgs,
+    json_out: &mut bool,
+    mut acl: Option<&mut AclOverrides>,
+    mut pos: PosMode<'_>,
+    mut on_flag: impl FnMut(&str, Option<String>, &mut std::vec::IntoIter<String>) -> Result<bool, String>,
+    cmd: &str,
+) -> Result<(), String> {
+    while let Some(arg) = iter.next() {
+        if let PosMode::Arg(ref mut slot, allow_dash) = pos
+            && (!arg.starts_with('-') || (allow_dash && arg == "-"))
+        {
+            set_single_pos(slot, arg, cmd)?;
+            continue;
+        }
+        let (flag, inline) = split_flag_eq(&arg);
+        if try_parse_common_flag(flag, inline.clone(), iter, connect, json_out)? {
+            continue;
+        }
+        if let Some(ref mut a) = acl
+            && try_parse_acl_flag(flag, inline.clone(), iter, a)?
+        {
+            continue;
+        }
+        if !on_flag(flag, inline, iter)? {
+            let kind = if matches!(pos, PosMode::None) { "argument" } else { "option" };
+            return Err(format!("unexpected {kind} {arg:?} for '{cmd}'"));
+        }
+    }
+    Ok(())
+}
+
 fn parse_no_args(
     iter: &mut std::vec::IntoIter<String>,
     connect: &mut ConnectArgs,
     json_out: &mut bool,
     cmd: &str,
 ) -> Result<(), String> {
-    while let Some(arg) = iter.next() {
-        let (flag, inline) = split_flag_eq(&arg);
-        if !try_parse_common_flag(flag, inline, iter, connect, json_out)? {
-            return Err(format!("unexpected argument {arg:?} for '{cmd}'"));
-        }
-    }
-    Ok(())
+    scan_args(iter, connect, json_out, None, PosMode::None, |_, _, _| Ok(false), cmd)
 }
 
 fn try_parse_acl_flag(
@@ -624,18 +648,19 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
         }
         "self" => {
             let (mut name, mut description, mut domain) = (None, None, None);
-            while let Some(arg) = iter.next() {
-                let (flag, inline) = split_flag_eq(&arg);
-                if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)? {
-                    continue;
-                }
-                match flag {
-                    "--name" => name = Some(take_val(&mut iter, flag, inline)?),
-                    "--desc" | "--description" => description = Some(take_val(&mut iter, flag, inline)?),
-                    "--domain" => domain = Some(take_val(&mut iter, flag, inline)?),
-                    _ => return Err(format!("unexpected argument {arg:?} for 'cluster self'")),
-                }
-            }
+            scan_args(
+                &mut iter, &mut connect, &mut json_out, None, PosMode::None,
+                |flag, inline, it| {
+                    match flag {
+                        "--name" => name = Some(take_val(it, flag, inline)?),
+                        "--desc" | "--description" => description = Some(take_val(it, flag, inline)?),
+                        "--domain" => domain = Some(take_val(it, flag, inline)?),
+                        _ => return Ok(false),
+                    }
+                    Ok(true)
+                },
+                "cluster self",
+            )?;
             if name.is_none() && description.is_none() && domain.is_none() {
                 return Err("cluster self requires at least one of --name, --desc, or --domain".into());
             }
@@ -646,111 +671,99 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
             Command::Identity
         }
         "init" => {
-            let mut label = None;
-            let mut passphrase_stdin = false;
-            while let Some(arg) = iter.next() {
-                let (flag, inline) = split_flag_eq(&arg);
-                if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)? {
-                    continue;
-                }
-                match flag {
-                    "--label" => label = Some(take_val(&mut iter, flag, inline)?),
-                    "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
-                    _ => return Err(format!("unexpected argument {arg:?} for 'cluster init'")),
-                }
-            }
+            let (mut label, mut passphrase_stdin) = (None, false);
+            scan_args(
+                &mut iter, &mut connect, &mut json_out, None, PosMode::None,
+                |flag, inline, it| {
+                    match flag {
+                        "--label" => label = Some(take_val(it, flag, inline)?),
+                        "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
+                        _ => return Ok(false),
+                    }
+                    Ok(true)
+                },
+                "cluster init",
+            )?;
             Command::Init { label, passphrase_stdin }
         }
         "join" => {
-            let mut token = None;
-            let mut force = false;
-            while let Some(arg) = iter.next() {
-                if arg == "-" || !arg.starts_with('-') {
-                    set_single_pos(&mut token, arg, "cluster join")?;
-                    continue;
-                }
-                let (flag, inline) = split_flag_eq(&arg);
-                if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)? {
-                    continue;
-                }
-                match flag {
-                    "--force" if inline.is_none() => force = true,
-                    _ => return Err(format!("unexpected option {arg:?} for 'cluster join'")),
-                }
-            }
+            let (mut token, mut force) = (None, false);
+            scan_args(
+                &mut iter, &mut connect, &mut json_out, None, PosMode::Arg(&mut token, true),
+                |flag, inline, _| {
+                    if flag == "--force" && inline.is_none() {
+                        force = true;
+                        return Ok(true);
+                    }
+                    Ok(false)
+                },
+                "cluster join",
+            )?;
             Command::Join { token, force }
         }
         "leave" => {
             let mut yes = false;
-            while let Some(arg) = iter.next() {
-                let (flag, inline) = split_flag_eq(&arg);
-                if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)? {
-                    continue;
-                }
-                match flag {
-                    "-y" | "--yes" if inline.is_none() => yes = true,
-                    _ => return Err(format!("unexpected argument {arg:?} for 'cluster leave'")),
-                }
-            }
+            scan_args(
+                &mut iter, &mut connect, &mut json_out, None, PosMode::None,
+                |flag, inline, _| {
+                    if matches!(flag, "-y" | "--yes") && inline.is_none() {
+                        yes = true;
+                        return Ok(true);
+                    }
+                    Ok(false)
+                },
+                "cluster leave",
+            )?;
             Command::Leave { yes }
         }
         "sync" => {
             let mut session_id = None;
-            while let Some(arg) = iter.next() {
-                let (flag, inline) = split_flag_eq(&arg);
-                if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)? {
-                    continue;
-                }
-                match flag {
-                    "-s" | "--session" => session_id = Some(take_val(&mut iter, flag, inline)?),
-                    _ => return Err(format!("unexpected argument {arg:?} for 'cluster sync'")),
-                }
-            }
+            scan_args(
+                &mut iter, &mut connect, &mut json_out, None, PosMode::None,
+                |flag, inline, it| {
+                    if matches!(flag, "-s" | "--session") {
+                        session_id = Some(take_val(it, flag, inline)?);
+                        return Ok(true);
+                    }
+                    Ok(false)
+                },
+                "cluster sync",
+            )?;
             Command::Sync { session_id }
         }
         "ticket" => {
             let mut acl = AclOverrides::default();
             let (mut node_expires_secs, mut ticket_ttl_secs, mut passphrase_stdin) = (None, None, false);
-            while let Some(arg) = iter.next() {
-                let (flag, inline) = split_flag_eq(&arg);
-                if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)?
-                    || try_parse_acl_flag(flag, inline.clone(), &mut iter, &mut acl)?
-                {
-                    continue;
-                }
-                match flag {
-                    "--expires" => parse_optional_expires(&mut iter, flag, inline, &mut node_expires_secs)?,
-                    "--ttl" => {
-                        let v = take_val(&mut iter, flag, inline)?;
-                        ticket_ttl_secs = Some(parse_duration_secs(&v, "--ttl")?);
+            scan_args(
+                &mut iter, &mut connect, &mut json_out, Some(&mut acl), PosMode::None,
+                |flag, inline, it| {
+                    match flag {
+                        "--expires" => parse_optional_expires(it, flag, inline, &mut node_expires_secs)?,
+                        "--ttl" => ticket_ttl_secs = Some(parse_duration_secs(&take_val(it, flag, inline)?, "--ttl")?),
+                        "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
+                        _ => return Ok(false),
                     }
-                    "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
-                    _ => return Err(format!("unexpected argument {arg:?} for 'cluster ticket'")),
-                }
-            }
+                    Ok(true)
+                },
+                "cluster ticket",
+            )?;
             Command::Ticket { acl, node_expires_secs, ticket_ttl_secs, passphrase_stdin }
         }
         "grant" => {
-            let mut target_identity = None;
             let mut acl = AclOverrides::default();
-            let (mut node_expires_secs, mut passphrase_stdin) = (None, false);
-            while let Some(arg) = iter.next() {
-                if arg == "-" || !arg.starts_with('-') {
-                    set_single_pos(&mut target_identity, arg, "cluster grant")?;
-                    continue;
-                }
-                let (flag, inline) = split_flag_eq(&arg);
-                if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)?
-                    || try_parse_acl_flag(flag, inline.clone(), &mut iter, &mut acl)?
-                {
-                    continue;
-                }
-                match flag {
-                    "--expires" => parse_optional_expires(&mut iter, flag, inline, &mut node_expires_secs)?,
-                    "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
-                    _ => return Err(format!("unexpected option {arg:?} for 'cluster grant'")),
-                }
-            }
+            let (mut target_identity, mut node_expires_secs, mut passphrase_stdin) = (None, None, false);
+            scan_args(
+                &mut iter, &mut connect, &mut json_out, Some(&mut acl), PosMode::Arg(&mut target_identity, true),
+                |flag, inline, it| {
+                    match flag {
+                        "--expires" => parse_optional_expires(it, flag, inline, &mut node_expires_secs)?,
+                        "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
+                        _ => return Ok(false),
+                    }
+                    Ok(true)
+                },
+                "cluster grant",
+            )?;
             if passphrase_stdin && target_identity.as_deref().is_none_or(|t| t == "-") {
                 return Err(
                     "cannot read both target identity and passphrase from stdin; pass the identity as an argument"
@@ -760,30 +773,20 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
             Command::Grant { target_identity, acl, node_expires_secs, passphrase_stdin }
         }
         "acl" => {
-            let mut target = None;
-            let mut acl = AclOverrides::default();
-            let mut expires = ExpirySpec::Keep;
-            let mut passphrase_stdin = false;
-            while let Some(arg) = iter.next() {
-                if !arg.starts_with('-') {
-                    set_single_pos(&mut target, arg, "cluster acl")?;
-                    continue;
-                }
-                let (flag, inline) = split_flag_eq(&arg);
-                if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)?
-                    || try_parse_acl_flag(flag, inline.clone(), &mut iter, &mut acl)?
-                {
-                    continue;
-                }
-                match flag {
-                    "--expires" => {
-                        let v = take_val(&mut iter, flag, inline)?;
-                        expires = parse_expiry_spec(&v, "--expires")?;
+            let (mut target, mut acl, mut expires, mut passphrase_stdin) =
+                (None, AclOverrides::default(), ExpirySpec::Keep, false);
+            scan_args(
+                &mut iter, &mut connect, &mut json_out, Some(&mut acl), PosMode::Arg(&mut target, false),
+                |flag, inline, it| {
+                    match flag {
+                        "--expires" => expires = parse_expiry_spec(&take_val(it, flag, inline)?, "--expires")?,
+                        "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
+                        _ => return Ok(false),
                     }
-                    "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
-                    _ => return Err(format!("unexpected option {arg:?} for 'cluster acl'")),
-                }
-            }
+                    Ok(true)
+                },
+                "cluster acl",
+            )?;
             let target = target.ok_or_else(|| "cluster acl requires a target <NODE>".to_owned())?;
             if acl.role.is_none()
                 && acl.tools.is_none()
@@ -798,25 +801,20 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
             Command::Acl { target, acl, expires, passphrase_stdin }
         }
         "revoke" => {
-            let mut target = None;
-            let mut reason = String::new();
-            let (mut yes, mut passphrase_stdin) = (false, false);
-            while let Some(arg) = iter.next() {
-                if !arg.starts_with('-') {
-                    set_single_pos(&mut target, arg, "cluster revoke")?;
-                    continue;
-                }
-                let (flag, inline) = split_flag_eq(&arg);
-                if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)? {
-                    continue;
-                }
-                match flag {
-                    "--reason" => reason = take_val(&mut iter, flag, inline)?,
-                    "-y" | "--yes" if inline.is_none() => yes = true,
-                    "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
-                    _ => return Err(format!("unexpected option {arg:?} for 'cluster revoke'")),
-                }
-            }
+            let (mut target, mut reason, mut yes, mut passphrase_stdin) = (None, String::new(), false, false);
+            scan_args(
+                &mut iter, &mut connect, &mut json_out, None, PosMode::Arg(&mut target, false),
+                |flag, inline, it| {
+                    match flag {
+                        "--reason" => reason = take_val(it, flag, inline)?,
+                        "-y" | "--yes" if inline.is_none() => yes = true,
+                        "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
+                        _ => return Ok(false),
+                    }
+                    Ok(true)
+                },
+                "cluster revoke",
+            )?;
             let target = target.ok_or_else(|| "cluster revoke requires a target <NODE>".to_owned())?;
             Command::Revoke { target, reason, yes, passphrase_stdin }
         }
@@ -831,18 +829,19 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                 }
                 "prepare" => {
                     let (mut label, mut cluster_id, mut passphrase_stdin) = (None, None, false);
-                    while let Some(arg) = iter.next() {
-                        let (flag, inline) = split_flag_eq(&arg);
-                        if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)? {
-                            continue;
-                        }
-                        match flag {
-                            "--label" => label = Some(take_val(&mut iter, flag, inline)?),
-                            "--cluster-id" => cluster_id = Some(take_val(&mut iter, flag, inline)?),
-                            "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
-                            _ => return Err(format!("unexpected argument {arg:?} for 'cluster admin prepare'")),
-                        }
-                    }
+                    scan_args(
+                        &mut iter, &mut connect, &mut json_out, None, PosMode::None,
+                        |flag, inline, it| {
+                            match flag {
+                                "--label" => label = Some(take_val(it, flag, inline)?),
+                                "--cluster-id" => cluster_id = Some(take_val(it, flag, inline)?),
+                                "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
+                                _ => return Ok(false),
+                            }
+                            Ok(true)
+                        },
+                        "cluster admin prepare",
+                    )?;
                     Command::AdminPrepare { label, cluster_id, passphrase_stdin }
                 }
                 other => {
@@ -860,21 +859,18 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
             match sub.as_str() {
                 "grant-admin" => {
                     let (mut request, mut expires_secs, mut mnemonic_stdin) = (None, None, false);
-                    while let Some(arg) = iter.next() {
-                        if arg == "-" || !arg.starts_with('-') {
-                            set_single_pos(&mut request, arg, "cluster root grant-admin")?;
-                            continue;
-                        }
-                        let (flag, inline) = split_flag_eq(&arg);
-                        if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)? {
-                            continue;
-                        }
-                        match flag {
-                            "--expires" => parse_optional_expires(&mut iter, flag, inline, &mut expires_secs)?,
-                            "--mnemonic-stdin" if inline.is_none() => mnemonic_stdin = true,
-                            _ => return Err(format!("unexpected option {arg:?} for 'cluster root grant-admin'")),
-                        }
-                    }
+                    scan_args(
+                        &mut iter, &mut connect, &mut json_out, None, PosMode::Arg(&mut request, true),
+                        |flag, inline, it| {
+                            match flag {
+                                "--expires" => parse_optional_expires(it, flag, inline, &mut expires_secs)?,
+                                "--mnemonic-stdin" if inline.is_none() => mnemonic_stdin = true,
+                                _ => return Ok(false),
+                            }
+                            Ok(true)
+                        },
+                        "cluster root grant-admin",
+                    )?;
                     if mnemonic_stdin && request.as_deref().is_none_or(|r| r == "-") {
                         return Err(
                             "cannot read both admin request and mnemonic from stdin; pass the request code as an argument"
@@ -884,77 +880,55 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                     Command::RootGrantAdmin { request, expires_secs, mnemonic_stdin }
                 }
                 "revoke-admin" => {
-                    let mut target = None;
-                    let mut valid_through_seq = None;
+                    let (mut target, mut valid_through_seq, mut reason) = (None, None, String::new());
                     let (mut all, mut keep_node, mut yes, mut mnemonic_stdin) = (false, false, false, false);
-                    let mut reason = String::new();
-                    while let Some(arg) = iter.next() {
-                        if !arg.starts_with('-') {
-                            set_single_pos(&mut target, arg, "cluster root revoke-admin")?;
-                            continue;
-                        }
-                        let (flag, inline) = split_flag_eq(&arg);
-                        if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)? {
-                            continue;
-                        }
-                        match flag {
-                            "--all" if inline.is_none() => all = true,
-                            "--valid-through" => {
-                                let v = take_val(&mut iter, flag, inline)?;
-                                let seq: u64 = v
-                                    .parse()
-                                    .map_err(|_| format!("invalid --valid-through value {v:?}"))?;
-                                valid_through_seq = Some(seq);
+                    scan_args(
+                        &mut iter, &mut connect, &mut json_out, None, PosMode::Arg(&mut target, false),
+                        |flag, inline, it| {
+                            match flag {
+                                "--all" if inline.is_none() => all = true,
+                                "--valid-through" => {
+                                    let v = take_val(it, flag, inline)?;
+                                    valid_through_seq = Some(
+                                        v.parse().map_err(|_| format!("invalid --valid-through value {v:?}"))?,
+                                    );
+                                }
+                                "--keep-node" if inline.is_none() => keep_node = true,
+                                "--reason" => reason = take_val(it, flag, inline)?,
+                                "-y" | "--yes" if inline.is_none() => yes = true,
+                                "--mnemonic-stdin" if inline.is_none() => mnemonic_stdin = true,
+                                _ => return Ok(false),
                             }
-                            "--keep-node" if inline.is_none() => keep_node = true,
-                            "--reason" => reason = take_val(&mut iter, flag, inline)?,
-                            "-y" | "--yes" if inline.is_none() => yes = true,
-                            "--mnemonic-stdin" if inline.is_none() => mnemonic_stdin = true,
-                            _ => return Err(format!("unexpected option {arg:?} for 'cluster root revoke-admin'")),
-                        }
-                    }
+                            Ok(true)
+                        },
+                        "cluster root revoke-admin",
+                    )?;
                     let target = target.ok_or_else(|| {
                         "cluster root revoke-admin requires <ADMIN> (label or admin_key_id)".to_owned()
                     })?;
                     Command::RootRevokeAdmin {
-                        target,
-                        valid_through_seq,
-                        all,
-                        keep_node,
-                        reason,
-                        yes,
-                        mnemonic_stdin,
+                        target, valid_through_seq, all, keep_node, reason, yes, mnemonic_stdin,
                     }
                 }
                 "override" => {
-                    let mut target = None;
-                    let mut acl = AclOverrides::default();
-                    let mut expires = ExpirySpec::Keep;
-                    let mut reason = String::new();
+                    let (mut target, mut acl, mut expires, mut reason) =
+                        (None, AclOverrides::default(), ExpirySpec::Keep, String::new());
                     let (mut revoke, mut yes, mut mnemonic_stdin) = (false, false, false);
-                    while let Some(arg) = iter.next() {
-                        if !arg.starts_with('-') {
-                            set_single_pos(&mut target, arg, "cluster root override")?;
-                            continue;
-                        }
-                        let (flag, inline) = split_flag_eq(&arg);
-                        if try_parse_common_flag(flag, inline.clone(), &mut iter, &mut connect, &mut json_out)?
-                            || try_parse_acl_flag(flag, inline.clone(), &mut iter, &mut acl)?
-                        {
-                            continue;
-                        }
-                        match flag {
-                            "--revoke" if inline.is_none() => revoke = true,
-                            "--expires" => {
-                                let v = take_val(&mut iter, flag, inline)?;
-                                expires = parse_expiry_spec(&v, "--expires")?;
+                    scan_args(
+                        &mut iter, &mut connect, &mut json_out, Some(&mut acl), PosMode::Arg(&mut target, false),
+                        |flag, inline, it| {
+                            match flag {
+                                "--revoke" if inline.is_none() => revoke = true,
+                                "--expires" => expires = parse_expiry_spec(&take_val(it, flag, inline)?, "--expires")?,
+                                "--reason" => reason = take_val(it, flag, inline)?,
+                                "-y" | "--yes" if inline.is_none() => yes = true,
+                                "--mnemonic-stdin" if inline.is_none() => mnemonic_stdin = true,
+                                _ => return Ok(false),
                             }
-                            "--reason" => reason = take_val(&mut iter, flag, inline)?,
-                            "-y" | "--yes" if inline.is_none() => yes = true,
-                            "--mnemonic-stdin" if inline.is_none() => mnemonic_stdin = true,
-                            _ => return Err(format!("unexpected option {arg:?} for 'cluster root override'")),
-                        }
-                    }
+                            Ok(true)
+                        },
+                        "cluster root override",
+                    )?;
                     let target =
                         target.ok_or_else(|| "cluster root override requires a target <NODE>".to_owned())?;
                     if revoke
@@ -963,18 +937,10 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                         return Err("--revoke cannot be combined with --role or ACL flags".into());
                     }
                     if !revoke && acl.role.is_none() {
-                        return Err(
-                            "cluster root override requires either --revoke or --role <ROLE>".into(),
-                        );
+                        return Err("cluster root override requires either --revoke or --role <ROLE>".into());
                     }
                     Command::RootOverride {
-                        target,
-                        revoke,
-                        acl,
-                        expires,
-                        reason,
-                        yes,
-                        mnemonic_stdin,
+                        target, revoke, acl, expires, reason, yes, mnemonic_stdin,
                     }
                 }
                 other => {
@@ -1216,11 +1182,7 @@ fn confirm_action(prompt: &str, yes: bool) -> Result<(), String> {
     }
 }
 
-// --- Thin HTTP Client Helpers (shared with exec_cli::ApiClient) ---
-
-async fn fetch_status(client: &ApiClient) -> Result<ClusterStatusView, String> {
-    client.get_json("/cluster").await
-}
+// --- Thin HTTP & Value Helpers (shared with exec_cli::ApiClient) ---
 
 async fn send_required(
     client: &ApiClient,
@@ -1232,6 +1194,18 @@ async fn send_required(
         .send_opt_value(method, path, body)
         .await?
         .ok_or_else(|| format!("empty response from {path}"))
+}
+
+async fn send_or_ok(
+    client: &ApiClient,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<Value, String> {
+    Ok(client
+        .send_opt_value(method, path, body)
+        .await?
+        .unwrap_or_else(|| json!({ "ok": true })))
 }
 
 fn insert_expiry_field(
@@ -1252,102 +1226,48 @@ fn insert_expiry_field(
     }
 }
 
-#[derive(Deserialize)]
-struct ClusterStatusView {
-    mode: String,
-    cluster_id: String,
-    gov_rev: i64,
-    active_ticket_count: usize,
-    #[serde(rename = "self")]
-    self_node: SelfNodeView,
-    peers: Vec<PeerView>,
-    admins: Vec<AdminView>,
+fn v_str<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-#[derive(Deserialize)]
-struct SelfNodeView {
-    node_id: String,
-    name: String,
-    description: String,
-    domain: String,
-    os: String,
-    arch: String,
-    p2p_port: Option<u16>,
-    default_p2p_port: u16,
-    public_addrs: Vec<String>,
-    local_only: bool,
-    preset: AclPreset,
-    revoked: bool,
-    is_active_admin: bool,
-    cap_ceiling: CeilingView,
+fn v_bool(v: &Value, key: &str) -> bool {
+    v.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
-#[derive(Deserialize)]
-struct CeilingView {
-    worker_mode: bool,
+fn v_arr<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    v.get(key).and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
 
-#[derive(Deserialize)]
-struct PeerView {
-    node_id: String,
-    name: String,
-    os: String,
-    arch: String,
-    online: bool,
-    preset: AclPreset,
-    acl: NodeAcl,
-    expires_at: Option<i64>,
-    revoked: bool,
-    expired: bool,
-    is_admin: bool,
-    connection: Option<ConnView>,
-}
-
-#[derive(Deserialize)]
-struct ConnView {
-    path_type: String,
-    rtt_ms: Option<f64>,
-}
-
-#[derive(Deserialize)]
-struct AdminView {
-    admin_key_id: String,
-    bound_node_id: String,
-    label: String,
-    revoked: bool,
-    granted_root_seq: u64,
-}
-
-fn resolve_by_query<'a, T>(
-    items: &'a [T],
+fn resolve_by_query<'a>(
+    items: &'a [Value],
     query: &str,
-    id_of: impl Fn(&T) -> &str,
-    name_of: impl Fn(&T) -> Option<&str>,
+    id_key: &str,
+    name_of: impl Fn(&'a Value) -> Option<&'a str>,
     noun: &str,
     name_kind: &str,
     id_kind: &str,
-) -> Result<&'a T, String> {
+) -> Result<&'a Value, String> {
     let q = query.trim();
-    if let Some(hit) = items.iter().find(|item| id_of(item) == q) {
+    if let Some(hit) = items.iter().find(|item| v_str(item, id_key) == q) {
         return Ok(hit);
     }
-    let name_hits: Vec<&T> = items.iter().filter(|item| name_of(item) == Some(q)).collect();
+    let name_hits: Vec<&Value> = items.iter().filter(|item| name_of(item) == Some(q)).collect();
     if name_hits.len() == 1 {
         return Ok(name_hits[0]);
     }
     if name_hits.len() > 1 {
         let choices: Vec<String> = name_hits
             .iter()
-            .map(|item| format!("{} ({})", name_of(item).unwrap_or(""), id_of(item)))
+            .map(|item| format!("{} ({})", name_of(item).unwrap_or(""), v_str(item, id_key)))
             .collect();
         return Err(format!(
             "ambiguous {name_kind} {q:?}; specify {id_kind}: {}",
             choices.join(", ")
         ));
     }
-    let prefix_hits: Vec<&T> = items
+    let prefix_hits: Vec<&Value> = items
         .iter()
-        .filter(|item| id_of(item).starts_with(q))
+        .filter(|item| v_str(item, id_key).starts_with(q))
         .collect();
     if prefix_hits.len() == 1 {
         return Ok(prefix_hits[0]);
@@ -1360,28 +1280,36 @@ fn resolve_by_query<'a, T>(
     Err(format!("{noun} {q:?} not found in cluster"))
 }
 
-fn resolve_peer<'a>(status: &'a ClusterStatusView, query: &str) -> Result<&'a PeerView, String> {
+fn resolve_peer<'a>(status: &'a Value, query: &str) -> Result<&'a Value, String> {
     resolve_by_query(
-        &status.peers,
+        v_arr(status, "peers"),
         query,
-        |p| &p.node_id,
-        |p| Some(p.name.as_str()),
+        "node_id",
+        |p| Some(v_str(p, "name")),
         "device",
         "device name",
         "node_id",
     )
 }
 
-fn resolve_admin<'a>(status: &'a ClusterStatusView, query: &str) -> Result<&'a AdminView, String> {
+fn resolve_admin<'a>(status: &'a Value, query: &str) -> Result<&'a Value, String> {
     resolve_by_query(
-        &status.admins,
+        v_arr(status, "admins"),
         query,
-        |a| &a.admin_key_id,
-        |a| (!a.revoked).then_some(a.label.as_str()),
+        "admin_key_id",
+        |a| (!v_bool(a, "revoked")).then_some(v_str(a, "label")),
         "admin",
         "admin label",
         "admin_key_id",
     )
+}
+
+fn parse_peer_acl(peer: &Value) -> Result<(AclPreset, NodeAcl), String> {
+    let preset: AclPreset = serde_json::from_value(peer["preset"].clone())
+        .map_err(|e| format!("parse peer preset: {e}"))?;
+    let acl: NodeAcl = serde_json::from_value(peer["acl"].clone())
+        .map_err(|e| format!("parse peer acl: {e}"))?;
+    Ok((preset, acl))
 }
 
 fn short_id(id: &str) -> String {
@@ -1399,42 +1327,44 @@ fn print_json(v: &Value) {
     );
 }
 
-fn print_status(st: &ClusterStatusView) {
+fn print_status(st: &Value) {
     let s = Style::stdout();
-    let role_str = if st.mode != "cluster" {
-        "standalone".to_owned()
-    } else if st.self_node.revoked {
-        "revoked".to_owned()
-    } else if st.self_node.is_active_admin {
-        "admin".to_owned()
+    let mode = v_str(st, "mode");
+    let me = &st["self"];
+    let role_str = if mode != "cluster" {
+        "standalone"
+    } else if v_bool(me, "revoked") {
+        "revoked"
+    } else if v_bool(me, "is_active_admin") {
+        "admin"
     } else {
-        st.self_node.preset.as_str().to_owned()
+        v_str(me, "preset")
     };
     println!(
         "{} {} {}",
-        s.heading(&st.self_node.name),
+        s.heading(v_str(me, "name")),
         s.dim(&format!("[{role_str}]")),
-        s.dim(&format!("({}/{})", st.self_node.os, st.self_node.arch))
+        s.dim(&format!("({}/{})", v_str(me, "os"), v_str(me, "arch")))
     );
-    println!("  Node ID:    {}", st.self_node.node_id);
-    if st.mode == "cluster" {
+    println!("  Node ID:    {}", v_str(me, "node_id"));
+    if mode == "cluster" {
         println!(
             "  Cluster ID: {} {}",
-            st.cluster_id,
-            s.dim(&format!("(gov rev #{})", st.gov_rev))
+            v_str(st, "cluster_id"),
+            s.dim(&format!("(gov rev #{})", st["gov_rev"].as_i64().unwrap_or(0)))
         );
     } else {
         println!("  Mode:       standalone");
     }
-    let p2p = match st.self_node.p2p_port {
+    let p2p = match me["p2p_port"].as_u64() {
         Some(port) => format!("UDP :{port}"),
-        None => format!("standby (default UDP :{})", st.self_node.default_p2p_port),
+        None => format!("standby (default UDP :{})", me["default_p2p_port"].as_u64().unwrap_or(0)),
     };
     let mut net_flags = Vec::new();
-    if st.self_node.local_only {
+    if v_bool(me, "local_only") {
         net_flags.push("local-only");
     }
-    if st.self_node.cap_ceiling.worker_mode {
+    if v_bool(&me["cap_ceiling"], "worker_mode") {
         net_flags.push("worker-mode");
     }
     if net_flags.is_empty() {
@@ -1442,32 +1372,41 @@ fn print_status(st: &ClusterStatusView) {
     } else {
         println!("  P2P:        {p2p} [{}]", net_flags.join(", "));
     }
-    if !st.self_node.domain.is_empty() {
-        println!("  Domain:     {}", st.self_node.domain);
+    let domain = v_str(me, "domain");
+    if !domain.is_empty() {
+        println!("  Domain:     {domain}");
     }
-    if !st.self_node.public_addrs.is_empty() {
-        println!("  Public:     {}", st.self_node.public_addrs.join(", "));
+    let pub_addrs: Vec<&str> = v_arr(me, "public_addrs")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    if !pub_addrs.is_empty() {
+        println!("  Public:     {}", pub_addrs.join(", "));
     }
-    if !st.self_node.description.is_empty() {
-        println!("  Desc:       {}", st.self_node.description);
+    let desc = v_str(me, "description");
+    if !desc.is_empty() {
+        println!("  Desc:       {desc}");
     }
-    if st.mode != "cluster" {
+    if mode != "cluster" {
         return;
     }
-    let active_admins = st.admins.iter().filter(|a| !a.revoked).count();
-    let active_peers: Vec<&PeerView> = st.peers.iter().filter(|p| !p.revoked).collect();
-    let revoked_count = st.peers.len() - active_peers.len();
+    let admins = v_arr(st, "admins");
+    let peers = v_arr(st, "peers");
+    let active_admins = admins.iter().filter(|a| !v_bool(a, "revoked")).count();
+    let active_peers: Vec<&Value> = peers.iter().filter(|p| !v_bool(p, "revoked")).collect();
+    let revoked_count = peers.len() - active_peers.len();
     let online_peers = active_peers
         .iter()
-        .filter(|p| p.online && !p.expired)
+        .filter(|p| v_bool(p, "online") && !v_bool(p, "expired"))
         .count();
+    let ticket_cnt = st["active_ticket_count"].as_u64().unwrap_or(0);
     println!(
         "  Summary:    {}/{} devices online, {} active admin(s){}",
         online_peers + 1,
         active_peers.len() + 1,
         active_admins,
-        if st.active_ticket_count > 0 {
-            format!(", {} pending ticket(s)", st.active_ticket_count)
+        if ticket_cnt > 0 {
+            format!(", {ticket_cnt} pending ticket(s)")
         } else {
             String::new()
         }
@@ -1478,36 +1417,37 @@ fn print_status(st: &ClusterStatusView) {
     } else {
         s.section("Devices:");
         for p in active_peers {
-            let dot = if p.online && !p.expired { "●" } else { "○" };
-            let state = if p.expired {
+            let online = v_bool(p, "online");
+            let expired = v_bool(p, "expired");
+            let dot = if online && !expired { "●" } else { "○" };
+            let state = if expired {
                 "expired".to_owned()
-            } else if p.online {
-                match &p.connection {
-                    Some(c) => match c.rtt_ms {
-                        Some(ms) => format!("online {} {:.0}ms", c.path_type, ms),
-                        None => format!("online {}", c.path_type),
-                    },
-                    None => "online".to_owned(),
+            } else if online {
+                if let Some(c) = p["connection"].as_object() {
+                    let pt = c.get("path_type").and_then(Value::as_str).unwrap_or("");
+                    match c.get("rtt_ms").and_then(Value::as_f64) {
+                        Some(ms) => format!("online {pt} {ms:.0}ms"),
+                        None => format!("online {pt}"),
+                    }
+                } else {
+                    "online".to_owned()
                 }
             } else {
                 "offline".to_owned()
             };
-            let role = if p.is_admin {
-                "admin"
-            } else {
-                p.preset.as_str()
-            };
-            let os = if p.os.is_empty() {
+            let role = if v_bool(p, "is_admin") { "admin" } else { v_str(p, "preset") };
+            let p_os = v_str(p, "os");
+            let os = if p_os.is_empty() {
                 String::new()
             } else {
-                format!(" {}/{}", p.os, p.arch)
+                format!(" {p_os}/{}", v_str(p, "arch"))
             };
             println!(
                 "  {dot} {:<18} {:<9} {:<20} {}{}",
-                p.name,
+                v_str(p, "name"),
                 role,
                 state,
-                s.dim(&short_id(&p.node_id)),
+                s.dim(&short_id(v_str(p, "node_id"))),
                 s.dim(&os)
             );
         }
@@ -1520,27 +1460,26 @@ fn print_status(st: &ClusterStatusView) {
     }
 }
 
-fn print_admins(st: &ClusterStatusView) {
+fn print_admins(st: &Value) {
     let s = Style::stdout();
-    if st.admins.is_empty() {
+    let admins = v_arr(st, "admins");
+    if admins.is_empty() {
         println!("{}", s.dim("No admin keys recorded."));
         return;
     }
+    let self_id = v_str(&st["self"], "node_id");
     s.section("Cluster Admins:");
-    for a in &st.admins {
-        let state = if a.revoked { "revoked" } else { "active" };
-        let self_tag = if a.bound_node_id == st.self_node.node_id {
-            " (this device)"
-        } else {
-            ""
-        };
+    for a in admins {
+        let state = if v_bool(a, "revoked") { "revoked" } else { "active" };
+        let bound = v_str(a, "bound_node_id");
+        let self_tag = if bound == self_id { " (this device)" } else { "" };
         println!(
             "  {:<18} {:<8} root#{:<3} {} -> {}{}",
-            a.label,
+            v_str(a, "label"),
             state,
-            a.granted_root_seq,
-            short_id(&a.admin_key_id),
-            short_id(&a.bound_node_id),
+            a["granted_root_seq"].as_u64().unwrap_or(0),
+            short_id(v_str(a, "admin_key_id")),
+            short_id(bound),
             s.dim(self_tag)
         );
     }
@@ -1590,59 +1529,37 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
 
     match opts.command {
         Command::Status => {
-            let val: Value = client.get_json("/cluster").await?;
+            let val = client.get_value("/cluster").await?;
             if json_out {
                 print_json(&val);
-                return Ok(());
+            } else {
+                print_status(&val);
             }
-            let st: ClusterStatusView =
-                serde_json::from_value(val).map_err(|e| format!("parse status: {e}"))?;
-            print_status(&st);
             Ok(())
         }
-        Command::SelfMeta {
-            name,
-            description,
-            domain,
-        } => {
+        Command::SelfMeta { name, description, domain } => {
             let mut body = serde_json::Map::new();
-            if let Some(v) = name {
-                body.insert("name".into(), json!(v));
-            }
-            if let Some(v) = description {
-                body.insert("description".into(), json!(v));
-            }
-            if let Some(v) = domain {
-                body.insert("domain".into(), json!(v));
-            }
-            let resp = send_required(
-                &client,
-                reqwest::Method::PATCH,
-                "/cluster/self",
-                Some(&Value::Object(body)),
-            )
-            .await?;
-            if json_out {
-                print_json(&resp);
-                return Ok(());
-            }
-            let name = resp["name"].as_str().unwrap_or("");
-            let domain = resp["domain"].as_str().unwrap_or("");
-            println!(
-                "Updated this node: name={name}{}",
-                if domain.is_empty() {
-                    String::new()
-                } else {
-                    format!(", domain={domain}")
+            for (k, v) in [("name", name), ("description", description), ("domain", domain)] {
+                if let Some(v) = v {
+                    body.insert(k.into(), json!(v));
                 }
+            }
+            let resp = send_required(&client, reqwest::Method::PATCH, "/cluster/self", Some(&Value::Object(body))).await?;
+            if json_out {
+                return Ok(print_json(&resp));
+            }
+            let domain = v_str(&resp, "domain");
+            println!(
+                "Updated this node: name={}{}",
+                v_str(&resp, "name"),
+                if domain.is_empty() { String::new() } else { format!(", domain={domain}") }
             );
             Ok(())
         }
         Command::Identity => {
-            let val: Value = client.get_json("/cluster/identity").await?;
+            let val = client.get_value("/cluster/identity").await?;
             if json_out {
-                print_json(&val);
-                return Ok(());
+                return Ok(print_json(&val));
             }
             let id_str = val["identity"]
                 .as_str()
@@ -1650,60 +1567,41 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             println!("{id_str}");
             Ok(())
         }
-        Command::Init {
-            label,
-            passphrase_stdin,
-        } => {
+        Command::Init { label, passphrase_stdin } => {
             let pass = obtain_passphrase("Set local admin password (min 8 chars): ", true, passphrase_stdin)?;
-            let body = json!({
-                "admin_passphrase": &*pass,
-                "label": label,
-            });
+            let body = json!({ "admin_passphrase": &*pass, "label": label });
             drop(pass);
             let resp = send_required(&client, reqwest::Method::POST, "/cluster/init", Some(&body)).await?;
             if json_out {
-                print_json(&resp);
-                return Ok(());
+                return Ok(print_json(&resp));
             }
             let so = Style::stdout();
-            let cid = resp["cluster_id"].as_str().unwrap_or("");
-            let aid = resp["admin_key_id"].as_str().unwrap_or("");
-            let mnemonic = resp["mnemonic"].as_str().unwrap_or("");
             println!("Cluster created.");
-            println!("  Cluster ID:   {cid}");
-            println!("  Admin Key ID: {aid}");
+            println!("  Cluster ID:   {}", v_str(&resp, "cluster_id"));
+            println!("  Admin Key ID: {}", v_str(&resp, "admin_key_id"));
             println!();
-            println!(
-                "{}",
-                so.heading("24-Word Root Recovery Phrase (shown ONCE — never stored on disk):")
-            );
-            print_mnemonic_grid(mnemonic);
-            println!(
-                "\n{}",
-                so.dim("Save these 24 words offline in a password manager before closing this terminal.")
-            );
+            println!("{}", so.heading("24-Word Root Recovery Phrase (shown ONCE — never stored on disk):"));
+            print_mnemonic_grid(v_str(&resp, "mnemonic"));
+            println!("\n{}", so.dim("Save these 24 words offline in a password manager before closing this terminal."));
             Ok(())
         }
         Command::Join { token, force } => {
             let tok = obtain_public_token(token, "Paste invite ticket or offline grant: ")?;
-            let body = if force {
-                json!({ "token": tok, "force": true })
-            } else {
-                json!({ "token": tok })
-            };
+            let body = if force { json!({ "token": tok, "force": true }) } else { json!({ "token": tok }) };
             let resp = send_required(&client, reqwest::Method::POST, "/cluster/join", Some(&body)).await?;
             if json_out {
-                print_json(&resp);
-                return Ok(());
+                return Ok(print_json(&resp));
             }
-            let cid = resp["cluster_id"].as_str().unwrap_or("");
-            let preset = resp["preset"].as_str().unwrap_or("custom");
             let peer_name = resp["peer"]["name"]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .or_else(|| resp["peer"]["node_id"].as_str())
                 .unwrap_or("peer");
-            println!("Joined cluster {cid} via {peer_name} (role: {preset}).");
+            println!(
+                "Joined cluster {} via {peer_name} (role: {}).",
+                v_str(&resp, "cluster_id"),
+                resp["preset"].as_str().unwrap_or("custom")
+            );
             if let Some(node_ren) = resp["renamed"]["node"].as_object()
                 && let (Some(from), Some(to)) =
                     (node_ren.get("from").and_then(Value::as_str), node_ren.get("to").and_then(Value::as_str))
@@ -1713,27 +1611,19 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             Ok(())
         }
         Command::Leave { yes } => {
-            confirm_action(
-                "Leave the current cluster and return to standalone mode? (local data is kept)",
-                yes,
-            )?;
+            confirm_action("Leave the current cluster and return to standalone mode? (local data is kept)", yes)?;
             let resp = send_required(&client, reqwest::Method::POST, "/cluster/leave", None).await?;
             if json_out {
-                print_json(&resp);
-                return Ok(());
+                return Ok(print_json(&resp));
             }
             println!("Left cluster and returned to standalone mode.");
             Ok(())
         }
         Command::Sync { session_id } => {
-            let body = match session_id {
-                Some(sid) => json!({ "session_id": sid }),
-                None => json!({}),
-            };
+            let body = session_id.map_or_else(|| json!({}), |sid| json!({ "session_id": sid }));
             let resp = send_required(&client, reqwest::Method::POST, "/cluster/sync", Some(&body)).await?;
             if json_out {
-                print_json(&resp);
-                return Ok(());
+                return Ok(print_json(&resp));
             }
             println!(
                 "Synced: {} peer(s) queried, {} catalog row(s) updated, {} session(s) updated.",
@@ -1743,12 +1633,7 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             );
             Ok(())
         }
-        Command::Ticket {
-            acl: acl_ov,
-            node_expires_secs,
-            ticket_ttl_secs,
-            passphrase_stdin,
-        } => {
+        Command::Ticket { acl: acl_ov, node_expires_secs, ticket_ttl_secs, passphrase_stdin } => {
             let (preset, acl) = acl_ov.build(AclPreset::Worker, None);
             let pass = obtain_passphrase("Local admin password: ", false, passphrase_stdin)?;
             let body = json!({
@@ -1761,34 +1646,19 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             drop(pass);
             let resp = send_required(&client, reqwest::Method::POST, "/cluster/tickets", Some(&body)).await?;
             if json_out {
-                print_json(&resp);
-                return Ok(());
+                return Ok(print_json(&resp));
             }
-            let ticket = resp["ticket"]
-                .as_str()
-                .ok_or_else(|| "missing ticket in response".to_owned())?;
-            let ttl_min = ticket_ttl_secs.unwrap_or(600) / 60;
-            eprintln!(
-                "{}",
-                se.dim(&format!(
-                    "Single-use ticket issued (role: {}, valid for {}m). Paste with 'mygo cluster join':",
-                    preset.as_str(),
-                    ttl_min.max(1)
-                ))
-            );
+            let ticket = resp["ticket"].as_str().ok_or_else(|| "missing ticket in response".to_owned())?;
+            let ttl_min = (ticket_ttl_secs.unwrap_or(600) / 60).max(1);
+            eprintln!("{}", se.dim(&format!(
+                "Single-use ticket issued (role: {}, valid for {ttl_min}m). Paste with 'mygo cluster join':",
+                preset.as_str()
+            )));
             println!("{ticket}");
             Ok(())
         }
-        Command::Grant {
-            target_identity,
-            acl: acl_ov,
-            node_expires_secs,
-            passphrase_stdin,
-        } => {
-            let target_id = obtain_public_token(
-                target_identity,
-                "Paste target device identity (mygo-identity-v1:...): ",
-            )?;
+        Command::Grant { target_identity, acl: acl_ov, node_expires_secs, passphrase_stdin } => {
+            let target_id = obtain_public_token(target_identity, "Paste target device identity (mygo-identity-v1:...): ")?;
             let (preset, acl) = acl_ov.build(AclPreset::Worker, None);
             let pass = obtain_passphrase("Local admin password: ", false, passphrase_stdin)?;
             let body = json!({
@@ -1801,263 +1671,156 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             drop(pass);
             let resp = send_required(&client, reqwest::Method::POST, "/cluster/grants", Some(&body)).await?;
             if json_out {
-                print_json(&resp);
-                return Ok(());
+                return Ok(print_json(&resp));
             }
-            let grant = resp["grant"]
-                .as_str()
-                .ok_or_else(|| "missing grant in response".to_owned())?;
-            let nid = resp["target_node_id"].as_str().unwrap_or("");
-            eprintln!(
-                "{}",
-                se.dim(&format!(
-                    "Offline grant issued for {} (role: {}). Paste with 'mygo cluster join':",
-                    short_id(nid),
-                    preset.as_str()
-                ))
-            );
+            let grant = resp["grant"].as_str().ok_or_else(|| "missing grant in response".to_owned())?;
+            eprintln!("{}", se.dim(&format!(
+                "Offline grant issued for {} (role: {}). Paste with 'mygo cluster join':",
+                short_id(v_str(&resp, "target_node_id")),
+                preset.as_str()
+            )));
             println!("{grant}");
             Ok(())
         }
-        Command::Acl {
-            target,
-            acl: acl_ov,
-            expires,
-            passphrase_stdin,
-        } => {
-            let st = fetch_status(&client).await?;
+        Command::Acl { target, acl: acl_ov, expires, passphrase_stdin } => {
+            let st = client.get_value("/cluster").await?;
             let peer = resolve_peer(&st, &target)?;
-            let (preset, acl) = acl_ov.build(peer.preset, Some(peer.acl.clone()));
+            let (cur_preset, cur_acl) = parse_peer_acl(peer)?;
+            let (preset, acl) = acl_ov.build(cur_preset, Some(cur_acl));
             let pass = obtain_passphrase("Local admin password: ", false, passphrase_stdin)?;
             let mut body = serde_json::Map::new();
             body.insert("admin_passphrase".into(), json!(&*pass));
             body.insert("preset".into(), json!(preset));
             body.insert("acl".into(), json!(acl));
-            insert_expiry_field(&mut body, expires, peer.expires_at);
+            insert_expiry_field(&mut body, expires, peer["expires_at"].as_i64());
             drop(pass);
-            let path = format!("/cluster/nodes/{}/acl", peer.node_id);
-            let resp = client
-                .send_opt_value(reqwest::Method::PATCH, &path, Some(&Value::Object(body)))
-                .await?
-                .unwrap_or_else(|| json!({ "ok": true }));
+            let nid = v_str(peer, "node_id");
+            let resp = send_or_ok(&client, reqwest::Method::PATCH, &format!("/cluster/nodes/{nid}/acl"), Some(&Value::Object(body))).await?;
             if json_out {
-                print_json(&resp);
-                return Ok(());
+                return Ok(print_json(&resp));
             }
-            println!(
-                "Updated permissions for {} ({}) -> role: {}.",
-                peer.name,
-                short_id(&peer.node_id),
-                preset.as_str()
-            );
+            println!("Updated permissions for {} ({}) -> role: {}.", v_str(peer, "name"), short_id(nid), preset.as_str());
             Ok(())
         }
-        Command::Revoke {
-            target,
-            reason,
-            yes,
-            passphrase_stdin,
-        } => {
-            let st = fetch_status(&client).await?;
+        Command::Revoke { target, reason, yes, passphrase_stdin } => {
+            let st = client.get_value("/cluster").await?;
             let peer = resolve_peer(&st, &target)?;
-            confirm_action(
-                &format!("Permanently revoke device '{}' ({})?", peer.name, short_id(&peer.node_id)),
-                yes,
-            )?;
+            let (nid, name) = (v_str(peer, "node_id"), v_str(peer, "name"));
+            confirm_action(&format!("Permanently revoke device '{name}' ({})?", short_id(nid)), yes)?;
             let pass = obtain_passphrase("Local admin password: ", false, passphrase_stdin)?;
-            let body = json!({
-                "admin_passphrase": &*pass,
-                "reason": reason,
-            });
+            let body = json!({ "admin_passphrase": &*pass, "reason": reason });
             drop(pass);
-            let path = format!("/cluster/nodes/{}", peer.node_id);
-            let _ = client
-                .send_opt_value(reqwest::Method::DELETE, &path, Some(&body))
-                .await?;
+            let _ = client.send_opt_value(reqwest::Method::DELETE, &format!("/cluster/nodes/{nid}"), Some(&body)).await?;
             if json_out {
-                print_json(&json!({ "revoked": true, "node_id": peer.node_id }));
-                return Ok(());
+                return Ok(print_json(&json!({ "revoked": true, "node_id": nid })));
             }
-            println!("Revoked device {} ({}).", peer.name, short_id(&peer.node_id));
+            println!("Revoked device {name} ({}).", short_id(nid));
             Ok(())
         }
         Command::AdminList => {
-            let val: Value = client.get_json("/cluster").await?;
+            let val = client.get_value("/cluster").await?;
             if json_out {
                 print_json(&val["admins"]);
-                return Ok(());
+            } else {
+                print_admins(&val);
             }
-            let st: ClusterStatusView =
-                serde_json::from_value(val).map_err(|e| format!("parse status: {e}"))?;
-            print_admins(&st);
             Ok(())
         }
-        Command::AdminPrepare {
-            label,
-            cluster_id,
-            passphrase_stdin,
-        } => {
-            let pass = obtain_passphrase(
-                "Set local admin password for this device (min 8 chars): ",
-                true,
-                passphrase_stdin,
-            )?;
-            let body = json!({
-                "admin_passphrase": &*pass,
-                "cluster_id": cluster_id,
-                "label": label,
-            });
+        Command::AdminPrepare { label, cluster_id, passphrase_stdin } => {
+            let pass = obtain_passphrase("Set local admin password for this device (min 8 chars): ", true, passphrase_stdin)?;
+            let body = json!({ "admin_passphrase": &*pass, "cluster_id": cluster_id, "label": label });
             drop(pass);
             let resp = send_required(&client, reqwest::Method::POST, "/cluster/admin/prepare", Some(&body)).await?;
             if json_out {
-                print_json(&resp);
-                return Ok(());
+                return Ok(print_json(&resp));
             }
-            let req_str = resp["admin_request"]
-                .as_str()
-                .ok_or_else(|| "missing admin_request in response".to_owned())?;
-            let aid = resp["admin_key_id"].as_str().unwrap_or("");
-            eprintln!(
-                "{}",
-                se.dim(&format!(
-                    "Prepared admin key {}. Approve on any cluster node with 'mygo cluster root grant-admin' or WebUI:",
-                    short_id(aid)
-                ))
-            );
+            let req_str = resp["admin_request"].as_str().ok_or_else(|| "missing admin_request in response".to_owned())?;
+            eprintln!("{}", se.dim(&format!(
+                "Prepared admin key {}. Approve on any cluster node with 'mygo cluster root grant-admin' or WebUI:",
+                short_id(v_str(&resp, "admin_key_id"))
+            )));
             println!("{req_str}");
             Ok(())
         }
-        Command::RootGrantAdmin {
-            request,
-            expires_secs,
-            mnemonic_stdin,
-        } => {
-            let req_str =
-                obtain_public_token(request, "Paste admin request code (mygo-admin-req-v1:...): ")?;
+        Command::RootGrantAdmin { request, expires_secs, mnemonic_stdin } => {
+            let req_str = obtain_public_token(request, "Paste admin request code (mygo-admin-req-v1:...): ")?;
             let mnemonic = obtain_mnemonic(mnemonic_stdin)?;
-            let body = json!({
-                "mnemonic": &*mnemonic,
-                "admin_request": req_str,
-                "expires_in_secs": expires_secs,
-            });
+            let body = json!({ "mnemonic": &*mnemonic, "admin_request": req_str, "expires_in_secs": expires_secs });
             drop(mnemonic);
-            let resp = send_required(
-                &client,
-                reqwest::Method::POST,
-                "/cluster/root/grant-admin",
-                Some(&body),
-            )
-            .await?;
+            let resp = send_required(&client, reqwest::Method::POST, "/cluster/root/grant-admin", Some(&body)).await?;
             if json_out {
-                print_json(&resp);
-                return Ok(());
+                return Ok(print_json(&resp));
             }
             println!(
                 "Approved admin {} for node {}.",
-                short_id(resp["admin_key_id"].as_str().unwrap_or("")),
-                short_id(resp["bound_node_id"].as_str().unwrap_or(""))
+                short_id(v_str(&resp, "admin_key_id")),
+                short_id(v_str(&resp, "bound_node_id"))
             );
             Ok(())
         }
-        Command::RootRevokeAdmin {
-            target,
-            valid_through_seq,
-            all,
-            keep_node,
-            reason,
-            yes,
-            mnemonic_stdin,
-        } => {
-            let st = fetch_status(&client).await?;
+        Command::RootRevokeAdmin { target, valid_through_seq, all, keep_node, reason, yes, mnemonic_stdin } => {
+            let st = client.get_value("/cluster").await?;
             let admin = resolve_admin(&st, &target)?;
+            let (aid, label) = (v_str(admin, "admin_key_id"), v_str(admin, "label"));
             let also_revoke_node = !keep_node;
             confirm_action(
                 &format!(
-                    "Disable admin '{}' ({}){}{}?",
-                    admin.label,
-                    short_id(&admin.admin_key_id),
+                    "Disable admin '{label}' ({}){}{}?",
+                    short_id(aid),
                     if all { " and invalidate ALL past actions" } else { "" },
                     if also_revoke_node { " and remove its bound device" } else { "" }
                 ),
                 yes,
             )?;
             let mnemonic = obtain_mnemonic(mnemonic_stdin)?;
-            let vts = if all { Some(0u64) } else { valid_through_seq };
             let body = json!({
                 "mnemonic": &*mnemonic,
-                "admin_key_id": admin.admin_key_id,
-                "valid_through_seq": vts,
+                "admin_key_id": aid,
+                "valid_through_seq": if all { Some(0u64) } else { valid_through_seq },
                 "reason": reason,
                 "also_revoke_node": also_revoke_node,
             });
             drop(mnemonic);
-            let resp = client
-                .send_opt_value(reqwest::Method::POST, "/cluster/root/revoke-admin", Some(&body))
-                .await?
-                .unwrap_or_else(|| json!({ "ok": true }));
+            let resp = send_or_ok(&client, reqwest::Method::POST, "/cluster/root/revoke-admin", Some(&body)).await?;
             if json_out {
-                print_json(&resp);
-                return Ok(());
+                return Ok(print_json(&resp));
             }
-            println!(
-                "Disabled admin {} ({}).",
-                admin.label,
-                short_id(&admin.admin_key_id)
-            );
+            println!("Disabled admin {label} ({}).", short_id(aid));
             Ok(())
         }
-        Command::RootOverride {
-            target,
-            revoke,
-            acl: acl_ov,
-            expires,
-            reason,
-            yes,
-            mnemonic_stdin,
-        } => {
-            let st = fetch_status(&client).await?;
+        Command::RootOverride { target, revoke, acl: acl_ov, expires, reason, yes, mnemonic_stdin } => {
+            let st = client.get_value("/cluster").await?;
             let peer = resolve_peer(&st, &target)?;
+            let (nid, name) = (v_str(peer, "node_id"), v_str(peer, "name"));
             confirm_action(
                 &format!(
-                    "Apply Root override ({}) to device '{}' ({})?",
+                    "Apply Root override ({}) to device '{name}' ({})?",
                     if revoke { "force revoke" } else { "reset ACL" },
-                    peer.name,
-                    short_id(&peer.node_id)
+                    short_id(nid)
                 ),
                 yes,
             )?;
             let mnemonic = obtain_mnemonic(mnemonic_stdin)?;
             let mut body = serde_json::Map::new();
             body.insert("mnemonic".into(), json!(&*mnemonic));
-            body.insert("node_id".into(), json!(peer.node_id));
+            body.insert("node_id".into(), json!(nid));
             if revoke {
                 body.insert("action".into(), json!("revoke"));
                 body.insert("reason".into(), json!(reason));
             } else {
-                let (preset, acl) = acl_ov.build(peer.preset, Some(peer.acl.clone()));
+                let (cur_preset, cur_acl) = parse_peer_acl(peer)?;
+                let (preset, acl) = acl_ov.build(cur_preset, Some(cur_acl));
                 body.insert("action".into(), json!("set_acl"));
                 body.insert("preset".into(), json!(preset));
                 body.insert("acl".into(), json!(acl));
-                insert_expiry_field(&mut body, expires, peer.expires_at);
+                insert_expiry_field(&mut body, expires, peer["expires_at"].as_i64());
             }
             drop(mnemonic);
-            let resp = client
-                .send_opt_value(
-                    reqwest::Method::POST,
-                    "/cluster/root/override-node",
-                    Some(&Value::Object(body)),
-                )
-                .await?
-                .unwrap_or_else(|| json!({ "ok": true }));
+            let resp = send_or_ok(&client, reqwest::Method::POST, "/cluster/root/override-node", Some(&Value::Object(body))).await?;
             if json_out {
-                print_json(&resp);
-                return Ok(());
+                return Ok(print_json(&resp));
             }
-            println!(
-                "Applied Root override to {} ({}).",
-                peer.name,
-                short_id(&peer.node_id)
-            );
+            println!("Applied Root override to {name} ({}).", short_id(nid));
             Ok(())
         }
     }
