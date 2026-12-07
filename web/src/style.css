@@ -3135,6 +3135,7 @@ dialog.ui-dialog[open]:not([data-closing])::backdrop {
   flex: 1;
   min-height: 0;
   overflow: hidden;
+  contain: layout style paint;
   cursor: grab;
   user-select: none;
   touch-action: none;
@@ -3191,6 +3192,7 @@ dialog.ui-dialog[open]:not([data-closing])::backdrop {
   top: 0;
   left: 0;
   z-index: 2;
+  contain: layout style;
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: var(--r-md);

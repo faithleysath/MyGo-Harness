@@ -265,6 +265,14 @@ export function CanvasView({
   const [draggingCardId, setDraggingCardId] = useState<string | null>(null);
   const cardHeightsRef = useRef<Map<string, number>>(new Map());
   const [, bumpMeasure] = useState(0);
+  const measureRafRef = useRef(0);
+  const moveRafRef = useRef(0);
+  const pendingMoveRef = useRef<{ pointerId: number; clientX: number; clientY: number } | null>(null);
+
+  useEffect(() => () => {
+    if (measureRafRef.current) cancelAnimationFrame(measureRafRef.current);
+    if (moveRafRef.current) cancelAnimationFrame(moveRafRef.current);
+  }, []);
 
   // Interaction states
   const [panning, setPanning] = useState(false);
@@ -529,17 +537,34 @@ export function CanvasView({
     setPanning(true);
   };
 
-  const onViewportPointerMove = (e: PointerEvent) => {
-    if (panRef.current && panRef.current.pointerId === e.pointerId) {
-      const dx = e.clientX - panRef.current.startX;
-      const dy = e.clientY - panRef.current.startY;
-      setCam((c) => ({ ...c, tx: panRef.current!.tx + dx, ty: panRef.current!.ty + dy }));
+  const hitTestCardAt = (wx: number, wy: number, excludeCardId: string): string | null => {
+    for (let i = cards.length - 1; i >= 0; i -= 1) {
+      const c = cards[i];
+      if (c.card_id === excludeCardId) continue;
+      const p = getPos(c);
+      const h = getHeight(c);
+      if (wx >= p.x && wx <= p.x + CARD_W && wy >= p.y && wy <= p.y + h) {
+        return c.card_id;
+      }
+    }
+    return null;
+  };
+
+  const applyPendingPointerMove = () => {
+    moveRafRef.current = 0;
+    const ev = pendingMoveRef.current;
+    if (!ev) return;
+    pendingMoveRef.current = null;
+    if (panRef.current && panRef.current.pointerId === ev.pointerId) {
+      const tx = panRef.current.tx + (ev.clientX - panRef.current.startX);
+      const ty = panRef.current.ty + (ev.clientY - panRef.current.startY);
+      setCam((c) => ({ ...c, tx, ty }));
       return;
     }
-    if (cardDragRef.current && cardDragRef.current.pointerId === e.pointerId) {
+    if (cardDragRef.current && cardDragRef.current.pointerId === ev.pointerId) {
       const d = cardDragRef.current;
-      const dx = (e.clientX - d.startClientX) / camRef.current.scale;
-      const dy = (e.clientY - d.startClientY) / camRef.current.scale;
+      const dx = (ev.clientX - d.startClientX) / camRef.current.scale;
+      const dy = (ev.clientY - d.startClientY) / camRef.current.scale;
       if (Math.abs(dx) > 2 || Math.abs(dy) > 2) d.moved = true;
       setLocalPos((prev) => ({
         ...prev,
@@ -548,17 +573,31 @@ export function CanvasView({
       return;
     }
     if (wireDragRef.current) {
-      const w = screenToWorld(e.clientX, e.clientY);
-      const hitEl = document.elementFromPoint(e.clientX, e.clientY)?.closest("[data-card-id]") as HTMLElement | null;
-      const hitId = hitEl?.dataset.cardId || null;
-      const targetCardId = hitId && hitId !== wireDragRef.current.fromCardId ? hitId : null;
+      const w = screenToWorld(ev.clientX, ev.clientY);
+      const targetCardId = hitTestCardAt(w.x, w.y, wireDragRef.current.fromCardId);
       setWireDrag((prev) => (prev ? { ...prev, curX: w.x, curY: w.y, targetCardId } : null));
     }
   };
 
+  const onViewportPointerMove = (e: PointerEvent) => {
+    if (!panRef.current && !cardDragRef.current && !wireDragRef.current) return;
+    pendingMoveRef.current = { pointerId: e.pointerId, clientX: e.clientX, clientY: e.clientY };
+    if (!moveRafRef.current) {
+      moveRafRef.current = requestAnimationFrame(applyPendingPointerMove);
+    }
+  };
+
   const onViewportPointerUp = async (e: PointerEvent) => {
+    if (moveRafRef.current) {
+      cancelAnimationFrame(moveRafRef.current);
+      moveRafRef.current = 0;
+    }
+    pendingMoveRef.current = null;
     if (panRef.current && panRef.current.pointerId === e.pointerId) {
+      const tx = panRef.current.tx + (e.clientX - panRef.current.startX);
+      const ty = panRef.current.ty + (e.clientY - panRef.current.startY);
       panRef.current = null;
+      setCam((c) => ({ ...c, tx, ty }));
       setPanning(false);
       if (viewportRef.current?.hasPointerCapture?.(e.pointerId)) {
         viewportRef.current.releasePointerCapture(e.pointerId);
@@ -569,11 +608,12 @@ export function CanvasView({
       const d = cardDragRef.current;
       cardDragRef.current = null;
       setDraggingCardId(null);
-      if (d.moved) {
-        const dx = (e.clientX - d.startClientX) / camRef.current.scale;
-        const dy = (e.clientY - d.startClientY) / camRef.current.scale;
+      const dx = (e.clientX - d.startClientX) / camRef.current.scale;
+      const dy = (e.clientY - d.startClientY) / camRef.current.scale;
+      if (d.moved || Math.abs(dx) > 2 || Math.abs(dy) > 2) {
         const nx = Math.round(d.origX + dx);
         const ny = Math.round(d.origY + dy);
+        setLocalPos((prev) => ({ ...prev, [d.cardId]: { x: nx, y: ny } }));
         setGraph((prev) =>
           prev
             ? {
@@ -590,10 +630,12 @@ export function CanvasView({
     }
     if (wireDragRef.current) {
       const wd = wireDragRef.current;
+      const w = screenToWorld(e.clientX, e.clientY);
+      const targetCardId = hitTestCardAt(w.x, w.y, wd.fromCardId);
       setWireDrag(null);
-      const dist = Math.hypot(wd.curX - wd.startX, wd.curY - wd.startY);
-      if (wd.targetCardId) {
-        const target = cardById.get(wd.targetCardId);
+      const dist = Math.hypot(w.x - wd.startX, w.y - wd.startY);
+      if (targetCardId) {
+        const target = cardById.get(targetCardId);
         if (target) {
           try {
             await apiFetch(`/sessions/${encodeURIComponent(session.id)}/graph/edges`, {
@@ -611,7 +653,7 @@ export function CanvasView({
         setPromptText("");
         setPromptModal({
           parentNodeIds: [wd.fromNodeId],
-          dropPos: { x: Math.round(wd.curX - CARD_W / 2), y: Math.round(wd.curY) },
+          dropPos: { x: Math.round(w.x - CARD_W / 2), y: Math.round(w.y) },
         });
       }
     }
@@ -941,7 +983,12 @@ export function CanvasView({
     const h = el.offsetHeight;
     if (h > 0 && cardHeightsRef.current.get(cardId) !== h) {
       cardHeightsRef.current.set(cardId, h);
-      bumpMeasure((n) => n + 1);
+      if (!measureRafRef.current) {
+        measureRafRef.current = requestAnimationFrame(() => {
+          measureRafRef.current = 0;
+          bumpMeasure((n) => n + 1);
+        });
+      }
     }
   }, []);
 
