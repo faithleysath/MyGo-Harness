@@ -457,9 +457,7 @@ async fn session_diagnostics(
     State(app): State<App>,
     AxumPath(sid): AxumPath<SessionId>,
 ) -> Result<Json<Value>> {
-    if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.sync_session_on_demand(sid).await?;
-    }
+    crate::api::sync_session_if_clustered(&app, sid).await?;
     let (active_subscribers, active_draft_bytes) = app.streams.session_stats(sid);
     let diag = app
         .db

@@ -798,6 +798,14 @@ pub fn insert_graph_node(
     Ok(nid)
 }
 
+fn assert_session_paused(conn: &Connection, sid: SessionId, msg: &str) -> Result<store::Session> {
+    let cur = session(conn, sid)?;
+    if matches!(cur.status, SessionStatus::Running | SessionStatus::Pausing) {
+        return Err(Error::conflict(msg));
+    }
+    Ok(cur)
+}
+
 /// Inserts a user message directly attached to explicit `parent_ids` (in-place branching or
 /// multi-parent merge) and updates `active_head` to the new node ready for model execution.
 pub fn enqueue_message_with_parents(
@@ -807,12 +815,11 @@ pub fn enqueue_message_with_parents(
     parent_ids: &[ContextNodeId],
     idempotency_key: Option<String>,
 ) -> Result<(ItemId, ContextNodeId)> {
-    let cur = session(tx, sid)?;
-    if matches!(cur.status, SessionStatus::Running | SessionStatus::Pausing) {
-        return Err(Error::conflict(
-            "pause the session before branching or merging from explicit parents",
-        ));
-    }
+    let cur = assert_session_paused(
+        tx,
+        sid,
+        "pause the session before branching or merging from explicit parents",
+    )?;
     if parent_ids.is_empty() {
         return Err(Error::bad("parent_ids must be nonempty when provided"));
     }
@@ -1092,13 +1099,30 @@ fn extract_preview_from_content(content: &Value, max_chars: usize) -> (String, u
     (preview_chars(&joined, max_chars), media)
 }
 
+fn layout_view(stored: Option<&(f64, f64, bool, String)>) -> CardLayoutView {
+    match stored {
+        Some((x, y, collapsed, color)) => CardLayoutView {
+            x: *x,
+            y: *y,
+            collapsed: *collapsed,
+            color: color.clone(),
+            pinned: true,
+        },
+        None => CardLayoutView {
+            x: 0.0,
+            y: 0.0,
+            collapsed: false,
+            color: String::new(),
+            pinned: false,
+        },
+    }
+}
+
 async fn get_graph(
     State(app): State<App>,
     Path(sid): Path<SessionId>,
 ) -> Result<Json<SessionGraphView>> {
-    if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.sync_session_on_demand(sid).await?;
-    }
+    crate::api::sync_session_if_clustered(&app, sid).await?;
     let running_services = app.extensions.services.list(None);
     let ceiling = app.cluster.net.local_cap_ceiling().clone();
     let view = app
@@ -1340,26 +1364,12 @@ fn build_session_graph_view(
         } else {
             0
         };
-        let stored_layout = layouts
-            .get(&gid)
-            .or_else(|| layouts.get(root_node_id.as_str()))
-            .or_else(|| layouts.get(head_node_id.as_str()));
-        let layout = match stored_layout {
-            Some((x, y, collapsed, color)) => CardLayoutView {
-                x: *x,
-                y: *y,
-                collapsed: *collapsed,
-                color: color.clone(),
-                pinned: true,
-            },
-            None => CardLayoutView {
-                x: 0.0,
-                y: 0.0,
-                collapsed: false,
-                color: String::new(),
-                pinned: false,
-            },
-        };
+        let layout = layout_view(
+            layouts
+                .get(&gid)
+                .or_else(|| layouts.get(root_node_id.as_str()))
+                .or_else(|| layouts.get(head_node_id.as_str())),
+        );
         cards.push(GraphCardView {
             card_id: gid,
             kind: "turn".into(),
@@ -1447,22 +1457,7 @@ fn build_session_graph_view(
             }
         };
         let cid = nid.to_string();
-        let layout = match layouts.get(&cid) {
-            Some((x, y, collapsed, color)) => CardLayoutView {
-                x: *x,
-                y: *y,
-                collapsed: *collapsed,
-                color: color.clone(),
-                pinned: true,
-            },
-            None => CardLayoutView {
-                x: 0.0,
-                y: 0.0,
-                collapsed: false,
-                color: String::new(),
-                pinned: false,
-            },
-        };
+        let layout = layout_view(layouts.get(&cid));
         cards.push(GraphCardView {
             card_id: cid,
             kind: node.kind.clone(),
@@ -1650,14 +1645,7 @@ fn assign_default_layout(cards: &mut [GraphCardView], edges: &[GraphEdgeView]) {
             .push(e.from_card_id.as_str());
     }
     let mut layer: HashMap<String, usize> = HashMap::new();
-    let mut order_ids: Vec<String> = cards.iter().map(|c| c.card_id.clone()).collect();
-    order_ids.sort();
     // Compute topological layer = max(parent layer) + 1
-    let card_index: HashMap<String, usize> = cards
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.card_id.clone(), i))
-        .collect();
     let mut changed = true;
     let mut guard = 0usize;
     while changed && guard < cards.len() + 4 {
@@ -1702,7 +1690,6 @@ fn assign_default_layout(cards: &mut [GraphCardView], edges: &[GraphEdgeView]) {
             }
         }
     }
-    let _ = (order_ids, card_index);
 }
 
 #[derive(Serialize)]
@@ -1716,9 +1703,7 @@ async fn get_turn_detail(
     State(app): State<App>,
     Path((sid, turn_group_id)): Path<(SessionId, String)>,
 ) -> Result<Json<TurnDetailResp>> {
-    if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.sync_session_on_demand(sid).await?;
-    }
+    crate::api::sync_session_if_clustered(&app, sid).await?;
     let resp = app
         .db
         .call(move |s| {
@@ -1813,9 +1798,7 @@ async fn create_node(
                 s.streams
                     .publish_session(sid, "graph.updated", json!({ "view": view, "node_id": resp.id }));
                 if set_active_head {
-                    let sv = s.session_view(updated);
-                    s.streams.publish_session(sid, "session.updated", json!(sv));
-                    s.publish_global("session.updated", json!(sv));
+                    s.publish_session_updated(sid, updated);
                 }
                 Ok(resp)
             },
@@ -1834,10 +1817,7 @@ async fn update_node(
         .db
         .write(
             move |tx| {
-                let cur = session(tx, sid)?;
-                if matches!(cur.status, SessionStatus::Running | SessionStatus::Pausing) {
-                    return Err(Error::conflict("pause session before editing graph nodes"));
-                }
+                let cur = assert_session_paused(tx, sid, "pause session before editing graph nodes")?;
                 let kind: String = tx
                     .prepare_cached(
                         "SELECT kind FROM context_nodes WHERE id=?1 AND session_id=?2",
@@ -1892,10 +1872,7 @@ async fn delete_node(
     app.db
         .write(
             move |tx| {
-                let cur = session(tx, sid)?;
-                if matches!(cur.status, SessionStatus::Running | SessionStatus::Pausing) {
-                    return Err(Error::conflict("pause session before deleting graph nodes"));
-                }
+                let cur = assert_session_paused(tx, sid, "pause session before deleting graph nodes")?;
                 let kind: String = tx
                     .prepare_cached(
                         "SELECT kind FROM context_nodes WHERE id=?1 AND session_id=?2",
@@ -1969,10 +1946,7 @@ async fn put_edge(
         .db
         .write(
             move |tx| {
-                let cur = session(tx, sid)?;
-                if matches!(cur.status, SessionStatus::Running | SessionStatus::Pausing) {
-                    return Err(Error::conflict("pause session before modifying graph edges"));
-                }
+                let cur = assert_session_paused(tx, sid, "pause session before modifying graph edges")?;
                 for nid in [parent_id, child_id] {
                     let exists: bool = tx
                         .prepare_cached(
@@ -2054,10 +2028,7 @@ async fn delete_edge(
     app.db
         .write(
             move |tx| {
-                let cur = session(tx, sid)?;
-                if matches!(cur.status, SessionStatus::Running | SessionStatus::Pausing) {
-                    return Err(Error::conflict("pause session before modifying graph edges"));
-                }
+                assert_session_paused(tx, sid, "pause session before modifying graph edges")?;
                 // Guard against tearing apart an intra-step tool call / output chain.
                 let child_info: Option<(String, Option<ItemId>)> = tx
                     .prepare_cached(

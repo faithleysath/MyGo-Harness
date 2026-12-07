@@ -687,27 +687,36 @@ impl Enqueue {
             .query_row([self.sid], |row| row.get(0))?;
         let (modalities, _, _, protocol) = crate::catalog::available_capabilities(tx, model_id)?;
         crate::media::validate_message(tx, &self.content, protocol, &modalities)?;
-        let id = ItemId::new()?;
-        let seq = next_origin_seq(tx, &session_scope(self.sid), tx.node_id)?;
         let mut payload = json!({"role": "user"});
         payload["content"] = self.content;
-        tx.prepare_cached(
-            "INSERT INTO items(id,session_id,kind,payload,idempotency_key,origin_node_id,origin_seq)
-             VALUES(?1,?2,'user_message',?3,?4,?5,?6)",
-        )?
-        .execute(params![id, self.sid, payload, self.key, tx.node_id, seq])?;
-        on_item_inserted(tx, self.sid, id, "user_message", &payload, None)?;
-        let now = crate::utc::now_ms();
-        let rev = next_catalog_rev(tx)?;
-        tx.prepare_cached(
-            "UPDATE sessions SET updated_at=max(updated_at,?2), sync_rev=?3 WHERE id=?1",
-        )?
-        .execute(params![self.sid, now, rev])?;
-        touch_hot_session(tx, self.sid, now)?;
-        tx.stage_session(self.sid);
-        tx.stage_catalog();
+        let id = insert_enqueued_item(tx, self.sid, "user_message", &payload, self.key.as_deref())?;
         Ok(Enqueued::Created(id))
     }
+}
+
+fn insert_enqueued_item(
+    tx: &mut DbTx<'_>,
+    sid: SessionId,
+    kind: &str,
+    payload: &Value,
+    idempotency_key: Option<&str>,
+) -> Result<ItemId> {
+    let id = ItemId::new()?;
+    let seq = next_origin_seq(tx, &session_scope(sid), tx.node_id)?;
+    tx.prepare_cached(
+        "INSERT INTO items(id,session_id,kind,payload,idempotency_key,origin_node_id,origin_seq)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+    )?
+    .execute(params![id, sid, kind, payload, idempotency_key, tx.node_id, seq])?;
+    on_item_inserted(tx, sid, id, kind, payload, None)?;
+    let now = crate::utc::now_ms();
+    let rev = next_catalog_rev(tx)?;
+    tx.prepare_cached("UPDATE sessions SET updated_at=max(updated_at,?2), sync_rev=?3 WHERE id=?1")?
+        .execute(params![sid, now, rev])?;
+    touch_hot_session(tx, sid, now)?;
+    tx.stage_session(sid);
+    tx.stage_catalog();
+    Ok(id)
 }
 
 impl Store {
@@ -1061,6 +1070,21 @@ impl Store {
         s
     }
 
+    pub fn publish_session_updated(&self, sid: SessionId, updated: Session) -> Session {
+        let view = self.session_view(updated);
+        let data = json!(view);
+        self.streams.publish_session(sid, "session.updated", data.clone());
+        self.publish_global("session.updated", data);
+        view
+    }
+
+    pub fn is_session_busy(&self, sid: SessionId, status: &SessionStatus) -> bool {
+        self.is_local_busy(sid)
+            || matches!(status, SessionStatus::Running | SessionStatus::Pausing)
+            || self.presence.local_owner(sid).is_some()
+            || self.presence.remote_owner(sid).is_some()
+    }
+
     fn session_presence(&self, s: &mut Session) {
         if self.is_local_busy(s.id) {
             s.runner_node_id = Some(self.local_node_id.clone());
@@ -1090,6 +1114,33 @@ impl Store {
         self.force_refresh_local_presence(sid);
     }
 
+    fn set_local_presence_inner(
+        &self,
+        sid: SessionId,
+        active: bool,
+        active_tasks: usize,
+        status: SessionStatus,
+        reason: String,
+        updated_at: i64,
+    ) {
+        self.presence.set_local(
+            sid,
+            Some(SessionOccupancy {
+                session_id: sid,
+                status: if active
+                    && !matches!(status, SessionStatus::Running | SessionStatus::Pausing)
+                {
+                    SessionStatus::Running
+                } else {
+                    status
+                },
+                reason,
+                active_tasks,
+                updated_at,
+            }),
+        );
+    }
+
     pub fn force_refresh_local_presence(&self, sid: SessionId) {
         let active = self.active.contains_key(&sid) || self.pending_wakes.contains_key(&sid);
         let active_tasks = crate::codemode::count_session_tasks(self, sid);
@@ -1097,20 +1148,19 @@ impl Store {
             self.presence.set_local(sid, None);
             return;
         }
-        let occ = session(&self.conn, sid).ok().map(|info| SessionOccupancy {
-            session_id: sid,
-            status: if active
-                && !matches!(info.status, SessionStatus::Running | SessionStatus::Pausing)
-            {
-                SessionStatus::Running
-            } else {
-                info.status
-            },
-            reason: info.last_error,
-            active_tasks,
-            updated_at: info.updated_at,
-        });
-        self.presence.set_local(sid, occ);
+        match session(&self.conn, sid) {
+            Ok(info) => self.set_local_presence_inner(
+                sid,
+                active,
+                active_tasks,
+                info.status,
+                info.last_error,
+                info.updated_at,
+            ),
+            Err(_) => {
+                self.presence.set_local(sid, None);
+            }
+        }
     }
 
     pub fn refresh_local_presence_with(
@@ -1129,21 +1179,13 @@ impl Store {
             self.presence.set_local(sid, None);
             return;
         }
-        self.presence.set_local(
+        self.set_local_presence_inner(
             sid,
-            Some(SessionOccupancy {
-                session_id: sid,
-                status: if active
-                    && !matches!(status, SessionStatus::Running | SessionStatus::Pausing)
-                {
-                    SessionStatus::Running
-                } else {
-                    status
-                },
-                reason: reason.to_owned(),
-                active_tasks,
-                updated_at,
-            }),
+            active,
+            active_tasks,
+            status,
+            reason.to_owned(),
+            updated_at,
         );
     }
 
@@ -1498,23 +1540,13 @@ pub fn insert_external_event(
         }
     }
 
-    let id = ItemId::new()?;
-    let seq = next_origin_seq(tx, &session_scope(sid), tx.node_id)?;
-    tx.prepare_cached(
-        "INSERT INTO items(id,session_id,kind,payload,idempotency_key,origin_node_id,origin_seq)
-         VALUES(?1,?2,'external_event',?3,?4,?5,?6)",
-    )?
-    .execute(params![id, sid, payload, input.idempotency_key, tx.node_id, seq])?;
-    on_item_inserted(tx, sid, id, "external_event", &payload, None)?;
-    let now = crate::utc::now_ms();
-    let rev = next_catalog_rev(tx)?;
-    tx.prepare_cached(
-        "UPDATE sessions SET updated_at=max(updated_at,?2), sync_rev=?3 WHERE id=?1",
-    )?
-    .execute(params![sid, now, rev])?;
-    touch_hot_session(tx, sid, now)?;
-    tx.stage_session(sid);
-    tx.stage_catalog();
+    let id = insert_enqueued_item(
+        tx,
+        sid,
+        "external_event",
+        &payload,
+        input.idempotency_key.as_deref(),
+    )?;
     Ok(Enqueued::Created(id))
 }
 
@@ -1559,6 +1591,22 @@ pub fn add_item(
     Ok(id)
 }
 
+pub fn check_active_head(
+    conn: &Connection,
+    sid: SessionId,
+    expected_head: Option<Option<ContextNodeId>>,
+) -> Result<Option<ContextNodeId>> {
+    let cur: Option<ContextNodeId> = conn
+        .prepare_cached("SELECT active_head FROM sessions WHERE id=? AND deleted=0")?
+        .query_row([sid], |r| r.get(0))?;
+    if let Some(expected) = expected_head
+        && cur != expected
+    {
+        return Err(Error::conflict("session branch changed during execution"));
+    }
+    Ok(cur)
+}
+
 pub fn add_context_item_at(
     tx: &mut DbTx<'_>,
     sid: SessionId,
@@ -1567,13 +1615,8 @@ pub fn add_context_item_at(
     call_id: CallId,
     expected_head: Option<Option<ContextNodeId>>,
 ) -> Result<(ItemId, Option<ContextNodeId>)> {
-    if let Some(expected) = expected_head {
-        let cur: Option<ContextNodeId> = tx
-            .prepare_cached("SELECT active_head FROM sessions WHERE id=? AND deleted=0")?
-            .query_row([sid], |r| r.get(0))?;
-        if cur != expected {
-            return Err(Error::conflict("session branch changed during execution"));
-        }
+    if expected_head.is_some() {
+        check_active_head(tx, sid, expected_head)?;
     }
     let id = add_item(tx, sid, kind, item, None, Some(call_id))?;
     let created = append_context_items_at(tx, sid, &[id], expected_head, None)?;
@@ -1591,20 +1634,7 @@ pub fn publish_tools(
 ) -> Result<(Vec<ItemId>, Option<ContextNodeId>)> {
     let mut recovered = Vec::new();
     let mut to_append = Vec::new();
-    let cur_head: Option<ContextNodeId> = match expected_head {
-        Some(h) => {
-            let actual: Option<ContextNodeId> = tx
-                .prepare_cached("SELECT active_head FROM sessions WHERE id=? AND deleted=0")?
-                .query_row([sid], |r| r.get(0))?;
-            if actual != h {
-                return Err(Error::conflict("session branch changed during execution"));
-            }
-            h
-        }
-        None => tx
-            .prepare_cached("SELECT active_head FROM sessions WHERE id=? AND deleted=0")?
-            .query_row([sid], |r| r.get(0))?,
-    };
+    let cur_head = check_active_head(tx, sid, expected_head)?;
     let sql = if filter_call_id.is_some() {
         "SELECT c.id, json_extract(c.payload,'$.call_id'),
                 (SELECT r.id FROM items r INDEXED BY items_by_target
@@ -1872,26 +1902,25 @@ pub fn context_snapshot(
     tail: bool,
     limit: i64,
 ) -> Result<Vec<(i64, ContextNodeId, Option<ItemId>, String)>> {
-    let mut rows: Vec<(i64, ContextNodeId, Option<ItemId>, String)> = if tail {
+    let map_row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
+    let mut rows = if tail {
         conn.prepare_cached(
             "SELECT position, node_id, item_id, kind FROM active_context WHERE session_id=?1 ORDER BY position DESC LIMIT (?2+0)",
         )?
-        .query_map((sid, limit), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-        .collect::<rusqlite::Result<_>>()?
+        .query_map((sid, limit), map_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?
     } else if let Some(before) = before {
         conn.prepare_cached(
             "SELECT position, node_id, item_id, kind FROM active_context WHERE session_id=?1 AND position<?2 ORDER BY position DESC LIMIT (?3+0)",
         )?
-        .query_map((sid, before, limit), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-        .collect::<rusqlite::Result<_>>()?
+        .query_map((sid, before, limit), map_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?
     } else {
         conn.prepare_cached(
             "SELECT position, node_id, item_id, kind FROM active_context WHERE session_id=?1 AND position>?2 ORDER BY position ASC LIMIT (?3+0)",
         )?
-        .query_map((sid, after.unwrap_or(0), limit), |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?
+        .query_map((sid, after.unwrap_or(0), limit), map_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?
     };
     if tail || before.is_some() {
         rows.reverse();
@@ -2102,26 +2131,12 @@ pub fn fork_session_from_node(
     let src = session(conn, src_sid)?;
     let (model_id, reasoning_effort, cache_ttl, validate_modalities) = match model_override {
         Some((mid, eff, ttl)) => {
-            let (modalities, efforts, cache_ttls, protocol) =
-                crate::catalog::available_capabilities(conn, mid)?;
-            if let Some(ref effort) = eff
-                && !efforts
-                    .as_array()
-                    .is_some_and(|opts| opts.iter().any(|v| v.as_str() == Some(effort)))
-            {
-                return Err(Error::bad(format!(
-                    "model {mid} does not support effort {effort}; available: {efforts}"
-                )));
-            }
-            if let Some(ref cache_ttl) = ttl
-                && !cache_ttls
-                    .as_array()
-                    .is_some_and(|opts| opts.iter().any(|v| v.as_str() == Some(cache_ttl)))
-            {
-                return Err(Error::bad(format!(
-                    "model {mid} does not support cache_ttl {cache_ttl}; available: {cache_ttls}"
-                )));
-            }
+            let (modalities, protocol) = crate::catalog::validate_model_selection(
+                conn,
+                mid,
+                eff.as_deref(),
+                ttl.as_deref(),
+            )?;
             (mid, eff, ttl, Some((protocol, modalities)))
         }
         None => (src.model_id, src.reasoning_effort, src.cache_ttl, None),

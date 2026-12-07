@@ -165,6 +165,30 @@ pub(crate) fn capability_columns(
     ))
 }
 
+pub fn validate_model_selection(
+    conn: &Connection,
+    id: ModelId,
+    reasoning_effort: Option<&str>,
+    cache_ttl: Option<&str>,
+) -> Result<(Value, Protocol)> {
+    let (modalities, efforts, cache_ttls, protocol) = available_capabilities(conn, id)?;
+    for (label, value, allowed) in [
+        ("effort", reasoning_effort, &efforts),
+        ("cache_ttl", cache_ttl, &cache_ttls),
+    ] {
+        if let Some(val) = value
+            && !allowed
+                .as_array()
+                .is_some_and(|opts| opts.iter().any(|v| v.as_str() == Some(val)))
+        {
+            return Err(Error::bad(format!(
+                "model {id} does not support {label} {val}; available: {allowed}"
+            )));
+        }
+    }
+    Ok((modalities, protocol))
+}
+
 pub fn available_capabilities(
     conn: &Connection,
     id: ModelId,

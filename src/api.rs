@@ -165,28 +165,51 @@ impl Selection {
         let Some(id) = self.model_id else {
             return Err(Error::bad("model_id is required"));
         };
-        let (modalities, efforts, cache_ttls, protocol) =
-            crate::catalog::available_capabilities(conn, id)?;
-        if let Some(effort) = &self.reasoning_effort
-            && !efforts
-                .as_array()
-                .is_some_and(|opts| opts.iter().any(|v| v.as_str() == Some(effort)))
-        {
-            return Err(Error::bad(format!(
-                "model {id} does not support effort {effort}; available: {efforts}"
-            )));
-        }
-        if let Some(cache_ttl) = &self.cache_ttl
-            && !cache_ttls
-                .as_array()
-                .is_some_and(|opts| opts.iter().any(|v| v.as_str() == Some(cache_ttl)))
-        {
-            return Err(Error::bad(format!(
-                "model {id} does not support cache_ttl {cache_ttl}; available: {cache_ttls}"
-            )));
-        }
-        Ok((modalities, protocol))
+        crate::catalog::validate_model_selection(
+            conn,
+            id,
+            self.reasoning_effort.as_deref(),
+            self.cache_ttl.as_deref(),
+        )
     }
+}
+
+pub(crate) async fn sync_session_if_clustered(app: &App, sid: SessionId) -> Result<()> {
+    if app.exec.presence().known_peer_count() > 0 {
+        app.cluster.sync_session_on_demand(sid).await?;
+    }
+    Ok(())
+}
+
+fn parse_opt_id<T: std::str::FromStr<Err = String>>(
+    fields: &mut Map<String, Value>,
+    key: &str,
+    expected_desc: &str,
+    allow_null: bool,
+) -> Result<Option<T>> {
+    match fields.remove(key) {
+        None => Ok(None),
+        Some(Value::Null) if allow_null => Ok(None),
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| Error::bad(format!("{key} must be {expected_desc}")))?;
+            Ok(Some(
+                s.parse()
+                    .map_err(|e: String| Error::bad(format!("invalid {key}: {e}")))?,
+            ))
+        }
+    }
+}
+
+fn check_view_token(s: &store::Store, sid: SessionId, expected: Option<&str>) -> Result<String> {
+    let view = s.view_token(sid);
+    if let Some(exp) = expected
+        && exp != view
+    {
+        return Err(Error::conflict("history view changed; reload from tail"));
+    }
+    Ok(view)
 }
 
 fn extract_title(fields: &mut Map<String, Value>) -> Result<Option<String>> {
@@ -233,18 +256,8 @@ async fn create_session(
 ) -> Result<(StatusCode, Json<Session>)> {
     let mut fields = body.map(|x| x.0).unwrap_or_default();
     let title = extract_title(&mut fields)?.unwrap_or_default();
-    let profile_id: Option<ProfileId> = match fields.remove("profile_id") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let s = v
-                .as_str()
-                .ok_or_else(|| Error::bad("profile_id must be a prf_ ID string"))?;
-            Some(
-                s.parse()
-                    .map_err(|e: String| Error::bad(format!("invalid profile_id: {e}")))?,
-            )
-        }
-    };
+    let profile_id: Option<ProfileId> =
+        parse_opt_id(&mut fields, "profile_id", "a prf_ ID string", true)?;
     let explicit_extensions = extract_extensions(&mut fields)?;
     let created = app
         .db
@@ -318,9 +331,7 @@ async fn create_session(
 }
 
 async fn get_session(State(app): State<App>, Path(sid): Path<SessionId>) -> Result<Json<Session>> {
-    if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.sync_session_on_demand(sid).await?;
-    }
+    sync_session_if_clustered(&app, sid).await?;
     app.db
         .call(move |s| Ok(Json(s.session_view(session(&s.conn, sid)?))))
         .await
@@ -358,18 +369,8 @@ pub(crate) async fn patch_session_local(
         || fields.contains_key("cache_ttl");
     let title = extract_title(&mut fields)?;
     let extensions_req = extract_extensions(&mut fields)?;
-    let active_head_req: Option<crate::id::ContextNodeId> = match fields.remove("active_head") {
-        None => None,
-        Some(v) => {
-            let s = v
-                .as_str()
-                .ok_or_else(|| Error::bad("active_head must be a ctx_ ID string"))?;
-            Some(
-                s.parse()
-                    .map_err(|e: String| Error::bad(format!("invalid active_head: {e}")))?,
-            )
-        }
-    };
+    let active_head_req: Option<ContextNodeId> =
+        parse_opt_id(&mut fields, "active_head", "a ctx_ ID string", false)?;
     app.db
         .write(
             move |conn| {
@@ -475,11 +476,7 @@ pub(crate) async fn patch_session_local(
                     s.streams
                         .publish_session(sid, "session.reset", json!({ "view": view }));
                 }
-                let view = s.session_view(updated);
-                let data = json!(view);
-                s.streams.publish_session(sid, "session.updated", data.clone());
-                s.publish_global("session.updated", data);
-                Ok(view)
+                Ok(s.publish_session_updated(sid, updated))
             },
         )
         .await
@@ -492,30 +489,10 @@ async fn fork_session(
 ) -> Result<(StatusCode, Json<Session>)> {
     let mut fields = body.map(|x| x.0).unwrap_or_default();
     let title_override = extract_title(&mut fields)?;
-    let from_head_req: Option<ContextNodeId> = match fields.remove("from_head") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let s = v
-                .as_str()
-                .ok_or_else(|| Error::bad("from_head must be a ctx_ ID string"))?;
-            Some(
-                s.parse()
-                    .map_err(|e: String| Error::bad(format!("invalid from_head: {e}")))?,
-            )
-        }
-    };
-    let from_item_req: Option<ItemId> = match fields.remove("from_item") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let s = v
-                .as_str()
-                .ok_or_else(|| Error::bad("from_item must be an itm_ ID string"))?;
-            Some(
-                s.parse()
-                    .map_err(|e: String| Error::bad(format!("invalid from_item: {e}")))?,
-            )
-        }
-    };
+    let from_head_req: Option<ContextNodeId> =
+        parse_opt_id(&mut fields, "from_head", "a ctx_ ID string", true)?;
+    let from_item_req: Option<ItemId> =
+        parse_opt_id(&mut fields, "from_item", "an itm_ ID string", true)?;
     if from_head_req.is_some() && from_item_req.is_some() {
         return Err(Error::bad("specify at most one of from_head or from_item"));
     }
@@ -602,9 +579,7 @@ async fn delete_branch(
     State(app): State<App>,
     Path((sid, head_id)): Path<(SessionId, ContextNodeId)>,
 ) -> Result<Json<Session>> {
-    if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.sync_session_on_demand(sid).await?;
-    }
+    sync_session_if_clustered(&app, sid).await?;
     let delete_gate = app.exec.acquire_delete_gate(sid).await?;
     app.workers
         .clone()
@@ -623,22 +598,14 @@ async fn finish_delete_branch(
         .db
         .call(move |s| {
             let current = session(&s.conn, sid)?;
-            if s.is_local_busy(sid)
-                || matches!(current.status, SessionStatus::Running | SessionStatus::Pausing)
-                || s.presence.local_owner(sid).is_some()
-                || s.presence.remote_owner(sid).is_some()
-            {
+            if s.is_session_busy(sid, &current.status) {
                 return Err(Error::conflict(
                     "pause the session and stop active tasks before deleting a branch",
                 ));
             }
             s.transaction(|tx| crate::cluster::ledger::prune_session_branch(tx, sid, head_id))?;
             let updated = session(&s.conn, sid)?;
-            let view = s.session_view(updated);
-            let data = json!(view);
-            s.streams.publish_session(sid, "session.updated", data.clone());
-            s.publish_global("session.updated", data);
-            Ok(view)
+            Ok(s.publish_session_updated(sid, updated))
         })
         .await;
     delete_gate.release_now().await;
@@ -649,9 +616,7 @@ async fn delete_session(
     State(app): State<App>,
     Path(sid): Path<SessionId>,
 ) -> Result<StatusCode> {
-    if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.sync_session_on_demand(sid).await?;
-    }
+    sync_session_if_clustered(&app, sid).await?;
     let delete_gate = app.exec.acquire_delete_gate(sid).await?;
     // The SQLite job can outlive its HTTP caller. Keep its grant through commit or rollback.
     app.extensions.scratch.clear_session(sid);
@@ -667,11 +632,7 @@ async fn finish_delete(app: App, sid: SessionId, delete_gate: DeleteGateGuard) -
         .db
         .call(move |s| {
             let current = session(&s.conn, sid)?;
-            if s.is_local_busy(sid)
-                || matches!(current.status, SessionStatus::Running | SessionStatus::Pausing)
-                || s.presence.local_owner(sid).is_some()
-                || s.presence.remote_owner(sid).is_some()
-            {
+            if s.is_session_busy(sid, &current.status) {
                 return Err(Error::conflict(
                     "pause the session and stop active tasks before deleting",
                 ));
@@ -784,10 +745,7 @@ async fn enqueue(
                         "graph.updated",
                         json!({ "view": view, "node_id": nid }),
                     );
-                    let sv = s.session_view(updated);
-                    let data = json!(sv);
-                    s.streams.publish_session(sid, "session.updated", data.clone());
-                    s.publish_global("session.updated", data);
+                    s.publish_session_updated(sid, updated);
                     Ok((id, nid))
                 },
             )
@@ -800,29 +758,19 @@ async fn enqueue(
             }),
         ));
     }
-    let (status, id) = if app.exec.presence().known_peer_count() == 0 {
-        match app.db.enqueue(sid, message.content, key).await? {
-            store::Enqueued::Created(id) => (StatusCode::CREATED, id),
-            store::Enqueued::Existing(id) => (StatusCode::OK, id),
-        }
+    let (created, id) = if app.exec.presence().known_peer_count() > 0
+        && let WriterTarget::Remote(peer_id) = app.exec.resolve_session_writer(sid, false).await?
+    {
+        app.exec
+            .enqueue_remote(&peer_id, sid, message.content, key)
+            .await?
     } else {
-        match app.exec.resolve_session_writer(sid, false).await? {
-            WriterTarget::Remote(peer_id) => {
-                match app
-                    .exec
-                    .enqueue_remote(&peer_id, sid, message.content, key)
-                    .await?
-                {
-                    (true, id) => (StatusCode::CREATED, id),
-                    (false, id) => (StatusCode::OK, id),
-                }
-            }
-            WriterTarget::Local => match app.db.enqueue(sid, message.content, key).await? {
-                store::Enqueued::Created(id) => (StatusCode::CREATED, id),
-                store::Enqueued::Existing(id) => (StatusCode::OK, id),
-            },
+        match app.db.enqueue(sid, message.content, key).await? {
+            store::Enqueued::Created(id) => (true, id),
+            store::Enqueued::Existing(id) => (false, id),
         }
     };
+    let status = if created { StatusCode::CREATED } else { StatusCode::OK };
     Ok((status, Json(MessageId { id, node_id: None })))
 }
 #[derive(Deserialize)]
@@ -895,9 +843,7 @@ async fn messages(
     ) {
         return Err(Error::bad("unknown message status"));
     }
-    if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.sync_session_on_demand(sid).await?;
-    }
+    sync_session_if_clustered(&app, sid).await?;
     app.db
         .call(move |s| {
             session(&s.conn, sid)?;
@@ -1182,21 +1128,14 @@ async fn history(
     let has_filter = page.q.as_deref().is_some_and(|s| !s.trim().is_empty())
         || parsed_kinds.as_ref().is_some_and(|v| !v.is_empty())
         || page.all_branches;
-    if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.sync_session_on_demand(sid).await?;
-    }
+    sync_session_if_clustered(&app, sid).await?;
     let expected_view = page.view.clone();
     let db = app.db.clone();
     let (body, view) = app
         .db
         .call(move |s| {
             session(&s.conn, sid)?;
-            let view = s.view_token(sid);
-            if let Some(expected) = expected_view.as_deref()
-                && expected != view
-            {
-                return Err(Error::conflict("history view changed; reload from tail"));
-            }
+            let view = check_view_token(s, sid, expected_view.as_deref())?;
             let items = if let Some(ref ids) = parsed_ids {
                 store::history_by_ids(&s.conn, sid, ids)?
             } else if has_filter {
@@ -1243,21 +1182,14 @@ async fn context(
             "expected after >= 0, before > 0, and limit 1..200",
         ));
     }
-    if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.sync_session_on_demand(sid).await?;
-    }
+    sync_session_if_clustered(&app, sid).await?;
     let expected_view = page.view.clone();
     let db = app.db.clone();
     let (body, view) = app
         .db
         .call(move |s| {
             session(&s.conn, sid)?;
-            let view = s.view_token(sid);
-            if let Some(expected) = expected_view.as_deref()
-                && expected != view
-            {
-                return Err(Error::conflict("history view changed; reload from tail"));
-            }
+            let view = check_view_token(s, sid, expected_view.as_deref())?;
             let items = store::context_snapshot(
                 &s.conn,
                 sid,
@@ -1284,9 +1216,7 @@ async fn list_tasks(
     Path(sid): Path<SessionId>,
     Query(q): Query<ListTasksQuery>,
 ) -> Result<Json<Value>> {
-    if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.sync_session_on_demand(sid).await?;
-    }
+    sync_session_if_clustered(&app, sid).await?;
     app.exec.list_tasks(sid, q.include_output).await.map(Json)
 }
 
@@ -1294,9 +1224,7 @@ async fn get_task(
     State(app): State<App>,
     Path((sid, tid)): Path<(SessionId, String)>,
 ) -> Result<Json<Value>> {
-    if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.sync_session_on_demand(sid).await?;
-    }
+    sync_session_if_clustered(&app, sid).await?;
     app.exec.get_task(sid, tid).await.map(Json)
 }
 
@@ -1304,8 +1232,6 @@ async fn kill_task(
     State(app): State<App>,
     Path((sid, tid)): Path<(SessionId, String)>,
 ) -> Result<Json<Value>> {
-    if app.exec.presence().known_peer_count() > 0 {
-        app.cluster.sync_session_on_demand(sid).await?;
-    }
+    sync_session_if_clustered(&app, sid).await?;
     app.exec.kill_task(sid, tid).await.map(Json)
 }

@@ -920,12 +920,7 @@ fn check_session_after(
                 _ => Ok(()),
             };
             if let Err(err) = checked {
-                let status = if err.0 == StatusCode::BAD_REQUEST {
-                    StatusCode::CONFLICT
-                } else {
-                    err.0
-                };
-                return Err(Error(status, format!("item {id}: {err}")));
+                return Err(bad_to_conflict("item", id, err));
             }
         }
     }
@@ -942,16 +937,20 @@ fn check_session_after(
             let nid: crate::id::ContextNodeId = row.get(0)?;
             let payload: Value = row.get(1)?;
             if let Err(err) = validate_message(conn, &payload["content"], protocol, modalities) {
-                let status = if err.0 == StatusCode::BAD_REQUEST {
-                    StatusCode::CONFLICT
-                } else {
-                    err.0
-                };
-                return Err(Error(status, format!("content_block {nid}: {err}")));
+                return Err(bad_to_conflict("content_block", nid, err));
             }
         }
     }
     Ok(())
+}
+
+fn bad_to_conflict(label: &str, id: impl std::fmt::Display, err: Error) -> Error {
+    let status = if err.0 == StatusCode::BAD_REQUEST {
+        StatusCode::CONFLICT
+    } else {
+        err.0
+    };
+    Error(status, format!("{label} {id}: {err}"))
 }
 
 #[derive(serde::Deserialize)]

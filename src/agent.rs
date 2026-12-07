@@ -268,6 +268,84 @@ impl App {
     }
 }
 
+fn ensure_not_deleted(conn: &rusqlite::Connection, sid: SessionId) -> Result<()> {
+    if conn
+        .prepare_cached("SELECT deleted FROM sessions WHERE id=?")?
+        .query_row([sid], |r| r.get::<_, bool>(0))?
+    {
+        return Err(Error::conflict("session deleted"));
+    }
+    Ok(())
+}
+
+fn persist_step_state(
+    conn: &mut store::DbTx<'_>,
+    sid: SessionId,
+    state: &str,
+    err_override: &str,
+) -> Result<i64> {
+    let now = crate::utc::now_ms();
+    if matches!(state, "idle" | "paused") {
+        let status_ts = conn.tick_hlc()?;
+        let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
+        conn.prepare_cached(
+            "UPDATE sessions
+             SET status=?2,
+                 last_error=CASE WHEN ?2='paused' THEN coalesce(nullif(?6,''), nullif(local_error,''), last_error) ELSE '' END,
+                 local_status=NULL,
+                 local_error='',
+                 updated_at=max(updated_at,?3),
+                 status_ts=?4,
+                 sync_rev=?5
+             WHERE id=?1",
+        )?
+        .execute((sid, state, now, status_ts, rev, err_override))?;
+        conn.stage_catalog();
+    } else {
+        conn.set_session_local_status(sid, "running", "", now)?;
+    }
+    Ok(now)
+}
+
+fn finalize_run_state(
+    s: &mut Store,
+    sid: SessionId,
+    run_gen: u64,
+    state: &str,
+    now: i64,
+) -> Result<()> {
+    if s.active.get(&sid).is_some_and(|c| c.run_gen == run_gen) {
+        s.active.remove(&sid);
+    }
+    if state == "idle" {
+        s.refresh_local_presence_with(sid, SessionStatus::Idle, "", now);
+        s.notify_status(sid, "idle", "", now);
+    } else {
+        s.refresh_local_presence(sid);
+        let info = session(&s.conn, sid)?;
+        s.notify_status(sid, state, &info.last_error, now);
+    }
+    Ok(())
+}
+
+async fn finish_fallback_report(
+    db: &store::Db,
+    report: Option<Arc<Mutex<calls::Report>>>,
+    call_id: crate::id::CallId,
+    finished_at: i64,
+) {
+    if let Some(report) = report {
+        let _ = db
+            .call(move |s| {
+                report
+                    .lock()
+                    .unwrap()
+                    .finish(&mut s.tx(), call_id, "succeeded", None, finished_at)
+            })
+            .await;
+    }
+}
+
 fn pause_failed_run(s: &mut Store, sid: SessionId, control: &Control, problem: Error) -> Result<()> {
     let Ok(current) = session(&s.conn, sid) else {
         return Ok(());
@@ -455,15 +533,9 @@ impl App {
                         if soft_pre.is_cancelled() {
                             return Err(Error::conflict("paused"));
                         }
-                        if conn
-                            .prepare_cached("SELECT deleted FROM sessions WHERE id=?")?
-                            .query_row([sid], |r| r.get::<_, bool>(0))?
-                        {
-                            return Err(Error::conflict("session deleted"));
-                        }
+                        ensure_not_deleted(conn, sid)?;
                         store::take_pending(conn, sid)?;
-                        let needed = store::needs_model(conn, sid)?;
-                        if !needed {
+                        if !store::needs_model(conn, sid)? {
                             let now = crate::utc::now_ms();
                             conn.set_session_durable_status(sid, "idle", "", now)?;
                             return Ok(Err(now));
@@ -473,11 +545,7 @@ impl App {
                     move |s, outcome| match outcome {
                         Ok(()) => Ok(true),
                         Err(now) => {
-                            if s.active.get(&sid).is_some_and(|c| c.run_gen == run_gen) {
-                                s.active.remove(&sid);
-                            }
-                            s.refresh_local_presence_with(sid, SessionStatus::Idle, "", now);
-                            s.notify_status(sid, "idle", "", now);
+                            finalize_run_state(s, sid, run_gen, "idle", now)?;
                             Ok(false)
                         }
                     },
@@ -507,16 +575,10 @@ impl App {
                         if soft.is_cancelled() {
                             return Err(Error::conflict("paused"));
                         }
-                        if conn
-                            .prepare_cached("SELECT deleted FROM sessions WHERE id=?")?
-                            .query_row([sid], |r| r.get::<_, bool>(0))?
-                        {
-                            return Err(Error::conflict("session deleted"));
-                        }
+                        ensure_not_deleted(conn, sid)?;
                         store::take_pending(conn, sid)?;
-                        let needed = store::needs_model(conn, sid)?;
                         // A queued message can be withdrawn before this worker takes it.
-                        if !needed {
+                        if !store::needs_model(conn, sid)? {
                             let now = crate::utc::now_ms();
                             conn.set_session_durable_status(sid, "idle", "", now)?;
                             return Ok(BeginOutcome::Idle(now));
@@ -528,11 +590,7 @@ impl App {
                     move |s, outcome| match outcome {
                         BeginOutcome::Input(input) => Ok(Some(input)),
                         BeginOutcome::Idle(now) => {
-                            if s.active.get(&sid).is_some_and(|c| c.run_gen == run_gen) {
-                                s.active.remove(&sid);
-                            }
-                            s.refresh_local_presence_with(sid, SessionStatus::Idle, "", now);
-                            s.notify_status(sid, "idle", "", now);
+                            finalize_run_state(s, sid, run_gen, "idle", now)?;
                             Ok(None)
                         }
                     },
@@ -640,20 +698,7 @@ impl App {
                 if let Err(err) = result.unwrap_or_else(|e| Err(Error::internal(e.to_string()))) {
                     self.streams.clear_call(sid, call_id, true);
                     output.tasks.shutdown().await;
-                    if let Some(report) = fallback_report {
-                        let _ = self
-                            .db
-                            .call(move |s| {
-                                report.lock().unwrap().finish(
-                                    &mut s.tx(),
-                                    call_id,
-                                    "succeeded",
-                                    None,
-                                    finished_at,
-                                )
-                            })
-                            .await;
-                    }
+                    finish_fallback_report(&self.db, fallback_report, call_id, finished_at).await;
                     return Err(err);
                 }
             }
@@ -780,12 +825,7 @@ impl App {
                     sid,
                     run_gen,
                     move |conn| {
-                        if conn
-                            .prepare_cached("SELECT deleted FROM sessions WHERE id=?")?
-                            .query_row([sid], |r| r.get::<_, bool>(0))?
-                        {
-                            return Err(Error::conflict("session deleted"));
-                        }
+                        ensure_not_deleted(conn, sid)?;
                         if tools {
                             // If a codemode extension attached a custom/checkpoint node onto active_head
                             // during this step, link tool outputs linearly after it to avoid forking.
@@ -873,66 +913,30 @@ impl App {
                         } else {
                             "idle"
                         };
-                        let now = crate::utc::now_ms();
-                        if matches!(state, "idle" | "paused") {
-                            let status_ts = conn.tick_hlc()?;
-                            let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
-                            conn.prepare_cached(
-                                "UPDATE sessions
-                                 SET status=?2,
-                                     last_error=CASE WHEN ?2='paused' THEN coalesce(nullif(?6,''), nullif(local_error,''), last_error) ELSE '' END,
-                                     local_status=NULL,
-                                     local_error='',
-                                     updated_at=max(updated_at,?3),
-                                     status_ts=?4,
-                                     sync_rev=?5
-                                 WHERE id=?1",
-                            )?
-                            .execute((
-                                sid,
-                                state,
-                                now,
-                                status_ts,
-                                rev,
-                                loop_guard_reason.as_deref().unwrap_or(""),
-                            ))?;
-                            conn.stage_catalog();
-                        } else {
-                            conn.set_session_local_status(sid, "running", "", now)?;
-                        }
+                        let now = persist_step_state(
+                            conn,
+                            sid,
+                            state,
+                            loop_guard_reason.as_deref().unwrap_or(""),
+                        )?;
                         Ok((saved, state, now))
                     },
                     move |s, (saved, state, now)| {
                         if let Some(id) = saved {
                             s.item_saved(sid, id)?;
                         }
-                        if !matches!(state, "running" | "settling") {
-                            if s.active.get(&sid).is_some_and(|c| c.run_gen == run_gen) {
-                                s.active.remove(&sid);
-                            }
-                            s.refresh_local_presence(sid);
-                            if state == "idle" {
-                                s.notify_status(sid, "idle", "", now);
-                            } else {
-                                let info = session(&s.conn, sid)?;
-                                s.notify_status(sid, state, &info.last_error, now);
-                            }
+                        let stopped = !matches!(state, "running" | "settling");
+                        if stopped {
+                            finalize_run_state(s, sid, run_gen, state, now)?;
                         }
-                        Ok((!matches!(state, "running" | "settling"), state))
+                        Ok((stopped, state))
                     },
                 )
                 .await
             {
                 Ok(res) => res,
                 Err(err) => {
-                    if let Some(report) = fallback_report {
-                        let _ = self
-                            .db
-                            .call(move |s| {
-                                report.lock().unwrap().finish(&mut s.tx(), call_id, "succeeded", None, finished_at)
-                            })
-                            .await;
-                    }
+                    finish_fallback_report(&self.db, fallback_report, call_id, finished_at).await;
                     return Err(err);
                 }
             };
@@ -956,12 +960,7 @@ impl App {
                         sid,
                         run_gen,
                         move |conn| {
-                            if conn
-                                .prepare_cached("SELECT deleted FROM sessions WHERE id=?")?
-                                .query_row([sid], |r| r.get::<_, bool>(0))?
-                            {
-                                return Err(Error::conflict("session deleted"));
-                            }
+                            ensure_not_deleted(conn, sid)?;
                             let cur_sess = session(conn, sid)?;
                             if let Some(h) = cur_sess.active_head {
                                 crate::cluster::ledger::mark_turn_settled_node(conn, sid, h)?;
@@ -975,40 +974,12 @@ impl App {
                             } else {
                                 "idle"
                             };
-                            let now = crate::utc::now_ms();
-                            if matches!(state, "idle" | "paused") {
-                                let status_ts = conn.tick_hlc()?;
-                                let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
-                                conn.prepare_cached(
-                                    "UPDATE sessions
-                                     SET status=?2,
-                                         last_error=CASE WHEN ?2='paused' THEN coalesce(nullif(local_error,''), last_error) ELSE '' END,
-                                         local_status=NULL,
-                                         local_error='',
-                                         updated_at=max(updated_at,?3),
-                                         status_ts=?4,
-                                         sync_rev=?5
-                                     WHERE id=?1",
-                                )?
-                                .execute((sid, state, now, status_ts, rev))?;
-                                conn.stage_catalog();
-                            } else {
-                                conn.set_session_local_status(sid, "running", "", now)?;
-                            }
+                            let now = persist_step_state(conn, sid, state, "")?;
                             Ok((state, now))
                         },
                         move |s, (state, now)| {
                             if state != "running" {
-                                if s.active.get(&sid).is_some_and(|c| c.run_gen == run_gen) {
-                                    s.active.remove(&sid);
-                                }
-                                s.refresh_local_presence(sid);
-                                if state == "idle" {
-                                    s.notify_status(sid, "idle", "", now);
-                                } else {
-                                    let info = session(&s.conn, sid)?;
-                                    s.notify_status(sid, state, &info.last_error, now);
-                                }
+                                finalize_run_state(s, sid, run_gen, state, now)?;
                             }
                             Ok((state != "running", state))
                         },

@@ -874,20 +874,6 @@ fn has_answer(item: &Value) -> bool {
         })
 }
 
-fn assert_active_head(
-    conn: &rusqlite::Connection,
-    sid: SessionId,
-    expected_head: Option<ContextNodeId>,
-) -> Result<()> {
-    let cur_head: Option<ContextNodeId> = conn
-        .prepare_cached("SELECT active_head FROM sessions WHERE id=? AND deleted=0")?
-        .query_row([sid], |r| r.get(0))?;
-    if cur_head != expected_head {
-        return Err(Error::conflict("session branch changed during execution"));
-    }
-    Ok(())
-}
-
 impl App {
     pub async fn stream(
         &self,
@@ -1305,7 +1291,7 @@ impl App {
                 sid,
                 run_gen,
                 move |conn| {
-                    assert_active_head(conn, sid, expected_head)?;
+                    store::check_active_head(conn, sid, Some(expected_head))?;
                     let existing: Option<crate::id::ItemId> = conn
                         .query_row(
                             "SELECT id FROM items WHERE session_id=? AND kind='function_call'
@@ -1392,7 +1378,7 @@ impl App {
                     sid,
                     run_gen,
                     move |conn| {
-                        assert_active_head(conn, sid, expected_head)?;
+                        store::check_active_head(conn, sid, Some(expected_head))?;
                         let sql =
                             "SELECT payload FROM items WHERE session_id=? AND kind='function_call'
                            AND json_extract(payload,'$.call_id')=? LIMIT 1";
