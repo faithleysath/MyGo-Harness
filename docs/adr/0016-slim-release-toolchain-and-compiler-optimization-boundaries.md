@@ -26,6 +26,6 @@
 
 ## 后果与推翻条件
 
-- **收益**：在引入全栈后量子密码（`X25519MLKEM768` + `ML-DSA-65` + `SLH-DSA-SHA2-128s` + `Argon2id`）并彻底剔除 `ring` 后，macOS arm64 稳定版单二进制仍控制在 **8.0 MiB**（原 `ring` 版 Nightly `build-std` 为 6.32 MiB，开启 Nightly `build-std` 与传输压缩包后下载体积约 3.5–4.5 MiB），运行期完整保留 OS 懒加载、干净文件页回收与多进程代码共享；Linux 摆脱宿主机 OpenSSL 依赖、Windows 摆脱外部 VC 运行库依赖；6 个平台 100% 确定性可复现构建且零 UPX 运维/误报隐患。
+- **收益**：在引入全栈后量子密码（`X25519MLKEM768` + `ML-DSA-65` + `SLH-DSA-SHA2-128s` + `Argon2id`）、原生多父上下文图、无限画布与 L1–L4 QuickJS 扩展生态并剔除 `ring`、`chrono`、`tracing-subscriber`、`async-stream`、`axum/json`+`query` 与编译期压缩内嵌资产后，macOS arm64 稳定版单二进制控制在 **8.87 MiB**（优化前 9.12 MiB，净减 259 KiB；开启 Nightly `build-std` 与传输压缩包后下载体积约 3.5–4.5 MiB），运行期完整保留 OS 懒加载、干净文件页回收与多进程代码共享；Linux 摆脱宿主机 OpenSSL 依赖、Windows 摆脱外部 VC 运行库依赖；6 个平台 100% 确定性可复现构建且零 UPX 运维/误报隐患。
 - **代价 / 边界**：解压安装后磁盘多占约 3.5 MiB（换取宝贵的 3–5 MiB 物理 RAM 与零启动开销）；发版二进制触发 `panic` 时直接硬件中止、无 panic 文案与行号（排障依赖本地稳定版复现或日志）；无 UPnP 时极少数依赖路由器 UPnP 映射的 NAT 退回 Relay 中继；`-Oz` 重编 `std` 让 64 并发 SSE 扇出微增约 1 ms。
 - **何时重新评估**：若 `build-std` 在稳定版转正，立即把 `release.yml` 切回稳定版；若线上高频出现无法复现的崩溃需 panic 栈，可去掉 `panic=immediate-abort`；仅当未来出现持续跑满单核 CPU 的本地计算瓶颈且能跨平台自动化验证 profile 时，再重新评估 PGO。

@@ -2,7 +2,7 @@
 
 - **状态**：Accepted
 - **日期**：2026-12-06
-- **演进节点**：`e69d898`（M0 接缝收口）、`2b3e58b`（M1 原生多父上下文图、Agent Profile、终态 Schema `v5` 与 `wire v6`）
+- **演进节点**：`e69d898`（M0 接缝收口）、`2b3e58b`（M1 原生多父上下文图、Agent Profile、终态 Schema `v5` 与 `wire v6`）、`d192096` / `f992136`（彻底移除历史 `context_nodes.parent_id` 列/索引/线字段，`context_edges` 为唯一拓扑真源，统一 `LoadedGraph::load`）
 - **相关位置**：`schema.sql`、`src/graph.rs`、`src/profiles.rs`、`src/api.rs`、`src/agent.rs`、`src/cluster/wire.rs`、`src/cluster/sync.rs`
 
 ## 背景与问题
@@ -12,7 +12,7 @@
 ## 决策
 
 1. **多父 DAG（`context_edges`）与确定性主父前缀展开**：
-   - `context_nodes` 演进为多态节点表，支持 `item`、`system_block`、`content_block`、`checkpoint`、`custom` 五类节点；父子拓扑关系由独立的只增边表 `context_edges(session_id, child_id, parent_id, ord, ...)` 表达（`ord = 0` 为主父，`ord > 0` 为次父），写边前强制执行图防环检测。
+   - `context_nodes` 演进为多态节点表，支持 `item`、`system_block`、`content_block`、`checkpoint`、`custom` 五类节点；父子拓扑关系由独立的只增边表 `context_edges(session_id, child_id, parent_id, ord, ...)` 唯一表达（`ord = 0` 为主父，`ord > 0` 为次父），已彻底移除历史遗留的 `context_nodes.parent_id` 列、索引及 `ContextNodeWire.parent_id` 线字段，写边前强制执行图防环检测，并由 `LoadedGraph::load` 统一投影、画布视图与分叉克隆的图读取。
    - 重建 `active_context` 时严格按**主父链优先、公共祖先去重（首次访问生效）**规则线性展开，并从最近活跃 `checkpoint` 折叠旧祖先（同时保留所有关联 `system_block` 与检查点之后的完整活跃尾巴），再将未持久化的临时上下文尾注追加在 `ephemeral_tail` 轨道，保证主父链字节前缀缓存零变化。
 2. **数据面与视图面解耦 + `session_mut` 独立同步向量（`wire v6`）**：
    - 画布坐标、折叠态与高亮颜色存入独立 LWW 表 `node_layout`，更新 `PATCH /sessions/{sid}/graph/layout` 绝不递增 `view_rev`、不触发 `session.reset`，也不打扰 LLM 请求。

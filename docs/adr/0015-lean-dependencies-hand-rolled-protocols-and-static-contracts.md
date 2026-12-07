@@ -2,8 +2,8 @@
 
 - **状态**：Accepted
 - **日期**：2026-12-05
-- **演进节点**：`fbba290`（链接平台 SQLite）→ `967df9b`（Scalar CDN+SRI、删 `chrono-tz`）→ `7eaccb9`（Tier 1–3 连砍 12 个重依赖、手写 MCP/OAuth/CLI、静态 `openapi.json`）→ `6d0b074` / `437775a` / `dac6326`（单依赖 Preact WebUI 与零依赖 `appStore.ts`）→ `af933e4`（152 行零依赖 `heap.rs`）
-- **相关位置**：`Cargo.toml`、`build.rs`、`src/docs.rs`、`src/openapi.json`、`src/heap.rs`、`src/mcp/client.rs`、`src/mcp/oauth/client.rs`、`web/package.json`、`AGENTS.md`（规则 5、10、12）
+- **演进节点**：`fbba290`（链接平台 SQLite）→ `967df9b`（Scalar CDN+SRI、删 `chrono-tz`）→ `7eaccb9`（Tier 1–3 连砍 12 个重依赖、手写 MCP/OAuth/CLI、静态 `openapi.json`）→ `6d0b074` / `437775a` / `dac6326`（单依赖 Preact WebUI 与零依赖 `appStore.ts`）→ `af933e4`（152 行零依赖 `heap.rs`）→ `ce15cc1` / `fdb8a8f` / `f992136`（再砍 `chrono`、`tracing-subscriber`、`async-stream`、`axum/json`+`query`，`build.rs` 编译期压缩 `openapi.json`/`schema.sql`，OAuth 复用 `aws-lc-rs` SHA-256）
+- **相关位置**：`Cargo.toml`、`build.rs`、`src/main.rs`、`src/utc.rs`、`src/docs.rs`、`src/openapi.json`、`src/heap.rs`、`src/mcp/client.rs`、`src/mcp/oauth/client.rs`、`web/package.json`、`AGENTS.md`（规则 5、10、12）
 
 ## 背景与问题
 
@@ -13,9 +13,9 @@
 
 全栈贯彻**克制依赖、宁用几百行清晰可控代码换掉重型黑盒框架**的工程底色：
 
-1. **手写轻量核心协议与工具层（`7eaccb9`）**：移除 `rmcp`、`oauth2`、`clap`、`bigdecimal`、`chrono-tz`、`regex-lite`、`process-wrap`、`async-trait`、`sse-stream` 等 12 个重依赖，改为自研精简 MCP 客户端、受 SSRF 保护的 OAuth 2.1 客户端、统一 `CliArgs` 参数解析、纯整数 UTC 计费与原生进程笼。
-2. **链接平台 SQLite（`fbba290`）**：放弃 `rusqlite/bundled`（省去整份内嵌 C 源码编译与约 1 MiB 体积），macOS/Linux 链接系统 `libsqlite3`，Windows 经 `build.rs` 链接系统 `winsqlite3`（x86 切 C ABI 变体）。
-3. **静态内嵌 `openapi.json` + CDN-SRI Scalar（`967df9b`、`7eaccb9`）**：彻底移除 `utoipa` / `utoipa-axum`，将去缩进的 `src/openapi.json`（约 124 KiB）经 `include_bytes!` 直接静态内嵌，且**不盲目返回 pre-gzip**（`codemode` 的 `n.mygo.request('/openapi.json')` 进程内直调与裸 `curl` 均不自动解压 gzip；而发版压缩包 `.dmg`/`.tar.gz`/`.zip` 本身已将其压至约 22–28 KiB）；`/docs` 页通过 SRI 哈希从 jsDelivr/npmmirror 加载 Scalar，绝不把数 MB 文档前端焊进二进制。
+1. **手写轻量核心协议与工具层（`7eaccb9`、`fdb8a8f`、`f992136`）**：先后移除 `rmcp`、`oauth2`、`clap`、`bigdecimal`、`chrono-tz`、`chrono`、`tracing-subscriber`、`async-stream`、`axum` 的 `json`/`query` 特性（连带剔除 `serde_path_to_error`、`serde_urlencoded`、`sharded-slab`、`iana-time-zone`）、`regex-lite`、`process-wrap`、`async-trait`、`sse-stream` 等重依赖，改为自研精简 MCP/OAuth 2.1 客户端（复用既有 `aws-lc-rs` SHA-256）、统一 `CliArgs` 与共用 CLI 客户端、零依赖 `src/utc.rs` UTC 日历/RFC3339/HTTP-date 解析、轻量 `Json<T>`/`Query<T>`/`StderrSubscriber`、`futures_util::stream::unfold` 惰性流、纯整数 UTC 计费与原生进程笼。
+2. **链接平台 SQLite（`fbba290`、`ce15cc1`）**：放弃 `rusqlite/bundled`（省去整份内嵌 C 源码编译与约 1 MiB 体积），macOS/Linux 链接系统 `libsqlite3`，Windows 经 `build.rs` 链接系统 `winsqlite3`（x86 切 C ABI 变体）；独占连接语句缓存容量由 64 提升至 256 以覆盖全套扩展/图谱热查询。
+3. **编译期压缩 `openapi.json`/`schema.sql` + CDN-SRI Scalar（`967df9b`、`7eaccb9`、`ce15cc1`）**：彻底移除 `utoipa` / `utoipa-axum`，源码保持可读格式化，由 `build.rs` 零依赖在编译期压缩 `src/openapi.json`（~347 KiB → ~182 KiB）与 `schema.sql` 到 `OUT_DIR` 后经 `include_bytes!`/`include_str!` 静态内嵌，且**不盲目返回 pre-gzip**（`codemode` 的 `n.mygo.request('/openapi.json')` 进程内直调与裸 `curl` 均不自动解压 gzip；而发版压缩包 `.dmg`/`.tar.gz`/`.zip` 本身已将其压至约 22–28 KiB）；`/docs` 页通过 SRI 哈希从 jsDelivr/npmmirror 加载 Scalar，绝不把数 MB 文档前端焊进二进制。
 4. **零依赖 RSS 卫生（`src/heap.rs`）与单依赖内嵌 WebUI（`web/`）**：不引入 `jemalloc`/`mimalloc`，仅用 152 行 `Direct` 分配器在 macOS 把 `>= 32 KiB` 分配直走 `mmap`/`munmap`（绕开 Apple medium zone 滞留 RSS）、Linux glibc 辅以 `malloc_trim(0)`；WebUI 运行时**仅依赖 `preact@11`**，自研零依赖 `appStore.ts`、线性扫描 JSX Markdown（无 `dangerouslySetInnerHTML`）与引用计数 `mediaCache`，编译期预 gzip + FNV-1a ETag 内嵌且不把 `src/webui/` 纳入 Git 污染仓库。
 
 ## 放弃的方案与原因
