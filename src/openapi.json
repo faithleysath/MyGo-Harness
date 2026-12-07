@@ -12375,7 +12375,8 @@
           "http",
           "proc",
           "mcp",
-          "mygo_api"
+          "mygo_api",
+          "ext"
         ],
         "properties": {
           "fs": {
@@ -12394,8 +12395,7 @@
             "type": "boolean"
           },
           "ext": {
-            "type": "boolean",
-            "default": false
+            "type": "boolean"
           }
         }
       },
