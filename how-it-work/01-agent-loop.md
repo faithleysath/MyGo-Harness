@@ -29,14 +29,14 @@ MyGo Harness 把会话引擎拆得非常干净：**先把账目和排队分开�
 
 那排齐后的上下文怎么存，才能在多台机器同时离线跑时不撞碎？答案像极了 **Git 提交树**：
 
-1. **只增上下文 DAG（`context_nodes`）**：真正进上下文的每条记录落成一个节点（主键 `ctx_<26位后缀>`），记下 `item_id`、深度 `depth` 和指向前一条的父指针 **`parent_id`**（`NULL` 表示从根起步）。平时它是一条直线；就算两台机器断网在同一点强行分头开跑，也只是在共同祖先下面长出两条平行分支，**谁也不用擦掉谁的历史**。
-2. **当前视角与投影（`active_head` -> `active_context`）**：会话行的 `active_head` 指着某颗分支叶节点，[src/cluster/ledger.rs](../src/cluster/ledger.rs) 里的 `reconcile_active_context` 顺着 `parent_id` 回溯展开写进派生表 `active_context`（日常追尾只做增量追加，换分支时直接复用已核验的最近公共祖先 LCA 公共前缀、只替换分叉后的后缀，同时按 LCA 深度保留 `ValidationCache` 前缀免得从头重扫）——这才是直接喂给模型的材料。
+1. **只增上下文 DAG（`context_nodes` + `context_edges`）**：真正进上下文的每条记录落成一个节点（主键 `ctx_<26位后缀>`），在 `context_nodes` 记下 `item_id`、节点类型 `kind` 和深度 `depth`，父子连线统一记在独立的只增边表 **`context_edges(child_id, parent_id, ord)`**（`ord = 0` 是主父，没有父边表示从根起步）。平时它是一条直线；就算两台机器断网在同一点强行分头开跑，也只是在共同祖先下面长出两条平行分支，**谁也不用擦掉谁的历史**。
+2. **当前视角与投影（`active_head` -> `active_context`）**：会话行的 `active_head` 指着某颗分支叶节点，[src/cluster/ledger.rs](../src/cluster/ledger.rs) 里的 `reconcile_active_context`（复用 [src/graph.rs](../src/graph.rs) 的图投影）顺着 `context_edges` 按**主父优先、公共祖先去重**展开写进派生表 `active_context`（日常追尾只做增量追加，换分支时直接复用已核验的最近公共祖先 LCA 公共前缀、只替换分叉后的后缀，同时按 LCA 深度保留 `ValidationCache` 前缀免得从头重扫）——这才是直接喂给模型的材料。
 3. **安全切分支（`session_leaves`）**：所有分支叶节点记在 `session_leaves` 并随 `Session.branches` 返回。会话非运行时可调 `PATCH /sessions/{sid} { "active_head": "ctx_..." }` 切换分支，服务端严格校验目标必须是 `session_leaves` 里的叶节点（禁止插进半截中间节点造成同枝二次分叉），切完后推进视图版本号 `view_rev` 并广播 `session.reset`。
 
 ```
-流水账 items（按发生顺序只增不删）        context_nodes (DAG)              active_context（投影喂模型）
-  #1  user_message（老问题）        ───▶  ctx_1 (parent=NULL)     ───▶   pos 1 -> #1
-  #2  assistant_message             ───▶  ctx_2 (parent=ctx_1)    ───▶   pos 2 -> #2
+流水账 items（按发生顺序只增不删）        context_nodes + context_edges     active_context（投影喂模型）
+  #1  user_message（老问题）        ───▶  ctx_1 (无父边)           ───▶   pos 1 -> #1
+  #2  assistant_message             ───▶  ctx_2 (edge -> ctx_1)    ───▶   pos 2 -> #2
   #3  function_call (A)                   （等整批工具返回后按调用序先存调用、再存结果）
   #4  function_call (B)
   #5  function_call_output (B先完)  ───┐
@@ -47,7 +47,7 @@ MyGo Harness 把会话引擎拆得非常干净：**先把账目和排队分开�
                                                    ▲ active_head
 ```
 
-> **防伪边界与多父扩展**：流水账里的类型分成模型产出和宿主系统写入两类。[src/model.rs](../src/model.rs) 接收上游输出时会自动把 assistant 文本归为 `assistant_message`，同时严格拒收任何冒充 `user_message`、`withdrawal`、`function_call_output`、`codemode_event`、`external_event` 的输出项。当会话进入多分支合流、静态块挂载、`checkpoint` 压缩折叠与画布编排时，底层进一步由独立多父边表 `context_edges` 配合主父优先展开规则承载（详见 [第 10 篇 · 多父上下文图、内置无限画布与 QuickJS 渐进式扩展体系](10-canvas-and-extensions.md)）。
+> **防伪边界与多父扩展**：流水账里的类型分成模型产出和宿主系统写入两类。[src/model.rs](../src/model.rs) 接收上游输出时会自动把 assistant 文本归为 `assistant_message`，同时严格拒收任何冒充 `user_message`、`withdrawal`、`function_call_output`、`codemode_event`、`external_event` 的输出项。同一套 `context_edges` 多父边表与主父优先展开规则也直接承载多分支合流、静态块挂载、`checkpoint` 压缩折叠与画布编排（详见 [第 10 篇 · 多父上下文图、内置无限画布与 QuickJS 渐进式扩展体系](10-canvas-and-extensions.md)）。
 
 ---
 
