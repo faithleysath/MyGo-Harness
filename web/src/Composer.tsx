@@ -2,26 +2,34 @@ import type { TargetedClipboardEvent, TargetedDragEvent, TargetedKeyboardEvent }
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   PROXIED_NODE_ID,
+  apiFetch,
   errorMessage,
   formatBytesCompact,
   formatCost,
   formatDuration,
   formatTokens,
+  formatTps,
   getBranchDiagnostics,
   totalCallTokens,
   totalInputTokens,
 } from "./api.ts";
 import { useI18n } from "./i18n.ts";
-import { Icon } from "./Icons.tsx";
+import { Icon, type IconName } from "./Icons.tsx";
 import { CopyBtn } from "./ui.tsx";
 import type {
   ActiveTask,
   BranchDiagnostics,
   BranchInfo,
   CallsSummary,
+  CanvasNodeView,
   ComposerDraft,
+  ComposerNodeRef,
+  HistoryItem,
+  LlmCallInfo,
   ModelInfo,
   ProviderInfo,
+  SkillSummary,
+  VfsEntryInfo,
 } from "./types.ts";
 import { MenuSelect, useImeGuard } from "./ui.tsx";
 import type { MenuSelectOption } from "./ui.tsx";
@@ -40,6 +48,39 @@ export interface ClusterNodeOption {
   isSelf: boolean;
 }
 
+interface MentionTrigger {
+  kind: "/" | "@";
+  start: number;
+  end: number;
+  query: string;
+}
+
+type MentionOption =
+  | { kind: "skill"; key: string; name: string; subtitle: string }
+  | { kind: "node"; key: string; node: ComposerNodeRef; subtitle: string }
+  | { kind: "file"; key: string; path: string; name: string };
+
+function detectMentionTrigger(text: string, caret: number): MentionTrigger | null {
+  const safeCaret = Math.max(0, Math.min(caret, text.length));
+  const before = text.slice(0, safeCaret);
+  const m = /(?:^|[\s\n])([/@])([^\s\n]*)$/.exec(before);
+  if (!m) return null;
+  const sym = m[1] as "/" | "@";
+  const query = m[2] || "";
+  const start = safeCaret - query.length - 1;
+  return { kind: sym, start, end: safeCaret, query };
+}
+
+function nodeRefIcon(kind: string): IconName {
+  if (kind === "artifact") return "layout";
+  if (kind === "note") return "fileText";
+  if (kind === "table") return "table";
+  if (kind === "attachment") return "paperclip";
+  if (kind.includes("pr")) return "gitPr";
+  if (kind.includes("issue")) return "circleDot";
+  return "box";
+}
+
 export interface ComposerProps {
   branch: BranchInfo;
   providers: ProviderInfo[];
@@ -52,6 +93,11 @@ export interface ComposerProps {
   onToggleTasksOpen: (open: boolean) => void;
   queuedCount: number;
   summary: CallsSummary | null;
+  items?: HistoryItem[];
+  callsById?: Map<string, LlmCallInfo>;
+  graphRefreshNonce?: number;
+  vfsRefreshNonce?: number;
+  skillsRefreshNonce?: number;
   clusterNodes?: ClusterNodeOption[];
   hostNodeId?: string;
   nodeNameById?: Map<string, string>;
@@ -60,6 +106,8 @@ export interface ComposerProps {
   onChangeText: (bid: string, text: string) => void;
   onUploadFiles: (bid: string, files: FileList | null) => void;
   onRemoveAttachment: (bid: string, aid: string) => void;
+  onAttachNodeRef?: (bid: string, node: ComposerNodeRef) => void;
+  onRemoveNodeRef?: (bid: string, nodeId: string) => void;
   onSubmit: (bid: string, startRun: boolean) => void;
   onPause: (mode: "soft" | "hard") => void;
   onKillTask: (tid: string) => void;
@@ -68,6 +116,7 @@ export interface ComposerProps {
     patch: Partial<Pick<BranchInfo, "model_id" | "reasoning_effort" | "cache_ttl">>
   ) => void;
   onOpenUsage: (bid: string) => void;
+  onOpenContext?: () => void;
   onOpenModels?: () => void;
 }
 
@@ -85,6 +134,11 @@ export function Composer({
   onToggleTasksOpen,
   queuedCount,
   summary,
+  items = [],
+  callsById,
+  graphRefreshNonce = 0,
+  vfsRefreshNonce = 0,
+  skillsRefreshNonce = 0,
   clusterNodes = [],
   hostNodeId,
   nodeNameById,
@@ -93,32 +147,229 @@ export function Composer({
   onChangeText,
   onUploadFiles,
   onRemoveAttachment,
+  onAttachNodeRef,
+  onRemoveNodeRef,
   onSubmit,
   onPause,
   onKillTask,
   onPatchBranch,
   onOpenUsage,
+  onOpenContext,
   onOpenModels,
 }: ComposerProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [dragging, setDragging] = useState(false);
   const [diagOpen, setDiagOpen] = useState(false);
   const [diag, setDiag] = useState<BranchDiagnostics | null>(null);
   const [diagLoading, setDiagLoading] = useState(false);
   const [diagErr, setDiagErr] = useState("");
+  const [caretPos, setCaretPos] = useState(0);
+  const [dismissedSig, setDismissedSig] = useState("");
+  const [mentionIdx, setMentionIdx] = useState(0);
+  const [skillsCache, setSkillsCache] = useState<{ nonce: number; list: SkillSummary[] }>({
+    nonce: -1,
+    list: [],
+  });
+  const [atCache, setAtCache] = useState<{
+    key: string;
+    nodes: CanvasNodeView[];
+    files: VfsEntryInfo[];
+  }>({ key: "", nodes: [], files: [] });
   const dragDepthRef = useRef(0);
   const fileRef = useRef<HTMLInputElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
   const tasksAnchorRef = useRef<HTMLDivElement>(null);
   const diagAnchorRef = useRef<HTMLDivElement>(null);
+  const mentionBoxRef = useRef<HTMLDivElement>(null);
   const ime = useImeGuard();
 
   const running = branch.status === "running" || branch.status === "pausing";
   const text = draft.text || "";
   const attachments = draft.attachments || [];
+  const nodeRefs = draft.nodeRefs || [];
   const error = draft.error || "";
-  const hasPayload = Boolean(text.trim() || attachments.length > 0);
+  const hasPayload = Boolean(text.trim() || attachments.length > 0 || nodeRefs.length > 0);
   const busy = uploading || sending;
+
+  const mentionTrigger = useMemo(() => detectMentionTrigger(text, caretPos), [text, caretPos]);
+  const triggerSig = mentionTrigger
+    ? `${mentionTrigger.kind}:${mentionTrigger.start}:${mentionTrigger.query}`
+    : "";
+  const mentionOpen = Boolean(mentionTrigger && triggerSig !== dismissedSig);
+
+  useEffect(() => {
+    if (!mentionOpen || !mentionTrigger) return;
+    let alive = true;
+    if (mentionTrigger.kind === "/") {
+      if (skillsCache.nonce !== skillsRefreshNonce) {
+        apiFetch<SkillSummary[] | { skills?: SkillSummary[] }>("/skills")
+          .then((res) => {
+            if (alive) {
+              const list = Array.isArray(res) ? res : Array.isArray(res?.skills) ? res.skills : [];
+              setSkillsCache({ nonce: skillsRefreshNonce, list });
+            }
+          })
+          .catch(() => {});
+      }
+    } else {
+      const nextKey = `${graphRefreshNonce}:${vfsRefreshNonce}`;
+      if (atCache.key !== nextKey) {
+        Promise.all([
+          apiFetch<CanvasNodeView[] | { nodes?: CanvasNodeView[] }>("/canvas/nodes").catch(() => []),
+          apiFetch<VfsEntryInfo[] | { entries?: VfsEntryInfo[] }>("/vfs?recursive=true").catch(() => []),
+        ]).then(([nodesRes, filesRes]) => {
+          if (!alive) return;
+          const nodes = Array.isArray(nodesRes)
+            ? nodesRes
+            : Array.isArray(nodesRes?.nodes)
+              ? nodesRes.nodes
+              : [];
+          const files = Array.isArray(filesRes)
+            ? filesRes
+            : Array.isArray(filesRes?.entries)
+              ? filesRes.entries
+              : [];
+          const sortedNodes = [...nodes].sort(
+            (a, b) => (b.updated_at || 0) - (a.updated_at || 0)
+          );
+          const filteredFiles = files.filter(
+            (f) =>
+              f.entry_type === "file" &&
+              !f.path.startsWith("/skills/") &&
+              !f.path.startsWith("/artifacts/")
+          );
+          setAtCache({ key: nextKey, nodes: sortedNodes, files: filteredFiles });
+        });
+      }
+    }
+    return () => {
+      alive = false;
+    };
+  }, [mentionOpen, mentionTrigger?.kind, skillsRefreshNonce, graphRefreshNonce, vfsRefreshNonce, skillsCache.nonce, atCache.key]);
+
+  const mentionOptions = useMemo<MentionOption[]>(() => {
+    if (!mentionOpen || !mentionTrigger) return [];
+    const q = mentionTrigger.query.trim().toLowerCase();
+    if (mentionTrigger.kind === "/") {
+      return skillsCache.list
+        .filter(
+          (s) =>
+            !q ||
+            s.name.toLowerCase().includes(q) ||
+            (s.description || "").toLowerCase().includes(q)
+        )
+        .slice(0, 12)
+        .map((s) => ({
+          kind: "skill",
+          key: `skill:${s.name}`,
+          name: s.name,
+          subtitle: s.description || s.path,
+        }));
+    }
+    const opts: MentionOption[] = [];
+    for (const n of atCache.nodes) {
+      const title = n.title || n.kind;
+      if (q && !title.toLowerCase().includes(q) && !n.kind.toLowerCase().includes(q)) continue;
+      opts.push({
+        kind: "node",
+        key: `node:${n.id}`,
+        node: { id: n.id, title, kind: n.kind },
+        subtitle: n.kind,
+      });
+      if (opts.length >= 10) break;
+    }
+    for (const f of atCache.files) {
+      if (q && !f.path.toLowerCase().includes(q) && !f.name.toLowerCase().includes(q)) continue;
+      opts.push({
+        kind: "file",
+        key: `file:${f.path}`,
+        path: f.path,
+        name: f.name,
+      });
+      if (opts.length >= 18) break;
+    }
+    return opts;
+  }, [mentionOpen, mentionTrigger, skillsCache.list, atCache.nodes, atCache.files]);
+
+  useEffect(() => {
+    setMentionIdx(0);
+  }, [triggerSig, mentionOptions.length]);
+
+  useEffect(() => {
+    if (!mentionOpen) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        mentionBoxRef.current &&
+        !mentionBoxRef.current.contains(target) &&
+        taRef.current &&
+        !taRef.current.contains(target)
+      ) {
+        setDismissedSig(triggerSig);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [mentionOpen, triggerSig]);
+
+  const applyMentionOption = (opt: MentionOption) => {
+    if (!mentionTrigger) return;
+    const before = text.slice(0, mentionTrigger.start);
+    const after = text.slice(mentionTrigger.end);
+    if (opt.kind === "skill") {
+      const inserted = `/${opt.name} `;
+      const next = `${before}${inserted}${after}`;
+      const nextCaret = before.length + inserted.length;
+      onChangeText(branch.id, next);
+      setDismissedSig("");
+      setCaretPos(nextCaret);
+      requestAnimationFrame(() => {
+        taRef.current?.focus();
+        taRef.current?.setSelectionRange(nextCaret, nextCaret);
+      });
+      return;
+    }
+    if (opt.kind === "file") {
+      const inserted = `@${opt.path} `;
+      const next = `${before}${inserted}${after}`;
+      const nextCaret = before.length + inserted.length;
+      onChangeText(branch.id, next);
+      setDismissedSig("");
+      setCaretPos(nextCaret);
+      requestAnimationFrame(() => {
+        taRef.current?.focus();
+        taRef.current?.setSelectionRange(nextCaret, nextCaret);
+      });
+      return;
+    }
+    // Canvas node: attach structured node ref & remove raw @query trigger cleanly
+    onAttachNodeRef?.(branch.id, opt.node);
+    const trimmedAfter = after.startsWith(" ") ? after.slice(1) : after;
+    const next = `${before}${trimmedAfter}`;
+    const nextCaret = before.length;
+    onChangeText(branch.id, next);
+    setDismissedSig("");
+    setCaretPos(nextCaret);
+    requestAnimationFrame(() => {
+      taRef.current?.focus();
+      taRef.current?.setSelectionRange(nextCaret, nextCaret);
+    });
+  };
+
+  const triggerAtMenu = () => {
+    const el = taRef.current;
+    const pos = el ? el.selectionStart ?? text.length : text.length;
+    const prefix = pos > 0 && !/[\s\n]$/.test(text.slice(0, pos)) ? " @" : "@";
+    const next = `${text.slice(0, pos)}${prefix}${text.slice(pos)}`;
+    const nextCaret = pos + prefix.length;
+    onChangeText(branch.id, next);
+    setDismissedSig("");
+    setCaretPos(nextCaret);
+    requestAnimationFrame(() => {
+      el?.focus();
+      el?.setSelectionRange(nextCaret, nextCaret);
+    });
+  };
 
   const availableModels = useMemo(
     () => models.filter((m) => !m.archived_at && !m.provider_archived_at),
@@ -141,12 +392,35 @@ export function Composer({
     totalInput > 0 && summary ? Math.round((summary.cache_read_tokens / totalInput) * 100) : null;
   const ringLevel = ctxPct == null ? "" : ctxPct >= 90 ? "danger" : ctxPct >= 75 ? "warn" : "";
 
+  const { turnCount, latestTps } = useMemo(() => {
+    const withdrawn = new Set<string>();
+    for (const it of items) {
+      if (it.kind === "withdrawal" && it.target_id) withdrawn.add(it.target_id);
+    }
+    let turns = 0;
+    let tps: number | null = null;
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const it = items[i];
+      if (it.kind === "user_message" && !withdrawn.has(it.id)) turns += 1;
+      if (tps == null && it.llm_call_id && callsById) {
+        const c = callsById.get(it.llm_call_id);
+        if (c && c.net_tps != null && c.net_tps > 0) tps = c.net_tps;
+      }
+    }
+    if (tps == null && summary?.avg_net_tps != null && summary.avg_net_tps > 0) {
+      tps = summary.avg_net_tps;
+    }
+    return { turnCount: turns, latestTps: tps };
+  }, [items, callsById, summary?.avg_net_tps]);
+
   useEffect(() => {
     dragDepthRef.current = 0;
     setDragging(false);
     setDiagOpen(false);
     setDiag(null);
     setDiagErr("");
+    setCaretPos(0);
+    setDismissedSig("");
   }, [branch.id]);
 
   useEffect(() => {
@@ -292,6 +566,28 @@ export function Composer({
 
   const onKeyDown = (e: TargetedKeyboardEvent<HTMLTextAreaElement>) => {
     if (ime.isImeEnter(e)) return;
+    if (mentionOpen) {
+      if (e.key === "ArrowDown" && mentionOptions.length > 0) {
+        e.preventDefault();
+        setMentionIdx((i) => (i + 1) % mentionOptions.length);
+        return;
+      }
+      if (e.key === "ArrowUp" && mentionOptions.length > 0) {
+        e.preventDefault();
+        setMentionIdx((i) => (i - 1 + mentionOptions.length) % mentionOptions.length);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setDismissedSig(triggerSig);
+        return;
+      }
+      if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey && mentionOptions[mentionIdx]) {
+        e.preventDefault();
+        applyMentionOption(mentionOptions[mentionIdx]);
+        return;
+      }
+    }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       if (hasPayload && !busy) onSubmit(branch.id, !running);
@@ -472,8 +768,108 @@ export function Composer({
       >
         {dragging && <div class="drop-overlay">{t("Drop image, audio, or video to attach")}</div>}
 
-        {attachments.length > 0 && (
+        {mentionOpen && mentionTrigger && (
+          <div
+            ref={mentionBoxRef}
+            class="mention-popover no-scrollbar"
+            role="listbox"
+            aria-label={mentionTrigger.kind === "/" ? t("Skills") : t("Canvas Nodes")}
+          >
+            <div class="mention-head">
+              <span>{mentionTrigger.kind === "/" ? t("Skills") : `${t("Canvas Nodes")} / ${t("Files")}`}</span>
+              <span class="muted xs">↑↓ ↵</span>
+            </div>
+            {mentionOptions.length === 0 ? (
+              <div class="mention-empty muted small">
+                {mentionTrigger.kind === "/" ? t("No matching skills") : t("No matching nodes or files")}
+              </div>
+            ) : (
+              mentionOptions.map((opt, idx) => {
+                const active = idx === mentionIdx;
+                if (opt.kind === "skill") {
+                  return (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      role="option"
+                      aria-selected={active}
+                      class={`mention-item ${active ? "is-active" : ""}`}
+                      onMouseEnter={() => setMentionIdx(idx)}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applyMentionOption(opt);
+                      }}
+                    >
+                      <span class="mention-ic"><Icon n="bookOpen" s={13} /></span>
+                      <span class="mention-body">
+                        <span class="mention-title mono">/{opt.name}</span>
+                        {opt.subtitle && <span class="mention-sub truncate">{opt.subtitle}</span>}
+                      </span>
+                    </button>
+                  );
+                }
+                if (opt.kind === "node") {
+                  return (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      role="option"
+                      aria-selected={active}
+                      class={`mention-item ${active ? "is-active" : ""}`}
+                      onMouseEnter={() => setMentionIdx(idx)}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applyMentionOption(opt);
+                      }}
+                    >
+                      <span class="mention-ic"><Icon n={nodeRefIcon(opt.node.kind)} s={13} /></span>
+                      <span class="mention-body">
+                        <span class="mention-title truncate">{opt.node.title}</span>
+                        <span class="mention-sub">{t("Canvas Nodes")}</span>
+                      </span>
+                    </button>
+                  );
+                }
+                return (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    role="option"
+                    aria-selected={active}
+                    class={`mention-item ${active ? "is-active" : ""}`}
+                    onMouseEnter={() => setMentionIdx(idx)}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      applyMentionOption(opt);
+                    }}
+                  >
+                    <span class="mention-ic"><Icon n="fileText" s={13} /></span>
+                    <span class="mention-body">
+                      <span class="mention-title truncate">{opt.name}</span>
+                      <span class="mention-sub mono truncate">{opt.path}</span>
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        )}
+
+        {(attachments.length > 0 || nodeRefs.length > 0) && (
           <div class="attach-strip">
+            {nodeRefs.map((nr) => (
+              <div key={nr.id} class="attach-chip is-node-ref" title={nr.title}>
+                <Icon n={nodeRefIcon(nr.kind)} s={12} />
+                <span class="truncate">{nr.title}</span>
+                <button
+                  type="button"
+                  aria-label={`${t("Remove reference")} ${nr.title}`}
+                  onClick={() => onRemoveNodeRef?.(branch.id, nr.id)}
+                >
+                  <Icon n="x" s={12} />
+                </button>
+              </div>
+            ))}
             {attachments.map((a) => (
               <div key={a.id} class="attach-chip">
                 {a.preview ? (
@@ -501,12 +897,18 @@ export function Composer({
           value={text}
           placeholder={
             running
-              ? t("Steer running branch (queues for next step)…")
-              : t("Message MyGo… (Enter to send, Shift+Enter for newline)")
+              ? t("Steer running chat…")
+              : t("Type / for skills, @ for nodes or files")
           }
           onCompositionStart={ime.onCompositionStart}
           onCompositionEnd={ime.onCompositionEnd}
-          onInput={(e) => onChangeText(branch.id, e.currentTarget.value)}
+          onInput={(e) => {
+            onChangeText(branch.id, e.currentTarget.value);
+            setCaretPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
+            setDismissedSig("");
+          }}
+          onSelect={(e) => setCaretPos(e.currentTarget.selectionStart ?? 0)}
+          onClick={(e) => setCaretPos(e.currentTarget.selectionStart ?? 0)}
           onKeyDown={onKeyDown}
           onPaste={onPaste}
         />
@@ -533,6 +935,15 @@ export function Composer({
               onClick={() => fileRef.current?.click()}
             >
               <Icon n="plus" s={15} />
+            </button>
+            <button
+              type="button"
+              class="composer-icon-btn"
+              title={t("Attach canvas node")}
+              aria-label={t("Attach canvas node")}
+              onClick={triggerAtMenu}
+            >
+              <Icon n="atSign" s={14} />
             </button>
 
             {queuedCount > 0 && (
@@ -713,6 +1124,19 @@ export function Composer({
                   {diag && <span class="pill mono">{diag.protocol}</span>}
                 </div>
                 <div class="row gap-1">
+                  {onOpenContext && (
+                    <button
+                      type="button"
+                      class="btn-ghost btn-xs"
+                      onClick={() => {
+                        setDiagOpen(false);
+                        onOpenContext();
+                      }}
+                    >
+                      <Icon n="layers" s={12} />
+                      <span>{t("View full context")}</span>
+                    </button>
+                  )}
                   {diag && <CopyBtn text={JSON.stringify(diag, null, 2)} label={t("Copy JSON")} />}
                   <button type="button" class="btn-icon btn-xs" aria-label={t("Close")} onClick={() => setDiagOpen(false)}>
                     <Icon n="x" s={12} />
@@ -866,19 +1290,34 @@ export function Composer({
 
           <div class="telemetry-bar-wrap">
             <button type="button" class="telemetry-bar" onClick={() => onOpenUsage(branch.id)}>
-              <span>{summary.call_count} {t("calls")}</span>
-              <span class="meta-div" aria-hidden="true" />
-              <span class="row gap-1">
-                <Icon n="database" s={12} />
-                <span>{formatTokens(totalTokens)} tok</span>
-                {cachePct != null && (
-                  <span class="muted">{t("cache hit")} {cachePct}%</span>
+              <span class="telemetry-group">
+                <Icon n="activity" s={12} />
+                <span class="mono">
+                  {turnCount > 0
+                    ? locale === "zh"
+                      ? `${turnCount} ${t("turns")} ${summary.call_count} ${t("steps")}`
+                      : `${turnCount} ${turnCount === 1 ? t("turn") : t("turns")} ${summary.call_count} ${summary.call_count === 1 ? t("step") : t("steps")}`
+                    : `${summary.call_count} ${summary.call_count === 1 ? t("step") : t("steps")}`}
+                </span>
+                {latestTps != null && (
+                  <span class="telemetry-sub mono">{formatTps(latestTps)}</span>
                 )}
               </span>
-              <span class="meta-div" aria-hidden="true" />
-              <span class="mono">{formatCost(summary.cost_nano_usd)}</span>
+
+              <span class="telemetry-group">
+                <Icon n="database" s={12} />
+                <span class="mono">{formatTokens(totalTokens)} tok</span>
+                {cachePct != null && (
+                  <span class={`telemetry-sub ${cachePct >= 50 ? "is-good" : ""}`}>
+                    {t("cache hit")} {cachePct}%
+                  </span>
+                )}
+                {summary.cost_nano_usd > 0 && (
+                  <span class="telemetry-sub mono">{formatCost(summary.cost_nano_usd)}</span>
+                )}
+              </span>
             </button>
-            <span class="meta-div" aria-hidden="true" />
+
             <button
               type="button"
               class={`telemetry-bar telemetry-diag-btn ${diagOpen ? "is-open" : ""} ${ringLevel}`}

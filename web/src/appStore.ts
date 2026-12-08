@@ -41,6 +41,7 @@ import type {
   ClusterStatus,
   ComposerAttachment,
   ComposerDraft,
+  ComposerNodeRef,
   DraftDeltaEvent,
   DraftStartedEvent,
   ExtensionSummary,
@@ -1271,6 +1272,34 @@ export function onRemoveAttachment(bid: string, aid: string): void {
   });
 }
 
+export function onAttachNodeRef(bid: string, node: ComposerNodeRef): void {
+  updateComposer(bid, (c) => {
+    const prev = c.nodeRefs || [];
+    if (prev.some((x) => x.id === node.id)) return c;
+    return {
+      ...c,
+      nodeRefs: [...prev, node],
+      version: (c.version ?? 0) + 1,
+      pending: null,
+      error: "",
+    };
+  });
+}
+
+export function onRemoveNodeRef(bid: string, nodeId: string): void {
+  updateComposer(bid, (c) => {
+    const prev = c.nodeRefs || [];
+    if (!prev.some((x) => x.id === nodeId)) return c;
+    return {
+      ...c,
+      nodeRefs: prev.filter((x) => x.id !== nodeId),
+      version: (c.version ?? 0) + 1,
+      pending: null,
+      error: "",
+    };
+  });
+}
+
 export async function onUploadFiles(targetBid: string, files: FileList | null): Promise<void> {
   const list = Array.from(files || []).filter((f) => /^(image|audio|video)\//.test(f.type));
   if (!list.length) {
@@ -1325,9 +1354,10 @@ export async function onUploadFiles(targetBid: string, files: FileList | null): 
 export async function onSubmitComposer(targetBid: string, startRun: boolean): Promise<void> {
   if (state.sendingByBid[targetBid]) return;
   const cur = state.composers[targetBid] || emptyComposer();
-  const content = buildContentBlocks(cur);
+  const baseContent = buildContentBlocks(cur);
+  const nodeRefs = cur.nodeRefs || [];
 
-  if (content.length === 0) {
+  if (baseContent.length === 0 && nodeRefs.length === 0) {
     if (!startRun) return;
     patchState((s) => ({ sendingByBid: { ...s.sendingByBid, [targetBid]: true } }));
     updateComposer(targetBid, (c) => ({ ...c, error: "" }));
@@ -1347,24 +1377,66 @@ export async function onSubmitComposer(targetBid: string, startRun: boolean): Pr
     return;
   }
 
-  const contentJson = JSON.stringify(content);
-  const key = cur.pending?.contentJson === contentJson ? cur.pending.key : makeIdempotencyKey();
+  const branchObj = state.branches.find((b) => b.id === targetBid);
+  const isRunning = branchObj?.status === "running" || branchObj?.status === "pausing";
+  const useTurnWithNodes = nodeRefs.length > 0 && !isRunning;
+  const content =
+    baseContent.length > 0
+      ? baseContent
+      : [
+          {
+            type: "text",
+            text:
+              currentLocale === "zh"
+                ? "请结合关联的画布节点继续。"
+                : "Please review the attached canvas node(s).",
+          },
+        ];
+
+  const finalContent =
+    nodeRefs.length > 0 && isRunning
+      ? [
+          {
+            type: "text",
+            text: `[Canvas Nodes: ${nodeRefs.map((n) => `${n.title} (${n.id})`).join(", ")}]`,
+          },
+          ...content,
+        ]
+      : content;
+
+  const payloadSig = JSON.stringify({ content: finalContent, nodeIds: nodeRefs.map((n) => n.id) });
+  const key = cur.pending?.contentJson === payloadSig ? cur.pending.key : makeIdempotencyKey();
   const submitted: SubmittedComposerSnapshot = {
     key,
     version: cur.version ?? 0,
     textVersion: cur.textVersion ?? 0,
     attachmentIds: new Set(cur.attachments.map((a) => a.id)),
+    nodeRefIds: new Set(nodeRefs.map((n) => n.id)),
   };
-  updateComposer(targetBid, (c) => ({ ...c, pending: { key, contentJson }, error: "" }));
+  updateComposer(targetBid, (c) => ({ ...c, pending: { key, contentJson: payloadSig }, error: "" }));
   patchState((s) => ({ sendingByBid: { ...s.sendingByBid, [targetBid]: true } }));
 
+  const targetNode = state.runNodeByBid[targetBid];
   try {
     try {
-      await apiFetch(`/branches/${targetBid}/messages`, {
-        method: "POST",
-        headers: { "Idempotency-Key": key },
-        body: { content },
-      });
+      if (useTurnWithNodes) {
+        await apiFetch(`/branches/${targetBid}/turns`, {
+          method: "POST",
+          headers: { "Idempotency-Key": key },
+          body: {
+            content: finalContent,
+            node_ids: nodeRefs.map((n) => n.id),
+            auto_run: startRun,
+            ...(targetNode ? { node: targetNode } : {}),
+          },
+        });
+      } else {
+        await apiFetch(`/branches/${targetBid}/messages`, {
+          method: "POST",
+          headers: { "Idempotency-Key": key },
+          body: { content: finalContent },
+        });
+      }
     } catch (e) {
       const status = e instanceof ApiError ? e.status : 0;
       const clientRejected = status >= 400 && status < 500;
@@ -1384,8 +1456,7 @@ export async function onSubmitComposer(targetBid: string, startRun: boolean): Pr
       return next;
     });
 
-    if (startRun) {
-      const targetNode = state.runNodeByBid[targetBid];
+    if (startRun && !useTurnWithNodes) {
       try {
         await apiFetch(`/branches/${targetBid}/run`, {
           method: "PUT",

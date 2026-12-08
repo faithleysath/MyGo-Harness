@@ -377,29 +377,10 @@ export function Sidebar({
                     onClose();
                   }}
                 >
-                  <span class="row gap-1 truncate">
-                    <Icon n="plus" s={14} />
-                    <span class="truncate">{t("New Chat")}</span>
-                  </span>
+                  <Icon n="plusCircle" s={15} />
+                  <span class="truncate">{t("New Chat")}</span>
                 </button>
               </div>
-              {onOpenGlobalSearch && (
-                <button
-                  type="button"
-                  class="side-search-trigger"
-                  title={`${t("Search branches & nodes")} (⌘K)`}
-                  onClick={() => {
-                    onOpenGlobalSearch();
-                    onClose();
-                  }}
-                >
-                  <span class="row gap-1 truncate">
-                    <Icon n="search" s={13} />
-                    <span class="truncate">{t("Search…")}</span>
-                  </span>
-                  <kbd class="kbd-hint">⌘K</kbd>
-                </button>
-              )}
             </div>
           </div>
 
@@ -434,6 +415,23 @@ export function Sidebar({
                 </span>
               </button>
             )}
+            {onOpenGlobalSearch && (
+              <button
+                type="button"
+                class="sidebar-nav-btn"
+                title={`${t("Search branches & nodes")} (⌘K)`}
+                onClick={() => {
+                  onOpenGlobalSearch();
+                  onClose();
+                }}
+              >
+                <span class="row gap-1 truncate">
+                  <Icon n="search" s={14} />
+                  <span class="truncate">{t("Global Search")}</span>
+                </span>
+                <kbd class="kbd-hint">⌘K</kbd>
+              </button>
+            )}
           </nav>
 
           <div class="sessions-head">
@@ -445,7 +443,7 @@ export function Sidebar({
                 </span>
               )}
             </span>
-            {branches.length > 5 && (
+            {branches.length > 0 && (
               <button
                 type="button"
                 class={`btn-icon btn-xs ${searchOpen || query ? "active-icon" : ""}`}

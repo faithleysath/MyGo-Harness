@@ -770,6 +770,7 @@ function AssistantMetaFooter({
   nodeNameById,
   multiNode,
   onForkFromItem,
+  onPinToCanvas,
 }: {
   item: HistoryItem;
   msgText: string;
@@ -777,6 +778,7 @@ function AssistantMetaFooter({
   nodeNameById?: Map<string, string>;
   multiNode?: boolean;
   onForkFromItem?: (itemId: string) => void;
+  onPinToCanvas?: (text: string) => void;
 }) {
   const { locale, t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -791,18 +793,31 @@ function AssistantMetaFooter({
   return (
     <>
       <div class="msg-footer-meta">
-        {msgText && <CopyBtn text={msgText} />}
-        {onForkFromItem && (
-          <button
-            type="button"
-            class="copy-btn msg-action-btn"
-            title={t("Fork from here")}
-            aria-label={t("Fork from here")}
-            onClick={() => onForkFromItem(item.id)}
-          >
-            <Icon n="gitBranch" s={12} />
-          </button>
-        )}
+        <span class="msg-action-cluster">
+          {msgText && <CopyBtn text={msgText} />}
+          {onForkFromItem && (
+            <button
+              type="button"
+              class="copy-btn msg-action-btn"
+              title={t("Fork from here")}
+              aria-label={t("Fork from here")}
+              onClick={() => onForkFromItem(item.id)}
+            >
+              <Icon n="gitBranch" s={13} />
+            </button>
+          )}
+          {msgText && onPinToCanvas && (
+            <button
+              type="button"
+              class="copy-btn msg-action-btn"
+              title={t("Pin to Canvas")}
+              aria-label={t("Pin to Canvas")}
+              onClick={() => onPinToCanvas(msgText)}
+            >
+              <Icon n="pin" s={13} />
+            </button>
+          )}
+        </span>
         {call && (
           <button
             type="button"
@@ -812,18 +827,9 @@ function AssistantMetaFooter({
             onClick={() => setOpen((v) => !v)}
           >
             <Icon n="database" s={12} />
-            <span class="mono">{formatTokens(callTokens)}</span>
-            {call.ttft_ms != null && (
-              <>
-                <span class="meta-div" aria-hidden="true" />
-                <span class="mono">{formatDuration(call.ttft_ms)}</span>
-              </>
-            )}
+            <span class="mono">{t("Usage")} {formatTokens(callTokens)} tok</span>
             {call.net_tps != null && call.net_tps > 0 && (
-              <>
-                <span class="meta-div" aria-hidden="true" />
-                <span class="mono">{formatTps(call.net_tps)}</span>
-              </>
+              <span class="mono muted hide-mobile">{formatTps(call.net_tps)}</span>
             )}
             {(call.retry_count ?? 0) > 0 && (
               <span class="pill pill-paused xs">+{call.retry_count}</span>
@@ -831,7 +837,6 @@ function AssistantMetaFooter({
           </button>
         )}
         {originLabel && <span class="meta-time mono">@{originLabel}</span>}
-        {(call || originLabel) && callTime && <span class="meta-div" aria-hidden="true" />}
         {callTime && (
           <span class="meta-time" title={formatAbsTime(ts)}>
             {callTime}
@@ -865,6 +870,7 @@ export interface TimelineProps {
   onWithdraw: (mid: string) => void;
   onOpenSettings?: () => void;
   onForkFromItem?: (itemId: string) => void;
+  onPinToCanvas?: (text: string) => void;
 }
 
 export function Timeline({
@@ -885,6 +891,7 @@ export function Timeline({
   onWithdraw,
   onOpenSettings,
   onForkFromItem,
+  onPinToCanvas,
 }: TimelineProps) {
   const { locale, t } = useI18n();
   const draft = useDraft(liveDraft);
@@ -1162,7 +1169,7 @@ export function Timeline({
           return (
             <div key={item.id} data-turn-idx={tIdx} class="msg-row msg-assistant">
               <ContentBlocks blocks={item.payload?.content} markdown onPreviewImage={setLightboxId} />
-              {(msgText || call || onForkFromItem || item.created_at) && (
+              {(msgText || call || onForkFromItem || onPinToCanvas || item.created_at) && (
                 <AssistantMetaFooter
                   item={item}
                   msgText={msgText}
@@ -1170,6 +1177,7 @@ export function Timeline({
                   nodeNameById={nodeNameById}
                   multiNode={multiNode}
                   onForkFromItem={onForkFromItem}
+                  onPinToCanvas={onPinToCanvas}
                 />
               )}
             </div>
@@ -1189,7 +1197,7 @@ export function Timeline({
           </details>
         );
       }),
-    [prefixSegments, withdrawn, turnIdxByItemId, queuedIds, callsById, nodeNameById, multiNode, locale, t, onWithdraw, onForkFromItem]
+    [prefixSegments, withdrawn, turnIdxByItemId, queuedIds, callsById, nodeNameById, multiNode, locale, t, onWithdraw, onForkFromItem, onPinToCanvas]
   );
 
   const isRunning = branch?.status === "running" || branch?.status === "pausing";
@@ -1321,7 +1329,7 @@ export function Timeline({
         </div>
       </div>
 
-      {turns.length >= 4 && (
+      {turns.length >= 2 && (
         <nav class="turn-rail" aria-label={t("Conversation turns")}>
           {turns.map((turn, idx) => (
             <button
@@ -1343,10 +1351,15 @@ export function Timeline({
       )}
 
       {showJump && (
-        <button type="button" class="jump-btn" onClick={jumpBottom}>
+        <button
+          type="button"
+          class={`jump-btn ${Boolean(draft?.items?.length) ? "is-streaming" : ""}`}
+          title={t("Jump to latest")}
+          aria-label={t("Jump to latest")}
+          onClick={jumpBottom}
+        >
           {Boolean(draft?.items?.length) && <span class="pulse-dot" />}
-          <Icon n="arrowDown" s={13} />
-          <span>{t("Latest")}</span>
+          <Icon n="chevronDown" s={15} />
         </button>
       )}
 

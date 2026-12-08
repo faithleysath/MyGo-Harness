@@ -1189,9 +1189,16 @@ export interface ComposerPending {
   contentJson: string;
 }
 
+export interface ComposerNodeRef {
+  id: string;
+  title: string;
+  kind: string;
+}
+
 export interface ComposerDraft {
   text: string;
   attachments: ComposerAttachment[];
+  nodeRefs?: ComposerNodeRef[];
   version: number;
   textVersion: number;
   pending: ComposerPending | null;
@@ -1203,6 +1210,7 @@ export interface SubmittedComposerSnapshot {
   version: number;
   textVersion: number;
   attachmentIds: Set<string>;
+  nodeRefIds?: Set<string>;
 }
 
 export type SystemMode = "service_user" | "service_system" | "standalone";

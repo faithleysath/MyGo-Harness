@@ -144,13 +144,19 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
             class={`copy-btn ${wrap ? "active" : ""}`}
             title={t("Toggle line wrap")}
             aria-label={t("Toggle line wrap")}
+            aria-pressed={wrap}
             onClick={() => setWrap((w) => !w)}
           >
-            <Icon n="wrap" s={12} />
+            <Icon n="wrap" s={13} />
           </button>
-          <button type="button" class="copy-btn" onClick={copy}>
-            <Icon n={copied ? "check" : "copy"} s={12} />
-            <span>{copied ? t("Copied") : t("Copy")}</span>
+          <button
+            type="button"
+            class={`copy-btn ${copied ? "active" : ""}`}
+            title={copied ? t("Copied") : t("Copy")}
+            aria-label={copied ? t("Copied") : t("Copy")}
+            onClick={copy}
+          >
+            <Icon n={copied ? "check" : "copy"} s={13} />
           </button>
         </div>
       </div>

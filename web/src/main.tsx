@@ -21,9 +21,11 @@ import {
   killTask,
   loadCatalog,
   loadMore,
+  onAttachNodeRef,
   onChangeRunNode,
   onChangeText,
   onRemoveAttachment,
+  onRemoveNodeRef,
   onSubmitComposer,
   onToggleTasksOpen,
   onUploadFiles,
@@ -42,6 +44,7 @@ import {
   withdrawActiveMsg,
 } from "./appStore.ts";
 import type { CreateBranchOpts } from "./appStore.ts";
+import { ArtifactWorkbench } from "./ArtifactWorkbench.tsx";
 import { CanvasView } from "./Canvas.tsx";
 import { ChangelogModal } from "./ChangelogModal.tsx";
 import { Composer } from "./Composer.tsx";
@@ -59,6 +62,7 @@ import {
 import type { LocalePref } from "./i18n.ts";
 import { BrandMark, Icon } from "./Icons.tsx";
 import { ContextView, TraceView } from "./Inspector.tsx";
+import { RIGHT_DRAWER_DEFAULT_WIDTH, RightDrawer, clampRightDrawerWidth } from "./RightDrawer.tsx";
 import { Settings } from "./Settings.tsx";
 import type { SettingsTabId } from "./Settings.tsx";
 import { SIDEBAR_DEFAULT_WIDTH, Sidebar, clampSidebarWidth } from "./Sidebar.tsx";
@@ -66,7 +70,15 @@ import type { SidebarExtMount } from "./Sidebar.tsx";
 import { SkillsVfsModal } from "./SkillsVfsModal.tsx";
 import { emptyComposer } from "./state.ts";
 import { Timeline } from "./Timeline.tsx";
-import type { BranchInfo, ClusterStatus, MainTab, SseStatus, ThemePref } from "./types.ts";
+import type {
+  BranchInfo,
+  ClusterStatus,
+  ComposerNodeRef,
+  ContextItem,
+  MainTab,
+  SseStatus,
+  ThemePref,
+} from "./types.ts";
 import { ModalDialog, ToastHost, parseErrorSummary, useImeGuard } from "./ui.tsx";
 
 consumeHashToken();
@@ -85,6 +97,30 @@ function readSidebarWidth(): number {
     if (Number.isFinite(raw) && raw > 0) return clampSidebarWidth(raw);
   } catch {}
   return SIDEBAR_DEFAULT_WIDTH;
+}
+
+function readRightDrawerWidth(): number {
+  try {
+    const raw = Number(localStorage.getItem("mygo_right_drawer_width"));
+    if (Number.isFinite(raw) && raw > 0) return clampRightDrawerWidth(raw);
+  } catch {}
+  return RIGHT_DRAWER_DEFAULT_WIDTH;
+}
+
+function readRightDrawerOpen(): boolean {
+  try {
+    return localStorage.getItem("mygo_right_drawer_open") === "1";
+  } catch {
+    return false;
+  }
+}
+
+function extractPinTitle(markdown: string, fallback: string): string {
+  for (const rawLine of markdown.split(/\r?\n/)) {
+    const clean = rawLine.replace(/^[\s#>*`-]+/, "").trim();
+    if (clean) return clean.length > 36 ? `${clean.slice(0, 36)}…` : clean;
+  }
+  return fallback;
 }
 
 function readInitialTab(): MainTab {
@@ -218,6 +254,7 @@ function TopBar({
   runnerNodeName,
   sseStatus,
   sidebarCollapsed,
+  rightDrawerOpen,
   activeTab,
   itemCount,
   branchActions,
@@ -226,6 +263,7 @@ function TopBar({
   onSelectTab,
   onOpenBranchAction,
   onOpenSidebar,
+  onToggleRightDrawer,
   onOpenSearch,
   onPatchBranch,
   onForkBranch,
@@ -236,6 +274,7 @@ function TopBar({
   runnerNodeName: string | null;
   sseStatus: SseStatus;
   sidebarCollapsed: boolean;
+  rightDrawerOpen: boolean;
   activeTab: MainTab;
   itemCount: number;
   branchActions?: SidebarExtMount[];
@@ -244,6 +283,7 @@ function TopBar({
   onSelectTab: (tab: MainTab) => void;
   onOpenBranchAction?: (mount: SidebarExtMount) => void;
   onOpenSidebar: () => void;
+  onToggleRightDrawer: () => void;
   onOpenSearch?: () => void;
   onPatchBranch: (
     bid: string,
@@ -293,177 +333,193 @@ function TopBar({
   };
 
   return (
-    <header class="topbar-shell">
-      <div class="topbar-left">
-        <button
-          type="button"
-          class={`btn-icon ${sidebarCollapsed ? "" : "mobile-only"}`}
-          title={t("Show branches")}
-          aria-label={t("Show branches")}
-          onClick={onOpenSidebar}
-        >
-          <Icon n="sidebar" s={16} />
-        </button>
+    <header class={`topbar-shell ${branch ? "has-tabs" : ""}`}>
+      <div class="topbar-row-main">
+        <div class="topbar-left">
+          <button
+            type="button"
+            class={`btn-icon ${sidebarCollapsed ? "" : "mobile-only"}`}
+            title={t("Show branches")}
+            aria-label={t("Show branches")}
+            onClick={onOpenSidebar}
+          >
+            <Icon n="sidebar" s={16} />
+          </button>
 
-        {branch ? (
-          editingTitle ? (
-            <input
-              ref={titleInputRef}
-              class="title-input-edit"
-              placeholder={t("Untitled branch")}
-              value={title}
-              onCompositionStart={ime.onCompositionStart}
-              onCompositionEnd={ime.onCompositionEnd}
-              onInput={(e) => setTitle(e.currentTarget.value)}
-              onBlur={commitTitle}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !ime.isImeEnter(e)) e.currentTarget.blur();
-                else if (e.key === "Escape") {
-                  e.preventDefault();
-                  cancelTitle();
-                }
-              }}
-            />
+          {branch ? (
+            editingTitle ? (
+              <input
+                ref={titleInputRef}
+                class="title-input-edit"
+                placeholder={t("Untitled branch")}
+                value={title}
+                onCompositionStart={ime.onCompositionStart}
+                onCompositionEnd={ime.onCompositionEnd}
+                onInput={(e) => setTitle(e.currentTarget.value)}
+                onBlur={commitTitle}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !ime.isImeEnter(e)) e.currentTarget.blur();
+                  else if (e.key === "Escape") {
+                    e.preventDefault();
+                    cancelTitle();
+                  }
+                }}
+              />
+            ) : (
+              <button
+                type="button"
+                class="title-display"
+                title={t("Rename branch")}
+                onClick={startEditTitle}
+              >
+                <span class={`truncate ${!branch.title ? "muted" : ""}`}>
+                  {branch.title || t("Untitled branch")}
+                </span>
+                <Icon n="pencil" s={12} cls="title-edit-icon" />
+              </button>
+            )
           ) : (
-            <button
-              type="button"
-              class="title-display"
-              title={t("Rename branch")}
-              onClick={startEditTitle}
-            >
-              <span class={`truncate ${!branch.title ? "muted" : ""}`}>
-                {branch.title || t("Untitled branch")}
-              </span>
-              <Icon n="pencil" s={12} cls="title-edit-icon" />
-            </button>
-          )
-        ) : (
-          <span class="title-display">{t("Global Canvas")}</span>
-        )}
+            <span class="title-display">{t("Global Canvas")}</span>
+          )}
 
-        <div class="topbar-meta">
-          {showStatusPill && branch && (
-            <span class={`pill pill-${branch.status}`}>
-              {isBusy && <span class="pulse-dot" />}
-              {statusText(branch.status, locale)}
-            </span>
-          )}
-          {runningBranchCount > 1 && (
-            <span class="pill pill-running hide-mobile">
-              {runningBranchCount} {t("branches running")}
-            </span>
-          )}
-          {runnerNodeName && (
-            <span class="pill hide-mobile" title={t("Running on")}>@{runnerNodeName}</span>
-          )}
-          {hasHiddenError && (
+          <div class="topbar-meta">
+            {showStatusPill && branch && (
+              <span class={`pill pill-${branch.status}`}>
+                {isBusy && <span class="pulse-dot" />}
+                {statusText(branch.status, locale)}
+              </span>
+            )}
+            {runningBranchCount > 1 && (
+              <span class="pill pill-running hide-mobile">
+                {runningBranchCount} {t("branches running")}
+              </span>
+            )}
+            {runnerNodeName && (
+              <span class="pill hide-mobile" title={t("Running on")}>@{runnerNodeName}</span>
+            )}
+            {hasHiddenError && (
+              <button
+                type="button"
+                class="pill pill-error err-reopen-pill"
+                onClick={onReopenError}
+              >
+                <Icon n="alert" s={12} />
+                <span>{t("Show error")}</span>
+              </button>
+            )}
+            {branch && sseStatus === "reconnecting" && (
+              <span class="pill pill-paused">{t("reconnecting")}</span>
+            )}
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          {sidebarCollapsed && onOpenSearch && (
             <button
               type="button"
-              class="pill pill-error err-reopen-pill"
-              onClick={onReopenError}
+              class="btn-icon"
+              title={`${t("Search branches & nodes")} (⌘K)`}
+              aria-label={t("Search branches & nodes")}
+              onClick={onOpenSearch}
             >
-              <Icon n="alert" s={12} />
-              <span>{t("Show error")}</span>
+              <Icon n="search" s={15} />
             </button>
           )}
-          {branch && sseStatus === "reconnecting" && (
-            <span class="pill pill-paused">{t("reconnecting")}</span>
+          {branch &&
+            branchActions &&
+            branchActions.map((act) => {
+              const label = act.label === "Migrate Node" ? t("Migrate Node") : act.label;
+              return (
+                <button
+                  key={act.key}
+                  type="button"
+                  class="btn-ghost btn-xs"
+                  title={label}
+                  onClick={() => onOpenBranchAction?.(act)}
+                >
+                  <Icon n="bolt" s={12} />
+                  <span class="hide-mobile">{label}</span>
+                </button>
+              );
+            })}
+          {branch && branch.head_commit_id && onCompactBranch && (
+            <button
+              type="button"
+              class="btn-ghost btn-xs"
+              title={t("Compact older turns into a checkpoint")}
+              onClick={() => onCompactBranch(branch.id)}
+            >
+              <Icon n="layers" s={12} />
+              <span class="hide-mobile">{t("Compact")}</span>
+            </button>
           )}
+          {branch && (
+            <button
+              type="button"
+              class="btn-icon"
+              title={t("Fork branch")}
+              aria-label={t("Fork branch")}
+              onClick={() => onForkBranch(branch.id)}
+            >
+              <Icon n="gitBranch" s={15} />
+            </button>
+          )}
+          <button
+            type="button"
+            class={`btn-icon ${rightDrawerOpen ? "is-active-toggle" : ""}`}
+            title={`${t("Toggle split panel")} (⌘.)`}
+            aria-label={t("Toggle split panel")}
+            aria-pressed={rightDrawerOpen}
+            onClick={onToggleRightDrawer}
+          >
+            <Icon n="panelRight" s={15} />
+          </button>
         </div>
       </div>
 
       {branch && (
-        <nav class="topbar-center" aria-label={t("View mode")}>
-          <div class="topbar-seg">
+        <div class="topbar-tabs-row">
+          <div class="topbar-tablist" role="tablist" aria-label={t("View mode")}>
             <button
               type="button"
-              class={`topbar-seg-btn ${activeTab === "canvas" ? "active" : ""}`}
+              role="tab"
+              aria-selected={activeTab === "canvas"}
+              class={`topbar-tab ${activeTab === "canvas" ? "active" : ""}`}
               onClick={() => onSelectTab("canvas")}
             >
-              <Icon n="network" s={13} />
               <span>{t("Canvas")}</span>
             </button>
             <button
               type="button"
-              class={`topbar-seg-btn ${activeTab === "chat" ? "active" : ""}`}
+              role="tab"
+              aria-selected={activeTab === "chat"}
+              class={`topbar-tab ${activeTab === "chat" ? "active" : ""}`}
               onClick={() => onSelectTab("chat")}
             >
-              <Icon n="chat" s={13} />
               <span>{t("Chat")}</span>
             </button>
             <button
               type="button"
-              class={`topbar-seg-btn ${activeTab === "trace" ? "active" : ""}`}
+              role="tab"
+              aria-selected={activeTab === "trace"}
+              class={`topbar-tab ${activeTab === "trace" ? "active" : ""}`}
               onClick={() => onSelectTab("trace")}
             >
-              <Icon n="activity" s={13} />
               <span>{t("Trace")}</span>
               {itemCount > 0 && <span class="tab-count mono">{itemCount}</span>}
             </button>
             <button
               type="button"
-              class={`topbar-seg-btn ${activeTab === "context" ? "active" : ""}`}
+              role="tab"
+              aria-selected={activeTab === "context"}
+              class={`topbar-tab ${activeTab === "context" ? "active" : ""}`}
               onClick={() => onSelectTab("context")}
             >
-              <Icon n="layers" s={13} />
               <span>{t("Context")}</span>
             </button>
           </div>
-        </nav>
+        </div>
       )}
-
-      <div class="topbar-right">
-        {sidebarCollapsed && onOpenSearch && (
-          <button
-            type="button"
-            class="btn-icon"
-            title={`${t("Search branches & nodes")} (⌘K)`}
-            aria-label={t("Search branches & nodes")}
-            onClick={onOpenSearch}
-          >
-            <Icon n="search" s={15} />
-          </button>
-        )}
-        {branch &&
-          branchActions &&
-          branchActions.map((act) => {
-            const label = act.label === "Migrate Node" ? t("Migrate Node") : act.label;
-            return (
-              <button
-                key={act.key}
-                type="button"
-                class="btn-ghost btn-xs"
-                title={label}
-                onClick={() => onOpenBranchAction?.(act)}
-              >
-                <Icon n="bolt" s={12} />
-                <span class="hide-mobile">{label}</span>
-              </button>
-            );
-          })}
-        {branch && branch.head_commit_id && onCompactBranch && (
-          <button
-            type="button"
-            class="btn-ghost btn-xs"
-            title={t("Compact older turns into a checkpoint")}
-            onClick={() => onCompactBranch(branch.id)}
-          >
-            <Icon n="layers" s={12} />
-            <span class="hide-mobile">{t("Compact")}</span>
-          </button>
-        )}
-        {branch && (
-          <button
-            type="button"
-            class="btn-icon"
-            title={t("Fork branch")}
-            aria-label={t("Fork branch")}
-            onClick={() => onForkBranch(branch.id)}
-          >
-            <Icon n="gitBranch" s={15} />
-          </button>
-        )}
-      </div>
     </header>
   );
 }
@@ -482,6 +538,9 @@ function App() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [canvasSearchOpen, setCanvasSearchOpen] = useState(false);
   const [sidebarWidth, setSidebarWidth] = useState<number>(readSidebarWidth);
+  const [rightDrawerOpen, setRightDrawerOpen] = useState<boolean>(readRightDrawerOpen);
+  const [rightDrawerWidth, setRightDrawerWidth] = useState<number>(readRightDrawerWidth);
+  const [drawerWorkbenchNodeId, setDrawerWorkbenchNodeId] = useState<string | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem("mygo_sidebar_collapsed") === "1";
@@ -580,6 +639,26 @@ function App() {
     } catch {}
   }, []);
 
+  const toggleRightDrawer = useCallback(() => {
+    setRightDrawerOpen((prev) => {
+      const next = !prev;
+      try {
+        if (next) localStorage.setItem("mygo_right_drawer_open", "1");
+        else localStorage.removeItem("mygo_right_drawer_open");
+      } catch {}
+      return next;
+    });
+  }, []);
+
+  const handleChangeRightDrawerWidth = useCallback((nextWidth: number) => {
+    const clamped = clampRightDrawerWidth(nextWidth);
+    setRightDrawerWidth(clamped);
+    try {
+      if (clamped === RIGHT_DRAWER_DEFAULT_WIDTH) localStorage.removeItem("mygo_right_drawer_width");
+      else localStorage.setItem("mygo_right_drawer_width", String(clamped));
+    } catch {}
+  }, []);
+
   const openSidebar = useCallback(() => {
     setSidebarCollapsed(false);
     try {
@@ -620,6 +699,60 @@ function App() {
       });
     },
     [handleCreateBranch, t]
+  );
+
+  const handleForkFromItem = useCallback(
+    (itemId: string) => {
+      const bid = store.activeId;
+      if (!bid) return;
+      void apiFetch<ContextItem[] | { items?: ContextItem[] }>(`/branches/${encodeURIComponent(bid)}/context`)
+        .then((res) => {
+          const list = Array.isArray(res) ? res : res?.items || [];
+          const match = list.find((it) => it.item_id === itemId && it.commit_id);
+          if (!match?.commit_id) {
+            showToast(t("Unable to locate commit for this turn"), "danger");
+            return;
+          }
+          return handleCreateBranch({
+            from_branch_id: bid,
+            head_commit_id: match.commit_id,
+          }).then((br) => {
+            if (br) showToast(t("Forked from this turn"), "ok");
+          });
+        })
+        .catch((e) => showToast(errorMessage(e), "danger"));
+    },
+    [store.activeId, handleCreateBranch, t]
+  );
+
+  const handlePinToCanvas = useCallback(
+    (msgText: string) => {
+      const title = extractPinTitle(msgText, t("Note"));
+      void apiFetch("/canvas/nodes", {
+        method: "POST",
+        body: {
+          kind: "note",
+          title,
+          data: { markdown: msgText },
+        },
+      })
+        .then(() => {
+          bumpGraphRefresh();
+          showToast(t("Pinned to Canvas"), "ok");
+        })
+        .catch((e) => showToast(errorMessage(e), "danger"));
+    },
+    [t]
+  );
+
+  const handleReferenceNode = useCallback(
+    (node: ComposerNodeRef) => {
+      const bid = store.activeId;
+      if (!bid) return;
+      onAttachNodeRef(bid, node);
+      showToast(t("Referenced in chat"), "ok");
+    },
+    [store.activeId, t]
   );
 
   const handleCompactBranch = useCallback(
@@ -675,6 +808,10 @@ function App() {
       } else if (mod && e.key === "\\") {
         e.preventDefault();
         toggleSidebarCollapse();
+      } else if (mod && e.key === ".") {
+        e.preventDefault();
+        if (settingsState.open) return;
+        toggleRightDrawer();
       } else if (e.altKey && !mod && key === "n" && !settingsState.open) {
         e.preventDefault();
         void handleCreateBranch();
@@ -682,7 +819,7 @@ function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [store.authed, settingsState.open, toggleSidebarCollapse, handleCreateBranch, handleOpenGlobalSearch]);
+  }, [store.authed, settingsState.open, toggleSidebarCollapse, toggleRightDrawer, handleCreateBranch, handleOpenGlobalSearch]);
 
   const items = store.itemsState.bid === store.activeId ? store.itemsState.list : EMPTY_ITEMS;
   const resolvedTheme = resolveTheme(themePref);
@@ -973,6 +1110,7 @@ function App() {
                     }
                     sseStatus={store.sseStatus}
                     sidebarCollapsed={sidebarCollapsed}
+                    rightDrawerOpen={rightDrawerOpen}
                     activeTab={activeTab}
                     itemCount={items.length}
                     branchActions={branchActionMounts}
@@ -981,6 +1119,7 @@ function App() {
                     onSelectTab={setActiveTab}
                     onOpenBranchAction={(m) => setActionModalMount(m)}
                     onOpenSidebar={openSidebar}
+                    onToggleRightDrawer={toggleRightDrawer}
                     onOpenSearch={handleOpenGlobalSearch}
                     onPatchBranch={patchBranch}
                     onForkBranch={handleForkBranch}
@@ -1047,104 +1186,200 @@ function App() {
                     </div>
                   )}
 
-                  {activeTab === "canvas" && (
-                    <CanvasView
-                      activeBranch={activeBranch}
-                      hasModels={availableModelsCount > 0}
-                      theme={resolvedTheme}
-                      refreshNonce={store.graphRefreshNonce + store.contextRefreshNonce + store.vfsRefreshNonce}
-                      searchOpen={canvasSearchOpen}
-                      onCloseSearch={() => setCanvasSearchOpen(false)}
-                      callsById={store.callsById}
-                      activeModel={activeModel}
-                      retryNotice={store.retryNotice}
-                      runNode={activeBranch ? store.runNodeByBid[activeBranch.id] || "" : ""}
-                      nodeNameById={nodeNameById}
-                      multiNode={clusterNodes.length > 1}
-                      onSelectBranch={selectBranch}
-                      onCreateBranch={handleCreateBranch}
-                      onOpenModels={openModelsSettings}
-                      onOpenSkillsModal={openSkillsModal}
-                      onRefreshGraph={bumpGraphRefresh}
-                      onToast={showToast}
-                    />
-                  )}
+                  <div class="workspace-split">
+                    <div class="workspace-main">
+                      {activeTab === "canvas" && (
+                        <CanvasView
+                          activeBranch={activeBranch}
+                          hasModels={availableModelsCount > 0}
+                          theme={resolvedTheme}
+                          refreshNonce={store.graphRefreshNonce + store.contextRefreshNonce + store.vfsRefreshNonce}
+                          searchOpen={canvasSearchOpen}
+                          onCloseSearch={() => setCanvasSearchOpen(false)}
+                          callsById={store.callsById}
+                          activeModel={activeModel}
+                          retryNotice={store.retryNotice}
+                          runNode={activeBranch ? store.runNodeByBid[activeBranch.id] || "" : ""}
+                          nodeNameById={nodeNameById}
+                          multiNode={clusterNodes.length > 1}
+                          onSelectBranch={selectBranch}
+                          onCreateBranch={handleCreateBranch}
+                          onOpenModels={openModelsSettings}
+                          onOpenSkillsModal={openSkillsModal}
+                          onRefreshGraph={bumpGraphRefresh}
+                          onToast={showToast}
+                        />
+                      )}
 
-                  {activeTab === "chat" && activeBranch && (
-                    <div class={`chat-stage ${isChatEmpty ? "is-empty" : ""}`}>
-                      <Timeline
-                        branch={activeBranch}
-                        items={items}
-                        hasMore={store.hasMore}
-                        loadingMore={store.loadingMore}
-                        queuedIds={store.queuedIds}
-                        retryNotice={store.retryNotice}
-                        callsById={store.callsById}
-                        activeModel={activeModel}
-                        effortLabel={activeBranch.reasoning_effort}
-                        runNodeName={activeRunNodeName}
-                        nodeNameById={nodeNameById}
-                        multiNode={clusterNodes.length > 1}
-                        onLoadMore={loadMore}
-                        onWithdraw={withdrawActiveMsg}
-                        onOpenSettings={openModelsSettings}
-                      />
-                      <Composer
-                        branch={activeBranch}
-                        providers={store.providers}
-                        models={store.models}
-                        draft={store.composers[activeBranch.id] || emptyComposer()}
-                        uploading={Boolean(store.uploadingByBid[activeBranch.id])}
-                        sending={Boolean(store.sendingByBid[activeBranch.id])}
-                        tasks={store.tasks}
-                        tasksOpen={store.tasksOpen}
-                        onToggleTasksOpen={onToggleTasksOpen}
-                        queuedCount={store.queuedIds.size}
-                        summary={store.summary}
-                        clusterNodes={clusterNodes}
-                        hostNodeId={PROXIED_NODE_ID ? store.hostClusterStatus?.self.node_id : undefined}
-                        nodeNameById={nodeNameById}
-                        runNode={store.runNodeByBid[activeBranch.id] || ""}
-                        onChangeRunNode={onChangeRunNode}
-                        onChangeText={onChangeText}
-                        onUploadFiles={onUploadFiles}
-                        onRemoveAttachment={onRemoveAttachment}
-                        onSubmit={onSubmitComposer}
-                        onPause={(mode) => pauseBranch(activeBranch.id, mode)}
-                        onKillTask={(tid) => killTask(activeBranch.id, tid)}
-                        onPatchBranch={patchBranch}
-                        onOpenUsage={openUsageSettings}
-                        onOpenModels={openModelsSettings}
-                      />
+                      {activeTab === "chat" && activeBranch && (
+                        <div class={`chat-stage ${isChatEmpty ? "is-empty" : ""}`}>
+                          <Timeline
+                            branch={activeBranch}
+                            items={items}
+                            hasMore={store.hasMore}
+                            loadingMore={store.loadingMore}
+                            queuedIds={store.queuedIds}
+                            retryNotice={store.retryNotice}
+                            callsById={store.callsById}
+                            activeModel={activeModel}
+                            effortLabel={activeBranch.reasoning_effort}
+                            runNodeName={activeRunNodeName}
+                            nodeNameById={nodeNameById}
+                            multiNode={clusterNodes.length > 1}
+                            onLoadMore={loadMore}
+                            onWithdraw={withdrawActiveMsg}
+                            onOpenSettings={openModelsSettings}
+                            onForkFromItem={handleForkFromItem}
+                            onPinToCanvas={handlePinToCanvas}
+                          />
+                          <Composer
+                            branch={activeBranch}
+                            providers={store.providers}
+                            models={store.models}
+                            draft={store.composers[activeBranch.id] || emptyComposer()}
+                            uploading={Boolean(store.uploadingByBid[activeBranch.id])}
+                            sending={Boolean(store.sendingByBid[activeBranch.id])}
+                            tasks={store.tasks}
+                            tasksOpen={store.tasksOpen}
+                            onToggleTasksOpen={onToggleTasksOpen}
+                            queuedCount={store.queuedIds.size}
+                            summary={store.summary}
+                            items={items}
+                            callsById={store.callsById}
+                            graphRefreshNonce={store.graphRefreshNonce}
+                            vfsRefreshNonce={store.vfsRefreshNonce}
+                            skillsRefreshNonce={store.skillsRefreshNonce}
+                            clusterNodes={clusterNodes}
+                            hostNodeId={PROXIED_NODE_ID ? store.hostClusterStatus?.self.node_id : undefined}
+                            nodeNameById={nodeNameById}
+                            runNode={store.runNodeByBid[activeBranch.id] || ""}
+                            onChangeRunNode={onChangeRunNode}
+                            onChangeText={onChangeText}
+                            onUploadFiles={onUploadFiles}
+                            onRemoveAttachment={onRemoveAttachment}
+                            onAttachNodeRef={onAttachNodeRef}
+                            onRemoveNodeRef={onRemoveNodeRef}
+                            onSubmit={onSubmitComposer}
+                            onPause={(mode) => pauseBranch(activeBranch.id, mode)}
+                            onKillTask={(tid) => killTask(activeBranch.id, tid)}
+                            onPatchBranch={patchBranch}
+                            onOpenUsage={openUsageSettings}
+                            onOpenContext={() => setActiveTab("context")}
+                            onOpenModels={openModelsSettings}
+                          />
+                        </div>
+                      )}
+
+                      {activeTab === "trace" && activeBranch && (
+                        <TraceView
+                          key={activeBranch.id}
+                          items={items}
+                          hasMore={store.hasMore}
+                          loadingMore={store.loadingMore}
+                          queuedIds={store.queuedIds}
+                          nodeNameById={nodeNameById}
+                          multiNode={clusterNodes.length > 1}
+                          onLoadMore={loadMore}
+                          onWithdraw={withdrawActiveMsg}
+                        />
+                      )}
+
+                      {activeTab === "context" && activeBranch && (
+                        <ContextView
+                          key={activeBranch.id}
+                          branch={activeBranch}
+                          items={items}
+                          summary={store.summary}
+                          ctxLimit={activeModel?.context_window_tokens}
+                          refreshNonce={store.contextRefreshNonce}
+                          nodeNameById={nodeNameById}
+                          multiNode={clusterNodes.length > 1}
+                        />
+                      )}
                     </div>
-                  )}
 
-                  {activeTab === "trace" && activeBranch && (
-                    <TraceView
-                      key={activeBranch.id}
-                      items={items}
-                      hasMore={store.hasMore}
-                      loadingMore={store.loadingMore}
-                      queuedIds={store.queuedIds}
-                      nodeNameById={nodeNameById}
-                      multiNode={clusterNodes.length > 1}
-                      onLoadMore={loadMore}
-                      onWithdraw={withdrawActiveMsg}
-                    />
-                  )}
-
-                  {activeTab === "context" && activeBranch && (
-                    <ContextView
-                      key={activeBranch.id}
-                      branch={activeBranch}
-                      items={items}
-                      summary={store.summary}
-                      ctxLimit={activeModel?.context_window_tokens}
-                      refreshNonce={store.contextRefreshNonce}
-                      nodeNameById={nodeNameById}
-                      multiNode={clusterNodes.length > 1}
-                    />
-                  )}
+                    {rightDrawerOpen && (
+                      <RightDrawer
+                        mode={activeTab === "canvas" ? "chat_companion" : "canvas_companion"}
+                        width={rightDrawerWidth}
+                        theme={resolvedTheme}
+                        activeBranch={activeBranch}
+                        refreshNonce={store.graphRefreshNonce + store.vfsRefreshNonce}
+                        onChangeWidth={handleChangeRightDrawerWidth}
+                        onClose={() => {
+                          setRightDrawerOpen(false);
+                          try {
+                            localStorage.removeItem("mygo_right_drawer_open");
+                          } catch {}
+                        }}
+                        onOpenCanvas={() => setActiveTab("canvas")}
+                        onOpenChat={() => setActiveTab("chat")}
+                        onCreateBranch={() => void handleCreateBranch()}
+                        onReferenceNode={handleReferenceNode}
+                        onOpenWorkbench={(nid) => setDrawerWorkbenchNodeId(nid)}
+                        chatContent={
+                          activeTab === "canvas" && activeBranch ? (
+                            <div class={`chat-stage is-drawer ${isChatEmpty ? "is-empty" : ""}`}>
+                              <Timeline
+                                branch={activeBranch}
+                                items={items}
+                                hasMore={store.hasMore}
+                                loadingMore={store.loadingMore}
+                                queuedIds={store.queuedIds}
+                                retryNotice={store.retryNotice}
+                                callsById={store.callsById}
+                                activeModel={activeModel}
+                                effortLabel={activeBranch.reasoning_effort}
+                                runNodeName={activeRunNodeName}
+                                nodeNameById={nodeNameById}
+                                multiNode={clusterNodes.length > 1}
+                                onLoadMore={loadMore}
+                                onWithdraw={withdrawActiveMsg}
+                                onOpenSettings={openModelsSettings}
+                                onForkFromItem={handleForkFromItem}
+                                onPinToCanvas={handlePinToCanvas}
+                              />
+                              <Composer
+                                branch={activeBranch}
+                                providers={store.providers}
+                                models={store.models}
+                                draft={store.composers[activeBranch.id] || emptyComposer()}
+                                uploading={Boolean(store.uploadingByBid[activeBranch.id])}
+                                sending={Boolean(store.sendingByBid[activeBranch.id])}
+                                tasks={store.tasks}
+                                tasksOpen={store.tasksOpen}
+                                onToggleTasksOpen={onToggleTasksOpen}
+                                queuedCount={store.queuedIds.size}
+                                summary={store.summary}
+                                items={items}
+                                callsById={store.callsById}
+                                graphRefreshNonce={store.graphRefreshNonce}
+                                vfsRefreshNonce={store.vfsRefreshNonce}
+                                skillsRefreshNonce={store.skillsRefreshNonce}
+                                clusterNodes={clusterNodes}
+                                hostNodeId={PROXIED_NODE_ID ? store.hostClusterStatus?.self.node_id : undefined}
+                                nodeNameById={nodeNameById}
+                                runNode={store.runNodeByBid[activeBranch.id] || ""}
+                                onChangeRunNode={onChangeRunNode}
+                                onChangeText={onChangeText}
+                                onUploadFiles={onUploadFiles}
+                                onRemoveAttachment={onRemoveAttachment}
+                                onAttachNodeRef={onAttachNodeRef}
+                                onRemoveNodeRef={onRemoveNodeRef}
+                                onSubmit={onSubmitComposer}
+                                onPause={(mode) => pauseBranch(activeBranch.id, mode)}
+                                onKillTask={(tid) => killTask(activeBranch.id, tid)}
+                                onPatchBranch={patchBranch}
+                                onOpenUsage={openUsageSettings}
+                                onOpenContext={() => setActiveTab("context")}
+                                onOpenModels={openModelsSettings}
+                              />
+                            </div>
+                          ) : undefined
+                        }
+                      />
+                    )}
+                  </div>
                 </>
               ) : (
                 <div class="welcome">
@@ -1245,6 +1480,20 @@ function App() {
               vfsRefreshNonce={store.vfsRefreshNonce}
               onToast={showToast}
               onClose={() => setSkillsModal((prev) => ({ ...prev, open: false }))}
+            />
+            <ArtifactWorkbench
+              nodeId={drawerWorkbenchNodeId}
+              activeBranch={activeBranch}
+              hasModels={availableModelsCount > 0}
+              runNode={activeBranch ? store.runNodeByBid[activeBranch.id] || "" : ""}
+              theme={resolvedTheme}
+              refreshNonce={store.graphRefreshNonce + store.vfsRefreshNonce}
+              onSelectBranch={selectBranch}
+              onCreateBranch={handleCreateBranch}
+              onOpenModels={openModelsSettings}
+              onRefreshGraph={bumpGraphRefresh}
+              onToast={showToast}
+              onClose={() => setDrawerWorkbenchNodeId(null)}
             />
             <ModalDialog
               open={Boolean(actionModalMount) && !SAFE_MODE}

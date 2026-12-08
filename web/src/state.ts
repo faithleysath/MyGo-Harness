@@ -14,7 +14,7 @@ import type {
 } from "./types.ts";
 
 export function emptyComposer(): ComposerDraft {
-  return { text: "", attachments: [], version: 0, textVersion: 0, pending: null, error: "" };
+  return { text: "", attachments: [], nodeRefs: [], version: 0, textVersion: 0, pending: null, error: "" };
 }
 
 export function reconcileSubmittedComposer(
@@ -27,6 +27,7 @@ export function reconcileSubmittedComposer(
     if (snapshot.attachmentIds?.has(a.id)) removed.push(a);
     else keptAttachments.push(a);
   }
+  const keptNodeRefs = (cur.nodeRefs || []).filter((n) => !snapshot.nodeRefIds?.has(n.id));
   const curVersion = cur.version ?? 0;
   const curTextVersion = cur.textVersion ?? 0;
   const clearText = curTextVersion === snapshot.textVersion;
@@ -37,6 +38,7 @@ export function reconcileSubmittedComposer(
     next: {
       text: nextText,
       attachments: keptAttachments,
+      nodeRefs: keptNodeRefs,
       version: curVersion + 1,
       textVersion: clearText ? curTextVersion + 1 : curTextVersion,
       pending: nextPending,
