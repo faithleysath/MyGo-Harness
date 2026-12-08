@@ -319,11 +319,13 @@ struct CircuitState {
     open_until: Option<Instant>,
 }
 
+type BytecodeCacheMap = HashMap<(String, String), Arc<CompiledExt>>;
+
 pub struct ExtRunner {
     semaphore: Arc<Semaphore>,
     breaker: Mutex<HashMap<(String, String), CircuitState>>,
     methods_cache: Mutex<HashMap<(String, String), Vec<String>>>,
-    bytecode_cache: Arc<Mutex<HashMap<(String, String), Arc<CompiledExt>>>>,
+    bytecode_cache: Arc<Mutex<BytecodeCacheMap>>,
 }
 
 impl Default for ExtRunner {
@@ -422,7 +424,10 @@ impl ExtRunner {
         Ok(names)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "extension hook invocation passes app, extension, hook name, payload, and timeout explicitly"
+    )]
     pub async fn call_hook(
         &self,
         app: &App,
@@ -454,7 +459,10 @@ impl ExtRunner {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "extension tool invocation passes app, extension, tool name, args, and context explicitly"
+    )]
     pub async fn call_tool(
         &self,
         app: &App,
@@ -488,7 +496,10 @@ impl ExtRunner {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "extension HTTP route invocation passes app, extension, method, path, and request payload explicitly"
+    )]
     pub async fn call_route(
         &self,
         app: &App,
@@ -512,7 +523,10 @@ impl ExtRunner {
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "low-level QuickJS invocation entrypoint forwarding all runtime execution parameters"
+    )]
     pub async fn invoke_raw(
         &self,
         app: &App,
@@ -746,7 +760,10 @@ struct ExtHostContext {
     bid: Option<BranchId>,
     scratch: Arc<ScratchStore>,
     private_db: Arc<PrivateDbManager>,
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "tracked in host context for re-entrant extension invocation depth limiting"
+    )]
     depth: u8,
 }
 

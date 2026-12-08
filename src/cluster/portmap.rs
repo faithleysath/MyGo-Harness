@@ -203,7 +203,9 @@ async fn default_gateway_v4() -> Option<Ipv4Addr> {
 #[cfg(target_os = "windows")]
 async fn default_gateway_v4() -> Option<Ipv4Addr> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{GetBestRoute, MIB_IPFORWARDROW};
+    // SAFETY: `MIB_IPFORWARDROW` is a plain C POD struct valid for all-zero initialization.
     let mut row: MIB_IPFORWARDROW = unsafe { std::mem::zeroed() };
+    // SAFETY: `&mut row` is a valid writable `MIB_IPFORWARDROW` out-parameter for `GetBestRoute`.
     let rc = unsafe { GetBestRoute(u32::from_ne_bytes([1, 1, 1, 1]), 0, &mut row) };
     if rc == 0 {
         let ip = Ipv4Addr::from(row.dwForwardNextHop.to_ne_bytes());
@@ -643,7 +645,10 @@ async fn send_pcp_single(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PCP mapping request takes gateway, local addresses, protocol ports, nonce, and lifetime explicitly"
+)]
 async fn try_pcp_map(
     gateway: Ipv4Addr,
     local_v4: Option<Ipv4Addr>,

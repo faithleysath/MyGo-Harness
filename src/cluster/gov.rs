@@ -1350,7 +1350,10 @@ struct ProjectedNode {
 }
 
 impl ProjectedNode {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal constructor initializing all fields of an admitted governance node record"
+    )]
     fn admitted(
         node_id: String,
         node_pq_pubkey: TaggedPubKey,
@@ -1395,6 +1398,10 @@ impl ProjectedNode {
             )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal governance replay mutator updating all ACL fields atomically"
+    )]
     fn set_acl(
         &mut self,
         preset: AclPreset,
@@ -1964,7 +1971,7 @@ pub fn replay_governance(tx: &mut DbTx<'_>) -> Result<ReplayOutcome> {
     let mut outcome = ReplayOutcome::default();
     let now_ms = crate::utc::now_ms();
     for n in nodes.values() {
-        let active_now = n.revoked == false && n.expires_at.is_none_or(|exp| now_ms < exp);
+        let active_now = !n.revoked && n.expires_at.is_none_or(|exp| now_ms < exp);
         if n.node_id == self_node_id {
             if !active_now {
                 outcome.self_revoked = true;

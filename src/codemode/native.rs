@@ -88,7 +88,10 @@ pub(crate) fn is_supported(cap: NativeCapability) -> bool {
         .is_some_and(|meta| meta.supported)
 }
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "retained for capability introspection and diagnostics across platform builds"
+)]
 pub(crate) fn supported_capabilities() -> Vec<(&'static str, &'static str)> {
     NATIVE_CAPABILITIES
         .iter()

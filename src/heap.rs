@@ -46,6 +46,7 @@ mod macos {
     pub(crate) fn page() -> usize {
         match PAGE.load(Ordering::Relaxed) {
             0 => {
+                // SAFETY: `sysconf(_SC_PAGESIZE)` is a read-only POSIX query with no pointer arguments.
                 let asked = unsafe { sysconf(SC_PAGESIZE) };
                 let size = usize::try_from(asked)
                     .ok()
@@ -69,6 +70,7 @@ mod macos {
     }
 
     fn map(size: usize) -> *mut u8 {
+        // SAFETY: Anonymous private `mmap` with `fd = -1` and `offset = 0` allocates fresh pages or returns `MAP_FAILED`.
         let ptr = unsafe {
             mmap(
                 std::ptr::null_mut(),
@@ -95,6 +97,7 @@ mod macos {
             if is_direct(layout) {
                 return map(layout.size());
             }
+            // SAFETY: Non-direct layouts are delegated unchanged to `System::alloc`, which honors the `GlobalAlloc` contract.
             unsafe { System.alloc(layout) }
         }
 
@@ -103,25 +106,34 @@ mod macos {
                 // Fresh anonymous mappings from the kernel are already zero-filled.
                 return map(layout.size());
             }
+            // SAFETY: Non-direct layouts are delegated unchanged to `System::alloc_zeroed`.
             unsafe { System.alloc_zeroed(layout) }
         }
 
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             if is_direct(layout) {
+                // SAFETY: `ptr` was returned by `map(layout.size())` for this exact direct `layout`.
                 let _ = unsafe { munmap(ptr.cast(), layout.size()) };
                 return;
             }
+            // SAFETY: `ptr` was allocated by `System` with `layout` because `is_direct(layout)` is false.
             unsafe { System.dealloc(ptr, layout) }
         }
 
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            // SAFETY: `GlobalAlloc::realloc` guarantees `new_size` and `layout.align()` form a valid `Layout`.
             let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
             match (is_direct(layout), is_direct(new_layout)) {
-                (false, false) => unsafe { System.realloc(ptr, layout, new_size) },
+                (false, false) => {
+                    // SAFETY: Both old and new layouts belong to `System`, and caller upholds `GlobalAlloc::realloc`.
+                    unsafe { System.realloc(ptr, layout, new_size) }
+                }
                 (true, true) if mapped(layout.size()) == mapped(new_size) => ptr,
                 _ => {
+                    // SAFETY: `new_layout` is valid per `GlobalAlloc::realloc` preconditions.
                     let new_ptr = unsafe { self.alloc(new_layout) };
                     if !new_ptr.is_null() {
+                        // SAFETY: `ptr` and `new_ptr` are distinct live allocations of at least `layout.size().min(new_size)` bytes.
                         unsafe {
                             std::ptr::copy_nonoverlapping(
                                 ptr,
@@ -145,6 +157,7 @@ pub fn trim() {
         unsafe extern "C" {
             fn malloc_trim(pad: usize) -> std::ffi::c_int;
         }
+        // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint with no pointer arguments.
         unsafe {
             let _ = malloc_trim(0);
         }

@@ -74,9 +74,11 @@ impl RunningService {
     }
 }
 
+type ServiceRegistryMap = HashMap<(String, String), Arc<Mutex<RunningService>>>;
+
 #[derive(Default)]
 pub struct ServiceManager {
-    services: Mutex<HashMap<(String, String), Arc<Mutex<RunningService>>>>,
+    services: Mutex<ServiceRegistryMap>,
 }
 
 impl ServiceManager {
@@ -135,9 +137,8 @@ impl ServiceManager {
         let map = self.services.lock().unwrap();
         let mut ids: Vec<String> = map
             .iter()
-            .filter_map(|((eid, _), entry)| {
-                entry.lock().unwrap().running.then(|| eid.clone())
-            })
+            .filter(|&(_, entry)| entry.lock().unwrap().running)
+            .map(|((eid, _), _)| eid.clone())
             .collect();
         ids.sort();
         ids.dedup();
@@ -267,7 +268,10 @@ impl ServiceManager {
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "service I/O pump wires child streams, cancellation, and restart callback explicitly"
+    )]
     fn spawn_service_pump<W, R1, R2, F, Fut>(
         self: &Arc<Self>,
         app: App,
@@ -382,7 +386,10 @@ impl ServiceManager {
     }
 
     #[cfg(unix)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Unix service spawner passes app, extension metadata, command spec, and lifecycle handles"
+    )]
     async fn spawn_unix(
         self: &Arc<Self>,
         app: App,
@@ -429,6 +436,7 @@ impl ServiceManager {
         let stderr_raw = child.stderr.take().ok_or_else(|| Error::internal("missing child stderr"))?;
 
         fn to_tokio_pipe<F: std::os::fd::AsRawFd>(f: &F) -> std::io::Result<()> {
+            // SAFETY: `f` is borrowed for the duration of this call, keeping its raw fd valid.
             let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(f.as_raw_fd()) };
             let flags = rustix::fs::fcntl_getfl(fd)?;
             rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK)?;
@@ -459,7 +467,10 @@ impl ServiceManager {
     }
 
     #[cfg(windows)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Windows service spawner passes app, extension metadata, command spec, and lifecycle handles"
+    )]
     async fn spawn_windows(
         self: &Arc<Self>,
         app: App,

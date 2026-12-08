@@ -283,8 +283,9 @@ pub(crate) fn compiled_book(
     col: usize,
 ) -> rusqlite::Result<Option<Rc<CompiledBook>>> {
     use rusqlite::types::ValueRef;
+    type BookCache = VecDeque<(Box<[u8]>, Rc<CompiledBook>)>;
     thread_local! {
-        static BOOKS: RefCell<VecDeque<(Box<[u8]>, Rc<CompiledBook>)>> = const { RefCell::new(VecDeque::new()) };
+        static BOOKS: RefCell<BookCache> = const { RefCell::new(VecDeque::new()) };
     }
     let raw = match row.get_ref(col)? {
         ValueRef::Null => return Ok(None),

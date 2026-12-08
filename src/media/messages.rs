@@ -310,7 +310,10 @@ impl Messages {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "message materializer takes page, DB connection, item metadata, and attachment limits explicitly"
+    )]
     pub(super) fn item(
         &mut self,
         page: &mut Page,

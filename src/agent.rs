@@ -567,7 +567,7 @@ impl App {
 
             // Phase 3: ingest any events emitted by `before_step` and begin the LLM call.
             enum BeginOutcome {
-                Input(model::Input),
+                Input(Box<model::Input>),
                 Idle(i64),
             }
             let soft = control.soft.clone();
@@ -590,10 +590,10 @@ impl App {
                         }
                         let end = store::max_context_position(conn, bid)?;
                         let input = calls::begin(conn, bid, end)?;
-                        Ok(BeginOutcome::Input(input))
+                        Ok(BeginOutcome::Input(Box::new(input)))
                     },
                     move |s, outcome| match outcome {
-                        BeginOutcome::Input(input) => Ok(Some(input)),
+                        BeginOutcome::Input(input) => Ok(Some(*input)),
                         BeginOutcome::Idle(now) => {
                             finalize_run_state(s, bid, run_gen, "idle", now)?;
                             Ok(None)

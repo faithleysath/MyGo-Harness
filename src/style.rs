@@ -33,6 +33,7 @@ impl Style {
         {
             use windows_sys::Win32::System::Console::*;
             let mut mode = 0;
+            // SAFETY: Queries standard handle and console mode into stack `mode` without transferring handle ownership.
             unsafe {
                 let handle = GetStdHandle(if _stderr {
                     STD_ERROR_HANDLE

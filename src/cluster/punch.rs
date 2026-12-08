@@ -2589,7 +2589,10 @@ impl Nat4DirectHub {
 
     /// Execute the coordinated UDP NAT4 hole-punching state machine and, on success, register
     /// the locked direct UDP tunnel into `self` for `iroh`'s `Nat4DirectTransport`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "NAT punch orchestrator takes peer, session, strategy parameters, and cancellation handles explicitly"
+    )]
     pub async fn run_punch(
         self: Arc<Self>,
         peer_ep: EndpointId,
@@ -2840,7 +2843,10 @@ impl Nat4DirectHub {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "tunnel installer registers peer endpoint, session, socket, and telemetry fields together"
+    )]
     fn install_tunnel(
         self: &Arc<Self>,
         peer_ep: EndpointId,
@@ -3067,7 +3073,10 @@ async fn send_paced(
     sent
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "punch probe transmitter takes hub, strategy, socket pool, peer profile, and timing state explicitly"
+)]
 async fn run_strategy_tx(
     hub: &Nat4DirectHub,
     strategy: PunchStrategy,
@@ -3606,7 +3615,10 @@ async fn run_strategy_tx(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "port prediction helper takes peer profile, PRNG seed, round, and budget bounds explicitly"
+)]
 fn build_peer_predicted_targets(
     peer: &Nat4WireProfile,
     seed: u32,

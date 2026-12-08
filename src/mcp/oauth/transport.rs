@@ -22,7 +22,10 @@ pub(in crate::mcp) struct HttpClient {
 }
 
 impl HttpClient {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "OAuth HTTP client constructor takes client, DB, cluster, server identity, and transport config explicitly"
+    )]
     pub(in crate::mcp) async fn new(
         http: reqwest::Client,
         db: Db,
@@ -133,7 +136,7 @@ impl HttpClient {
             && storage::needs_refresh(&creds, rejected)
         {
             let rejected_hash = rejected
-                .then(|| creds.token_response.as_ref())
+                .then_some(creds.token_response.as_ref())
                 .flatten()
                 .map(|tr| *blake3::hash(tr.access_token.as_bytes()).as_bytes());
             match super::coord::coordinate_refresh(

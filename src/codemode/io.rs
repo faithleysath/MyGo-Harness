@@ -1150,7 +1150,7 @@ pub(super) async fn drain(
     let mut head = Vec::new();
     let mut tail = ByteRing::<TAIL_LIMIT>::default();
     let mut timed_out_drain = false;
-    let mut chunk = [0; 8192];
+    let mut chunk = vec![0u8; 8192];
     loop {
         let n = tokio::select! {
             biased;

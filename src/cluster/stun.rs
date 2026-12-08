@@ -601,7 +601,10 @@ async fn open_nat1_socket_mapping(
 /// Open a temporary authenticated dual-port UDP witness reflector on this node (Public IP,
 /// router-mapped global IPv4, or verified NAT1 Full Cone). Runs for at most `ttl_ms` (clamped
 /// 1.5s..=8s) and drops both sockets immediately afterwards.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "dual-port STUN witness handler takes bind mode, helpers, request, and deadlines explicitly"
+)]
 pub async fn serve_dual_port_witness(
     mode: WitnessBindMode,
     nat1_helpers: &[PrivateWitness],

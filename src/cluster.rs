@@ -1260,7 +1260,7 @@ impl Cluster {
                 let _guard = join_gate.lock().await;
                 let (new_gen, updated) = db
                     .write(
-                        |tx| identity::apply_leave(tx),
+                        identity::apply_leave,
                         move |s, res| {
                             presence.clear_all_remote();
                             s.publish_global("cluster.updated", serde_json::json!({}));

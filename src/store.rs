@@ -1758,6 +1758,10 @@ pub fn history_by_ids(
     Ok(found)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "query snapshot helper mirrors all HTTP history search filter parameters"
+)]
 pub fn history_search_snapshot(
     conn: &Connection,
     bid: BranchId,
@@ -1843,6 +1847,8 @@ pub fn history_search_snapshot(
     Ok(matched)
 }
 
+pub type ContextSnapshotRow = (i64, CommitId, Option<ItemId>, String);
+
 pub fn context_snapshot(
     conn: &Connection,
     bid: BranchId,
@@ -1850,7 +1856,7 @@ pub fn context_snapshot(
     before: Option<i64>,
     tail: bool,
     limit: i64,
-) -> Result<Vec<(i64, CommitId, Option<ItemId>, String)>> {
+) -> Result<Vec<ContextSnapshotRow>> {
     let map_row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
     let mut rows = if tail {
         conn.prepare_cached(
@@ -1937,11 +1943,13 @@ fn fill_json_chunk<T, P: rusqlite::Params>(
     })
 }
 
+type JsonChunkFn<T> = fn(&Connection, &[T], usize, Option<(u64, Vec<u8>)>) -> Result<JsonChunk>;
+
 fn stream_json_rows<T: Send + Sync + 'static>(
     conn: &Connection,
     db: Db,
     items: Vec<T>,
-    chunk_fn: fn(&Connection, &[T], usize, Option<(u64, Vec<u8>)>) -> Result<JsonChunk>,
+    chunk_fn: JsonChunkFn<T>,
 ) -> Result<Body> {
     let total = items.len();
     if total == 0 {

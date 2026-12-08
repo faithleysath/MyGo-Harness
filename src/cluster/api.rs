@@ -211,7 +211,8 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
         .into_iter()
         .map(|n| (n.node_id.clone(), n))
         .collect();
-    let mut peer_map: BTreeMap<String, ((bool, bool, String, String), Value)> = BTreeMap::new();
+    type PeerSortKey = (bool, bool, String, String);
+    let mut peer_map: BTreeMap<String, (PeerSortKey, Value)> = BTreeMap::new();
 
     let can_proxy_peer = |nid: &str, acl: &NodeAcl, revoked: bool, expired: bool| {
         !revoked

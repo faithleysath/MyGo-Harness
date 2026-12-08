@@ -1025,6 +1025,7 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Zeroizing<String>, String> {
     }
     impl Drop for EchoGuard {
         fn drop(&mut self) {
+            // SAFETY: `self.handle` is the valid console input handle obtained from `GetStdHandle` before constructing `EchoGuard`.
             unsafe {
                 let _ = SetConsoleMode(self.handle, self.orig);
             }
@@ -1035,11 +1036,13 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Zeroizing<String>, String> {
     if !stdin.is_terminal() {
         return Err("stdin is not a TTY; pass --passphrase-stdin / --mnemonic-stdin to read from stdin".into());
     }
+    // SAFETY: `GetStdHandle(STD_INPUT_HANDLE)` returns the process's standard input handle without allocating.
     let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return Err("failed to obtain Windows console input handle".into());
     }
     let mut orig: u32 = 0;
+    // SAFETY: `handle` is checked valid and `&mut orig` is a valid writable `u32`.
     if unsafe { GetConsoleMode(handle, &mut orig) } == 0 {
         return Err("failed to read Windows console mode".into());
     }
@@ -1047,6 +1050,7 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Zeroizing<String>, String> {
     write!(stderr, "{prompt}").map_err(|e| e.to_string())?;
     stderr.flush().map_err(|e| e.to_string())?;
 
+    // SAFETY: `handle` is the validated console input handle and `orig` was returned by `GetConsoleMode`.
     if unsafe { SetConsoleMode(handle, orig & !ENABLE_ECHO_INPUT) } == 0 {
         return Err("failed to disable console echo".into());
     }
@@ -1596,7 +1600,8 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             }
             let resp = send_required(&client, reqwest::Method::PATCH, "/cluster/self", Some(&Value::Object(body))).await?;
             if json_out {
-                return Ok(print_json(&resp));
+                print_json(&resp);
+                return Ok(());
             }
             let domain = v_str(&resp, "domain");
             println!(
@@ -1609,7 +1614,8 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
         Command::Identity => {
             let val = client.get_value("/cluster/identity").await?;
             if json_out {
-                return Ok(print_json(&val));
+                print_json(&val);
+                return Ok(());
             }
             let id_str = val["identity"]
                 .as_str()
@@ -1623,7 +1629,8 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             drop(pass);
             let resp = send_required(&client, reqwest::Method::POST, "/cluster/init", Some(&body)).await?;
             if json_out {
-                return Ok(print_json(&resp));
+                print_json(&resp);
+                return Ok(());
             }
             let so = Style::stdout();
             println!("Cluster created.");
@@ -1640,7 +1647,8 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             let body = if force { json!({ "token": tok, "force": true }) } else { json!({ "token": tok }) };
             let resp = send_required(&client, reqwest::Method::POST, "/cluster/join", Some(&body)).await?;
             if json_out {
-                return Ok(print_json(&resp));
+                print_json(&resp);
+                return Ok(());
             }
             let peer_name = resp["peer"]["name"]
                 .as_str()
@@ -1664,7 +1672,8 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             confirm_action("Leave the current cluster and return to standalone mode? (local data is kept)", yes)?;
             let resp = send_required(&client, reqwest::Method::POST, "/cluster/leave", None).await?;
             if json_out {
-                return Ok(print_json(&resp));
+                print_json(&resp);
+                return Ok(());
             }
             println!("Left cluster and returned to standalone mode.");
             Ok(())
@@ -1673,7 +1682,8 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             let body = branch_id.map_or_else(|| json!({}), |bid| json!({ "branch_id": bid }));
             let resp = send_required(&client, reqwest::Method::POST, "/cluster/sync", Some(&body)).await?;
             if json_out {
-                return Ok(print_json(&resp));
+                print_json(&resp);
+                return Ok(());
             }
             println!(
                 "Synced: {} peer(s) queried, {} catalog row(s) updated, graph updated: {}.",
@@ -1696,7 +1706,8 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             drop(pass);
             let resp = send_required(&client, reqwest::Method::POST, "/cluster/tickets", Some(&body)).await?;
             if json_out {
-                return Ok(print_json(&resp));
+                print_json(&resp);
+                return Ok(());
             }
             let ticket = resp["ticket"].as_str().ok_or_else(|| "missing ticket in response".to_owned())?;
             let ttl_min = (ticket_ttl_secs.unwrap_or(600) / 60).max(1);
@@ -1721,7 +1732,8 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             drop(pass);
             let resp = send_required(&client, reqwest::Method::POST, "/cluster/grants", Some(&body)).await?;
             if json_out {
-                return Ok(print_json(&resp));
+                print_json(&resp);
+                return Ok(());
             }
             let grant = resp["grant"].as_str().ok_or_else(|| "missing grant in response".to_owned())?;
             eprintln!("{}", se.dim(&format!(
@@ -1747,7 +1759,8 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             let nid = v_str(peer, "node_id");
             let resp = send_or_ok(&client, reqwest::Method::PATCH, &format!("/cluster/nodes/{nid}/acl"), Some(&Value::Object(body))).await?;
             if json_out {
-                return Ok(print_json(&resp));
+                print_json(&resp);
+                return Ok(());
             }
             println!("Updated permissions for {} ({}) -> role: {}.", v_str(peer, "name"), short_id(nid), preset.as_str());
             Ok(())
@@ -1762,7 +1775,8 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             drop(pass);
             let _ = client.send_opt_value(reqwest::Method::DELETE, &format!("/cluster/nodes/{nid}"), Some(&body)).await?;
             if json_out {
-                return Ok(print_json(&json!({ "revoked": true, "node_id": nid })));
+                print_json(&json!({ "revoked": true, "node_id": nid }));
+                return Ok(());
             }
             println!("Revoked device {name} ({}).", short_id(nid));
             Ok(())
@@ -1782,7 +1796,8 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             drop(pass);
             let resp = send_required(&client, reqwest::Method::POST, "/cluster/admin/prepare", Some(&body)).await?;
             if json_out {
-                return Ok(print_json(&resp));
+                print_json(&resp);
+                return Ok(());
             }
             let req_str = resp["admin_request"].as_str().ok_or_else(|| "missing admin_request in response".to_owned())?;
             eprintln!("{}", se.dim(&format!(
@@ -1799,7 +1814,8 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             drop(mnemonic);
             let resp = send_required(&client, reqwest::Method::POST, "/cluster/root/grant-admin", Some(&body)).await?;
             if json_out {
-                return Ok(print_json(&resp));
+                print_json(&resp);
+                return Ok(());
             }
             println!(
                 "Approved admin {} for node {}.",
@@ -1833,7 +1849,8 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             drop(mnemonic);
             let resp = send_or_ok(&client, reqwest::Method::POST, "/cluster/root/revoke-admin", Some(&body)).await?;
             if json_out {
-                return Ok(print_json(&resp));
+                print_json(&resp);
+                return Ok(());
             }
             println!("Disabled admin {label} ({}).", short_id(aid));
             Ok(())
@@ -1868,7 +1885,8 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             drop(mnemonic);
             let resp = send_or_ok(&client, reqwest::Method::POST, "/cluster/root/override-node", Some(&Value::Object(body))).await?;
             if json_out {
-                return Ok(print_json(&resp));
+                print_json(&resp);
+                return Ok(());
             }
             println!("Applied Root override to {name} ({}).", short_id(nid));
             Ok(())

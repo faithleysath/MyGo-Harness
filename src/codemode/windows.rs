@@ -89,7 +89,7 @@ fn command_line(program: &str, argv: &[String]) -> io::Result<Vec<u16>> {
 
 fn encode_env_block(mut entries: Vec<(Vec<u16>, OsString)>) -> Vec<u16> {
     let compare = |a: &[u16], b: &[u16]| -> Ordering {
-        // Each key is NUL-terminated. Windows uses this same ordinal case fold.
+        // SAFETY: Both `a` and `b` are NUL-terminated UTF-16 strings as expected by `CompareStringOrdinal(..., -1, ...)`.
         unsafe { CompareStringOrdinal(a.as_ptr(), -1, b.as_ptr(), -1, 1) }.cmp(&CSTR_EQUAL)
     };
     entries.sort_by(|a, b| compare(&a.0, &b.0));
@@ -150,6 +150,7 @@ fn executable(program: &str, cwd: &Path, path_override: Option<&OsStr>) -> io::R
     };
     let mut buf = vec![0u16; 260];
     loop {
+        // SAFETY: `search` (if any) and `name` are NUL-terminated UTF-16; `buf` holds `buf.len()` writable `u16`s.
         let len = unsafe {
             SearchPathW(
                 search.as_ref().map_or(null(), |v| v.as_ptr()),
@@ -208,6 +209,7 @@ fn input_pipe() -> io::Result<(File, File)> {
     let name = pipe_name()?;
     // Only the parent's end is nonblocking. A full byte-mode pipe accepts a
     // partial write or zero bytes. Dropping this end delivers EOF to the child.
+    // SAFETY: `wide(name)` is NUL-terminated UTF-16 for the synchronous `CreateNamedPipeW` call.
     let handle = unsafe {
         CreateNamedPipeW(
             wide(name.as_ref()).as_ptr(),
@@ -223,6 +225,7 @@ fn input_pipe() -> io::Result<(File, File)> {
     if handle == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `handle` is a valid non-sentinel pipe handle with sole ownership transferred to `File`.
     let server = unsafe { File::from_raw_handle(handle) };
     let client = OpenOptions::new()
         .read(true)
@@ -237,12 +240,14 @@ struct Attributes(Vec<usize>);
 impl Attributes {
     fn new() -> io::Result<Self> {
         let mut size = 0;
+        // SAFETY: Passing null list queries the required byte size for a 2-attribute list into `size`.
         unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut size) };
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) || size == 0 {
             return Err(error);
         }
         let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
+        // SAFETY: `storage` is pointer-aligned and at least `size` bytes long for `InitializeProcThreadAttributeList`.
         checked(unsafe {
             InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), 2, 0, &mut size)
         })?;
@@ -252,6 +257,7 @@ impl Attributes {
 
 impl Drop for Attributes {
     fn drop(&mut self) {
+        // SAFETY: `self.0` was successfully initialized by `InitializeProcThreadAttributeList` in `Attributes::new`.
         unsafe { DeleteProcThreadAttributeList(self.0.as_mut_ptr().cast()) }
     }
 }
@@ -260,13 +266,16 @@ struct Job(OwnedHandle);
 
 impl Job {
     fn new() -> io::Result<Self> {
+        // SAFETY: Creating an anonymous Win32 job object with default security requires no pointers.
         let handle = unsafe { CreateJobObjectW(null(), null()) };
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `handle` is a valid non-null job object handle exclusively owned here.
         let job = Self(unsafe { OwnedHandle::from_raw_handle(handle) });
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `handle` is alive in `job` and `limits` matches `JobObjectExtendedLimitInformation` and `size_of_val(&limits)`.
         checked(unsafe {
             SetInformationJobObject(
                 handle,
@@ -279,9 +288,11 @@ impl Job {
     }
 
     async fn terminate(&self) -> io::Result<()> {
+        // SAFETY: `self.0` is a valid owned job object handle.
         checked(unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) })?;
         loop {
             let mut status = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            // SAFETY: `self.0` is valid and `status` matches `JobObjectBasicAccountingInformation` and `size_of_val(&status)`.
             checked(unsafe {
                 QueryInformationJobObject(
                     self.0.as_raw_handle(),
@@ -313,15 +324,17 @@ impl Process {
             _: PTP_WAIT,
             _: u32,
         ) {
-            // Drop disarms and joins this callback before freeing its storage.
+            // SAFETY: `context` is the `Arc::as_ptr` of `Process::exited`; `Drop` disarms and joins this callback before freeing it.
             unsafe { &*context.cast::<Notify>() }.notify_one();
         }
         let exited = Arc::new(Notify::new());
         let context = Arc::as_ptr(&exited).cast_mut().cast();
+        // SAFETY: `notify` matches the threadpool wait callback ABI and `context` stays valid until `Drop` closes `wait`.
         let wait = unsafe { CreateThreadpoolWait(Some(notify), context, null()) };
         if wait == 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `wait` and `handle` are valid Win32 handles; `Drop` disarms `wait` before `handle` drops.
         unsafe { SetThreadpoolWait(wait, handle.as_raw_handle(), null()) };
         Ok(Self {
             handle,
@@ -333,6 +346,7 @@ impl Process {
     async fn exit_code(&self) -> io::Result<u32> {
         self.exited.notified().await;
         let mut code = 0;
+        // SAFETY: `self.handle` is a valid process handle and `&mut code` is a valid writable `u32`.
         checked(unsafe { GetExitCodeProcess(self.handle.as_raw_handle(), &mut code) })?;
         Ok(code)
     }
@@ -340,6 +354,7 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
+        // SAFETY: `self.wait` was created by `CreateThreadpoolWait`; disarming and waiting ensures no callback accesses `self.exited` after drop.
         unsafe {
             SetThreadpoolWait(self.wait, null_mut(), null());
             WaitForThreadpoolWaitCallbacks(self.wait, 1);
@@ -393,6 +408,7 @@ fn spawn_in_job(
     let jobs = [job.0.as_raw_handle()];
     let handles = stdio.each_ref().map(|f| f.as_raw_handle());
     for handle in handles {
+        // SAFETY: Each `handle` belongs to a live `File` in `stdio` and is marked inheritable for `CreateProcessW`.
         checked(unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })?;
     }
     let mut attrs = Attributes::new()?;
@@ -401,6 +417,7 @@ fn spawn_in_job(
         (PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs.as_slice()),
         (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles.as_slice()),
     ] {
+        // SAFETY: `list` is initialized for 2 attributes and both `jobs` and `handles` outlive `CreateProcessW`.
         checked(unsafe {
             UpdateProcThreadAttribute(
                 list,
@@ -429,8 +446,7 @@ fn spawn_in_job(
     if deadline.is_some_and(|at| Instant::now() >= at) {
         return Ok(None);
     }
-    // Both attribute arrays and all handles live until CreateProcessW returns.
-    // The job is already attached when the child's first instruction runs.
+    // SAFETY: All UTF-16 buffers, attribute arrays, and stdio/job handles remain valid until `CreateProcessW` returns.
     checked(unsafe {
         CreateProcessW(
             path.as_ptr(),
@@ -445,7 +461,9 @@ fn spawn_in_job(
             &mut info,
         )
     })?;
+    // SAFETY: `CreateProcessW` succeeded and returned an owned thread handle in `info.hThread`.
     drop(unsafe { OwnedHandle::from_raw_handle(info.hThread) });
+    // SAFETY: `CreateProcessW` succeeded and returned an owned process handle in `info.hProcess`.
     let process = Process::new(unsafe { OwnedHandle::from_raw_handle(info.hProcess) })?;
     Ok(Some((job, process)))
 }

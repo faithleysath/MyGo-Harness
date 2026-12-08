@@ -189,10 +189,7 @@ pub(crate) fn webui_runtime(scope: Scope) -> io::Result<crate::socket::RuntimeIn
                 if matches!(
                     e.kind(),
                     io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                ()
-            }
+                ) => {}
             Err(e) => return Err(e),
         }
     }

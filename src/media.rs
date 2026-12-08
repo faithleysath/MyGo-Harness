@@ -386,13 +386,15 @@ struct AttachmentBlob {
     len: usize,
 }
 
+type EncodedBlockKey = ([u8; 32], usize, usize);
+
 #[derive(Default)]
 struct EncodedBlocks {
-    entries: VecDeque<(([u8; 32], usize, usize), Bytes)>,
+    entries: VecDeque<(EncodedBlockKey, Bytes)>,
 }
 
 impl EncodedBlocks {
-    fn get(&mut self, key: &([u8; 32], usize, usize)) -> Option<Bytes> {
+    fn get(&mut self, key: &EncodedBlockKey) -> Option<Bytes> {
         let pos = self.entries.iter().position(|(k, _)| k == key)?;
         let hit = self.entries.remove(pos)?;
         let bytes = hit.1.clone();
@@ -400,7 +402,7 @@ impl EncodedBlocks {
         Some(bytes)
     }
 
-    fn put(&mut self, key: ([u8; 32], usize, usize), encoded: String) -> Bytes {
+    fn put(&mut self, key: EncodedBlockKey, encoded: String) -> Bytes {
         static BYTES: Semaphore = Semaphore::const_new(ENCODED_BUDGET);
         struct Encoded {
             data: String,

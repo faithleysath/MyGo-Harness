@@ -106,3 +106,9 @@ opt-level = 3
 
 [profile.release.package.sha2]
 opt-level = 3
+
+[lints.clippy]
+await_holding_lock = "deny"
+large_futures = "warn"
+undocumented_unsafe_blocks = "warn"
+allow_attributes_without_reason = "warn"

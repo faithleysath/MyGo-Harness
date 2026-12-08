@@ -70,6 +70,7 @@ struct State {
 struct Handle(HANDLE);
 impl Drop for Handle {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid owned Win32 kernel handle created by `CreateMutexW`.
         unsafe { CloseHandle(self.0) };
     }
 }
@@ -79,6 +80,7 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 fn message(text: &str, error: bool) {
+    // SAFETY: Temporary UTF-16 buffers live for the duration of the synchronous `MessageBoxW` call.
     unsafe {
         MessageBoxW(
             null_mut(),
@@ -157,6 +159,7 @@ fn start_work(hwnd: HWND, state: &mut State, action: usize) {
     thread::spawn(move || {
         let completed = perform(action);
         *result.lock().unwrap_or_else(|e| e.into_inner()) = Some(completed);
+        // SAFETY: `PostMessageW` is thread-safe and safely ignores stale HWNDs if the window closed.
         unsafe { PostMessageW(hwnd as HWND, WORK_MESSAGE, 0, 0) };
     });
 }
@@ -167,6 +170,7 @@ fn menu_item(
     label: &str,
     enabled: bool,
 ) {
+    // SAFETY: `menu` is a live HMENU created in `show_menu` and `wide(label)` stays alive across `AppendMenuW`.
     unsafe {
         AppendMenuW(
             menu,
@@ -212,6 +216,7 @@ fn show_menu(hwnd: HWND, state: &mut State) {
     } else {
         format!("Service {service} · Tray {tray}")
     };
+    // SAFETY: Creates, displays, and destroys a Win32 popup menu on the window thread with valid `hwnd` and `POINT`.
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -286,19 +291,23 @@ unsafe extern "system" fn window_proc(
             return 0;
         }
         WM_DESTROY => {
+            // SAFETY: Posting WM_QUIT on the window thread terminates the message loop cleanly.
             unsafe { PostQuitMessage(0) };
             return 0;
         }
+        // SAFETY: Forwards unhandled messages to Win32's default window procedure with untouched parameters.
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
     // GetMessageW can dispatch a sent tray callback and keep waiting. A posted
     // message makes it return so the outer loop can handle the pending click.
+    // SAFETY: `hwnd` is the active window handle passed into `window_proc`.
     unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
     0
 }
 
 /// Notify an existing user-session launcher after the installed executable is published.
 pub fn notify_updated() {
+    // SAFETY: Passes NUL-terminated UTF-16 strings to `FindWindowW`/`RegisterWindowMessageW` and posts to a non-null HWND.
     unsafe {
         let hwnd = FindWindowW(wide(CLASS).as_ptr(), null());
         let msg = RegisterWindowMessageW(wide(UPDATE_MESSAGE).as_ptr());
@@ -317,6 +326,8 @@ pub fn run() -> io::Result<()> {
 }
 
 fn run_inner() -> io::Result<()> {
+    // SAFETY: Runs Win32 tray window lifecycle on the main thread; all UTF-16 buffers, handles, and icon structs
+    // outlive their FFI calls and are destroyed before returning.
     unsafe {
         if !GetConsoleWindow().is_null() {
             // Windows Terminal owns the visible tab. Let the console process exit

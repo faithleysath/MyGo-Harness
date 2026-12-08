@@ -598,6 +598,10 @@ pub async fn open_admin_seed_async(
     .map_err(|e| Error::internal(format!("vault unlock task failed: {e}")))?
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "cryptographic transcript binds all fixed handshake fields explicitly in wire order"
+)]
 pub fn auth_transcript(
     domain: &[u8],
     wire_version: u16,

@@ -65,11 +65,8 @@ impl ExtensionManager {
     }
 
     pub async fn init(&self, db: &Db) -> Result<()> {
-        db.write(
-            |tx| registry::ensure_builtins_seeded(tx),
-            |_, ()| Ok(()),
-        )
-        .await
+        db.write(registry::ensure_builtins_seeded, |_, ()| Ok(()))
+            .await
     }
 
     pub fn shutdown(&self) {

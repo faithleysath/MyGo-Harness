@@ -205,6 +205,7 @@ impl WebLink {
         };
         use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
         let url = crate::install::wide(OsStr::new(&self.url));
+        // SAFETY: `url` and `"open"` are valid NUL-terminated UTF-16 strings for the duration of `ShellExecuteW`.
         let result = unsafe {
             ShellExecuteW(
                 null_mut(),

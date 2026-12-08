@@ -760,10 +760,8 @@ impl CallTelemetry {
         if self.sse_events > 0 {
             m.insert("sse_events".into(), json!(self.sse_events));
         }
-        if let Some(first_sse) = self.first_sse_ms {
-            if let Some(ttfb) = self.ttfb_ms {
-                m.insert("first_sse_ms".into(), json!((first_sse - ttfb).max(0)));
-            }
+        if let (Some(first_sse), Some(ttfb)) = (self.first_sse_ms, self.ttfb_ms) {
+            m.insert("first_sse_ms".into(), json!((first_sse - ttfb).max(0)));
         }
         if let Some(t) = timing {
             if let (Some(ttft), Some(first_sse)) = (t.ttft_ms, self.first_sse_ms) {
@@ -1339,7 +1337,10 @@ impl App {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "SSE stream acceptor takes branch, call, parser state, cancellation, and timing handles explicitly"
+    )]
     async fn accept(
         &self,
         bid: BranchId,

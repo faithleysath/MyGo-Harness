@@ -717,7 +717,10 @@ pub fn resolve_optional_branch_extensions(
 
 /// Inserts or updates an extension package in DB (computes deterministic BLAKE3 content_hash).
 /// Does NOT auto-approve; caller must approve separately via local trust or Admin governance.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "atomic extension upsert writes manifest, pin, config, files, and HLC state together"
+)]
 pub fn upsert_extension(
     tx: &mut DbTx<'_>,
     manifest: &ExtensionManifest,

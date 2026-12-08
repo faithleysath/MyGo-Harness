@@ -36,7 +36,7 @@ pub fn mark_started() {
 }
 
 fn started_at_ms() -> i64 {
-    *STARTED_AT_MS.get_or_init(|| crate::utc::now_ms())
+    *STARTED_AT_MS.get_or_init(crate::utc::now_ms)
 }
 
 pub fn routes() -> Router<App> {

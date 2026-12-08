@@ -218,22 +218,26 @@ fn windows_nameservers() -> Vec<SocketAddr> {
         NetworkManagement::IpHelper::{FIXED_INFO_W2KSP1, GetNetworkParams},
     };
     let mut len = 0u32;
+    // SAFETY: Passing null with `&mut len` queries the required buffer size from `GetNetworkParams`.
     let first = unsafe { GetNetworkParams(std::ptr::null_mut(), &mut len) };
     if first != ERROR_BUFFER_OVERFLOW || len == 0 || len > 1024 * 1024 {
         return Vec::new();
     }
     let words = (len as usize).div_ceil(std::mem::size_of::<usize>());
     let mut buf = vec![0usize; words];
+    // SAFETY: `buf` is `usize`-aligned and at least `len` bytes long as requested by `GetNetworkParams`.
     let rc = unsafe { GetNetworkParams(buf.as_mut_ptr().cast::<FIXED_INFO_W2KSP1>(), &mut len) };
     if rc != ERROR_SUCCESS {
         return Vec::new();
     }
     let mut out = Vec::new();
+    // SAFETY: `GetNetworkParams` succeeded and initialized `FIXED_INFO_W2KSP1` at the start of `buf`.
     let info = unsafe { &*buf.as_ptr().cast::<FIXED_INFO_W2KSP1>() };
     let mut cur = std::ptr::from_ref(&info.DnsServerList);
     let mut guard = 0usize;
     while !cur.is_null() && guard < 16 {
         guard += 1;
+        // SAFETY: `cur` is a non-null node inside the linked list initialized by `GetNetworkParams` in `buf`.
         let node = unsafe { &*cur };
         let mut raw = [0u8; 16];
         let mut end = 0usize;

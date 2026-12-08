@@ -92,7 +92,7 @@ async fn set_archived<K: Prefix>(
     app.db
         .write(
             move |tx| {
-                let timestamp = archive.then(|| crate::utc::now_ms());
+                let timestamp = archive.then(crate::utc::now_ms);
                 let ts = tx.tick_hlc()?;
                 let rev = crate::cluster::ledger::next_catalog_rev(tx)?;
                 let clash_sql = match table {

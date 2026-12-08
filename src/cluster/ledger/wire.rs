@@ -359,6 +359,10 @@ pub(super) fn lww_take_pair<A, B>(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "last-write-wins helper updating three coupled fields under one HLC timestamp"
+)]
 pub(super) fn lww_take_triple<A, B, C>(
     cur_a: &mut A,
     cur_b: &mut B,

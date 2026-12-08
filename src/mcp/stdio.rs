@@ -349,7 +349,10 @@ async fn run_stderr_reader<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "stdio transport reader task takes child process, streams, pending map, and shutdown channels explicitly"
+)]
 async fn run_reader(
     mut child: platform::Child,
     stdout: platform::Stdout,

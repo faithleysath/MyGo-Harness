@@ -865,7 +865,10 @@ pub fn apply_init_cluster(
     Ok((next_gen, updated))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "atomic cluster join transaction writing identity, root trust, and initial governance state"
+)]
 pub fn apply_join_cluster(
     tx: &mut DbTx<'_>,
     cluster_id: String,

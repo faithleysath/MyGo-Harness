@@ -434,7 +434,10 @@ async fn drive(scope: &Rc<Scope>, code: &str) -> Result<(), String> {
     outcome
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "QuickJS execution driver wires runtime, scope, host channels, limits, and cancellation explicitly"
+)]
 async fn drive_in_context(
     scope: &Rc<Scope>,
     code: &str,

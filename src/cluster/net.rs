@@ -2401,7 +2401,10 @@ impl ClusterNet {
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "join client handshake binds streams, credentials, and target peer identity explicitly"
+    )]
     async fn run_join_client_handshake(
         self: &Arc<Self>,
         send: &mut SendStream,
@@ -2661,7 +2664,10 @@ impl ClusterNet {
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "outbound authentication binds connection, ALPN, peer expectations, and timeouts explicitly"
+    )]
     async fn authenticate_outbound(
         &self,
         conn: &Connection,

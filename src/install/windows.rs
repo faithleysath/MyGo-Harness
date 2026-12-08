@@ -92,6 +92,7 @@ impl Key {
         let mut key = null_mut();
         let flags = KEY_QUERY_VALUE | if write { KEY_SET_VALUE } else { 0 };
         let path = wide(OsStr::new(path));
+        // SAFETY: `path` is NUL-terminated UTF-16 and `&mut key` is a valid writable `HKEY` out-parameter.
         let result = unsafe {
             if create {
                 RegCreateKeyExW(
@@ -120,6 +121,7 @@ impl Key {
         let name = wide(OsStr::new(name));
         let mut kind = 0;
         let mut len = 0u32;
+        // SAFETY: `self.0` is an open registry key, `name` is NUL-terminated UTF-16, and null data queries the byte length.
         let result = unsafe {
             RegQueryValueExW(
                 self.0,
@@ -143,6 +145,7 @@ impl Key {
             ));
         }
         let mut bytes = vec![0; len as usize];
+        // SAFETY: `bytes` is allocated with `len` writable bytes matching the `&mut len` input size.
         let result = unsafe {
             RegQueryValueExW(
                 self.0,
@@ -164,7 +167,7 @@ impl Key {
         let Some((kind, bytes)) = self.read(name)? else {
             return Ok(None);
         };
-        if !matches!(kind, REG_SZ | REG_EXPAND_SZ) || bytes.len() % 2 != 0 {
+        if !matches!(kind, REG_SZ | REG_EXPAND_SZ) || !bytes.len().is_multiple_of(2) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("registry {name} is not a string"),
@@ -188,6 +191,7 @@ impl Key {
 
     pub(crate) fn set_string(&self, name: &str, value: &OsStr, kind: u32) -> io::Result<()> {
         let words = wide(value);
+        // SAFETY: `words` is a live `Vec<u16>` whose initialized memory is `words.len() * 2` contiguous bytes.
         let bytes =
             unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 2) };
         self.set(name, kind, bytes)
@@ -195,6 +199,7 @@ impl Key {
 
     pub(crate) fn set(&self, name: &str, kind: u32, bytes: &[u8]) -> io::Result<()> {
         let name = wide(OsStr::new(name));
+        // SAFETY: `self.0` is open for write, `name` is NUL-terminated UTF-16, and `bytes` is valid for `bytes.len()` bytes.
         let result = unsafe {
             RegSetValueExW(
                 self.0,
@@ -214,6 +219,7 @@ impl Key {
 
     pub(crate) fn delete(&self, name: &str) -> io::Result<bool> {
         let name = wide(OsStr::new(name));
+        // SAFETY: `self.0` is an open registry key and `name` is NUL-terminated UTF-16.
         match unsafe { RegDeleteValueW(self.0, name.as_ptr()) } {
             ERROR_SUCCESS => Ok(true),
             ERROR_FILE_NOT_FOUND => Ok(false),
@@ -224,6 +230,7 @@ impl Key {
 
 impl Drop for Key {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is an owned `HKEY` opened by `Key::open` and closed once on drop.
         unsafe {
             RegCloseKey(self.0);
         }
@@ -251,6 +258,7 @@ pub(crate) fn same_path(a: &OsStr, b: &OsStr) -> bool {
         v
     };
     let (a, b) = (norm(a), norm(b));
+    // SAFETY: `a` and `b` are live UTF-16 slices with matching explicit lengths passed to `CompareStringOrdinal`.
     unsafe {
         CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1)
             == CSTR_EQUAL
@@ -299,6 +307,7 @@ fn change_path(dir: &Path, add: bool) -> io::Result<bool> {
     }
     key.set_string("Path", &result, kind)?;
     let environment = wide(OsStr::new("Environment"));
+    // SAFETY: `environment` is a live NUL-terminated UTF-16 string for the synchronous broadcast call.
     unsafe {
         SendMessageTimeoutW(
             HWND_BROADCAST,
@@ -316,6 +325,7 @@ fn change_path(dir: &Path, add: bool) -> io::Result<bool> {
 struct ComObject(*mut c_void);
 impl Drop for ComObject {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is an owned COM interface pointer whose vtable slot 2 is `IUnknown::Release`.
         unsafe {
             let table = *(self.0 as *mut *const *const c_void);
             let release: unsafe extern "system" fn(*mut c_void) -> u32 =
@@ -337,10 +347,12 @@ fn hresult(result: i32) -> io::Result<()> {
 
 fn known_folder(id: &GUID) -> io::Result<PathBuf> {
     let mut ptr = null_mut();
+    // SAFETY: `id` is a valid KNOWNFOLDERID GUID and `&mut ptr` receives a CoTaskMem-allocated UTF-16 path.
     hresult(unsafe { SHGetKnownFolderPath(id, 0, null_mut(), &mut ptr) })?;
     if ptr.is_null() {
         return Err(io::Error::other("Windows returned an empty folder path"));
     }
+    // SAFETY: `ptr` is non-null, NUL-terminated UTF-16 allocated by `SHGetKnownFolderPath`, and freed once with `CoTaskMemFree`.
     let path = unsafe {
         let mut len = 0;
         while *ptr.add(len) != 0 {
@@ -354,6 +366,7 @@ fn known_folder(id: &GUID) -> io::Result<PathBuf> {
 }
 
 fn shortcut_paths() -> io::Result<[PathBuf; 2]> {
+    // SAFETY: Initializes COM on the current thread; paired with `CoUninitialize` below when `init >= 0`.
     let init = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
     if init < 0 && init as u32 != 0x80010106 {
         hresult(init)?;
@@ -365,6 +378,7 @@ fn shortcut_paths() -> io::Result<[PathBuf; 2]> {
         ])
     })();
     if init >= 0 {
+        // SAFETY: Balances the successful `CoInitializeEx` call on this thread.
         unsafe {
             CoUninitialize();
         }
@@ -376,6 +390,7 @@ fn create_shortcut(path: &Path, target: &Path) -> io::Result<()> {
     const CLSID_SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
     const IID_SHELL_LINK_W: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
     const IID_PERSIST_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
+    // SAFETY: Initializes COM on the current thread; paired with `CoUninitialize` below when `init >= 0`.
     let init = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
     // RPC_E_CHANGED_MODE means the caller has already initialized COM with another model.
     if init < 0 && init as u32 != 0x80010106 {
@@ -383,6 +398,7 @@ fn create_shortcut(path: &Path, target: &Path) -> io::Result<()> {
     }
     let result = (|| {
         let mut link = null_mut();
+        // SAFETY: COM is initialized and `&mut link` receives an owned `IShellLinkW` interface pointer on success.
         hresult(unsafe {
             CoCreateInstance(
                 &CLSID_SHELL_LINK,
@@ -393,6 +409,8 @@ fn create_shortcut(path: &Path, target: &Path) -> io::Result<()> {
             )
         })?;
         let link = ComObject(link);
+        // SAFETY: `link.0` is a valid `IShellLinkW` pointer and `persist.0` is a valid `IPersistFile` pointer;
+        // vtable offsets match the fixed Windows COM ABI (`QueryInterface=0`, `SetWorkingDirectory=9`, `SetShowCmd=15`, `SetPath=20`, `Save=6`).
         unsafe {
             let table = *(link.0 as *mut *const *const c_void);
             let set_path: unsafe extern "system" fn(*mut c_void, *const u16) -> i32 =
@@ -421,6 +439,7 @@ fn create_shortcut(path: &Path, target: &Path) -> io::Result<()> {
         }
     })();
     if init >= 0 {
+        // SAFETY: Balances the successful `CoInitializeEx` call on this thread.
         unsafe {
             CoUninitialize();
         }
@@ -437,6 +456,7 @@ fn old_path(path: &Path) -> PathBuf {
 pub(crate) struct OperationLock(OwnedHandle);
 impl Drop for OperationLock {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is an acquired Win32 mutex handle owned by this thread until drop.
         unsafe {
             ReleaseMutex(self.0.as_raw_handle());
         }
@@ -463,11 +483,14 @@ fn named_lock(kind: &str, dest: &Path) -> io::Result<OperationLock> {
         r"Global\MyGOHarness.{kind}.{}",
         blake3::hash(&bytes).to_hex()
     )));
+    // SAFETY: `name` is NUL-terminated UTF-16; returned non-null handle is wrapped in `OwnedHandle`.
     let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
     if handle.is_null() {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `handle` is a valid non-null Win32 mutex handle exclusively owned by this function.
     let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    // SAFETY: `handle` is a valid Win32 mutex handle alive across the wait.
     match unsafe { WaitForSingleObject(handle.as_raw_handle(), 30_000) } {
         WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(OperationLock(handle)),
         _ => Err(io::Error::new(
@@ -639,6 +662,7 @@ fn unlink_running_binary(path: &Path) -> io::Result<()> {
     let flags = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     };
+    // SAFETY: `file` is an open handle with `DELETE` access and `flags` is a valid `FILE_DISPOSITION_INFO_EX` struct.
     if unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle(),
@@ -690,24 +714,24 @@ pub(crate) fn remove_binary(scope: Scope) -> io::Result<()> {
 pub(crate) fn remove_launcher_locked(scope: Scope) -> io::Result<()> {
     scope.check()?;
     let binary = scope.binary()?;
-    if let Some(key) = Key::open(APP_KEY, true, false)? {
-        if launcher_installed()? {
-            for path in shortcut_paths()? {
-                match fs::remove_file(path) {
-                    Ok(()) => (),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                    Err(e) => return Err(e),
-                }
+    if let Some(key) = Key::open(APP_KEY, true, false)?
+        && launcher_installed()?
+    {
+        for path in shortcut_paths()? {
+            match fs::remove_file(path) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
             }
-            if key
-                .read(PATH_ADDED_VALUE)?
-                .is_some_and(|(kind, data)| kind == REG_DWORD && data == 1u32.to_ne_bytes())
-            {
-                change_path(binary.parent().unwrap(), false)?;
-            }
-            key.delete(PATH_ADDED_VALUE)?;
-            key.delete(LAUNCHER_VALUE)?;
         }
+        if key
+            .read(PATH_ADDED_VALUE)?
+            .is_some_and(|(kind, data)| kind == REG_DWORD && data == 1u32.to_ne_bytes())
+        {
+            change_path(binary.parent().unwrap(), false)?;
+        }
+        key.delete(PATH_ADDED_VALUE)?;
+        key.delete(LAUNCHER_VALUE)?;
     }
     if !crate::service::is_installed(scope)? {
         remove_binary(scope)?;

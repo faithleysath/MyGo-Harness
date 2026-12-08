@@ -465,7 +465,7 @@ pub(crate) async fn patch_branch_local(
                 let ts = conn.tick_hlc()?;
                 let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
                 let title_ts = title.as_ref().map(|_| ts.as_str());
-                let sel_ts = has_selection.then(|| ts.as_str());
+                let sel_ts = has_selection.then_some(ts.as_str());
                 let ext_json = extensions_req
                     .as_ref()
                     .map(|e| serde_json::to_string(e).map_err(|err| Error::internal(err.to_string())))

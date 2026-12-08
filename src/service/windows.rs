@@ -112,11 +112,14 @@ fn default_p2p_port() -> u16 {
 
 fn current_user_sid() -> io::Result<String> {
     let mut raw = null_mut();
+    // SAFETY: `GetCurrentProcess` returns the current process pseudo-handle and `&mut raw` receives an owned token handle.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `OpenProcessToken` succeeded, transferring sole ownership of `raw` to `OwnedHandle`.
     let token = unsafe { OwnedHandle::from_raw_handle(raw) };
     let mut needed = 0u32;
+    // SAFETY: Null buffer query writes the required `TOKEN_USER` byte size into `needed`.
     unsafe {
         GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut needed);
     }
@@ -124,6 +127,7 @@ fn current_user_sid() -> io::Result<String> {
         return Err(io::Error::last_os_error());
     }
     let mut memory = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+    // SAFETY: `memory` is `usize`-aligned and at least `needed` bytes long.
     if unsafe {
         GetTokenInformation(
             token.as_raw_handle(),
@@ -136,11 +140,14 @@ fn current_user_sid() -> io::Result<String> {
     {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `GetTokenInformation(TokenUser)` succeeded and initialized `TOKEN_USER` at the start of `memory`.
     let user = unsafe { &*memory.as_ptr().cast::<TOKEN_USER>() };
     let mut text = null_mut();
+    // SAFETY: `user.User.Sid` points into initialized `memory` and `&mut text` receives a `LocalAlloc` UTF-16 string.
     if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `text` is a NUL-terminated UTF-16 string allocated by `ConvertSidToStringSidW` and freed once with `LocalFree`.
     let sid = unsafe {
         let mut length = 0;
         while *text.add(length) != 0 {
@@ -165,6 +172,7 @@ fn secure_pipe(name: &str, first: bool) -> io::Result<NamedPipeServer> {
     let sid = current_user_sid()?;
     let sddl = wide(OsStr::new(&format!("D:P(A;;GA;;;{sid})")));
     let mut descriptor = null_mut();
+    // SAFETY: `sddl` is NUL-terminated UTF-16 and `&mut descriptor` receives a `LocalAlloc` security descriptor.
     if unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.as_ptr(),
@@ -181,6 +189,7 @@ fn secure_pipe(name: &str, first: bool) -> io::Result<NamedPipeServer> {
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
+    // SAFETY: `attrs` points to a valid `SECURITY_ATTRIBUTES` with `descriptor` alive across pipe creation.
     let result = unsafe {
         ServerOptions::new()
             .first_pipe_instance(first)
@@ -190,6 +199,7 @@ fn secure_pipe(name: &str, first: bool) -> io::Result<NamedPipeServer> {
                 (&mut attrs as *mut SECURITY_ATTRIBUTES).cast(),
             )
     };
+    // SAFETY: `descriptor` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW` and is freed once here.
     unsafe {
         LocalFree(descriptor);
     }
@@ -197,20 +207,24 @@ fn secure_pipe(name: &str, first: bool) -> io::Result<NamedPipeServer> {
 }
 
 fn direct_parent_pid() -> io::Result<u32> {
+    // SAFETY: `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)` takes no pointers and returns a snapshot handle or `INVALID_HANDLE_VALUE`.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `snapshot` is a valid non-sentinel Win32 handle exclusively owned here.
     let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
+    // SAFETY: `snapshot` is a valid ToolHelp snapshot and `entry.dwSize` is initialized to `size_of::<PROCESSENTRY32W>()`.
     let mut present = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
     while present != 0 {
         if entry.th32ProcessID == std::process::id() {
             return Ok(entry.th32ParentProcessID);
         }
+        // SAFETY: `snapshot` and `entry` remain valid for enumerating subsequent entries.
         present = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
     }
     Err(io::Error::other(
@@ -316,13 +330,16 @@ async fn serve_connection(
 }
 
 fn process_identity(pid: u32, binary: &std::path::Path) -> io::Result<OwnedHandle> {
+    // SAFETY: `OpenProcess` opens a handle to `pid` or returns null on error.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
     if process.is_null() {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `process` is a valid non-null handle returned by `OpenProcess` with sole ownership here.
     let process = unsafe { OwnedHandle::from_raw_handle(process) };
     let mut buffer = vec![0u16; 32768];
     let mut length = buffer.len() as u32;
+    // SAFETY: `buffer` has `length` writable `u16` elements and `process` is an open handle with `PROCESS_QUERY_LIMITED_INFORMATION`.
     if unsafe {
         QueryFullProcessImageNameW(process.as_raw_handle(), 0, buffer.as_mut_ptr(), &mut length)
     } == 0
@@ -360,6 +377,7 @@ fn verify_listener(info: &RuntimeInfo) -> io::Result<()> {
         ));
     }
     let mut size = 0u32;
+    // SAFETY: Passing null with `&mut size` queries the required buffer length for the IPv4 listener table.
     let first = unsafe {
         GetExtendedTcpTable(
             null_mut(),
@@ -381,6 +399,7 @@ fn verify_listener(info: &RuntimeInfo) -> io::Result<()> {
             ));
         }
         let mut memory = vec![0u32; (size as usize).div_ceil(size_of::<u32>())];
+        // SAFETY: `memory` is `u32`-aligned (matching `MIB_TCPROW_OWNER_PID`) and at least `size` bytes long.
         let result = unsafe {
             GetExtendedTcpTable(
                 memory.as_mut_ptr().cast(),
@@ -419,6 +438,7 @@ fn verify_listener(info: &RuntimeInfo) -> io::Result<()> {
                 "invalid TCP table",
             ));
         }
+        // SAFETY: `required <= size` guarantees `count` initialized `MIB_TCPROW_OWNER_PID` entries immediately follow `memory[0]`.
         let rows = unsafe {
             std::slice::from_raw_parts(memory.as_ptr().add(1).cast::<MIB_TCPROW_OWNER_PID>(), count)
         };
@@ -450,6 +470,7 @@ async fn query(stop: bool, binary: PathBuf) -> io::Result<(RuntimeInfo, OwnedHan
         }
     };
     let mut pid = 0u32;
+    // SAFETY: `pipe` is a connected named pipe client handle and `&mut pid` is a valid writable `u32`.
     if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -689,10 +710,7 @@ fn start(scope: Scope) -> io::Result<()> {
                 if matches!(
                     error.kind(),
                     io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                ()
-            }
+                ) => {}
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -735,6 +753,7 @@ fn stop(scope: Scope) -> io::Result<()> {
         }
         Err(e) => return Err(e),
     };
+    // SAFETY: `process` is a valid owned process handle opened with `SYNCHRONIZE`.
     if unsafe { WaitForSingleObject(process.as_raw_handle(), STOP_TIMEOUT.as_millis() as u32) }
         != WAIT_OBJECT_0
     {
@@ -750,10 +769,10 @@ fn stop(scope: Scope) -> io::Result<()> {
 fn unregister(scope: Scope) -> io::Result<()> {
     scope.check()?;
     stop(scope)?;
-    if is_installed(scope)? {
-        if let Some(key) = Key::open(RUN_KEY, true, false)? {
-            key.delete(RUN_VALUE)?;
-        }
+    if is_installed(scope)?
+        && let Some(key) = Key::open(RUN_KEY, true, false)?
+    {
+        key.delete(RUN_VALUE)?;
     }
     println!("uninstalled service");
     Ok(())

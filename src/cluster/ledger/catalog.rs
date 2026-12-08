@@ -554,6 +554,10 @@ pub fn merge_extension_wire(tx: &mut DbTx<'_>, w: &ExtensionWire) -> Result<bool
     Ok(true)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal HLC merge helper parameterized over child table SQL and columns"
+)]
 fn merge_hlc_ext_child<V: rusqlite::ToSql>(
     tx: &mut DbTx<'_>,
     select_sql: &str,

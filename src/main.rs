@@ -194,21 +194,25 @@ pub(crate) fn decompress_asset_str(src: &[u8]) -> String {
 }
 
 #[inline(never)]
-async fn read_json_body(req: Request) -> std::result::Result<Bytes, Response> {
+async fn read_json_body(req: Request) -> std::result::Result<Bytes, Box<Response>> {
     if !is_json_content_type(req.headers()) {
-        return Err(Error(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "Expected request with `Content-Type: application/json`".into(),
-        )
-        .into_response());
+        return Err(Box::new(
+            Error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Expected request with `Content-Type: application/json`".into(),
+            )
+            .into_response(),
+        ));
     }
     Bytes::from_request(req, &())
         .await
-        .map_err(IntoResponse::into_response)
+        .map_err(|err| Box::new(err.into_response()))
 }
 
 #[inline(never)]
-async fn read_optional_json_body(req: Request) -> std::result::Result<Option<Bytes>, Response> {
+async fn read_optional_json_body(
+    req: Request,
+) -> std::result::Result<Option<Bytes>, Box<Response>> {
     if !req.headers().contains_key(header::CONTENT_TYPE) {
         return Ok(None);
     }
@@ -217,16 +221,16 @@ async fn read_optional_json_body(req: Request) -> std::result::Result<Option<Byt
 }
 
 #[inline(never)]
-fn json_decode_err(err: serde_json::Error) -> Response {
+fn json_decode_err(err: serde_json::Error) -> Box<Response> {
     let status = if err.is_data() {
         StatusCode::UNPROCESSABLE_ENTITY
     } else {
         StatusCode::BAD_REQUEST
     };
-    Error(status, format!("Failed to deserialize the JSON body: {err}")).into_response()
+    Box::new(Error(status, format!("Failed to deserialize the JSON body: {err}")).into_response())
 }
 
-fn decode_json_bytes<T: DeserializeOwned>(bytes: &[u8]) -> std::result::Result<T, Response> {
+fn decode_json_bytes<T: DeserializeOwned>(bytes: &[u8]) -> std::result::Result<T, Box<Response>> {
     serde_json::from_slice(bytes).map_err(json_decode_err)
 }
 
@@ -246,8 +250,8 @@ where
     type Rejection = Response;
 
     async fn from_request(req: Request, _state: &S) -> std::result::Result<Self, Self::Rejection> {
-        let bytes = read_json_body(req).await?;
-        Ok(Self(decode_json_bytes(&bytes)?))
+        let bytes = read_json_body(req).await.map_err(|e| *e)?;
+        Ok(Self(decode_json_bytes(&bytes).map_err(|e| *e)?))
     }
 }
 
@@ -262,8 +266,8 @@ where
         req: Request,
         _state: &S,
     ) -> std::result::Result<Option<Self>, Self::Rejection> {
-        match read_optional_json_body(req).await? {
-            Some(bytes) => Ok(Some(Self(decode_json_bytes(&bytes)?))),
+        match read_optional_json_body(req).await.map_err(|e| *e)? {
+            Some(bytes) => Ok(Some(Self(decode_json_bytes(&bytes).map_err(|e| *e)?))),
             None => Ok(None),
         }
     }

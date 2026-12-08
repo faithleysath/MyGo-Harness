@@ -67,7 +67,10 @@ pub struct BranchProjection {
     pub system_blocks: Vec<CommitId>,
     pub event_sources: Vec<(CommitId, String)>,
     pub custom_commits: Vec<CommitId>,
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "projected active checkpoint commit retained on BranchProjection for DAG consumers"
+    )]
     pub active_checkpoint: Option<CommitId>,
     pub reverted_commits: HashSet<CommitId>,
     pub covered_commits: HashSet<CommitId>,
@@ -339,11 +342,9 @@ pub(crate) fn project_branch_loaded(
                     entries.push(ActiveEntry::ContentBlock { commit_id: cid });
                 }
             }
-            "checkpoint" => {
-                if active_checkpoint == Some(cid) && !checkpoint_emitted {
-                    entries.push(ActiveEntry::Checkpoint { commit_id: cid });
-                    checkpoint_emitted = true;
-                }
+            "checkpoint" if active_checkpoint == Some(cid) && !checkpoint_emitted => {
+                entries.push(ActiveEntry::Checkpoint { commit_id: cid });
+                checkpoint_emitted = true;
             }
             _ => {}
         }
@@ -471,9 +472,7 @@ pub fn materialize_projection(
     } else {
         (common > 0).then_some(common as i64)
     };
-    Ok(if is_pure_append && !src_changed {
-        ActiveContextChange::Appended(retained)
-    } else if is_pure_append {
+    Ok(if is_pure_append {
         ActiveContextChange::Appended(retained)
     } else {
         ActiveContextChange::Switched(retained)
@@ -855,7 +854,10 @@ pub fn upsert_commit_layout(
 
 /// Inserts a non-message commit (`system_block`, `content_block`, `event_source`, `revert`, `checkpoint`, `custom`)
 /// into the global Commit DAG, optionally advancing `advance_branch_id`'s head.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "DAG commit insertion takes kind, parents, payload, layout, and optional branch advance explicitly"
+)]
 pub fn insert_commit(
     tx: &mut DbTx<'_>,
     kind: &str,
@@ -1345,14 +1347,12 @@ struct GlobalGraphView {
 fn preview_chars(s: &str, max_chars: usize) -> String {
     let trimmed = s.trim();
     let mut out = String::new();
-    let mut count = 0;
-    for ch in trimmed.chars() {
+    for (count, ch) in trimmed.chars().enumerate() {
         if count >= max_chars {
             out.push('…');
             break;
         }
         out.push(ch);
-        count += 1;
     }
     out
 }
@@ -2099,10 +2099,7 @@ async fn search_graph(
 }
 
 async fn post_gc(State(app): State<App>) -> Result<Json<Value>> {
-    let removed = app
-        .db
-        .write(|tx| run_orphan_gc(tx), |_, n| Ok(n))
-        .await?;
+    let removed = app.db.write(run_orphan_gc, |_, n| Ok(n)).await?;
     app.streams.publish_global("graph.changed", json!({ "gc_removed": removed }));
     Ok(Json(json!({ "removed_commits": removed })))
 }
@@ -2111,12 +2108,12 @@ async fn create_commit(
     State(app): State<App>,
     Json(req): Json<CreateCommitReq>,
 ) -> Result<(StatusCode, Json<CommitResp>)> {
-    if let Some(bid) = req.advance_branch_id {
-        if let WriterTarget::Remote(peer) = app.exec.resolve_branch_writer(bid, true).await? {
-            return Err(Error::conflict(format!(
-                "branch is currently running on remote node {peer}"
-            )));
-        }
+    if let Some(bid) = req.advance_branch_id
+        && let WriterTarget::Remote(peer) = app.exec.resolve_branch_writer(bid, true).await?
+    {
+        return Err(Error::conflict(format!(
+            "branch is currently running on remote node {peer}"
+        )));
     }
     let layout = req.x.zip(req.y);
     let kind = req.kind.clone();

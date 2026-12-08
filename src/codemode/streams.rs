@@ -35,10 +35,10 @@ pub(crate) trait ByteWriter: Send {
     fn finish(&mut self) -> BoxFuture<'_, Result<(), HostError>>;
 }
 
+pub(crate) type DirEntryItem = (String, Cow<'static, str>);
+
 pub(crate) trait DirReader: Send {
-    fn next_entry(
-        &mut self,
-    ) -> BoxFuture<'_, Result<Option<(String, Cow<'static, str>)>, HostError>>;
+    fn next_entry(&mut self) -> BoxFuture<'_, Result<Option<DirEntryItem>, HostError>>;
 }
 
 struct AsyncByteReader {

@@ -670,7 +670,10 @@ impl CapServer {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal capability dispatch handler passing explicit stream and caller metadata"
+    )]
     async fn handle_call(
         &self,
         method: String,
@@ -1070,7 +1073,10 @@ impl CapServer {
         write_end_and_finish(&mut send).await;
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal HTTP stream capability handler passing explicit stream and caller metadata"
+    )]
     async fn handle_http_stream(
         &self,
         method: String,
@@ -1928,7 +1934,10 @@ async fn execute_remote_http_stream(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper unpacking remote HTTP reply frame, stream halves, and accounting handles"
+)]
 fn decode_remote_http_reply(
     frame: std::result::Result<(CapServerMsg, PermittedBytes), ReadFrameErr>,
     maybe_send: Option<SendStream>,
@@ -1984,7 +1993,10 @@ fn decode_remote_http_reply(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal remote HTTP completion helper passing host, peer, cancellation, and stream state"
+)]
 async fn finish_remote_http_wait(
     host: &Host,
     peer: &PeerInfo,
@@ -2035,7 +2047,10 @@ pub(crate) struct ProxiedHttpResponse {
     pub body: axum::body::Body,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal HTTP proxy entry forwarding peer, request parts, and streaming parameters"
+)]
 pub(crate) async fn proxy_remote_http(
     app: &App,
     peer: &PeerInfo,

@@ -585,7 +585,7 @@ fn windows_sdk_rc() -> Option<std::ffi::OsString> {
                 .collect::<Vec<_>>()
         })
         .find(|path| path.is_file())
-        .map(|path| path.into_os_string())
+        .map(std::path::PathBuf::into_os_string)
 }
 
 #[cfg(not(windows))]

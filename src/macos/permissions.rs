@@ -93,36 +93,44 @@ struct Frameworks {
 
 // SAFETY: All fields are immutable process-lifetime pointers to Apple system framework symbols.
 unsafe impl Send for Frameworks {}
+// SAFETY: All fields are immutable process-lifetime pointers to Apple system framework symbols.
 unsafe impl Sync for Frameworks {}
 
 unsafe fn load_sym(handle: *mut c_void, name: &CStr) -> *mut c_void {
     if handle.is_null() {
         ptr::null_mut()
     } else {
+        // SAFETY: Caller passes a valid `dlopen` handle and NUL-terminated symbol name.
         unsafe { dlsym(handle, name.as_ptr()) }
     }
 }
 
 unsafe fn load_fn<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
+    // SAFETY: Caller guarantees `handle` is valid and `T` matches the symbol's C function pointer ABI.
     let sym = unsafe { load_sym(handle, name) };
     if sym.is_null() {
         None
     } else {
+        // SAFETY: `sym` is non-null and caller guarantees `T` is a pointer-sized C function pointer type.
         Some(unsafe { std::mem::transmute_copy(&sym) })
     }
 }
 
 unsafe fn load_cf_global(handle: *mut c_void, name: &CStr) -> *const c_void {
+    // SAFETY: Caller guarantees `handle` is valid and `name` refers to a `CFTypeRef` global symbol.
     let sym = unsafe { load_sym(handle, name) } as *const *const c_void;
     if sym.is_null() {
         ptr::null()
     } else {
+        // SAFETY: CoreFoundation global pointer symbols are initialized constant storage for process lifetime.
         unsafe { *sym }
     }
 }
 
 fn frameworks() -> &'static Frameworks {
     static LOADED: OnceLock<Frameworks> = OnceLock::new();
+    // SAFETY: Loads fixed macOS system frameworks via `dlopen` (kept open for process lifetime) and
+    // binds each symbol to its documented Apple C ABI signature.
     LOADED.get_or_init(|| unsafe {
         let cf = dlopen(
             c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation".as_ptr(),
@@ -406,6 +414,7 @@ fn check_accessibility(prompt: bool) -> &'static str {
         && !fw.ax_prompt_key.is_null()
         && !fw.cf_boolean_true.is_null()
     {
+        // SAFETY: `keys` and `vals` are valid 1-element arrays of CoreFoundation constants; `dict` is released via `cf_release`.
         unsafe {
             let keys = [fw.ax_prompt_key];
             let vals = [fw.cf_boolean_true];
@@ -425,6 +434,7 @@ fn check_accessibility(prompt: bool) -> &'static str {
         }
     }
     if let Some(ax) = fw.ax_is_trusted {
+        // SAFETY: `AXIsProcessTrusted` takes no arguments and returns a `Boolean`.
         return if unsafe { ax() } != 0 {
             "granted"
         } else {
@@ -436,6 +446,7 @@ fn check_accessibility(prompt: bool) -> &'static str {
 
 fn check_cg_access(preflight: Option<FnCgBool>, request: Option<FnCgBool>, prompt: bool) -> &'static str {
     let f = if prompt { request } else { preflight };
+    // SAFETY: `CGPreflight*`/`CGRequest*` take no arguments and return a `bool`.
     match f.map(|f| unsafe { f() }) {
         Some(true) => "granted",
         Some(false) => "denied",
@@ -473,6 +484,7 @@ fn check_automation_target_raw(bundle_id: &str, ask_user: bool) -> &'static str 
         data_handle: ptr::null_mut(),
     };
     let bytes = bundle_id.as_bytes();
+    // SAFETY: `bytes` is valid for `bytes.len()` bytes and `desc` is a valid mutable `AEDesc` out-parameter.
     let rc = unsafe {
         create_desc(
             TYPE_APPLICATION_BUNDLE_ID,
@@ -484,6 +496,7 @@ fn check_automation_target_raw(bundle_id: &str, ask_user: bool) -> &'static str 
     if rc != 0 {
         return "unknown";
     }
+    // SAFETY: `desc` was successfully initialized by `AECreateDesc` above and remains valid until `AEDisposeDesc`.
     let status = unsafe {
         determine(
             &desc,
@@ -492,6 +505,7 @@ fn check_automation_target_raw(bundle_id: &str, ask_user: bool) -> &'static str 
             u8::from(ask_user),
         )
     };
+    // SAFETY: `desc` was initialized by `AECreateDesc` and is disposed exactly once here.
     unsafe {
         let _ = dispose_desc(&mut desc);
     }
@@ -764,12 +778,10 @@ pub fn request_permissions(
             "automation" => {
                 let _ = probe_automation(&input.automation_targets, true);
             }
-            "local_network" => {
-                if trigger_local_network_prompt() == "denied" {
-                    notes.push(
-                        "Local Network packet was rejected by macOS; toggle MyGo Harness on in System Settings -> Privacy & Security -> Local Network.".into(),
-                    );
-                }
+            "local_network" if trigger_local_network_prompt() == "denied" => {
+                notes.push(
+                    "Local Network packet was rejected by macOS; toggle MyGo Harness on in System Settings -> Privacy & Security -> Local Network.".into(),
+                );
             }
             _ => {}
         }

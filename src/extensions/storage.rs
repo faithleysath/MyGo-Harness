@@ -301,11 +301,7 @@ impl PrivateDbManager {
         });
         let res = (|| -> std::result::Result<Vec<Value>, rusqlite::Error> {
             let mut stmt = conn.prepare(sql)?;
-            let col_names: Vec<String> = stmt
-                .column_names()
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
+            let col_names: Vec<String> = stmt.column_names().map(str::to_owned).collect();
             let bound = json_params_to_sql(params_json);
             let mut rows = stmt.query(rusqlite::params_from_iter(bound))?;
             let mut out = Vec::new();

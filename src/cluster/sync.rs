@@ -98,7 +98,7 @@ enum RpcReq {
     OAuthRefresh {
         server_id: McpServerId,
         generation: String,
-        caller_server: Option<McpServerWire>,
+        caller_server: Option<Box<McpServerWire>>,
         rejected_token_hash: Option<[u8; 32]>,
         hops_left: u8,
     },
@@ -139,7 +139,7 @@ enum RpcResp {
     },
     OAuthRefreshResult {
         status: OAuthRefreshStatus,
-        server: Option<McpServerWire>,
+        server: Option<Box<McpServerWire>>,
         error: Option<String>,
     },
     PunchAnswer(PunchAnswer),
@@ -1106,14 +1106,20 @@ impl SyncEngine {
                     return Err(Error::forbidden("peer lacks secrets permission for OAuth refresh"));
                 }
                 match crate::mcp::oauth::coord::handle_refresh_rpc(
-                    self, conn_gen, server_id, generation, caller_server, rejected_token_hash, hops_left,
+                    self,
+                    conn_gen,
+                    server_id,
+                    generation,
+                    caller_server.map(|s| *s),
+                    rejected_token_hash,
+                    hops_left,
                 )
                 .await
                 {
                     Ok(res) => Ok((
                         RpcResp::OAuthRefreshResult {
                             status: res.status,
-                            server: res.server,
+                            server: res.server.map(Box::new),
                             error: res.error,
                         },
                         None,
@@ -2337,7 +2343,7 @@ impl SyncEngine {
                 &RpcReq::OAuthRefresh {
                     server_id,
                     generation,
-                    caller_server,
+                    caller_server: caller_server.map(Box::new),
                     rejected_token_hash,
                     hops_left,
                 },
@@ -2354,7 +2360,7 @@ impl SyncEngine {
                 _,
             ) => Ok(OAuthRefreshOutcome {
                 status,
-                server,
+                server: server.map(|s| *s),
                 error,
             }),
             _ => Err(Error::internal("unexpected OAuthRefresh RPC response")),
