@@ -1174,6 +1174,11 @@ export async function deleteBranch(bid: string): Promise<void> {
       patchState((cur) => ({ branches: applyBranchEvent(cur.branches, "branch.deleted", { id: bid }) }));
       if (state.activeId === bid) selectBranch(null);
     }
+    if (!state.clusterStatus || state.clusterStatus.mode === "standalone") {
+      void apiFetch("/graph/gc", { method: "POST" })
+        .then(() => bumpGraphRefresh())
+        .catch(() => {});
+    }
   } catch (e) {
     setBannerErr(errorMessage(e));
   }

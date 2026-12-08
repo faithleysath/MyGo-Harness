@@ -5,7 +5,8 @@ import { dateGroupLabelLoc, formatRelTimeLoc, statusText, useI18n } from "./i18n
 import { BrandMark, Icon } from "./Icons.tsx";
 import type { SettingsTabId } from "./Settings.tsx";
 import type { BranchInfo, ClusterStatus, SseStatus, ThemePref, UpdateCheck } from "./types.ts";
-import { InlineConfirm } from "./ui.tsx";
+import { ContextMenu, InlineConfirm, shouldAllowNativeContextMenu, useImeGuard } from "./ui.tsx";
+import type { ContextMenuItem, ContextMenuState } from "./ui.tsx";
 
 export const SIDEBAR_DEFAULT_WIDTH = 256;
 export const SIDEBAR_MIN_WIDTH = 200;
@@ -44,6 +45,10 @@ export interface SidebarProps {
   onSelectExt?: (mount: SidebarExtMount) => void;
   onCreate: () => void;
   onDelete: (id: string) => void;
+  onRenameBranch?: (id: string, title: string) => void;
+  onForkBranch?: (id: string) => void;
+  onCompactBranch?: (id: string) => void;
+  onLocateBranch?: (id: string) => void;
   onOpenGlobalSearch?: () => void;
   onOpenSkillsVfs?: () => void;
   onCycleTheme: () => void;
@@ -76,6 +81,10 @@ export function Sidebar({
   onSelectExt,
   onCreate,
   onDelete,
+  onRenameBranch,
+  onForkBranch,
+  onCompactBranch,
+  onLocateBranch,
   onOpenGlobalSearch,
   onOpenSkillsVfs,
   onCycleTheme,
@@ -87,12 +96,35 @@ export function Sidebar({
 }: SidebarProps) {
   const { locale, t } = useI18n();
   const [confirmId, setConfirmId] = useState<string | null>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameVal, setRenameVal] = useState("");
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [query, setQuery] = useState("");
   const [resizing, setResizing] = useState(false);
   const [viewMenuOpen, setViewMenuOpen] = useState(false);
   const asideRef = useRef<HTMLElement>(null);
   const viewSwitcherRef = useRef<HTMLDivElement>(null);
+  const renameInputRef = useRef<HTMLInputElement>(null);
   const dragRef = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
+  const ime = useImeGuard();
+
+  const startRename = (b: BranchInfo) => {
+    setConfirmId(null);
+    setRenamingId(b.id);
+    setRenameVal(b.title || "");
+    requestAnimationFrame(() => {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    });
+  };
+
+  const commitRename = (b: BranchInfo) => {
+    const next = renameVal.trim();
+    setRenamingId(null);
+    if (next !== b.title) {
+      onRenameBranch?.(b.id, next);
+    }
+  };
 
   useEffect(() => {
     if (!viewMenuOpen) return;
@@ -517,38 +549,120 @@ export function Sidebar({
                 : statusText(b.status, locale);
               const displayTitle = b.title || t("Untitled branch");
               const tip = b.last_error ? `${baseStatus}: ${b.last_error}` : displayTitle;
+              const isRenaming = renamingId === b.id;
 
               return (
                 <div key={b.id}>
                   {showGroup && <div class="session-group-label">{group}</div>}
-                  <div class={`session-item ${active ? "active" : ""}`}>
-                    <button
-                      type="button"
-                      class="session-item-btn"
-                      title={tip}
-                      aria-current={active ? "page" : undefined}
-                      onClick={() => {
-                        setConfirmId(null);
-                        onSelect(b.id);
-                        onClose();
-                      }}
-                    >
-                      <span class={`status-dot ${dotClass}`} aria-hidden="true" />
-                      <span class={`session-title ${!b.title ? "muted" : ""}`}>
-                        {displayTitle}
-                      </span>
-                      {isRemoteRunner ? (
-                        <span class="session-runner truncate mono" title={`@${runnerName}`}>
-                          @{runnerName}
+                  <div
+                    class={`session-item ${active ? "active" : ""}`}
+                    onContextMenu={(e) => {
+                      if (shouldAllowNativeContextMenu(e)) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const items: ContextMenuItem[] = [];
+                      if (onRenameBranch) {
+                        items.push({
+                          key: "rename",
+                          label: t("Rename"),
+                          icon: "pencil",
+                          onSelect: () => startRename(b),
+                        });
+                      }
+                      if (onForkBranch) {
+                        items.push({
+                          key: "fork",
+                          label: t("Fork branch"),
+                          icon: "gitBranch",
+                          onSelect: () => onForkBranch(b.id),
+                        });
+                      }
+                      if (onLocateBranch) {
+                        items.push({
+                          key: "locate",
+                          label: t("Locate on Canvas"),
+                          icon: "crosshair",
+                          onSelect: () => {
+                            onLocateBranch(b.id);
+                            onClose();
+                          },
+                        });
+                      }
+                      if (onCompactBranch && b.head_commit_id) {
+                        items.push({
+                          key: "compact",
+                          label: t("Compact"),
+                          icon: "layers",
+                          onSelect: () => onCompactBranch(b.id),
+                        });
+                      }
+                      items.push({ type: "separator", key: "sep-del" });
+                      items.push({
+                        key: "delete",
+                        label: t("Delete branch"),
+                        icon: "trash",
+                        danger: true,
+                        disabled: occupied,
+                        onSelect: () => {
+                          setConfirmId(null);
+                          onDelete(b.id);
+                        },
+                      });
+                      setCtxMenu({ x: e.clientX, y: e.clientY, ariaLabel: displayTitle, items });
+                    }}
+                  >
+                    {isRenaming ? (
+                      <div style="padding:3px 6px;flex:1;min-width:0">
+                        <input
+                          ref={renameInputRef}
+                          type="text"
+                          class="session-rename-input"
+                          placeholder={t("Untitled branch")}
+                          value={renameVal}
+                          onCompositionStart={ime.onCompositionStart}
+                          onCompositionEnd={ime.onCompositionEnd}
+                          onInput={(e) => setRenameVal(e.currentTarget.value)}
+                          onBlur={() => commitRename(b)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && !ime.isImeEnter(e)) {
+                              e.preventDefault();
+                              e.currentTarget.blur();
+                            } else if (e.key === "Escape") {
+                              e.preventDefault();
+                              setRenamingId(null);
+                            }
+                          }}
+                        />
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        class="session-item-btn"
+                        title={tip}
+                        aria-current={active ? "page" : undefined}
+                        onClick={() => {
+                          setConfirmId(null);
+                          onSelect(b.id);
+                          onClose();
+                        }}
+                      >
+                        <span class={`status-dot ${dotClass}`} aria-hidden="true" />
+                        <span class={`session-title ${!b.title ? "muted" : ""}`}>
+                          {displayTitle}
                         </span>
-                      ) : (
-                        <span class="session-time" title={formatAbsTime(b.updated_at)}>
-                          {formatRelTimeLoc(b.updated_at, locale)}
-                        </span>
-                      )}
-                    </button>
+                        {isRemoteRunner ? (
+                          <span class="session-runner truncate mono" title={`@${runnerName}`}>
+                            @{runnerName}
+                          </span>
+                        ) : (
+                          <span class="session-time" title={formatAbsTime(b.updated_at)}>
+                            {formatRelTimeLoc(b.updated_at, locale)}
+                          </span>
+                        )}
+                      </button>
+                    )}
 
-                    {!occupied && (
+                    {!occupied && !isRenaming && (
                       <div class={`session-del-wrap ${confirming ? "is-confirm" : ""}`}>
                         {confirming ? (
                           <InlineConfirm
@@ -697,6 +811,7 @@ export function Sidebar({
           />
         )}
       </aside>
+      <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
     </>
   );
 }

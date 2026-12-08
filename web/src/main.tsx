@@ -72,6 +72,7 @@ import { emptyComposer } from "./state.ts";
 import { Timeline } from "./Timeline.tsx";
 import type {
   BranchInfo,
+  CanvasNodeView,
   ClusterStatus,
   ComposerNodeRef,
   ContextItem,
@@ -541,6 +542,11 @@ function App() {
   const [rightDrawerOpen, setRightDrawerOpen] = useState<boolean>(readRightDrawerOpen);
   const [rightDrawerWidth, setRightDrawerWidth] = useState<number>(readRightDrawerWidth);
   const [drawerWorkbenchNodeId, setDrawerWorkbenchNodeId] = useState<string | null>(null);
+  const [canvasFocusTarget, setCanvasFocusTarget] = useState<{
+    id: string;
+    kind: "node" | "branch";
+    nonce: number;
+  } | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem("mygo_sidebar_collapsed") === "1";
@@ -753,6 +759,41 @@ function App() {
       showToast(t("Referenced in chat"), "ok");
     },
     [store.activeId, t]
+  );
+
+  const handleRenameBranch = useCallback((bid: string, nextTitle: string) => {
+    void patchBranch(bid, { title: nextTitle });
+  }, []);
+
+  const handleLocateBranchOnCanvas = useCallback(
+    (bid: string) => {
+      setActiveExtMount(null);
+      selectBranch(bid);
+      setActiveTab("canvas");
+      setCanvasFocusTarget({ id: bid, kind: "branch", nonce: Date.now() });
+    },
+    [setActiveTab]
+  );
+
+  const handleLocateNodeOnCanvas = useCallback(
+    (nodeId: string) => {
+      setActiveExtMount(null);
+      setActiveTab("canvas");
+      setCanvasFocusTarget({ id: nodeId, kind: "node", nonce: Date.now() });
+    },
+    [setActiveTab]
+  );
+
+  const handleDeleteNodeFromDrawer = useCallback(
+    (node: CanvasNodeView) => {
+      void apiFetch(`/canvas/nodes/${encodeURIComponent(node.id)}`, { method: "DELETE" })
+        .then(() => {
+          bumpGraphRefresh();
+          showToast(t("Node deleted"), "ok");
+        })
+        .catch((e) => showToast(errorMessage(e), "danger"));
+    },
+    [t]
   );
 
   const handleCompactBranch = useCallback(
@@ -1057,6 +1098,10 @@ function App() {
                 void handleCreateBranch();
               }}
               onDelete={deleteBranch}
+              onRenameBranch={handleRenameBranch}
+              onForkBranch={handleForkBranch}
+              onCompactBranch={handleCompactBranch}
+              onLocateBranch={handleLocateBranchOnCanvas}
               onOpenGlobalSearch={handleOpenGlobalSearch}
               onOpenSkillsVfs={() => openSkillsModal("skills")}
               onCycleTheme={cycleTheme}
@@ -1195,6 +1240,7 @@ function App() {
                           theme={resolvedTheme}
                           refreshNonce={store.graphRefreshNonce + store.contextRefreshNonce + store.vfsRefreshNonce}
                           searchOpen={canvasSearchOpen}
+                          focusTarget={canvasFocusTarget}
                           onCloseSearch={() => setCanvasSearchOpen(false)}
                           callsById={store.callsById}
                           activeModel={activeModel}
@@ -1231,6 +1277,7 @@ function App() {
                             onOpenSettings={openModelsSettings}
                             onForkFromItem={handleForkFromItem}
                             onPinToCanvas={handlePinToCanvas}
+                            onToast={showToast}
                           />
                           <Composer
                             branch={activeBranch}
@@ -1317,6 +1364,8 @@ function App() {
                         onCreateBranch={() => void handleCreateBranch()}
                         onReferenceNode={handleReferenceNode}
                         onOpenWorkbench={(nid) => setDrawerWorkbenchNodeId(nid)}
+                        onLocateNode={handleLocateNodeOnCanvas}
+                        onDeleteNode={handleDeleteNodeFromDrawer}
                         chatContent={
                           activeTab === "canvas" && activeBranch ? (
                             <div class={`chat-stage is-drawer ${isChatEmpty ? "is-empty" : ""}`}>

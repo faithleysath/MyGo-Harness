@@ -8,7 +8,7 @@ import { Icon } from "./Icons.tsx";
 import type { IconName } from "./Icons.tsx";
 import { Markdown } from "./markdown.tsx";
 import type { CanvasNodeView, NodeKindDescriptor } from "./types.ts";
-import { useImeGuard } from "./ui.tsx";
+import { useImeGuard, shouldAllowNativeContextMenu } from "./ui.tsx";
 
 export interface LiveNodeCardProps {
   node: CanvasNodeView;
@@ -379,6 +379,7 @@ export function LiveNodeCard({
         onStartDrag(e);
       }}
       onContextMenu={(e) => {
+        if (shouldAllowNativeContextMenu(e)) return;
         e.preventDefault();
         e.stopPropagation();
         onSelect();

@@ -480,11 +480,7 @@ pub fn is_commit_attached(conn: &Connection, commit_id: CommitId) -> Result<bool
         return Ok(true);
     }
     let in_ctx: bool = conn
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM branch_context WHERE commit_id=?1)
-                 OR EXISTS(SELECT 1 FROM branch_system_blocks WHERE commit_id=?1)
-                 OR EXISTS(SELECT 1 FROM branch_event_sources WHERE commit_id=?1)",
-        )?
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM branch_context WHERE commit_id=?1)")?
         .query_row([commit_id], |r| r.get(0))?;
     if in_ctx {
         return Ok(true);
@@ -2164,6 +2160,11 @@ async fn delete_commit(State(app): State<App>, Path(cid): Path<CommitId>) -> Res
                 if !exists {
                     return Err(Error::not_found("commit not found"));
                 }
+                let item_id: Option<ItemId> = tx
+                    .prepare_cached("SELECT item_id FROM commits WHERE id=?1")?
+                    .query_row([cid], |r| r.get(0))
+                    .optional()?
+                    .flatten();
                 if is_commit_attached(tx.conn, cid)? {
                     return Err(Error::conflict(
                         "commit is attached to a branch; append a revert commit on that branch instead",
@@ -2173,10 +2174,25 @@ async fn delete_commit(State(app): State<App>, Path(cid): Path<CommitId>) -> Res
                     .execute([cid])?;
                 tx.prepare_cached("DELETE FROM commit_layout WHERE commit_id=?1")?
                     .execute([cid.as_str()])?;
+                tx.prepare_cached("DELETE FROM turn_settled WHERE commit_id=?1")?
+                    .execute([cid])?;
                 tx.prepare_cached("DELETE FROM item_attachments WHERE item_id=?1")?
                     .execute([cid.as_str()])?;
                 tx.prepare_cached("DELETE FROM commits WHERE id=?1")?
                     .execute([cid])?;
+                if let Some(iid) = item_id {
+                    let still_used: bool = tx
+                        .prepare_cached("SELECT EXISTS(SELECT 1 FROM commits WHERE item_id=?1)")?
+                        .query_row([iid], |r| r.get(0))?;
+                    if !still_used {
+                        tx.prepare_cached("DELETE FROM item_attachments WHERE item_id=?1")?
+                            .execute([iid])?;
+                        tx.prepare_cached("DELETE FROM invalidated_warnings WHERE item_id=?1")?
+                            .execute([iid])?;
+                        tx.prepare_cached("DELETE FROM items WHERE id=?1")?
+                            .execute([iid])?;
+                    }
+                }
                 Ok(())
             },
             move |s, ()| {

@@ -2,6 +2,7 @@ import { Fragment, type VNode } from "preact";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   acquireMediaUrl,
+  copyText,
   errorMessage,
   formatAbsTime,
   formatDuration,
@@ -16,7 +17,8 @@ import { HighlightedCode } from "./highlight.tsx";
 import { formatShortTimeLoc, type Locale, statusText, useI18n } from "./i18n.ts";
 import { BrandMark, Icon } from "./Icons.tsx";
 import { Markdown } from "./markdown.tsx";
-import { CopyBtn, Lightbox } from "./ui.tsx";
+import { ContextMenu, CopyBtn, Lightbox, shouldAllowNativeContextMenu } from "./ui.tsx";
+import type { ContextMenuItem, ContextMenuState } from "./ui.tsx";
 import type {
   BranchInfo,
   ContentBlock,
@@ -871,6 +873,7 @@ export interface TimelineProps {
   onOpenSettings?: () => void;
   onForkFromItem?: (itemId: string) => void;
   onPinToCanvas?: (text: string) => void;
+  onToast?: (text: string, tone?: "default" | "ok" | "danger") => void;
 }
 
 export function Timeline({
@@ -892,6 +895,7 @@ export function Timeline({
   onOpenSettings,
   onForkFromItem,
   onPinToCanvas,
+  onToast,
 }: TimelineProps) {
   const { locale, t } = useI18n();
   const draft = useDraft(liveDraft);
@@ -904,6 +908,7 @@ export function Timeline({
   const [showJump, setShowJump] = useState(false);
   const [activeTurn, setActiveTurn] = useState(0);
   const [lightboxId, setLightboxId] = useState<string | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const closeLightbox = useCallback(() => setLightboxId(null), []);
 
   useEffect(() => {
@@ -1120,6 +1125,44 @@ export function Timeline({
               key={item.id}
               data-turn-idx={tIdx}
               class={`msg-row msg-user ${isWithdrawn ? "withdrawn" : ""}`}
+              onContextMenu={(e) => {
+                if (shouldAllowNativeContextMenu(e)) return;
+                const menuItems: ContextMenuItem[] = [];
+                if (msgText) {
+                  menuItems.push({
+                    key: "copy",
+                    label: t("Copy text"),
+                    icon: "copy",
+                    onSelect: () => {
+                      void copyText(msgText).then((ok) => {
+                        if (ok) onToast?.(t("Copied to clipboard"), "ok");
+                      });
+                    },
+                  });
+                }
+                if (canFork) {
+                  menuItems.push({
+                    key: "fork",
+                    label: t("Fork from here"),
+                    icon: "gitBranch",
+                    onSelect: () => onForkFromItem?.(item.id),
+                  });
+                }
+                if (isQueued) {
+                  if (menuItems.length > 0) menuItems.push({ type: "separator", key: "sep-w" });
+                  menuItems.push({
+                    key: "withdraw",
+                    label: t("Withdraw"),
+                    icon: "trash",
+                    danger: true,
+                    onSelect: () => onWithdraw(item.id),
+                  });
+                }
+                if (menuItems.length === 0) return;
+                e.preventDefault();
+                e.stopPropagation();
+                setCtxMenu({ x: e.clientX, y: e.clientY, ariaLabel: t("Context menu"), items: menuItems });
+              }}
             >
               <div class="user-bubble">
                 <ContentBlocks blocks={item.payload?.content} onPreviewImage={setLightboxId} />
@@ -1167,7 +1210,47 @@ export function Timeline({
           const msgText = extractMessageText(item.payload?.content);
           const call = item.llm_call_id != null ? callsById.get(item.llm_call_id) : undefined;
           return (
-            <div key={item.id} data-turn-idx={tIdx} class="msg-row msg-assistant">
+            <div
+              key={item.id}
+              data-turn-idx={tIdx}
+              class="msg-row msg-assistant"
+              onContextMenu={(e) => {
+                if (shouldAllowNativeContextMenu(e)) return;
+                const menuItems: ContextMenuItem[] = [];
+                if (msgText) {
+                  menuItems.push({
+                    key: "copy",
+                    label: t("Copy text"),
+                    icon: "copy",
+                    onSelect: () => {
+                      void copyText(msgText).then((ok) => {
+                        if (ok) onToast?.(t("Copied to clipboard"), "ok");
+                      });
+                    },
+                  });
+                }
+                if (onForkFromItem) {
+                  menuItems.push({
+                    key: "fork",
+                    label: t("Fork from here"),
+                    icon: "gitBranch",
+                    onSelect: () => onForkFromItem(item.id),
+                  });
+                }
+                if (msgText && onPinToCanvas) {
+                  menuItems.push({
+                    key: "pin",
+                    label: t("Pin to Canvas"),
+                    icon: "pin",
+                    onSelect: () => onPinToCanvas(msgText),
+                  });
+                }
+                if (menuItems.length === 0) return;
+                e.preventDefault();
+                e.stopPropagation();
+                setCtxMenu({ x: e.clientX, y: e.clientY, ariaLabel: t("Context menu"), items: menuItems });
+              }}
+            >
               <ContentBlocks blocks={item.payload?.content} markdown onPreviewImage={setLightboxId} />
               {(msgText || call || onForkFromItem || onPinToCanvas || item.created_at) && (
                 <AssistantMetaFooter
@@ -1197,7 +1280,7 @@ export function Timeline({
           </details>
         );
       }),
-    [prefixSegments, withdrawn, turnIdxByItemId, queuedIds, callsById, nodeNameById, multiNode, locale, t, onWithdraw, onForkFromItem, onPinToCanvas]
+    [prefixSegments, withdrawn, turnIdxByItemId, queuedIds, callsById, nodeNameById, multiNode, locale, t, onWithdraw, onForkFromItem, onPinToCanvas, onToast]
   );
 
   const isRunning = branch?.status === "running" || branch?.status === "pausing";
@@ -1364,6 +1447,7 @@ export function Timeline({
       )}
 
       <Lightbox attachmentId={lightboxId} onClose={closeLightbox} />
+      <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
     </div>
   );
 }

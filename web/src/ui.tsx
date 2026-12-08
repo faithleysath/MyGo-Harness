@@ -726,3 +726,235 @@ export function Lightbox({
     </ModalDialog>
   );
 }
+
+export type ContextMenuItem =
+  | { type: "separator"; key?: string }
+  | {
+      type?: "item";
+      key: string;
+      label: string;
+      icon?: IconName;
+      shortcut?: string;
+      danger?: boolean;
+      disabled?: boolean;
+      onSelect: () => void;
+    };
+
+export interface ContextMenuState {
+  x: number;
+  y: number;
+  items: ContextMenuItem[];
+  ariaLabel?: string;
+}
+
+/**
+ * Returns true when the browser's native right-click menu should be preserved
+ * (inside text inputs/textareas or when the user has highlighted text to copy).
+ */
+export function shouldAllowNativeContextMenu(e: MouseEvent, allowInInputs = false): boolean {
+  const target = e.target as HTMLElement | null;
+  if (!allowInInputs && target?.closest('input, textarea, [contenteditable="true"]')) {
+    return true;
+  }
+  const sel = typeof window !== "undefined" ? window.getSelection()?.toString().trim() : "";
+  return Boolean(sel && sel.length > 0);
+}
+
+let activeContextMenuCloser: (() => void) | null = null;
+
+export function ContextMenu({
+  menu,
+  onClose,
+}: {
+  menu: ContextMenuState | null;
+  onClose: () => void;
+}) {
+  const menuRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const selfCloserRef = useRef<() => void>(() => onCloseRef.current());
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  const [activeIdx, setActiveIdx] = useState(-1);
+
+  const actionableIndices = useMemo(() => {
+    if (!menu) return [] as number[];
+    const out: number[] = [];
+    menu.items.forEach((it, idx) => {
+      if (it.type !== "separator" && !it.disabled) out.push(idx);
+    });
+    return out;
+  }, [menu]);
+
+  useLayoutEffect(() => {
+    const el = menuRef.current;
+    if (!menu || !el) {
+      if (activeContextMenuCloser === selfCloserRef.current) {
+        activeContextMenuCloser = null;
+      }
+      setPos(null);
+      return;
+    }
+    if (activeContextMenuCloser && activeContextMenuCloser !== selfCloserRef.current) {
+      activeContextMenuCloser();
+    }
+    activeContextMenuCloser = selfCloserRef.current;
+    const supportsPopover = typeof (el as HTMLElement & { showPopover?: () => void }).showPopover === "function";
+    if (supportsPopover) {
+      try {
+        if (!el.matches(":popover-open")) {
+          (el as HTMLElement & { showPopover: () => void }).showPopover();
+        }
+      } catch {}
+    }
+    const rect = el.getBoundingClientRect();
+    const pad = 8;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    let left = menu.x;
+    let top = menu.y;
+    if (left + rect.width > vw - pad) left = Math.max(pad, menu.x - rect.width);
+    if (top + rect.height > vh - pad) top = Math.max(pad, menu.y - rect.height);
+    if (left < pad) left = pad;
+    if (top < pad) top = pad;
+    setPos({ left: Math.round(left), top: Math.round(top) });
+    setActiveIdx(-1);
+    el.focus({ preventScroll: true });
+
+    return () => {
+      if (activeContextMenuCloser === selfCloserRef.current) {
+        activeContextMenuCloser = null;
+      }
+      if (supportsPopover) {
+        try {
+          if (el.matches(":popover-open")) {
+            (el as HTMLElement & { hidePopover: () => void }).hidePopover();
+          }
+        } catch {}
+      }
+    };
+  }, [menu]);
+
+  useEffect(() => {
+    if (!menu) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        onCloseRef.current();
+      }
+    };
+    const onContextMenu = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        onCloseRef.current();
+      }
+    };
+    const onScroll = () => onCloseRef.current();
+    const onResize = () => onCloseRef.current();
+    const onBlur = () => onCloseRef.current();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("contextmenu", onContextMenu, true);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onResize);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("contextmenu", onContextMenu, true);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [menu]);
+
+  if (!menu || menu.items.length === 0) return null;
+
+  const moveFocus = (dir: 1 | -1) => {
+    if (actionableIndices.length === 0) return;
+    const curPos = actionableIndices.indexOf(activeIdx);
+    const nextPos =
+      curPos === -1
+        ? dir === 1
+          ? 0
+          : actionableIndices.length - 1
+        : (curPos + dir + actionableIndices.length) % actionableIndices.length;
+    setActiveIdx(actionableIndices[nextPos]);
+  };
+
+  const onMenuKeyDown = (e: KeyboardEvent) => {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      moveFocus(1);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      moveFocus(-1);
+    } else if (e.key === "Home" && actionableIndices.length > 0) {
+      e.preventDefault();
+      setActiveIdx(actionableIndices[0]);
+    } else if (e.key === "End" && actionableIndices.length > 0) {
+      e.preventDefault();
+      setActiveIdx(actionableIndices[actionableIndices.length - 1]);
+    } else if (e.key === "Enter" || e.key === " ") {
+      if (activeIdx >= 0) {
+        const it = menu.items[activeIdx];
+        if (it && it.type !== "separator" && !it.disabled) {
+          e.preventDefault();
+          onClose();
+          it.onSelect();
+        }
+      }
+    }
+  };
+
+  const style = pos
+    ? `left:${pos.left}px;top:${pos.top}px;`
+    : `left:${menu.x}px;top:${menu.y}px;visibility:hidden;`;
+
+  return (
+    <div
+      ref={menuRef}
+      {...({ popover: "manual" } as Record<string, unknown>)}
+      class="ui-ctx-menu"
+      role="menu"
+      tabIndex={-1}
+      aria-label={menu.ariaLabel || "Context menu"}
+      style={style}
+      onKeyDown={onMenuKeyDown}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      {menu.items.map((it, idx) => {
+        if (it.type === "separator") {
+          return <div key={it.key || `sep-${idx}`} class="ui-ctx-sep" role="separator" />;
+        }
+        const isActive = idx === activeIdx;
+        return (
+          <button
+            key={it.key}
+            type="button"
+            role="menuitem"
+            disabled={it.disabled}
+            class={`ui-ctx-item ${it.danger ? "is-danger" : ""} ${isActive ? "is-active" : ""}`}
+            onMouseEnter={() => {
+              if (!it.disabled) setActiveIdx(idx);
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (it.disabled) return;
+              onClose();
+              it.onSelect();
+            }}
+          >
+            {it.icon && <Icon n={it.icon} s={14} />}
+            <span class="ui-ctx-label">{it.label}</span>
+            {it.shortcut && <span class="ui-ctx-kbd">{it.shortcut}</span>}
+          </button>
+        );
+      })}
+    </div>
+  );
+}

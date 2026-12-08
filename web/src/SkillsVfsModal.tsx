@@ -1,11 +1,12 @@
 import type { TargetedKeyboardEvent } from "preact";
 import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
-import { apiFetch, errorMessage, formatBytesCompact } from "./api.ts";
+import { apiFetch, copyText, errorMessage, formatBytesCompact } from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import type { Msg } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
 import type { SkillDetailResp, SkillSummary, VfsEntryInfo, VfsReadResp } from "./types.ts";
-import { InlineConfirm, ModalDialog } from "./ui.tsx";
+import { ContextMenu, InlineConfirm, ModalDialog, shouldAllowNativeContextMenu } from "./ui.tsx";
+import type { ContextMenuItem, ContextMenuState } from "./ui.tsx";
 
 export interface SkillsVfsModalProps {
   open: boolean;
@@ -278,11 +279,10 @@ export function SkillsVfsModal({
     }
   };
 
-  const handleDeleteSkill = async () => {
-    if (!selectedSkill) return;
+  const handleDeleteSkillByName = async (name: string) => {
     try {
-      await apiFetch(`/skills/${encodeURIComponent(selectedSkill)}`, { method: "DELETE" });
-      setSelectedSkill(null);
+      await apiFetch(`/skills/${encodeURIComponent(name)}`, { method: "DELETE" });
+      if (selectedSkill === name) setSelectedSkill(null);
       setConfirmDelSkill(false);
       await loadSkills();
       onToast(t("Skill deleted"), "ok");
@@ -290,6 +290,13 @@ export function SkillsVfsModal({
       onToast(errorMessage(e), "danger");
     }
   };
+
+  const handleDeleteSkill = async () => {
+    if (!selectedSkill) return;
+    await handleDeleteSkillByName(selectedSkill);
+  };
+
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
 
   const handleSaveVfsFile = async () => {
     if (!selectedVfsPath || savingVfs || vfsIsBinary || vfsFileContent === origVfsContent) return;
@@ -474,6 +481,37 @@ export function SkillsVfsModal({
                   type="button"
                   class={`sv-item ${selectedSkill === sk.name ? "active" : ""}`}
                   onClick={() => setSelectedSkill(sk.name)}
+                  onContextMenu={(e) => {
+                    if (shouldAllowNativeContextMenu(e)) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSelectedSkill(sk.name);
+                    setCtxMenu({
+                      x: e.clientX,
+                      y: e.clientY,
+                      ariaLabel: sk.name,
+                      items: [
+                        {
+                          key: "copy-cmd",
+                          label: t("Copy slash command"),
+                          icon: "copy",
+                          onSelect: () => {
+                            void copyText(`/${sk.name}`).then((ok) => {
+                              if (ok) onToast(t("Copied to clipboard"), "ok");
+                            });
+                          },
+                        },
+                        { type: "separator", key: "sep-del" },
+                        {
+                          key: "del-skill",
+                          label: t("Delete skill"),
+                          icon: "trash",
+                          danger: true,
+                          onSelect: () => void handleDeleteSkillByName(sk.name),
+                        },
+                      ],
+                    });
+                  }}
                 >
                   <div class="sv-item-top">
                     <span class="truncate" style="font-weight:600;font-size:13px">{sk.name}</span>
@@ -703,6 +741,45 @@ export function SkillsVfsModal({
                 <div
                   key={ent.path}
                   class={`sv-vfs-row ${selectedVfsPath === ent.path ? "active" : ""}`}
+                  onContextMenu={(e) => {
+                    if (shouldAllowNativeContextMenu(e)) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const menuItems: ContextMenuItem[] = [
+                      {
+                        key: "copy-path",
+                        label: t("Copy path"),
+                        icon: "copy",
+                        onSelect: () => {
+                          void copyText(ent.path).then((ok) => {
+                            if (ok) onToast(t("Copied to clipboard"), "ok");
+                          });
+                        },
+                      },
+                    ];
+                    if (ent.entry_type === "dir") {
+                      menuItems.push({
+                        key: "new-file-in",
+                        label: t("New file"),
+                        icon: "plus",
+                        onSelect: () => {
+                          setVfsDir(ent.path);
+                          setSelectedVfsPath(null);
+                          setNewVfsModal("file");
+                          setNewVfsName("");
+                        },
+                      });
+                    }
+                    menuItems.push({ type: "separator", key: "sep-del" });
+                    menuItems.push({
+                      key: "del-vfs",
+                      label: t("Delete"),
+                      icon: "trash",
+                      danger: true,
+                      onSelect: () => void handleDeleteVfsEntry(ent),
+                    });
+                    setCtxMenu({ x: e.clientX, y: e.clientY, ariaLabel: ent.name, items: menuItems });
+                  }}
                 >
                   <button
                     type="button"
@@ -779,6 +856,7 @@ export function SkillsVfsModal({
           </div>
         </div>
       )}
+      <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
     </ModalDialog>
   );
 }

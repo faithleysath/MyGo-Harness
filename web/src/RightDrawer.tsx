@@ -6,6 +6,8 @@ import { formatRelTimeLoc, useI18n } from "./i18n.ts";
 import { Icon, type IconName } from "./Icons.tsx";
 import { Markdown } from "./markdown.tsx";
 import type { BranchInfo, CanvasNodeDetailResp, CanvasNodeView, ComposerNodeRef } from "./types.ts";
+import { ContextMenu, shouldAllowNativeContextMenu } from "./ui.tsx";
+import type { ContextMenuItem, ContextMenuState } from "./ui.tsx";
 
 export const RIGHT_DRAWER_DEFAULT_WIDTH = 420;
 export const RIGHT_DRAWER_MIN_WIDTH = 320;
@@ -55,6 +57,8 @@ export interface RightDrawerProps {
   onCreateBranch: () => void;
   onReferenceNode?: (node: ComposerNodeRef) => void;
   onOpenWorkbench?: (nodeId: string) => void;
+  onLocateNode?: (nodeId: string) => void;
+  onDeleteNode?: (node: CanvasNodeView) => void;
   chatContent?: ComponentChildren;
 }
 
@@ -71,10 +75,13 @@ export function RightDrawer({
   onCreateBranch,
   onReferenceNode,
   onOpenWorkbench,
+  onLocateNode,
+  onDeleteNode,
   chatContent,
 }: RightDrawerProps) {
   const { locale, t } = useI18n();
   const [resizing, setResizing] = useState(false);
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const dragRef = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
 
   const [nodes, setNodes] = useState<CanvasNodeView[]>([]);
@@ -369,7 +376,63 @@ export function RightDrawer({
                   </div>
                 )}
                 {filteredNodes.map((n) => (
-                  <div key={n.id} class="drawer-node-row">
+                  <div
+                    key={n.id}
+                    class="drawer-node-row"
+                    onContextMenu={(e) => {
+                      if (shouldAllowNativeContextMenu(e)) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const menuItems: ContextMenuItem[] = [
+                        {
+                          key: "preview",
+                          label: t("Preview"),
+                          icon: "eye",
+                          onSelect: () => setSelectedId(n.id),
+                        },
+                      ];
+                      if (n.kind === "artifact" && onOpenWorkbench) {
+                        menuItems.push({
+                          key: "wb",
+                          label: t("Open Workbench"),
+                          icon: "expand",
+                          onSelect: () => onOpenWorkbench(n.id),
+                        });
+                      }
+                      if (onReferenceNode && activeBranch) {
+                        menuItems.push({
+                          key: "ref",
+                          label: t("Reference in chat"),
+                          icon: "atSign",
+                          onSelect: () =>
+                            onReferenceNode({
+                              id: n.id,
+                              title: n.title || n.kind,
+                              kind: n.kind,
+                            }),
+                        });
+                      }
+                      if (onLocateNode) {
+                        menuItems.push({
+                          key: "locate",
+                          label: t("Locate on Canvas"),
+                          icon: "crosshair",
+                          onSelect: () => onLocateNode(n.id),
+                        });
+                      }
+                      if (onDeleteNode) {
+                        menuItems.push({ type: "separator", key: "sep-del" });
+                        menuItems.push({
+                          key: "del",
+                          label: t("Delete"),
+                          icon: "trash",
+                          danger: true,
+                          onSelect: () => onDeleteNode(n),
+                        });
+                      }
+                      setCtxMenu({ x: e.clientX, y: e.clientY, ariaLabel: n.title || n.kind, items: menuItems });
+                    }}
+                  >
                     <button
                       type="button"
                       class="drawer-node-main"
@@ -472,6 +535,7 @@ export function RightDrawer({
           )}
         </div>
       )}
+      <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
     </aside>
   );
 }

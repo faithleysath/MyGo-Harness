@@ -22,7 +22,8 @@ import type {
   NodeKindDescriptor,
   RetryNotice,
 } from "./types.ts";
-import { ModalDialog, useImeGuard } from "./ui.tsx";
+import { ContextMenu, ModalDialog, shouldAllowNativeContextMenu, useImeGuard } from "./ui.tsx";
+import type { ContextMenuItem, ContextMenuState } from "./ui.tsx";
 
 const CARD_W = 296;
 const DRAFT_CARD_W = 324;
@@ -75,14 +76,6 @@ interface PaletteDragState {
 interface PendingArtifactDrop {
   x: number;
   y: number;
-}
-
-interface CanvasCtxMenu {
-  clientX: number;
-  clientY: number;
-  worldX: number;
-  worldY: number;
-  node: CanvasNodeView | null;
 }
 
 interface ArtifactStarter {
@@ -446,6 +439,7 @@ export interface CanvasViewProps {
   theme: "light" | "dark";
   refreshNonce: number;
   searchOpen: boolean;
+  focusTarget?: { id: string; kind: "node" | "branch"; nonce: number } | null;
   onCloseSearch: () => void;
   callsById: Map<string, LlmCallInfo>;
   activeModel?: ModelInfo;
@@ -467,6 +461,7 @@ export function CanvasView({
   theme,
   refreshNonce,
   searchOpen,
+  focusTarget,
   onCloseSearch,
   callsById,
   activeModel,
@@ -514,7 +509,7 @@ export function CanvasView({
   const [commentsNode, setCommentsNode] = useState<CanvasNodeView | null>(null);
   const [pendingArtifactDrop, setPendingArtifactDrop] = useState<PendingArtifactDrop | null>(null);
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
-  const [ctxMenu, setCtxMenu] = useState<CanvasCtxMenu | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
 
   // Drag position / resize overrides & measured heights
   const [localPos, setLocalPos] = useState<Record<string, { x: number; y: number }>>({});
@@ -888,7 +883,10 @@ export function CanvasView({
   }, [activeBranch, graphBranches, cardByCommitId, flyToAny, fitView]);
 
   const persistCommitLayout = useCallback(
-    async (entries: Array<{ commit_id: string; x: number; y: number }>, silent = true) => {
+    async (
+      entries: Array<{ commit_id: string; x: number; y: number; collapsed?: boolean }>,
+      silent = true
+    ) => {
       if (entries.length === 0) return;
       try {
         await apiFetch("/graph/layout", { method: "PATCH", body: { layouts: entries } });
@@ -899,6 +897,26 @@ export function CanvasView({
     },
     [onToast, t]
   );
+
+  const lastFocusNonceRef = useRef<number>(0);
+  useEffect(() => {
+    if (!focusTarget || !graph || focusTarget.nonce === lastFocusNonceRef.current) return;
+    lastFocusNonceRef.current = focusTarget.nonce;
+    if (focusTarget.kind === "node") {
+      flyToAny(focusTarget.id);
+      setSelectedCardId(focusTarget.id);
+      return;
+    }
+    const ptr = graphBranches.find((b) => b.id === focusTarget.id);
+    const targetCardId =
+      ptr?.head_card_id || (ptr?.head_commit_id ? cardByCommitId.get(ptr.head_commit_id)?.card_id : null);
+    if (targetCardId) {
+      flyToAny(targetCardId);
+      setSelectedCardId(targetCardId);
+    } else {
+      fitView();
+    }
+  }, [focusTarget, graph, graphBranches, cardByCommitId, flyToAny, fitView]);
 
   const persistLiveNodeLayout = useCallback(
     async (layouts: Array<{ id: string; x: number; y: number; w?: number; h?: number }>) => {
@@ -1130,6 +1148,48 @@ export function CanvasView({
     [workbenchNodeId, commentsNode, onRefreshGraph, onToast, t]
   );
 
+  const handleToggleCollapseCard = useCallback(
+    (card: GraphCardView) => {
+      const pos = getServerPos(card);
+      const nextCollapsed = !card.layout.collapsed;
+      setGraph((prev) =>
+        prev
+          ? {
+              ...prev,
+              cards: prev.cards.map((c) =>
+                c.card_id === card.card_id
+                  ? { ...c, layout: { ...c.layout, collapsed: nextCollapsed } }
+                  : c
+              ),
+            }
+          : prev
+      );
+      void persistCommitLayout(
+        [{ commit_id: card.root_commit_id, x: Math.round(pos.x), y: Math.round(pos.y), collapsed: nextCollapsed }],
+        true
+      );
+    },
+    [getServerPos, persistCommitLayout]
+  );
+
+  const handleDeleteOrphanCard = useCallback(
+    async (card: GraphCardView) => {
+      const cids = [...(card.commit_ids?.length ? card.commit_ids : [card.head_commit_id])].reverse();
+      try {
+        for (const cid of cids) {
+          await apiFetch(`/commits/${encodeURIComponent(cid)}`, { method: "DELETE" });
+        }
+        if (detailCard?.card_id === card.card_id) setDetailCard(null);
+        if (selectedCardId === card.card_id) setSelectedCardId(null);
+        onRefreshGraph();
+        onToast(t("Card deleted"), "ok");
+      } catch (e) {
+        onToast(errorMessage(e), "danger");
+      }
+    },
+    [detailCard, selectedCardId, onRefreshGraph, onToast, t]
+  );
+
   const resolveDraftRunTarget = useCallback(
     (d: LocalDraftNode): { canContinue: boolean; branch: GraphBranchPointer | null; effectiveMode: "continue" | "new" } => {
       const p1 = d.parentIds[0];
@@ -1316,6 +1376,19 @@ export function CanvasView({
           e.preventDefault();
           setSelectedCardId(null);
           setDrafts((prev) => prev.filter((x) => x.id !== draftTarget.id));
+          return;
+        }
+        const commitTarget = cardById.get(selectedCardId);
+        if (commitTarget) {
+          e.preventDefault();
+          if (!commitTarget.attached) {
+            void handleDeleteOrphanCard(commitTarget);
+          } else {
+            onToast(
+              t("Attached history turns cannot be deleted directly. Right-click to collapse or revert, or delete the conversation."),
+              "default"
+            );
+          }
         }
       }
     };
@@ -1335,18 +1408,7 @@ export function CanvasView({
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, [fitView, zoomAround, selectedCardId, workbenchNodeId, commentsNode, detailCard, searchOpen, pendingArtifactDrop, liveNodeById, handleDeleteLiveNode]);
-
-  // Dismiss context menu on outside click
-  useEffect(() => {
-    if (!ctxMenu) return;
-    const onDown = (e: MouseEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (!target?.closest(".canvas-ctx-menu")) setCtxMenu(null);
-    };
-    window.addEventListener("mousedown", onDown);
-    return () => window.removeEventListener("mousedown", onDown);
-  }, [ctxMenu]);
+  }, [fitView, zoomAround, selectedCardId, workbenchNodeId, commentsNode, detailCard, searchOpen, pendingArtifactDrop, liveNodeById, cardById, handleDeleteLiveNode, handleDeleteOrphanCard, onToast, t]);
 
   const onViewportWheel = (e: WheelEvent) => {
     const target = e.target as HTMLElement | null;
@@ -1397,7 +1459,7 @@ export function CanvasView({
   const onViewportPointerDown = (e: PointerEvent) => {
     if (e.button !== 0 && e.button !== 1) return;
     const target = e.target as HTMLElement | null;
-    if (!spaceHeldRef.current && target?.closest(".canvas-card, .node-dock, .canvas-controls, .canvas-edge-bar, .canvas-empty-actions, .canvas-ctx-menu")) {
+    if (!spaceHeldRef.current && target?.closest(".canvas-card, .node-dock, .canvas-controls, .canvas-edge-bar, .canvas-empty-actions, .ui-ctx-menu")) {
       return;
     }
     setSelectedEdge(null);
@@ -1416,7 +1478,7 @@ export function CanvasView({
 
   const onViewportDblClick = (e: MouseEvent) => {
     const target = e.target as HTMLElement | null;
-    if (target?.closest(".canvas-card, .node-dock, .canvas-controls, .canvas-edge-bar, .canvas-empty-actions, .canvas-ctx-menu")) {
+    if (target?.closest(".canvas-card, .node-dock, .canvas-controls, .canvas-edge-bar, .canvas-empty-actions, .ui-ctx-menu")) {
       return;
     }
     const world = screenToWorld(e.clientX, e.clientY);
@@ -1425,17 +1487,63 @@ export function CanvasView({
 
   const onViewportContextMenu = (e: MouseEvent) => {
     const target = e.target as HTMLElement | null;
-    if (target?.closest(".node-dock, .canvas-controls, .canvas-edge-bar, .canvas-ctx-menu")) {
+    if (target?.closest(".node-dock, .canvas-controls, .canvas-edge-bar, .ui-ctx-menu")) {
       return;
     }
+    if (shouldAllowNativeContextMenu(e)) return;
     e.preventDefault();
     const world = screenToWorld(e.clientX, e.clientY);
+    const wx = Math.round(world.x);
+    const wy = Math.round(world.y);
     setCtxMenu({
-      clientX: Math.min(e.clientX, window.innerWidth - 210),
-      clientY: Math.min(e.clientY, window.innerHeight - 280),
-      worldX: Math.round(world.x),
-      worldY: Math.round(world.y),
-      node: null,
+      x: e.clientX,
+      y: e.clientY,
+      ariaLabel: t("Canvas"),
+      items: [
+        {
+          key: "new-note",
+          label: t("New Note"),
+          icon: "fileText",
+          onSelect: () => void createLiveNodeAt("note", { x: wx - 150, y: wy - 70 }),
+        },
+        {
+          key: "new-artifact",
+          label: t("New Artifact"),
+          icon: "spark",
+          onSelect: () => setPendingArtifactDrop({ x: wx - 200, y: wy - 120 }),
+        },
+        {
+          key: "new-table",
+          label: t("New Table"),
+          icon: "table",
+          onSelect: () => void createLiveNodeAt("table", { x: wx - 180, y: wy - 90 }),
+        },
+        {
+          key: "add-file",
+          label: t("Add File"),
+          icon: "paperclip",
+          onSelect: () => void createLiveNodeAt("attachment", { x: wx - 140, y: wy - 80 }),
+        },
+        {
+          key: "ask-ai",
+          label: t("Ask AI"),
+          icon: "chat",
+          onSelect: () => {
+            const id = spawnDraftTurn([], [], { x: wx - 160, y: wy - 80 });
+            setSelectedCardId(id);
+          },
+        },
+        { type: "separator", key: "sep-view" },
+        { key: "fit", label: t("Fit"), icon: "fit", shortcut: "F", onSelect: () => fitView() },
+        { key: "layout", label: t("Layout"), icon: "layout", onSelect: () => void handleAutoLayout() },
+        {
+          key: "reset-zoom",
+          label: t("Reset zoom (100%)"),
+          icon: "refresh",
+          shortcut: "0",
+          onSelect: () => setCam((c) => ({ ...c, scale: 1 })),
+        },
+      ],
     });
   };
 
@@ -1985,6 +2093,37 @@ export function CanvasView({
                         ev.stopPropagation();
                         setSelectedEdge({ kind: "server", edge: e });
                       }}
+                      onContextMenu={(ev) => {
+                        if (e.ord === 0) return;
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        setSelectedEdge({ kind: "server", edge: e });
+                        setCtxMenu({
+                          x: ev.clientX,
+                          y: ev.clientY,
+                          ariaLabel: t("Context menu"),
+                          items: [
+                            {
+                              key: "del-edge",
+                              label: t("Remove edge"),
+                              icon: "trash",
+                              danger: true,
+                              onSelect: () => {
+                                void apiFetch("/commits/edges", {
+                                  method: "DELETE",
+                                  body: { parent_id: e.parent_commit_id, child_id: e.child_commit_id },
+                                })
+                                  .then(() => {
+                                    setSelectedEdge(null);
+                                    onRefreshGraph();
+                                    onToast(t("Removed spatial link"), "ok");
+                                  })
+                                  .catch((err2) => onToast(errorMessage(err2), "danger"));
+                              },
+                            },
+                          ],
+                        });
+                      }}
                     />
                   )}
                   <path
@@ -2046,6 +2185,36 @@ export function CanvasView({
                       ev.stopPropagation();
                       setSelectedEdge({ kind: "canvas_link", link: lnk });
                     }}
+                    onContextMenu={(ev) => {
+                      ev.preventDefault();
+                      ev.stopPropagation();
+                      setSelectedEdge({ kind: "canvas_link", link: lnk });
+                      setCtxMenu({
+                        x: ev.clientX,
+                        y: ev.clientY,
+                        ariaLabel: t("Context menu"),
+                        items: [
+                          {
+                            key: "del-link",
+                            label: t("Remove edge"),
+                            icon: "trash",
+                            danger: true,
+                            onSelect: () => {
+                              void apiFetch(
+                                `/canvas/links?from_id=${encodeURIComponent(lnk.from_id)}&to_id=${encodeURIComponent(lnk.to_id)}`,
+                                { method: "DELETE" }
+                              )
+                                .then(() => {
+                                  setSelectedEdge(null);
+                                  onRefreshGraph();
+                                  onToast(t("Removed spatial link"), "ok");
+                                })
+                                .catch((err2) => onToast(errorMessage(err2), "danger"));
+                            },
+                          },
+                        ],
+                      });
+                    }}
                   />
                   <path d={d} class={`canvas-edge edge-spatial-link ${isSelected ? "is-selected" : ""}`} />
                 </g>
@@ -2075,6 +2244,46 @@ export function CanvasView({
                         ev.stopPropagation();
                         setSelectedEdge({ kind: "draft_commit", draftId: d.id, parentCommitId: pid, ord });
                       }}
+                      onContextMenu={(ev) => {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        setSelectedEdge({ kind: "draft_commit", draftId: d.id, parentCommitId: pid, ord });
+                        const edgeItems: ContextMenuItem[] = [];
+                        if (ord > 0) {
+                          edgeItems.push({
+                            key: "promote",
+                            label: t("Promote to primary"),
+                            icon: "spark",
+                            onSelect: () => {
+                              setDrafts((prev) =>
+                                prev.map((x) =>
+                                  x.id === d.id
+                                    ? { ...x, parentIds: [pid, ...x.parentIds.filter((p) => p !== pid)] }
+                                    : x
+                                )
+                              );
+                              setSelectedEdge(null);
+                              onToast(t("Promoted to primary parent (ord=0) for prompt cache"), "ok");
+                            },
+                          });
+                        }
+                        edgeItems.push({
+                          key: "del-draft-edge",
+                          label: t("Remove edge"),
+                          icon: "trash",
+                          danger: true,
+                          onSelect: () => {
+                            setDrafts((prev) =>
+                              prev.map((x) =>
+                                x.id === d.id ? { ...x, parentIds: x.parentIds.filter((p) => p !== pid) } : x
+                              )
+                            );
+                            setSelectedEdge(null);
+                            onToast(t("Disconnected wire"), "ok");
+                          },
+                        });
+                        setCtxMenu({ x: ev.clientX, y: ev.clientY, ariaLabel: t("Context menu"), items: edgeItems });
+                      }}
                     />
                     <path
                       d={pathD}
@@ -2102,6 +2311,33 @@ export function CanvasView({
                       onClick={(ev) => {
                         ev.stopPropagation();
                         setSelectedEdge({ kind: "draft_node", draftId: d.id, nodeId: nid });
+                      }}
+                      onContextMenu={(ev) => {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        setSelectedEdge({ kind: "draft_node", draftId: d.id, nodeId: nid });
+                        setCtxMenu({
+                          x: ev.clientX,
+                          y: ev.clientY,
+                          ariaLabel: t("Context menu"),
+                          items: [
+                            {
+                              key: "del-dn",
+                              label: t("Remove edge"),
+                              icon: "trash",
+                              danger: true,
+                              onSelect: () => {
+                                setDrafts((prev) =>
+                                  prev.map((x) =>
+                                    x.id === d.id ? { ...x, nodeIds: x.nodeIds.filter((id) => id !== nid) } : x
+                                  )
+                                );
+                                setSelectedEdge(null);
+                                onToast(t("Disconnected live node"), "ok");
+                              },
+                            },
+                          ],
+                        });
                       }}
                     />
                     <path d={pathD} class={`canvas-edge edge-live-ref is-draft-edge ${isSel ? "is-selected" : ""}`} />
@@ -2152,13 +2388,49 @@ export function CanvasView({
                   setCtxMenu(null);
                 }}
                 onContextMenu={(e) => {
-                  setCtxMenu({
-                    clientX: Math.min(e.clientX, window.innerWidth - 210),
-                    clientY: Math.min(e.clientY, window.innerHeight - 260),
-                    worldX: p.x,
-                    worldY: p.y,
-                    node: n,
+                  const items: ContextMenuItem[] = [];
+                  if (n.kind === "artifact") {
+                    items.push({
+                      key: "wb",
+                      label: t("Open Workbench"),
+                      icon: "expand",
+                      onSelect: () => setWorkbenchNodeId(n.id),
+                    });
+                    items.push({
+                      key: "dup",
+                      label: t("Duplicate"),
+                      icon: "gitBranch",
+                      onSelect: () => void handleForkArtifactNode(n),
+                    });
+                  }
+                  items.push({
+                    key: "comments",
+                    label: t("Comments"),
+                    icon: "message",
+                    onSelect: () => {
+                      if (n.kind === "artifact") setWorkbenchNodeId(n.id);
+                      else setCommentsNode(n);
+                    },
                   });
+                  items.push({
+                    key: "ask",
+                    label: t("Ask AI with this"),
+                    icon: "spark",
+                    onSelect: () => handleAskAiFromNode(n),
+                  });
+                  items.push({ type: "separator", key: "sep-del" });
+                  items.push({
+                    key: "del",
+                    label: t("Delete"),
+                    icon: "trash",
+                    shortcut: "⌫",
+                    danger: true,
+                    onSelect: () => {
+                      setSelectedCardId(null);
+                      void handleDeleteLiveNode(n);
+                    },
+                  });
+                  setCtxMenu({ x: e.clientX, y: e.clientY, ariaLabel: n.title || t("Context menu"), items });
                 }}
                 onStartDrag={(e) => startCardDrag(e, n.id, "live_node", p)}
                 onStartResize={(e) => startLiveResize(e, n)}
@@ -2210,14 +2482,86 @@ export function CanvasView({
                     ? t("Revert")
                     : card.card_id.slice(0, 12));
 
+            const isCollapsed = Boolean(card.layout.collapsed);
+            const isOrphan = !card.attached;
+
             return (
               <div
                 key={card.card_id}
                 ref={measureCardRef(card.card_id)}
                 data-card-id={card.card_id}
-                class={`canvas-card card-kind-${card.kind} ${isOnActive ? "is-on-active" : ""} ${isActiveHead ? "is-active-head" : ""} ${isAnyRunning ? "is-running" : ""} ${isReverted ? "is-reverted" : ""} ${isCovered ? "is-covered" : ""} ${draggingId === card.card_id ? "is-dragging" : ""} ${dropCls} ${isLod ? "is-lod" : ""} ${flashCardId === card.card_id ? "is-flash" : ""}`}
+                class={`canvas-card card-kind-${card.kind} ${selectedCardId === card.card_id ? "is-selected" : ""} ${isOnActive ? "is-on-active" : ""} ${isActiveHead ? "is-active-head" : ""} ${isAnyRunning ? "is-running" : ""} ${isReverted ? "is-reverted" : ""} ${isCovered ? "is-covered" : ""} ${isCollapsed ? "is-collapsed" : ""} ${isOrphan ? "is-orphan" : ""} ${draggingId === card.card_id ? "is-dragging" : ""} ${dropCls} ${isLod ? "is-lod" : ""} ${flashCardId === card.card_id ? "is-flash" : ""}`}
                 style={`width:${CARD_W}px;transform:translate3d(${pos.x}px,${pos.y}px,0);`}
-                onPointerDown={(e) => startCardDrag(e, card.card_id, "commit", pos)}
+                onPointerDown={(e) => {
+                  setSelectedCardId(card.card_id);
+                  setCtxMenu(null);
+                  startCardDrag(e, card.card_id, "commit", pos);
+                }}
+                onContextMenu={(e) => {
+                  if (shouldAllowNativeContextMenu(e)) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setSelectedCardId(card.card_id);
+                  const menuItems: ContextMenuItem[] = [
+                    {
+                      key: "details",
+                      label: t("View details"),
+                      icon: "eye",
+                      onSelect: () => setDetailCard(card),
+                    },
+                    {
+                      key: "continue",
+                      label: t("Continue with AI"),
+                      icon: "spark",
+                      onSelect: () => {
+                        const id = spawnDraftTurn([card.head_commit_id], [], {
+                          x: pos.x,
+                          y: pos.y + getHeight(card.card_id, estCardHeight(card)) + 44,
+                        });
+                        setSelectedCardId(id);
+                      },
+                    },
+                    {
+                      key: "fork",
+                      label: t("Fork from here"),
+                      icon: "gitBranch",
+                      onSelect: () => {
+                        void onCreateBranch({
+                          from_branch_id: activeBranch?.id,
+                          head_commit_id: card.head_commit_id,
+                        }).then((br) => {
+                          if (br) onToast(t("Forked from this turn"), "ok");
+                        });
+                      },
+                    },
+                    {
+                      key: "collapse",
+                      label: isCollapsed ? t("Expand card") : t("Collapse card"),
+                      icon: isCollapsed ? "chevronDown" : "chevron",
+                      onSelect: () => handleToggleCollapseCard(card),
+                    },
+                  ];
+                  if (activeBranch && isOnActive && !isReverted) {
+                    menuItems.push({
+                      key: "revert",
+                      label: card.kind === "revert" ? t("Undo revert") : t("Revert"),
+                      icon: "rotateCw",
+                      onSelect: () => void handleRevertCard(card),
+                    });
+                  }
+                  if (isOrphan) {
+                    menuItems.push({ type: "separator", key: "sep-del" });
+                    menuItems.push({
+                      key: "delete-orphan",
+                      label: t("Delete turn"),
+                      icon: "trash",
+                      shortcut: "⌫",
+                      danger: true,
+                      onSelect: () => void handleDeleteOrphanCard(card),
+                    });
+                  }
+                  setCtxMenu({ x: e.clientX, y: e.clientY, ariaLabel: cardTitle, items: menuItems });
+                }}
               >
                 {headBranches.length > 0 && (
                   <div class="head-ribbons">
@@ -2252,7 +2596,14 @@ export function CanvasView({
 
                 <span class={`canvas-port canvas-port-in ${dropCls === "is-drop-valid" ? "is-hot" : ""}`} aria-hidden="true" />
 
-                <div class="canvas-card-head" data-drag-handle="1">
+                <div
+                  class="canvas-card-head"
+                  data-drag-handle="1"
+                  onDblClick={(e) => {
+                    e.stopPropagation();
+                    handleToggleCollapseCard(card);
+                  }}
+                >
                   <div class="canvas-card-head-left">
                     {orderNum != null && <span class="canvas-order-badge mono">#{orderNum}</span>}
                     {kindBadge && <span class={`canvas-kind-tag ${kindBadge.cls}`}>{kindBadge.text}</span>}
@@ -2263,10 +2614,38 @@ export function CanvasView({
                   <div class="canvas-card-head-actions">
                     {isReverted && <span class="pill pill-failed xs">{t("Reverted")}</span>}
                     {isCovered && !isReverted && <span class="pill xs">{t("Compacted")}</span>}
+                    <button
+                      type="button"
+                      class="btn-icon btn-xs hover-reveal"
+                      title={isCollapsed ? t("Expand card") : t("Collapse card")}
+                      aria-label={isCollapsed ? t("Expand card") : t("Collapse card")}
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleToggleCollapseCard(card);
+                      }}
+                    >
+                      <Icon n={isCollapsed ? "chevronDown" : "chevron"} s={12} />
+                    </button>
+                    {isOrphan && (
+                      <button
+                        type="button"
+                        class="btn-icon btn-xs hover-reveal"
+                        title={t("Delete turn")}
+                        aria-label={t("Delete turn")}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleDeleteOrphanCard(card);
+                        }}
+                      >
+                        <Icon n="trash" s={12} />
+                      </button>
+                    )}
                   </div>
                 </div>
 
-                {!isLod && (
+                {!isLod && !isCollapsed && (
                   <>
                     <div
                       class="canvas-card-body is-clickable"
@@ -2383,6 +2762,39 @@ export function CanvasView({
                   setSelectedCardId(d.id);
                   setCtxMenu(null);
                   startCardDrag(e, d.id, "draft", { x: d.x, y: d.y });
+                }}
+                onContextMenu={(e) => {
+                  if (shouldAllowNativeContextMenu(e)) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setSelectedCardId(d.id);
+                  setCtxMenu({
+                    x: e.clientX,
+                    y: e.clientY,
+                    ariaLabel: d.title || t("Ask AI"),
+                    items: [
+                      {
+                        key: "run",
+                        label: t("Send now"),
+                        icon: "play",
+                        shortcut: "⌘↵",
+                        disabled: runningThis || !d.text.trim(),
+                        onSelect: () => void handleRunDraftTurn(d.id),
+                      },
+                      { type: "separator", key: "sep-del" },
+                      {
+                        key: "remove",
+                        label: t("Remove draft"),
+                        icon: "trash",
+                        shortcut: "⌫",
+                        danger: true,
+                        onSelect: () => {
+                          setSelectedCardId(null);
+                          setDrafts((prev) => prev.filter((x) => x.id !== d.id));
+                        },
+                      },
+                    ],
+                  });
                 }}
               >
                 <span class={`canvas-port canvas-port-in ${dropCls === "is-drop-valid" ? "is-hot" : ""}`} aria-hidden="true" />
@@ -2781,201 +3193,8 @@ export function CanvasView({
         )}
       </div>
 
-      {/* Right-Click Context Menu */}
-      {ctxMenu && (
-        <div
-          class="canvas-ctx-menu"
-          role="menu"
-          style={`left:${ctxMenu.clientX}px;top:${ctxMenu.clientY}px;`}
-          onContextMenu={(e) => e.preventDefault()}
-        >
-          {ctxMenu.node ? (
-            <>
-              {ctxMenu.node.kind === "artifact" && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  class="canvas-ctx-item"
-                  onClick={() => {
-                    const id = ctxMenu.node!.id;
-                    setCtxMenu(null);
-                    setWorkbenchNodeId(id);
-                  }}
-                >
-                  <Icon n="expand" s={14} />
-                  <span>{t("Open Workbench")}</span>
-                </button>
-              )}
-              {ctxMenu.node.kind === "artifact" && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  class="canvas-ctx-item"
-                  onClick={() => {
-                    const nd = ctxMenu.node!;
-                    setCtxMenu(null);
-                    void handleForkArtifactNode(nd);
-                  }}
-                >
-                  <Icon n="gitBranch" s={14} />
-                  <span>{t("Duplicate")}</span>
-                </button>
-              )}
-              <button
-                type="button"
-                role="menuitem"
-                class="canvas-ctx-item"
-                onClick={() => {
-                  const nd = ctxMenu.node!;
-                  setCtxMenu(null);
-                  if (nd.kind === "artifact") setWorkbenchNodeId(nd.id);
-                  else setCommentsNode(nd);
-                }}
-              >
-                <Icon n="message" s={14} />
-                <span>{t("Comments")}</span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                class="canvas-ctx-item"
-                onClick={() => {
-                  const nd = ctxMenu.node!;
-                  setCtxMenu(null);
-                  handleAskAiFromNode(nd);
-                }}
-              >
-                <Icon n="spark" s={14} />
-                <span>{t("Ask AI with this")}</span>
-              </button>
-              <div class="canvas-ctx-sep" />
-              <button
-                type="button"
-                role="menuitem"
-                class="canvas-ctx-item is-danger"
-                onClick={() => {
-                  const nd = ctxMenu.node!;
-                  setCtxMenu(null);
-                  setSelectedCardId(null);
-                  void handleDeleteLiveNode(nd);
-                }}
-              >
-                <Icon n="trash" s={14} />
-                <span>{t("Delete")}</span>
-                <span class="canvas-ctx-kbd">⌫</span>
-              </button>
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                role="menuitem"
-                class="canvas-ctx-item"
-                onClick={() => {
-                  const { worldX, worldY } = ctxMenu;
-                  setCtxMenu(null);
-                  void createLiveNodeAt("note", { x: worldX - 150, y: worldY - 70 });
-                }}
-              >
-                <Icon n="fileText" s={14} />
-                <span>{t("New Note")}</span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                class="canvas-ctx-item"
-                onClick={() => {
-                  const { worldX, worldY } = ctxMenu;
-                  setCtxMenu(null);
-                  setPendingArtifactDrop({ x: worldX - 200, y: worldY - 120 });
-                }}
-              >
-                <Icon n="spark" s={14} />
-                <span>{t("New Artifact")}</span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                class="canvas-ctx-item"
-                onClick={() => {
-                  const { worldX, worldY } = ctxMenu;
-                  setCtxMenu(null);
-                  void createLiveNodeAt("table", { x: worldX - 180, y: worldY - 90 });
-                }}
-              >
-                <Icon n="table" s={14} />
-                <span>{t("New Table")}</span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                class="canvas-ctx-item"
-                onClick={() => {
-                  const { worldX, worldY } = ctxMenu;
-                  setCtxMenu(null);
-                  void createLiveNodeAt("attachment", { x: worldX - 140, y: worldY - 80 });
-                }}
-              >
-                <Icon n="paperclip" s={14} />
-                <span>{t("Add File")}</span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                class="canvas-ctx-item"
-                onClick={() => {
-                  const { worldX, worldY } = ctxMenu;
-                  setCtxMenu(null);
-                  const id = spawnDraftTurn([], [], { x: worldX - 160, y: worldY - 80 });
-                  setSelectedCardId(id);
-                }}
-              >
-                <Icon n="chat" s={14} />
-                <span>{t("Ask AI")}</span>
-              </button>
-              <div class="canvas-ctx-sep" />
-              <button
-                type="button"
-                role="menuitem"
-                class="canvas-ctx-item"
-                onClick={() => {
-                  setCtxMenu(null);
-                  fitView();
-                }}
-              >
-                <Icon n="fit" s={14} />
-                <span>{t("Fit")}</span>
-                <span class="canvas-ctx-kbd">F</span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                class="canvas-ctx-item"
-                onClick={() => {
-                  setCtxMenu(null);
-                  void handleAutoLayout();
-                }}
-              >
-                <Icon n="layout" s={14} />
-                <span>{t("Layout")}</span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                class="canvas-ctx-item"
-                onClick={() => {
-                  setCtxMenu(null);
-                  setCam((c) => ({ ...c, scale: 1 }));
-                }}
-              >
-                <Icon n="refresh" s={14} />
-                <span>{t("Reset zoom (100%)")}</span>
-                <span class="canvas-ctx-kbd">0</span>
-              </button>
-            </>
-          )}
-        </div>
-      )}
+      {/* Unified Top-Layer Right-Click Context Menu */}
+      <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
 
       {/* Drag Ghost for Creation Dock */}
       {paletteDrag && paletteDrag.moved && (
