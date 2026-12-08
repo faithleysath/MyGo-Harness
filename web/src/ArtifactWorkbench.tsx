@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { apiFetch, errorMessage, formatAbsTime, makeIdempotencyKey } from "./api.ts";
 import { ArtifactPreview } from "./ArtifactPreview.tsx";
 import { useI18n } from "./i18n.ts";
+import type { Locale } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
 import type {
   ArtifactSnapshotDetailResp,
@@ -33,21 +34,22 @@ export interface ArtifactWorkbenchProps {
 }
 
 type ViewMode = "preview" | "split" | "code";
+type ViewportPreset = "desktop" | "tablet" | "mobile";
 
-function formatAnchorLabel(anchor: NodeCommentAnchor | undefined): string {
-  if (!anchor || typeof anchor !== "object") return "General";
-  if (typeof anchor.slide === "number") return `Slide ${anchor.slide}`;
-  if (typeof anchor.line === "number") return `Section #${anchor.line}`;
-  if (anchor.selector) {
-    return anchor.quote
-      ? `${anchor.selector} · "${anchor.quote.slice(0, 32)}${anchor.quote.length > 32 ? "…" : ""}"`
-      : anchor.selector;
+function formatAnchorLabel(anchor: NodeCommentAnchor | undefined, locale: Locale): string {
+  const zh = locale === "zh";
+  if (!anchor || typeof anchor !== "object") return zh ? "全局批注" : "General";
+  if (typeof anchor.slide === "number") return zh ? `第 ${anchor.slide} 页` : `Slide ${anchor.slide}`;
+  if (typeof anchor.line === "number") return zh ? `段落 ${anchor.line}` : `Section ${anchor.line}`;
+  if (anchor.quote) {
+    const q = anchor.quote.slice(0, 36);
+    return `"${q}${anchor.quote.length > 36 ? "…" : ""}"`;
   }
-  if (anchor.quote) return `"${anchor.quote.slice(0, 42)}${anchor.quote.length > 42 ? "…" : ""}"`;
+  if (anchor.selector) return anchor.selector;
   if (typeof anchor.xPct === "number" && typeof anchor.yPct === "number") {
-    return `Pin (${Math.round(anchor.xPct)}%, ${Math.round(anchor.yPct)}%)`;
+    return zh ? "选中区域" : "Pinned spot";
   }
-  return "General";
+  return zh ? "全局批注" : "General";
 }
 
 export function ArtifactWorkbench({
@@ -65,7 +67,7 @@ export function ArtifactWorkbench({
   onToast,
   onClose,
 }: ArtifactWorkbenchProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const ime = useImeGuard();
 
   const [detail, setDetail] = useState<CanvasNodeDetailResp | null>(null);
@@ -77,6 +79,7 @@ export function ArtifactWorkbench({
   const [savingCode, setSavingCode] = useState(false);
 
   const [viewMode, setViewMode] = useState<ViewMode>("preview");
+  const [viewport, setViewport] = useState<ViewportPreset>("desktop");
   const [pinMode, setPinMode] = useState(false);
   const [commentsOpen, setCommentsOpen] = useState(true);
   const [commentTab, setCommentTab] = useState<"open" | "resolved">("open");
@@ -414,7 +417,7 @@ export function ArtifactWorkbench({
         `Please address the ${cmts.length} open anchored comment(s) on Artifact "${targetNode.title}" (${targetNode.id}, VFS dir: ${vfsDir}):`
       );
       cmts.forEach((c, i) => {
-        lines.push(`${i + 1}. [${formatAnchorLabel(c.anchor)}] (comment_id=${c.id}): ${c.body}`);
+        lines.push(`${i + 1}. [${formatAnchorLabel(c.anchor, "en")}] (comment_id=${c.id}): ${c.body}`);
       });
       lines.push(
         `\nUpdate the files under ${vfsDir} via vfs.write, create a new version snapshot via nodes.snapshot("${targetNode.id}", "<short label>"), and resolve each addressed comment with a concise reply via nodes.resolveComment(commentId, reply).`
@@ -507,6 +510,15 @@ export function ArtifactWorkbench({
 
   const isViewingHistory = selectedSnapId !== "live" && snapDetail !== null;
   const previewFiles = isViewingHistory ? snapDetail.contents : filesMap;
+  const artifactTypeLabel =
+    artifactType === "slides"
+      ? t("Slides")
+      : artifactType === "markdown"
+        ? t("Doc")
+        : artifactType === "svg"
+          ? t("SVG")
+          : t("Web");
+  const showViewportToggle = viewMode !== "code" && artifactType === "html";
 
   return (
     <ModalDialog
@@ -518,7 +530,7 @@ export function ArtifactWorkbench({
       {/* Top Studio Toolbar */}
       <div class="wb-head">
         <div class="wb-head-left">
-          <span class="canvas-kind-tag tag-artifact">{artifactType.toUpperCase()}</span>
+          <span class="canvas-kind-tag tag-artifact">{artifactTypeLabel}</span>
           <input
             type="text"
             class="wb-title-input"
@@ -530,7 +542,6 @@ export function ArtifactWorkbench({
               if (e.key === "Enter" && !ime.isImeEnter(e)) e.currentTarget.blur();
             }}
           />
-          {node && <span class="pill xs mono">rev {node.rev}</span>}
         </div>
 
         <div class="wb-head-center">
@@ -560,6 +571,37 @@ export function ArtifactWorkbench({
               <span>{t("Code")}</span>
             </button>
           </div>
+          {showViewportToggle && (
+            <div class="wb-seg" role="group" aria-label={t("Desktop")}>
+              <button
+                type="button"
+                class={`wb-seg-btn ${viewport === "desktop" ? "active" : ""}`}
+                title={t("Desktop")}
+                aria-label={t("Desktop")}
+                onClick={() => setViewport("desktop")}
+              >
+                <Icon n="monitor" s={13} />
+              </button>
+              <button
+                type="button"
+                class={`wb-seg-btn ${viewport === "tablet" ? "active" : ""}`}
+                title={t("Tablet")}
+                aria-label={t("Tablet")}
+                onClick={() => setViewport("tablet")}
+              >
+                <Icon n="tablet" s={13} />
+              </button>
+              <button
+                type="button"
+                class={`wb-seg-btn ${viewport === "mobile" ? "active" : ""}`}
+                title={t("Mobile")}
+                aria-label={t("Mobile")}
+                onClick={() => setViewport("mobile")}
+              >
+                <Icon n="smartphone" s={13} />
+              </button>
+            </div>
+          )}
         </div>
 
         <div class="wb-head-right">
@@ -572,21 +614,25 @@ export function ArtifactWorkbench({
               aria-label={t("Version history")}
               onChange={(e) => setSelectedSnapId(e.currentTarget.value)}
             >
-              <option value="live">{t("Live")} ({snapshots.length} {t("versions")})</option>
+              <option value="live">
+                {snapshots.length > 0 ? `${t("Live")} (${snapshots.length})` : t("Live")}
+              </option>
               {snapshots.map((s) => (
                 <option key={s.id} value={s.id}>
-                  v{s.version} · {s.label || formatAbsTime(s.created_at)}
+                  v{s.version} — {s.label || formatAbsTime(s.created_at)}
                 </option>
               ))}
             </select>
+            <span class="tb-sep-v" aria-hidden="true" />
             <button
               type="button"
               class="btn-ghost btn-xs"
+              style="border:none"
               disabled={snapshotting || isViewingHistory}
               title={t("Save immutable version snapshot")}
               onClick={() => void handleCreateSnapshot()}
             >
-              + v{snapshots.length + 1}
+              {t("Save snapshot")}
             </button>
           </div>
 
@@ -618,10 +664,11 @@ export function ArtifactWorkbench({
           <button
             type="button"
             class={`btn-ghost btn-xs ${commentsOpen ? "is-active-btn" : ""}`}
+            aria-label={t("Comments")}
             onClick={() => setCommentsOpen((v) => !v)}
           >
             <Icon n="message" s={13} />
-            <span>{openComments.length}</span>
+            <span class="mono">{openComments.length}</span>
           </button>
 
           <button type="button" class="btn-icon btn-xs" aria-label={t("Close")} onClick={onClose}>
@@ -669,28 +716,32 @@ export function ArtifactWorkbench({
               {loading || snapLoading ? (
                 <div class="art-preview-empty muted small">{t("Loading…")}</div>
               ) : (
-                <ArtifactPreview
-                  vfsDir={vfsDir}
-                  artifactType={artifactType}
-                  entryFile={entryFile}
-                  revKey={`${node?.rev ?? 0}:${selectedSnapId}`}
-                  filesMap={previewFiles}
-                  pinMode={pinMode && !isViewingHistory}
-                  comments={comments}
-                  activeCommentId={activeCommentId}
-                  theme={theme}
-                  onPickAnchor={(anchor) => {
-                    setPendingAnchor(anchor);
-                    setCommentsOpen(true);
-                    setCommentTab("open");
-                    requestAnimationFrame(() => commentInputRef.current?.focus());
-                  }}
-                  onClickPin={(cid) => {
-                    setActiveCommentId(cid);
-                    setCommentsOpen(true);
-                    setCommentTab("open");
-                  }}
-                />
+                <div class={`wb-preview-viewport-wrap ${showViewportToggle && viewport !== "desktop" ? "is-framed" : ""}`}>
+                  <div class={`wb-preview-frame ${showViewportToggle ? `vp-${viewport}` : "vp-desktop"}`}>
+                    <ArtifactPreview
+                      vfsDir={vfsDir}
+                      artifactType={artifactType}
+                      entryFile={entryFile}
+                      revKey={`${node?.rev ?? 0}:${selectedSnapId}`}
+                      filesMap={previewFiles}
+                      pinMode={pinMode && !isViewingHistory}
+                      comments={comments}
+                      activeCommentId={activeCommentId}
+                      theme={theme}
+                      onPickAnchor={(anchor) => {
+                        setPendingAnchor(anchor);
+                        setCommentsOpen(true);
+                        setCommentTab("open");
+                        requestAnimationFrame(() => commentInputRef.current?.focus());
+                      }}
+                      onClickPin={(cid) => {
+                        setActiveCommentId(cid);
+                        setCommentsOpen(true);
+                        setCommentTab("open");
+                      }}
+                    />
+                  </div>
+                </div>
               )}
             </div>
           )}
@@ -787,9 +838,9 @@ export function ArtifactWorkbench({
                 }}
                 onKeyDown={handleCodeKeyDown}
               />
-              <div class="wb-code-foot mono xs muted">
-                <span>{vfsDir}/{activeFile}</span>
-                <span>{isCodeDirty ? t("Unsaved changes (preview updates live)") : t("Synced to SQLite VFS")}</span>
+              <div class="wb-code-foot xs muted">
+                <span class="mono">{activeFile}</span>
+                <span>{isCodeDirty ? t("Unsaved") : t("Saved")}</span>
               </div>
             </div>
           )}
@@ -832,9 +883,9 @@ export function ArtifactWorkbench({
             {pendingAnchor !== null && (
               <div class="wb-comment-composer">
                 <div class="row" style="justify-content:space-between;gap:6px">
-                  <span class="wb-anchor-pill mono xs truncate" title={formatAnchorLabel(pendingAnchor)}>
+                  <span class="wb-anchor-pill xs truncate" title={formatAnchorLabel(pendingAnchor, locale)}>
                     <Icon n="pin" s={11} />
-                    <span class="truncate">{formatAnchorLabel(pendingAnchor)}</span>
+                    <span class="truncate">{formatAnchorLabel(pendingAnchor, locale)}</span>
                   </span>
                   <button
                     type="button"
@@ -888,6 +939,7 @@ export function ArtifactWorkbench({
               ) : (
                 shownComments.map((c, idx) => {
                   const isAct = c.id === activeCommentId;
+                  const anchorLbl = formatAnchorLabel(c.anchor, locale);
                   return (
                     <div
                       key={c.id}
@@ -897,15 +949,16 @@ export function ArtifactWorkbench({
                       <div class="wb-comment-top">
                         <div class="row gap-1 truncate" style="min-width:0">
                           {c.status === "open" && <span class="wb-pin-num">{idx + 1}</span>}
-                          <span class="wb-anchor-pill mono xs truncate" title={formatAnchorLabel(c.anchor)}>
-                            {formatAnchorLabel(c.anchor)}
+                          <span class="wb-anchor-pill xs truncate" title={anchorLbl}>
+                            {anchorLbl}
                           </span>
                         </div>
-                        <div class="row gap-1" style="flex-shrink:0">
+                        <div class="wb-comment-actions">
                           <button
                             type="button"
-                            class="btn-ghost btn-xs"
+                            class="btn-icon btn-xs"
                             title={c.status === "open" ? t("Resolve") : t("Reopen")}
+                            aria-label={c.status === "open" ? t("Resolve") : t("Reopen")}
                             onClick={(e) => {
                               e.stopPropagation();
                               void handleToggleCommentStatus(c);
@@ -917,6 +970,7 @@ export function ArtifactWorkbench({
                             type="button"
                             class="btn-icon btn-xs"
                             title={t("Delete")}
+                            aria-label={t("Delete")}
                             onClick={(e) => {
                               e.stopPropagation();
                               void handleDeleteComment(c.id);
@@ -929,14 +983,13 @@ export function ArtifactWorkbench({
                       <p class="wb-comment-body">{c.body}</p>
                       {c.reply && (
                         <div class="wb-comment-reply">
-                          <span class="xs" style="font-weight:600;color:var(--accent)">Agent:</span>{" "}
+                          <span class="xs" style="font-weight:600;color:var(--accent)">{t("AI")}:</span>{" "}
                           <span>{c.reply}</span>
                         </div>
                       )}
                       <div class="wb-comment-meta xs muted">
-                        <span>{c.author === "agent" ? "Agent" : t("You")}</span>
-                        <span>·</span>
-                        <span>{formatAbsTime(c.created_at)}</span>
+                        <span>{c.author === "agent" ? t("AI") : t("You")}</span>
+                        <span class="mono">{formatAbsTime(c.created_at)}</span>
                       </div>
                     </div>
                   );
@@ -994,7 +1047,7 @@ export function ArtifactWorkbench({
               ) : (
                 <div class="wb-zero-ai-hint">
                   <span class="xs muted">{t("No AI model configured — you can edit, annotate, version & fork locally.")}</span>
-                  <button type="button" class="btn-ghost btn-xs" onClick={onOpenModels}>
+                  <button type="button" class="btn-primary btn-xs" onClick={onOpenModels}>
                     <Icon n="sliders" s={12} />
                     <span>{t("Add AI Model")}</span>
                   </button>

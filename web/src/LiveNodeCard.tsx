@@ -1,4 +1,4 @@
-import type { TargetedKeyboardEvent } from "preact";
+import type { TargetedDragEvent, TargetedKeyboardEvent } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { acquireMediaUrl, apiFetch, errorMessage, formatBytesCompact } from "./api.ts";
 import { ArtifactPreview } from "./ArtifactPreview.tsx";
@@ -18,13 +18,17 @@ export interface LiveNodeCardProps {
   activeBranchId: string | null;
   theme: "light" | "dark";
   isLod: boolean;
+  isSelected: boolean;
   isDragging: boolean;
   isFlashing: boolean;
   dropCls: string;
   onMeasure: (el: HTMLDivElement | null) => void;
+  onSelect: () => void;
+  onContextMenu: (e: MouseEvent) => void;
   onStartDrag: (e: PointerEvent) => void;
   onStartResize: (e: PointerEvent) => void;
   onStartWire: (e: PointerEvent) => void;
+  onAskAi: (node: CanvasNodeView) => void;
   onOpenWorkbench: (nodeId: string) => void;
   onOpenComments: (node: CanvasNodeView) => void;
   onForkArtifact: (node: CanvasNodeView) => void;
@@ -55,6 +59,7 @@ function AttachmentMediaBody({
   const { t } = useI18n();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
   const [mediaUrl, setMediaUrl] = useState<string | null>(null);
 
   const attId = typeof node.data?.attachment_id === "string" ? node.data.attachment_id : "";
@@ -103,10 +108,11 @@ function AttachmentMediaBody({
       const res = await fetch("/attachments", { method: "POST", headers, body: fd });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const uploaded = (await res.json()) as { id: string; mime_type?: string; byte_len?: number };
+      const isDefaultTitle = !node.title || node.title === "Attachment" || node.title === "文件" || node.title === "附件";
       await apiFetch(`/canvas/nodes/${encodeURIComponent(node.id)}`, {
         method: "PATCH",
         body: {
-          title: node.title === "Attachment" || !node.title ? file.name : node.title,
+          title: isDefaultTitle ? file.name : node.title,
           data: {
             attachment_id: uploaded.id,
             filename: file.name,
@@ -124,8 +130,29 @@ function AttachmentMediaBody({
     }
   };
 
+  const onDragOver = (e: TargetedDragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setDragOver(true);
+  };
+
+  const onDragLeave = (e: TargetedDragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDragOver(false);
+  };
+
+  const onDrop = (e: TargetedDragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDragOver(false);
+    const f = e.dataTransfer?.files?.[0];
+    if (f) void handleFile(f);
+  };
+
   return (
-    <div class="live-att-body">
+    <div class="live-att-body" onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
       <input
         ref={fileInputRef}
         type="file"
@@ -142,12 +169,12 @@ function AttachmentMediaBody({
             <img src={mediaUrl} alt={filename || node.title} class="live-att-img" />
           ) : (
             <div class="live-att-file-card">
-              <Icon n="paperclip" s={20} />
+              <Icon n="paperclip" s={18} />
               <div class="truncate" style="min-width:0;flex:1">
-                <div class="small truncate" style="font-weight:600">{filename || attId}</div>
-                <div class="xs muted mono">
-                  {mime || "file"}
-                  {sizeBytes != null ? ` · ${formatBytesCompact(sizeBytes)}` : ""}
+                <div class="small truncate" style="font-weight:600">{filename || node.title}</div>
+                <div class="meta-inline xs muted mono">
+                  {mime && <span>{mime}</span>}
+                  {sizeBytes != null && <span>{formatBytesCompact(sizeBytes)}</span>}
                 </div>
               </div>
             </div>
@@ -167,7 +194,7 @@ function AttachmentMediaBody({
       ) : (
         <button
           type="button"
-          class="live-att-dropzone"
+          class={`live-att-dropzone ${dragOver ? "is-dragover" : ""}`}
           disabled={uploading}
           onClick={(e) => {
             e.stopPropagation();
@@ -190,13 +217,17 @@ export function LiveNodeCard({
   activeBranchId,
   theme,
   isLod,
+  isSelected,
   isDragging,
   isFlashing,
   dropCls,
   onMeasure,
+  onSelect,
+  onContextMenu,
   onStartDrag,
   onStartResize,
   onStartWire,
+  onAskAi,
   onOpenWorkbench,
   onOpenComments,
   onForkArtifact,
@@ -218,7 +249,8 @@ export function LiveNodeCard({
   const [savingNote, setSavingNote] = useState(false);
 
   // Table inline editing
-  const rawCols = Array.isArray(node.data?.columns) ? (node.data.columns as string[]) : ["Column 1", "Column 2"];
+  const defaultCols = locale === "zh" ? ["列 1", "列 2"] : ["Column 1", "Column 2"];
+  const rawCols = Array.isArray(node.data?.columns) ? (node.data.columns as string[]) : defaultCols;
   const rawRows = Array.isArray(node.data?.rows) ? (node.data.rows as string[][]) : [["", ""]];
   const [tableCols, setTableCols] = useState<string[]>(rawCols);
   const [tableRows, setTableRows] = useState<string[][]>(rawRows);
@@ -239,7 +271,7 @@ export function LiveNodeCard({
 
   useEffect(() => {
     if (!tableDirty && node.kind === "table") {
-      setTableCols(Array.isArray(node.data?.columns) ? (node.data.columns as string[]) : ["Column 1", "Column 2"]);
+      setTableCols(Array.isArray(node.data?.columns) ? (node.data.columns as string[]) : defaultCols);
       setTableRows(Array.isArray(node.data?.rows) ? (node.data.rows as string[][]) : [["", ""]]);
     }
   }, [node.rev, node.data, node.kind, tableDirty]);
@@ -307,12 +339,6 @@ export function LiveNodeCard({
   };
 
   const isPlugin = node.kind.startsWith("ext:");
-  const accentColor = descriptor?.color || (
-    node.kind === "note" ? "#3b82f6" :
-    node.kind === "artifact" ? "#8b5cf6" :
-    node.kind === "table" ? "#0ea5e9" :
-    node.kind === "attachment" ? "#10b981" : "#f59e0b"
-  );
   const kindLabel =
     descriptor?.label ||
     (node.kind === "note"
@@ -332,23 +358,120 @@ export function LiveNodeCard({
   const entryFile =
     (typeof node.data?.entry === "string" && node.data.entry) || "index.html";
 
+  const artifactTypeLabel =
+    artifactType === "slides"
+      ? t("Slides")
+      : artifactType === "markdown"
+        ? t("Doc")
+        : artifactType === "svg"
+          ? t("SVG")
+          : t("Web");
+
   return (
     <div
       ref={onMeasure}
       data-card-id={node.id}
       data-live-node="1"
-      class={`canvas-card live-node-card live-kind-${node.kind.replace(/[^a-z0-9_-]/gi, "-")} ${isDragging ? "is-dragging" : ""} ${dropCls} ${isLod ? "is-lod" : ""} ${isFlashing ? "is-flash" : ""}`}
-      style={`width:${size.w}px;${node.kind === "artifact" || isPlugin ? `height:${size.h}px;` : `min-height:${Math.min(size.h, 160)}px;`}transform:translate3d(${pos.x}px,${pos.y}px,0);--live-accent:${accentColor};`}
-      onPointerDown={onStartDrag}
+      class={`canvas-card live-node-card live-kind-${node.kind.replace(/[^a-z0-9_-]/gi, "-")} ${isSelected ? "is-selected" : ""} ${isDragging ? "is-dragging" : ""} ${dropCls} ${isLod ? "is-lod" : ""} ${isFlashing ? "is-flash" : ""}`}
+      style={`width:${size.w}px;${node.kind === "artifact" || isPlugin ? `height:${size.h}px;` : `min-height:${Math.min(size.h, 144)}px;`}transform:translate3d(${pos.x}px,${pos.y}px,0);`}
+      onPointerDown={(e) => {
+        onSelect();
+        onStartDrag(e);
+      }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onSelect();
+        onContextMenu(e);
+      }}
     >
+      {/* Floating Selection Quick Action Bar (Figma / Affine style) */}
+      {isSelected && !isDragging && !isLod && (
+        <div
+          class="canvas-sel-bar"
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {node.kind === "note" && (
+            <button
+              type="button"
+              class="canvas-sel-btn is-primary"
+              onClick={() => setEditingNote((v) => !v)}
+            >
+              <Icon n="pencil" s={12} />
+              <span>{t("Edit")}</span>
+            </button>
+          )}
+          {node.kind === "artifact" && (
+            <>
+              <button
+                type="button"
+                class="canvas-sel-btn is-primary"
+                onClick={() => onOpenWorkbench(node.id)}
+              >
+                <Icon n="expand" s={12} />
+                <span>{t("Open Workbench")}</span>
+              </button>
+              <button
+                type="button"
+                class="canvas-sel-btn"
+                onClick={() => onForkArtifact(node)}
+              >
+                <Icon n="gitBranch" s={12} />
+                <span>{t("Duplicate")}</span>
+              </button>
+            </>
+          )}
+          {isPlugin && (
+            <button
+              type="button"
+              class="canvas-sel-btn"
+              disabled={refreshingPlugin}
+              onClick={() => void handleRefreshPlugin()}
+            >
+              <Icon n="refresh" s={12} cls={refreshingPlugin ? "spin" : ""} />
+              <span>{t("Refresh")}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            class="canvas-sel-btn"
+            onClick={() => {
+              if (node.kind === "artifact") onOpenWorkbench(node.id);
+              else onOpenComments(node);
+            }}
+          >
+            <Icon n="message" s={12} />
+            <span>{t("Comments")}</span>
+          </button>
+          <button
+            type="button"
+            class="canvas-sel-btn"
+            onClick={() => onAskAi(node)}
+          >
+            <Icon n="spark" s={12} />
+            <span>{t("Ask AI with this")}</span>
+          </button>
+          <span class="canvas-sel-sep" aria-hidden="true" />
+          <button
+            type="button"
+            class="canvas-sel-btn is-danger"
+            title={t("Delete node")}
+            aria-label={t("Delete node")}
+            onClick={() => onDelete(node)}
+          >
+            <Icon n="trash" s={12} />
+          </button>
+        </div>
+      )}
+
       <span class={`canvas-port canvas-port-in ${dropCls === "is-drop-valid" ? "is-hot" : ""}`} aria-hidden="true" />
 
-      {/* Header */}
+      {/* Clean Minimal Header */}
       <div class="canvas-card-head live-node-head" data-drag-handle="1">
         <div class="canvas-card-head-left">
-          <span class="live-kind-pill" style={`--pill-color:${accentColor}`}>
-            <Icon n={kindIconName(node.kind, descriptor?.icon)} s={11} />
-            <span>{node.kind === "artifact" ? artifactType.toUpperCase() : kindLabel}</span>
+          <span class="live-kind-icon" aria-hidden="true">
+            <Icon n={kindIconName(node.kind, descriptor?.icon)} s={13} />
           </span>
           {editingTitle ? (
             <input
@@ -381,14 +504,18 @@ export function LiveNodeCard({
           )}
         </div>
         <div class="canvas-card-head-actions">
+          {node.kind === "artifact" && (
+            <span class="live-kind-badge">{artifactTypeLabel}</span>
+          )}
           {node.kind === "artifact" && node.snapshot_count > 0 && (
             <span class="pill xs mono">v{node.snapshot_count}</span>
           )}
           {isPlugin && (
             <button
               type="button"
-              class="btn-icon btn-xs"
+              class="btn-icon btn-xs hover-reveal"
               title={t("Refresh live data")}
+              aria-label={t("Refresh live data")}
               disabled={refreshingPlugin}
               onClick={(e) => {
                 e.stopPropagation();
@@ -400,8 +527,9 @@ export function LiveNodeCard({
           )}
           <button
             type="button"
-            class={`btn-icon btn-xs live-cmt-btn ${node.open_comment_count > 0 ? "has-comments" : ""}`}
+            class={`btn-icon btn-xs live-cmt-btn ${node.open_comment_count > 0 ? "has-comments" : "hover-reveal"}`}
             title={t("Comments")}
+            aria-label={t("Comments")}
             onClick={(e) => {
               e.stopPropagation();
               if (node.kind === "artifact") onOpenWorkbench(node.id);
@@ -413,7 +541,7 @@ export function LiveNodeCard({
           </button>
           <button
             type="button"
-            class="btn-icon btn-xs"
+            class="btn-icon btn-xs hover-reveal"
             title={t("Delete node")}
             aria-label={t("Delete node")}
             onClick={(e) => {
@@ -435,7 +563,7 @@ export function LiveNodeCard({
                 <>
                   <textarea
                     class="canvas-inline-textarea live-note-ta"
-                    rows={6}
+                    rows={5}
                     autoFocus
                     placeholder={t("Write Markdown note… (⌘Enter to save)")}
                     value={noteDraft}
@@ -457,7 +585,8 @@ export function LiveNodeCard({
                     <button
                       type="button"
                       class="btn-ghost btn-xs"
-                      onClick={() => {
+                      onClick={(e) => {
+                        e.stopPropagation();
                         setEditingNote(false);
                         setNoteDraft(typeof node.data?.markdown === "string" ? node.data.markdown : "");
                       }}
@@ -468,7 +597,10 @@ export function LiveNodeCard({
                       type="button"
                       class="btn-primary btn-xs"
                       disabled={savingNote}
-                      onClick={() => void commitNote()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void commitNote();
+                      }}
                     >
                       {savingNote ? t("Saving…") : t("Save")}
                     </button>
@@ -485,7 +617,7 @@ export function LiveNodeCard({
                   {typeof node.data?.markdown === "string" && node.data.markdown.trim() ? (
                     <Markdown text={node.data.markdown} />
                   ) : (
-                    <span class="muted small">{t("Double-click to write Markdown…")}</span>
+                    <span class="live-note-placeholder">{t("Double-click to write Markdown…")}</span>
                   )}
                 </div>
               )}
@@ -508,6 +640,17 @@ export function LiveNodeCard({
                 compact
                 theme={theme}
               />
+              <button
+                type="button"
+                class="live-artifact-hover-cta"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenWorkbench(node.id);
+                }}
+              >
+                <Icon n="expand" s={12} />
+                <span>{t("Open Workbench")}</span>
+              </button>
             </div>
           )}
 
@@ -535,6 +678,7 @@ export function LiveNodeCard({
                           />
                         </th>
                       ))}
+                      {tableRows.length > 1 && <th class="live-table-del-head" />}
                     </tr>
                   </thead>
                   <tbody>
@@ -559,6 +703,22 @@ export function LiveNodeCard({
                             />
                           </td>
                         ))}
+                        {tableRows.length > 1 && (
+                          <td class="live-table-row-del">
+                            <button
+                              type="button"
+                              title={t("Delete row")}
+                              aria-label={t("Delete row")}
+                              onClick={() => {
+                                const nextRows = tableRows.filter((_, idx) => idx !== ri);
+                                setTableRows(nextRows);
+                                void saveTable(tableCols, nextRows);
+                              }}
+                            >
+                              <Icon n="x" s={11} />
+                            </button>
+                          </td>
+                        )}
                       </tr>
                     ))}
                   </tbody>
@@ -575,20 +735,23 @@ export function LiveNodeCard({
                       void saveTable(tableCols, nextRows);
                     }}
                   >
-                    + {t("Row")}
+                    <Icon n="plus" s={11} />
+                    <span>{t("Row")}</span>
                   </button>
                   <button
                     type="button"
                     class="btn-ghost btn-xs"
                     onClick={() => {
-                      const nextCols = [...tableCols, `Col ${tableCols.length + 1}`];
+                      const colPrefix = locale === "zh" ? "列" : "Col";
+                      const nextCols = [...tableCols, `${colPrefix} ${tableCols.length + 1}`];
                       const nextRows = tableRows.map((r) => [...r, ""]);
                       setTableCols(nextCols);
                       setTableRows(nextRows);
                       void saveTable(nextCols, nextRows);
                     }}
                   >
-                    + {t("Col")}
+                    <Icon n="plus" s={11} />
+                    <span>{t("Col")}</span>
                   </button>
                 </div>
                 {tableDirty && (
@@ -645,57 +808,6 @@ export function LiveNodeCard({
             </div>
           )}
 
-          {/* Footer */}
-          <div class="canvas-card-foot">
-            <div class="canvas-card-meta mono">
-              <span>rev {node.rev}</span>
-              {node.kind === "artifact" && node.open_comment_count > 0 && (
-                <span style="color:var(--accent)">💬 {node.open_comment_count}</span>
-              )}
-            </div>
-            <div class="canvas-card-btns">
-              {node.kind === "note" && !editingNote && (
-                <button
-                  type="button"
-                  class="btn-ghost btn-xs"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setEditingNote(true);
-                  }}
-                >
-                  {t("Edit")}
-                </button>
-              )}
-              {node.kind === "artifact" && (
-                <>
-                  <button
-                    type="button"
-                    class="btn-ghost btn-xs"
-                    title={t("Fork CoW A/B variant")}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onForkArtifact(node);
-                    }}
-                  >
-                    <Icon n="gitBranch" s={11} />
-                    <span>{t("Fork")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="btn-primary btn-xs"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onOpenWorkbench(node.id);
-                    }}
-                  >
-                    <Icon n="expand" s={11} />
-                    <span>{t("Workbench")}</span>
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
-
           {/* Bottom-right resize grip */}
           <div
             class="canvas-resize-handle"
@@ -706,11 +818,10 @@ export function LiveNodeCard({
             }}
           />
 
-          {/* Bottom + Port: drag wire to blank canvas -> Draft QA with this live node attached! */}
+          {/* Bottom + Port: drag wire to connect or ask AI */}
           <button
             type="button"
             class="canvas-port canvas-port-out live-port-out"
-            style={`--port-color:${accentColor}`}
             title={t("Drag to blank canvas to ask AI with this node, or wire to another node / QA draft")}
             aria-label={t("Connect from node")}
             onPointerDown={(e) => {

@@ -812,16 +812,16 @@ function AssistantMetaFooter({
             onClick={() => setOpen((v) => !v)}
           >
             <Icon n="database" s={12} />
-            <span class="mono">{formatTokens(callTokens)} tok</span>
+            <span class="mono">{formatTokens(callTokens)}</span>
             {call.ttft_ms != null && (
               <>
-                <span class="meta-dot" aria-hidden="true">·</span>
+                <span class="meta-div" aria-hidden="true" />
                 <span class="mono">{formatDuration(call.ttft_ms)}</span>
               </>
             )}
             {call.net_tps != null && call.net_tps > 0 && (
               <>
-                <span class="meta-dot" aria-hidden="true">·</span>
+                <span class="meta-div" aria-hidden="true" />
                 <span class="mono">{formatTps(call.net_tps)}</span>
               </>
             )}
@@ -1278,7 +1278,7 @@ export function Timeline({
                   <>
                     <span class="pill mono">{activeModel.model_key}</span>
                     {effortLabel && <span class="pill">{effortLabel}</span>}
-                    {runNodeName && <span class="pill">@{runNodeName}</span>}
+                    {multiNode && runNodeName && <span class="pill">@{runNodeName}</span>}
                   </>
                 ) : (
                   <>
@@ -1291,24 +1291,9 @@ export function Timeline({
                   </>
                 )}
               </div>
-              {activeModel && (
+              {activeModel?.context_window_tokens != null && (
                 <div class="empty-caps">
-                  {activeModel.context_window_tokens != null && (
-                    <span class="mono">{formatTokens(activeModel.context_window_tokens)} {t("ctx")}</span>
-                  )}
-                  {activeModel.context_window_tokens != null && activeModel.input_modalities.length > 0 && (
-                    <span class="meta-div" aria-hidden="true" />
-                  )}
-                  {activeModel.input_modalities.length > 0 && (
-                    <span>
-                      {t("Supports")}:{" "}
-                      {activeModel.input_modalities
-                        .map((m) =>
-                          m === "text" || m === "image" || m === "audio" || m === "video" ? t(m) : m
-                        )
-                        .join(" / ")}
-                    </span>
-                  )}
+                  <span class="mono">{formatTokens(activeModel.context_window_tokens)} {t("ctx")}</span>
                 </div>
               )}
             </div>

@@ -386,9 +386,10 @@ function ExtensionCodeEditor({
       <div class="ext-code-foot mono xs muted">
         <span>{activeFile}</span>
         {activeEntry?.kind === "text" && (
-          <span>
-            {lineCount} {t("lines")} · {formatByteLen(activeText)}
-          </span>
+          <>
+            <span>{lineCount} {t("lines")}</span>
+            <span>{formatByteLen(activeText)}</span>
+          </>
         )}
         <span style="margin-left:auto">⌘S {t("to save")}</span>
       </div>

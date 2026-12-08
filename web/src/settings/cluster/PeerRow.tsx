@@ -358,7 +358,7 @@ export function ClusterPeerRow({
                   <span>
                     {formatRelTimeLoc(peer.sync.last_sync_at, locale)}
                     {peer.sync.last_sync_duration_ms != null
-                      ? ` · ${formatDuration(peer.sync.last_sync_duration_ms)}`
+                      ? ` (${formatDuration(peer.sync.last_sync_duration_ms)})`
                       : ""}
                   </span>
                 </Kv>

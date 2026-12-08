@@ -26,6 +26,7 @@ export interface SidebarProps {
   branches: BranchInfo[];
   extMounts?: SidebarExtMount[];
   activeExtKey?: string | null;
+  activeTab?: string;
   activeId: string | null;
   open: boolean;
   collapsed: boolean;
@@ -39,6 +40,7 @@ export interface SidebarProps {
   themePref: ThemePref;
   searchInputRef: RefObject<HTMLInputElement | null>;
   onSelect: (id: string) => void;
+  onOpenCanvas?: () => void;
   onSelectExt?: (mount: SidebarExtMount) => void;
   onCreate: () => void;
   onDelete: (id: string) => void;
@@ -56,6 +58,7 @@ export function Sidebar({
   branches,
   extMounts,
   activeExtKey,
+  activeTab,
   activeId,
   open,
   collapsed,
@@ -69,6 +72,7 @@ export function Sidebar({
   themePref,
   searchInputRef,
   onSelect,
+  onOpenCanvas,
   onSelectExt,
   onCreate,
   onDelete,
@@ -233,7 +237,6 @@ export function Sidebar({
             <div class="brand">
               <BrandMark size={20} />
               <span class="brand-name">MyGo</span>
-              <span class="brand-tag">Harness</span>
             </div>
             <div class="row gap-1">
               <button
@@ -368,7 +371,7 @@ export function Sidebar({
                 <button
                   type="button"
                   class="new-session-btn"
-                  title={`${t("New Branch")} (Alt+N)`}
+                  title={`${t("New Chat")} (Alt+N)`}
                   onClick={() => {
                     onCreate();
                     onClose();
@@ -376,7 +379,7 @@ export function Sidebar({
                 >
                   <span class="row gap-1 truncate">
                     <Icon n="plus" s={14} />
-                    <span class="truncate">{t("New Branch")}</span>
+                    <span class="truncate">{t("New Chat")}</span>
                   </span>
                 </button>
               </div>
@@ -384,7 +387,7 @@ export function Sidebar({
                 <button
                   type="button"
                   class="side-search-trigger"
-                  title={`${t("Search branches & nodes…")} (⌘K)`}
+                  title={`${t("Search branches & nodes")} (⌘K)`}
                   onClick={() => {
                     onOpenGlobalSearch();
                     onClose();
@@ -392,7 +395,7 @@ export function Sidebar({
                 >
                   <span class="row gap-1 truncate">
                     <Icon n="search" s={13} />
-                    <span class="truncate">{t("Search branches & nodes…")}</span>
+                    <span class="truncate">{t("Search…")}</span>
                   </span>
                   <kbd class="kbd-hint">⌘K</kbd>
                 </button>
@@ -400,20 +403,53 @@ export function Sidebar({
             </div>
           </div>
 
+          <nav class="sidebar-nav" aria-label={t("Workspace")}>
+            {onOpenCanvas && (
+              <button
+                type="button"
+                class={`sidebar-nav-btn ${activeTab === "canvas" && !activeExtKey ? "active" : ""}`}
+                onClick={() => {
+                  onOpenCanvas();
+                  onClose();
+                }}
+              >
+                <span class="row gap-1 truncate">
+                  <Icon n="network" s={14} />
+                  <span class="truncate">{t("Canvas")}</span>
+                </span>
+              </button>
+            )}
+            {onOpenSkillsVfs && (
+              <button
+                type="button"
+                class="sidebar-nav-btn"
+                onClick={() => {
+                  onOpenSkillsVfs();
+                  onClose();
+                }}
+              >
+                <span class="row gap-1 truncate">
+                  <Icon n="bookOpen" s={14} />
+                  <span class="truncate">{t("Skills & Files")}</span>
+                </span>
+              </button>
+            )}
+          </nav>
+
           <div class="sessions-head">
             <span class="sessions-label">
-              {t("Branches")}
+              {t("Conversations")}
               {runningCount > 0 && (
                 <span class="pill pill-running xs" style="margin-left:6px">
                   {runningCount} {t("running")}
                 </span>
               )}
             </span>
-            {branches.length > 0 && (
+            {branches.length > 5 && (
               <button
                 type="button"
                 class={`btn-icon btn-xs ${searchOpen || query ? "active-icon" : ""}`}
-                title={`${t("Filter branches")} (⌘K)`}
+                title={t("Filter branches")}
                 aria-label={t("Filter branches")}
                 onClick={() => {
                   const next = !(searchOpen || Boolean(query));
@@ -481,10 +517,8 @@ export function Sidebar({
               const baseStatus = runnerName
                 ? `${statusText(b.status, locale)} @${runnerName}`
                 : statusText(b.status, locale);
-              const tip = b.last_error
-                ? `${baseStatus}: ${b.last_error}`
-                : `${baseStatus} (${b.id})`;
               const displayTitle = b.title || t("Untitled branch");
+              const tip = b.last_error ? `${baseStatus}: ${b.last_error}` : displayTitle;
 
               return (
                 <div key={b.id}>
@@ -590,50 +624,36 @@ export function Sidebar({
             </button>
           )}
 
-          <button
-            type="button"
-            class={`sidebar-health ${isReconnecting ? "is-warn" : ""}`}
-            title={t("Cluster & Sync")}
-            onClick={() => {
-              onOpenSettingsTab("cluster");
-              onClose();
-            }}
-          >
-            <span class="row gap-1 truncate" style="min-width:0;flex:1">
-              <span
-                class={`status-dot ${isReconnecting ? "dot-pausing" : "dot-online"}`}
-                aria-hidden="true"
-              />
-              <span class="truncate">
-                {isReconnecting
-                  ? t("Daemon reconnecting…")
-                  : clusterStatus?.self.name || "MyGo"}
+          {(isReconnecting || totalNodes > 1 || Boolean(PROXIED_NODE_ID)) && (
+            <button
+              type="button"
+              class={`sidebar-health ${isReconnecting ? "is-warn" : ""}`}
+              title={t("Cluster & Sync")}
+              onClick={() => {
+                onOpenSettingsTab("cluster");
+                onClose();
+              }}
+            >
+              <span class="row gap-1 truncate" style="min-width:0;flex:1">
+                <span
+                  class={`status-dot ${isReconnecting ? "dot-pausing" : "dot-online"}`}
+                  aria-hidden="true"
+                />
+                <span class="truncate">
+                  {isReconnecting
+                    ? t("Daemon reconnecting…")
+                    : clusterStatus?.self.name || "MyGo"}
+                </span>
               </span>
-            </span>
-            {!isReconnecting && clusterStatus && (
-              <span class="mono sidebar-health-meta truncate">
-                {totalNodes > 1
-                  ? `${onlineNodes}/${totalNodes} ${t("online")}`
-                  : t("Local node")}
-              </span>
-            )}
-          </button>
+              {!isReconnecting && clusterStatus && totalNodes > 1 && (
+                <span class="mono sidebar-health-meta truncate">
+                  {onlineNodes}/{totalNodes} {t("online")}
+                </span>
+              )}
+            </button>
+          )}
 
           <div class="sidebar-foot">
-            {onOpenSkillsVfs && (
-              <button
-                type="button"
-                class="foot-btn"
-                title={t("Global Skills & Distributed VFS")}
-                onClick={() => {
-                  onOpenSkillsVfs();
-                  onClose();
-                }}
-              >
-                <Icon n="bookOpen" s={14} />
-                <span class="truncate">{t("Skills")}</span>
-              </button>
-            )}
             <button
               type="button"
               class="foot-btn"

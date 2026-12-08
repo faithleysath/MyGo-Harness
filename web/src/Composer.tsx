@@ -378,7 +378,7 @@ export function Composer({
                             ]
                               .filter(Boolean)
                               .join(" ") || "0 host calls"}
-                            {task.host_calls.io_bytes > 0 ? ` · ${formatBytesCompact(task.host_calls.io_bytes)}` : ""}
+                            {task.host_calls.io_bytes > 0 ? ` (${formatBytesCompact(task.host_calls.io_bytes)})` : ""}
                           </span>
                         )}
                       </div>
@@ -731,7 +731,7 @@ export function Composer({
                       <div class="obs-sec-head">
                         <span class="muted">{t("Context composition")}</span>
                         <span class="mono muted">
-                          {cb.total_items} {t("items")} · {formatBytesCompact(cb.total_payload_bytes)}
+                          {cb.total_items} {t("items")} / {formatBytesCompact(cb.total_payload_bytes)}
                           {cb.total_attachment_bytes > 0 ? ` + ${formatBytesCompact(cb.total_attachment_bytes)} ${t("media")}` : ""}
                         </span>
                       </div>
@@ -752,7 +752,7 @@ export function Composer({
                               <span key={k} class="stage-chip">
                                 <i class={`stage-dot kind-seg-${k}`} />
                                 <span class="mono">{k}</span>
-                                <span class="muted mono">{v.count} · {formatBytesCompact(v.payload_bytes)}</span>
+                                <span class="muted mono">{v.count} ({formatBytesCompact(v.payload_bytes)})</span>
                               </span>
                             ))}
                           </div>

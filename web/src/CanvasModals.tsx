@@ -186,12 +186,12 @@ export function CanvasTurnDetailModal({
           <div class="tab-stack">
             <div class="meta-inline mono xs muted">
               <span>{card.kind}</span>
-              <span>·</span>
-              <span>{card.head_commit_id}</span>
+              <span class="meta-div" aria-hidden="true" />
+              <span>{card.head_commit_id.slice(0, 14)}</span>
               {card.source && (
                 <>
-                  <span>·</span>
-                  <span>source={card.source}</span>
+                  <span class="meta-div" aria-hidden="true" />
+                  <span>{card.source}</span>
                 </>
               )}
             </div>
@@ -316,6 +316,22 @@ export function CanvasSearchModal({
               </div>
             )}
             {combined.map((item, idx) => {
+              const kindLocalized = (k?: string) =>
+                k === "note"
+                  ? t("Note")
+                  : k === "artifact"
+                    ? t("Artifact")
+                    : k === "table"
+                      ? t("Table")
+                      : k === "attachment"
+                        ? t("Attachment")
+                        : k === "turn"
+                          ? t("Turn")
+                          : k === "checkpoint"
+                            ? t("Checkpoint")
+                            : k === "revert"
+                              ? t("Revert")
+                              : k || t("Node");
               const badge =
                 item.type === "draft"
                   ? t("Draft")
@@ -323,9 +339,7 @@ export function CanvasSearchModal({
                     ? t("Branch")
                     : item.type === "skill"
                       ? t("Skill")
-                      : item.type === "node"
-                        ? item.kind || t("Node")
-                        : item.kind || "commit";
+                      : kindLocalized(item.kind);
               return (
                 <button
                   key={`${item.type}:${item.id}`}
@@ -458,7 +472,10 @@ export function NodeCommentsModal({
               {comments.map((c) => (
                 <div key={c.id} class={`wb-comment-card ${c.status !== "open" ? "is-resolved" : ""}`}>
                   <div class="wb-comment-top">
-                    <span class="xs muted">{c.author === "agent" ? "Agent" : t("You")} · {formatAbsTime(c.created_at)}</span>
+                    <div class="meta-inline xs muted">
+                      <span>{c.author === "agent" ? t("AI") : t("You")}</span>
+                      <span>{formatAbsTime(c.created_at)}</span>
+                    </div>
                     <div class="row gap-1">
                       <button
                         type="button"
@@ -490,7 +507,7 @@ export function NodeCommentsModal({
                   <p class="wb-comment-body">{c.body}</p>
                   {c.reply && (
                     <div class="wb-comment-reply">
-                      <span class="xs" style="font-weight:600;color:var(--accent)">Agent:</span> {c.reply}
+                      <span class="xs" style="font-weight:600;color:var(--accent)">{t("AI")}:</span> {c.reply}
                     </div>
                   )}
                 </div>

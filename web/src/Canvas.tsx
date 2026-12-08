@@ -4,7 +4,9 @@ import { apiFetch, errorMessage, formatCost, makeIdempotencyKey, scopedStorageKe
 import { ArtifactWorkbench } from "./ArtifactWorkbench.tsx";
 import { CanvasSearchModal, CanvasTurnDetailModal, NodeCommentsModal } from "./CanvasModals.tsx";
 import { useI18n } from "./i18n.ts";
+import type { Locale } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
+import type { IconName } from "./Icons.tsx";
 import { LiveNodeCard } from "./LiveNodeCard.tsx";
 import type {
   BranchInfo,
@@ -75,141 +77,181 @@ interface PendingArtifactDrop {
   y: number;
 }
 
+interface CanvasCtxMenu {
+  clientX: number;
+  clientY: number;
+  worldX: number;
+  worldY: number;
+  node: CanvasNodeView | null;
+}
+
 interface ArtifactStarter {
   type: "html" | "slides" | "markdown" | "svg";
   label: string;
   desc: string;
   title: string;
   entry: string;
+  icon: IconName;
   files: Record<string, string>;
 }
 
-const ARTIFACT_STARTERS: ArtifactStarter[] = [
-  {
-    type: "html",
-    label: "Interactive HTML",
-    desc: "Live sandboxed web page, app, or dashboard",
-    title: "Interactive Page",
-    entry: "index.html",
-    files: {
-      "index.html": `<!doctype html>
-<html lang="en">
+function getArtifactStarters(locale: Locale): ArtifactStarter[] {
+  const zh = locale === "zh";
+  return [
+    {
+      type: "html",
+      label: zh ? "交互网页" : "Interactive Web",
+      desc: zh ? "网页、小工具或数据面板" : "Web page, mini app, or dashboard",
+      title: zh ? "交互网页" : "Interactive Page",
+      entry: "index.html",
+      icon: "globe",
+      files: {
+        "index.html": `<!doctype html>
+<html lang="${zh ? "zh-CN" : "en"}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Interactive Page</title>
+  <title>${zh ? "交互网页" : "Interactive Page"}</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <main class="hero">
-    <span class="badge">LIVE ARTIFACT</span>
-    <h1>Spatial Workspace</h1>
-    <p>Edit code in Split view, toggle <strong>Pin Comment</strong> to annotate any element, or ask your Agent to iterate.</p>
-    <div class="actions">
-      <button id="cta" type="button">Clicks: 0</button>
+  <main class="card">
+    <span class="tag">${zh ? "交互原型" : "Interactive"}</span>
+    <h1>${zh ? "产品方案概览" : "Product Overview"}</h1>
+    <p>${zh ? "在这里自由编排界面、交互与视觉样式，也可以随时添加批注让 AI 协助完善。" : "Design layouts, refine interactions, or pin comments anywhere for AI to iterate."}</p>
+    <div class="metrics">
+      <div class="metric"><strong>99.9%</strong><span>${zh ? "可用性" : "Uptime"}</span></div>
+      <div class="metric"><strong>12 ms</strong><span>${zh ? "响应速度" : "Latency"}</span></div>
+      <div class="metric"><strong id="cnt">0</strong><span>${zh ? "互动次数" : "Clicks"}</span></div>
     </div>
+    <button id="cta" type="button">${zh ? "试一试" : "Try interaction"}</button>
   </main>
   <script src="app.js"></script>
 </body>
 </html>`,
-      "style.css": `*{box-sizing:border-box}
-body{margin:0;min-height:100vh;display:grid;place-items:center;font-family:-apple-system,BlinkMacSystemFont,'Inter',sans-serif;background:linear-gradient(135deg,#f8fafc 0%,#eef2ff 100%);color:#0f172a;padding:24px}
-.hero{max-width:520px;background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:32px;box-shadow:0 12px 36px rgba(15,23,42,.08)}
-.badge{display:inline-block;padding:4px 10px;border-radius:999px;background:#eef2ff;color:#4f46e5;font-size:11px;font-weight:700;letter-spacing:.06em}
-h1{margin:14px 0 10px;font-size:28px;line-height:1.15;letter-spacing:-.02em}
-p{margin:0 0 22px;color:#475569;line-height:1.6;font-size:15px}
-button{padding:10px 18px;border:none;border-radius:10px;background:#4f46e5;color:#fff;font-size:14px;font-weight:600;cursor:pointer;transition:transform .12s,background .12s}
-button:hover{background:#4338ca;transform:translateY(-1px)}`,
-      "app.js": `let count = 0;
-const btn = document.getElementById('cta');
-btn?.addEventListener('click', () => {
-  count += 1;
-  btn.textContent = 'Clicks: ' + count;
+        "style.css": `*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','PingFang SC',sans-serif;background:#f8fafc;color:#17181d;padding:24px}
+.card{width:100%;max-width:480px;background:#fff;border:1px solid rgba(15,23,42,.1);border-radius:16px;padding:28px;box-shadow:0 8px 28px -8px rgba(15,23,42,.08)}
+.tag{display:inline-block;padding:3px 10px;border-radius:999px;background:rgba(77,107,254,.1);color:#4d6bfe;font-size:12px;font-weight:500}
+h1{margin:12px 0 8px;font-size:24px;line-height:1.25;letter-spacing:-.02em}
+p{margin:0 0 20px;color:#646a77;line-height:1.6;font-size:14px}
+.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:20px}
+.metric{padding:12px;border-radius:10px;background:#f4f5f7;display:flex;flex-direction:column;gap:2px}
+.metric strong{font-size:18px;font-variant-numeric:tabular-nums}
+.metric span{font-size:12px;color:#646a77}
+button{width:100%;padding:10px 16px;border:none;border-radius:10px;background:#4d6bfe;color:#fff;font-size:14px;font-weight:500;cursor:pointer;transition:background .14s,transform .1s}
+button:hover{background:#3d5af1}
+button:active{transform:scale(.99)}`,
+        "app.js": `let n = 0;
+const cnt = document.getElementById('cnt');
+document.getElementById('cta')?.addEventListener('click', () => {
+  n += 1;
+  if (cnt) cnt.textContent = String(n);
 });`,
+      },
     },
-  },
-  {
-    type: "slides",
-    label: "Slides Deck",
-    desc: "16:9 structured presentation deck (deck.json)",
-    title: "Product Pitch Deck",
-    entry: "deck.json",
-    files: {
-      "deck.json": JSON.stringify(
-        {
-          title: "Product Pitch Deck",
-          slides: [
-            {
-              eyebrow: "INTRO",
-              title: "Spatial AI Collaboration",
-              subtitle: "Notes, Artifacts, and Agents on one infinite canvas.",
-              bullets: [
-                "Live WYSIWYG previews directly on canvas",
-                "Anchored comments & one-click Agent iteration",
-                "Local-first SQLite VFS synced across nodes",
-              ],
-            },
-            {
-              eyebrow: "ARCHITECTURE",
-              title: "Mutable Workspace, Frozen History",
-              bullets: [
-                "Edit notes & artifacts freely without breaking LLM cache",
-                "Zero-copy CoW forks for side-by-side A/B exploration",
-                "Extensible plugin node kinds for real-world tools",
-              ],
-            },
-          ],
-        },
-        null,
-        2
-      ),
+    {
+      type: "slides",
+      label: zh ? "演示文稿" : "Presentation",
+      desc: zh ? "16:9 结构化幻灯片" : "16:9 structured slide deck",
+      title: zh ? "项目汇报" : "Project Deck",
+      entry: "deck.json",
+      icon: "layout",
+      files: {
+        "deck.json": JSON.stringify(
+          zh
+            ? {
+                title: "项目汇报",
+                slides: [
+                  {
+                    eyebrow: "01 概览",
+                    title: "协作空间与实时创作",
+                    subtitle: "在同一张无限画布上完成记录、构思与可视化表达",
+                    bullets: [
+                      "笔记、表格与实时作品并排呈现",
+                      "支持定位批注与多版本快照回溯",
+                      "按需连接 AI，随时协助修改与对比方案",
+                    ],
+                  },
+                  {
+                    eyebrow: "02 下一步",
+                    title: "关键里程碑",
+                    bullets: [
+                      "梳理核心流程与重点页面",
+                      "收集批注意见并快速迭代",
+                      "对比多个版本，确定最终方案",
+                    ],
+                  },
+                ],
+              }
+            : {
+                title: "Project Deck",
+                slides: [
+                  {
+                    eyebrow: "01 Overview",
+                    title: "Spatial Creation & Collaboration",
+                    subtitle: "Notes, tables, and live interactive artifacts on one canvas",
+                    bullets: [
+                      "Live previews right beside your notes and data",
+                      "Pinned comments and version snapshots",
+                      "Optional AI iteration whenever you want a hand",
+                    ],
+                  },
+                  {
+                    eyebrow: "02 Next Steps",
+                    title: "Key Milestones",
+                    bullets: [
+                      "Align on core user flows",
+                      "Collect pinned review feedback",
+                      "Compare variants side-by-side",
+                    ],
+                  },
+                ],
+              },
+          null,
+          2
+        ),
+      },
     },
-  },
-  {
-    type: "markdown",
-    label: "Markdown Doc",
-    desc: "Long-form article or RFC with paragraph comments",
-    title: "Design Document",
-    entry: "README.md",
-    files: {
-      "README.md": `# Design Document
-
-## Goal
-Describe what we are building and why it matters.
-
-## Proposal
-Outline key user flows, trade-offs, and milestones. Toggle **Pin Comment** in the Workbench to annotate any section for teammates or your Agent.
-
-## Next Steps
-- Gather feedback on open questions
-- Prototype and compare A/B variants
-`,
+    {
+      type: "markdown",
+      label: zh ? "长文文档" : "Document",
+      desc: zh ? "文章、方案或产品说明" : "Article, spec, or RFC",
+      title: zh ? "方案文档" : "Design Document",
+      entry: "README.md",
+      icon: "fileText",
+      files: {
+        "README.md": zh
+          ? `# 方案文档\n\n## 背景与目标\n简述要解决的问题以及预期达成的效果。\n\n## 核心方案\n列出关键流程、结构设计与取舍考量。\n\n## 后续计划\n- 收集评审意见\n- 完善关键细节并确认发布\n`
+          : `# Design Document\n\n## Goal\nDescribe what we are building and why it matters.\n\n## Proposal\nOutline key user flows, trade-offs, and milestones.\n\n## Next Steps\n- Gather feedback on open questions\n- Prototype and compare variants\n`,
+      },
     },
-  },
-  {
-    type: "svg",
-    label: "SVG Graphic",
-    desc: "Scalable vector diagram, logo, or architecture chart",
-    title: "Vector Diagram",
-    entry: "diagram.svg",
-    files: {
-      "diagram.svg": `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 240">
+    {
+      type: "svg",
+      label: zh ? "矢量图形" : "Vector Graphic",
+      desc: zh ? "流程图、结构图或插画" : "SVG diagram or illustration",
+      title: zh ? "结构示意图" : "Vector Diagram",
+      entry: "diagram.svg",
+      icon: "box",
+      files: {
+        "diagram.svg": `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 240">
   <defs>
     <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#6366f1"/>
-      <stop offset="100%" stop-color="#0ea5e9"/>
+      <stop offset="0%" stop-color="#4d6bfe"/>
+      <stop offset="100%" stop-color="#7c96ff"/>
     </linearGradient>
   </defs>
-  <rect width="480" height="240" rx="18" fill="#0f172a"/>
-  <rect x="44" y="76" width="132" height="88" rx="14" fill="url(#g)"/>
-  <text x="110" y="126" fill="#fff" font-family="system-ui" font-size="16" font-weight="700" text-anchor="middle">Canvas</text>
-  <path d="M188 120 H292" stroke="#94a3b8" stroke-width="3" stroke-dasharray="6 5"/>
-  <rect x="304" y="76" width="132" height="88" rx="14" fill="#1e293b" stroke="#6366f1" stroke-width="2"/>
-  <text x="370" y="126" fill="#e2e8f0" font-family="system-ui" font-size="16" font-weight="700" text-anchor="middle">Agent</text>
+  <rect width="480" height="240" rx="18" fill="#14171d"/>
+  <rect x="44" y="76" width="136" height="88" rx="14" fill="url(#g)"/>
+  <text x="112" y="126" fill="#fff" font-family="-apple-system,PingFang SC,sans-serif" font-size="16" font-weight="600" text-anchor="middle">${zh ? "画布" : "Canvas"}</text>
+  <path d="M192 120 H288" stroke="#9199a8" stroke-width="2.5" stroke-dasharray="6 5"/>
+  <rect x="300" y="76" width="136" height="88" rx="14" fill="#1e232d" stroke="#6c8bff" stroke-width="1.5"/>
+  <text x="368" y="126" fill="#eceef3" font-family="-apple-system,PingFang SC,sans-serif" font-size="16" font-weight="600" text-anchor="middle">${zh ? "作品" : "Artifact"}</text>
 </svg>`,
+      },
     },
-  },
-];
+  ];
+}
 
 function estCardHeight(card: GraphCardView): number {
   if (card.kind === "turn") {
@@ -439,9 +481,10 @@ export function CanvasView({
   onRefreshGraph,
   onToast,
 }: CanvasViewProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const ime = useImeGuard();
   const viewportRef = useRef<HTMLDivElement>(null);
+  const artifactStarters = useMemo(() => getArtifactStarters(locale), [locale]);
 
   const [graph, setGraph] = useState<GlobalGraphView | null>(null);
   const [loading, setLoading] = useState(true);
@@ -470,6 +513,8 @@ export function CanvasView({
   const [workbenchNodeId, setWorkbenchNodeId] = useState<string | null>(null);
   const [commentsNode, setCommentsNode] = useState<CanvasNodeView | null>(null);
   const [pendingArtifactDrop, setPendingArtifactDrop] = useState<PendingArtifactDrop | null>(null);
+  const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<CanvasCtxMenu | null>(null);
 
   // Drag position / resize overrides & measured heights
   const [localPos, setLocalPos] = useState<Record<string, { x: number; y: number }>>({});
@@ -903,21 +948,6 @@ export function CanvasView({
     setTimeout(() => fitView(), 60);
   }, [graph, cardById, liveNodes, persistCommitLayout, persistLiveNodeLayout, onRefreshGraph, fitView]);
 
-  const handleGc = useCallback(async () => {
-    try {
-      const res = await apiFetch<{ removed_commits: number }>("/graph/gc", { method: "POST" });
-      onToast(
-        res.removed_commits > 0
-          ? `${t("Cleaned orphan commits")}: ${res.removed_commits}`
-          : t("No unreachable orphan commits to clean"),
-        "ok"
-      );
-      onRefreshGraph();
-    } catch (e) {
-      onToast(errorMessage(e), "danger");
-    }
-  }, [onRefreshGraph, onToast, t]);
-
   const focusCardField = useCallback((cardId: string, selector: string) => {
     requestAnimationFrame(() => {
       const el = viewportRef.current?.querySelector<HTMLElement>(
@@ -972,10 +1002,13 @@ export function CanvasView({
       if (!title) {
         if (kind === "note") {
           title = t("Untitled Note");
-          data = { markdown: "# New Note\n\nWrite thoughts, specs, or meeting notes here. Double-click to edit." };
+          data = { markdown: "" };
         } else if (kind === "table") {
           title = t("Data Table");
-          data = { columns: ["Item", "Status", "Owner"], rows: [["Canvas Workbench", "In Progress", "You"], ["Skills & VFS", "Done", "Agent"]] };
+          data =
+            locale === "zh"
+              ? { columns: ["事项", "状态", "负责人"], rows: [["需求梳理", "进行中", "我"], ["方案评审", "已完成", "AI"]] }
+              : { columns: ["Item", "Status", "Owner"], rows: [["Product Spec", "In Progress", "Me"], ["Design Review", "Done", "AI"]] };
         } else if (kind === "attachment") {
           title = t("Attachment");
           data = {};
@@ -1006,6 +1039,7 @@ export function CanvasView({
             files: opts?.files || {},
           },
         });
+        setSelectedCardId(created.id);
         onRefreshGraph();
         if (opts?.openWorkbench) {
           setWorkbenchNodeId(created.id);
@@ -1016,7 +1050,7 @@ export function CanvasView({
         return null;
       }
     },
-    [findFreePos, descriptorByKind, onRefreshGraph, onToast, t]
+    [findFreePos, descriptorByKind, onRefreshGraph, onToast, locale, t]
   );
 
   // Spawn from left draggable node rail
@@ -1267,6 +1301,22 @@ export function CanvasView({
         zoomAround(1 / 1.18);
       } else if (e.key === "Escape") {
         setSelectedEdge(null);
+        setSelectedCardId(null);
+        setCtxMenu(null);
+      } else if ((e.key === "Delete" || e.key === "Backspace") && selectedCardId && !workbenchNodeId && !commentsNode && !detailCard && !searchOpen && !pendingArtifactDrop) {
+        const liveTarget = liveNodeById.get(selectedCardId);
+        if (liveTarget) {
+          e.preventDefault();
+          setSelectedCardId(null);
+          void handleDeleteLiveNode(liveTarget);
+          return;
+        }
+        const draftTarget = draftsRef.current.find((d) => d.id === selectedCardId);
+        if (draftTarget) {
+          e.preventDefault();
+          setSelectedCardId(null);
+          setDrafts((prev) => prev.filter((x) => x.id !== draftTarget.id));
+        }
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -1285,7 +1335,18 @@ export function CanvasView({
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, [fitView, zoomAround]);
+  }, [fitView, zoomAround, selectedCardId, workbenchNodeId, commentsNode, detailCard, searchOpen, pendingArtifactDrop, liveNodeById, handleDeleteLiveNode]);
+
+  // Dismiss context menu on outside click
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest(".canvas-ctx-menu")) setCtxMenu(null);
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [ctxMenu]);
 
   const onViewportWheel = (e: WheelEvent) => {
     const target = e.target as HTMLElement | null;
@@ -1336,10 +1397,12 @@ export function CanvasView({
   const onViewportPointerDown = (e: PointerEvent) => {
     if (e.button !== 0 && e.button !== 1) return;
     const target = e.target as HTMLElement | null;
-    if (!spaceHeldRef.current && target?.closest(".canvas-card, .node-dock, .canvas-controls, .canvas-edge-bar, .canvas-empty-actions")) {
+    if (!spaceHeldRef.current && target?.closest(".canvas-card, .node-dock, .canvas-controls, .canvas-edge-bar, .canvas-empty-actions, .canvas-ctx-menu")) {
       return;
     }
     setSelectedEdge(null);
+    setSelectedCardId(null);
+    setCtxMenu(null);
     panRef.current = {
       pointerId: e.pointerId,
       startX: e.clientX,
@@ -1349,6 +1412,31 @@ export function CanvasView({
     };
     setPanning(true);
     viewportRef.current?.setPointerCapture(e.pointerId);
+  };
+
+  const onViewportDblClick = (e: MouseEvent) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest(".canvas-card, .node-dock, .canvas-controls, .canvas-edge-bar, .canvas-empty-actions, .canvas-ctx-menu")) {
+      return;
+    }
+    const world = screenToWorld(e.clientX, e.clientY);
+    void createLiveNodeAt("note", { x: Math.round(world.x - 160), y: Math.round(world.y - 80) });
+  };
+
+  const onViewportContextMenu = (e: MouseEvent) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest(".node-dock, .canvas-controls, .canvas-edge-bar, .canvas-ctx-menu")) {
+      return;
+    }
+    e.preventDefault();
+    const world = screenToWorld(e.clientX, e.clientY);
+    setCtxMenu({
+      clientX: Math.min(e.clientX, window.innerWidth - 210),
+      clientY: Math.min(e.clientY, window.innerHeight - 280),
+      worldX: Math.round(world.x),
+      worldY: Math.round(world.y),
+      node: null,
+    });
   };
 
   const onViewportPointerMove = (e: PointerEvent) => {
@@ -1813,15 +1901,24 @@ export function CanvasView({
   const gridSize = Math.max(12, Math.round(24 * cam.scale));
   const bgPos = `${Math.round(cam.tx)}px ${Math.round(cam.ty)}px`;
   const totalCount = cards.length + liveNodes.length + drafts.length;
-  const visibleCount = visibleServerCards.length + visibleLiveNodes.length + visibleDrafts.length;
 
-  const builtinPalette: Array<{ kind: PaletteKind; label: string; tip: string; color: string }> = [
-    { kind: "note", label: t("Note"), tip: t("Drag or click to add a live Markdown note"), color: "#3b82f6" },
-    { kind: "artifact", label: t("Artifact"), tip: t("Drag or click to add a live HTML, Slides, Markdown, or SVG Artifact"), color: "#8b5cf6" },
-    { kind: "table", label: t("Table"), tip: t("Drag or click to add an inline data table"), color: "#0ea5e9" },
-    { kind: "attachment", label: t("Attachment"), tip: t("Drag or click to attach images or files"), color: "#10b981" },
-    { kind: "draft_turn", label: t("QA card"), tip: t("Drag onto canvas to ask AI (wires to notes, artifacts, or prior turns)"), color: "var(--accent)" },
+  const builtinPalette: Array<{ kind: PaletteKind; label: string; tip: string; icon: IconName; accent?: boolean }> = [
+    { kind: "note", label: t("Note"), tip: t("Drag or click to add a live Markdown note"), icon: "fileText" },
+    { kind: "artifact", label: t("Artifact"), tip: t("Drag or click to add a live HTML, Slides, Markdown, or SVG Artifact"), icon: "spark" },
+    { kind: "table", label: t("Table"), tip: t("Drag or click to add an inline data table"), icon: "table" },
+    { kind: "attachment", label: t("Attachment"), tip: t("Drag or click to attach images or files"), icon: "paperclip" },
+    { kind: "draft_turn", label: t("Ask AI"), tip: t("Drag onto canvas to ask AI (wires to notes, artifacts, or prior turns)"), icon: "chat", accent: true },
   ];
+
+  const handleAskAiFromNode = useCallback(
+    (node: CanvasNodeView) => {
+      const p = getLivePos(node);
+      const s = getLiveSize(node);
+      const id = spawnDraftTurn([], [node.id], { x: p.x + s.w + 48, y: p.y });
+      setSelectedCardId(id);
+    },
+    [getLivePos, getLiveSize, spawnDraftTurn]
+  );
 
   const wireHintText = wireDrag
     ? wireDrag.targetId
@@ -1846,6 +1943,8 @@ export function CanvasView({
         onPointerMove={onViewportPointerMove}
         onPointerUp={onViewportPointerUp}
         onPointerCancel={onViewportPointerUp}
+        onDblClick={onViewportDblClick}
+        onContextMenu={onViewportContextMenu}
       >
         <div
           class="canvas-world"
@@ -2043,13 +2142,28 @@ export function CanvasView({
                 activeBranchId={activeBranch?.id ?? null}
                 theme={theme}
                 isLod={isLod}
+                isSelected={selectedCardId === n.id}
                 isDragging={draggingId === n.id}
                 isFlashing={flashCardId === n.id}
                 dropCls={dropCls}
                 onMeasure={measureCardRef(n.id)}
+                onSelect={() => {
+                  setSelectedCardId(n.id);
+                  setCtxMenu(null);
+                }}
+                onContextMenu={(e) => {
+                  setCtxMenu({
+                    clientX: Math.min(e.clientX, window.innerWidth - 210),
+                    clientY: Math.min(e.clientY, window.innerHeight - 260),
+                    worldX: p.x,
+                    worldY: p.y,
+                    node: n,
+                  });
+                }}
                 onStartDrag={(e) => startCardDrag(e, n.id, "live_node", p)}
                 onStartResize={(e) => startLiveResize(e, n)}
                 onStartWire={(e) => startWireFromLiveNode(e, n)}
+                onAskAi={handleAskAiFromNode}
                 onOpenWorkbench={(id) => setWorkbenchNodeId(id)}
                 onOpenComments={(node) => setCommentsNode(node)}
                 onForkArtifact={(node) => void handleForkArtifactNode(node)}
@@ -2166,7 +2280,7 @@ export function CanvasView({
                         <>
                           {card.user_preview && (
                             <div class="canvas-qa-q">
-                              <span class="canvas-qa-label">Q</span>
+                              <span class="canvas-qa-label">{locale === "zh" ? "问" : "Q"}</span>
                               <p class={`canvas-qa-text ${isReverted ? "reverted-strike" : ""}`}>
                                 {card.user_preview}
                               </p>
@@ -2184,14 +2298,14 @@ export function CanvasView({
                           )}
                           {card.assistant_preview ? (
                             <div class="canvas-qa-a">
-                              <span class="canvas-qa-label">A</span>
+                              <span class="canvas-qa-label">{locale === "zh" ? "答" : "A"}</span>
                               <p class={`canvas-qa-text ${isReverted ? "reverted-strike" : ""}`}>
                                 {card.assistant_preview}
                               </p>
                             </div>
                           ) : (
                             <div class="canvas-qa-a">
-                              <span class="canvas-qa-label">A</span>
+                              <span class="canvas-qa-label">{locale === "zh" ? "答" : "A"}</span>
                               <p class="canvas-qa-text muted">
                                 {card.status === "running" ? t("Working…") : t("Queued / awaiting model…")}
                               </p>
@@ -2214,7 +2328,7 @@ export function CanvasView({
                             {card.total_cost_nano_usd > 0 && <span>{formatCost(card.total_cost_nano_usd)}</span>}
                           </>
                         ) : (
-                          <span>{card.head_commit_id.slice(0, 11)}</span>
+                          <span>{card.kind === "checkpoint" ? t("Checkpoint") : t("Revert")}</span>
                         )}
                       </div>
                       <div class="canvas-card-btns">
@@ -2263,20 +2377,27 @@ export function CanvasView({
                 key={d.id}
                 ref={measureCardRef(d.id)}
                 data-card-id={d.id}
-                class={`canvas-card card-kind-draft_turn ${draggingId === d.id ? "is-dragging" : ""} ${dropCls} ${isLod ? "is-lod" : ""} ${flashCardId === d.id ? "is-flash" : ""}`}
+                class={`canvas-card card-kind-draft_turn ${selectedCardId === d.id ? "is-selected" : ""} ${draggingId === d.id ? "is-dragging" : ""} ${dropCls} ${isLod ? "is-lod" : ""} ${flashCardId === d.id ? "is-flash" : ""}`}
                 style={`width:${DRAFT_CARD_W}px;transform:translate3d(${d.x}px,${d.y}px,0);`}
-                onPointerDown={(e) => startCardDrag(e, d.id, "draft", { x: d.x, y: d.y })}
+                onPointerDown={(e) => {
+                  setSelectedCardId(d.id);
+                  setCtxMenu(null);
+                  startCardDrag(e, d.id, "draft", { x: d.x, y: d.y });
+                }}
               >
                 <span class={`canvas-port canvas-port-in ${dropCls === "is-drop-valid" ? "is-hot" : ""}`} aria-hidden="true" />
 
                 <div class="canvas-card-head" data-drag-handle="1">
                   <div class="canvas-card-head-left">
-                    <span class="canvas-kind-tag tag-draft_turn">{t("Draft QA")}</span>
-                    <span class="canvas-card-title truncate">{d.title}</span>
+                    <span class="canvas-kind-tag tag-draft_turn">
+                      <Icon n="spark" s={12} />
+                      <span>{t("Ask AI")}</span>
+                    </span>
+                    <span class="canvas-card-title truncate">{d.title !== t("Draft QA") ? d.title : ""}</span>
                   </div>
                   <button
                     type="button"
-                    class="btn-icon btn-xs"
+                    class="btn-icon btn-xs hover-reveal"
                     aria-label={t("Remove draft")}
                     title={t("Remove draft")}
                     onClick={(e) => {
@@ -2290,83 +2411,78 @@ export function CanvasView({
 
                 {!isLod && (
                   <>
-                    <div class="canvas-draft-parents">
-                      {d.parentIds.length === 0 && d.nodeIds.length === 0 ? (
-                        <span class="xs muted">{t("Wire notes, artifacts, or turns into top port — or run directly")}</span>
-                      ) : (
-                        <>
-                          {d.parentIds.map((pid, idx) => {
-                            const pc = cardByCommitId.get(pid);
-                            const label = pc?.title || pc?.user_preview?.slice(0, 14) || pid.slice(0, 10);
-                            return (
-                              <span
-                                key={pid}
-                                class={`canvas-parent-chip ${idx === 0 ? "is-p1" : ""}`}
-                                title={idx === 0 ? t("Primary parent (preserves prompt cache)") : t("Click to promote to primary parent (P1)")}
+                    {(d.parentIds.length > 0 || d.nodeIds.length > 0) && (
+                      <div class="canvas-draft-parents">
+                        {d.parentIds.map((pid, idx) => {
+                          const pc = cardByCommitId.get(pid);
+                          const label = pc?.title || pc?.user_preview?.slice(0, 14) || t("Turn");
+                          return (
+                            <span
+                              key={pid}
+                              class={`canvas-parent-chip ${idx === 0 ? "is-p1" : ""}`}
+                              title={idx === 0 ? t("Primary parent (preserves prompt cache)") : t("Click to promote to primary parent (P1)")}
+                            >
+                              <button
+                                type="button"
+                                class="canvas-chip-label truncate"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (idx === 0) return;
+                                  setDrafts((prev) =>
+                                    prev.map((x) =>
+                                      x.id === d.id
+                                        ? { ...x, parentIds: [pid, ...x.parentIds.filter((p) => p !== pid)] }
+                                        : x
+                                    )
+                                  );
+                                  onToast(t("Promoted to primary parent (ord=0) for prompt cache"), "ok");
+                                }}
                               >
-                                <button
-                                  type="button"
-                                  class="canvas-chip-label truncate"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    if (idx === 0) return;
-                                    setDrafts((prev) =>
-                                      prev.map((x) =>
-                                        x.id === d.id
-                                          ? { ...x, parentIds: [pid, ...x.parentIds.filter((p) => p !== pid)] }
-                                          : x
-                                      )
-                                    );
-                                    onToast(t("Promoted to primary parent (ord=0) for prompt cache"), "ok");
-                                  }}
-                                >
-                                  {idx === 0 ? "P1" : `P${idx + 1}`} · {label}
-                                </button>
-                                <button
-                                  type="button"
-                                  aria-label={t("Unlink parent")}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setDrafts((prev) =>
-                                      prev.map((x) =>
-                                        x.id === d.id ? { ...x, parentIds: x.parentIds.filter((p) => p !== pid) } : x
-                                      )
-                                    );
-                                  }}
-                                >
-                                  ×
-                                </button>
-                              </span>
-                            );
-                          })}
-                          {d.nodeIds.map((nid) => {
-                            const ln = liveNodeById.get(nid);
-                            const label = ln?.title || nid.slice(0, 10);
-                            return (
-                              <span key={nid} class="canvas-parent-chip is-live-node" title={t("Live node snapshot will be frozen into this turn")}>
-                                <span class="canvas-chip-label truncate">
-                                  ✦ {label}
-                                </span>
-                                <button
-                                  type="button"
-                                  aria-label={t("Unlink node")}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setDrafts((prev) =>
-                                      prev.map((x) =>
-                                        x.id === d.id ? { ...x, nodeIds: x.nodeIds.filter((n) => n !== nid) } : x
-                                      )
-                                    );
-                                  }}
-                                >
-                                  ×
-                                </button>
-                              </span>
-                            );
-                          })}
-                        </>
-                      )}
-                    </div>
+                                {label}
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={t("Unlink parent")}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setDrafts((prev) =>
+                                    prev.map((x) =>
+                                      x.id === d.id ? { ...x, parentIds: x.parentIds.filter((p) => p !== pid) } : x
+                                    )
+                                  );
+                                }}
+                              >
+                                ×
+                              </button>
+                            </span>
+                          );
+                        })}
+                        {d.nodeIds.map((nid) => {
+                          const ln = liveNodeById.get(nid);
+                          const label = ln?.title || t("Note");
+                          return (
+                            <span key={nid} class="canvas-parent-chip is-live-node" title={t("Live node snapshot will be frozen into this turn")}>
+                              <Icon n="paperclip" s={11} />
+                              <span class="canvas-chip-label truncate">{label}</span>
+                              <button
+                                type="button"
+                                aria-label={t("Unlink node")}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setDrafts((prev) =>
+                                    prev.map((x) =>
+                                      x.id === d.id ? { ...x, nodeIds: x.nodeIds.filter((n) => n !== nid) } : x
+                                    )
+                                  );
+                                }}
+                              >
+                                ×
+                              </button>
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
 
                     <div class="canvas-card-body is-interactive">
                       <textarea
@@ -2448,81 +2564,84 @@ export function CanvasView({
           })}
         </div>
 
-        {/* Left Centered Vertical Draggable Node Rail */}
-        <div class="node-dock">
-          <span class="dock-label">{t("Drag nodes")}</span>
-          {builtinPalette.map((it) => (
-            <div
-              key={it.kind}
-              class="palette-node"
-              data-palette-kind={it.kind}
-              style={`--pal-color:${it.color}`}
-              role="button"
-              tabIndex={0}
-              title={it.tip}
-              onPointerDown={(e) => startPaletteDrag(e, it.kind, it.label, it.color)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  const rect = viewportRef.current?.getBoundingClientRect();
-                  const world = rect
-                    ? screenToWorld(rect.left + rect.width / 2, rect.top + rect.height / 2)
-                    : { x: 200, y: 200 };
-                  spawnPaletteNode(it.kind, { x: world.x - 160, y: world.y - 80 }, null);
-                }
-              }}
-            >
-              <span class="palette-dot" style={`background:${it.color}`} aria-hidden="true" />
-              <span class="truncate">{it.label}</span>
-            </div>
+        {/* Floating Bottom-Center Creation Dock (Figma / Affine style) */}
+        <div class="node-dock no-scrollbar" role="toolbar" aria-label={t("Drag nodes")}>
+          {builtinPalette.map((it, idx) => (
+            <>
+              {idx === 4 && <span class="dock-sep" aria-hidden="true" />}
+              <div
+                key={it.kind}
+                class={`palette-node ${it.accent ? "is-accent" : ""}`}
+                data-palette-kind={it.kind}
+                role="button"
+                tabIndex={0}
+                title={it.tip}
+                onPointerDown={(e) => startPaletteDrag(e, it.kind, it.label)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    const rect = viewportRef.current?.getBoundingClientRect();
+                    const world = rect
+                      ? screenToWorld(rect.left + rect.width / 2, rect.top + rect.height / 2)
+                      : { x: 200, y: 200 };
+                    spawnPaletteNode(it.kind, { x: world.x - 160, y: world.y - 80 }, null);
+                  }
+                }}
+              >
+                <Icon n={it.icon} s={14} />
+                <span>{it.label}</span>
+              </div>
+            </>
           ))}
           {pluginKinds.length > 0 && (
             <>
-              <span class="tb-sep-h" />
-              <span class="dock-label">{t("Plugins")}</span>
-              {pluginKinds.map((pk) => (
-                <div
-                  key={pk.kind}
-                  class="palette-node is-plugin"
-                  data-palette-kind={pk.kind}
-                  style={`--pal-color:${pk.color}`}
-                  role="button"
-                  tabIndex={0}
-                  title={`${pk.label} (${pk.ext_id})`}
-                  onPointerDown={(e) => startPaletteDrag(e, pk.kind, pk.label, pk.color)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      const rect = viewportRef.current?.getBoundingClientRect();
-                      const world = rect
-                        ? screenToWorld(rect.left + rect.width / 2, rect.top + rect.height / 2)
-                        : { x: 200, y: 200 };
-                      spawnPaletteNode(pk.kind, { x: world.x - 160, y: world.y - 80 }, null);
-                    }
-                  }}
-                >
-                  <span class="palette-dot" style={`background:${pk.color}`} aria-hidden="true" />
-                  <span class="truncate">{pk.label}</span>
-                </div>
-              ))}
+              <span class="dock-sep" aria-hidden="true" />
+              {pluginKinds.map((pk) => {
+                const pIcon: IconName =
+                  pk.icon === "git-pull-request" ? "gitPr" : pk.icon === "circle-dot" ? "circleDot" : "box";
+                return (
+                  <div
+                    key={pk.kind}
+                    class="palette-node is-plugin"
+                    data-palette-kind={pk.kind}
+                    style={`--pal-color:${pk.color}`}
+                    role="button"
+                    tabIndex={0}
+                    title={pk.label}
+                    onPointerDown={(e) => startPaletteDrag(e, pk.kind, pk.label, pk.color)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        const rect = viewportRef.current?.getBoundingClientRect();
+                        const world = rect
+                          ? screenToWorld(rect.left + rect.width / 2, rect.top + rect.height / 2)
+                          : { x: 200, y: 200 };
+                        spawnPaletteNode(pk.kind, { x: world.x - 160, y: world.y - 80 }, null);
+                      }
+                    }}
+                  >
+                    <Icon n={pIcon} s={14} />
+                    <span>{pk.label}</span>
+                  </div>
+                );
+              })}
             </>
           )}
         </div>
 
-        {/* Right Centered Vertical View & Zoom Rail */}
+        {/* Floating Bottom-Right Compact Zoom & View Pill */}
         <div class="canvas-controls">
           <button
             type="button"
-            class="btn-icon"
-            title={t("Zoom in")}
-            aria-label={t("Zoom in")}
-            onClick={() => zoomAround(1.2)}
+            title={t("Zoom out")}
+            aria-label={t("Zoom out")}
+            onClick={() => zoomAround(1 / 1.2)}
           >
-            <Icon n="plus" s={13} />
+            <Icon n="minus" s={13} />
           </button>
           <button
             type="button"
-            class="btn-ghost mono"
+            class="canvas-zoom-pct mono"
             title={t("Reset zoom (100%)")}
             onClick={() => setCam((c) => ({ ...c, scale: 1 }))}
           >
@@ -2530,51 +2649,39 @@ export function CanvasView({
           </button>
           <button
             type="button"
-            class="btn-icon"
-            title={t("Zoom out")}
-            aria-label={t("Zoom out")}
-            onClick={() => zoomAround(1 / 1.2)}
+            title={t("Zoom in")}
+            aria-label={t("Zoom in")}
+            onClick={() => zoomAround(1.2)}
           >
-            <Icon n="minus" s={13} />
+            <Icon n="plus" s={13} />
           </button>
-          <span class="tb-sep-h" />
+          <span class="tb-sep-v" aria-hidden="true" />
           <button
             type="button"
-            class="btn-ghost"
-            title={t("Focus active branch head")}
-            onClick={focusActiveBranch}
-          >
-            {t("Focus")}
-          </button>
-          <button
-            type="button"
-            class="btn-ghost"
             title={t("Fit all nodes (F)")}
+            aria-label={t("Fit")}
             onClick={() => fitView()}
           >
-            {t("Fit")}
+            <Icon n="fit" s={13} />
           </button>
           <button
             type="button"
-            class="btn-ghost"
             title={t("Auto topological layout")}
+            aria-label={t("Layout")}
             onClick={() => void handleAutoLayout()}
           >
-            {t("Layout")}
+            <Icon n="layout" s={13} />
           </button>
-          <button
-            type="button"
-            class="btn-ghost"
-            title={t("Garbage collect unreachable orphan commits")}
-            onClick={() => void handleGc()}
-          >
-            GC
-          </button>
-          <span class="tb-sep-h" />
-          <span class="hud-text mono" title={t("Virtualized visible nodes / total nodes")}>
-            {visibleCount}/{totalCount}
-            {isLod ? "\nLOD" : ""}
-          </span>
+          {activeBranch && (
+            <button
+              type="button"
+              title={t("Focus active branch head")}
+              aria-label={t("Focus")}
+              onClick={focusActiveBranch}
+            >
+              <Icon n="crosshair" s={13} />
+            </button>
+          )}
         </div>
 
         {/* Selected Edge Bar */}
@@ -2586,8 +2693,12 @@ export function CanvasView({
                 : selectedEdge.kind === "draft_node"
                   ? t("Live node wire")
                   : selectedEdge.kind === "draft_commit"
-                    ? `${selectedEdge.ord === 0 ? t("Primary wire (ord=0)") : `${t("Secondary wire")} (ord=${selectedEdge.ord})`}`
-                    : `${selectedEdge.edge.ord === 0 ? t("Primary edge (ord=0)") : `${t("Secondary edge")} (ord=${selectedEdge.edge.ord})`}`}
+                    ? selectedEdge.ord === 0
+                      ? t("Primary wire (ord=0)")
+                      : t("Secondary wire")
+                    : selectedEdge.edge.ord === 0
+                      ? t("Primary edge (ord=0)")
+                      : t("Secondary edge")}
             </span>
             {selectedEdge.kind !== "server" ? (
               <button
@@ -2620,16 +2731,13 @@ export function CanvasView({
           </div>
         )}
 
-        {/* Welcoming Spatial Empty State (works 100% Zero-AI!) */}
+        {/* Minimal, Serene Empty State */}
         {!loading && totalCount === 0 && (
           <div class="canvas-empty">
-            <Icon n="network" s={30} />
-            <div style="font-weight:600;color:var(--ink);font-size:15px">
-              {t("Your Spatial Workspace")}
+            <div class="canvas-empty-icon">
+              <Icon n="spark" s={20} />
             </div>
-            <div class="muted small" style="max-width:420px">
-              {t("Create notes, live HTML/Slides artifacts, tables, or wire them into AI turns — works completely locally even without AI models.")}
-            </div>
+            <div class="canvas-empty-title">{t("Your Spatial Workspace")}</div>
             <div class="canvas-empty-actions">
               <button
                 type="button"
@@ -2658,10 +2766,14 @@ export function CanvasView({
               <button
                 type="button"
                 class="btn-ghost btn-sm"
-                onClick={() => onOpenSkillsModal("skills")}
+                onClick={() => {
+                  const rect = viewportRef.current?.getBoundingClientRect();
+                  const w = rect ? screenToWorld(rect.left + rect.width / 2, rect.top + rect.height / 2) : { x: 160, y: 120 };
+                  void createLiveNodeAt("table", { x: w.x - 190, y: w.y - 110 });
+                }}
               >
-                <Icon n="bookOpen" s={14} />
-                <span>{t("Skills & VFS")}</span>
+                <Icon n="table" s={14} />
+                <span>{t("New Table")}</span>
               </button>
             </div>
             {err && <div class="err-inline small">{err}</div>}
@@ -2669,14 +2781,210 @@ export function CanvasView({
         )}
       </div>
 
-      {/* Drag Ghost for Left Rail */}
+      {/* Right-Click Context Menu */}
+      {ctxMenu && (
+        <div
+          class="canvas-ctx-menu"
+          role="menu"
+          style={`left:${ctxMenu.clientX}px;top:${ctxMenu.clientY}px;`}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          {ctxMenu.node ? (
+            <>
+              {ctxMenu.node.kind === "artifact" && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="canvas-ctx-item"
+                  onClick={() => {
+                    const id = ctxMenu.node!.id;
+                    setCtxMenu(null);
+                    setWorkbenchNodeId(id);
+                  }}
+                >
+                  <Icon n="expand" s={14} />
+                  <span>{t("Open Workbench")}</span>
+                </button>
+              )}
+              {ctxMenu.node.kind === "artifact" && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="canvas-ctx-item"
+                  onClick={() => {
+                    const nd = ctxMenu.node!;
+                    setCtxMenu(null);
+                    void handleForkArtifactNode(nd);
+                  }}
+                >
+                  <Icon n="gitBranch" s={14} />
+                  <span>{t("Duplicate")}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                role="menuitem"
+                class="canvas-ctx-item"
+                onClick={() => {
+                  const nd = ctxMenu.node!;
+                  setCtxMenu(null);
+                  if (nd.kind === "artifact") setWorkbenchNodeId(nd.id);
+                  else setCommentsNode(nd);
+                }}
+              >
+                <Icon n="message" s={14} />
+                <span>{t("Comments")}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="canvas-ctx-item"
+                onClick={() => {
+                  const nd = ctxMenu.node!;
+                  setCtxMenu(null);
+                  handleAskAiFromNode(nd);
+                }}
+              >
+                <Icon n="spark" s={14} />
+                <span>{t("Ask AI with this")}</span>
+              </button>
+              <div class="canvas-ctx-sep" />
+              <button
+                type="button"
+                role="menuitem"
+                class="canvas-ctx-item is-danger"
+                onClick={() => {
+                  const nd = ctxMenu.node!;
+                  setCtxMenu(null);
+                  setSelectedCardId(null);
+                  void handleDeleteLiveNode(nd);
+                }}
+              >
+                <Icon n="trash" s={14} />
+                <span>{t("Delete")}</span>
+                <span class="canvas-ctx-kbd">⌫</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                class="canvas-ctx-item"
+                onClick={() => {
+                  const { worldX, worldY } = ctxMenu;
+                  setCtxMenu(null);
+                  void createLiveNodeAt("note", { x: worldX - 150, y: worldY - 70 });
+                }}
+              >
+                <Icon n="fileText" s={14} />
+                <span>{t("New Note")}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="canvas-ctx-item"
+                onClick={() => {
+                  const { worldX, worldY } = ctxMenu;
+                  setCtxMenu(null);
+                  setPendingArtifactDrop({ x: worldX - 200, y: worldY - 120 });
+                }}
+              >
+                <Icon n="spark" s={14} />
+                <span>{t("New Artifact")}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="canvas-ctx-item"
+                onClick={() => {
+                  const { worldX, worldY } = ctxMenu;
+                  setCtxMenu(null);
+                  void createLiveNodeAt("table", { x: worldX - 180, y: worldY - 90 });
+                }}
+              >
+                <Icon n="table" s={14} />
+                <span>{t("New Table")}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="canvas-ctx-item"
+                onClick={() => {
+                  const { worldX, worldY } = ctxMenu;
+                  setCtxMenu(null);
+                  void createLiveNodeAt("attachment", { x: worldX - 140, y: worldY - 80 });
+                }}
+              >
+                <Icon n="paperclip" s={14} />
+                <span>{t("Add File")}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="canvas-ctx-item"
+                onClick={() => {
+                  const { worldX, worldY } = ctxMenu;
+                  setCtxMenu(null);
+                  const id = spawnDraftTurn([], [], { x: worldX - 160, y: worldY - 80 });
+                  setSelectedCardId(id);
+                }}
+              >
+                <Icon n="chat" s={14} />
+                <span>{t("Ask AI")}</span>
+              </button>
+              <div class="canvas-ctx-sep" />
+              <button
+                type="button"
+                role="menuitem"
+                class="canvas-ctx-item"
+                onClick={() => {
+                  setCtxMenu(null);
+                  fitView();
+                }}
+              >
+                <Icon n="fit" s={14} />
+                <span>{t("Fit")}</span>
+                <span class="canvas-ctx-kbd">F</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="canvas-ctx-item"
+                onClick={() => {
+                  setCtxMenu(null);
+                  void handleAutoLayout();
+                }}
+              >
+                <Icon n="layout" s={14} />
+                <span>{t("Layout")}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="canvas-ctx-item"
+                onClick={() => {
+                  setCtxMenu(null);
+                  setCam((c) => ({ ...c, scale: 1 }));
+                }}
+              >
+                <Icon n="refresh" s={14} />
+                <span>{t("Reset zoom (100%)")}</span>
+                <span class="canvas-ctx-kbd">0</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Drag Ghost for Creation Dock */}
       {paletteDrag && paletteDrag.moved && (
         <div
           class="palette-ghost"
           data-kind={paletteDrag.kind}
-          style={`left:${paletteDrag.clientX}px;top:${paletteDrag.clientY}px;border-color:${paletteDrag.color || "var(--accent)"};`}
+          style={`left:${paletteDrag.clientX}px;top:${paletteDrag.clientY}px;`}
         >
-          <strong style="font-size:12.5px">{paletteDrag.label}</strong>
+          <strong style="font-size:13px">{paletteDrag.label}</strong>
           <span class="xs muted">
             {paletteDrag.targetCardId ? t("Drop on card to connect") : t("Release to place here")}
           </span>
@@ -2701,16 +3009,16 @@ export function CanvasView({
         </div>
         <div class="modal-body">
           <div class="art-starter-grid">
-            {ARTIFACT_STARTERS.map((st) => (
+            {artifactStarters.map((st) => (
               <button
                 key={st.type}
                 type="button"
                 class="art-starter-card"
                 onClick={() => void handlePickArtifactStarter(st)}
               >
-                <div class="row" style="justify-content:space-between;width:100%">
+                <div class="row gap-1" style="width:100%">
+                  <Icon n={st.icon} s={15} />
                   <strong>{st.label}</strong>
-                  <span class="pill xs mono">{st.type.toUpperCase()}</span>
                 </div>
                 <span class="xs muted">{st.desc}</span>
               </button>

@@ -158,7 +158,7 @@ function SelfDevicePanel({
 
       <div class="meta-inline xs muted">
         <span class="mono">{status.self.os}/{status.self.arch}</span>
-        <span>·</span>
+        <span class="meta-div" aria-hidden="true" />
         <span class="mono">
           {status.self.p2p_port != null
             ? `UDP :${status.self.p2p_port}`
@@ -166,19 +166,19 @@ function SelfDevicePanel({
         </span>
         {status.self.description && (
           <>
-            <span>·</span>
+            <span class="meta-div" aria-hidden="true" />
             <span class="truncate">{status.self.description}</span>
           </>
         )}
         {status.self.domain && (
           <>
-            <span>·</span>
+            <span class="meta-div" aria-hidden="true" />
             <span class="mono">{status.self.domain}</span>
           </>
         )}
         {isClustered && (
           <>
-            <span>·</span>
+            <span class="meta-div" aria-hidden="true" />
             <span class="row gap-1">
               <span class="mono">{status.cluster_id.slice(0, 12)}…</span>
               <CopyBtn text={status.cluster_id} />

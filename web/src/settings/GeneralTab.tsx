@@ -354,7 +354,7 @@ function PoolBar({ label, used, limit, extra }: { label: string; used: number; l
         <span class="muted">{label}</span>
         <span class="mono">
           {used} / {limit}
-          {extra ? ` · ${extra}` : ""}
+          {extra ? ` (${extra})` : ""}
         </span>
       </div>
       <div class="pool-track">
@@ -450,7 +450,10 @@ function RuntimePanel() {
               DB {formatBytesCompact(rt.storage.db_bytes)} + WAL {formatBytesCompact(rt.storage.wal_bytes)}
             </span>
             <span>
-              {rt.pools.active_branches} {t("branches")} · {rt.pools.codemode_tasks.active} {t("tasks")}
+              {rt.pools.active_branches} {t("branches")}
+            </span>
+            <span>
+              {rt.pools.codemode_tasks.active} {t("tasks")}
             </span>
           </div>
 
@@ -488,7 +491,7 @@ function RuntimePanel() {
                     label="DB / WAL / SHM"
                     value={`${formatBytesCompact(rt.storage.db_bytes)} / ${formatBytesCompact(rt.storage.wal_bytes)} / ${formatBytesCompact(rt.storage.shm_bytes)}`}
                   />
-                  <Kv label="Schema / Mode" value={`v${rt.storage.user_version} · ${rt.storage.journal_mode}`} />
+                  <Kv label="Schema / Mode" value={`v${rt.storage.user_version} / ${rt.storage.journal_mode}`} />
                   <Kv
                     label={`Pages / ${t("freelist")}`}
                     value={`${rt.storage.page_count}×${rt.storage.page_size}B (${rt.storage.freelist_count})`}
@@ -503,7 +506,7 @@ function RuntimePanel() {
                   />
                   <Kv
                     label={t("Writer batching")}
-                    value={`${rt.storage.writer.write_batches_total} ${t("batches")} · ${t("avg")} ${rt.storage.writer.avg_batch_size} · ${rt.storage.writer.last_commit_ms}/${rt.storage.writer.max_commit_ms}ms · ${t("queue")} ${rt.storage.writer.queue_depth}`}
+                    value={`${rt.storage.writer.write_batches_total} ${t("batches")}, ${t("avg")} ${rt.storage.writer.avg_batch_size}, ${rt.storage.writer.last_commit_ms}/${rt.storage.writer.max_commit_ms}ms, ${t("queue")} ${rt.storage.writer.queue_depth}`}
                   />
                 </div>
               </div>
@@ -541,7 +544,7 @@ function RuntimePanel() {
                   />
                 </div>
                 <div class="meta-inline mono xs muted" style="padding-top:4px">
-                  <span>{t("SSE streams")}: global {rt.pools.sse.global_subscribers} · branch {rt.pools.sse.branch_subscribers} · drafts {rt.pools.sse.active_drafts} ({formatBytesCompact(rt.pools.sse.active_draft_bytes)})</span>
+                  <span>{t("SSE streams")}: global {rt.pools.sse.global_subscribers}, branch {rt.pools.sse.branch_subscribers}, drafts {rt.pools.sse.active_drafts} ({formatBytesCompact(rt.pools.sse.active_draft_bytes)})</span>
                   <span>{t("lagged")}: {rt.pools.sse.lagged_resyncs}</span>
                   <span>{t("dedups")}: {rt.pools.sse.relayed_dedups}</span>
                 </div>
@@ -959,9 +962,15 @@ function MacPermissionsPanel({
       <div class="muted small">{t("Grant once for unattended runs; permissions apply to MyGo Harness.app and its child commands.")}</div>
 
       {snap?.can_prompt_gui && (
-        <div class="probe-box small muted">
-          {t("Tip: Items like Full Disk Access, Developer Tools and App Management never appear automatically — click \"Locate MyGo Harness.app\" and drag MyGo Harness.app into the Settings list (or click '+'). If macOS asks to \"Quit & Reopen\", click \"Later\" and use \"Restart to apply\" once done.")}
-        </div>
+        <details class="release-settings-details">
+          <summary class="release-settings-summary">
+            <Icon n="chevron" s={12} cls="chev" />
+            <span>{t("Setup guide")}</span>
+          </summary>
+          <div class="probe-box small muted" style="margin-top:8px">
+            {t("Tip: Items like Full Disk Access, Developer Tools and App Management never appear automatically — click \"Locate MyGo Harness.app\" and drag MyGo Harness.app into the Settings list (or click '+'). If macOS asks to \"Quit & Reopen\", click \"Later\" and use \"Restart to apply\" once done.")}
+          </div>
+        </details>
       )}
 
       {snap && (
@@ -972,7 +981,7 @@ function MacPermissionsPanel({
             </span>
             <span class={snap.signing.persists_across_updates ? "pill pill-succeeded" : "pill pill-paused"}>
               {snap.signing.persists_across_updates
-                ? `${signingModeLabel} · ${t("Persists across updates")}`
+                ? `${signingModeLabel} (${t("Persists across updates")})`
                 : signingModeLabel}
             </span>
           </div>
@@ -1065,6 +1074,26 @@ export function GeneralTab({
   onSignOut: () => void;
 }) {
   const { t } = useI18n();
+  const [gcBusy, setGcBusy] = useState(false);
+
+  const handleStorageCleanup = async () => {
+    if (gcBusy) return;
+    setGcBusy(true);
+    try {
+      const res = await apiFetch<{ removed_commits: number }>("/graph/gc", { method: "POST" });
+      onToast?.(
+        res.removed_commits > 0
+          ? `${t("Cleaned orphan commits")}: ${res.removed_commits}`
+          : t("No unreachable orphan commits to clean"),
+        "ok"
+      );
+    } catch (e) {
+      onToast?.(errorMessage(e), "danger");
+    } finally {
+      setGcBusy(false);
+    }
+  };
+
   return (
     <div class="tab-stack">
       <SoftwareUpdatesPanel
@@ -1119,6 +1148,20 @@ export function GeneralTab({
             </button>
           ))}
         </div>
+      </SettingRow>
+      <SettingRow
+        title={t("Storage maintenance")}
+        desc={t("Clean up unused history records")}
+      >
+        <button
+          type="button"
+          class="btn-ghost btn-sm"
+          disabled={gcBusy}
+          onClick={() => void handleStorageCleanup()}
+        >
+          <Icon n="trash" s={13} />
+          <span>{gcBusy ? t("Cleaning…") : t("Clean up")}</span>
+        </button>
       </SettingRow>
       <SettingRow
         title={t("API Documentation")}

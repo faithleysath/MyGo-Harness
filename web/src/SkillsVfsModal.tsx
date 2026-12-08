@@ -2,6 +2,7 @@ import type { TargetedKeyboardEvent } from "preact";
 import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
 import { apiFetch, errorMessage, formatBytesCompact } from "./api.ts";
 import { useI18n } from "./i18n.ts";
+import type { Msg } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
 import type { SkillDetailResp, SkillSummary, VfsEntryInfo, VfsReadResp } from "./types.ts";
 import { InlineConfirm, ModalDialog } from "./ui.tsx";
@@ -16,9 +17,9 @@ export interface SkillsVfsModalProps {
   onClose: () => void;
 }
 
-const SKILL_TEMPLATES: Record<string, { label: string; description: string; content: string }> = {
+const SKILL_TEMPLATES: Record<string, { labelKey: Msg; description: string; content: string }> = {
   blank: {
-    label: "Blank Skill",
+    labelKey: "Blank Skill",
     description: "Reusable workflow instructions and scripts",
     content: `---
 name: my-skill
@@ -31,32 +32,32 @@ Describe when the agent should read this skill and the exact steps to follow.
 `,
   },
   "html-artifact": {
-    label: "HTML Artifact Craft",
+    labelKey: "Interactive Web Guide",
     description: "High-craft single-page interactive HTML/CSS/JS artifacts with crisp typography",
     content: `---
 name: html-artifact-craft
-description: Design and build high-craft interactive HTML/CSS/JS artifacts inside MyGo VFS
+description: Design and build high-craft interactive HTML/CSS/JS artifacts
 ---
 
-# HTML Artifact Craft
+# Interactive Web Guide
 
 When creating or updating an HTML Artifact under \`/artifacts/<cnd_id>/\`:
 
 1. Keep styling self-contained in \`index.html\` or local \`style.css\` / \`app.js\` (no broken CDN assumptions).
 2. Use generous whitespace, high-contrast typography, responsive grid layout, and subtle motion.
 3. Prefer interactive controls (tabs, filters, charts, live state) over static walls of text.
-4. After writing files with \`vfs.write\`, ALWAYS call \`nodes.snapshot(nodeId, "<short summary>")\` and resolve handled comments via \`nodes.resolveComment(commentId, reply)\`.
+4. After writing files with \`vfs.write\`, call \`nodes.snapshot(nodeId, "<short summary>")\` and resolve handled comments via \`nodes.resolveComment(commentId, reply)\`.
 `,
   },
   "slides-deck": {
-    label: "Slides Deck Designer",
+    labelKey: "Slide Deck Guide",
     description: "Create crisp executive slide decks in deck.json format",
     content: `---
 name: slides-deck-designer
 description: Author clean 16:9 presentation decks stored as deck.json artifacts
 ---
 
-# Slides Deck Designer
+# Slide Deck Guide
 
 Write \`deck.json\` inside \`/artifacts/<cnd_id>/deck.json\` with this schema:
 
@@ -361,27 +362,28 @@ export function SkillsVfsModal({
   };
 
   const breadcrumbs = useMemo(() => {
-    if (vfsDir === "/") return [{ label: "/", path: "/" }];
+    const rootLabel = t("Root");
+    if (vfsDir === "/") return [{ label: rootLabel, path: "/" }];
     const parts = vfsDir.split("/").filter(Boolean);
-    const out = [{ label: "/", path: "/" }];
+    const out = [{ label: rootLabel, path: "/" }];
     let acc = "";
     for (const p of parts) {
       acc += `/${p}`;
       out.push({ label: p, path: acc });
     }
     return out;
-  }, [vfsDir]);
+  }, [vfsDir, t]);
 
   return (
     <ModalDialog
       open={open}
       onClose={onClose}
-      ariaLabel={t("Skills & Distributed VFS")}
+      ariaLabel={t("Skills & Files")}
       className="modal skills-vfs-modal"
     >
       <div class="modal-head">
         <div class="row gap-2">
-          <span class="modal-title">{t("Skills & Distributed VFS")}</span>
+          <span class="modal-title">{t("Skills & Files")}</span>
           <div class="wb-seg">
             <button
               type="button"
@@ -397,7 +399,7 @@ export function SkillsVfsModal({
               onClick={() => setTab("vfs")}
             >
               <Icon n="folder" s={13} />
-              <span>{t("Virtual FS")}</span>
+              <span>{t("Workspace Files")}</span>
             </button>
           </div>
         </div>
@@ -410,7 +412,7 @@ export function SkillsVfsModal({
         <div class="sv-body">
           <div class="sv-sidebar">
             <div class="sv-sidebar-head">
-              <span class="xs muted mono">/skills/</span>
+              <span class="small muted" style="font-weight:500">{t("All skills")}</span>
               <button
                 type="button"
                 class="btn-primary btn-xs"
@@ -426,7 +428,7 @@ export function SkillsVfsModal({
                 <input
                   type="text"
                   class="canvas-inline-input mono"
-                  placeholder="e.g. landing-page"
+                  placeholder="landing-page"
                   value={newSkillName}
                   autoFocus
                   onInput={(e) => setNewSkillName(e.currentTarget.value)}
@@ -442,7 +444,7 @@ export function SkillsVfsModal({
                 >
                   {Object.entries(SKILL_TEMPLATES).map(([k, v]) => (
                     <option key={k} value={k}>
-                      {v.label}
+                      {t(v.labelKey)}
                     </option>
                   ))}
                 </select>
@@ -462,7 +464,7 @@ export function SkillsVfsModal({
                 <div class="muted small" style="padding:16px;text-align:center">{t("Loading…")}</div>
               )}
               {!skillsLoading && skills.length === 0 && (
-                <div class="muted small" style="padding:16px">
+                <div class="muted small" style="padding:20px;text-align:center">
                   {t("No global skills yet. Create one to share reusable instructions & scripts across all branches and cluster nodes.")}
                 </div>
               )}
@@ -474,8 +476,7 @@ export function SkillsVfsModal({
                   onClick={() => setSelectedSkill(sk.name)}
                 >
                   <div class="sv-item-top">
-                    <span class="mono" style="font-weight:600;font-size:12.5px">{sk.name}</span>
-                    <span class="pill xs mono">r{sk.rev}</span>
+                    <span class="truncate" style="font-weight:600;font-size:13px">{sk.name}</span>
                   </div>
                   <div class="xs muted truncate">{sk.description || t("No description")}</div>
                 </button>
@@ -595,8 +596,8 @@ export function SkillsVfsModal({
                   }}
                 />
                 <div class="wb-code-foot xs muted">
-                  <span class="mono">/skills/{selectedSkill}/{activeSkillFile}</span>
-                  <span>{t("Global skills sync via SQLite VFS and inject incremental deltas without busting prompt cache.")}</span>
+                  <span class="mono">{activeSkillFile}</span>
+                  <span>{isSkillDirty ? t("Unsaved") : t("Saved")}</span>
                 </div>
               </>
             ) : (
@@ -737,14 +738,8 @@ export function SkillsVfsModal({
               <>
                 <div class="wb-code-bar">
                   <div class="row gap-2 truncate">
-                    <span class="mono" style="font-weight:600;font-size:12.5px">{selectedVfsPath}</span>
-                    <span class="pill xs mono">rev {vfsFileMeta.rev}</span>
-                    <span class="xs muted mono">{vfsFileMeta.mime_type}</span>
-                    {vfsFileMeta.content_hash && (
-                      <span class="xs muted mono" title={vfsFileMeta.content_hash}>
-                        b3:{vfsFileMeta.content_hash.slice(0, 8)}
-                      </span>
-                    )}
+                    <span class="mono truncate" style="font-weight:600;font-size:13px">{vfsFileMeta.name}</span>
+                    <span class="xs muted mono">{formatBytesCompact(vfsFileMeta.byte_len)}</span>
                   </div>
                   {!vfsIsBinary && (
                     <button

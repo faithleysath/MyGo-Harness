@@ -79,7 +79,7 @@ export function JoinClusterForm({
         const baseNotice = `${t("Joined cluster via")} ${res.peer.name || res.peer.node_id} (${t(presetLabelKey(res.preset))})`;
         onNotice(
           renamedParts.length > 0
-            ? `${baseNotice} · ${t("Auto-renamed due to name conflicts:")} ${renamedParts.join(", ")}`
+            ? `${baseNotice}; ${t("Auto-renamed due to name conflicts:")} ${renamedParts.join(", ")}`
             : baseNotice
         );
       },

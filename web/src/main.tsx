@@ -167,7 +167,6 @@ function TokenGate({
         <div class="brand">
           <BrandMark size={24} />
           <span class="brand-name">MyGo</span>
-          <span class="brand-tag">Harness</span>
         </div>
         <p class="muted">{t("Enter the daemon TCP Bearer token to connect.")}</p>
         {err && <div class="err-inline">{err}</div>}
@@ -227,10 +226,10 @@ function TopBar({
   onSelectTab,
   onOpenBranchAction,
   onOpenSidebar,
+  onOpenSearch,
   onPatchBranch,
   onForkBranch,
   onCompactBranch,
-  onOpenSkillsVfs,
 }: {
   branch: BranchInfo | null;
   runningBranchCount: number;
@@ -245,13 +244,13 @@ function TopBar({
   onSelectTab: (tab: MainTab) => void;
   onOpenBranchAction?: (mount: SidebarExtMount) => void;
   onOpenSidebar: () => void;
+  onOpenSearch?: () => void;
   onPatchBranch: (
     bid: string,
     patch: Partial<Pick<BranchInfo, "title" | "model_id" | "reasoning_effort" | "cache_ttl" | "head_commit_id">>
   ) => void;
   onForkBranch: (bid: string) => void;
   onCompactBranch?: (bid: string) => void;
-  onOpenSkillsVfs?: () => void;
 }) {
   const { locale, t } = useI18n();
   const [title, setTitle] = useState(branch?.title || "");
@@ -265,6 +264,7 @@ function TopBar({
   }, [branch?.id, branch?.title]);
 
   const isBusy = branch?.status === "running" || branch?.status === "pausing";
+  const showStatusPill = Boolean(branch && (isBusy || branch.status === "paused"));
 
   const startEditTitle = () => {
     if (!branch) return;
@@ -294,174 +294,176 @@ function TopBar({
 
   return (
     <header class="topbar-shell">
-      <div class="topbar-row">
-        <div class="topbar-left">
-          <button
-            type="button"
-            class={`btn-icon ${sidebarCollapsed ? "" : "mobile-only"}`}
-            title={t("Show branches")}
-            aria-label={t("Show branches")}
-            onClick={onOpenSidebar}
-          >
-            <Icon n="sidebar" s={16} />
-          </button>
+      <div class="topbar-left">
+        <button
+          type="button"
+          class={`btn-icon ${sidebarCollapsed ? "" : "mobile-only"}`}
+          title={t("Show branches")}
+          aria-label={t("Show branches")}
+          onClick={onOpenSidebar}
+        >
+          <Icon n="sidebar" s={16} />
+        </button>
 
-          {branch ? (
-            editingTitle ? (
-              <input
-                ref={titleInputRef}
-                class="title-input-edit"
-                placeholder={t("Untitled branch")}
-                value={title}
-                onCompositionStart={ime.onCompositionStart}
-                onCompositionEnd={ime.onCompositionEnd}
-                onInput={(e) => setTitle(e.currentTarget.value)}
-                onBlur={commitTitle}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !ime.isImeEnter(e)) e.currentTarget.blur();
-                  else if (e.key === "Escape") {
-                    e.preventDefault();
-                    cancelTitle();
-                  }
-                }}
-              />
-            ) : (
-              <button
-                type="button"
-                class="title-display"
-                title={t("Rename branch")}
-                onClick={startEditTitle}
-              >
-                <span class={`truncate ${!branch.title ? "muted" : ""}`}>
-                  {branch.title || t("Untitled branch")}
-                </span>
-                <Icon n="pencil" s={12} cls="title-edit-icon" />
-              </button>
-            )
+        {branch ? (
+          editingTitle ? (
+            <input
+              ref={titleInputRef}
+              class="title-input-edit"
+              placeholder={t("Untitled branch")}
+              value={title}
+              onCompositionStart={ime.onCompositionStart}
+              onCompositionEnd={ime.onCompositionEnd}
+              onInput={(e) => setTitle(e.currentTarget.value)}
+              onBlur={commitTitle}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !ime.isImeEnter(e)) e.currentTarget.blur();
+                else if (e.key === "Escape") {
+                  e.preventDefault();
+                  cancelTitle();
+                }
+              }}
+            />
           ) : (
-            <span class="title-display muted">{t("Global Canvas")}</span>
-          )}
-
-          <div class="topbar-meta">
-            {branch && (
-              <span class={`pill pill-${branch.status}`}>
-                {isBusy && <span class="pulse-dot" />}
-                {statusText(branch.status, locale)}
+            <button
+              type="button"
+              class="title-display"
+              title={t("Rename branch")}
+              onClick={startEditTitle}
+            >
+              <span class={`truncate ${!branch.title ? "muted" : ""}`}>
+                {branch.title || t("Untitled branch")}
               </span>
-            )}
-            {runningBranchCount > 1 && (
-              <span class="pill pill-running hide-mobile">
-                {runningBranchCount} {t("branches running")}
-              </span>
-            )}
-            {runnerNodeName && (
-              <span class="pill hide-mobile" title={t("Running on")}>@{runnerNodeName}</span>
-            )}
-            {hasHiddenError && (
-              <button
-                type="button"
-                class="pill pill-error err-reopen-pill"
-                onClick={onReopenError}
-              >
-                <Icon n="alert" s={11} />
-                <span>{t("Show error")}</span>
-              </button>
-            )}
-            {branch && sseStatus === "reconnecting" && (
-              <span class="pill pill-paused">{t("reconnecting")}</span>
-            )}
-          </div>
-        </div>
+              <Icon n="pencil" s={12} cls="title-edit-icon" />
+            </button>
+          )
+        ) : (
+          <span class="title-display">{t("Global Canvas")}</span>
+        )}
 
-        <div class="topbar-right">
-          {onOpenSkillsVfs && (
+        <div class="topbar-meta">
+          {showStatusPill && branch && (
+            <span class={`pill pill-${branch.status}`}>
+              {isBusy && <span class="pulse-dot" />}
+              {statusText(branch.status, locale)}
+            </span>
+          )}
+          {runningBranchCount > 1 && (
+            <span class="pill pill-running hide-mobile">
+              {runningBranchCount} {t("branches running")}
+            </span>
+          )}
+          {runnerNodeName && (
+            <span class="pill hide-mobile" title={t("Running on")}>@{runnerNodeName}</span>
+          )}
+          {hasHiddenError && (
             <button
               type="button"
-              class="btn-ghost btn-xs"
-              title={t("Global Skills & Distributed VFS")}
-              onClick={onOpenSkillsVfs}
+              class="pill pill-error err-reopen-pill"
+              onClick={onReopenError}
             >
-              <Icon n="bookOpen" s={13} />
-              <span class="hide-mobile">{t("Skills & VFS")}</span>
+              <Icon n="alert" s={12} />
+              <span>{t("Show error")}</span>
             </button>
           )}
-          {branch &&
-            branchActions &&
-            branchActions.map((act) => {
-              const label = act.label === "Migrate Node" ? t("Migrate Node") : act.label;
-              return (
-                <button
-                  key={act.key}
-                  type="button"
-                  class="btn-ghost btn-xs"
-                  title={label}
-                  onClick={() => onOpenBranchAction?.(act)}
-                >
-                  <Icon n="bolt" s={12} />
-                  <span class="hide-mobile">{label}</span>
-                </button>
-              );
-            })}
-          {branch && branch.head_commit_id && onCompactBranch && (
-            <button
-              type="button"
-              class="btn-ghost btn-xs"
-              title={t("Compact older turns into a checkpoint")}
-              onClick={() => onCompactBranch(branch.id)}
-            >
-              <Icon n="layers" s={12} />
-              <span class="hide-mobile">{t("Compact")}</span>
-            </button>
-          )}
-          {branch && (
-            <button
-              type="button"
-              class="btn-icon"
-              title={t("Fork branch")}
-              aria-label={t("Fork branch")}
-              onClick={() => onForkBranch(branch.id)}
-            >
-              <Icon n="gitBranch" s={15} />
-            </button>
+          {branch && sseStatus === "reconnecting" && (
+            <span class="pill pill-paused">{t("reconnecting")}</span>
           )}
         </div>
       </div>
 
-      <nav class="view-tabs">
-        <button
-          type="button"
-          class={`view-tab ${activeTab === "canvas" ? "active" : ""}`}
-          onClick={() => onSelectTab("canvas")}
-        >
-          <Icon n="network" s={14} />
-          <span>{t("Canvas")}</span>
-        </button>
-        <button
-          type="button"
-          class={`view-tab ${activeTab === "chat" ? "active" : ""}`}
-          onClick={() => onSelectTab("chat")}
-        >
-          <Icon n="chat" s={14} />
-          <span>{t("Chat")}</span>
-        </button>
-        <button
-          type="button"
-          class={`view-tab ${activeTab === "trace" ? "active" : ""}`}
-          onClick={() => onSelectTab("trace")}
-        >
-          <Icon n="activity" s={14} />
-          <span>{t("Trace")}</span>
-          {itemCount > 0 && <span class="tab-count mono">{itemCount}</span>}
-        </button>
-        <button
-          type="button"
-          class={`view-tab ${activeTab === "context" ? "active" : ""}`}
-          onClick={() => onSelectTab("context")}
-        >
-          <Icon n="layers" s={14} />
-          <span>{t("Context")}</span>
-        </button>
-      </nav>
+      {branch && (
+        <nav class="topbar-center" aria-label={t("View mode")}>
+          <div class="topbar-seg">
+            <button
+              type="button"
+              class={`topbar-seg-btn ${activeTab === "canvas" ? "active" : ""}`}
+              onClick={() => onSelectTab("canvas")}
+            >
+              <Icon n="network" s={13} />
+              <span>{t("Canvas")}</span>
+            </button>
+            <button
+              type="button"
+              class={`topbar-seg-btn ${activeTab === "chat" ? "active" : ""}`}
+              onClick={() => onSelectTab("chat")}
+            >
+              <Icon n="chat" s={13} />
+              <span>{t("Chat")}</span>
+            </button>
+            <button
+              type="button"
+              class={`topbar-seg-btn ${activeTab === "trace" ? "active" : ""}`}
+              onClick={() => onSelectTab("trace")}
+            >
+              <Icon n="activity" s={13} />
+              <span>{t("Trace")}</span>
+              {itemCount > 0 && <span class="tab-count mono">{itemCount}</span>}
+            </button>
+            <button
+              type="button"
+              class={`topbar-seg-btn ${activeTab === "context" ? "active" : ""}`}
+              onClick={() => onSelectTab("context")}
+            >
+              <Icon n="layers" s={13} />
+              <span>{t("Context")}</span>
+            </button>
+          </div>
+        </nav>
+      )}
+
+      <div class="topbar-right">
+        {sidebarCollapsed && onOpenSearch && (
+          <button
+            type="button"
+            class="btn-icon"
+            title={`${t("Search branches & nodes")} (⌘K)`}
+            aria-label={t("Search branches & nodes")}
+            onClick={onOpenSearch}
+          >
+            <Icon n="search" s={15} />
+          </button>
+        )}
+        {branch &&
+          branchActions &&
+          branchActions.map((act) => {
+            const label = act.label === "Migrate Node" ? t("Migrate Node") : act.label;
+            return (
+              <button
+                key={act.key}
+                type="button"
+                class="btn-ghost btn-xs"
+                title={label}
+                onClick={() => onOpenBranchAction?.(act)}
+              >
+                <Icon n="bolt" s={12} />
+                <span class="hide-mobile">{label}</span>
+              </button>
+            );
+          })}
+        {branch && branch.head_commit_id && onCompactBranch && (
+          <button
+            type="button"
+            class="btn-ghost btn-xs"
+            title={t("Compact older turns into a checkpoint")}
+            onClick={() => onCompactBranch(branch.id)}
+          >
+            <Icon n="layers" s={12} />
+            <span class="hide-mobile">{t("Compact")}</span>
+          </button>
+        )}
+        {branch && (
+          <button
+            type="button"
+            class="btn-icon"
+            title={t("Fork branch")}
+            aria-label={t("Fork branch")}
+            onClick={() => onForkBranch(branch.id)}
+          >
+            <Icon n="gitBranch" s={15} />
+          </button>
+        )}
+      </div>
     </header>
   );
 }
@@ -819,9 +821,9 @@ function App() {
 
   useEffect(() => {
     if (PROXIED_NODE_ID) {
-      document.title = `[${remoteViewName}] MyGo Harness`;
+      document.title = `[${remoteViewName}] MyGo`;
     } else {
-      document.title = "MyGo Harness";
+      document.title = "MyGo";
     }
   }, [remoteViewName]);
 
@@ -865,7 +867,7 @@ function App() {
                   aria-hidden="true"
                 />
                 <strong>{t("Remote view")}</strong>
-                <span class="remote-view-sep">·</span>
+                <span class="meta-div" aria-hidden="true" />
                 <span class="truncate">
                   {t("Viewing as")} <strong>{remoteViewName}</strong>
                   {hostNodeName ? ` (${t("via")} ${hostNodeName})` : ""}
@@ -891,6 +893,7 @@ function App() {
               branches={store.branches}
               extMounts={sidebarExtMounts}
               activeExtKey={activeExtMount?.key ?? null}
+              activeTab={activeTab}
               activeId={store.activeId}
               open={sidebarOpen}
               collapsed={sidebarCollapsed}
@@ -906,6 +909,10 @@ function App() {
               onSelect={(id) => {
                 setActiveExtMount(null);
                 selectBranch(id);
+              }}
+              onOpenCanvas={() => {
+                setActiveExtMount(null);
+                setActiveTab("canvas");
               }}
               onSelectExt={(m) => setActiveExtMount(m)}
               onCreate={() => {
@@ -974,10 +981,10 @@ function App() {
                     onSelectTab={setActiveTab}
                     onOpenBranchAction={(m) => setActionModalMount(m)}
                     onOpenSidebar={openSidebar}
+                    onOpenSearch={handleOpenGlobalSearch}
                     onPatchBranch={patchBranch}
                     onForkBranch={handleForkBranch}
                     onCompactBranch={handleCompactBranch}
-                    onOpenSkillsVfs={() => openSkillsModal("skills")}
                   />
                   {effectiveBannerErr && parsedErr && (
                     <div class="status-banner" role="alert">
@@ -1153,7 +1160,6 @@ function App() {
                     <div class="brand">
                       <BrandMark size={26} />
                       <span class="brand-name">MyGo</span>
-                      <span class="brand-tag">Harness</span>
                     </div>
                     {availableModelsCount === 0 ? (
                       <>

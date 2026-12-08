@@ -145,8 +145,8 @@ export function CallTelemetryDetail({
             <span>
               {formatBytesCompact(call.request_bytes)}
               {call.tx_bytes_per_sec ? ` (${formatRate(call.tx_bytes_per_sec)})` : ""}
-              {m?.request_media_bytes ? ` · ${t("media")} ${formatBytesCompact(m.request_media_bytes)}` : ""}
-              {m?.streamed ? ` · ${t("streamed")}` : ""}
+              {m?.request_media_bytes ? `, ${t("media")} ${formatBytesCompact(m.request_media_bytes)}` : ""}
+              {m?.streamed ? `, ${t("streamed")}` : ""}
             </span>
           </div>
         )}
@@ -156,7 +156,7 @@ export function CallTelemetryDetail({
             <span>
               {formatBytesCompact(call.response_bytes)}
               {call.rx_bytes_per_sec ? ` (${formatRate(call.rx_bytes_per_sec)})` : ""}
-              {m?.sse_events ? ` · ${m.sse_events} SSE` : ""}
+              {m?.sse_events ? `, ${m.sse_events} SSE` : ""}
             </span>
           </div>
         )}

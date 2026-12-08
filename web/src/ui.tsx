@@ -532,6 +532,9 @@ export function ModalDialog({
       if (!dialog.open) {
         try {
           dialog.showModal();
+          if (!dialog.querySelector("[autofocus]")) {
+            dialog.focus({ preventScroll: true });
+          }
         } catch {
           dialog.setAttribute("open", "");
         }
@@ -627,7 +630,7 @@ export function ModalDialog({
   >;
 
   return (
-    <dialog ref={dialogRef} class={`ui-dialog ${className}`} aria-label={ariaLabel} {...closedByProps}>
+    <dialog ref={dialogRef} tabIndex={-1} class={`ui-dialog ${className}`} aria-label={ariaLabel} {...closedByProps}>
       {children}
     </dialog>
   );

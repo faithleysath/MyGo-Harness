@@ -55,8 +55,8 @@ var style=document.createElement('style');
 style.textContent=[
   '.__mygo_hover{outline:2px solid #6366f1 !important;outline-offset:2px !important;cursor:crosshair !important;}',
   '.__mygo_tip{position:fixed;z-index:2147483646;pointer-events:none;background:#18181b;color:#fff;font:600 11px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;padding:3px 7px;border-radius:6px;box-shadow:0 4px 12px rgba(0,0,0,.28);max-width:260px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:none;}',
-  '.__mygo_pin{position:absolute;z-index:2147483645;width:24px;height:24px;border-radius:999px;background:#6366f1;color:#fff;border:2px solid #fff;box-shadow:0 3px 10px rgba(0,0,0,.32);font:700 11px/20px system-ui,-apple-system,sans-serif;text-align:center;cursor:pointer;transform:translate(-50%,-50%);transition:transform .14s ease,background .14s ease;}',
-  '.__mygo_pin:hover,.__mygo_pin.is-active{transform:translate(-50%,-50%) scale(1.18);background:#4f46e5;box-shadow:0 0 0 4px rgba(99,102,241,.32),0 4px 12px rgba(0,0,0,.35);}',
+  '.__mygo_pin{all:unset;position:absolute !important;z-index:2147483645 !important;box-sizing:border-box !important;width:24px !important;height:24px !important;min-width:24px !important;padding:0 !important;margin:0 !important;border-radius:999px !important;background:#4d6bfe !important;color:#fff !important;border:2px solid #fff !important;box-shadow:0 3px 10px rgba(0,0,0,.28) !important;font:600 12px/1 -apple-system,BlinkMacSystemFont,sans-serif !important;display:inline-flex !important;align-items:center !important;justify-content:center !important;cursor:pointer !important;transform:translate(-50%,-50%) !important;transition:transform .14s ease,background .14s ease !important;}',
+  '.__mygo_pin:hover,.__mygo_pin.is-active{transform:translate(-50%,-50%) scale(1.16) !important;background:#3d5af1 !important;box-shadow:0 0 0 4px rgba(77,107,254,.3),0 4px 12px rgba(0,0,0,.32) !important;}',
   '.__mygo_pin_layer{position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;z-index:2147483644;}',
   '.__mygo_pin_layer .__mygo_pin{pointer-events:auto;}'
 ].join('');
@@ -560,7 +560,7 @@ export function ArtifactPreview({
           <div class="art-slides-nav">
             <button
               type="button"
-              class="btn-ghost btn-xs"
+              class="btn-icon btn-xs"
               disabled={clampedSlide <= 0}
               onClick={(e) => {
                 e.stopPropagation();
@@ -574,7 +574,7 @@ export function ArtifactPreview({
             </span>
             <button
               type="button"
-              class="btn-ghost btn-xs"
+              class="btn-icon btn-xs"
               disabled={clampedSlide >= deck.slides.length - 1}
               onClick={(e) => {
                 e.stopPropagation();
