@@ -11,7 +11,7 @@ MyGo 早期私有集群模型依赖全网共享的一把 32 字节对称 `cluste
 ## 决策
 
 1. **全栈后量子密码体系（NIST FIPS 203/204/205）**：
-   - **传输层抗 HNDL**：`iroh`、`rustls` 与 `reqwest` 统一从 `ring` 切换至 `aws-lc-rs` 并启用 `prefer-post-quantum`，使全部 QUIC/TLS 1.3 连接与外部 HTTPS 请求默认协商混合后量子密钥交换 `X25519MLKEM768`（见 [ADR-0016](0016-slim-release-toolchain-and-compiler-optimization-boundaries.md)）。
+   - **传输层抗 HNDL**：`iroh`、`rustls` 与 `reqwest` 统一从 `ring` 切换至 `aws-lc-rs`（`rustls >= 0.23.48` 默认优先后量子），使全部 QUIC/TLS 1.3 连接与外部 HTTPS 请求默认协商混合后量子密钥交换 `X25519MLKEM768`（见 [ADR-0016](0016-slim-release-toolchain-and-compiler-optimization-boundaries.md)）。
    - **纯后量子身份解耦**：每台节点持久化独立的 `ML-DSA-65`（FIPS 204）身份密钥对，`node_id = nod_<52位 Crockford Base32>`（256 位 `BLAKE3(alg_id || pk)`），彻底与 `iroh` 传输层 `Ed25519 EndpointId` 解耦，在治理事件与后量子双向挑战握手（`CLUSTER_WIRE_VERSION = 5`）中同时密码学绑定 `(cluster_id, alpn, node_id, iroh_endpoint_id, nonces)`。
 2. **双层主权密钥与多独立 Admin 副章（钱包式主权模型）**：
    - **Root 主印（离线助记词）**：创建集群时生成 24 词 BIP-39 英文助记词，经 `BLAKE3 derive_key` 确定性派生纯哈希后量子签名密钥 `SLH-DSA-SHA2-128s`（FIPS 205），**永不落盘、仅响应返回一次（`Cache-Control: no-store`）**，仅用于创世、授予/吊销 Admin 副章及应急 `RootOverrideNode`。
