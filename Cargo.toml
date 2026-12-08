@@ -28,9 +28,9 @@ postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 rquickjs = { version = "0.14.0", features = ["futures", "disable-assertions"] }
 rusqlite = { version = "0.43", features = ["serde_json", "blob"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 subtle = "2.6"
 tempfile = { version = "3.27.0", default-features = false }
 tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "net", "time", "fs", "process", "io-util"] }
