@@ -147,7 +147,11 @@ pub fn copy_binary(scope: Scope, flags: RenameFlags) -> io::Result<()> {
             outcome.symlink.display()
         );
         if outcome.signing.persists_across_updates {
-            let auth = outcome.signing.authority.as_deref().unwrap_or("local certificate");
+            let auth = outcome
+                .signing
+                .authority
+                .as_deref()
+                .unwrap_or("local certificate");
             println!(
                 "{} signed with {auth} (macOS permissions persist across updates)",
                 crate::Style::stdout().good("signing:")

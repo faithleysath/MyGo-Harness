@@ -11,6 +11,12 @@ use serde_json::{Map, Value};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+use super::{
+    EXEC_OP_TIMEOUT, EXEC_PROBE_TIMEOUT, EXEC_RESP_BODY_MAX, EXEC_RESP_HEADER_MAX,
+    EXEC_SHORT_TIMEOUT, ExecReq, ExecResp, MAX_EXEC_BYTE_PERMITS, MAX_REMOTE_SSE_SUBS,
+    NodePresence, PresenceState, RunClaim, db_get_task, db_kill_task, db_list_tasks,
+    decode_remote_branch, read_exec_frame, wire_error, write_exec_frame,
+};
 use crate::{
     App, Error, Result,
     cluster::{
@@ -24,13 +30,6 @@ use crate::{
     id::{AttachmentId, BranchId, ItemId, McpServerId},
     media,
     store::{Branch, BranchStatus, Db, branch},
-};
-use super::{
-    EXEC_OP_TIMEOUT, EXEC_PROBE_TIMEOUT, EXEC_RESP_BODY_MAX, EXEC_RESP_HEADER_MAX,
-    EXEC_SHORT_TIMEOUT, ExecReq, ExecResp, MAX_EXEC_BYTE_PERMITS, MAX_REMOTE_SSE_SUBS,
-    NodePresence, PresenceState, RunClaim,
-    db_get_task, db_kill_task, db_list_tasks, decode_remote_branch, read_exec_frame,
-    wire_error, write_exec_frame,
 };
 
 #[derive(Clone, Debug)]
@@ -563,7 +562,8 @@ impl ExecPlane {
 
     async fn probe_online_occupancy(&self, bid: BranchId) -> Result<Option<String>> {
         let local_id = self.presence.local_node_id();
-        if let Some((holder, by_claim)) = self.presence.active_claim_holder_excluding(bid, &local_id)
+        if let Some((holder, by_claim)) =
+            self.presence.active_claim_holder_excluding(bid, &local_id)
         {
             if by_claim {
                 return Err(Error::conflict(format!(
@@ -585,7 +585,12 @@ impl ExecPlane {
         };
         let replies = futures_util::future::join_all(online.into_iter().map(|peer_id| {
             let req_ref = &req;
-            async move { (peer_id.clone(), self.exec_rpc(&peer_id, req_ref, EXEC_PROBE_TIMEOUT).await) }
+            async move {
+                (
+                    peer_id.clone(),
+                    self.exec_rpc(&peer_id, req_ref, EXEC_PROBE_TIMEOUT).await,
+                )
+            }
         }))
         .await;
         let local_state = self
@@ -699,7 +704,11 @@ impl ExecPlane {
                         ));
                     }
                     let resp = self
-                        .exec_rpc(&peer.node_id, &ExecReq::StartRun { branch_id: bid }, EXEC_OP_TIMEOUT)
+                        .exec_rpc(
+                            &peer.node_id,
+                            &ExecReq::StartRun { branch_id: bid },
+                            EXEC_OP_TIMEOUT,
+                        )
                         .await?;
                     decode_remote_branch(resp, "StartRun")
                 }
@@ -929,8 +938,12 @@ impl ExecPlane {
         bid: BranchId,
         purpose: GatePurpose,
     ) -> Result<ConnectedGate> {
-        let require_model_caps =
-            matches!(purpose, GatePurpose::Run { require_model_caps: true });
+        let require_model_caps = matches!(
+            purpose,
+            GatePurpose::Run {
+                require_model_caps: true
+            }
+        );
         let is_delete = matches!(purpose, GatePurpose::Delete);
         let max_attempts = if is_delete { 4 } else { 6 };
 
@@ -956,8 +969,7 @@ impl ExecPlane {
             // Run on-demand graph sync BEFORE acquiring the short-lived claim.
             self.sync.sync_graph_on_demand().await?;
 
-            if self.presence.local_owner(bid).is_some()
-                || self.presence.remote_owner(bid).is_some()
+            if self.presence.local_owner(bid).is_some() || self.presence.remote_owner(bid).is_some()
             {
                 let err_msg = if is_delete {
                     "pause the branch and stop active tasks before deleting".to_owned()
@@ -986,24 +998,26 @@ impl ExecPlane {
                 claim_id.clone(),
             );
 
-            let (local_id, local_head_ts, local_vector) =
-                match self.validate_pre_probe_preconditions(bid, purpose, false).await {
-                    Ok(v) => v,
-                    Err(err)
-                        if attempt == 0
-                            && err.0 == axum::http::StatusCode::NOT_FOUND
-                            && !online.is_empty() =>
-                    {
-                        claim_guard.release_now().await;
-                        // Model or provider referenced by this branch may not have arrived yet.
-                        let _ = self.sync.sync_graph_best_effort().await;
-                        continue;
-                    }
-                    Err(err) => {
-                        claim_guard.release_now().await;
-                        return Err(err);
-                    }
-                };
+            let (local_id, local_head_ts, local_vector) = match self
+                .validate_pre_probe_preconditions(bid, purpose, false)
+                .await
+            {
+                Ok(v) => v,
+                Err(err)
+                    if attempt == 0
+                        && err.0 == axum::http::StatusCode::NOT_FOUND
+                        && !online.is_empty() =>
+                {
+                    claim_guard.release_now().await;
+                    // Model or provider referenced by this branch may not have arrived yet.
+                    let _ = self.sync.sync_graph_best_effort().await;
+                    continue;
+                }
+                Err(err) => {
+                    claim_guard.release_now().await;
+                    return Err(err);
+                }
+            };
 
             let online = self.online_exec_run_peers().await;
             if online.is_empty() {
@@ -1168,7 +1182,10 @@ impl ExecPlane {
                 }
             }
 
-            match self.presence.promote_local_claim_to_committing(bid, &claim_id) {
+            match self
+                .presence
+                .promote_local_claim_to_committing(bid, &claim_id)
+            {
                 Ok(()) => {}
                 Err((msg, retryable)) => {
                     claim_guard.release_now().await;
@@ -1209,13 +1226,18 @@ impl ExecPlane {
             if !self.net.is_peer_online(&peer_id) {
                 return Err(Error(
                     axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    format!("branch is running on node {peer_id}, which is not directly reachable from this node"),
+                    format!(
+                        "branch is running on node {peer_id}, which is not directly reachable from this node"
+                    ),
                 ));
             }
             let resp = self
                 .exec_rpc(
                     &peer_id,
-                    &ExecReq::PauseRun { branch_id: bid, hard },
+                    &ExecReq::PauseRun {
+                        branch_id: bid,
+                        hard,
+                    },
                     EXEC_SHORT_TIMEOUT,
                 )
                 .await?;
@@ -1246,9 +1268,13 @@ impl ExecPlane {
             return self.remote_writer_or_unreach(peer_id);
         }
         let local_id = self.presence.local_node_id();
-        if let Some((holder, by_claim)) = self.presence.active_claim_holder_excluding(bid, &local_id) {
+        if let Some((holder, by_claim)) =
+            self.presence.active_claim_holder_excluding(bid, &local_id)
+        {
             if by_claim {
-                return Err(Error::conflict(format!("branch run is starting on node {holder}")));
+                return Err(Error::conflict(format!(
+                    "branch run is starting on node {holder}"
+                )));
             }
             return self.remote_writer_or_unreach(holder);
         }
@@ -1305,7 +1331,9 @@ impl ExecPlane {
             .await?
         {
             ExecResp::Ack => Ok(()),
-            _ => Err(Error::internal("unexpected remote WithdrawMessage response")),
+            _ => Err(Error::internal(
+                "unexpected remote WithdrawMessage response",
+            )),
         }
     }
 
@@ -1318,7 +1346,10 @@ impl ExecPlane {
         let resp = self
             .exec_rpc(
                 peer_id,
-                &ExecReq::PatchBranch { branch_id: bid, fields },
+                &ExecReq::PatchBranch {
+                    branch_id: bid,
+                    fields,
+                },
                 EXEC_SHORT_TIMEOUT,
             )
             .await?;

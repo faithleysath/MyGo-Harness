@@ -1,4 +1,4 @@
-use crate::{Query, Json, App, Error, Result, update::config::ReleaseSettings};
+use crate::{App, Error, Json, Query, Result, update::config::ReleaseSettings};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use crate::{
     install::Scope,
@@ -7,7 +7,7 @@ use crate::{
 };
 use axum::{
     Router,
-    extract::{State},
+    extract::State,
     http::StatusCode,
     routing::{get, post},
 };
@@ -19,8 +19,7 @@ use std::sync::{
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use std::time::{Duration, Instant};
 
-const EMBEDDED_CHANGELOG_LZ4: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/CHANGELOG.md.lz4"));
+const EMBEDDED_CHANGELOG_LZ4: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/CHANGELOG.md.lz4"));
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 const UPDATE_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 
@@ -328,8 +327,8 @@ async fn check_updates(
     {
         let refresh = is_truthy(query.refresh.as_deref());
         let saved = app.db.call(|s| Ok(ReleaseSettings::read(&s.conn)?)).await?;
-        let (channel, source) = update::effective_release_config(saved)
-            .map_err(|e| Error::bad(e.to_string()))?;
+        let (channel, source) =
+            update::effective_release_config(saved).map_err(|e| Error::bad(e.to_string()))?;
         let key = (channel.clone(), source.clone());
         if !refresh {
             let guard = app.system.update_cache.lock().await;
@@ -337,9 +336,10 @@ async fn check_updates(
                 && cached.key == key
                 && cached.fetched_at.elapsed() < UPDATE_CACHE_TTL
             {
-                return Ok(Json(serde_json::to_value(&cached.data).map_err(|e| {
-                    Error::internal(e.to_string())
-                })?));
+                return Ok(Json(
+                    serde_json::to_value(&cached.data)
+                        .map_err(|e| Error::internal(e.to_string()))?,
+                ));
             }
         }
         let sources = release_sources(&source).map_err(|e| Error::bad(e.to_string()))?;
@@ -422,8 +422,8 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
             .system
             .try_claim_busy(&app, "an update or restart is already in progress")?;
         let saved = app.db.call(|s| Ok(ReleaseSettings::read(&s.conn)?)).await?;
-        let (channel, source) = update::effective_release_config(saved)
-            .map_err(|e| Error::bad(e.to_string()))?;
+        let (channel, source) =
+            update::effective_release_config(saved).map_err(|e| Error::bad(e.to_string()))?;
         let sources = release_sources(&source).map_err(|e| Error::bad(e.to_string()))?;
         let scope = app.system.running_scope().await;
         let dest = blocking_io(move || update::resolve_target_binary(scope))
@@ -460,9 +460,13 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
                     }
                     Err(err) => {
                         tracing::warn!(%err, "webui update download failed");
-                        bg_app
-                            .system
-                            .set_phase(&bg_app, "error", None, None, Some(err.to_string()));
+                        bg_app.system.set_phase(
+                            &bg_app,
+                            "error",
+                            None,
+                            None,
+                            Some(err.to_string()),
+                        );
                         return;
                     }
                 };
@@ -491,7 +495,13 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
                 version.clone(),
             );
             if let Err(err) = blocking_io(move || {
-                update::install_downloaded_binary(&d_inst, &i_inst, &v_inst, file, p_inst.as_deref())
+                update::install_downloaded_binary(
+                    &d_inst,
+                    &i_inst,
+                    &v_inst,
+                    file,
+                    p_inst.as_deref(),
+                )
             })
             .await
             {
@@ -569,8 +579,7 @@ async fn start_update(State(app): State<App>) -> Result<(StatusCode, Json<Update
                     "updated",
                     Some(version),
                     Some(
-                        "Binary updated on disk. Restart the daemon to use the new version."
-                            .into(),
+                        "Binary updated on disk. Restart the daemon to use the new version.".into(),
                     ),
                     None,
                 );
@@ -669,11 +678,10 @@ async fn request_permissions(
         };
         let scope = app.system.running_scope().await;
         let mode = app.system.mode().await;
-        let result = blocking_io(move || {
-            crate::macos::permissions::request_permissions(scope, mode, input)
-        })
-        .await
-        .map_err(map_input_io_err)?;
+        let result =
+            blocking_io(move || crate::macos::permissions::request_permissions(scope, mode, input))
+                .await
+                .map_err(map_input_io_err)?;
         Ok(Json(
             serde_json::to_value(result).map_err(|e| Error::internal(e.to_string()))?,
         ))
@@ -727,11 +735,10 @@ async fn setup_permission_signing(State(app): State<App>) -> Result<Json<serde_j
             &app,
             "an update, restart, or signing task is already in progress",
         )?;
-        let signing = blocking_io(move || {
-            crate::macos::permissions::setup_local_signing(Scope::User)
-        })
-        .await
-        .map_err(|e| Error::internal(e.to_string()))?;
+        let signing =
+            blocking_io(move || crate::macos::permissions::setup_local_signing(Scope::User))
+                .await
+                .map_err(|e| Error::internal(e.to_string()))?;
 
         let restarting = scope == Some(Scope::User);
         if restarting {

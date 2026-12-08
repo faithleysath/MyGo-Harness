@@ -376,7 +376,12 @@ pub fn load_local_node(conn: &Connection) -> Result<LocalNode> {
             let last_public_addrs = serde_json::from_str::<Vec<String>>(&raw_public)
                 .unwrap_or_default()
                 .into_iter()
-                .filter_map(|s| s.strip_prefix("ip:").unwrap_or(&s).parse::<SocketAddr>().ok())
+                .filter_map(|s| {
+                    s.strip_prefix("ip:")
+                        .unwrap_or(&s)
+                        .parse::<SocketAddr>()
+                        .ok()
+                })
                 .filter(|sa| sa.port() > 0 && is_global_ip(sa.ip()))
                 .take(MAX_LOCAL_PUBLIC_ADDRS)
                 .collect();
@@ -439,7 +444,10 @@ pub fn save_local_public_addrs(conn: &Connection, addrs: &[SocketAddr]) -> Resul
     if normalized.is_empty() {
         return Ok(false);
     }
-    let encoded: Vec<String> = normalized.into_iter().map(|sa| format!("ip:{sa}")).collect();
+    let encoded: Vec<String> = normalized
+        .into_iter()
+        .map(|sa| format!("ip:{sa}"))
+        .collect();
     let json = serde_json::to_string(&encoded)
         .map_err(|e| Error::internal(format!("failed to encode local public addrs: {e}")))?;
     let current: String = conn.query_row(
@@ -696,7 +704,10 @@ fn resolve_entity_collisions<T>(
     let mut remote_by_name: HashMap<&str, HashSet<&str>> = HashMap::new();
     let mut taken: HashSet<String> = HashSet::new();
     for entry in remote_occupied {
-        remote_by_name.entry(entry.name.as_str()).or_default().insert(entry.id.as_str());
+        remote_by_name
+            .entry(entry.name.as_str())
+            .or_default()
+            .insert(entry.id.as_str());
         taken.insert(entry.name.clone());
     }
     for (_, name, _) in &local_items {
@@ -713,7 +724,11 @@ fn resolve_entity_collisions<T>(
         let new_name = unique_scoped_name(&name, node_name, &taken);
         taken.insert(new_name.clone());
         on_rename(&id, &new_name, extra)?;
-        renames.push(EntryRename { id, from: name, to: new_name });
+        renames.push(EntryRename {
+            id,
+            from: name,
+            to: new_name,
+        });
     }
     Ok(renames)
 }
@@ -734,7 +749,10 @@ fn resolve_join_collisions(
             "UPDATE local_node SET name=?1, meta_seq=?2 WHERE id=1",
             params![new_name, next_meta_seq],
         )?;
-        renamed.node = Some(NameRename { from: local.name.clone(), to: new_name.clone() });
+        renamed.node = Some(NameRename {
+            from: local.name.clone(),
+            to: new_name.clone(),
+        });
         local.name = new_name;
         local.meta_seq = next_meta_seq;
     }
@@ -880,8 +898,8 @@ pub fn apply_join_cluster(
     force: bool,
 ) -> Result<(bool, i64, JoinOutcome)> {
     let mut local = load_local_node(tx.conn)?;
-    let cluster_changed = local.cluster_id != cluster_id
-        || local.root_pubkey.as_ref() != Some(&root_pubkey);
+    let cluster_changed =
+        local.cluster_id != cluster_id || local.root_pubkey.as_ref() != Some(&root_pubkey);
     let next_gen = if cluster_changed {
         if local.is_clustered() && !force {
             return Err(Error::conflict(
@@ -983,10 +1001,11 @@ pub fn apply_leave(tx: &mut DbTx<'_>) -> Result<(i64, LocalNode)> {
 }
 
 pub fn assert_membership_gen(conn: &Connection, expected_gen: i64) -> Result<()> {
-    let current_gen: i64 =
-        conn.query_row("SELECT membership_gen FROM local_node WHERE id=1", [], |r| {
-            r.get(0)
-        })?;
+    let current_gen: i64 = conn.query_row(
+        "SELECT membership_gen FROM local_node WHERE id=1",
+        [],
+        |r| r.get(0),
+    )?;
     if current_gen != expected_gen {
         return Err(Error::conflict(
             "cluster membership changed during synchronization",
@@ -1015,11 +1034,11 @@ pub fn upsert_peer_if_gen_with_live(
     observed_direct: Option<SocketAddr>,
     expected_gen: i64,
 ) -> Result<bool> {
-    let current_gen: i64 =
-        tx.conn
-            .query_row("SELECT membership_gen FROM local_node WHERE id=1", [], |r| {
-                r.get(0)
-            })?;
+    let current_gen: i64 = tx.conn.query_row(
+        "SELECT membership_gen FROM local_node WHERE id=1",
+        [],
+        |r| r.get(0),
+    )?;
     if current_gen != expected_gen {
         return Ok(false);
     }
@@ -1296,8 +1315,8 @@ pub fn list_cluster_nodes(
     let local = load_local_node(conn)?;
     let ceiling = net.local_cap_ceiling();
     let self_acl = gov::self_effective_acl(conn, ceiling)?;
-    let self_preset = gov::load_gov_node(conn, &local.node_id)?
-        .map_or(AclPreset::Admin, |n| n.preset);
+    let self_preset =
+        gov::load_gov_node(conn, &local.node_id)?.map_or(AclPreset::Admin, |n| n.preset);
     let peers = list_peers(conn)?;
     let gov_map: HashMap<String, gov::GovNodeRecord> = gov::list_gov_nodes(conn)?
         .into_iter()

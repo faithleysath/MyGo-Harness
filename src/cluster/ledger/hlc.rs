@@ -227,7 +227,9 @@ pub fn read_vector(conn: &Connection, scope: &str) -> Result<BTreeMap<String, i6
         "SELECT node_id, seq FROM sync_vectors WHERE scope = ?1 ORDER BY node_id",
     )?;
     let rows = stmt
-        .query_map([scope], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+        .query_map([scope], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?
         .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
     Ok(rows)
 }

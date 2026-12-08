@@ -3,11 +3,6 @@ use std::collections::{BTreeMap, HashMap};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use crate::{
-    Error, Result,
-    id::{self, BranchId, CallId, McpServerId, ModelId, ProviderId},
-    store::DbTx,
-};
 use super::{
     ActiveContextChange, BranchMergeResult, BranchWire, CALLS_SCOPE, CatalogDelta,
     CatalogMergeOutcome, DELTA_PAGE_LIMIT, ExtKvWire, ExtensionFileWire, ExtensionWire,
@@ -15,6 +10,11 @@ use super::{
     ProviderWire, advance_vector, collect_bounded_metas, current_catalog_rev, est_wire_bytes,
     legacy_byte_lengths, lww_take, lww_take_pair, lww_take_triple, next_catalog_rev, page_rows,
     read_vector, reconcile_branch_context, sanitize_cache_ttl, upsert_tombstoned_branch,
+};
+use crate::{
+    Error, Result,
+    id::{self, BranchId, CallId, McpServerId, ModelId, ProviderId},
+    store::DbTx,
 };
 
 pub(crate) fn auth_config_fingerprint(transport: &str, config_json: &str) -> String {
@@ -35,7 +35,8 @@ fn canonical_json_object(raw: &str) -> (serde_json::Map<String, Value>, String) 
         .ok()
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    let encoded = serde_json::to_string(&Value::Object(map.clone())).unwrap_or_else(|_| "{}".into());
+    let encoded =
+        serde_json::to_string(&Value::Object(map.clone())).unwrap_or_else(|_| "{}".into());
     (map, encoded)
 }
 
@@ -116,15 +117,28 @@ fn mcp_wire_from_row_ex(
         None
     };
     Ok(McpServerWire {
-        id: r.get(0)?, name: r.get(1)?, name_ts: r.get(2)?,
-        description: r.get(3)?, description_ts: r.get(4)?,
-        enabled: r.get(5)?, enabled_ts: r.get(6)?, transport: r.get(7)?,
-        allowed_tools: r.get(8)?, allowed_tools_ts: r.get(9)?,
-        config_json: r.get(10)?, headers_json: r.get(11)?,
-        timeout_ms: r.get(12)?, timeout_ts: r.get(13)?,
-        headers_epoch_ts: r.get(14)?, headers_ts: r.get(15)?,
-        auth_config_ts: r.get(16)?, oauth_epoch_ts: r.get(17)?,
-        oauth, oauth_ts: r.get(18)?, deleted, sync_rev: r.get(20)?,
+        id: r.get(0)?,
+        name: r.get(1)?,
+        name_ts: r.get(2)?,
+        description: r.get(3)?,
+        description_ts: r.get(4)?,
+        enabled: r.get(5)?,
+        enabled_ts: r.get(6)?,
+        transport: r.get(7)?,
+        allowed_tools: r.get(8)?,
+        allowed_tools_ts: r.get(9)?,
+        config_json: r.get(10)?,
+        headers_json: r.get(11)?,
+        timeout_ms: r.get(12)?,
+        timeout_ts: r.get(13)?,
+        headers_epoch_ts: r.get(14)?,
+        headers_ts: r.get(15)?,
+        auth_config_ts: r.get(16)?,
+        oauth_epoch_ts: r.get(17)?,
+        oauth,
+        oauth_ts: r.get(18)?,
+        deleted,
+        sync_rev: r.get(20)?,
     })
 }
 
@@ -143,10 +157,22 @@ pub fn load_mcp_wire(conn: &Connection, id: McpServerId) -> Result<Option<McpSer
 }
 
 fn provider_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderWire> {
-    from_row_fields!(r, ProviderWire {
-        id, name, name_ts, base_url, api_key, endpoint_ts,
-        protocol, protocol_ts, archived_at, archived_ts, sync_rev
-    })
+    from_row_fields!(
+        r,
+        ProviderWire {
+            id,
+            name,
+            name_ts,
+            base_url,
+            api_key,
+            endpoint_ts,
+            protocol,
+            protocol_ts,
+            archived_at,
+            archived_ts,
+            sync_rev
+        }
+    )
 }
 
 pub fn merge_provider_wire_with_secret_policy(
@@ -155,7 +181,13 @@ pub fn merge_provider_wire_with_secret_policy(
     allow_endpoint_secrets: bool,
 ) -> Result<(bool, Option<ProviderId>)> {
     id::observe_id(w.id);
-    observe_hlcs!(tx, &w.name_ts, &w.endpoint_ts, &w.protocol_ts, &w.archived_ts);
+    observe_hlcs!(
+        tx,
+        &w.name_ts,
+        &w.endpoint_ts,
+        &w.protocol_ts,
+        &w.archived_ts
+    );
     let conn = tx.conn;
 
     let mut local = conn
@@ -172,12 +204,26 @@ pub fn merge_provider_wire_with_secret_policy(
             let mut changed = lww_take(&mut p.name, &mut p.name_ts, w.name.clone(), &w.name_ts);
             if allow_endpoint_secrets {
                 changed |= lww_take_pair(
-                    &mut p.base_url, &mut p.api_key, &mut p.endpoint_ts,
-                    w.base_url.clone(), w.api_key.clone(), &w.endpoint_ts,
+                    &mut p.base_url,
+                    &mut p.api_key,
+                    &mut p.endpoint_ts,
+                    w.base_url.clone(),
+                    w.api_key.clone(),
+                    &w.endpoint_ts,
                 );
             }
-            changed |= lww_take(&mut p.protocol, &mut p.protocol_ts, w.protocol, &w.protocol_ts);
-            changed |= lww_take(&mut p.archived_at, &mut p.archived_ts, w.archived_at, &w.archived_ts);
+            changed |= lww_take(
+                &mut p.protocol,
+                &mut p.protocol_ts,
+                w.protocol,
+                &w.protocol_ts,
+            );
+            changed |= lww_take(
+                &mut p.archived_at,
+                &mut p.archived_ts,
+                w.archived_at,
+                &w.archived_ts,
+            );
             if !changed {
                 return Ok((false, None));
             }
@@ -207,16 +253,23 @@ pub fn merge_model_wire(tx: &mut DbTx<'_>, w: &ModelWire) -> Result<(bool, Optio
     id::observe_id(w.id);
     id::observe_id(w.provider_id);
     observe_hlcs!(
-        tx, &w.identity_ts, &w.context_window_ts, &w.max_output_ts,
-        &w.input_modalities_ts, &w.reasoning_efforts_ts, &w.cache_ttls_ts,
-        &w.pricing_ts, &w.archived_ts
+        tx,
+        &w.identity_ts,
+        &w.context_window_ts,
+        &w.max_output_ts,
+        &w.input_modalities_ts,
+        &w.reasoning_efforts_ts,
+        &w.cache_ttls_ts,
+        &w.pricing_ts,
+        &w.archived_ts
     );
     let conn = tx.conn;
-    let wire_cache_ttls = if serde_json::from_str::<Value>(&w.cache_ttls).is_ok_and(|v| v.is_array()) {
-        w.cache_ttls.clone()
-    } else {
-        "[]".to_owned()
-    };
+    let wire_cache_ttls =
+        if serde_json::from_str::<Value>(&w.cache_ttls).is_ok_and(|v| v.is_array()) {
+            w.cache_ttls.clone()
+        } else {
+            "[]".to_owned()
+        };
 
     let mut local = conn
         .prepare_cached(model_wire_sql!(" FROM llm_models WHERE id=?1"))?
@@ -231,16 +284,55 @@ pub fn merge_model_wire(tx: &mut DbTx<'_>, w: &ModelWire) -> Result<(bool, Optio
         }
         Some(m) => {
             let mut changed = lww_take_pair(
-                &mut m.provider_id, &mut m.model_key, &mut m.identity_ts,
-                w.provider_id, w.model_key.clone(), &w.identity_ts,
+                &mut m.provider_id,
+                &mut m.model_key,
+                &mut m.identity_ts,
+                w.provider_id,
+                w.model_key.clone(),
+                &w.identity_ts,
             );
-            changed |= lww_take(&mut m.context_window_tokens, &mut m.context_window_ts, w.context_window_tokens, &w.context_window_ts);
-            changed |= lww_take(&mut m.max_output_tokens, &mut m.max_output_ts, w.max_output_tokens, &w.max_output_ts);
-            changed |= lww_take(&mut m.input_modalities, &mut m.input_modalities_ts, w.input_modalities.clone(), &w.input_modalities_ts);
-            changed |= lww_take(&mut m.reasoning_efforts, &mut m.reasoning_efforts_ts, w.reasoning_efforts.clone(), &w.reasoning_efforts_ts);
-            changed |= lww_take(&mut m.cache_ttls, &mut m.cache_ttls_ts, wire_cache_ttls, &w.cache_ttls_ts);
-            changed |= lww_take(&mut m.pricing, &mut m.pricing_ts, w.pricing.clone(), &w.pricing_ts);
-            changed |= lww_take(&mut m.archived_at, &mut m.archived_ts, w.archived_at, &w.archived_ts);
+            changed |= lww_take(
+                &mut m.context_window_tokens,
+                &mut m.context_window_ts,
+                w.context_window_tokens,
+                &w.context_window_ts,
+            );
+            changed |= lww_take(
+                &mut m.max_output_tokens,
+                &mut m.max_output_ts,
+                w.max_output_tokens,
+                &w.max_output_ts,
+            );
+            changed |= lww_take(
+                &mut m.input_modalities,
+                &mut m.input_modalities_ts,
+                w.input_modalities.clone(),
+                &w.input_modalities_ts,
+            );
+            changed |= lww_take(
+                &mut m.reasoning_efforts,
+                &mut m.reasoning_efforts_ts,
+                w.reasoning_efforts.clone(),
+                &w.reasoning_efforts_ts,
+            );
+            changed |= lww_take(
+                &mut m.cache_ttls,
+                &mut m.cache_ttls_ts,
+                wire_cache_ttls,
+                &w.cache_ttls_ts,
+            );
+            changed |= lww_take(
+                &mut m.pricing,
+                &mut m.pricing_ts,
+                w.pricing.clone(),
+                &w.pricing_ts,
+            );
+            changed |= lww_take(
+                &mut m.archived_at,
+                &mut m.archived_ts,
+                w.archived_at,
+                &w.archived_ts,
+            );
             if !changed {
                 return Ok((false, None));
             }
@@ -287,14 +379,29 @@ enum EpochLwwAction {
 }
 
 fn resolve_epoch_lww(
-    local_eligible: bool, incoming_eligible: bool,
-    local_ts: &str, incoming_ts: &str, local_needs_reset: bool,
+    local_eligible: bool,
+    incoming_eligible: bool,
+    local_ts: &str,
+    incoming_ts: &str,
+    local_needs_reset: bool,
 ) -> EpochLwwAction {
     match (local_eligible, incoming_eligible) {
-        (true, true) => if incoming_ts > local_ts { EpochLwwAction::TakeIncoming } else { EpochLwwAction::KeepLocal },
+        (true, true) => {
+            if incoming_ts > local_ts {
+                EpochLwwAction::TakeIncoming
+            } else {
+                EpochLwwAction::KeepLocal
+            }
+        }
         (true, false) => EpochLwwAction::KeepLocal,
         (false, true) => EpochLwwAction::TakeIncoming,
-        (false, false) => if local_needs_reset { EpochLwwAction::Reset } else { EpochLwwAction::KeepLocal },
+        (false, false) => {
+            if local_needs_reset {
+                EpochLwwAction::Reset
+            } else {
+                EpochLwwAction::KeepLocal
+            }
+        }
     }
 }
 
@@ -646,8 +753,7 @@ pub fn merge_branch_wire(tx: &mut DbTx<'_>, w: &BranchWire) -> Result<BranchMerg
         "idle"
     };
     let wire_cache_ttl = sanitize_cache_ttl(w.cache_ttl.as_deref());
-    let wire_exts = if serde_json::from_str::<Value>(&w.extensions_json)
-        .is_ok_and(|v| v.is_array())
+    let wire_exts = if serde_json::from_str::<Value>(&w.extensions_json).is_ok_and(|v| v.is_array())
     {
         w.extensions_json.clone()
     } else {
@@ -833,9 +939,10 @@ fn merge_llm_call_row(conn: &Connection, w: &LlmCallWire) -> Result<bool> {
         }
     };
 
-    let bounded_err = w.error_summary.as_deref().map(|s| {
-        crate::calls::truncate_utf8(s, crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES)
-    });
+    let bounded_err = w
+        .error_summary
+        .as_deref()
+        .map(|s| crate::calls::truncate_utf8(s, crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES));
     let bounded_usage = crate::calls::clamp_raw_usage_str(w.raw_usage.clone());
     let bounded_resp_id = crate::calls::clamp_response_id(w.upstream_response_id.clone());
     let bounded_metrics = crate::calls::clamp_metrics_str(w.metrics.clone());
@@ -948,9 +1055,8 @@ pub fn apply_catalog_delta(
                 if let Some(&allowed) = origin_ok_cache.get(origin) {
                     return Ok(allowed);
                 }
-                let allowed = crate::cluster::gov::node_can_write_data(conn, origin, |d| {
-                    d.sessions_write
-                })?;
+                let allowed =
+                    crate::cluster::gov::node_can_write_data(conn, origin, |d| d.sessions_write)?;
                 origin_ok_cache.insert(origin.to_owned(), allowed);
                 Ok(allowed)
             };
@@ -1001,51 +1107,118 @@ struct CatalogMeta {
 }
 
 fn model_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ModelWire> {
-    from_row_fields!(r, ModelWire {
-        id, provider_id, model_key, identity_ts,
-        context_window_tokens, context_window_ts, max_output_tokens, max_output_ts,
-        input_modalities, input_modalities_ts, reasoning_efforts, reasoning_efforts_ts,
-        cache_ttls, cache_ttls_ts, pricing, pricing_ts, archived_at, archived_ts, sync_rev
-    })
+    from_row_fields!(
+        r,
+        ModelWire {
+            id,
+            provider_id,
+            model_key,
+            identity_ts,
+            context_window_tokens,
+            context_window_ts,
+            max_output_tokens,
+            max_output_ts,
+            input_modalities,
+            input_modalities_ts,
+            reasoning_efforts,
+            reasoning_efforts_ts,
+            cache_ttls,
+            cache_ttls_ts,
+            pricing,
+            pricing_ts,
+            archived_at,
+            archived_ts,
+            sync_rev
+        }
+    )
 }
 
 fn extension_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExtensionWire> {
-    from_row_fields!(r, ExtensionWire {
-        id, content_hash, manifest_json, enabled_default,
-        pin_node_id, config_json, deleted, hlc_ts, sync_rev
-    })
+    from_row_fields!(
+        r,
+        ExtensionWire {
+            id,
+            content_hash,
+            manifest_json,
+            enabled_default,
+            pin_node_id,
+            config_json,
+            deleted,
+            hlc_ts,
+            sync_rev
+        }
+    )
 }
 
 fn branch_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BranchWire> {
-    from_row_fields!(r, BranchWire {
-        id, title, title_ts, created_at, updated_at, status,
-        last_error: |r: &rusqlite::Row<'_>, i| Ok(crate::calls::truncate_utf8(
-            &r.get::<_, String>(i)?,
-            crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES,
-        )),
-        status_ts, model_id, reasoning_effort, cache_ttl, selection_ts,
-        extensions_json, extensions_ts, head_commit_id, head_ts, deleted, sync_rev
-    })
+    from_row_fields!(
+        r,
+        BranchWire {
+            id,
+            title,
+            title_ts,
+            created_at,
+            updated_at,
+            status,
+            last_error: |r: &rusqlite::Row<'_>, i| Ok(crate::calls::truncate_utf8(
+                &r.get::<_, String>(i)?,
+                crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES,
+            )),
+            status_ts,
+            model_id,
+            reasoning_effort,
+            cache_ttl,
+            selection_ts,
+            extensions_json,
+            extensions_ts,
+            head_commit_id,
+            head_ts,
+            deleted,
+            sync_rev
+        }
+    )
 }
 
 fn call_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LlmCallWire> {
-    from_row_fields!(r, LlmCallWire {
-        id, branch_id, model_id, reasoning_effort, cache_ttl, input_end_position, input_head,
-        started_at, finished_at, status,
-        upstream_response_id: |r: &rusqlite::Row<'_>, i| Ok(crate::calls::clamp_response_id(r.get(i)?)),
-        http_status,
-        error_summary: |r: &rusqlite::Row<'_>, i| Ok(
-            r.get::<_, Option<String>>(i)?
-                .map(|s| crate::calls::truncate_utf8(&s, crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES))
-        ),
-        raw_usage: |r: &rusqlite::Row<'_>, i| Ok(crate::calls::clamp_raw_usage_str(r.get(i)?)),
-        input_uncached_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
-        output_tokens, pricing_snapshot, cost_nano_usd, request_bytes, response_bytes,
-        ttfb_ms, ttft_ms, reasoning_tokens,
-        retry_count: |r: &rusqlite::Row<'_>, i| Ok(Some(r.get(i)?)),
-        metrics: |r: &rusqlite::Row<'_>, i| Ok(crate::calls::clamp_metrics_str(r.get(i)?)),
-        origin_node_id, origin_seq
-    })
+    from_row_fields!(
+        r,
+        LlmCallWire {
+            id,
+            branch_id,
+            model_id,
+            reasoning_effort,
+            cache_ttl,
+            input_end_position,
+            input_head,
+            started_at,
+            finished_at,
+            status,
+            upstream_response_id: |r: &rusqlite::Row<'_>, i| Ok(crate::calls::clamp_response_id(
+                r.get(i)?
+            )),
+            http_status,
+            error_summary: |r: &rusqlite::Row<'_>, i| Ok(r.get::<_, Option<String>>(i)?.map(|s| {
+                crate::calls::truncate_utf8(&s, crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES)
+            })),
+            raw_usage: |r: &rusqlite::Row<'_>, i| Ok(crate::calls::clamp_raw_usage_str(r.get(i)?)),
+            input_uncached_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            cache_write_1h_tokens,
+            output_tokens,
+            pricing_snapshot,
+            cost_nano_usd,
+            request_bytes,
+            response_bytes,
+            ttfb_ms,
+            ttft_ms,
+            reasoning_tokens,
+            retry_count: |r: &rusqlite::Row<'_>, i| Ok(Some(r.get(i)?)),
+            metrics: |r: &rusqlite::Row<'_>, i| Ok(crate::calls::clamp_metrics_str(r.get(i)?)),
+            origin_node_id,
+            origin_seq
+        }
+    )
 }
 
 fn load_pair_rows<T>(
@@ -1091,7 +1264,9 @@ pub fn read_catalog_delta(
     peer_scopes: &crate::cluster::gov::DataScopes,
 ) -> Result<CatalogDelta> {
     let db_epoch: String =
-        conn.query_row("SELECT db_epoch FROM local_node WHERE id=1", [], |r| r.get(0))?;
+        conn.query_row("SELECT db_epoch FROM local_node WHERE id=1", [], |r| {
+            r.get(0)
+        })?;
     let head_rev = current_catalog_rev(conn)?;
     if !peer_scopes.any_read() {
         return Ok(CatalogDelta {
@@ -1105,7 +1280,9 @@ pub fn read_catalog_delta(
     let mut safe_ceiling = i64::MAX;
     let page = params![since_rev, DELTA_PAGE_LIMIT as i64];
 
-    let mut push_cat = |sql: &str, decode: fn(&rusqlite::Row<'_>) -> rusqlite::Result<CatalogMeta>| -> Result<()> {
+    let mut push_cat = |sql: &str,
+                        decode: fn(&rusqlite::Row<'_>) -> rusqlite::Result<CatalogMeta>|
+     -> Result<()> {
         push_catalog_metas(conn, sql, page, decode, &mut metas, &mut safe_ceiling)
     };
     if peer_scopes.catalog_read || peer_scopes.secrets_read {
@@ -1129,7 +1306,13 @@ pub fn read_catalog_delta(
                         + coalesce(octet_length(pricing), 0) + 320
                  FROM llm_models WHERE sync_rev > ?1 ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
             ),
-            |r| Ok(CatalogMeta { sync_rev: r.get(1)?, est_bytes: est_wire_bytes(r.get(2)?, 256, 2, 256), key: CatalogKey::Model(r.get(0)?) }),
+            |r| {
+                Ok(CatalogMeta {
+                    sync_rev: r.get(1)?,
+                    est_bytes: est_wire_bytes(r.get(2)?, 256, 2, 256),
+                    key: CatalogKey::Model(r.get(0)?),
+                })
+            },
         )?;
         push_cat(
             size_sql!(
@@ -1143,7 +1326,13 @@ pub fn read_catalog_delta(
             "SELECT f.ext_id, f.path, f.sync_rev, length(f.content) + 256
              FROM extension_files f JOIN extensions e ON e.id = f.ext_id AND e.scope = 'cluster'
              WHERE f.sync_rev > ?1 ORDER BY f.sync_rev ASC, f.ext_id ASC, f.path ASC LIMIT (?2+0)",
-            |r| Ok(CatalogMeta { sync_rev: r.get(2)?, est_bytes: est_wire_bytes(r.get(3)?, 512, 1, 256), key: CatalogKey::ExtensionFile(r.get(0)?, r.get(1)?) }),
+            |r| {
+                Ok(CatalogMeta {
+                    sync_rev: r.get(2)?,
+                    est_bytes: est_wire_bytes(r.get(3)?, 512, 1, 256),
+                    key: CatalogKey::ExtensionFile(r.get(0)?, r.get(1)?),
+                })
+            },
         )?;
         push_cat(
             size_sql!(
@@ -1179,8 +1368,18 @@ pub fn read_catalog_delta(
                         + coalesce(octet_length(reasoning_effort), 0) + 512
                  FROM branches WHERE sync_rev > ?2 ORDER BY sync_rev ASC, id ASC LIMIT (?3+0)"
             ),
-            params![crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES as i64, since_rev, DELTA_PAGE_LIMIT as i64],
-            |r| Ok(CatalogMeta { sync_rev: r.get(1)?, est_bytes: est_wire_bytes(r.get(2)?, 512, 2, 512), key: CatalogKey::Branch(r.get(0)?) }),
+            params![
+                crate::calls::MAX_STORED_ERROR_SUMMARY_BYTES as i64,
+                since_rev,
+                DELTA_PAGE_LIMIT as i64
+            ],
+            |r| {
+                Ok(CatalogMeta {
+                    sync_rev: r.get(1)?,
+                    est_bytes: est_wire_bytes(r.get(2)?, 512, 2, 512),
+                    key: CatalogKey::Branch(r.get(0)?),
+                })
+            },
             &mut metas,
             &mut safe_ceiling,
         )?;
@@ -1264,13 +1463,37 @@ pub fn read_catalog_delta(
         conn,
         "SELECT ext_id, path, content, deleted, hlc_ts, sync_rev FROM extension_files WHERE ext_id=?1 AND path=?2",
         ext_files,
-        |r| from_row_fields!(r, ExtensionFileWire { ext_id, path, content, deleted, hlc_ts, sync_rev }),
+        |r| {
+            from_row_fields!(
+                r,
+                ExtensionFileWire {
+                    ext_id,
+                    path,
+                    content,
+                    deleted,
+                    hlc_ts,
+                    sync_rev
+                }
+            )
+        },
     )?;
     delta.ext_kv = load_pair_rows(
         conn,
         "SELECT ext_id, key, value_json, deleted, hlc_ts, sync_rev FROM ext_kv WHERE ext_id=?1 AND key=?2",
         ext_kvs,
-        |r| from_row_fields!(r, ExtKvWire { ext_id, key, value_json, deleted, hlc_ts, sync_rev }),
+        |r| {
+            from_row_fields!(
+                r,
+                ExtKvWire {
+                    ext_id,
+                    key,
+                    value_json,
+                    deleted,
+                    hlc_ts,
+                    sync_rev
+                }
+            )
+        },
     )?;
     delta.branches = page_rows(
         conn,
@@ -1315,7 +1538,10 @@ pub fn read_catalog_delta(
     ))?;
 
     for (origin_node_id, local_max) in local_calls_vec {
-        let remote_seq = remote_calls_vector.get(&origin_node_id).copied().unwrap_or(0);
+        let remote_seq = remote_calls_vector
+            .get(&origin_node_id)
+            .copied()
+            .unwrap_or(0);
         if local_max <= remote_seq {
             continue;
         }
@@ -1339,7 +1565,10 @@ pub fn read_catalog_delta(
                     Ok((
                         r.get::<_, CallId>(0)?,
                         r.get::<_, i64>(1)?,
-                        usize::try_from(raw_bytes).unwrap_or(256).saturating_mul(2).saturating_add(256),
+                        usize::try_from(raw_bytes)
+                            .unwrap_or(256)
+                            .saturating_mul(2)
+                            .saturating_add(256),
                     ))
                 },
             )?

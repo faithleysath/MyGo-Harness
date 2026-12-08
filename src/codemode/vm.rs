@@ -40,12 +40,7 @@ static IO_SLOTS: Semaphore = Semaphore::const_new(32);
 fn exempt_from_io_slots(op: &str) -> bool {
     matches!(
         op,
-        "sleep"
-            | "task.list"
-            | "task.status"
-            | "task.kill"
-            | "task.renew"
-            | "cluster.nodes"
+        "sleep" | "task.list" | "task.status" | "task.kill" | "task.renew" | "cluster.nodes"
     )
 }
 
@@ -545,7 +540,10 @@ async fn drive_in_context(
                     break;
                 }
                 Err(exception) => {
-                    return Err(exception.0.with(|ctx| map_js_err(&ctx, Error::Exception)).await);
+                    return Err(exception
+                        .0
+                        .with(|ctx| map_js_err(&ctx, Error::Exception))
+                        .await);
                 }
             }
         }
@@ -768,8 +766,10 @@ fn install<'js>(ctx: &Ctx<'js>, scope: &Rc<Scope>, resolvers: &Rc<Resolvers>) ->
                         && let Some(ref out_bytes) = reply.data
                     {
                         let mut live = host.live.lock().unwrap();
-                        live.host_calls.io_bytes =
-                            live.host_calls.io_bytes.saturating_add(out_bytes.len() as u64);
+                        live.host_calls.io_bytes = live
+                            .host_calls
+                            .io_bytes
+                            .saturating_add(out_bytes.len() as u64);
                     }
                     res
                 })
@@ -1026,8 +1026,9 @@ fn install_web_apis<'js>(ctx: &Ctx<'js>, bytecode: &'static [u8]) -> JsResult<()
         |ctx: Ctx<'js>, input: String, base: Option<String>| {
             let url = match base {
                 Some(b) => {
-                    let base = reqwest::Url::parse(&b)
-                        .map_err(|e| Exception::throw_type(&ctx, &format!("Invalid base URL: {e}")))?;
+                    let base = reqwest::Url::parse(&b).map_err(|e| {
+                        Exception::throw_type(&ctx, &format!("Invalid base URL: {e}"))
+                    })?;
                     base.join(&input)
                         .map_err(|e| Exception::throw_type(&ctx, &format!("Invalid URL: {e}")))?
                 }
@@ -1059,7 +1060,8 @@ fn install_web_apis<'js>(ctx: &Ctx<'js>, bytecode: &'static [u8]) -> JsResult<()
                     }
                     "host" => {
                         let (host, port) = split_host_port(&value);
-                        if !host.is_empty() && url.set_host(Some(host)).is_ok()
+                        if !host.is_empty()
+                            && url.set_host(Some(host)).is_ok()
                             && let Some(port) = port
                         {
                             if port.is_empty() {
@@ -1109,22 +1111,25 @@ fn install_web_apis<'js>(ctx: &Ctx<'js>, bytecode: &'static [u8]) -> JsResult<()
         }
         Ok::<_, Error>(out)
     })?;
-    let format_params = Function::new(ctx.clone(), |ctx: Ctx<'js>, pairs: Value<'js>| -> JsResult<String> {
-        let arr = pairs
-            .as_array()
-            .ok_or_else(|| Exception::throw_type(&ctx, "expected pairs array"))?;
-        let mut ser = form_urlencoded::Serializer::new(String::new());
-        for i in 0..arr.len() {
-            let pair_val: Value<'js> = arr.get(i)?;
-            let pair = pair_val
+    let format_params = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, pairs: Value<'js>| -> JsResult<String> {
+            let arr = pairs
                 .as_array()
-                .ok_or_else(|| Exception::throw_type(&ctx, "expected [key, value] pair"))?;
-            let k: String = pair.get(0)?;
-            let v: String = pair.get(1)?;
-            ser.append_pair(&k, &v);
-        }
-        Ok(ser.finish())
-    })?;
+                .ok_or_else(|| Exception::throw_type(&ctx, "expected pairs array"))?;
+            let mut ser = form_urlencoded::Serializer::new(String::new());
+            for i in 0..arr.len() {
+                let pair_val: Value<'js> = arr.get(i)?;
+                let pair = pair_val
+                    .as_array()
+                    .ok_or_else(|| Exception::throw_type(&ctx, "expected [key, value] pair"))?;
+                let k: String = pair.get(0)?;
+                let v: String = pair.get(1)?;
+                ser.append_pair(&k, &v);
+            }
+            Ok(ser.finish())
+        },
+    )?;
     let atob = Function::new(ctx.clone(), |ctx: Ctx<'js>, text: JsString<'js>| {
         let raw = text.to_cstring()?;
         let bytes = string_bytes(&raw);
@@ -1401,12 +1406,9 @@ fn try_parse_block<'js>(
                 let Some(att_js) = raw.as_string() else {
                     return reject("expected a valid attachment_id or media data");
                 };
-                let id = att_js
-                    .to_string()?
-                    .parse::<AttachmentId>()
-                    .map_err(|_| {
-                        Exception::throw_type(ctx, "expected a valid attachment_id or media data")
-                    })?;
+                let id = att_js.to_string()?.parse::<AttachmentId>().map_err(|_| {
+                    Exception::throw_type(ctx, "expected a valid attachment_id or media data")
+                })?;
                 blocks.push_attachment(kind, id)
             } else {
                 if !has_exact_keys(part, &["type", "mime_type", "data"])? {

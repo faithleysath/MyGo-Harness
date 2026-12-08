@@ -39,7 +39,11 @@ pub fn tool(
     output: &Value,
     background: bool,
 ) -> Result<ItemId> {
-    let delivery = if background { Delivery::Background } else { Delivery::Foreground };
+    let delivery = if background {
+        Delivery::Background
+    } else {
+        Delivery::Foreground
+    };
     write_tool(tx, bid, original, call, output, delivery)
 }
 
@@ -49,11 +53,29 @@ enum Delivery {
     PendingForeground,
 }
 
-pub(super) fn finish_pending(tx: &mut DbTx<'_>, call: &super::Call, output: &Value) -> Result<ItemId> {
-    write_tool(tx, call.bid, call.id, &call.call, output, Delivery::PendingForeground)
+pub(super) fn finish_pending(
+    tx: &mut DbTx<'_>,
+    call: &super::Call,
+    output: &Value,
+) -> Result<ItemId> {
+    write_tool(
+        tx,
+        call.bid,
+        call.id,
+        &call.call,
+        output,
+        Delivery::PendingForeground,
+    )
 }
 
-fn write_tool(tx: &mut DbTx<'_>, bid: BranchId, original: ItemId, call: &str, output: &Value, delivery: Delivery) -> Result<ItemId> {
+fn write_tool(
+    tx: &mut DbTx<'_>,
+    bid: BranchId,
+    original: ItemId,
+    call: &str,
+    output: &Value,
+    delivery: Delivery,
+) -> Result<ItemId> {
     let background = matches!(delivery, Delivery::Background);
     tx.savepoint("codemode_tool", |tx| {
         if matches!(delivery, Delivery::PendingForeground) {
@@ -115,9 +137,8 @@ fn invalidate_warning_ids(tx: &mut DbTx<'_>, items: &[(BranchId, ItemId)]) -> Re
     if items.is_empty() {
         return Ok(0);
     }
-    let mut exists_stmt = tx.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM invalidated_warnings WHERE item_id=?1)",
-    )?;
+    let mut exists_stmt =
+        tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM invalidated_warnings WHERE item_id=?1)")?;
     let mut ins_stmt = tx.prepare_cached(
         "INSERT INTO invalidated_warnings(item_id, origin_node_id, origin_seq)
          VALUES(?1, ?2, ?3)
@@ -310,7 +331,12 @@ pub fn completed_status_view(id: ItemId, summary: &Value, content: &[Value]) -> 
     info
 }
 
-pub fn task_status(conn: &Connection, bid: BranchId, origin: ItemId, fold_queued: bool) -> Result<Value> {
+pub fn task_status(
+    conn: &Connection,
+    bid: BranchId,
+    origin: ItemId,
+    fold_queued: bool,
+) -> Result<Value> {
     let id = origin.task_id();
     let row: Option<(Option<Value>, Option<Value>, bool)> = conn.prepare_cached(
         "WITH result AS (
@@ -357,7 +383,11 @@ pub fn task_status(conn: &Connection, bid: BranchId, origin: ItemId, fold_queued
             json!("Completion event is already queued and will be delivered in the next step.");
         return Ok(info);
     }
-    Ok(completed_status_view(origin, &summary, parts.get(1..).unwrap_or_default()))
+    Ok(completed_status_view(
+        origin,
+        &summary,
+        parts.get(1..).unwrap_or_default(),
+    ))
 }
 
 pub fn pending_messages(conn: &Connection, bid: BranchId) -> Result<i64> {

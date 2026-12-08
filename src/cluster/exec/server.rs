@@ -6,6 +6,12 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+use super::{
+    EXEC_REQ_BODY_MAX, EXEC_REQ_HEADER_MAX, EXEC_REQ_READ_TIMEOUT, ExecReq, ExecResp,
+    MAX_EXEC_BYTE_PERMITS, MAX_GLOBAL_INBOUND_EXEC, MAX_PEER_INBOUND_EXEC,
+    MAX_PEER_REMOTE_SSE_SUBS, MAX_REMOTE_SSE_SUBS, RunClaim, db_get_task, db_kill_task,
+    db_list_tasks, read_exec_frame, write_exec_frame,
+};
 use crate::{
     App, Error, Result,
     cluster::{
@@ -17,12 +23,6 @@ use crate::{
     events::{BranchEventStream, NextBranchNotice},
     id::{BranchId, ItemId},
     store::{self, Branch, branch},
-};
-use super::{
-    EXEC_REQ_BODY_MAX, EXEC_REQ_HEADER_MAX, EXEC_REQ_READ_TIMEOUT, ExecReq, ExecResp,
-    MAX_EXEC_BYTE_PERMITS, MAX_GLOBAL_INBOUND_EXEC, MAX_PEER_INBOUND_EXEC,
-    MAX_PEER_REMOTE_SSE_SUBS, MAX_REMOTE_SSE_SUBS, RunClaim,
-    db_get_task, db_kill_task, db_list_tasks, read_exec_frame, write_exec_frame,
 };
 
 pub struct ExecServer {
@@ -106,7 +106,12 @@ impl ExecServer {
         peer_cancel: CancellationToken,
     ) {
         let Ok(global_permit) = self.global_sem.try_acquire() else {
-            Self::send_err(&mut send, 429, "remote exec global concurrency limit reached").await;
+            Self::send_err(
+                &mut send,
+                429,
+                "remote exec global concurrency limit reached",
+            )
+            .await;
             return;
         };
         let peer_sem = self.peer_sem(&from_peer);
@@ -117,7 +122,12 @@ impl ExecServer {
 
         let req = match tokio::time::timeout(
             EXEC_REQ_READ_TIMEOUT,
-            read_exec_frame::<ExecReq>(&mut recv, EXEC_REQ_HEADER_MAX, EXEC_REQ_BODY_MAX, &self.byte_budget),
+            read_exec_frame::<ExecReq>(
+                &mut recv,
+                EXEC_REQ_HEADER_MAX,
+                EXEC_REQ_BODY_MAX,
+                &self.byte_budget,
+            ),
         )
         .await
         {
@@ -191,10 +201,11 @@ impl ExecServer {
                     Self::send_err(&mut send, 403, "peer lacks exec permission").await;
                     return;
                 }
-                self.app
-                    .exec
-                    .presence()
-                    .release_remote_claim(branch_id, &holder_node_id, &claim_id);
+                self.app.exec.presence().release_remote_claim(
+                    branch_id,
+                    &holder_node_id,
+                    &claim_id,
+                );
                 Self::send_reply(&mut send, &ExecResp::Ack).await;
             }
             ExecReq::StartRun { branch_id } => {
@@ -269,7 +280,8 @@ impl ExecServer {
                 include_output,
             } => {
                 if !peer_acl.exec.control && !peer_acl.data.sessions_read {
-                    Self::send_err(&mut send, 403, "peer lacks branch read/control permission").await;
+                    Self::send_err(&mut send, 403, "peer lacks branch read/control permission")
+                        .await;
                     return;
                 }
                 let res = db_list_tasks(&self.app.db, branch_id, include_output).await;
@@ -277,7 +289,8 @@ impl ExecServer {
             }
             ExecReq::GetTask { branch_id, task_id } => {
                 if !peer_acl.exec.control && !peer_acl.data.sessions_read {
-                    Self::send_err(&mut send, 403, "peer lacks branch read/control permission").await;
+                    Self::send_err(&mut send, 403, "peer lacks branch read/control permission")
+                        .await;
                     return;
                 }
                 let res = db_get_task(&self.app.db, branch_id, &task_id).await;
@@ -376,11 +389,23 @@ impl ExecServer {
                         let status = local_occ
                             .map(|o| o.status)
                             .or_else(|| branch(&s.conn, bid).ok().map(|r| r.status));
-                        (true, Some(s.local_node_id.clone()), status, local_active_tasks, false)
+                        (
+                            true,
+                            Some(s.local_node_id.clone()),
+                            status,
+                            local_active_tasks,
+                            false,
+                        )
                     } else if let Some((owner_id, remote_occ)) = presence.remote_owner(bid)
                         && owner_id != claim_owner
                     {
-                        (true, Some(owner_id), Some(remote_occ.status), remote_occ.active_tasks, false)
+                        (
+                            true,
+                            Some(owner_id),
+                            Some(remote_occ.status),
+                            remote_occ.active_tasks,
+                            false,
+                        )
                     } else if let Some(ref c) = claim {
                         match presence.check_or_register_remote_claim(bid, c) {
                             Err((holder, by_claim)) => (true, Some(holder), None, 0, by_claim),

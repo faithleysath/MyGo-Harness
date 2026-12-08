@@ -231,10 +231,7 @@ impl Connections {
         });
     }
 
-    pub fn active_clients(
-        &self,
-        conn: &rusqlite::Connection,
-    ) -> Result<Vec<ActiveMcpClientView>> {
+    pub fn active_clients(&self, conn: &rusqlite::Connection) -> Result<Vec<ActiveMcpClientView>> {
         let now = Instant::now();
         let mut out = Vec::with_capacity(self.slots.len());
         let ids: BTreeSet<_> = self
@@ -307,7 +304,11 @@ impl Connections {
                 oauth_expires_at,
             });
         }
-        out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.branch_id.cmp(&b.branch_id)));
+        out.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then_with(|| a.branch_id.cmp(&b.branch_id))
+        });
         Ok(out)
     }
 }
@@ -476,10 +477,7 @@ async fn discover(
             let Some(schema) = tool.get("inputSchema").and_then(Value::as_object) else {
                 return Err(McpError::InvalidResponse.into());
             };
-            let output_schema = tool
-                .get("outputSchema")
-                .and_then(Value::as_object)
-                .cloned();
+            let output_schema = tool.get("outputSchema").and_then(Value::as_object).cloned();
             let fingerprint = shape::tool_fingerprint(description, schema);
             matched.push(DiscoveredTool {
                 name: name.to_owned(),
@@ -617,8 +615,7 @@ pub async fn execute(
                 .get(&(bid, endpoint.id))
                 .is_some_and(|(slot, _)| slot.available() && slot.client.get().is_some());
             if !already_connected {
-                s.mcp
-                    .check_failure(endpoint.id, endpoint.revision, &name)?;
+                s.mcp.check_failure(endpoint.id, endpoint.revision, &name)?;
             }
             Ok((s.mcp.acquire(bid, endpoint.id)?, endpoint))
         })
@@ -656,7 +653,16 @@ pub async fn execute(
                 stage("discovering");
                 let query = serde_json::from_value(args.clone())
                     .map_err(|_| "expected string query, cursor, and optional boolean compact")?;
-                discover(app, server_id, server_revision, client, &slot, query, allowed).await
+                discover(
+                    app,
+                    server_id,
+                    server_revision,
+                    client,
+                    &slot,
+                    query,
+                    allowed,
+                )
+                .await
             }
             _ => {
                 stage(match op {

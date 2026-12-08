@@ -3,18 +3,18 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
+use super::{
+    ActiveContextChange, AttachmentRef, CommitEdgeWire, CommitLayoutWire, CommitWire,
+    DELTA_PAGE_LIMIT, GRAPH_MUT_SCOPE, GRAPH_SCOPE, GraphDelta, GraphMergeOutcome,
+    InvalidatedWarningWire, ItemWire, MAX_DELTA_BYTES, MAX_INLINE_ITEM_PAYLOAD_BYTES, PendingKeys,
+    TurnSettledWire, advance_vector, collect_bounded_metas, est_wire_bytes, legacy_byte_lengths,
+    on_commit_inserted, on_item_inserted_with_keys, page_rows, read_vector,
+    reconcile_branch_context,
+};
 use crate::{
     Error, Result,
     id::{self, AttachmentId, BranchId, CommitId, ItemId},
     store::DbTx,
-};
-use super::{
-    ActiveContextChange, AttachmentRef, CommitEdgeWire, CommitLayoutWire, CommitWire,
-    DELTA_PAGE_LIMIT, GRAPH_MUT_SCOPE, GRAPH_SCOPE, GraphDelta, GraphMergeOutcome,
-    InvalidatedWarningWire, ItemWire, MAX_DELTA_BYTES, MAX_INLINE_ITEM_PAYLOAD_BYTES,
-    PendingKeys, TurnSettledWire, advance_vector, collect_bounded_metas, est_wire_bytes,
-    legacy_byte_lengths, on_commit_inserted, on_item_inserted_with_keys, page_rows, read_vector,
-    reconcile_branch_context,
 };
 
 pub fn merge_attachment_refs(conn: &Connection, refs: &[AttachmentRef]) -> Result<bool> {
@@ -106,11 +106,23 @@ fn index_content_block_attachments(
 }
 
 fn commit_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CommitWire> {
-    from_row_fields!(r, CommitWire {
-        id, depth, kind, item_id, turn_id, payload,
-        send_to_llm: |r: &rusqlite::Row<'_>, i| Ok(r.get::<_, i64>(i)? != 0),
-        payload_ts, mut_node_id, mut_seq, origin_node_id, origin_seq
-    })
+    from_row_fields!(
+        r,
+        CommitWire {
+            id,
+            depth,
+            kind,
+            item_id,
+            turn_id,
+            payload,
+            send_to_llm: |r: &rusqlite::Row<'_>, i| Ok(r.get::<_, i64>(i)? != 0),
+            payload_ts,
+            mut_node_id,
+            mut_seq,
+            origin_node_id,
+            origin_seq
+        }
+    )
 }
 
 pub fn apply_graph_delta(
@@ -136,7 +148,12 @@ pub fn apply_graph_delta(
                     .map(|n| n.mut_node_id.as_str()),
             )
             .chain(delta.commit_edges.iter().map(|e| e.origin_node_id.as_str()))
-            .chain(delta.commit_layout.iter().map(|l| l.origin_node_id.as_str()))
+            .chain(
+                delta
+                    .commit_layout
+                    .iter()
+                    .map(|l| l.origin_node_id.as_str()),
+            )
             .chain(delta.turn_settled.iter().map(|t| t.origin_node_id.as_str()))
             .chain(
                 delta
@@ -558,10 +575,18 @@ pub fn read_graph_delta(
 
         let mut events: Vec<GraphEventMeta> = Vec::new();
         let mut safe_ceiling = i64::MAX;
-        let mut pull_ev = |stmt: &mut rusqlite::CachedStatement<'_>,
-                           decode: fn(&rusqlite::Row<'_>) -> rusqlite::Result<GraphEventMeta>| {
-            push_graph_events(stmt, &origin_node_id, remote_seq, decode, &mut events, &mut safe_ceiling)
-        };
+        let mut pull_ev =
+            |stmt: &mut rusqlite::CachedStatement<'_>,
+             decode: fn(&rusqlite::Row<'_>) -> rusqlite::Result<GraphEventMeta>| {
+                push_graph_events(
+                    stmt,
+                    &origin_node_id,
+                    remote_seq,
+                    decode,
+                    &mut events,
+                    &mut safe_ceiling,
+                )
+            };
         pull_ev(&mut item_meta_stmt, |r| {
             Ok(GraphEventMeta {
                 origin_seq: r.get(1)?,
@@ -787,7 +812,13 @@ pub fn read_graph_delta(
             collect_bounded_metas(
                 mut_commits
                     .into_iter()
-                    .map(|n| (n.mut_seq, n.payload.len().saturating_add(384), MutRow::Commit(n)))
+                    .map(|n| {
+                        (
+                            n.mut_seq,
+                            n.payload.len().saturating_add(384),
+                            MutRow::Commit(n),
+                        )
+                    })
                     .collect(),
                 |(seq, ..)| *seq,
                 &mut combined,

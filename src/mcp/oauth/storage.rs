@@ -15,7 +15,8 @@ pub(super) struct Account {
 
 // Every login/callback mutation is an UPDATE tied to the server revision & auth epoch. Only
 // the login endpoint may create a row. A late callback or refresh cannot recreate it.
-const CURRENT: &str = "server_id=?1 AND generation=?2 AND auth_config_ts=?4 AND EXISTS(SELECT 1 FROM mcp_servers
+const CURRENT: &str =
+    "server_id=?1 AND generation=?2 AND auth_config_ts=?4 AND EXISTS(SELECT 1 FROM mcp_servers
     WHERE id=?1 AND deleted=0 AND revision=?3 AND auth_config_ts=?4)";
 
 // A refreshable grant can survive an expired or peer-rejected access token. A public
@@ -49,7 +50,10 @@ pub(super) enum TokenError {
     Transient,
 }
 
-pub(super) fn touch_shared_mcp_oauth(tx: &mut crate::store::DbTx<'_>, id: McpServerId) -> Result<()> {
+pub(super) fn touch_shared_mcp_oauth(
+    tx: &mut crate::store::DbTx<'_>,
+    id: McpServerId,
+) -> Result<()> {
     let active_shared: bool = tx
         .prepare_cached(
             "SELECT coalesce((SELECT shared=1 AND deleted=0 FROM mcp_servers WHERE id=?), 0)",
@@ -123,7 +127,11 @@ impl Account {
         self.db
             .write(
                 move |conn| {
-                    if conn.execute(&sql, params![id, generation, revision, auth_config_ts, value])? != 1 {
+                    if conn.execute(
+                        &sql,
+                        params![id, generation, revision, auth_config_ts, value],
+                    )? != 1
+                    {
                         return Err(Error::conflict(
                             "OAuth login expired or configuration changed",
                         ));
@@ -208,7 +216,13 @@ impl Account {
                     .conn
                     .query_row(
                         &sql,
-                        params![id, generation, auth_config_ts, auth_fingerprint, allow_disabled],
+                        params![
+                            id,
+                            generation,
+                            auth_config_ts,
+                            auth_fingerprint,
+                            allow_disabled
+                        ],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                     )
                     .optional()?;

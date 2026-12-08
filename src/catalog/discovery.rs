@@ -2,7 +2,7 @@ use super::{
     Provider,
     presets::{Directory, PresetModel},
 };
-use crate::{Query, App, Error, Result, id::ProviderId, model::Protocol};
+use crate::{App, Error, Query, Result, id::ProviderId, model::Protocol};
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -129,9 +129,7 @@ impl Discovery {
     pub fn evict_idle(&self) -> bool {
         let dropped = {
             let mut entry = self.cache.lock().unwrap();
-            let idle = entry
-                .last_used
-                .is_some_and(|at| at.elapsed() >= IDLE_EVICT);
+            let idle = entry.last_used.is_some_and(|at| at.elapsed() >= IDLE_EVICT);
             let expired = entry.attempted.is_some_and(|at| at.elapsed() >= TTL);
             if entry.directory.is_some() && (idle || expired) {
                 entry.attempted = None;
@@ -207,10 +205,7 @@ impl Discovery {
     }
 }
 
-pub async fn reap_idle(
-    discovery: Arc<Discovery>,
-    stopping: tokio_util::sync::CancellationToken,
-) {
+pub async fn reap_idle(discovery: Arc<Discovery>, stopping: tokio_util::sync::CancellationToken) {
     let mut interval = tokio::time::interval(REAP_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     interval.tick().await;

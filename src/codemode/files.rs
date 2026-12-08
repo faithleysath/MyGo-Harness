@@ -65,10 +65,11 @@ pub(crate) async fn execute_local(
                 let offset = opt_safe_u64(args, "offset")?;
                 let length = opt_safe_u64(args, "length")?;
                 if length.is_some_and(|n| n > BODY_LIMIT as u64) {
-                    return Err(
-                        io::Error::new(io::ErrorKind::FileTooLarge, "file read exceeds 8 MiB")
-                            .into(),
-                    );
+                    return Err(io::Error::new(
+                        io::ErrorKind::FileTooLarge,
+                        "file read exceeds 8 MiB",
+                    )
+                    .into());
                 }
                 (offset, length)
             } else {
@@ -339,9 +340,7 @@ pub(crate) fn opt_safe_u64(args: &Value, key: &str) -> Result<Option<u64>, HostE
         .map(|v| {
             v.as_u64()
                 .filter(|n| *n <= 9_007_199_254_740_991)
-                .ok_or_else(|| {
-                    HostError::from(format!("{key} must be a nonnegative safe integer"))
-                })
+                .ok_or_else(|| HostError::from(format!("{key} must be a nonnegative safe integer")))
         })
         .transpose()
 }

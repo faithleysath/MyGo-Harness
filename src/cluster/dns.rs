@@ -298,7 +298,11 @@ async fn query_srv_records(name: &str, local_only: bool) -> Vec<SrvRecord> {
             continue;
         };
         if let Some(mut records) = decode_srv_response(txid, &resp[..n]) {
-            records.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| b.weight.cmp(&a.weight)));
+            records.sort_by(|a, b| {
+                a.priority
+                    .cmp(&b.priority)
+                    .then_with(|| b.weight.cmp(&a.weight))
+            });
             return records;
         }
     }

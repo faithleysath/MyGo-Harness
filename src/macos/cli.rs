@@ -31,7 +31,9 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(15);
 pub enum Action {
     Wizard,
     AppRelaunch,
-    Status { json: bool },
+    Status {
+        json: bool,
+    },
     Request {
         ids: Vec<String>,
         targets: Vec<String>,
@@ -77,14 +79,32 @@ fn help() {
     println!("Check and grant macOS permissions for the unattended MyGo background service.");
     println!("Run with no arguments to launch the one-click interactive setup wizard.");
     s.section("Subcommands:");
-    s.row("(none)", "One-click wizard: ensure local signing, trigger prompts and guide settings");
-    s.row("status", "Show signing and permission status without prompting");
-    s.row("request [ID...]", "Request all core permissions or specific permission IDs");
-    s.row("sign", "Set up local self-signing certificate and re-sign MyGo Harness.app");
+    s.row(
+        "(none)",
+        "One-click wizard: ensure local signing, trigger prompts and guide settings",
+    );
+    s.row(
+        "status",
+        "Show signing and permission status without prompting",
+    );
+    s.row(
+        "request [ID...]",
+        "Request all core permissions or specific permission IDs",
+    );
+    s.row(
+        "sign",
+        "Set up local self-signing certificate and re-sign MyGo Harness.app",
+    );
     s.section("Options:");
     s.row("--json", "Output raw JSON (with 'status')");
-    s.row("--target <BUNDLE_ID>", "Extra Automation target app Bundle ID (repeatable, with 'request')");
-    s.row("--no-open", "Do not open System Settings automatically (with 'request')");
+    s.row(
+        "--target <BUNDLE_ID>",
+        "Extra Automation target app Bundle ID (repeatable, with 'request')",
+    );
+    s.row(
+        "--no-open",
+        "Do not open System Settings automatically (with 'request')",
+    );
     s.help_option();
     println!(
         "\n{} {}",
@@ -294,11 +314,7 @@ fn print_snapshot(snap: &Value) {
     }
 }
 
-fn wait_for_enter_or_grant(
-    sock: &Path,
-    perm_id: &str,
-    detectable: bool,
-) -> io::Result<bool> {
+fn wait_for_enter_or_grant(sock: &Path, perm_id: &str, detectable: bool) -> io::Result<bool> {
     if !io::stdin().is_terminal() {
         return Ok(false);
     }
@@ -321,7 +337,9 @@ fn wait_for_enter_or_grant(
                 .as_array()
                 .into_iter()
                 .flatten()
-                .any(|p| p["id"].as_str() == Some(perm_id) && p["status"].as_str() == Some("granted"))
+                .any(|p| {
+                    p["id"].as_str() == Some(perm_id) && p["status"].as_str() == Some("granted")
+                })
         {
             return Ok(true);
         }
@@ -456,11 +474,7 @@ fn run_wizard() -> io::Result<ExitCode> {
         let auth = snap["signing"]["authority"]
             .as_str()
             .unwrap_or("local certificate");
-        println!(
-            "{} Signing ready ({})",
-            s.heading("[1/3]"),
-            s.good(auth)
-        );
+        println!("{} Signing ready ({})", s.heading("[1/3]"), s.good(auth));
     }
 
     println!(
@@ -543,7 +557,10 @@ fn run_wizard() -> io::Result<ExitCode> {
             println!("     {}", s.dim("Enable MyGo in System Settings."));
             continue;
         }
-        let detectable = matches!(id, "accessibility" | "full_disk_access" | "screen_recording");
+        let detectable = matches!(
+            id,
+            "accessibility" | "full_disk_access" | "screen_recording"
+        );
         let add_hint = if entry["trigger_mode"].as_str() == Some("settings_only") {
             "Drag MyGo Harness.app from Finder into the list (or click '+') and toggle ON"
         } else {
@@ -555,13 +572,9 @@ fn run_wizard() -> io::Result<ExitCode> {
             ""
         };
         if detectable {
-            print!(
-                "     {add_hint}{later_hint} (auto-detects, or press Enter for next): "
-            );
+            print!("     {add_hint}{later_hint} (auto-detects, or press Enter for next): ");
         } else {
-            print!(
-                "     {add_hint}{later_hint}, then press Enter to continue: "
-            );
+            print!("     {add_hint}{later_hint}, then press Enter to continue: ");
         }
         let _ = io::stdout().flush();
         if wait_for_enter_or_grant(&sock, id, detectable)? {

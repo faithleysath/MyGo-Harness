@@ -296,7 +296,10 @@ impl OAuthHttp {
         Ok(Self { http, resolver })
     }
 
-    async fn send_checked(&self, request: reqwest::Request) -> std::result::Result<ResponseData, ()> {
+    async fn send_checked(
+        &self,
+        request: reqwest::Request,
+    ) -> std::result::Result<ResponseData, ()> {
         if !self.resolver.allows_url(request.url()) {
             return Err(());
         }
@@ -332,7 +335,9 @@ impl OAuthHttp {
             if status.is_server_error()
                 || matches!(
                     status,
-                    StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_EARLY | StatusCode::TOO_MANY_REQUESTS
+                    StatusCode::REQUEST_TIMEOUT
+                        | StatusCode::TOO_EARLY
+                        | StatusCode::TOO_MANY_REQUESTS
                 )
             {
                 return Err(());
@@ -480,7 +485,9 @@ impl OAuthHttp {
         if let Some(types) = &metadata.response_types_supported
             && !types.iter().any(|t| t == "code")
         {
-            return Err(Error::bad("OAuth server does not support authorization code flow"));
+            return Err(Error::bad(
+                "OAuth server does not support authorization code flow",
+            ));
         }
         if let Some(methods) = &metadata.code_challenge_methods_supported
             && !methods.iter().any(|m| m == "S256")
@@ -553,8 +560,8 @@ impl OAuthHttp {
                     }
                 }
                 StatusCode::UNAUTHORIZED => {
-                    let Some(pointer) =
-                        extract_challenge(&resp.headers, base_url).and_then(|p| p.resource_metadata_url)
+                    let Some(pointer) = extract_challenge(&resp.headers, base_url)
+                        .and_then(|p| p.resource_metadata_url)
                     else {
                         continue;
                     };
@@ -737,20 +744,26 @@ impl OAuthHttp {
         code: &str,
         pkce_verifier: &str,
     ) -> Result<TokenResponse> {
-        let req = build_token_request(&self.http, binding, &[
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("redirect_uri", &binding.redirect_uri),
-            ("code_verifier", pkce_verifier),
-            ("resource", &binding.resource),
-        ])
+        let req = build_token_request(
+            &self.http,
+            binding,
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", &binding.redirect_uri),
+                ("code_verifier", pkce_verifier),
+                ("resource", &binding.resource),
+            ],
+        )
         .map_err(|_| Error::bad("OAuth callback rejected or token exchange failed"))?;
         let resp = self
             .send_checked(req)
             .await
             .map_err(|_| Error::bad("OAuth callback rejected or token exchange failed"))?;
         if !resp.status.is_success() {
-            return Err(Error::bad("OAuth callback rejected or token exchange failed"));
+            return Err(Error::bad(
+                "OAuth callback rejected or token exchange failed",
+            ));
         }
         parse_token_response(&resp.body)
             .ok_or_else(|| Error::bad("OAuth callback rejected or token exchange failed"))
@@ -761,11 +774,15 @@ impl OAuthHttp {
         binding: &Binding,
         refresh_token: &str,
     ) -> std::result::Result<TokenResponse, RefreshError> {
-        let req = build_token_request(&self.http, binding, &[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-            ("resource", &binding.resource),
-        ])
+        let req = build_token_request(
+            &self.http,
+            binding,
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token),
+                ("resource", &binding.resource),
+            ],
+        )
         .map_err(|()| RefreshError::Transient)?;
         let resp = self
             .send_checked(req)
@@ -972,10 +989,7 @@ fn parse_www_authenticate(header: &str, base_url: &Url) -> WwwChallenge {
     out
 }
 
-fn extract_challenge(
-    headers: &reqwest::header::HeaderMap,
-    base_url: &Url,
-) -> Option<WwwChallenge> {
+fn extract_challenge(headers: &reqwest::header::HeaderMap, base_url: &Url) -> Option<WwwChallenge> {
     let mut scope_only = None;
     for hdr in headers.get_all(WWW_AUTHENTICATE) {
         let Ok(text) = hdr.to_str() else { continue };
@@ -1010,8 +1024,9 @@ fn is_allowed_metadata_url(base_url: &Url, url: &Url) -> bool {
         return match AddressClass::of(ip) {
             AddressClass::Public => true,
             AddressClass::Loopback => is_loopback_host(base_url),
-            AddressClass::Private => literal_ip(base_url)
-                .is_some_and(|b| AddressClass::of(b) == AddressClass::Private),
+            AddressClass::Private => {
+                literal_ip(base_url).is_some_and(|b| AddressClass::of(b) == AddressClass::Private)
+            }
             AddressClass::Blocked => false,
         };
     }
@@ -1106,7 +1121,8 @@ fn is_resource_id_valid(expected: &Url, actual: &Url) -> bool {
     let exp = expected.path();
     let act = actual.path();
     exp == act
-        || (exp.starts_with(act) && (act.ends_with('/') || exp.as_bytes().get(act.len()) == Some(&b'/')))
+        || (exp.starts_with(act)
+            && (act.ends_with('/') || exp.as_bytes().get(act.len()) == Some(&b'/')))
 }
 
 fn parse_prm(
@@ -1291,4 +1307,3 @@ fn sha256(input: &[u8]) -> [u8; 32] {
         .try_into()
         .expect("SHA-256 digest is 32 bytes")
 }
-

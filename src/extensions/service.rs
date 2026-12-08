@@ -107,7 +107,9 @@ impl ServiceManager {
                 .ok_or_else(|| Error::bad(format!("service {ext_id}/{name} is not running")))?;
             let s = entry.lock().unwrap();
             if !s.running {
-                return Err(Error::bad(format!("service {ext_id}/{name} is not running")));
+                return Err(Error::bad(format!(
+                    "service {ext_id}/{name} is not running"
+                )));
             }
             s.stdin_tx.clone()
         };
@@ -163,7 +165,13 @@ impl ServiceManager {
     }
 
     pub fn shutdown_all(&self) {
-        let entries: Vec<_> = self.services.lock().unwrap().drain().map(|(_, v)| v).collect();
+        let entries: Vec<_> = self
+            .services
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
         for entry in entries {
             entry.lock().unwrap().stop();
         }
@@ -209,7 +217,10 @@ impl ServiceManager {
             _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         };
         if !cwd.is_dir() {
-            return Err(Error::bad(format!("invalid service cwd: {}", cwd.display())));
+            return Err(Error::bad(format!(
+                "invalid service cwd: {}",
+                cwd.display()
+            )));
         }
 
         let cancel = app.stopping.child_token();
@@ -431,9 +442,18 @@ impl ServiceManager {
             .as_ref()
             .map_or_else(|| rustix::process::Pid::from_child(&child), |w| w.group());
 
-        let stdin_raw = child.stdin.take().ok_or_else(|| Error::internal("missing child stdin"))?;
-        let stdout_raw = child.stdout.take().ok_or_else(|| Error::internal("missing child stdout"))?;
-        let stderr_raw = child.stderr.take().ok_or_else(|| Error::internal("missing child stderr"))?;
+        let stdin_raw = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::internal("missing child stdin"))?;
+        let stdout_raw = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::internal("missing child stdout"))?;
+        let stderr_raw = child
+            .stderr
+            .take()
+            .ok_or_else(|| Error::internal("missing child stderr"))?;
 
         fn to_tokio_pipe<F: std::os::fd::AsRawFd>(f: &F) -> std::io::Result<()> {
             // SAFETY: `f` is borrowed for the duration of this call, keeping its raw fd valid.
@@ -486,13 +506,11 @@ impl ServiceManager {
             .into_iter()
             .map(|(k, v)| (k.into(), v.into()))
             .collect();
-        let (job, stdin, stdout, stderr) = crate::codemode::spawn_stdio_in_job(
-            &spec.program,
-            &spec.args,
-            &cwd,
-            env_entries,
-        )
-        .map_err(|e| Error::bad(format!("failed to spawn service {}: {e}", spec.program)))?;
+        let (job, stdin, stdout, stderr) =
+            crate::codemode::spawn_stdio_in_job(&spec.program, &spec.args, &cwd, env_entries)
+                .map_err(|e| {
+                    Error::bad(format!("failed to spawn service {}: {e}", spec.program))
+                })?;
 
         self.spawn_service_pump(
             app,

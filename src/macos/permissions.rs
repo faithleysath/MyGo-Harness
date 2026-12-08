@@ -38,9 +38,8 @@ struct AEDesc {
     data_handle: *mut c_void,
 }
 
-const _: () = assert!(
-    std::mem::size_of::<AEDesc>() == 12 && std::mem::offset_of!(AEDesc, data_handle) == 4
-);
+const _: () =
+    assert!(std::mem::size_of::<AEDesc>() == 12 && std::mem::offset_of!(AEDesc, data_handle) == 4);
 
 unsafe extern "C" {
     fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
@@ -220,7 +219,10 @@ const DEFAULT_AUTOMATION_TARGETS: &[DefaultAutoTarget] = &[
     DefaultAutoTarget {
         bundle_id: "com.apple.Safari",
         name: "Safari",
-        app_paths: &["/Applications/Safari.app", "/System/Cryptexes/App/System/Applications/Safari.app"],
+        app_paths: &[
+            "/Applications/Safari.app",
+            "/System/Cryptexes/App/System/Applications/Safari.app",
+        ],
         always_include: false,
     },
     DefaultAutoTarget {
@@ -348,8 +350,12 @@ pub fn open_settings_pane(id: &str, reveal_app: bool, scope: Option<Scope>) -> i
         let target = preferred_reveal_target(scope);
         return bundle::reveal_in_finder(&target);
     }
-    let url = settings_url_for(id)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("unknown permission id {id:?}")))?;
+    let url = settings_url_for(id).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unknown permission id {id:?}"),
+        )
+    })?;
     let status = Command::new("/usr/bin/open")
         .arg(url)
         .stdin(Stdio::null())
@@ -357,7 +363,9 @@ pub fn open_settings_pane(id: &str, reveal_app: bool, scope: Option<Scope>) -> i
         .stderr(Stdio::null())
         .status()?;
     if !status.success() {
-        return Err(io::Error::other(format!("open System Settings exited with {status}")));
+        return Err(io::Error::other(format!(
+            "open System Settings exited with {status}"
+        )));
     }
     if reveal_app {
         let target = preferred_reveal_target(scope);
@@ -389,8 +397,12 @@ fn check_full_disk_access() -> &'static str {
         candidates.push(h.join("Library/Safari/Bookmarks.plist"));
         candidates.push(h.join("Library/Messages/chat.db"));
     }
-    candidates.push(PathBuf::from("/Library/Application Support/com.apple.TCC/TCC.db"));
-    candidates.push(PathBuf::from("/Library/Preferences/com.apple.TimeMachine.plist"));
+    candidates.push(PathBuf::from(
+        "/Library/Application Support/com.apple.TCC/TCC.db",
+    ));
+    candidates.push(PathBuf::from(
+        "/Library/Preferences/com.apple.TimeMachine.plist",
+    ));
 
     let mut saw_denied = false;
     for path in candidates {
@@ -444,7 +456,11 @@ fn check_accessibility(prompt: bool) -> &'static str {
     "unknown"
 }
 
-fn check_cg_access(preflight: Option<FnCgBool>, request: Option<FnCgBool>, prompt: bool) -> &'static str {
+fn check_cg_access(
+    preflight: Option<FnCgBool>,
+    request: Option<FnCgBool>,
+    prompt: bool,
+) -> &'static str {
     let f = if prompt { request } else { preflight };
     // SAFETY: `CGPreflight*`/`CGRequest*` take no arguments and return a `bool`.
     match f.map(|f| unsafe { f() }) {
@@ -497,14 +513,7 @@ fn check_automation_target_raw(bundle_id: &str, ask_user: bool) -> &'static str 
         return "unknown";
     }
     // SAFETY: `desc` was successfully initialized by `AECreateDesc` above and remains valid until `AEDisposeDesc`.
-    let status = unsafe {
-        determine(
-            &desc,
-            TYPE_WILD_CARD,
-            TYPE_WILD_CARD,
-            u8::from(ask_user),
-        )
-    };
+    let status = unsafe { determine(&desc, TYPE_WILD_CARD, TYPE_WILD_CARD, u8::from(ask_user)) };
     // SAFETY: `desc` was initialized by `AECreateDesc` and is disposed exactly once here.
     unsafe {
         let _ = dispose_desc(&mut desc);
@@ -523,7 +532,11 @@ fn check_automation_target_raw(bundle_id: &str, ask_user: bool) -> &'static str 
 /// AppleEvent port is unresponsive (e.g., modal sheet or App Nap). Bounding each probe
 /// and deduplicating by bundle ID ensures `GET /system/permissions` stays fast and never
 /// leaks unbounded worker threads.
-fn check_automation_target_bounded(bundle_id: &str, ask_user: bool, timeout: Duration) -> &'static str {
+fn check_automation_target_bounded(
+    bundle_id: &str,
+    ask_user: bool,
+    timeout: Duration,
+) -> &'static str {
     let key = format!("{bundle_id}:{}", u8::from(ask_user));
     {
         let mut set = ae_inflight().lock().unwrap_or_else(|e| e.into_inner());
@@ -565,9 +578,11 @@ fn installed_automation_targets(extra: &[String]) -> Vec<(String, String)> {
     for item in DEFAULT_AUTOMATION_TARGETS {
         let present = item.always_include
             || item.app_paths.iter().any(|p| Path::new(p).exists())
-            || home()
-                .ok()
-                .is_some_and(|h| item.app_paths.iter().any(|p| p.strip_prefix("/").is_some_and(|rel| h.join(rel).exists())));
+            || home().ok().is_some_and(|h| {
+                item.app_paths
+                    .iter()
+                    .any(|p| p.strip_prefix("/").is_some_and(|rel| h.join(rel).exists()))
+            });
         if present {
             out.push((item.bundle_id.to_owned(), item.name.to_owned()));
         }
@@ -590,7 +605,10 @@ fn installed_automation_targets(extra: &[String]) -> Vec<(String, String)> {
     out
 }
 
-fn probe_automation(extra: &[String], ask_user: bool) -> (Vec<AutomationTargetStatus>, &'static str) {
+fn probe_automation(
+    extra: &[String],
+    ask_user: bool,
+) -> (Vec<AutomationTargetStatus>, &'static str) {
     let explicit_only = ask_user && !extra.is_empty();
     let targets = installed_automation_targets(extra);
     let results: Vec<AutomationTargetStatus> = if !ask_user {
@@ -670,13 +688,9 @@ fn trigger_local_network_prompt() -> &'static str {
         0x00, 0x00, // ID = 0
         0x00, 0x00, // Standard query
         0x00, 0x01, // QDCOUNT = 1
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        9, b'_', b's', b'e', b'r', b'v', b'i', b'c', b'e', b's',
-        7, b'_', b'd', b'n', b's', b'-', b's', b'd',
-        4, b'_', b'u', b'd', b'p',
-        5, b'l', b'o', b'c', b'a', b'l',
-        0x00,
-        0x00, 0x0c, // QTYPE = PTR
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 9, b'_', b's', b'e', b'r', b'v', b'i', b'c', b'e',
+        b's', 7, b'_', b'd', b'n', b's', b'-', b's', b'd', 4, b'_', b'u', b'd', b'p', 5, b'l',
+        b'o', b'c', b'a', b'l', 0x00, 0x00, 0x0c, // QTYPE = PTR
         0x00, 0x01, // QCLASS = IN
     ];
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
@@ -686,8 +700,7 @@ fn trigger_local_network_prompt() -> &'static str {
     match sock.send_to(MDNS_QUERY, "224.0.0.251:5353") {
         Ok(_) => "manual",
         Err(err)
-            if err.kind() == io::ErrorKind::PermissionDenied
-                || err.raw_os_error() == Some(65) =>
+            if err.kind() == io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(65) =>
         {
             "denied"
         }
@@ -695,7 +708,11 @@ fn trigger_local_network_prompt() -> &'static str {
     }
 }
 
-pub fn collect_snapshot(scope: Option<Scope>, running_mode: &'static str, extra_targets: &[String]) -> PermissionsSnapshot {
+pub fn collect_snapshot(
+    scope: Option<Scope>,
+    running_mode: &'static str,
+    extra_targets: &[String],
+) -> PermissionsSnapshot {
     let bundle = bundle::current_bundle_info(scope);
     let sign_target = bundle
         .bundle_path
@@ -716,14 +733,70 @@ pub fn collect_snapshot(scope: Option<Scope>, running_mode: &'static str, extra_
         targets,
     };
     let permissions = vec![
-        entry("full_disk_access", "core", check_full_disk_access(), "settings_only", true, None),
-        entry("accessibility", "core", check_accessibility(false), "prompt_and_settings", false, None),
-        entry("automation", "core", auto_summary, "direct_dialog", false, Some(auto_targets)),
-        entry("local_network", "core", "manual", "prompt_and_settings", false, None),
-        entry("screen_recording", "core", check_screen_recording(false), "prompt_and_settings", true, None),
-        entry("developer_tools", "core", "manual", "settings_only", false, None),
-        entry("app_management", "core", "manual", "settings_only", false, None),
-        entry("input_monitoring", "optional", check_input_monitoring(false), "prompt_and_settings", true, None),
+        entry(
+            "full_disk_access",
+            "core",
+            check_full_disk_access(),
+            "settings_only",
+            true,
+            None,
+        ),
+        entry(
+            "accessibility",
+            "core",
+            check_accessibility(false),
+            "prompt_and_settings",
+            false,
+            None,
+        ),
+        entry(
+            "automation",
+            "core",
+            auto_summary,
+            "direct_dialog",
+            false,
+            Some(auto_targets),
+        ),
+        entry(
+            "local_network",
+            "core",
+            "manual",
+            "prompt_and_settings",
+            false,
+            None,
+        ),
+        entry(
+            "screen_recording",
+            "core",
+            check_screen_recording(false),
+            "prompt_and_settings",
+            true,
+            None,
+        ),
+        entry(
+            "developer_tools",
+            "core",
+            "manual",
+            "settings_only",
+            false,
+            None,
+        ),
+        entry(
+            "app_management",
+            "core",
+            "manual",
+            "settings_only",
+            false,
+            None,
+        ),
+        entry(
+            "input_monitoring",
+            "optional",
+            check_input_monitoring(false),
+            "prompt_and_settings",
+            true,
+            None,
+        ),
     ];
 
     PermissionsSnapshot {
@@ -747,7 +820,10 @@ pub fn request_permissions(
     }
 
     let targets: Vec<String> = if input.ids.is_empty() {
-        CORE_PERMISSION_IDS.iter().map(|s| (*s).to_owned()).collect()
+        CORE_PERMISSION_IDS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect()
     } else {
         for id in &input.ids {
             if !ALL_PERMISSION_IDS.contains(&id.as_str()) {
@@ -798,9 +874,8 @@ pub fn request_permissions(
         for id in &targets {
             let entry = snapshot.permissions.iter().find(|p| p.id == id);
             let needs_settings = single
-                || entry.is_some_and(|p| {
-                    p.status != "granted" && p.trigger_mode != "direct_dialog"
-                });
+                || entry
+                    .is_some_and(|p| p.status != "granted" && p.trigger_mode != "direct_dialog");
             if needs_settings {
                 if open_settings_pane(id, false, scope).is_ok() {
                     opened_settings.push(id.clone());

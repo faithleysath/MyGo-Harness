@@ -132,7 +132,10 @@ pub struct WitnessSet {
 
 /// Probe public STUN servers (RFC 5389) for the host's external IPv4 and/or IPv6 address.
 /// Used only as a cold-start fallback when iroh's own net_report has not discovered a global IP.
-pub async fn probe_public_ips(need_v4: bool, need_v6: bool) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
+pub async fn probe_public_ips(
+    need_v4: bool,
+    need_v6: bool,
+) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
     let mut found_v4 = None;
     let mut found_v6 = None;
     if !need_v4 && !need_v6 {
@@ -214,7 +217,8 @@ pub async fn probe_batch_v4(
     if targets.is_empty() {
         return Vec::new();
     }
-    let mut pending: HashMap<[u8; 12], (usize, SocketAddrV4)> = HashMap::with_capacity(targets.len());
+    let mut pending: HashMap<[u8; 12], (usize, SocketAddrV4)> =
+        HashMap::with_capacity(targets.len());
     let mut results: Vec<Option<StunSample>> = vec![None; targets.len()];
     let mut seen_target: HashSet<SocketAddrV4> = HashSet::with_capacity(targets.len());
 
@@ -283,7 +287,11 @@ pub async fn probe_batch_v4(
                 let mut tx2 = [0u8; 12];
                 if getrandom::fill(&mut tx2).is_ok() {
                     let req2 = build_binding_request(&tx2);
-                    if sock.send_to(&req2, SocketAddr::V4(same_ip_alt)).await.is_ok() {
+                    if sock
+                        .send_to(&req2, SocketAddr::V4(same_ip_alt))
+                        .await
+                        .is_ok()
+                    {
                         let next_idx = results.len();
                         results.push(None);
                         pending.insert(tx2, (next_idx, same_ip_alt));
@@ -520,21 +528,32 @@ fn decode_witness_frame(buf: &[u8]) -> Option<WitnessFrame> {
     })
 }
 
-async fn bind_witness_pair_public(preferred_p1: Option<u16>, preferred_p2: Option<u16>) -> Option<(UdpSocket, UdpSocket)> {
+async fn bind_witness_pair_public(
+    preferred_p1: Option<u16>,
+    preferred_p2: Option<u16>,
+) -> Option<(UdpSocket, UdpSocket)> {
     let s1 = match preferred_p1.filter(|&p| p >= 1024) {
         Some(p) => match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, p)).await {
             Ok(s) => s,
-            Err(_) => UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await.ok()?,
+            Err(_) => UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+                .await
+                .ok()?,
         },
-        None => UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await.ok()?,
+        None => UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+            .await
+            .ok()?,
     };
     let p1 = s1.local_addr().ok()?.port();
     let s2 = match preferred_p2.filter(|&p| p >= 1024 && p != p1) {
         Some(p) => match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, p)).await {
             Ok(s) => s,
-            Err(_) => UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await.ok()?,
+            Err(_) => UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+                .await
+                .ok()?,
         },
-        None => UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await.ok()?,
+        None => UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+            .await
+            .ok()?,
     };
     if s2.local_addr().ok()?.port() == p1 {
         return None;
@@ -651,10 +670,12 @@ pub async fn serve_dual_port_witness(
                 return reject();
             }
             // Strictly bind the router-forwarded local ports (ephemeral ports are not forwarded).
-            let Ok(s1) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, lp1)).await else {
+            let Ok(s1) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, lp1)).await
+            else {
                 return reject();
             };
-            let Ok(s2) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, lp2)).await else {
+            let Ok(s2) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, lp2)).await
+            else {
                 return reject();
             };
             (s1, s2, ip, ep1, ep2)
@@ -866,8 +887,7 @@ pub async fn await_cross_ip_witness_echo(
 ) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut buf = [0u8; 128];
-    while let Ok(Ok((n, from))) =
-        tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await
+    while let Ok(Ok((n, from))) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await
     {
         let SocketAddr::V4(src) = from else {
             continue;
@@ -916,8 +936,7 @@ pub async fn probe_filter_port_change_v4(
     let mut saw_alt = false;
     let mut deadline = tokio::time::Instant::now() + timeout;
     let mut buf = [0u8; 128];
-    while let Ok(Ok((n, from))) =
-        tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await
+    while let Ok(Ok((n, from))) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await
     {
         let SocketAddr::V4(src) = from else {
             continue;
@@ -943,7 +962,8 @@ pub async fn probe_filter_port_change_v4(
                         break;
                     }
                     // Give alt-port reply 220ms to arrive before classifying as port-restricted.
-                    deadline = deadline.min(tokio::time::Instant::now() + Duration::from_millis(220));
+                    deadline =
+                        deadline.min(tokio::time::Instant::now() + Duration::from_millis(220));
                 }
             }
             WITNESS_OP_REPLY_ALT if src.port() == witness.port2 => {
@@ -1104,7 +1124,11 @@ pub async fn probe_batch_v4_with_private(
                 let mut tx2 = [0u8; 12];
                 if getrandom::fill(&mut tx2).is_ok() {
                     let req2 = build_binding_request(&tx2);
-                    if sock.send_to(&req2, SocketAddr::V4(same_ip_alt)).await.is_ok() {
+                    if sock
+                        .send_to(&req2, SocketAddr::V4(same_ip_alt))
+                        .await
+                        .is_ok()
+                    {
                         let next_idx = stun_results.len();
                         stun_results.push(None);
                         stun_pending.insert(tx2, (next_idx, same_ip_alt));
@@ -1116,10 +1140,8 @@ pub async fn probe_batch_v4_with_private(
     }
 
     // Private witnesses go first (lowest RTT & guaranteed dual-port ADM/APDM accuracy), followed by public STUN.
-    out.samples
-        .extend(priv_results.into_iter().flatten());
-    out.samples
-        .extend(stun_results.into_iter().flatten());
+    out.samples.extend(priv_results.into_iter().flatten());
+    out.samples.extend(stun_results.into_iter().flatten());
     out
 }
 

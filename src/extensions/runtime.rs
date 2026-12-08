@@ -341,9 +341,18 @@ impl Default for ExtRunner {
 
 impl ExtRunner {
     pub fn reset_ext(&self, ext_id: &str) {
-        self.breaker.lock().unwrap().retain(|(eid, _), _| eid != ext_id);
-        self.methods_cache.lock().unwrap().retain(|(eid, _), _| eid != ext_id);
-        self.bytecode_cache.lock().unwrap().retain(|(eid, _), _| eid != ext_id);
+        self.breaker
+            .lock()
+            .unwrap()
+            .retain(|(eid, _), _| eid != ext_id);
+        self.methods_cache
+            .lock()
+            .unwrap()
+            .retain(|(eid, _), _| eid != ext_id);
+        self.bytecode_cache
+            .lock()
+            .unwrap()
+            .retain(|(eid, _), _| eid != ext_id);
     }
 
     pub fn is_circuit_open(&self, ext_id: &str, hook: &str) -> bool {
@@ -359,12 +368,17 @@ impl ExtRunner {
         map.remove(&(ext_id.to_owned(), hook.to_owned()));
     }
 
-    fn record_failure(&self, app: &App, bid: Option<BranchId>, ext_id: &str, hook: &str, err: &str) {
+    fn record_failure(
+        &self,
+        app: &App,
+        bid: Option<BranchId>,
+        ext_id: &str,
+        hook: &str,
+        err: &str,
+    ) {
         let tripped = {
             let mut map = self.breaker.lock().unwrap();
-            let entry = map
-                .entry((ext_id.to_owned(), hook.to_owned()))
-                .or_default();
+            let entry = map.entry((ext_id.to_owned(), hook.to_owned())).or_default();
             entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
             if entry.consecutive_failures >= CIRCUIT_FAILURE_THRESHOLD {
                 entry.open_until = Some(Instant::now() + Duration::from_secs(CIRCUIT_OPEN_SECS));
@@ -381,9 +395,11 @@ impl ExtRunner {
                 "error": err,
                 "open_secs": CIRCUIT_OPEN_SECS,
             });
-            app.streams.publish_global("extension.circuit_open", notice.clone());
+            app.streams
+                .publish_global("extension.circuit_open", notice.clone());
             if let Some(b) = bid {
-                app.streams.publish_branch(b, "extension.circuit_open", notice);
+                app.streams
+                    .publish_branch(b, "extension.circuit_open", notice);
             }
         }
     }
@@ -420,7 +436,10 @@ impl ExtRunner {
                     .collect()
             })
             .unwrap_or_default();
-        self.methods_cache.lock().unwrap().insert(key, names.clone());
+        self.methods_cache
+            .lock()
+            .unwrap()
+            .insert(key, names.clone());
         Ok(names)
     }
 
@@ -519,8 +538,17 @@ impl ExtRunner {
                 ext.id
             )));
         }
-        self.invoke_raw(app, ext, entry_path, "handle", vec![req_obj], None, timeout, 0)
-            .await
+        self.invoke_raw(
+            app,
+            ext,
+            entry_path,
+            "handle",
+            vec![req_obj],
+            None,
+            timeout,
+            0,
+        )
+        .await
     }
 
     #[allow(
@@ -615,23 +643,28 @@ impl ExtRunner {
 
                 let host_c = Arc::clone(&host_ctx);
                 let handle_c = handle.clone();
-                let host_fn = Function::new(ctx.clone(), move |op: String, args_str: String| -> String {
-                    let args_val: Value =
-                        serde_json::from_str(&args_str).unwrap_or_else(|_| json!({}));
-                    let remain = deadline.saturating_duration_since(Instant::now());
-                    if remain.is_zero() {
-                        return json!({ "__ext_err": "extension execution timed out" }).to_string();
-                    }
-                    let res = handle_c.block_on(async {
-                        tokio::time::timeout(remain, dispatch_host_op(&host_c, &op, args_val)).await
-                    });
-                    match res {
-                        Ok(Ok(val)) => json!({ "ok": val }).to_string(),
-                        Ok(Err(e)) => json!({ "__ext_err": e.1 }).to_string(),
-                        Err(_) => json!({ "__ext_err": "extension host call timed out" }).to_string(),
-                    }
-                })
-                .map_err(|e| Error::internal(format!("bind __ext_host failed: {e}")))?;
+                let host_fn =
+                    Function::new(ctx.clone(), move |op: String, args_str: String| -> String {
+                        let args_val: Value =
+                            serde_json::from_str(&args_str).unwrap_or_else(|_| json!({}));
+                        let remain = deadline.saturating_duration_since(Instant::now());
+                        if remain.is_zero() {
+                            return json!({ "__ext_err": "extension execution timed out" })
+                                .to_string();
+                        }
+                        let res = handle_c.block_on(async {
+                            tokio::time::timeout(remain, dispatch_host_op(&host_c, &op, args_val))
+                                .await
+                        });
+                        match res {
+                            Ok(Ok(val)) => json!({ "ok": val }).to_string(),
+                            Ok(Err(e)) => json!({ "__ext_err": e.1 }).to_string(),
+                            Err(_) => {
+                                json!({ "__ext_err": "extension host call timed out" }).to_string()
+                            }
+                        }
+                    })
+                    .map_err(|e| Error::internal(format!("bind __ext_host failed: {e}")))?;
 
                 let compiled_has = Arc::clone(&compiled);
                 let has_file_fn = Function::new(ctx.clone(), move |path: String| -> bool {
@@ -697,18 +730,30 @@ impl ExtRunner {
 
                 let boot_bc = bootstrap_bytecode(&ctx)?;
                 let bootstrap = crate::codemode::vm::load_factory(&ctx, boot_bc).map_err(|e| {
-                    Error::internal(format!("ext bootstrap load failed: {}", crate::codemode::vm::describe(&ctx, e)))
+                    Error::internal(format!(
+                        "ext bootstrap load failed: {}",
+                        crate::codemode::vm::describe(&ctx, e)
+                    ))
                 })?;
                 let _: JsValue = bootstrap.call((meta_json,)).map_err(|e| {
-                    Error::internal(format!("ext bootstrap init failed: {}", crate::codemode::vm::describe(&ctx, e)))
+                    Error::internal(format!(
+                        "ext bootstrap init failed: {}",
+                        crate::codemode::vm::describe(&ctx, e)
+                    ))
                 })?;
 
                 let invoke: Function = globals
                     .get("__ext_invoke")
                     .map_err(|e| Error::internal(format!("missing __ext_invoke: {e}")))?;
-                let _: JsValue = invoke.call((entry_path, export_name, args_json)).map_err(|e| {
-                    Error::internal(format!("ext invoke failed: {}", crate::codemode::vm::describe(&ctx, e)))
-                })?;
+                let _: JsValue =
+                    invoke
+                        .call((entry_path, export_name, args_json))
+                        .map_err(|e| {
+                            Error::internal(format!(
+                                "ext invoke failed: {}",
+                                crate::codemode::vm::describe(&ctx, e)
+                            ))
+                        })?;
                 Ok(())
             })?;
 
@@ -743,8 +788,9 @@ impl ExtRunner {
                 }
                 let raw: Option<String> = ctx.globals().get("__ext_result").unwrap_or(None);
                 match raw {
-                    Some(s) => serde_json::from_str(&s)
-                        .map_err(|e| Error::internal(format!("invalid extension JSON result: {e}"))),
+                    Some(s) => serde_json::from_str(&s).map_err(|e| {
+                        Error::internal(format!("invalid extension JSON result: {e}"))
+                    }),
                     None => Ok(Value::Null),
                 }
             })
@@ -797,7 +843,11 @@ fn req_str<'a>(args: &'a Value, field: &str, op: &str) -> Result<&'a str> {
 fn opt_str_vec(args: &Value, field: &str) -> Vec<String> {
     args.get(field)
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -838,7 +888,10 @@ async fn dispatch_storage_op(ctx: &ExtHostContext, op: &str, args: Value) -> Res
         "scratch.get" => {
             let bid = ctx.resolve_bid(&args)?;
             let key = req_str(&args, "key", op)?;
-            Ok(ctx.scratch.get(bid, &ctx.ext.id, key).unwrap_or(Value::Null))
+            Ok(ctx
+                .scratch
+                .get(bid, &ctx.ext.id, key)
+                .unwrap_or(Value::Null))
         }
         "scratch.set" => {
             let bid = ctx.resolve_bid(&args)?;
@@ -849,7 +902,8 @@ async fn dispatch_storage_op(ctx: &ExtHostContext, op: &str, args: Value) -> Res
         }
         "scratch.delete" => {
             let bid = ctx.resolve_bid(&args)?;
-            ctx.scratch.delete(bid, &ctx.ext.id, req_str(&args, "key", op)?);
+            ctx.scratch
+                .delete(bid, &ctx.ext.id, req_str(&args, "key", op)?);
             Ok(Value::Bool(true))
         }
         "kv.get" | "kv.set" | "kv.delete" | "kv.list" => {
@@ -858,7 +912,9 @@ async fn dispatch_storage_op(ctx: &ExtHostContext, op: &str, args: Value) -> Res
             match op {
                 "kv.get" => {
                     let key = req_str(&args, "key", op)?.to_owned();
-                    Ok(storage::kv_get(&ctx.app.db, ext_id, key).await?.unwrap_or(Value::Null))
+                    Ok(storage::kv_get(&ctx.app.db, ext_id, key)
+                        .await?
+                        .unwrap_or(Value::Null))
                 }
                 "kv.set" => {
                     let key = req_str(&args, "key", op)?.to_owned();
@@ -872,10 +928,16 @@ async fn dispatch_storage_op(ctx: &ExtHostContext, op: &str, args: Value) -> Res
                     Ok(Value::Bool(true))
                 }
                 _ => {
-                    let prefix = args.get("prefix").and_then(Value::as_str).map(str::to_owned);
+                    let prefix = args
+                        .get("prefix")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
                     let pairs = storage::kv_list(&ctx.app.db, ext_id, prefix).await?;
                     Ok(Value::Array(
-                        pairs.into_iter().map(|(k, v)| json!({ "key": k, "value": v })).collect(),
+                        pairs
+                            .into_iter()
+                            .map(|(k, v)| json!({ "key": k, "value": v }))
+                            .collect(),
                     ))
                 }
             }
@@ -883,12 +945,20 @@ async fn dispatch_storage_op(ctx: &ExtHostContext, op: &str, args: Value) -> Res
         "db.exec" | "db.query" => {
             ctx.require_perm("storage.db")?;
             let sql = req_str(&args, "sql", op)?.to_owned();
-            let params_json = args.get("params").and_then(Value::as_array).cloned().unwrap_or_default();
+            let params_json = args
+                .get("params")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
             if op == "db.exec" {
-                ctx.private_db.exec(ctx.ext.id.clone(), sql, params_json).await
+                ctx.private_db
+                    .exec(ctx.ext.id.clone(), sql, params_json)
+                    .await
             } else {
                 Ok(Value::Array(
-                    ctx.private_db.query(ctx.ext.id.clone(), sql, params_json).await?,
+                    ctx.private_db
+                        .query(ctx.ext.id.clone(), sql, params_json)
+                        .await?,
                 ))
             }
         }
@@ -902,16 +972,24 @@ async fn dispatch_branch_op(ctx: &ExtHostContext, op: &str, args: Value) -> Resu
     match op {
         "branch.readCommits" => {
             ctx.require_perm("branch.read_raw")?;
-            let include_covered = args.get("include_covered").and_then(Value::as_bool).unwrap_or(false);
+            let include_covered = args
+                .get("include_covered")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let head_override = opt_commit_id(&args, "head_id")?;
             ctx.app
                 .db
-                .call(move |s| read_branch_commits_light(&s.conn, bid, head_override, include_covered))
+                .call(move |s| {
+                    read_branch_commits_light(&s.conn, bid, head_override, include_covered)
+                })
                 .await
         }
         "branch.readCustomCommits" => {
             ctx.require_perm("branch.read_raw")?;
-            let custom_type = args.get("custom_type").and_then(Value::as_str).map(str::to_owned);
+            let custom_type = args
+                .get("custom_type")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             ctx.app
                 .db
                 .call(move |s| read_custom_commits_light(&s.conn, bid, custom_type.as_deref()))
@@ -922,11 +1000,28 @@ async fn dispatch_branch_op(ctx: &ExtHostContext, op: &str, args: Value) -> Resu
             let ids = opt_str_vec(&args, "ids");
             let kinds = opt_str_vec(&args, "kinds");
             let q = args.get("q").and_then(Value::as_str).map(str::to_owned);
-            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 200) as usize;
-            let all_branches = args.get("all_branches").and_then(Value::as_bool).unwrap_or(false);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(50)
+                .clamp(1, 200) as usize;
+            let all_branches = args
+                .get("all_branches")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             ctx.app
                 .db
-                .call(move |s| read_history_light(&s.conn, bid, &ids, q.as_deref(), &kinds, limit, all_branches))
+                .call(move |s| {
+                    read_history_light(
+                        &s.conn,
+                        bid,
+                        &ids,
+                        q.as_deref(),
+                        &kinds,
+                        limit,
+                        all_branches,
+                    )
+                })
                 .await
         }
         "branch.writeCheckpoint" => {
@@ -950,7 +1045,8 @@ async fn dispatch_branch_op(ctx: &ExtHostContext, op: &str, args: Value) -> Resu
                             .or(branch(tx, bid)?.head_commit_id)
                             .into_iter()
                             .collect();
-                        let mut payload = json!({ "ext_id": ext_id, "summary": summary, "metadata": metadata });
+                        let mut payload =
+                            json!({ "ext_id": ext_id, "summary": summary, "metadata": metadata });
                         if let Some(k) = kept_from {
                             payload["kept_from_commit_id"] = json!(k);
                         }
@@ -970,7 +1066,8 @@ async fn dispatch_branch_op(ctx: &ExtHostContext, op: &str, args: Value) -> Resu
                     },
                     move |s, (cid, updated)| {
                         let view = s.bump_view_rev(bid);
-                        s.streams.publish_branch(bid, "branch.reset", json!({ "view": view }));
+                        s.streams
+                            .publish_branch(bid, "branch.reset", json!({ "view": view }));
                         s.publish_global(
                             "graph.changed",
                             json!({ "branch_id": bid, "commit_id": cid, "kind": "checkpoint" }),
@@ -986,7 +1083,10 @@ async fn dispatch_branch_op(ctx: &ExtHostContext, op: &str, args: Value) -> Resu
             ctx.require_perm("branch.write_custom")?;
             let custom_type = req_str(&args, "custom_type", "writeCustom")?.to_owned();
             let data = args.get("data").cloned().unwrap_or_else(|| json!({}));
-            let canvas_visible = args.get("canvas_visible").and_then(Value::as_bool).unwrap_or(false);
+            let canvas_visible = args
+                .get("canvas_visible")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let explicit_parent = opt_commit_id(&args, "parent_id")?;
             let ext_id = ctx.ext.id.clone();
 
@@ -1030,12 +1130,26 @@ async fn dispatch_branch_op(ctx: &ExtHostContext, op: &str, args: Value) -> Resu
         }
         "branch.emitEvent" => {
             ctx.require_perm("branch.emit_event")?;
-            let source = args.get("source").and_then(Value::as_str).unwrap_or(&ctx.ext.id).to_owned();
-            let event_type = args.get("event_type").and_then(Value::as_str).unwrap_or("event").to_owned();
-            let group_key = args.get("group_key").and_then(Value::as_str).map(str::to_owned);
+            let source = args
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or(&ctx.ext.id)
+                .to_owned();
+            let event_type = args
+                .get("event_type")
+                .and_then(Value::as_str)
+                .unwrap_or("event")
+                .to_owned();
+            let group_key = args
+                .get("group_key")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             let metadata = args.get("metadata").cloned().unwrap_or_else(|| json!({}));
             let wake = args.get("wake").and_then(Value::as_bool).unwrap_or(true);
-            let idempotency_key = args.get("idempotency_key").and_then(Value::as_str).map(str::to_owned);
+            let idempotency_key = args
+                .get("idempotency_key")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             let content = match args.get("content") {
                 Some(Value::String(s)) => json!([{ "type": "text", "text": s }]),
                 Some(Value::Array(arr)) => Value::Array(arr.clone()),
@@ -1065,15 +1179,19 @@ async fn dispatch_branch_op(ctx: &ExtHostContext, op: &str, args: Value) -> Resu
                                     if !s.closing
                                         && !s.active.contains_key(&bid)
                                         && s.presence.remote_owner(bid).is_none()
-                                        && branch(&s.conn, bid)
-                                            .is_ok_and(|cur| cur.status == crate::store::BranchStatus::Idle)
+                                        && branch(&s.conn, bid).is_ok_and(|cur| {
+                                            cur.status == crate::store::BranchStatus::Idle
+                                        })
                                     {
                                         if let Some(pending) = s.pending_wakes.get_mut(&bid) {
                                             pending.again = true;
                                         } else {
                                             s.pending_wakes.insert(
                                                 bid,
-                                                crate::store::PendingWake { ticket: id, again: false },
+                                                crate::store::PendingWake {
+                                                    ticket: id,
+                                                    again: false,
+                                                },
                                             );
                                             app_for_wake.wake(bid, id);
                                         }
@@ -1100,7 +1218,11 @@ async fn dispatch_mygo_request(ctx: &ExtHostContext, args: Value) -> Result<Valu
     if !path.starts_with('/') {
         return Err(Error::bad("mygo.request path must start with '/'"));
     }
-    let method_str = args.get("method").and_then(Value::as_str).unwrap_or("GET").to_ascii_uppercase();
+    let method_str = args
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("GET")
+        .to_ascii_uppercase();
     let method: Method = method_str
         .parse()
         .map_err(|_| Error::bad(format!("invalid HTTP method: {method_str}")))?;
@@ -1109,7 +1231,10 @@ async fn dispatch_mygo_request(ctx: &ExtHostContext, args: Value) -> Result<Valu
         .internal_router
         .upgrade()
         .ok_or_else(|| Error::internal("internal router unavailable"))?;
-    let mut builder = Request::builder().method(method).uri(path).header(SANDBOX_HEADER, "1");
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(SANDBOX_HEADER, "1");
     if let Some(hdrs) = args.get("headers").and_then(Value::as_object) {
         for (k, v) in hdrs {
             if k.eq_ignore_ascii_case(SANDBOX_HEADER) {
@@ -1127,13 +1252,19 @@ async fn dispatch_mygo_request(ctx: &ExtHostContext, args: Value) -> Result<Valu
         Some(Value::String(s)) => s.as_bytes().to_vec(),
         Some(other) => {
             builder = builder.header(header::CONTENT_TYPE, "application/json");
-            serde_json::to_vec(other).map_err(|e| Error::bad(format!("serialize request body failed: {e}")))?
+            serde_json::to_vec(other)
+                .map_err(|e| Error::bad(format!("serialize request body failed: {e}")))?
         }
     };
     let req = builder
         .body(Body::from(body_bytes))
         .map_err(|e| Error::bad(format!("invalid internal request: {e}")))?;
-    let resp = router.as_ref().clone().oneshot(req).await.unwrap_or_else(|e| match e {});
+    let resp = router
+        .as_ref()
+        .clone()
+        .oneshot(req)
+        .await
+        .unwrap_or_else(|e| match e {});
     let status = resp.status().as_u16();
     let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
         .await
@@ -1153,7 +1284,15 @@ async fn dispatch_service_op(ctx: &ExtHostContext, op: &str, args: Value) -> Res
             let spec: StartServiceSpec =
                 serde_json::from_value(args.get("spec").cloned().unwrap_or_else(|| json!({})))
                     .map_err(|e| Error::bad(format!("invalid service spec: {e}")))?;
-            services.start(&ctx.app, ctx.ext.id.clone(), &ctx.ext.pin_node_id, name, spec).await
+            services
+                .start(
+                    &ctx.app,
+                    ctx.ext.id.clone(),
+                    &ctx.ext.pin_node_id,
+                    name,
+                    spec,
+                )
+                .await
         }
         "service.stop" => {
             let stopped = services.stop(&ctx.ext.id, req_str(&args, "name", op)?);
@@ -1163,12 +1302,15 @@ async fn dispatch_service_op(ctx: &ExtHostContext, op: &str, args: Value) -> Res
             if let Some(name) = args.get("name").and_then(Value::as_str) {
                 Ok(serde_json::to_value(services.status(&ctx.ext.id, name)).unwrap_or(Value::Null))
             } else {
-                Ok(serde_json::to_value(services.list(Some(&ctx.ext.id))).unwrap_or_else(|_| json!([])))
+                Ok(serde_json::to_value(services.list(Some(&ctx.ext.id)))
+                    .unwrap_or_else(|_| json!([])))
             }
         }
         "service.send" => {
             let payload = args.get("payload").cloned().unwrap_or(Value::Null);
-            services.send(&ctx.ext.id, req_str(&args, "name", op)?, payload).await?;
+            services
+                .send(&ctx.ext.id, req_str(&args, "name", op)?, payload)
+                .await?;
             Ok(json!({ "sent": true }))
         }
         _ => Err(Error::bad(format!("unknown extension host op: {op}"))),
@@ -1312,7 +1454,8 @@ fn read_custom_commits_light(
         return Ok(Value::Array(vec![]));
     };
     let mut out = Vec::new();
-    let mut stmt = conn.prepare_cached("SELECT payload FROM commits WHERE id=?1 AND kind='custom'")?;
+    let mut stmt =
+        conn.prepare_cached("SELECT payload FROM commits WHERE id=?1 AND kind='custom'")?;
     for cid in proj.custom_commits {
         if let Some(raw) = stmt
             .query_row([cid], |r| r.get::<_, String>(0))
@@ -1343,12 +1486,15 @@ fn read_history_light(
     limit: usize,
     all_branches: bool,
 ) -> Result<Value> {
-    let q_lower = q.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+    let q_lower = q
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
 
     let mut out = Vec::new();
     if !ids.is_empty() {
-        let mut stmt =
-            conn.prepare_cached("SELECT id, kind, payload, codemode_call_item_id FROM items WHERE id=?1")?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, kind, payload, codemode_call_item_id FROM items WHERE id=?1",
+        )?;
         for id_str in ids.iter().take(limit) {
             if let Ok(iid) = id_str.parse::<ItemId>()
                 && let Some((id, kind, mut payload, cm)) = stmt

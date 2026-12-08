@@ -142,7 +142,9 @@ impl ObservedCache {
         if server.fingerprints.len() < MAX_TOOLS_PER_SERVER
             || server.fingerprints.contains_key(tool_name)
         {
-            server.fingerprints.insert(tool_name.to_owned(), fingerprint);
+            server
+                .fingerprints
+                .insert(tool_name.to_owned(), fingerprint);
         }
         let entry = server.tools.get_mut(tool_name)?;
         match entry.fingerprint {
@@ -504,14 +506,8 @@ fn format_prop_name(out: &mut String, name: &str) {
     }
 }
 
-const UNSUPPORTED_SCHEMA_KEYWORDS: &[&str] = &[
-    "if",
-    "then",
-    "else",
-    "allOf",
-    "not",
-    "patternProperties",
-];
+const UNSUPPORTED_SCHEMA_KEYWORDS: &[&str] =
+    &["if", "then", "else", "allOf", "not", "patternProperties"];
 
 /// Render a JSON Schema subset as a compact single-line TypeScript type.
 /// Returns `None` when the schema uses unsupported combinators so callers can fall back to raw JSON Schema.
@@ -591,14 +587,19 @@ fn render_schema_node(
         }
         return Some(parts.join(" | "));
     }
-    let is_object = obj.get("type").and_then(Value::as_str) == Some("object")
-        || obj.contains_key("properties");
+    let is_object =
+        obj.get("type").and_then(Value::as_str) == Some("object") || obj.contains_key("properties");
     if is_object {
         let Some(props_val) = obj.get("properties") else {
             return match obj.get("additionalProperties") {
                 Some(Value::Bool(false)) => Some("{}".into()),
                 Some(Value::Object(_)) => {
-                    let v = render_schema_node(obj.get("additionalProperties")?, defs, visiting, depth + 1)?;
+                    let v = render_schema_node(
+                        obj.get("additionalProperties")?,
+                        defs,
+                        visiting,
+                        depth + 1,
+                    )?;
                     Some(format!("Record<string, {v}>"))
                 }
                 _ => Some("Record<string, unknown>".into()),

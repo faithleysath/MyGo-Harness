@@ -309,7 +309,16 @@ pub async fn acquire_port_mapping(
     let gw = gateway?;
     // If OS gateway lookup failed earlier, try PCP/NAT-PMP quickly against SSDP's router IP too.
     let desc = fetch_router_xml(&ssdp).await?;
-    try_upnp_map(gw, &ssdp, &desc, local_v4, local_v6, need_v4_map, need_v6_pinhole).await
+    try_upnp_map(
+        gw,
+        &ssdp,
+        &desc,
+        local_v4,
+        local_v6,
+        need_v4_map,
+        need_v6_pinhole,
+    )
+    .await
 }
 
 /// Renew an existing port mapping lease; falls back to full re-acquisition if renewal fails.
@@ -393,11 +402,9 @@ pub async fn renew_port_mapping(lease: &PortMapLease) -> Option<PortMapLease> {
                     any_ok = true;
                 }
             }
-            if let (Some(ctrl), Some(local_v6), Some(v6_port)) = (
-                v6_control.as_ref(),
-                lease.local_v6,
-                lease.internal_v6_port,
-            ) {
+            if let (Some(ctrl), Some(local_v6), Some(v6_port)) =
+                (v6_control.as_ref(), lease.local_v6, lease.internal_v6_port)
+            {
                 let renewed_id = if let Some(uid) = v6_pinhole_id.as_deref() {
                     if upnp_update_pinhole(ctrl, uid, DEFAULT_LEASE_SECS).await {
                         Some(uid.to_owned())
@@ -450,8 +457,20 @@ pub async fn release_port_mapping(lease: &PortMapLease) {
                     );
                     let _ = sock.send_to(&pkt, dst).await;
                     if let Some(w) = lease.witness_v4_ports {
-                        let p1 = build_pcp_map_req(IpAddr::V4(lv4), *nonce_w1, w.local.0, w.external.0, 0);
-                        let p2 = build_pcp_map_req(IpAddr::V4(lv4), *nonce_w2, w.local.1, w.external.1, 0);
+                        let p1 = build_pcp_map_req(
+                            IpAddr::V4(lv4),
+                            *nonce_w1,
+                            w.local.0,
+                            w.external.0,
+                            0,
+                        );
+                        let p2 = build_pcp_map_req(
+                            IpAddr::V4(lv4),
+                            *nonce_w2,
+                            w.local.1,
+                            w.external.1,
+                            0,
+                        );
                         let _ = sock.send_to(&p1, dst).await;
                         let _ = sock.send_to(&p2, dst).await;
                     }
@@ -487,9 +506,11 @@ pub async fn release_port_mapping(lease: &PortMapLease) {
                 v6_pinhole_id,
                 ..
             } => {
-                if let (Some(ctrl), Some(svc), Some(ext)) =
-                    (v4_control.as_ref(), v4_service.as_deref(), *v4_external_port)
-                {
+                if let (Some(ctrl), Some(svc), Some(ext)) = (
+                    v4_control.as_ref(),
+                    v4_service.as_deref(),
+                    *v4_external_port,
+                ) {
                     let _ = upnp_delete_port_mapping(ctrl, svc, ext).await;
                     if let Some(w) = lease.witness_v4_ports {
                         let _ = upnp_delete_port_mapping(ctrl, svc, w.external.0).await;
@@ -563,7 +584,11 @@ struct PcpReply {
     external_ip: IpAddr,
 }
 
-fn parse_pcp_map_reply(buf: &[u8], expected_nonce: &[u8; 12], internal_port: u16) -> Option<PcpReply> {
+fn parse_pcp_map_reply(
+    buf: &[u8],
+    expected_nonce: &[u8; 12],
+    internal_port: u16,
+) -> Option<PcpReply> {
     if buf.len() < 60 {
         return None;
     }
@@ -610,7 +635,13 @@ async fn send_pcp_single(
     internal_port: u16,
     lifetime_secs: u32,
 ) -> Option<PcpReply> {
-    let req = build_pcp_map_req(client_ip, nonce, internal_port, internal_port, lifetime_secs);
+    let req = build_pcp_map_req(
+        client_ip,
+        nonce,
+        internal_port,
+        internal_port,
+        lifetime_secs,
+    );
     let mut buf = [0u8; 128];
     for attempt in 0..2 {
         if sock.send_to(&req, gw).await.is_err() {
@@ -916,9 +947,7 @@ async fn try_natpmp_map(
 
 fn parse_validated_router_url(url: &str, expected_ip: Ipv4Addr) -> Option<RouterEndpoint> {
     let trimmed = url.trim();
-    if trimmed.len() > 512
-        || trimmed.bytes().any(|b| b <= 0x20 || b == b'@')
-    {
+    if trimmed.len() > 512 || trimmed.bytes().any(|b| b <= 0x20 || b == b'@') {
         return None;
     }
     let rest = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
@@ -995,8 +1024,7 @@ async fn ssdp_discover_igd(
     let mut best: Option<(u8, RouterEndpoint)> = None;
     let mut buf = [0u8; 2048];
     let mut deadline = tokio::time::Instant::now() + SSDP_DISCOVER_WINDOW;
-    while let Ok(Ok((n, from))) =
-        tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await
+    while let Ok(Ok((n, from))) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await
     {
         let SocketAddr::V4(src_v4) = from else {
             continue;
@@ -1091,8 +1119,7 @@ fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
     if n.is_empty() || n.len() > h.len() {
         return None;
     }
-    h.windows(n.len())
-        .position(|w| w.eq_ignore_ascii_case(n))
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
 }
 
 fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {

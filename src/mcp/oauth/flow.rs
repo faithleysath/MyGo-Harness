@@ -1,11 +1,14 @@
 use super::*;
-use std::collections::BTreeMap;
 use axum::{
     Router,
     http::{HeaderMap, Uri, header},
     routing::get,
 };
-use client::{OAuthHttp, PendingState, StoredCredentials, build_authorization_url, find_bearer_challenge, now_epoch_secs};
+use client::{
+    OAuthHttp, PendingState, StoredCredentials, build_authorization_url, find_bearer_challenge,
+    now_epoch_secs,
+};
+use std::collections::BTreeMap;
 use tokio::net::TcpListener;
 
 pub(super) fn discovery_base(endpoint: &str) -> Result<Url> {
@@ -189,7 +192,8 @@ async fn prepare(
         client_secret,
         redirect_uri: redirect_uri.clone(),
     };
-    let (authorization_url, pending) = build_authorization_url(&binding, &scope_refs, local_node_id)?;
+    let (authorization_url, pending) =
+        build_authorization_url(&binding, &scope_refs, local_node_id)?;
     let expires_at = pending.created_at + u64::from(LOGIN_TTL);
     let stop = CancellationToken::new();
     let listener_stop = listener.is_some().then(|| stop.clone());

@@ -131,7 +131,10 @@ impl<T> std::ops::DerefMut for Json<T> {
 }
 
 fn is_json_content_type(headers: &axum::http::HeaderMap) -> bool {
-    let Some(raw) = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
+    let Some(raw) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
         return false;
     };
     let essence = raw.split(';').next().unwrap_or("").trim();
@@ -227,7 +230,13 @@ fn json_decode_err(err: serde_json::Error) -> Box<Response> {
     } else {
         StatusCode::BAD_REQUEST
     };
-    Box::new(Error(status, format!("Failed to deserialize the JSON body: {err}")).into_response())
+    Box::new(
+        Error(
+            status,
+            format!("Failed to deserialize the JSON body: {err}"),
+        )
+        .into_response(),
+    )
 }
 
 fn decode_json_bytes<T: DeserializeOwned>(bytes: &[u8]) -> std::result::Result<T, Box<Response>> {
@@ -300,38 +309,69 @@ impl serde::de::Error for QueryDeErr {
 struct QueryVal<'a>(&'a str);
 impl<'de> serde::Deserializer<'de> for QueryVal<'de> {
     type Error = QueryDeErr;
-    fn deserialize_any<V: serde::de::Visitor<'de>>(self, v: V) -> std::result::Result<V::Value, Self::Error> {
+    fn deserialize_any<V: serde::de::Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
         v.visit_str(self.0)
     }
-    fn deserialize_bool<V: serde::de::Visitor<'de>>(self, v: V) -> std::result::Result<V::Value, Self::Error> {
+    fn deserialize_bool<V: serde::de::Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
         match self.0 {
             "true" => v.visit_bool(true),
             "false" => v.visit_bool(false),
             other => Err(QueryDeErr(format!("invalid bool `{other}`"))),
         }
     }
-    fn deserialize_i64<V: serde::de::Visitor<'de>>(self, v: V) -> std::result::Result<V::Value, Self::Error> {
+    fn deserialize_i64<V: serde::de::Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
         v.visit_i64(self.0.parse().map_err(|e| QueryDeErr(format!("{e}")))?)
     }
-    fn deserialize_u8<V: serde::de::Visitor<'de>>(self, v: V) -> std::result::Result<V::Value, Self::Error> {
+    fn deserialize_u8<V: serde::de::Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
         v.visit_u8(self.0.parse().map_err(|e| QueryDeErr(format!("{e}")))?)
     }
-    fn deserialize_u16<V: serde::de::Visitor<'de>>(self, v: V) -> std::result::Result<V::Value, Self::Error> {
+    fn deserialize_u16<V: serde::de::Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
         v.visit_u16(self.0.parse().map_err(|e| QueryDeErr(format!("{e}")))?)
     }
-    fn deserialize_u32<V: serde::de::Visitor<'de>>(self, v: V) -> std::result::Result<V::Value, Self::Error> {
+    fn deserialize_u32<V: serde::de::Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
         v.visit_u32(self.0.parse().map_err(|e| QueryDeErr(format!("{e}")))?)
     }
-    fn deserialize_u64<V: serde::de::Visitor<'de>>(self, v: V) -> std::result::Result<V::Value, Self::Error> {
+    fn deserialize_u64<V: serde::de::Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
         v.visit_u64(self.0.parse().map_err(|e| QueryDeErr(format!("{e}")))?)
     }
-    fn deserialize_i32<V: serde::de::Visitor<'de>>(self, v: V) -> std::result::Result<V::Value, Self::Error> {
+    fn deserialize_i32<V: serde::de::Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
         v.visit_i32(self.0.parse().map_err(|e| QueryDeErr(format!("{e}")))?)
     }
-    fn deserialize_option<V: serde::de::Visitor<'de>>(self, v: V) -> std::result::Result<V::Value, Self::Error> {
+    fn deserialize_option<V: serde::de::Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
         v.visit_some(self)
     }
-    fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(self, _: &'static str, v: V) -> std::result::Result<V::Value, Self::Error> {
+    fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(
+        self,
+        _: &'static str,
+        v: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
         v.visit_newtype_struct(self)
     }
     fn deserialize_enum<V: serde::de::Visitor<'de>>(
@@ -348,19 +388,29 @@ impl<'de> serde::Deserializer<'de> for QueryVal<'de> {
     }
 }
 
-struct QueryMap<'a>(std::slice::Iter<'a, (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)>, Option<&'a str>);
+struct QueryMap<'a>(
+    std::slice::Iter<'a, (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)>,
+    Option<&'a str>,
+);
 impl<'de> serde::de::MapAccess<'de> for QueryMap<'de> {
     type Error = QueryDeErr;
-    fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(&mut self, seed: K) -> std::result::Result<Option<K::Value>, Self::Error> {
+    fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> std::result::Result<Option<K::Value>, Self::Error> {
         match self.0.next() {
             Some((k, v)) => {
                 self.1 = Some(v.as_ref());
-                seed.deserialize(serde::de::value::StrDeserializer::new(k.as_ref())).map(Some)
+                seed.deserialize(serde::de::value::StrDeserializer::new(k.as_ref()))
+                    .map(Some)
             }
             None => Ok(None),
         }
     }
-    fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(&mut self, seed: V) -> std::result::Result<V::Value, Self::Error> {
+    fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
         let v = self.1.take().unwrap_or("");
         seed.deserialize(QueryVal(v))
     }
@@ -369,7 +419,10 @@ impl<'de> serde::de::MapAccess<'de> for QueryMap<'de> {
 struct QueryDeserializer<'a>(&'a [(std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)]);
 impl<'de> serde::Deserializer<'de> for QueryDeserializer<'de> {
     type Error = QueryDeErr;
-    fn deserialize_any<V: serde::de::Visitor<'de>>(self, v: V) -> std::result::Result<V::Value, Self::Error> {
+    fn deserialize_any<V: serde::de::Visitor<'de>>(
+        self,
+        v: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
         v.visit_map(QueryMap(self.0.iter(), None))
     }
     serde::forward_to_deserialize_any! {
@@ -396,7 +449,10 @@ where
 {
     type Rejection = Response;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> std::result::Result<Self, Self::Rejection> {
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> std::result::Result<Self, Self::Rejection> {
         let pairs = parse_query_pairs(parts);
         T::deserialize(QueryDeserializer(&pairs))
             .map(Self)
@@ -483,7 +539,11 @@ impl tracing::Subscriber for StderrSubscriber {
         } else if visitor.message.is_empty() {
             let _ = writeln!(stderr, "{ts} {level:>5} {}", visitor.fields);
         } else {
-            let _ = writeln!(stderr, "{ts} {level:>5} {} {}", visitor.message, visitor.fields);
+            let _ = writeln!(
+                stderr,
+                "{ts} {level:>5} {} {}",
+                visitor.message, visitor.fields
+            );
         }
     }
 
@@ -709,7 +769,9 @@ impl<I: Iterator<Item = OsString>> CliArgs<I> {
         self.iter.next_if(pred)
     }
 
-    pub(crate) fn next_flag(&mut self) -> std::result::Result<Option<(String, Option<OsString>)>, String> {
+    pub(crate) fn next_flag(
+        &mut self,
+    ) -> std::result::Result<Option<(String, Option<OsString>)>, String> {
         let Some(arg) = self.iter.next() else {
             return Ok(None);
         };
@@ -897,9 +959,10 @@ impl DaemonOptions {
                         );
                     }
                     let val = args.take_str(inline, "--cluster-bind")?;
-                    cluster_bind = Some(val.parse::<SocketAddr>().map_err(|e| {
-                        format!("invalid value '{val}' for '--cluster-bind': {e}")
-                    })?);
+                    cluster_bind =
+                        Some(val.parse::<SocketAddr>().map_err(|e| {
+                            format!("invalid value '{val}' for '--cluster-bind': {e}")
+                        })?);
                 }
                 "--cluster-public-addr" => {
                     let val = args.take_str(inline, "--cluster-public-addr")?;
@@ -907,7 +970,9 @@ impl DaemonOptions {
                         format!("invalid value '{val}' for '--cluster-public-addr': {e}")
                     })?;
                     if addr.port() == 0 {
-                        return Err("value for '--cluster-public-addr' must include a non-zero port".into());
+                        return Err(
+                            "value for '--cluster-public-addr' must include a non-zero port".into(),
+                        );
                     }
                     if cluster_public_addrs.len() >= 8 {
                         return Err("at most 8 '--cluster-public-addr' values are allowed".into());
@@ -931,7 +996,7 @@ impl DaemonOptions {
                 "--worker-mode" if inline.is_none() => {
                     if worker_mode {
                         return Err(
-                            "the argument '--worker-mode' cannot be used multiple times".into(),
+                            "the argument '--worker-mode' cannot be used multiple times".into()
                         );
                     }
                     worker_mode = true;
@@ -1267,7 +1332,9 @@ async fn start_daemon_components(
         app.extensions.start_cron_loop(app.clone());
         exec.spawn_loops();
         let cap_server = Arc::new(cluster::cap::CapServer::new(app.clone()));
-        app.cluster.net.attach_cap_handler(Arc::downgrade(&cap_server));
+        app.cluster
+            .net
+            .attach_cap_handler(Arc::downgrade(&cap_server));
         let exec_server = Arc::new(cluster::exec::ExecServer::new(app.clone()));
         app.cluster
             .net
@@ -1285,10 +1352,8 @@ async fn start_daemon_components(
         app.discovery.clone(),
         app.stopping.clone(),
     ));
-    app.workers.spawn(store::keep_wal_mark(
-        app.db.clone(),
-        app.stopping.clone(),
-    ));
+    app.workers
+        .spawn(store::keep_wal_mark(app.db.clone(), app.stopping.clone()));
     let web = webui::routes();
     let docs = listen.ip().is_loopback().then(docs::routes);
     #[cfg(not(windows))]

@@ -1,5 +1,5 @@
-use crate::{Query, Json, 
-    App, Error, Result,
+use crate::{
+    App, Error, Json, Query, Result,
     id::{Id, ModelId, Prefix, ProviderId},
     media,
     model::Protocol,
@@ -282,9 +282,8 @@ fn check_provider_models(conn: &Connection, id: ProviderId, protocol: Protocol) 
         ) {
             return Err(Error::conflict(format!("model {model_id}: {reason}")));
         }
-        let mut branches = conn.prepare_cached(
-            "SELECT id FROM branches WHERE model_id=? AND deleted=0 ORDER BY id",
-        )?;
+        let mut branches = conn
+            .prepare_cached("SELECT id FROM branches WHERE model_id=? AND deleted=0 ORDER BY id")?;
         let mut brows = branches.query([model_id])?;
         while let Some(brow) = brows.next()? {
             let bid: crate::id::BranchId = brow.get(0)?;
@@ -376,10 +375,7 @@ async fn save<T: Send + 'static, K: Prefix>(
     apply: fn(&mut DbTx<'_>, Option<Id<K>>, Document) -> Result<T>,
 ) -> Result<Json<T>> {
     app.db
-        .write(
-            move |tx| apply(tx, id, fields),
-            |_, value| Ok(Json(value)),
-        )
+        .write(move |tx| apply(tx, id, fields), |_, value| Ok(Json(value)))
         .await
 }
 
@@ -598,10 +594,7 @@ impl Model {
             .reasoning_efforts
             .iter()
             .any(|e| !self.reasoning_efforts.contains(e));
-        let fewer_ttls = old
-            .cache_ttls
-            .iter()
-            .any(|t| !self.cache_ttls.contains(t));
+        let fewer_ttls = old.cache_ttls.iter().any(|t| !self.cache_ttls.contains(t));
         let fewer_modalities = old
             .input_modalities
             .iter()

@@ -404,11 +404,13 @@ pub fn materialize_projection(
             .execute([bid])?;
         conn.prepare_cached("DELETE FROM branch_event_sources WHERE branch_id=?1")?
             .execute([bid])?;
-        return Ok(if deleted > 0 || !old_sys.is_empty() || !old_sources.is_empty() {
-            ActiveContextChange::Cleared
-        } else {
-            ActiveContextChange::Incomplete
-        });
+        return Ok(
+            if deleted > 0 || !old_sys.is_empty() || !old_sources.is_empty() {
+                ActiveContextChange::Cleared
+            } else {
+                ActiveContextChange::Incomplete
+            },
+        );
     };
 
     let sys_changed = old_sys != proj.system_blocks;
@@ -536,7 +538,9 @@ pub fn would_create_cycle(
 /// Returns true if `commit_id` is reachable from ANY active (non-deleted) branch or has active children.
 pub fn is_commit_attached(conn: &Connection, commit_id: CommitId) -> Result<bool> {
     let has_child: bool = conn
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM commit_edges WHERE parent_id=?1 AND deleted=0)")?
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM commit_edges WHERE parent_id=?1 AND deleted=0)",
+        )?
         .query_row([commit_id], |r| r.get(0))?;
     if has_child {
         return Ok(true);
@@ -561,7 +565,9 @@ pub fn is_commit_attached(conn: &Connection, commit_id: CommitId) -> Result<bool
     }
     // Check reachability from any active branch (covers reverted/covered commits too).
     let heads: Vec<CommitId> = conn
-        .prepare_cached("SELECT head_commit_id FROM branches WHERE deleted=0 AND head_commit_id IS NOT NULL")?
+        .prepare_cached(
+            "SELECT head_commit_id FROM branches WHERE deleted=0 AND head_commit_id IS NOT NULL",
+        )?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if heads.is_empty() {
@@ -717,7 +723,9 @@ fn validate_commit_payload(
                         crate::catalog::available_capabilities(conn, mid)?;
                     crate::media::validate_message(conn, content, protocol, &modalities)?;
                 } else if !(content.is_string() || content.is_array()) {
-                    return Err(Error::bad("content_block payload.content must be string or array"));
+                    return Err(Error::bad(
+                        "content_block payload.content must be string or array",
+                    ));
                 }
             } else if let Some(text) = payload.get("text").and_then(Value::as_str) {
                 if text.trim().is_empty() || text.len() > 256 * 1024 {
@@ -760,7 +768,9 @@ fn validate_commit_payload(
                 .and_then(Value::as_array)
                 .ok_or_else(|| Error::bad("revert requires payload.target_commit_ids array"))?;
             if arr.is_empty() || arr.len() > 256 {
-                return Err(Error::bad("revert target_commit_ids must have 1..=256 entries"));
+                return Err(Error::bad(
+                    "revert target_commit_ids must have 1..=256 entries",
+                ));
             }
             for item in arr {
                 let s = item
@@ -789,10 +799,7 @@ fn normalize_content_block_payload(payload: &Value) -> Value {
     if !obj.contains_key("content")
         && let Some(text) = obj.get("text").and_then(Value::as_str)
     {
-        obj.insert(
-            "content".into(),
-            json!([{ "type": "text", "text": text }]),
-        );
+        obj.insert("content".into(), json!([{ "type": "text", "text": text }]));
     }
     Value::Object(obj)
 }
@@ -1132,7 +1139,10 @@ pub fn routes() -> Router<App> {
         .route("/commits/{cid}", patch(update_commit).delete(delete_commit))
         .route("/commits/edges", put(put_edge).delete(delete_edge))
         .route("/branches/{bid}/revert", post(revert_on_branch))
-        .route("/branches/{bid}/replace-commit", post(replace_commit_on_branch))
+        .route(
+            "/branches/{bid}/replace-commit",
+            post(replace_commit_on_branch),
+        )
         .route("/branches/{bid}/compact", post(compact_branch))
 }
 
@@ -1769,7 +1779,11 @@ fn build_global_graph_view(
                     .or_else(|| payload.get("text"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                (Some(preview_chars(desc, 220)), Some(desc.chars().count()), 0)
+                (
+                    Some(preview_chars(desc, 220)),
+                    Some(desc.chars().count()),
+                    0,
+                )
             }
             "revert" => {
                 let reason = payload.get("reason").and_then(Value::as_str).unwrap_or("");
@@ -1790,7 +1804,11 @@ fn build_global_graph_view(
         };
         let card_id = cid.to_string();
         let layout = layout_view(layouts.get(&card_id));
-        let att_count = att_counts.get(&card_id).copied().unwrap_or(0).max(media_cnt);
+        let att_count = att_counts
+            .get(&card_id)
+            .copied()
+            .unwrap_or(0)
+            .max(media_cnt);
         cards.push(GraphCardView {
             card_id,
             kind: raw.kind.clone(),
@@ -1926,7 +1944,10 @@ fn build_global_graph_view(
         let mut seen_cov = HashSet::new();
         for cid in &proj.covered_commits {
             if let Some(raw) = graph.commits.get(cid)
-                && !matches!(raw.kind.as_str(), "system_block" | "event_source" | "revert")
+                && !matches!(
+                    raw.kind.as_str(),
+                    "system_block" | "event_source" | "revert"
+                )
                 && let Some(card_id) = commit_to_card.get(cid)
                 && seen_cov.insert(card_id.clone())
             {
@@ -2009,10 +2030,7 @@ async fn get_turn_detail(
     Ok(Json(resp))
 }
 
-async fn search_graph(
-    State(app): State<App>,
-    Query(q): Query<SearchQuery>,
-) -> Result<Json<Value>> {
+async fn search_graph(State(app): State<App>, Query(q): Query<SearchQuery>) -> Result<Json<Value>> {
     let needle = q.q.trim().to_lowercase();
     let limit = q.limit.unwrap_or(40).clamp(1, 100);
     let resp = app
@@ -2100,7 +2118,8 @@ async fn search_graph(
 
 async fn post_gc(State(app): State<App>) -> Result<Json<Value>> {
     let removed = app.db.write(run_orphan_gc, |_, n| Ok(n)).await?;
-    app.streams.publish_global("graph.changed", json!({ "gc_removed": removed }));
+    app.streams
+        .publish_global("graph.changed", json!({ "gc_removed": removed }));
     Ok(Json(json!({ "removed_commits": removed })))
 }
 
@@ -2139,7 +2158,8 @@ async fn create_commit(
                     s.bump_view_rev(bid);
                     s.streams.publish_branch(bid, "branch.reset", json!({}));
                 }
-                s.streams.publish_global("graph.changed", json!({ "commit_id": cid }));
+                s.streams
+                    .publish_global("graph.changed", json!({ "commit_id": cid }));
                 Ok(cid)
             },
         )
@@ -2217,10 +2237,7 @@ async fn update_commit(
     Ok(Json(resp))
 }
 
-async fn delete_commit(
-    State(app): State<App>,
-    Path(cid): Path<CommitId>,
-) -> Result<StatusCode> {
+async fn delete_commit(State(app): State<App>, Path(cid): Path<CommitId>) -> Result<StatusCode> {
     app.db
         .write(
             move |tx| {
@@ -2419,7 +2436,9 @@ async fn revert_on_branch(
             move |tx| {
                 let cur = branch(tx, bid)?;
                 if matches!(cur.status, BranchStatus::Running | BranchStatus::Pausing) {
-                    return Err(Error::conflict("pause the branch before reverting a commit"));
+                    return Err(Error::conflict(
+                        "pause the branch before reverting a commit",
+                    ));
                 }
                 let Some(head) = cur.head_commit_id else {
                     return Err(Error::bad("branch has no commits to revert"));
@@ -2447,8 +2466,10 @@ async fn revert_on_branch(
             move |s, resp| {
                 s.bump_view_rev(bid);
                 s.streams.publish_branch(bid, "branch.reset", json!({}));
-                s.streams
-                    .publish_global("graph.changed", json!({ "branch_id": bid, "commit_id": resp.id }));
+                s.streams.publish_global(
+                    "graph.changed",
+                    json!({ "branch_id": bid, "commit_id": resp.id }),
+                );
                 Ok(resp)
             },
         )
@@ -2573,7 +2594,9 @@ async fn compact_branch(
                 for entry in &proj.entries {
                     if let ActiveEntry::MessageItem { commit_id, .. } = entry {
                         let tid: String = tx
-                            .prepare_cached("SELECT coalesce(turn_id, id) FROM commits WHERE id=?1")?
+                            .prepare_cached(
+                                "SELECT coalesce(turn_id, id) FROM commits WHERE id=?1",
+                            )?
                             .query_row([commit_id], |r| r.get(0))?;
                         if seen_turns.insert(tid.clone()) {
                             turn_roots.push((tid, *commit_id));
@@ -2595,7 +2618,8 @@ async fn compact_branch(
                     "folded_turns": fold_count,
                     "summary": summary,
                 });
-                let cid = insert_commit(tx, "checkpoint", &[head], &payload, true, Some(bid), layout)?;
+                let cid =
+                    insert_commit(tx, "checkpoint", &[head], &payload, true, Some(bid), layout)?;
                 Ok(CommitResp {
                     id: cid,
                     kind: "checkpoint".into(),
@@ -2606,8 +2630,10 @@ async fn compact_branch(
             move |s, resp| {
                 s.bump_view_rev(bid);
                 s.streams.publish_branch(bid, "branch.reset", json!({}));
-                s.streams
-                    .publish_global("graph.changed", json!({ "branch_id": bid, "commit_id": resp.id }));
+                s.streams.publish_global(
+                    "graph.changed",
+                    json!({ "branch_id": bid, "commit_id": resp.id }),
+                );
                 Ok(resp)
             },
         )

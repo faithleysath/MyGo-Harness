@@ -1,5 +1,5 @@
-use crate::{Query, Json,
-    App, Error, Result,
+use crate::{
+    App, Error, Json, Query, Result,
     id::{BranchId, CallId, CommitId, ModelId},
     media,
     model::Input,
@@ -65,9 +65,7 @@ pub fn begin(tx: &mut DbTx<'_>, bid: BranchId, end: i64) -> Result<Input> {
             .query_row(params![bid, end], |r| r.get(0))
             .optional()?;
         if tip.is_none() {
-            return Err(Error::conflict(
-                "branch context changed or is incomplete",
-            ));
+            return Err(Error::conflict("branch context changed or is incomplete"));
         }
         tip
     } else {
@@ -236,12 +234,11 @@ impl Report {
         if retries.is_empty() {
             return;
         }
-        let total_ms: i64 = retries
-            .iter()
-            .fold(0i64, |acc, r| acc.saturating_add(r.elapsed_ms).saturating_add(r.backoff_ms));
-        let obj = self
-            .metrics
-            .get_or_insert_with(|| serde_json::json!({}));
+        let total_ms: i64 = retries.iter().fold(0i64, |acc, r| {
+            acc.saturating_add(r.elapsed_ms)
+                .saturating_add(r.backoff_ms)
+        });
+        let obj = self.metrics.get_or_insert_with(|| serde_json::json!({}));
         if let Some(map) = obj.as_object_mut() {
             map.insert("retry_total_ms".into(), serde_json::json!(total_ms));
             map.insert("retries".into(), serde_json::json!(retries));
@@ -367,9 +364,12 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Value> {
     };
     let cache_saved_nano_usd =
         pricing::cache_saved_nano_usd(pricing_snapshot.as_ref(), cache_read_tokens);
-    let generation_ms = duration_ms.and_then(|d| ttft_ms.map(|t| d - t)).filter(|ms| *ms > 0);
+    let generation_ms = duration_ms
+        .and_then(|d| ttft_ms.map(|t| d - t))
+        .filter(|ms| *ms > 0);
     let net_tps = output_tokens.and_then(|tok| generation_ms.and_then(|ms| rate_per_sec(tok, ms)));
-    let effective_tps = output_tokens.and_then(|tok| duration_ms.and_then(|ms| rate_per_sec(tok, ms)));
+    let effective_tps =
+        output_tokens.and_then(|tok| duration_ms.and_then(|ms| rate_per_sec(tok, ms)));
     let upload_ms = metrics
         .as_ref()
         .and_then(|m| m.get("upload_ms"))
@@ -377,12 +377,11 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Value> {
         .filter(|ms| *ms > 0);
     let tx_bytes_per_sec =
         request_bytes.and_then(|b| upload_ms.or(ttfb_ms).and_then(|ms| rate_per_sec(b, ms)));
-    let stream_ms = duration_ms.and_then(|d| ttfb_ms.map(|t| d - t)).filter(|ms| *ms > 0);
-    let rx_bytes_per_sec = response_bytes.and_then(|b| {
-        stream_ms
-            .or(duration_ms)
-            .and_then(|ms| rate_per_sec(b, ms))
-    });
+    let stream_ms = duration_ms
+        .and_then(|d| ttfb_ms.map(|t| d - t))
+        .filter(|ms| *ms > 0);
+    let rx_bytes_per_sec =
+        response_bytes.and_then(|b| stream_ms.or(duration_ms).and_then(|ms| rate_per_sec(b, ms)));
 
     Ok(json!({
         "id": r.get::<_, CallId>("id")?,
@@ -646,13 +645,11 @@ struct SummaryFilter {
 }
 
 fn round2(v: Option<f64>) -> Option<f64> {
-    v.filter(|x| x.is_finite()).map(|x| (x * 100.0).round() / 100.0)
+    v.filter(|x| x.is_finite())
+        .map(|x| (x * 100.0).round() / 100.0)
 }
 
-async fn summary(
-    State(app): State<App>,
-    Query(q): Query<SummaryFilter>,
-) -> Result<Json<Value>> {
+async fn summary(State(app): State<App>, Query(q): Query<SummaryFilter>) -> Result<Json<Value>> {
     check_time_range(q.since, q.until)?;
     app.db
         .call(move |s| {

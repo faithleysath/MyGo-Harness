@@ -44,13 +44,11 @@ pub(crate) fn sanitize_url(url: &reqwest::Url) -> String {
 fn sanitize_embedded_url(tok: &str) -> Option<String> {
     let lead_trim = |c: char| matches!(c, '(' | '[' | '{' | '"' | '\'' | '<');
     let trail_trim = |c: char| matches!(c, ')' | ']' | '}' | '"' | '\'' | '>' | ',' | ';' | ':');
-    let lead_end = tok
-        .find(|c: char| !lead_trim(c))
-        .unwrap_or(tok.len());
+    let lead_end = tok.find(|c: char| !lead_trim(c)).unwrap_or(tok.len());
     let rest = &tok[lead_end..];
-    let body_end = rest
-        .rfind(|c: char| !trail_trim(c))
-        .map_or(0, |i| i + rest[i..].chars().next().map_or(0, char::len_utf8));
+    let body_end = rest.rfind(|c: char| !trail_trim(c)).map_or(0, |i| {
+        i + rest[i..].chars().next().map_or(0, char::len_utf8)
+    });
     let core = &rest[..body_end];
     let lower = core.to_ascii_lowercase();
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
@@ -125,7 +123,8 @@ pub(crate) fn sanitize_text(raw: &str, max_bytes: usize) -> String {
             continue;
         }
         if let Some((k, _)) = tok.split_once(['=', ':']) {
-            let trimmed_k = k.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+            let trimmed_k =
+                k.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
             if is_secret_key(trimmed_k) {
                 let sep = &tok[k.len()..k.len() + 1];
                 out.push_str(k);

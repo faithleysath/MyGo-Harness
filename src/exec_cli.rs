@@ -39,20 +39,44 @@ fn help() {
     println!("Run a prompt against a MyGo daemon (new branch or attach to an existing one).");
     println!("Reads the prompt from positional arguments, '-' or piped stdin.");
     s.section("Options:");
-    s.row("-b, --branch <ID>", "Continue or attach to an existing branch (brn_...)");
-    s.row("-m, --model <ID_OR_KEY>", "Model ID (mdl_...) or unique model_key");
-    s.row("--reasoning <EFFORT>", "Reasoning effort (e.g. none, low, medium, high)");
+    s.row(
+        "-b, --branch <ID>",
+        "Continue or attach to an existing branch (brn_...)",
+    );
+    s.row(
+        "-m, --model <ID_OR_KEY>",
+        "Model ID (mdl_...) or unique model_key",
+    );
+    s.row(
+        "--reasoning <EFFORT>",
+        "Reasoning effort (e.g. none, low, medium, high)",
+    );
     s.row("--cache-ttl <5m|1h>", "Prompt cache TTL (Anthropic models)");
     s.row("--title <TITLE>", "Branch title");
-    s.row("--node <TARGET>", "Target cluster node ID or name for this run");
-    s.row("--timeout <SECS>", "Soft-pause and exit 124 after this many seconds");
+    s.row(
+        "--node <TARGET>",
+        "Target cluster node ID or name for this run",
+    );
+    s.row(
+        "--timeout <SECS>",
+        "Soft-pause and exit 124 after this many seconds",
+    );
     s.row("--json", "Emit line-flushed NDJSON events to stdout");
     s.row("--url <URL>", "Daemon base URL (or env MYGO_URL)");
-    s.row("--token <TOKEN>", "Bearer token for --url (or env MYGO_TOKEN)");
+    s.row(
+        "--token <TOKEN>",
+        "Bearer token for --url (or env MYGO_TOKEN)",
+    );
     #[cfg(unix)]
-    s.row("--unix-socket <PATH>", "Connect via this local daemon Unix socket (alias: --socket)");
+    s.row(
+        "--unix-socket <PATH>",
+        "Connect via this local daemon Unix socket (alias: --socket)",
+    );
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    s.row("--system", "Connect to the system-wide service instead of the user service");
+    s.row(
+        "--system",
+        "Connect to the system-wide service instead of the user service",
+    );
     s.help_option();
 }
 
@@ -264,7 +288,9 @@ impl ConnectArgs {
     }
 
     pub(crate) fn resolve_endpoint(&self) -> io::Result<Endpoint> {
-        let env_url = std::env::var("MYGO_URL").ok().filter(|s| !s.trim().is_empty());
+        let env_url = std::env::var("MYGO_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
         let env_token = std::env::var("MYGO_TOKEN")
             .ok()
             .filter(|s| !s.trim().is_empty());
@@ -371,7 +397,10 @@ impl Options {
         if self.prompt_parts.len() == 1 && self.prompt_parts[0] == "-" {
             let trimmed = read_stdin_trimmed_end()?;
             if trimmed.is_empty() {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty prompt from stdin"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "empty prompt from stdin",
+                ));
             }
             return Ok(Some(trimmed));
         }
@@ -432,7 +461,9 @@ impl ApiClient {
         if let Some(t) = timeout {
             builder = builder.timeout(t);
         }
-        let http = builder.build().map_err(|e| format!("init HTTP client: {e}"))?;
+        let http = builder
+            .build()
+            .map_err(|e| format!("init HTTP client: {e}"))?;
         Ok(Self {
             http,
             base_url: endpoint.base_url,
@@ -441,7 +472,9 @@ impl ApiClient {
     }
 
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        let mut req = self.http.request(method, format!("{}{path}", self.base_url));
+        let mut req = self
+            .http
+            .request(method, format!("{}{path}", self.base_url));
         if let Some(token) = &self.token {
             req = req.bearer_auth(token);
         }
@@ -502,14 +535,20 @@ impl ApiClient {
     ) -> Result<axum::body::Bytes, String> {
         let mut req = self.request(method.clone(), path);
         if let Some(b) = body {
-            let encoded = serde_json::to_vec(b).map_err(|e| format!("encode {method} {path}: {e}"))?;
+            let encoded =
+                serde_json::to_vec(b).map_err(|e| format!("encode {method} {path}: {e}"))?;
             req = req.header("Content-Type", "application/json").body(encoded);
         }
-        let res = req.send().await.map_err(|e| format!("{method} {path} failed: {e}"))?;
+        let res = req
+            .send()
+            .await
+            .map_err(|e| format!("{method} {path} failed: {e}"))?;
         if !res.status().is_success() {
             return Err(Self::read_api_error(res).await);
         }
-        res.bytes().await.map_err(|e| format!("read {method} {path}: {e}"))
+        res.bytes()
+            .await
+            .map_err(|e| format!("read {method} {path}: {e}"))
     }
 
     async fn soft_pause(&self, bid: &str) {
@@ -733,7 +772,14 @@ impl HumanPrinter {
     }
 }
 
-fn emit_result(json_out: bool, bid: &str, status: &str, err: Option<&str>, human: Option<&str>, dim: bool) {
+fn emit_result(
+    json_out: bool,
+    bid: &str,
+    status: &str,
+    err: Option<&str>,
+    human: Option<&str>,
+    dim: bool,
+) {
     if json_out {
         let mut obj = Map::new();
         obj.insert("type".into(), json!("result"));
@@ -781,14 +827,21 @@ async fn exec_async(
                 fields.insert("title".into(), json!(title));
             }
             let b = client
-                .send_value(reqwest::Method::POST, "/branches", Some(&Value::Object(fields)))
+                .send_value(
+                    reqwest::Method::POST,
+                    "/branches",
+                    Some(&Value::Object(fields)),
+                )
                 .await
                 .map_err(|e| format!("create branch: {e}"))?;
             (b, true)
         }
         Some(bid) => {
             if let Some(ref spec) = options.model {
-                fields.insert("model_id".into(), json!(resolve_model_id(&client, Some(spec)).await?));
+                fields.insert(
+                    "model_id".into(),
+                    json!(resolve_model_id(&client, Some(spec)).await?),
+                );
             }
             if let Some(ref title) = options.title {
                 fields.insert("title".into(), json!(title));
@@ -819,7 +872,10 @@ async fn exec_async(
             "created": created,
         }));
     } else {
-        eprintln!("{} branch {bid} ({model_id})", Style::stderr().dim("[mygo]"));
+        eprintln!(
+            "{} branch {bid} ({model_id})",
+            Style::stderr().dim("[mygo]")
+        );
     }
 
     // 2. Enqueue prompt message (if provided)
@@ -841,7 +897,10 @@ async fn exec_async(
         .await
         .map_err(|e| format!("subscribe events: {e}"))?;
     if !sse_res.status().is_success() {
-        return Err(format!("subscribe events: {}", ApiClient::read_api_error(sse_res).await));
+        return Err(format!(
+            "subscribe events: {}",
+            ApiClient::read_api_error(sse_res).await
+        ));
     }
 
     // 4. Start (or resume) the branch run
@@ -862,7 +921,14 @@ async fn exec_async(
         }
         Some("paused") => {
             let err = started["last_error"].as_str().unwrap_or("");
-            emit_result(options.json, &bid, "paused", Some(err), Some(&format!("branch paused: {err}")), false);
+            emit_result(
+                options.json,
+                &bid,
+                "paused",
+                Some(err),
+                Some(&format!("branch paused: {err}")),
+                false,
+            );
             return Ok(ExitCode::FAILURE);
         }
         _ => {}
@@ -919,8 +985,16 @@ async fn exec_async(
                 match client.get_value(&path).await {
                     Ok(b) => match b["status"].as_str().unwrap_or("") {
                         "idle" => break RunOutcome::Idle,
-                        "paused" => break RunOutcome::Paused(b["last_error"].as_str().unwrap_or("").to_owned()),
-                        st => break RunOutcome::StreamError(format!("event stream closed while branch was {st}")),
+                        "paused" => {
+                            break RunOutcome::Paused(
+                                b["last_error"].as_str().unwrap_or("").to_owned(),
+                            );
+                        }
+                        st => {
+                            break RunOutcome::StreamError(format!(
+                                "event stream closed while branch was {st}"
+                            ));
+                        }
                     },
                     Err(e) => break RunOutcome::StreamError(e),
                 }
@@ -936,11 +1010,19 @@ async fn exec_async(
                 cur_event.clear();
                 continue;
             }
-            let event_name = if cur_event.is_empty() { "message" } else { cur_event.as_str() };
+            let event_name = if cur_event.is_empty() {
+                "message"
+            } else {
+                cur_event.as_str()
+            };
             if !options.json
                 && !matches!(
                     event_name,
-                    "branch.status" | "item.delta" | "item.started" | "item.saved" | "attempt.retry"
+                    "branch.status"
+                        | "item.delta"
+                        | "item.started"
+                        | "item.saved"
+                        | "attempt.retry"
                 )
             {
                 cur_event.clear();
@@ -950,7 +1032,10 @@ async fn exec_async(
             let parsed = serde_json::from_str::<Value>(&cur_data)
                 .unwrap_or_else(|_| Value::String(cur_data.clone()));
             if options.json {
-                json_line(&mut printer.out, &json!({ "type": "event", "event": event_name, "data": parsed }));
+                json_line(
+                    &mut printer.out,
+                    &json!({ "type": "event", "event": event_name, "data": parsed }),
+                );
             } else {
                 printer.handle_event(event_name, &parsed);
             }
@@ -959,7 +1044,9 @@ async fn exec_async(
                 match parsed["status"].as_str() {
                     Some("idle") => break RunOutcome::Idle,
                     Some("paused") => {
-                        break RunOutcome::Paused(parsed["reason"].as_str().unwrap_or("").to_owned());
+                        break RunOutcome::Paused(
+                            parsed["reason"].as_str().unwrap_or("").to_owned(),
+                        );
                     }
                     _ => {}
                 }
@@ -997,13 +1084,27 @@ async fn exec_async(
             } else {
                 format!("branch paused: {reason}")
             };
-            emit_result(options.json, &bid, "paused", Some(&reason), Some(&human), false);
+            emit_result(
+                options.json,
+                &bid,
+                "paused",
+                Some(&reason),
+                Some(&human),
+                false,
+            );
             ExitCode::FAILURE
         }
         RunOutcome::Timeout => {
             client.soft_pause(&bid).await;
             let human = format!("timed out; soft pause requested for {bid}");
-            emit_result(options.json, &bid, "timeout", Some("timed out; soft pause requested"), Some(&human), false);
+            emit_result(
+                options.json,
+                &bid,
+                "timeout",
+                Some("timed out; soft pause requested"),
+                Some(&human),
+                false,
+            );
             ExitCode::from(EXIT_TIMEOUT)
         }
         RunOutcome::Interrupted(code) => {

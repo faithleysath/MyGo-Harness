@@ -11,19 +11,12 @@ use std::{
 };
 use tokio::{runtime::Handle, sync::Mutex, time::Instant};
 
-pub(super) const KNOWN_VERSIONS: &[&str] = &[
-    "2025-11-25",
-    "2025-06-18",
-    "2025-03-26",
-    "2024-11-05",
-];
+pub(super) const KNOWN_VERSIONS: &[&str] =
+    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 #[derive(Clone, Debug)]
 pub(super) enum McpError {
-    Protocol {
-        code: i64,
-        message: String,
-    },
+    Protocol { code: i64, message: String },
     AuthRequired,
     SessionExpired,
     HttpStatus(u16),
@@ -694,9 +687,13 @@ impl Client {
         };
         // Only stdio receives pushed list_changed notifications; HTTP has no GET SSE stream.
         let receives_notifications = matches!(client.transport, Transport::Stdio(_));
-        let has_list_changed = [&info.capabilities.tools, &info.capabilities.resources, &info.capabilities.prompts]
-            .into_iter()
-            .any(|cap| cap.as_ref().is_some_and(|c| c.list_changed));
+        let has_list_changed = [
+            &info.capabilities.tools,
+            &info.capabilities.resources,
+            &info.capabilities.prompts,
+        ]
+        .into_iter()
+        .any(|cap| cap.as_ref().is_some_and(|c| c.list_changed));
         client.info = info;
         if receives_notifications || !has_list_changed {
             client.cache = Some(Mutex::new(ResponseCache::default()));

@@ -42,8 +42,7 @@ impl StderrRing {
         }
         if bytes.len() >= STDERR_RING_BYTES {
             self.buf.clear();
-            self.buf
-                .extend(&bytes[bytes.len() - STDERR_RING_BYTES..]);
+            self.buf.extend(&bytes[bytes.len() - STDERR_RING_BYTES..]);
             return;
         }
         let overflow = self

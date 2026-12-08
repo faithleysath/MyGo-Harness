@@ -82,7 +82,10 @@ pub fn routes(app: App) -> Router {
             get(events::subscribe).post(enqueue_external_event),
         )
         .route("/branches/{bid}/tasks", get(list_tasks))
-        .route("/branches/{bid}/tasks/{tid}", get(get_task).delete(kill_task))
+        .route(
+            "/branches/{bid}/tasks/{tid}",
+            get(get_task).delete(kill_task),
+        )
         .merge(crate::graph::routes())
         .merge(crate::extensions::routes())
         .merge(crate::cluster::api::routes())
@@ -196,10 +199,9 @@ fn parse_opt_id<T: std::str::FromStr<Err = String>>(
             let s = v
                 .as_str()
                 .ok_or_else(|| Error::bad(format!("{key} must be {expected_desc}")))?;
-            Ok(Some(
-                s.parse()
-                    .map_err(|e: String| Error::bad(format!("invalid {key}: {e}")))?,
-            ))
+            Ok(Some(s.parse().map_err(|e: String| {
+                Error::bad(format!("invalid {key}: {e}"))
+            })?))
         }
     }
 }
@@ -516,10 +518,7 @@ pub(crate) async fn patch_branch_local(
         .await
 }
 
-async fn delete_branch(
-    State(app): State<App>,
-    Path(bid): Path<BranchId>,
-) -> Result<StatusCode> {
+async fn delete_branch(State(app): State<App>, Path(bid): Path<BranchId>) -> Result<StatusCode> {
     sync_graph_if_clustered(&app).await?;
     let delete_gate = app.exec.acquire_delete_gate(bid).await?;
     // The SQLite job can outlive its HTTP caller. Keep its grant through commit or rollback.
@@ -783,7 +782,13 @@ async fn enqueue(
     } else {
         StatusCode::OK
     };
-    Ok((status, Json(MessageId { id, commit_id: None })))
+    Ok((
+        status,
+        Json(MessageId {
+            id,
+            commit_id: None,
+        }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1127,7 +1132,13 @@ async fn enqueue_external_event(
     } else {
         StatusCode::OK
     };
-    Ok((status, Json(MessageId { id, commit_id: None })))
+    Ok((
+        status,
+        Json(MessageId {
+            id,
+            commit_id: None,
+        }),
+    ))
 }
 
 #[derive(Deserialize)]

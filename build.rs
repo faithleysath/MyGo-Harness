@@ -159,7 +159,8 @@ fn ensure_webui() {
                 } else {
                     println!("cargo::rerun-if-changed={}", path.display());
                     if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
-                        latest_src = Some(latest_src.map_or(mtime, |cur| std::cmp::max(cur, mtime)));
+                        latest_src =
+                            Some(latest_src.map_or(mtime, |cur| std::cmp::max(cur, mtime)));
                     }
                 }
             }
@@ -170,8 +171,8 @@ fn ensure_webui() {
         .iter()
         .filter_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
         .min();
-    let needs_build = !all_present
-        || matches!((latest_src, oldest_out), (Some(src), Some(out)) if src > out);
+    let needs_build =
+        !all_present || matches!((latest_src, oldest_out), (Some(src), Some(out)) if src > out);
     if !needs_build {
         return;
     }
@@ -451,11 +452,17 @@ fn embed_static_text() {
 
     println!("cargo::rerun-if-changed=src/openapi.json");
     let openapi = std::fs::read_to_string("src/openapi.json").expect("read src/openapi.json");
-    write_lz4(&out_dir.join("openapi.json.lz4"), minify_json(&openapi).as_bytes());
+    write_lz4(
+        &out_dir.join("openapi.json.lz4"),
+        minify_json(&openapi).as_bytes(),
+    );
 
     println!("cargo::rerun-if-changed=schema.sql");
     let schema = std::fs::read_to_string("schema.sql").expect("read schema.sql");
-    write_lz4(&out_dir.join("schema.sql.lz4"), minify_sql(&schema).as_bytes());
+    write_lz4(
+        &out_dir.join("schema.sql.lz4"),
+        minify_sql(&schema).as_bytes(),
+    );
 
     println!("cargo::rerun-if-changed=CHANGELOG.md");
     let changelog = std::fs::read("CHANGELOG.md").expect("read CHANGELOG.md");
@@ -637,7 +644,15 @@ fn embed_windows_icon() {
             _ => panic!("unsupported Windows resource target: {arch}"),
         };
         command
-            .args(["--target", format, "-i", "assets/mygo.rc", "-O", "coff", "-o"])
+            .args([
+                "--target",
+                format,
+                "-i",
+                "assets/mygo.rc",
+                "-O",
+                "coff",
+                "-o",
+            ])
             .arg(&output);
     }
     let status = command.status().unwrap_or_else(|err| {

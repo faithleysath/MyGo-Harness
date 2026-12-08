@@ -325,10 +325,7 @@ pub struct GraphMergeOutcome {
 
 pub enum BranchMergeResult {
     Unchanged,
-    Updated {
-        deleted: bool,
-        head_switched: bool,
-    },
+    Updated { deleted: bool, head_switched: bool },
 }
 
 pub(super) fn lww_take<T>(cur_val: &mut T, cur_ts: &mut String, in_val: T, in_ts: &str) -> bool {

@@ -175,7 +175,13 @@ fn decimal(value: &RawValue) -> Option<String> {
 
 fn rates(cost: &RawObject<'_>) -> Value {
     let mut rates = serde_json::Map::new();
-    for key in ["input", "output", "cache_read", "cache_write", "cache_write_1h"] {
+    for key in [
+        "input",
+        "output",
+        "cache_read",
+        "cache_write",
+        "cache_write_1h",
+    ] {
         if let Some(decimal) = cost.get(key).and_then(|value| decimal(value)) {
             rates.insert(key.to_owned(), Value::String(decimal));
         }
@@ -417,7 +423,8 @@ impl Directory {
                 if !index.is_empty() {
                     encoded.push(b',');
                 }
-                let models_range = write_preset_json(&mut encoded, &preset).map_err(|_| invalid())?;
+                let models_range =
+                    write_preset_json(&mut encoded, &preset).map_err(|_| invalid())?;
                 index.push(ProviderIndex {
                     match_id: preset.match_id,
                     match_name: preset.match_name,

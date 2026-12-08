@@ -25,8 +25,8 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
-use crate::{Query, Json,
-    App, Error, Result,
+use crate::{
+    App, Error, Json, Query, Result,
     id::{AttachmentId, BranchId, CommitId, ModelId},
     store::{Db, DbTx},
 };
@@ -267,13 +267,7 @@ fn insert_local_attachment(
         "INSERT INTO attachments(id,mime_type,content_hash,byte_len,created_at,local_present)
          VALUES(?1,?2,?3,?4,?5,1)",
     )?
-    .execute((
-        id,
-        mime.as_ref(),
-        hash,
-        len,
-        crate::utc::now_ms(),
-    ))?;
+    .execute((id, mime.as_ref(), hash, len, crate::utc::now_ms()))?;
     Ok(id)
 }
 
@@ -504,7 +498,8 @@ impl AttachmentBlob {
                     let read_blob = blob.clone();
                     let cur_offset = offset;
                     let key = (blob.hash, blob.len, cur_offset);
-                    let cacheable = cur_offset + MEDIA_READ.min(blob.len - cur_offset) <= ENCODED_PREFIX;
+                    let cacheable =
+                        cur_offset + MEDIA_READ.min(blob.len - cur_offset) <= ENCODED_PREFIX;
                     offset += MEDIA_READ;
                     let res = db
                         .call(move |s| {
@@ -789,7 +784,8 @@ impl ValidationCache {
         modalities: String,
         end: i64,
     ) {
-        if !self.entries.contains_key(&bid) && self.entries.len() >= 256
+        if !self.entries.contains_key(&bid)
+            && self.entries.len() >= 256
             && let Some(evict) = self.entries.keys().next().copied()
         {
             self.entries.remove(&evict);
@@ -900,8 +896,13 @@ fn check_branch_after(
         };
         while let Some(row) = rows.next()? {
             let id: crate::id::ItemId = row.get(0)?;
-            let kind: &str = row.get_ref(1)?.as_str().map_err(|e| Error::internal(e.to_string()))?;
-            if let Ok(raw) = row.get_ref(2)?.as_bytes() && validator.accepts(kind, raw) {
+            let kind: &str = row
+                .get_ref(1)?
+                .as_str()
+                .map_err(|e| Error::internal(e.to_string()))?;
+            if let Ok(raw) = row.get_ref(2)?.as_bytes()
+                && validator.accepts(kind, raw)
+            {
                 continue;
             }
             let payload: Value = row.get(2)?;

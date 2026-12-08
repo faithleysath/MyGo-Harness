@@ -12,8 +12,8 @@ use axum::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::{Json,
-    App, Result,
+use crate::{
+    App, Json, Result,
     cluster::{
         cap::CapServer,
         exec::ExecServer,
@@ -51,7 +51,8 @@ fn os_process_stats() -> (Option<u64>, Option<u64>, Option<usize>) {
     // word[2] (offset 16) = `resident_size`, word[18] (offset 144) = `phys_footprint`.
     const TASK_VM_INFO: u32 = 22;
     const TASK_VM_INFO_REV1_COUNT: u32 = 38;
-    const _: () = assert!(std::mem::size_of::<[u64; 19]>() == (TASK_VM_INFO_REV1_COUNT as usize) * 4);
+    const _: () =
+        assert!(std::mem::size_of::<[u64; 19]>() == (TASK_VM_INFO_REV1_COUNT as usize) * 4);
     unsafe extern "C" {
         static mach_task_self_: u32;
         fn task_info(target_task: u32, flavor: u32, info: *mut u32, count: *mut u32) -> i32;
@@ -82,13 +83,15 @@ fn os_process_stats() -> (Option<u64>, Option<u64>, Option<usize>) {
 
 #[cfg(target_os = "linux")]
 fn os_process_stats() -> (Option<u64>, Option<u64>, Option<usize>) {
-    let rss = fs::read_to_string("/proc/self/status").ok().and_then(|txt| {
-        txt.lines().find_map(|line| {
-            let rest = line.strip_prefix("VmRSS:")?.trim();
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            kb.checked_mul(1024)
-        })
-    });
+    let rss = fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|txt| {
+            txt.lines().find_map(|line| {
+                let rest = line.strip_prefix("VmRSS:")?.trim();
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                kb.checked_mul(1024)
+            })
+        });
     let open_fds = fs::read_dir("/proc/self/fd")
         .ok()
         .map(|rd| rd.count().saturating_sub(1));
@@ -162,7 +165,9 @@ fn read_proxy_env(upper: &str, lower: &str) -> Option<String> {
 }
 
 fn read_no_proxy_env() -> Option<String> {
-    let raw = env::var("NO_PROXY").or_else(|_| env::var("no_proxy")).ok()?;
+    let raw = env::var("NO_PROXY")
+        .or_else(|_| env::var("no_proxy"))
+        .ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -267,53 +272,53 @@ async fn runtime_snapshot(State(app): State<App>) -> Result<Json<Value>> {
     let inbound_exec_used = app.cluster.net.exec_inbound_used();
     let remote_relays = app.cluster.net.remote_sse_used();
 
-    let (node_id, drift_ms, storage_json, active_branches, cm_stats, mcp_json) =
-        app.db
-            .call(move |s| {
-                let page_size: i64 = pragma_val(&s.conn, "PRAGMA page_size")?;
-                let page_count: i64 = pragma_val(&s.conn, "PRAGMA page_count")?;
-                let freelist_count: i64 = pragma_val(&s.conn, "PRAGMA freelist_count")?;
-                let user_version: i64 = pragma_val(&s.conn, "PRAGMA user_version")?;
-                let journal_mode: String = pragma_val(&s.conn, "PRAGMA journal_mode")?;
-                let counts = logical_counts(s)?;
-                let active_clients = s.mcp.active_clients(&s.conn)?;
-                let cm = codemode::task_pool_stats(s);
-                let storage = json!({
-                    "db_bytes": db_bytes,
-                    "wal_bytes": wal_bytes,
-                    "shm_bytes": shm_bytes,
-                    "wal_ratio": wal_ratio,
-                    "page_size": page_size,
-                    "page_count": page_count,
-                    "freelist_count": freelist_count,
-                    "user_version": user_version,
-                    "journal_mode": journal_mode,
-                    "rows": {
-                        "branches": counts.branches,
-                        "commits": counts.commits,
-                        "items": counts.items,
-                        "llm_calls": counts.llm_calls,
-                        "attachments": counts.attachments,
-                    },
-                    "attachment_bytes": counts.attachment_bytes,
-                    "missing_attachments": counts.missing_attachments,
-                    "writer": writer,
-                });
-                let mcp = json!({
-                    "configured": counts.mcp_configured,
-                    "enabled": counts.mcp_enabled,
-                    "active_clients": active_clients,
-                });
-                Ok((
-                    s.local_node_id.clone(),
-                    s.hlc_drift_ms(),
-                    storage,
-                    s.active.len(),
-                    cm,
-                    mcp,
-                ))
-            })
-            .await?;
+    let (node_id, drift_ms, storage_json, active_branches, cm_stats, mcp_json) = app
+        .db
+        .call(move |s| {
+            let page_size: i64 = pragma_val(&s.conn, "PRAGMA page_size")?;
+            let page_count: i64 = pragma_val(&s.conn, "PRAGMA page_count")?;
+            let freelist_count: i64 = pragma_val(&s.conn, "PRAGMA freelist_count")?;
+            let user_version: i64 = pragma_val(&s.conn, "PRAGMA user_version")?;
+            let journal_mode: String = pragma_val(&s.conn, "PRAGMA journal_mode")?;
+            let counts = logical_counts(s)?;
+            let active_clients = s.mcp.active_clients(&s.conn)?;
+            let cm = codemode::task_pool_stats(s);
+            let storage = json!({
+                "db_bytes": db_bytes,
+                "wal_bytes": wal_bytes,
+                "shm_bytes": shm_bytes,
+                "wal_ratio": wal_ratio,
+                "page_size": page_size,
+                "page_count": page_count,
+                "freelist_count": freelist_count,
+                "user_version": user_version,
+                "journal_mode": journal_mode,
+                "rows": {
+                    "branches": counts.branches,
+                    "commits": counts.commits,
+                    "items": counts.items,
+                    "llm_calls": counts.llm_calls,
+                    "attachments": counts.attachments,
+                },
+                "attachment_bytes": counts.attachment_bytes,
+                "missing_attachments": counts.missing_attachments,
+                "writer": writer,
+            });
+            let mcp = json!({
+                "configured": counts.mcp_configured,
+                "enabled": counts.mcp_enabled,
+                "active_clients": active_clients,
+            });
+            Ok((
+                s.local_node_id.clone(),
+                s.hlc_drift_ms(),
+                storage,
+                s.active.len(),
+                cm,
+                mcp,
+            ))
+        })
+        .await?;
 
     let mut process = json!({
         "pid": std::process::id(),

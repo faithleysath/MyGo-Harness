@@ -422,12 +422,7 @@ pub(crate) struct CommandGuard<'a> {
 }
 
 impl<'a> CommandGuard<'a> {
-    pub fn start(
-        live: &'a Mutex<LiveState>,
-        node: &str,
-        program: &str,
-        cwd: Option<&str>,
-    ) -> Self {
+    pub fn start(live: &'a Mutex<LiveState>, node: &str, program: &str, cwd: Option<&str>) -> Self {
         let command = Command {
             node: node.to_owned(),
             program: program.to_owned(),

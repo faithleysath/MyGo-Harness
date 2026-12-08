@@ -73,12 +73,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: ${{ matrix.target }}
+          components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
 
-      - name: Cargo check
+      - name: Cargo fmt check
+        if: runner.os == 'Linux'
+        run: cargo fmt --check
+
+      - name: Cargo clippy
         env:
           MYGO_WEBUI_PREBUILT: "1"
-        run: cargo check --locked --target ${{ matrix.target }}
+        run: cargo clippy --locked --target ${{ matrix.target }} -- -D warnings

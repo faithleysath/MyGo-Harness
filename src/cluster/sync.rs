@@ -155,8 +155,8 @@ fn encode_rpc<T: Serialize>(val: &T) -> Result<Vec<u8>> {
 }
 
 fn decode_rpc_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    let (val, rest) =
-        postcard::take_from_bytes(bytes).map_err(|e| Error::bad(format!("invalid RPC frame: {e}")))?;
+    let (val, rest) = postcard::take_from_bytes(bytes)
+        .map_err(|e| Error::bad(format!("invalid RPC frame: {e}")))?;
     if !rest.is_empty() {
         return Err(Error::bad("trailing bytes in RPC header"));
     }
@@ -412,13 +412,12 @@ impl SyncEngine {
                         .filter_map(|i| i.idempotency_key.as_ref())
                         .map(String::len)
                         .sum::<usize>()
-                    + d.commits
-                        .iter()
-                        .map(|n| n.payload.len())
-                        .sum::<usize>()
+                    + d.commits.iter().map(|n| n.payload.len()).sum::<usize>()
                     > OFFLOAD_BYTES_THRESHOLD
             }
-            RpcResp::OAuthRefreshResult { server: Some(s), .. } => {
+            RpcResp::OAuthRefreshResult {
+                server: Some(s), ..
+            } => {
                 s.config_json.len()
                     + s.oauth
                         .as_ref()
@@ -760,15 +759,15 @@ impl SyncEngine {
         )
         .await
         .ok()
-        .and_then(|r| r.ok())
-        else {
+        .and_then(|r| r.ok()) else {
             return;
         };
         let peer_sem = net.peer_rpc_sem(&from_peer);
-        let Some(_peer_permit) = tokio::time::timeout(Duration::from_secs(2), peer_sem.acquire_owned())
-            .await
-            .ok()
-            .and_then(|r| r.ok())
+        let Some(_peer_permit) =
+            tokio::time::timeout(Duration::from_secs(2), peer_sem.acquire_owned())
+                .await
+                .ok()
+                .and_then(|r| r.ok())
         else {
             return;
         };
@@ -890,7 +889,10 @@ impl SyncEngine {
         };
 
         match req {
-            RpcReq::GovSync { peer_db_epoch, since_gov_rev } => {
+            RpcReq::GovSync {
+                peer_db_epoch,
+                since_gov_rev,
+            } => {
                 let delta = self
                     .db
                     .call(move |s| {
@@ -898,7 +900,11 @@ impl SyncEngine {
                         if local.membership_gen != conn_gen {
                             return Err(Error::conflict("membership changed"));
                         }
-                        let rev = if peer_db_epoch == local.db_epoch { since_gov_rev.max(0) } else { 0 };
+                        let rev = if peer_db_epoch == local.db_epoch {
+                            since_gov_rev.max(0)
+                        } else {
+                            0
+                        };
                         gov::read_gov_delta(&s.conn, rev)
                     })
                     .await?;
@@ -911,17 +917,22 @@ impl SyncEngine {
                 observed_addr,
             } => {
                 peers.truncate(MAX_PEX_PEERS);
-                self.net.record_observed_addr(observed_addr.as_deref()).await;
+                self.net
+                    .record_observed_addr(observed_addr.as_deref())
+                    .await;
                 let live_direct = self.net.peer_direct_remote_addr(from_peer);
-                let helper_found =
-                    peer_gov.acl.allow_relay && self.net.update_peer_helpers(from_peer, direct_peers);
+                let helper_found = peer_gov.acl.allow_relay
+                    && self.net.update_peer_helpers(from_peer, direct_peers);
                 let addr = self.net.endpoint_addr();
                 let my_direct_peers = if self_acl.allow_relay {
                     self.net.direct_peer_ids(Some(from_peer))
                 } else {
                     Vec::new()
                 };
-                let reply_observed = self.net.peer_global_remote_addr(from_peer).map(|sa| sa.to_string());
+                let reply_observed = self
+                    .net
+                    .peer_global_remote_addr(from_peer)
+                    .map(|sa| sa.to_string());
                 let (my_info, my_peers, discovered) = self
                     .db
                     .call(move |s| {
@@ -931,7 +942,12 @@ impl SyncEngine {
                                 return Err(Error::conflict("membership changed during PEX"));
                             }
                             let changed = apply_pex_peers(
-                                tx, &local.node_id, &self_info, &peers, live_direct, conn_gen,
+                                tx,
+                                &local.node_id,
+                                &self_info,
+                                &peers,
+                                live_direct,
+                                conn_gen,
                             )?;
                             Ok((local, changed))
                         })?;
@@ -952,16 +968,31 @@ impl SyncEngine {
                     None,
                 ))
             }
-            RpcReq::NotifyDirty { gov, catalog, graph } => {
+            RpcReq::NotifyDirty {
+                gov,
+                catalog,
+                graph,
+            } => {
                 let peer_can_push_catalog = peer_gov.acl.data.catalog_write
                     || peer_gov.acl.data.secrets_write
                     || peer_gov.acl.data.sessions_write;
                 let want_catalog = catalog && peer_can_push_catalog && self_acl.data.any_read();
-                let want_graph = graph && peer_gov.acl.data.sessions_write && self_acl.data.sessions_read;
-                self.enqueue_inbound_dirty(conn_gen, from_peer.to_owned(), gov, want_catalog, want_graph);
+                let want_graph =
+                    graph && peer_gov.acl.data.sessions_write && self_acl.data.sessions_read;
+                self.enqueue_inbound_dirty(
+                    conn_gen,
+                    from_peer.to_owned(),
+                    gov,
+                    want_catalog,
+                    want_graph,
+                );
                 Ok((RpcResp::Ack, None))
             }
-            RpcReq::CatalogSync { peer_db_epoch, since_rev, calls_vector } => {
+            RpcReq::CatalogSync {
+                peer_db_epoch,
+                since_rev,
+                calls_vector,
+            } => {
                 let effective_scopes = gov::DataScopes {
                     catalog_read: peer_gov.acl.data.catalog_read && self_acl.data.catalog_read,
                     catalog_write: false,
@@ -977,8 +1008,18 @@ impl SyncEngine {
                         if local.membership_gen != conn_gen {
                             return Err(Error::conflict("membership changed"));
                         }
-                        let rev = if peer_db_epoch == local.db_epoch { since_rev.max(0) } else { 0 };
-                        read_catalog_delta(&s.conn, s.has_octet_length, rev, &calls_vector, &effective_scopes)
+                        let rev = if peer_db_epoch == local.db_epoch {
+                            since_rev.max(0)
+                        } else {
+                            0
+                        };
+                        read_catalog_delta(
+                            &s.conn,
+                            s.has_octet_length,
+                            rev,
+                            &calls_vector,
+                            &effective_scopes,
+                        )
                     })
                     .await?;
                 Ok((RpcResp::CatalogDelta(delta), None))
@@ -992,13 +1033,18 @@ impl SyncEngine {
                         read_graph_delta(&s.conn, s.has_octet_length, &vector, &mut_vector)
                     })
                     .await?;
-                let mut body = Vec::with_capacity(delta.items.iter().map(|i| i.payload.len()).sum());
+                let mut body =
+                    Vec::with_capacity(delta.items.iter().map(|i| i.payload.len()).sum());
                 for item in &mut delta.items {
                     body.extend_from_slice(std::mem::take(&mut item.payload).as_bytes());
                 }
                 Ok((RpcResp::GraphDelta(delta), Some(body)))
             }
-            RpcReq::GetItemPayloadChunk { item_id, offset, len } => {
+            RpcReq::GetItemPayloadChunk {
+                item_id,
+                offset,
+                len,
+            } => {
                 require_sessions_read()?;
                 let req_len = usize::try_from(len).unwrap_or(0);
                 if req_len == 0 || req_len > RPC_BODY_MAX || offset > MAX_ITEM_PAYLOAD_BYTES {
@@ -1014,7 +1060,9 @@ impl SyncEngine {
                             .conn
                             .prepare_cached("SELECT rowid FROM items WHERE id=?1")?
                             .query_row([item_id], |r| r.get(0))?;
-                        let blob = s.conn.blob_open(rusqlite::MAIN_DB, "items", "payload", rowid, true)?;
+                        let blob =
+                            s.conn
+                                .blob_open(rusqlite::MAIN_DB, "items", "payload", rowid, true)?;
                         let total = blob.len();
                         if start >= total {
                             return Err(Error::bad("item payload chunk out of range"));
@@ -1035,19 +1083,26 @@ impl SyncEngine {
                         if hashes.is_empty() {
                             return Ok(Vec::new());
                         }
-                        let values = std::iter::repeat_n("(?)", hashes.len()).collect::<Vec<_>>().join(",");
+                        let values = std::iter::repeat_n("(?)", hashes.len())
+                            .collect::<Vec<_>>()
+                            .join(",");
                         let sql = format!(
                             "WITH requested(hash) AS (VALUES {values}) SELECT hash FROM requested
                              WHERE EXISTS(SELECT 1 FROM attachment_blobs WHERE content_hash=hash)"
                         );
                         let mut stmt = s.conn.prepare_cached(&sql)?;
-                        let rows = stmt.query_map(rusqlite::params_from_iter(hashes), |r| r.get(0))?;
+                        let rows =
+                            stmt.query_map(rusqlite::params_from_iter(hashes), |r| r.get(0))?;
                         Ok(rows.collect::<rusqlite::Result<_>>()?)
                     })
                     .await?;
                 Ok((RpcResp::AttachmentsAvailable { hashes: available }, None))
             }
-            RpcReq::GetAttachmentChunk { content_hash, offset, len } => {
+            RpcReq::GetAttachmentChunk {
+                content_hash,
+                offset,
+                len,
+            } => {
                 require_sessions_read()?;
                 let req_len = usize::try_from(len).unwrap_or(0);
                 if req_len == 0 || req_len > RPC_BODY_MAX {
@@ -1058,14 +1113,23 @@ impl SyncEngine {
                     .call(move |s| {
                         let (rowid, byte_len): (i64, i64) = s
                             .conn
-                            .prepare_cached("SELECT rowid, byte_len FROM attachment_blobs WHERE content_hash=?")?
+                            .prepare_cached(
+                                "SELECT rowid, byte_len FROM attachment_blobs WHERE content_hash=?",
+                            )?
                             .query_row([content_hash.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))?;
                         let total = usize::try_from(byte_len).unwrap_or(0);
-                        let start = usize::try_from(offset).map_err(|_| Error::bad("invalid chunk offset"))?;
+                        let start = usize::try_from(offset)
+                            .map_err(|_| Error::bad("invalid chunk offset"))?;
                         if start >= total || start.saturating_add(req_len) > total {
                             return Err(Error::bad("attachment chunk out of range"));
                         }
-                        let blob = s.conn.blob_open(rusqlite::MAIN_DB, "attachment_blobs", "data", rowid, true)?;
+                        let blob = s.conn.blob_open(
+                            rusqlite::MAIN_DB,
+                            "attachment_blobs",
+                            "data",
+                            rowid,
+                            true,
+                        )?;
                         let mut buf = vec![0u8; req_len];
                         blob.read_at_exact(&mut buf, start)?;
                         Ok(buf)
@@ -1103,7 +1167,9 @@ impl SyncEngine {
                     || !peer_gov.acl.data.secrets_write
                     || !self_acl.data.secrets_write
                 {
-                    return Err(Error::forbidden("peer lacks secrets permission for OAuth refresh"));
+                    return Err(Error::forbidden(
+                        "peer lacks secrets permission for OAuth refresh",
+                    ));
                 }
                 match crate::mcp::oauth::coord::handle_refresh_rpc(
                     self,
@@ -1217,7 +1283,9 @@ impl SyncEngine {
         } = resp
         {
             peers.truncate(MAX_PEX_PEERS);
-            self.net.record_observed_addr(observed_addr.as_deref()).await;
+            self.net
+                .record_observed_addr(observed_addr.as_deref())
+                .await;
             let live_direct = self.net.peer_direct_remote_addr(peer_id);
             let helper_found =
                 peer_allow_relay && self.net.update_peer_helpers(peer_id, direct_peers);
@@ -1559,7 +1627,8 @@ impl SyncEngine {
         expected_mgen: i64,
         queue_graph: bool,
     ) -> Result<(usize, bool, bool)> {
-        let (self_scopes, sender_scopes) = self.load_peer_sync_scopes(peer_id, expected_mgen).await?;
+        let (self_scopes, sender_scopes) =
+            self.load_peer_sync_scopes(peer_id, expected_mgen).await?;
         if !self_scopes.any_read()
             || (!sender_scopes.catalog_write
                 && !sender_scopes.secrets_write
@@ -1663,7 +1732,13 @@ impl SyncEngine {
             cursor = next_cursor;
             if outcome.resync_graph || !outcome.changed_branches.is_empty() {
                 if queue_graph {
-                    self.enqueue_inbound_dirty(expected_mgen, peer_id.to_owned(), false, false, true);
+                    self.enqueue_inbound_dirty(
+                        expected_mgen,
+                        peer_id.to_owned(),
+                        false,
+                        false,
+                        true,
+                    );
                 } else {
                     need_graph = true;
                 }
@@ -1693,7 +1768,8 @@ impl SyncEngine {
         peer_id: &str,
         expected_mgen: i64,
     ) -> Result<(bool, bool)> {
-        let (self_scopes, sender_scopes) = self.load_peer_sync_scopes(peer_id, expected_mgen).await?;
+        let (self_scopes, sender_scopes) =
+            self.load_peer_sync_scopes(peer_id, expected_mgen).await?;
         if !self_scopes.sessions_read || !sender_scopes.sessions_write {
             return Ok((false, true));
         }
@@ -1739,7 +1815,10 @@ impl SyncEngine {
             let total_oversized_units = Self::unpack_graph_delta(&mut delta, &body)?;
             drop(body);
             let page_budget = if total_oversized_units > 0 {
-                Some(self.acquire_staging_budget(total_oversized_units, "item payload").await?)
+                Some(
+                    self.acquire_staging_budget(total_oversized_units, "item payload")
+                        .await?,
+                )
             } else {
                 None
             };
@@ -1839,11 +1918,7 @@ impl SyncEngine {
         (ok_count, rows_updated, first_err, need_graph)
     }
 
-    async fn pull_graph_peers(
-        &self,
-        peers: &[String],
-        mgen: i64,
-    ) -> (usize, bool, Option<Error>) {
+    async fn pull_graph_peers(&self, peers: &[String], mgen: i64) -> (usize, bool, Option<Error>) {
         let mut ok_count = 0usize;
         let mut any_changed = false;
         let proof = match self
@@ -2193,7 +2268,9 @@ impl SyncEngine {
         let total_len = att.len as usize;
         let buffered = total_len.min(RPC_BODY_MAX * MAX_CHUNK_CONCURRENCY);
         let units = (total_len + buffered).div_ceil(RPC_BYTE_UNIT);
-        let budget = self.acquire_staging_budget(units as u32, "attachment").await?;
+        let budget = self
+            .acquire_staging_budget(units as u32, "attachment")
+            .await?;
         let chunks = ordered_chunks(total_len, |offset, len| {
             let mut sources = holders.clone();
             async move {
@@ -2537,7 +2614,8 @@ fn cleanup_deleted_branch(s: &mut Store, bid: BranchId) {
 fn publish_branch_updated(s: &mut Store, bid: BranchId, also_created: bool) {
     if let Ok(info) = branch(&s.conn, bid) {
         let data = json!(s.branch_view(info));
-        s.streams.publish_branch(bid, "branch.updated", data.clone());
+        s.streams
+            .publish_branch(bid, "branch.updated", data.clone());
         if also_created {
             s.publish_global("branch.created", data.clone());
         }
@@ -2564,7 +2642,8 @@ fn publish_catalog_merge(s: &mut Store, outcome: &ledger::CatalogMergeOutcome) -
     if outcome.catalog_changed {
         s.publish_global("catalog.updated", json!({}));
     }
-    let graph_touched = !outcome.deleted_branches.is_empty() || !outcome.changed_branches.is_empty();
+    let graph_touched =
+        !outcome.deleted_branches.is_empty() || !outcome.changed_branches.is_empty();
     for &bid in &outcome.deleted_branches {
         s.pending_stream_sync.remove(&bid);
         cleanup_deleted_branch(s, bid);
@@ -2574,7 +2653,8 @@ fn publish_catalog_merge(s: &mut Store, outcome: &ledger::CatalogMergeOutcome) -
         if outcome.switched_branches.contains(&bid) {
             abort_active_branch_worker(s, bid);
             let view = s.bump_view_rev(bid);
-            s.streams.publish_branch(bid, "branch.reset", json!({ "view": view }));
+            s.streams
+                .publish_branch(bid, "branch.reset", json!({ "view": view }));
         }
         publish_branch_updated(s, bid, true);
     }
@@ -2591,7 +2671,8 @@ fn publish_graph_merge(s: &mut Store, outcome: &ledger::GraphMergeOutcome) -> Re
     for &bid in &outcome.reset_branches {
         s.wake_waiters(bid);
         let view = s.bump_view_rev(bid);
-        s.streams.publish_branch(bid, "branch.reset", json!({ "view": view }));
+        s.streams
+            .publish_branch(bid, "branch.reset", json!({ "view": view }));
         publish_branch_updated(s, bid, false);
     }
     for (&bid, items) in &outcome.new_items_by_branch {

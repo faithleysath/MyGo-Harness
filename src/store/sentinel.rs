@@ -307,7 +307,10 @@ pub(super) fn advance_mark_in_tx(conn: &Connection, floor: i64) -> Result<(Strin
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let next = current.max(floor).saturating_add(1);
-    conn.execute("UPDATE local_node SET wal_mark=?1 WHERE id=1", params![next])?;
+    conn.execute(
+        "UPDATE local_node SET wal_mark=?1 WHERE id=1",
+        params![next],
+    )?;
     Ok((db_epoch, next))
 }
 

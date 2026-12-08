@@ -151,20 +151,18 @@ pub fn inspect_signing(path: &Path) -> SigningInfo {
         }
     }
 
-    let designated_requirement = dr_out
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            let combined = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr)
-            );
-            combined.lines().find_map(|line| {
-                line.trim()
-                    .strip_prefix("designated => ")
-                    .map(str::to_owned)
-            })
-        });
+    let designated_requirement = dr_out.filter(|o| o.status.success()).and_then(|o| {
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        combined.lines().find_map(|line| {
+            line.trim()
+                .strip_prefix("designated => ")
+                .map(str::to_owned)
+        })
+    });
 
     let mode = if !has_signature {
         "unsigned"
@@ -185,9 +183,7 @@ pub fn inspect_signing(path: &Path) -> SigningInfo {
             .as_deref()
             .is_some_and(|req| !req.contains("cdhash"));
 
-    let check_name = authority
-        .as_deref()
-        .unwrap_or(DEFAULT_SIGNING_IDENTITY);
+    let check_name = authority.as_deref().unwrap_or(DEFAULT_SIGNING_IDENTITY);
     let lookup = find_identity(check_name);
 
     SigningInfo {
@@ -202,14 +198,24 @@ pub fn inspect_signing(path: &Path) -> SigningInfo {
 
 fn trust_certificate(cert_pem: &Path, keychain: &Path) -> io::Result<()> {
     let mut cmd = Command::new("/usr/bin/security");
-    cmd.args(["add-trusted-cert", "-r", "trustRoot", "-p", "codeSign", "-k"])
-        .arg(keychain)
-        .arg(cert_pem);
+    cmd.args([
+        "add-trusted-cert",
+        "-r",
+        "trustRoot",
+        "-p",
+        "codeSign",
+        "-k",
+    ])
+    .arg(keychain)
+    .arg(cert_pem);
     let output = run_with_timeout(cmd, INTERACTIVE_TIMEOUT)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(io::Error::other(if stderr.is_empty() {
-            format!("trust local code-signing certificate failed ({})", output.status)
+            format!(
+                "trust local code-signing certificate failed ({})",
+                output.status
+            )
         } else {
             format!("trust local code-signing certificate failed: {stderr}")
         }));
@@ -219,7 +225,8 @@ fn trust_certificate(cert_pem: &Path, keychain: &Path) -> io::Result<()> {
 
 fn export_existing_certificate(name: &str, keychain: &Path, dest: &Path) -> io::Result<()> {
     let mut cmd = Command::new("/usr/bin/security");
-    cmd.args(["find-certificate", "-c", name, "-p"]).arg(keychain);
+    cmd.args(["find-certificate", "-c", name, "-p"])
+        .arg(keychain);
     let output = run_with_timeout(cmd, QUERY_TIMEOUT)?;
     if !output.status.success() || output.stdout.is_empty() {
         return Err(io::Error::other(format!(
@@ -246,7 +253,11 @@ fn random_hex_passphrase() -> io::Result<String> {
 /// Ensure a local self-signed Code Signing certificate exists and is trusted in `login.keychain-db`.
 /// Idempotent: reuses any existing valid identity so TCC grants are never rotated unnecessarily.
 pub fn ensure_local_signing_identity(name: &str) -> io::Result<String> {
-    if name.is_empty() || name.chars().any(|c| c.is_control() || matches!(c, '\n' | '\r' | '=' | '"')) {
+    if name.is_empty()
+        || name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\n' | '\r' | '=' | '"'))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid signing identity name",
@@ -328,14 +339,7 @@ extendedKeyUsage = codeSigning\n"
 
     let mut req = Command::new("/usr/bin/openssl");
     req.args([
-        "req",
-        "-x509",
-        "-newkey",
-        "rsa:2048",
-        "-nodes",
-        "-days",
-        "3650",
-        "-config",
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650", "-config",
     ])
     .arg(&cnf_path)
     .arg("-keyout")
@@ -443,14 +447,11 @@ pub fn resolve_update_identity(existing_bundle: &Path) -> io::Result<Option<Stri
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
             let lookup = find_identity(trimmed);
-            return lookup
-                .valid_sha1
-                .map(Some)
-                .ok_or_else(|| {
-                    io::Error::other(format!(
-                        "MYGO_CODESIGN_IDENTITY={trimmed:?} was not found or is not trusted in keychain"
-                    ))
-                });
+            return lookup.valid_sha1.map(Some).ok_or_else(|| {
+                io::Error::other(format!(
+                    "MYGO_CODESIGN_IDENTITY={trimmed:?} was not found or is not trusted in keychain"
+                ))
+            });
         }
     }
     if existing_bundle.try_exists().unwrap_or(false) {

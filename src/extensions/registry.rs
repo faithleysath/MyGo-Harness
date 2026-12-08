@@ -7,10 +7,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Error, Result,
-    cluster::{
-        gov::LocalCapCeiling,
-        ledger::next_catalog_rev,
-    },
+    cluster::{gov::LocalCapCeiling, ledger::next_catalog_rev},
     id::BranchId,
     store::DbTx,
 };
@@ -127,7 +124,9 @@ pub fn validate_file_path(path: &str) -> Result<()> {
         || path.starts_with('/')
         || path.contains('\\')
         || path.contains('\0')
-        || path.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        || path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
     {
         return Err(Error::bad(format!("invalid extension file path: {path}")));
     }
@@ -320,7 +319,9 @@ pub(super) fn encode_file_value(bytes: &[u8]) -> Value {
     }
 }
 
-pub(super) fn decode_file_map(files: &BTreeMap<String, Value>) -> Result<BTreeMap<String, Vec<u8>>> {
+pub(super) fn decode_file_map(
+    files: &BTreeMap<String, Value>,
+) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut out = BTreeMap::new();
     for (path, v) in files {
         validate_file_path(path)?;
@@ -593,7 +594,8 @@ pub fn load_extension(
         &manifest,
         ceiling,
     )?;
-    let config: Value = serde_json::from_str(&config_json).unwrap_or_else(|_| serde_json::json!({}));
+    let config: Value =
+        serde_json::from_str(&config_json).unwrap_or_else(|_| serde_json::json!({}));
 
     Ok(Some(LoadedExtension {
         id: ext_id.to_owned(),
@@ -659,7 +661,8 @@ pub fn resolve_optional_branch_extensions(
             .unwrap_or_else(|| "[]".into()),
         None => "[]".into(),
     };
-    let overrides_val: Value = serde_json::from_str(&raw_overrides).unwrap_or_else(|_| Value::Array(vec![]));
+    let overrides_val: Value =
+        serde_json::from_str(&raw_overrides).unwrap_or_else(|_| Value::Array(vec![]));
 
     let mut force_enabled: HashSet<String> = HashSet::new();
     let mut force_disabled: HashSet<String> = HashSet::new();
@@ -738,7 +741,9 @@ pub fn upsert_extension(
     for (p, bytes) in files {
         validate_file_path(p)?;
         if bytes.len() > 2 * 1024 * 1024 {
-            return Err(Error::bad(format!("extension file {p} exceeds 2 MiB limit")));
+            return Err(Error::bad(format!(
+                "extension file {p} exceeds 2 MiB limit"
+            )));
         }
     }
     let content_hash = compute_content_hash(manifest_json, files);
@@ -780,9 +785,8 @@ pub fn upsert_extension(
     // Mark removed files deleted (preserving tombstone sync for cluster scope) and upsert current files.
     let mut existing_paths = Vec::new();
     {
-        let mut stmt = tx.prepare_cached(
-            "SELECT path FROM extension_files WHERE ext_id=?1 AND deleted=0",
-        )?;
+        let mut stmt =
+            tx.prepare_cached("SELECT path FROM extension_files WHERE ext_id=?1 AND deleted=0")?;
         let mut rows = stmt.query([&manifest.id])?;
         while let Some(r) = rows.next()? {
             existing_paths.push(r.get::<_, String>(0)?);

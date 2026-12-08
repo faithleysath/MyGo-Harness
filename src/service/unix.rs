@@ -33,8 +33,7 @@ pub(crate) fn detect_running_scope() -> Option<Scope> {
         let Ok(svc) = Service::new(scope) else {
             continue;
         };
-        if svc.config.try_exists().unwrap_or(false)
-            && svc.running_pid().ok().flatten() == Some(pid)
+        if svc.config.try_exists().unwrap_or(false) && svc.running_pid().ok().flatten() == Some(pid)
         {
             return Some(scope);
         }
@@ -338,7 +337,9 @@ pub fn run(scope: Scope, action: Action) -> io::Result<ExitCode> {
                         println!("Listen: http://{}\nToken: {token}", info.listen);
                         match info.p2p_port {
                             Some(port) => println!("P2P: udp :{port}"),
-                            None => println!("P2P: standby (default udp :{})", info.p2p_default_port),
+                            None => {
+                                println!("P2P: standby (default udp :{})", info.p2p_default_port)
+                            }
                         }
                     }
                     Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {

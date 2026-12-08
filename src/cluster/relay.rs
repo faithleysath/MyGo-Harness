@@ -159,8 +159,7 @@ impl PeerRelayHub {
                     hdr[0] = env.op;
                     hdr[1..3].copy_from_slice(&len.to_be_bytes());
                     hdr[3..35].copy_from_slice(&env.peer_bytes);
-                    if s.write_all(&hdr).await.is_err()
-                        || s.write_all(&env.payload).await.is_err()
+                    if s.write_all(&hdr).await.is_err() || s.write_all(&env.payload).await.is_err()
                     {
                         break;
                     }
@@ -529,16 +528,18 @@ enum PathTier {
 impl ClusterPathSelector {
     fn sort_key(addr: &FourTuple, rtt: Duration) -> (PathTier, i128) {
         let (tier, bias) = match addr.addr_kind() {
-            AddrKind::IpV6 => (PathTier::PrimaryIp, -(IPV6_RTT_ADVANTAGE.as_nanos() as i128)),
+            AddrKind::IpV6 => (
+                PathTier::PrimaryIp,
+                -(IPV6_RTT_ADVANTAGE.as_nanos() as i128),
+            ),
             AddrKind::IpV4 => (PathTier::PrimaryIp, 0),
             AddrKind::Relay => (PathTier::BackupOfficialRelay, 0),
             AddrKind::Custom(id) if id == MYGO_PEER_RELAY_TRANSPORT_ID => {
                 (PathTier::BackupPeerRelay, 0)
             }
-            AddrKind::Custom(id) if id == MYGO_NAT4_DIRECT_TRANSPORT_ID => (
-                PathTier::PrimaryIp,
-                NAT4_CUSTOM_TIEBREAK.as_nanos() as i128,
-            ),
+            AddrKind::Custom(id) if id == MYGO_NAT4_DIRECT_TRANSPORT_ID => {
+                (PathTier::PrimaryIp, NAT4_CUSTOM_TIEBREAK.as_nanos() as i128)
+            }
             AddrKind::Custom(_) => (PathTier::PrimaryIp, 0),
         };
         (tier, (rtt.as_nanos() as i128).saturating_add(bias))

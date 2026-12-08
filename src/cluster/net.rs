@@ -34,9 +34,9 @@ use crate::{
         dns::DomainResolver,
         exec::{ExecPlane, ExecServer, PeerNetSummary, PresenceState},
         gov::{
-            self, AclPreset, BootstrapPeer, GovAction, LocalCapCeiling,
-            MAX_GRANT_BOOTSTRAP_PEERS, MAX_TICKET_ADDRS_PER_PEER, MAX_TICKET_BOOTSTRAP_PEERS,
-            NodeAcl, SignedGovEvent, TicketWire, sign_gov_event_ticket,
+            self, AclPreset, BootstrapPeer, GovAction, LocalCapCeiling, MAX_GRANT_BOOTSTRAP_PEERS,
+            MAX_TICKET_ADDRS_PER_PEER, MAX_TICKET_BOOTSTRAP_PEERS, NodeAcl, SignedGovEvent,
+            TicketWire, sign_gov_event_ticket,
         },
         identity::{
             LocalNode, OccupiedNames, PeerInfo, collect_occupied_names, decode_endpoint_addr,
@@ -262,7 +262,10 @@ fn path_is_nat4(addr: &TransportAddr) -> bool {
     matches!(addr, TransportAddr::Custom(c) if is_nat4_addr(c))
 }
 
-fn format_transport_addr(addr: &TransportAddr, punch_hub: &Nat4DirectHub) -> (&'static str, String) {
+fn format_transport_addr(
+    addr: &TransportAddr,
+    punch_hub: &Nat4DirectHub,
+) -> (&'static str, String) {
     match addr {
         TransportAddr::Ip(sa) => ("direct", sa.to_string()),
         TransportAddr::Relay(url) => ("relay", url.to_string()),
@@ -681,7 +684,13 @@ pub async fn read_json_frame<T: serde::de::DeserializeOwned>(
     label: &str,
 ) -> std::result::Result<(T, PermittedBytes), FrameReadErr> {
     let (header, hdr_permit) = read_frame_section(
-        recv, max_header, byte_budget, byte_unit, true, label, "header",
+        recv,
+        max_header,
+        byte_budget,
+        byte_unit,
+        true,
+        label,
+        "header",
     )
     .await?;
     let parsed: T = serde_json::from_slice(&header)
@@ -689,10 +698,8 @@ pub async fn read_json_frame<T: serde::de::DeserializeOwned>(
     drop(header);
     drop(hdr_permit);
 
-    let (body, body_permit) = read_frame_section(
-        recv, max_body, byte_budget, byte_unit, false, label, "body",
-    )
-    .await?;
+    let (body, body_permit) =
+        read_frame_section(recv, max_body, byte_budget, byte_unit, false, label, "body").await?;
     Ok((
         parsed,
         PermittedBytes {
@@ -711,7 +718,13 @@ pub async fn read_frame_bounded(
 ) -> Result<(Vec<u8>, Vec<u8>, FramePermits)> {
     tokio::time::timeout(deadline, async {
         let (header, hdr_permit) = read_frame_section(
-            recv, max_header, byte_budget, RPC_BYTE_UNIT, true, "cluster", "header",
+            recv,
+            max_header,
+            byte_budget,
+            RPC_BYTE_UNIT,
+            true,
+            "cluster",
+            "header",
         )
         .await
         .map_err(|e| match e {
@@ -719,7 +732,13 @@ pub async fn read_frame_bounded(
             FrameReadErr::Transport(m) => Error::internal(m),
         })?;
         let (body, body_permit) = read_frame_section(
-            recv, max_body, byte_budget, RPC_BYTE_UNIT, false, "cluster", "body",
+            recv,
+            max_body,
+            byte_budget,
+            RPC_BYTE_UNIT,
+            false,
+            "cluster",
+            "body",
         )
         .await
         .map_err(|e| match e {
@@ -940,7 +959,9 @@ impl ClusterNet {
             let matching: Vec<SocketAddr> = saved_public
                 .iter()
                 .copied()
-                .filter(|sa| addr.port() != 0 && sa.port() == addr.port() && sa.is_ipv4() == addr.is_ipv4())
+                .filter(|sa| {
+                    addr.port() != 0 && sa.port() == addr.port() && sa.is_ipv4() == addr.is_ipv4()
+                })
                 .collect();
             let ep = self
                 .make_endpoint_builder(transport, &matching)
@@ -1120,8 +1141,16 @@ impl ClusterNet {
         let is_v4 = sa.is_ipv4();
         let prev = {
             let mut st = self.external_addrs.lock().unwrap();
-            let has_peer = if is_v4 { st.peer_v4.is_some() } else { st.peer_v6.is_some() };
-            let stun_slot = if is_v4 { &mut st.stun_v4 } else { &mut st.stun_v6 };
+            let has_peer = if is_v4 {
+                st.peer_v4.is_some()
+            } else {
+                st.peer_v6.is_some()
+            };
+            let stun_slot = if is_v4 {
+                &mut st.stun_v4
+            } else {
+                &mut st.stun_v6
+            };
             if has_peer || *stun_slot == Some(sa) {
                 None
             } else {
@@ -1515,8 +1544,10 @@ impl ClusterNet {
     }
 
     pub fn endpoint_addr(&self) -> EndpointAddr {
-        self.endpoint()
-            .map_or_else(|| EndpointAddr::new(self.secret_key.public()), Endpoint::addr)
+        self.endpoint().map_or_else(
+            || EndpointAddr::new(self.secret_key.public()),
+            Endpoint::addr,
+        )
     }
 
     pub fn bound_p2p_port(&self) -> Option<u16> {
@@ -1537,7 +1568,11 @@ impl ClusterNet {
         let Some(ep) = self.endpoint() else {
             return Vec::new();
         };
-        let mut out: Vec<String> = ep.bound_sockets().into_iter().map(|s| s.to_string()).collect();
+        let mut out: Vec<String> = ep
+            .bound_sockets()
+            .into_iter()
+            .map(|s| s.to_string())
+            .collect();
         out.sort();
         out
     }
@@ -1606,7 +1641,8 @@ impl ClusterNet {
     }
 
     pub fn peer_direct_rtt(&self, node_id: &str) -> Option<f64> {
-        self.with_active_peer(node_id, |e| conn_direct_rtt_ms(&e.conn)).flatten()
+        self.with_active_peer(node_id, |e| conn_direct_rtt_ms(&e.conn))
+            .flatten()
     }
 
     fn peer_direct_rtt_by_iroh(&self, iroh_id: &str) -> Option<f64> {
@@ -1625,14 +1661,20 @@ impl ClusterNet {
     }
 
     pub fn peer_direct_remote_addr(&self, node_id: &str) -> Option<SocketAddr> {
-        self.with_active_peer(node_id, |e| conn_direct_remote_addr(&e.conn)).flatten()
+        self.with_active_peer(node_id, |e| conn_direct_remote_addr(&e.conn))
+            .flatten()
     }
 
     pub fn peer_global_remote_addr(&self, node_id: &str) -> Option<SocketAddr> {
-        self.with_active_peer(node_id, |e| conn_global_remote_addr(&e.conn)).flatten()
+        self.with_active_peer(node_id, |e| conn_global_remote_addr(&e.conn))
+            .flatten()
     }
 
-    pub fn update_peer_helpers(&self, helper_node_id: &str, direct_iroh_peers: Vec<String>) -> bool {
+    pub fn update_peer_helpers(
+        &self,
+        helper_node_id: &str,
+        direct_iroh_peers: Vec<String>,
+    ) -> bool {
         let Some(helper_iroh_id) = self.peer_iroh_id(helper_node_id) else {
             return false;
         };
@@ -1779,7 +1821,12 @@ impl ClusterNet {
             .remove(node_id);
         self.connected_peers.lock().unwrap().peers.remove(node_id);
         self.peer_rpc_sems.remove(node_id);
-        let plane = self.exec_plane.lock().unwrap().as_ref().and_then(Weak::upgrade);
+        let plane = self
+            .exec_plane
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade);
         if let Some(plane) = plane {
             plane.on_peer_offline(node_id);
         }
@@ -1820,7 +1867,12 @@ impl ClusterNet {
         self.dialing.lock().unwrap().clear();
         self.peer_rpc_sems.clear();
         self.connected_peers.lock().unwrap().peers.clear();
-        let plane = self.exec_plane.lock().unwrap().as_ref().and_then(Weak::upgrade);
+        let plane = self
+            .exec_plane
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade);
         if let Some(plane) = plane {
             plane.on_membership_switched();
         }
@@ -2103,11 +2155,8 @@ impl ClusterNet {
             return Vec::new();
         }
         let current_gen = self.membership_gen();
-        let known_witnesses: HashSet<String> = self
-            .known_public_witness_peers
-            .lock()
-            .unwrap()
-            .clone();
+        let known_witnesses: HashSet<String> =
+            self.known_public_witness_peers.lock().unwrap().clone();
         let online_snapshot: HashMap<String, (Option<SocketAddr>, Option<SocketAddr>, f64)> = {
             let peers = self.peers.lock().unwrap();
             peers
@@ -2139,7 +2188,9 @@ impl ClusterNet {
                 let peers = list_peers(&s.conn)?;
                 let mut out = Vec::new();
                 for p in peers {
-                    if let Some(&(live_global, live_direct, rtt_ms)) = online_snapshot.get(&p.node_id) {
+                    if let Some(&(live_global, live_direct, rtt_ms)) =
+                        online_snapshot.get(&p.node_id)
+                    {
                         let allow_relay = gov::load_gov_node(&s.conn, &p.node_id)?
                             .is_some_and(|g| g.is_active() && g.acl.allow_relay);
                         out.push((p, allow_relay, live_global, live_direct, rtt_ms));
@@ -2154,11 +2205,7 @@ impl ClusterNet {
 
         let mut ranked: Vec<(u8, f64, PeerInfo)> = Vec::new();
         for (mut p, allow_relay, live_global, live_direct, rtt_ms) in rows {
-            let live_addr = if local_only {
-                live_direct
-            } else {
-                live_global
-            };
+            let live_addr = if local_only { live_direct } else { live_global };
             let compact = Self::compact_addrs_for_ticket(&p.addrs, live_addr, false, local_only);
             let has_direct_reach = !p.domain.is_empty() || !compact.is_empty();
             if !has_direct_reach {
@@ -2435,37 +2482,48 @@ impl ClusterNet {
 
         let challenge = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_auth(recv))
             .await
-            .map_err(|_| Error(axum::http::StatusCode::SERVICE_UNAVAILABLE, "join handshake timed out".into()))??;
-        let (server_node_id, server_pq_pk, server_nonce, server_sig, mut issuer_peer, observed_self) =
-            match challenge {
-                AuthMsg::JoinChallenge {
-                    server_node_id,
-                    server_node_pq_pubkey,
-                    nonce,
-                    server_sig,
-                    peer,
-                    observed_addr,
-                } => (
-                    server_node_id,
-                    server_node_pq_pubkey,
-                    nonce,
-                    server_sig,
-                    peer,
-                    observed_addr,
-                ),
-                AuthMsg::JoinAdmission { reason, .. } => {
-                    conn.close(1u32.into(), b"join rejected");
-                    let msg = reason.unwrap_or_else(|| "ticket rejected by issuer".into());
-                    if msg.starts_with("proxy:") {
-                        return Err(Error(axum::http::StatusCode::SERVICE_UNAVAILABLE, msg));
-                    }
-                    return Err(Error::conflict(msg));
+            .map_err(|_| {
+                Error(
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "join handshake timed out".into(),
+                )
+            })??;
+        let (
+            server_node_id,
+            server_pq_pk,
+            server_nonce,
+            server_sig,
+            mut issuer_peer,
+            observed_self,
+        ) = match challenge {
+            AuthMsg::JoinChallenge {
+                server_node_id,
+                server_node_pq_pubkey,
+                nonce,
+                server_sig,
+                peer,
+                observed_addr,
+            } => (
+                server_node_id,
+                server_node_pq_pubkey,
+                nonce,
+                server_sig,
+                peer,
+                observed_addr,
+            ),
+            AuthMsg::JoinAdmission { reason, .. } => {
+                conn.close(1u32.into(), b"join rejected");
+                let msg = reason.unwrap_or_else(|| "ticket rejected by issuer".into());
+                if msg.starts_with("proxy:") {
+                    return Err(Error(axum::http::StatusCode::SERVICE_UNAVAILABLE, msg));
                 }
-                _ => {
-                    conn.close(1u32.into(), b"unexpected join challenge");
-                    return Err(Error::bad("unexpected join challenge"));
-                }
-            };
+                return Err(Error::conflict(msg));
+            }
+            _ => {
+                conn.close(1u32.into(), b"unexpected join challenge");
+                return Err(Error::bad("unexpected join challenge"));
+            }
+        };
         server_pq_pk.validate_ml_dsa()?;
         if derive_node_id(&server_pq_pk)? != server_node_id
             || server_node_id != ticket.issuer_node_id
@@ -2476,20 +2534,42 @@ impl ClusterNet {
         }
         issuer_peer.iroh_endpoint_id = issuer_ep_str.to_owned();
         let srv_transcript = auth_transcript(
-            b"mygo-join-srv", CLUSTER_WIRE_VERSION, JOIN_ALPN, cluster_id,
-            &server_node_id, issuer_ep_str, &local.node_id, &local.iroh_endpoint_id,
-            &client_nonce, &server_nonce,
+            b"mygo-join-srv",
+            CLUSTER_WIRE_VERSION,
+            JOIN_ALPN,
+            cluster_id,
+            &server_node_id,
+            issuer_ep_str,
+            &local.node_id,
+            &local.iroh_endpoint_id,
+            &client_nonce,
+            &server_nonce,
         );
-        verify_tagged(&server_pq_pk, b"mygo-join-srv", &srv_transcript, &server_sig)?;
+        verify_tagged(
+            &server_pq_pk,
+            b"mygo-join-srv",
+            &srv_transcript,
+            &server_sig,
+        )?;
         self.record_observed_addr(observed_self.as_deref()).await;
 
         let cli_transcript = auth_transcript(
-            b"mygo-join-cli", CLUSTER_WIRE_VERSION, JOIN_ALPN, cluster_id,
-            &local.node_id, &local.iroh_endpoint_id, &server_node_id, issuer_ep_str,
-            &server_nonce, &client_nonce,
+            b"mygo-join-cli",
+            CLUSTER_WIRE_VERSION,
+            JOIN_ALPN,
+            cluster_id,
+            &local.node_id,
+            &local.iroh_endpoint_id,
+            &server_node_id,
+            issuer_ep_str,
+            &server_nonce,
+            &client_nonce,
         );
         let client_sig = self.sign_node_transcript(b"mygo-join-cli", &cli_transcript)?;
-        let mac = ticket_mac(&ticket.ticket_secret, &ticket_mac_input(&ticket.ticket_id, &cli_transcript));
+        let mac = ticket_mac(
+            &ticket.ticket_secret,
+            &ticket_mac_input(&ticket.ticket_id, &cli_transcript),
+        );
         write_auth(
             send,
             &AuthMsg::JoinProve {
@@ -2523,9 +2603,11 @@ impl ClusterNet {
                 gov_events,
                 occupied.unwrap_or_default(),
             )),
-            Ok(Ok(AuthMsg::JoinAdmission { reason, .. })) => Err(Error::conflict(
-                reason.unwrap_or_else(|| "ticket issuer could not admit this peer".into()),
-            )),
+            Ok(Ok(AuthMsg::JoinAdmission { reason, .. })) => {
+                Err(Error::conflict(reason.unwrap_or_else(|| {
+                    "ticket issuer could not admit this peer".into()
+                })))
+            }
             Ok(Ok(_)) => Err(Error(
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 "unexpected admission response".into(),
@@ -2549,7 +2631,11 @@ impl ClusterNet {
             return;
         }
         let (srv_label, cli_label, aux) = if alpn == CLUSTER_ALPN {
-            (b"mygo-auth-srv".as_slice(), b"mygo-auth-cli".as_slice(), None)
+            (
+                b"mygo-auth-srv".as_slice(),
+                b"mygo-auth-cli".as_slice(),
+                None,
+            )
         } else if alpn == CAP_ALPN {
             let (s, c) = AuxKind::Cap.auth_labels();
             (s, c, Some(AuxKind::Cap))
@@ -2647,7 +2733,10 @@ impl ClusterNet {
         MlDsaKeyPair::from_seed(&self.node_pq_seed)?.sign(label, transcript)
     }
 
-    async fn load_local_with_proof(&self, require_active: bool) -> Result<(LocalNode, Vec<SignedGovEvent>)> {
+    async fn load_local_with_proof(
+        &self,
+        require_active: bool,
+    ) -> Result<(LocalNode, Vec<SignedGovEvent>)> {
         self.db
             .call(move |s| {
                 let local = load_local_node(&s.conn)?;
@@ -2658,7 +2747,8 @@ impl ClusterNet {
                 {
                     return Err(Error::forbidden("local node is not active in governance"));
                 }
-                let proof = gov::load_self_admission_proof(&s.conn, &local.cluster_id, &local.node_id)?;
+                let proof =
+                    gov::load_self_admission_proof(&s.conn, &local.cluster_id, &local.node_id)?;
                 Ok((local, proof))
             })
             .await
@@ -2724,16 +2814,35 @@ impl ClusterNet {
             .resolve_verified_peer_gov(cluster_id, root_pk, &server_node_id, &remote_ep, srv_proof)
             .await?;
         let srv_transcript = auth_transcript(
-            srv_label, CLUSTER_WIRE_VERSION, alpn, cluster_id,
-            &server_node_id, &remote_ep, &local.node_id, &local.iroh_endpoint_id,
-            &client_nonce, &server_nonce,
+            srv_label,
+            CLUSTER_WIRE_VERSION,
+            alpn,
+            cluster_id,
+            &server_node_id,
+            &remote_ep,
+            &local.node_id,
+            &local.iroh_endpoint_id,
+            &client_nonce,
+            &server_nonce,
         );
-        verify_tagged(&remote_gov.node_pq_pubkey, srv_label, &srv_transcript, &server_sig)?;
+        verify_tagged(
+            &remote_gov.node_pq_pubkey,
+            srv_label,
+            &srv_transcript,
+            &server_sig,
+        )?;
 
         let cli_transcript = auth_transcript(
-            cli_label, CLUSTER_WIRE_VERSION, alpn, cluster_id,
-            &local.node_id, &local.iroh_endpoint_id, &server_node_id, &remote_ep,
-            &server_nonce, &client_nonce,
+            cli_label,
+            CLUSTER_WIRE_VERSION,
+            alpn,
+            cluster_id,
+            &local.node_id,
+            &local.iroh_endpoint_id,
+            &server_node_id,
+            &remote_ep,
+            &server_nonce,
+            &client_nonce,
         );
         let client_sig = self.sign_node_transcript(cli_label, &cli_transcript)?;
         write_auth(&mut send, &AuthMsg::Finish { client_sig }).await?;
@@ -2784,9 +2893,16 @@ impl ClusterNet {
 
         let server_nonce = *generate_random_32()?;
         let srv_transcript = auth_transcript(
-            srv_label, CLUSTER_WIRE_VERSION, alpn, cluster_id,
-            &local.node_id, &local.iroh_endpoint_id, &client_node_id, &remote_ep,
-            &client_nonce, &server_nonce,
+            srv_label,
+            CLUSTER_WIRE_VERSION,
+            alpn,
+            cluster_id,
+            &local.node_id,
+            &local.iroh_endpoint_id,
+            &client_node_id,
+            &remote_ep,
+            &client_nonce,
+            &server_nonce,
         );
         let server_sig = self.sign_node_transcript(srv_label, &srv_transcript)?;
         let self_info = self_peer_info(&local, &self.endpoint_addr());
@@ -2808,11 +2924,23 @@ impl ClusterNet {
             return Err(Error::bad("expected auth finish"));
         };
         let cli_transcript = auth_transcript(
-            cli_label, CLUSTER_WIRE_VERSION, alpn, cluster_id,
-            &client_node_id, &remote_ep, &local.node_id, &local.iroh_endpoint_id,
-            &server_nonce, &client_nonce,
+            cli_label,
+            CLUSTER_WIRE_VERSION,
+            alpn,
+            cluster_id,
+            &client_node_id,
+            &remote_ep,
+            &local.node_id,
+            &local.iroh_endpoint_id,
+            &server_nonce,
+            &client_nonce,
         );
-        verify_tagged(&remote_gov.node_pq_pubkey, cli_label, &cli_transcript, &client_sig)?;
+        verify_tagged(
+            &remote_gov.node_pq_pubkey,
+            cli_label,
+            &cli_transcript,
+            &client_sig,
+        )?;
         write_auth(&mut send, &AuthMsg::Ok).await?;
         let _ = send.finish();
         Ok((remote_peer, observed_self))
@@ -3105,7 +3233,11 @@ impl ClusterNet {
             })
         };
         let Some(expected_ticket_secret) = ticket_preview else {
-            return reject(send, "enrollment ticket is invalid, expired, or already used").await;
+            return reject(
+                send,
+                "enrollment ticket is invalid, expired, or already used",
+            )
+            .await;
         };
 
         let local = match self.db.call(|s| load_local_node(&s.conn)).await {
@@ -3116,9 +3248,16 @@ impl ClusterNet {
             return reject(send, "entropy unavailable").await;
         };
         let srv_transcript = auth_transcript(
-            b"mygo-join-srv", CLUSTER_WIRE_VERSION, JOIN_ALPN, &cluster_id,
-            &local.node_id, &local.iroh_endpoint_id, &client_node_id, &remote_ep,
-            &client_nonce, &server_nonce,
+            b"mygo-join-srv",
+            CLUSTER_WIRE_VERSION,
+            JOIN_ALPN,
+            &cluster_id,
+            &local.node_id,
+            &local.iroh_endpoint_id,
+            &client_node_id,
+            &remote_ep,
+            &client_nonce,
+            &server_nonce,
         );
         let Ok(server_sig) = self.sign_node_transcript(b"mygo-join-srv", &srv_transcript) else {
             return reject(send, "signing failed").await;
@@ -3150,15 +3289,29 @@ impl ClusterNet {
                 _ => return reject(send, "missing join proof").await,
             };
         let cli_transcript = auth_transcript(
-            b"mygo-join-cli", CLUSTER_WIRE_VERSION, JOIN_ALPN, &cluster_id,
-            &client_node_id, &remote_ep, &local.node_id, &local.iroh_endpoint_id,
-            &server_nonce, &client_nonce,
+            b"mygo-join-cli",
+            CLUSTER_WIRE_VERSION,
+            JOIN_ALPN,
+            &cluster_id,
+            &client_node_id,
+            &remote_ep,
+            &local.node_id,
+            &local.iroh_endpoint_id,
+            &server_nonce,
+            &client_nonce,
         );
         let mac_input = ticket_mac_input(&ticket_id, &cli_transcript);
         if !verify_ticket_mac(&expected_ticket_secret, &mac_input, &supplied_mac) {
             return reject(send, "invalid enrollment ticket secret").await;
         }
-        if verify_tagged(&client_pq_pk, b"mygo-join-cli", &cli_transcript, &client_sig).is_err() {
+        if verify_tagged(
+            &client_pq_pk,
+            b"mygo-join-cli",
+            &cli_transcript,
+            &client_sig,
+        )
+        .is_err()
+        {
             return reject(send, "invalid joining peer PQ signature").await;
         }
 
@@ -3589,7 +3742,10 @@ impl ClusterNet {
                     if local.membership_gen != mgen {
                         return Err(Error::conflict("membership changed during register"));
                     }
-                    if !crate::cluster::identity::is_peer_active_in_gov(tx.conn, &remote_peer.node_id)? {
+                    if !crate::cluster::identity::is_peer_active_in_gov(
+                        tx.conn,
+                        &remote_peer.node_id,
+                    )? {
                         return Err(Error::bad("peer revoked"));
                     }
                     let now = crate::utc::now_ms();
@@ -3743,7 +3899,12 @@ impl ClusterNet {
             }
         });
 
-        let plane = self.exec_plane.lock().unwrap().as_ref().and_then(Weak::upgrade);
+        let plane = self
+            .exec_plane
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade);
         if let Some(plane) = plane {
             plane.on_peer_connected(remote_id).await;
         }
@@ -3807,7 +3968,13 @@ impl ClusterNet {
         current_rtt_ms: f64,
         round: u16,
     ) {
-        let Some(sync) = self.handler.lock().unwrap().as_ref().and_then(Weak::upgrade) else {
+        let Some(sync) = self
+            .handler
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade)
+        else {
             return;
         };
         let (_, _, _, gen_cancel) = self.auth_context();
@@ -3840,10 +4007,8 @@ impl ClusterNet {
         let half_rtt_ms = ((current_rtt_ms / 2.0).round() as u64).clamp(15, 350);
         let lead_ms = 60u64;
         let start_delay_ms = (half_rtt_ms + lead_ms) as u16;
-        own_profile.sample_age_ms = sampled_at
-            .elapsed()
-            .as_millis()
-            .min(u128::from(u16::MAX)) as u16;
+        own_profile.sample_age_ms =
+            sampled_at.elapsed().as_millis().min(u128::from(u16::MAX)) as u16;
         own_profile.cgnat_wan = self.local_cgnat_wan();
 
         let offer = PunchOffer {
@@ -4060,10 +4225,8 @@ impl ClusterNet {
         else {
             return reject("stun_unavailable");
         };
-        own_profile.sample_age_ms = sampled_at
-            .elapsed()
-            .as_millis()
-            .min(u128::from(u16::MAX)) as u16;
+        own_profile.sample_age_ms =
+            sampled_at.elapsed().as_millis().min(u128::from(u16::MAX)) as u16;
         own_profile.cgnat_wan = self.local_cgnat_wan();
         let reply_profile = own_profile.clone();
 
@@ -4369,8 +4532,17 @@ impl ClusterNet {
     /// Ask up to 1 known `PublicIp` cluster peer for a short-lived witness socket so a verified
     /// `Nat1FullCone` node can open its own Full Cone mappings even when all public STUN servers are down.
     /// Strictly 1-hop DAG (`Nat1FullCone -> PublicIp`), so recursion is impossible.
-    async fn gather_public_witness_helpers(&self, exclude_peer: Option<&str>) -> Vec<PrivateWitness> {
-        let Some(sync) = self.handler.lock().unwrap().as_ref().and_then(Weak::upgrade) else {
+    async fn gather_public_witness_helpers(
+        &self,
+        exclude_peer: Option<&str>,
+    ) -> Vec<PrivateWitness> {
+        let Some(sync) = self
+            .handler
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade)
+        else {
             return Vec::new();
         };
         let pub_peers: Vec<String> = {
@@ -4541,7 +4713,13 @@ impl ClusterNet {
         exclude_peer: Option<&str>,
         want_port_change_probe: bool,
     ) -> Vec<PrivateWitness> {
-        let Some(sync) = self.handler.lock().unwrap().as_ref().and_then(Weak::upgrade) else {
+        let Some(sync) = self
+            .handler
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade)
+        else {
             return Vec::new();
         };
         let current_gen = self.membership_gen();
@@ -4587,7 +4765,8 @@ impl ClusterNet {
                 .await
                 .ok()?
                 .ok()?;
-                if !resp.accepted || resp.port1 == 0 || resp.port2 == 0 || resp.port1 == resp.port2 {
+                if !resp.accepted || resp.port1 == 0 || resp.port2 == 0 || resp.port1 == resp.port2
+                {
                     return None;
                 }
                 let pub_ip = Ipv4Addr::from(resp.public_ip);
@@ -4705,7 +4884,12 @@ impl ClusterNet {
                 continue;
             };
 
-            let sync_opt = self.handler.lock().unwrap().as_ref().and_then(Weak::upgrade);
+            let sync_opt = self
+                .handler
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(Weak::upgrade);
             let level = if !saw_alt {
                 NatFilterLevel::PortRestricted
             } else if let Some(w2) = witnesses.iter().find(|w| w.public_ip != w1.public_ip)

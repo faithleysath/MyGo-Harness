@@ -131,7 +131,11 @@ impl Blocks {
     }
 
     pub fn with_preview_text(&self) -> Parts<'_> {
-        self.clip_text(PREVIEW_HEAD_BYTES, PREVIEW_TAIL_BYTES, "output preview only")
+        self.clip_text(
+            PREVIEW_HEAD_BYTES,
+            PREVIEW_TAIL_BYTES,
+            "output preview only",
+        )
     }
 
     fn clip_text(&self, head_bytes: usize, tail_bytes: usize, label: &str) -> Parts<'_> {
@@ -160,7 +164,11 @@ impl Blocks {
                     reached_tail = true;
                     let omitted = at + start - preview.len();
                     if omitted > 0 {
-                        write!(preview, "\n... [{label}: omitted {omitted} bytes of {total} total] ...\n").unwrap();
+                        write!(
+                            preview,
+                            "\n... [{label}: omitted {omitted} bytes of {total} total] ...\n"
+                        )
+                        .unwrap();
                     }
                 }
                 preview.push_str(&piece[start..]);

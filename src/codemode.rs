@@ -32,15 +32,15 @@ const DEFAULT_NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
     ("SSH_ASKPASS_REQUIRE", "never"),
 ];
 
+use crate::utc;
 use crate::{
     App, Error, Result,
     id::{BranchId, ItemId},
     store::{BranchStatus, Store, branch, pending_reason},
     tools::Script,
 };
-use crate::utc;
-use live::{LiveState, ProgressFingerprint};
 pub(crate) use live::{CommandGuard, CommandPreview, McpGuard, RemoteCommandProgress, Stream};
+use live::{LiveState, ProgressFingerprint};
 pub(crate) use output::{Blocks, TASK_BYTES};
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -404,7 +404,12 @@ pub struct Call {
     pub call: String,
 }
 impl Call {
-    fn save(&self, tx: &mut crate::store::DbTx<'_>, output: &Value, background: bool) -> Result<ItemId> {
+    fn save(
+        &self,
+        tx: &mut crate::store::DbTx<'_>,
+        output: &Value,
+        background: bool,
+    ) -> Result<ItemId> {
         ledger::tool(tx, self.bid, self.id, &self.call, output, background)
     }
     pub fn reply(&self, store: &mut Store, body: Value) -> Result<()> {
@@ -741,7 +746,9 @@ impl Wait {
                 let message = match reason {
                     "task_event" => "Queued task event(s) will be delivered in the next step.",
                     "user_message" => "Queued user message(s) will be delivered in the next step.",
-                    _ => "Queued user message(s) and task event(s) will be delivered in the next step.",
+                    _ => {
+                        "Queued user message(s) and task event(s) will be delivered in the next step."
+                    }
                 };
                 json!({
                     "status": "woke",
@@ -1021,10 +1028,7 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
             return Ok(());
         }
         if s.closing {
-            return call.reply(
-                s,
-                json!({"status":"error","error":"daemon closing"}),
-            );
+            return call.reply(s, json!({"status":"error","error":"daemon closing"}));
         }
         let deleted: bool = s
             .conn

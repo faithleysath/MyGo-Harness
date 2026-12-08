@@ -8,12 +8,7 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, params, types::Value as SqlValue};
 use serde_json::{Map, Value, json};
 
-use crate::{
-    Error, Result,
-    cluster::ledger::next_catalog_rev,
-    id::BranchId,
-    store::Db,
-};
+use crate::{Error, Result, cluster::ledger::next_catalog_rev, id::BranchId, store::Db};
 
 const MAX_SCRATCH_ENTRY_BYTES: usize = 64 * 1024;
 const MAX_SCRATCH_KEYS_PER_BUCKET: usize = 128;
@@ -148,7 +143,11 @@ pub async fn kv_delete(db: &Db, ext_id: String, key: String) -> Result<()> {
     .await
 }
 
-pub async fn kv_list(db: &Db, ext_id: String, prefix: Option<String>) -> Result<Vec<(String, Value)>> {
+pub async fn kv_list(
+    db: &Db,
+    ext_id: String,
+    prefix: Option<String>,
+) -> Result<Vec<(String, Value)>> {
     db.call(move |s| {
         let mut out = Vec::new();
         let mut stmt = s.conn.prepare_cached(

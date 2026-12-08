@@ -49,7 +49,11 @@ impl TaggedPubKey {
         let expected = match self.alg {
             ALG_SLH_DSA_SHA2_128S => SLH_DSA_SHA2_128S_PK_LEN,
             ALG_ML_DSA_65 => ML_DSA_65_PK_LEN,
-            other => return Err(Error::bad(format!("unsupported public key algorithm {other}"))),
+            other => {
+                return Err(Error::bad(format!(
+                    "unsupported public key algorithm {other}"
+                )));
+            }
         };
         if self.bytes.len() != expected {
             return Err(Error::bad(format!(
@@ -93,7 +97,11 @@ impl TaggedSig {
         let expected = match self.alg {
             ALG_SLH_DSA_SHA2_128S => SLH_DSA_SHA2_128S_SIG_LEN,
             ALG_ML_DSA_65 => ML_DSA_65_SIG_LEN,
-            other => return Err(Error::bad(format!("unsupported signature algorithm {other}"))),
+            other => {
+                return Err(Error::bad(format!(
+                    "unsupported signature algorithm {other}"
+                )));
+            }
         };
         if self.bytes.len() != expected {
             return Err(Error::bad(format!(
@@ -230,7 +238,10 @@ fn wordlist() -> &'static [String] {
             .filter(|w| !w.is_empty())
             .map(str::to_owned)
             .collect();
-        assert!(words.len() == 2048, "BIP-39 wordlist must contain 2048 words");
+        assert!(
+            words.len() == 2048,
+            "BIP-39 wordlist must contain 2048 words"
+        );
         words
     })
 }
@@ -270,7 +281,9 @@ pub fn mnemonic_to_entropy(phrase: &str) -> Result<Zeroizing<[u8; 32]>> {
         .map(|w| w.to_ascii_lowercase())
         .collect();
     if tokens.len() != 24 {
-        return Err(Error::bad("root recovery mnemonic must be exactly 24 words"));
+        return Err(Error::bad(
+            "root recovery mnemonic must be exactly 24 words",
+        ));
     }
     let mut bits = Zeroizing::new([0u8; 33]);
     let mut bit_pos = 0usize;
@@ -385,12 +398,7 @@ impl MlDsaKeyPair {
     }
 }
 
-pub fn verify_tagged(
-    pk: &TaggedPubKey,
-    domain: &[u8],
-    msg: &[u8],
-    sig: &TaggedSig,
-) -> Result<()> {
+pub fn verify_tagged(pk: &TaggedPubKey, domain: &[u8], msg: &[u8], sig: &TaggedSig) -> Result<()> {
     pk.validate()?;
     sig.validate()?;
     if pk.alg != sig.alg {
@@ -420,7 +428,9 @@ pub fn verify_tagged(
         ALG_ML_DSA_65 => UnparsedPublicKey::new(&ML_DSA_65, &pk.bytes)
             .verify(&payload, &sig.bytes)
             .map_err(|_| Error::bad("ML-DSA-65 signature verification failed")),
-        other => Err(Error::bad(format!("unsupported signature algorithm {other}"))),
+        other => Err(Error::bad(format!(
+            "unsupported signature algorithm {other}"
+        ))),
     }
 }
 

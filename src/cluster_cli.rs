@@ -41,10 +41,7 @@ fn selector_for_primitives(p: &CapPrimitives) -> NodeSelector {
 
 impl AclOverrides {
     fn has_non_tool_overrides(&self) -> bool {
-        self.data.is_some()
-            || self.exec.is_some()
-            || self.invoke.is_some()
-            || self.relay.is_some()
+        self.data.is_some() || self.exec.is_some() || self.invoke.is_some() || self.relay.is_some()
     }
 
     fn build(&self, base_preset: AclPreset, base_acl: Option<NodeAcl>) -> (AclPreset, NodeAcl) {
@@ -166,27 +163,72 @@ fn help() {
     s.usage("mygo cluster <COMMAND> [OPTIONS]");
     println!("Manage the local node's post-quantum cluster membership, roles, and governance.");
     s.section("Commands:");
-    s.row("status", "Show cluster mode, node info, devices, and admins");
-    s.row("self", "Update this node's name, description, or DDNS domain");
-    s.row("identity", "Print this node's public identity code (mygo-identity-v1:...)");
-    s.row("init", "Create a new private cluster and display the 24-word recovery phrase");
-    s.row("join [TOKEN|-]", "Join a cluster using an invite ticket or offline grant");
-    s.row("leave", "Leave the current cluster and return to standalone mode");
+    s.row(
+        "status",
+        "Show cluster mode, node info, devices, and admins",
+    );
+    s.row(
+        "self",
+        "Update this node's name, description, or DDNS domain",
+    );
+    s.row(
+        "identity",
+        "Print this node's public identity code (mygo-identity-v1:...)",
+    );
+    s.row(
+        "init",
+        "Create a new private cluster and display the 24-word recovery phrase",
+    );
+    s.row(
+        "join [TOKEN|-]",
+        "Join a cluster using an invite ticket or offline grant",
+    );
+    s.row(
+        "leave",
+        "Leave the current cluster and return to standalone mode",
+    );
     s.row("sync", "Trigger an immediate cluster sync");
-    s.row("ticket", "Issue a single-use online enrollment ticket (Admin)");
-    s.row("grant [ID|-]", "Issue an offline grant for a node's public identity (Admin)");
-    s.row("acl <NODE>", "Update a device's role, permissions, or expiry (Admin)");
-    s.row("revoke <NODE>", "Permanently remove a non-admin device (Admin)");
-    s.row("admin <list|prepare>", "List admins or prepare an admin key request on this device");
-    s.row("root <SUBCMD>", "Root recovery operations: grant-admin, revoke-admin, override");
+    s.row(
+        "ticket",
+        "Issue a single-use online enrollment ticket (Admin)",
+    );
+    s.row(
+        "grant [ID|-]",
+        "Issue an offline grant for a node's public identity (Admin)",
+    );
+    s.row(
+        "acl <NODE>",
+        "Update a device's role, permissions, or expiry (Admin)",
+    );
+    s.row(
+        "revoke <NODE>",
+        "Permanently remove a non-admin device (Admin)",
+    );
+    s.row(
+        "admin <list|prepare>",
+        "List admins or prepare an admin key request on this device",
+    );
+    s.row(
+        "root <SUBCMD>",
+        "Root recovery operations: grant-admin, revoke-admin, override",
+    );
     s.section("Connection Options (accepted anywhere):");
     s.row("--json", "Print raw JSON response to stdout");
     s.row("--url <URL>", "Daemon base URL (or env MYGO_URL)");
-    s.row("--token <TOKEN>", "Bearer token for --url (or env MYGO_TOKEN)");
+    s.row(
+        "--token <TOKEN>",
+        "Bearer token for --url (or env MYGO_TOKEN)",
+    );
     #[cfg(unix)]
-    s.row("--unix-socket <PATH>", "Connect via local Unix socket (alias: --socket)");
+    s.row(
+        "--unix-socket <PATH>",
+        "Connect via local Unix socket (alias: --socket)",
+    );
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    s.row("--system", "Connect to the system-wide service instead of the user service");
+    s.row(
+        "--system",
+        "Connect to the system-wide service instead of the user service",
+    );
     s.help_option();
     println!(
         "\n{}",
@@ -206,7 +248,10 @@ fn subcommand_help(cmd: &str) {
             println!("Update this node's name, description, or optional DDNS domain.");
             s.section("Options:");
             s.row("--name <NAME>", "Set display name for this device");
-            s.row("--desc <TEXT>", "Set short description (alias: --description)");
+            s.row(
+                "--desc <TEXT>",
+                "Set short description (alias: --description)",
+            );
             s.row("--domain <HOST>", "Set DDNS hostname (pass \"\" to clear)");
         }
         "identity" => {
@@ -218,13 +263,19 @@ fn subcommand_help(cmd: &str) {
             println!("Initialize a new post-quantum cluster (prompts for a local admin password).");
             s.section("Options:");
             s.row("--label <LABEL>", "Optional label for this admin device");
-            s.row("--passphrase-stdin", "Read admin password from stdin instead of TTY prompt");
+            s.row(
+                "--passphrase-stdin",
+                "Read admin password from stdin instead of TTY prompt",
+            );
         }
         "join" => {
             s.usage("mygo cluster join [TOKEN|-] [--force] [--json]");
             println!("Join a cluster with an online ticket (mygo-ticket-v1:...) or offline grant.");
             s.section("Options:");
-            s.row("--force", "Switch clusters if this node already belongs to another cluster");
+            s.row(
+                "--force",
+                "Switch clusters if this node already belongs to another cluster",
+            );
         }
         "leave" => {
             s.usage("mygo cluster leave [--yes] [--json]");
@@ -236,30 +287,53 @@ fn subcommand_help(cmd: &str) {
             s.usage("mygo cluster sync [--branch <BID>] [--json]");
             println!("Trigger an immediate sync with online peers.");
             s.section("Options:");
-            s.row("-b, --branch <BID>", "Also ensure attachments for a specific branch ID");
+            s.row(
+                "-b, --branch <BID>",
+                "Also ensure attachments for a specific branch ID",
+            );
         }
         "ticket" => {
             s.usage("mygo cluster ticket [OPTIONS]");
-            println!("Issue a single-use enrollment ticket (outputs pure ticket string to stdout).");
+            println!(
+                "Issue a single-use enrollment ticket (outputs pure ticket string to stdout)."
+            );
             print_acl_options(&s);
-            s.row("--expires <DUR>", "Device expiry (e.g. 1h, 24h, 7d, 30d; default: never)");
+            s.row(
+                "--expires <DUR>",
+                "Device expiry (e.g. 1h, 24h, 7d, 30d; default: never)",
+            );
             s.row("--ttl <DUR>", "Ticket lifetime (30s..1h; default: 10m)");
-            s.row("--passphrase-stdin", "Read admin password from stdin instead of TTY prompt");
+            s.row(
+                "--passphrase-stdin",
+                "Read admin password from stdin instead of TTY prompt",
+            );
         }
         "grant" => {
             s.usage("mygo cluster grant [IDENTITY|-] [OPTIONS]");
             println!("Issue an offline grant for a node's mygo-identity-v1:... string.");
             print_acl_options(&s);
-            s.row("--expires <DUR>", "Device expiry (e.g. 1h, 24h, 7d, 30d; default: never)");
-            s.row("--passphrase-stdin", "Read admin password from stdin instead of TTY prompt");
+            s.row(
+                "--expires <DUR>",
+                "Device expiry (e.g. 1h, 24h, 7d, 30d; default: never)",
+            );
+            s.row(
+                "--passphrase-stdin",
+                "Read admin password from stdin instead of TTY prompt",
+            );
         }
         "acl" => {
             s.usage("mygo cluster acl <NODE> [OPTIONS]");
             println!("Update an existing device's role, capabilities, or expiry.");
             println!("NODE may be an exact node_id, unique node_id prefix, or device name.");
             print_acl_options(&s);
-            s.row("--expires <DUR|never>", "Set new expiry (e.g. 24h, 7d) or 'never' (default: keep current)");
-            s.row("--passphrase-stdin", "Read admin password from stdin instead of TTY prompt");
+            s.row(
+                "--expires <DUR|never>",
+                "Set new expiry (e.g. 24h, 7d) or 'never' (default: keep current)",
+            );
+            s.row(
+                "--passphrase-stdin",
+                "Read admin password from stdin instead of TTY prompt",
+            );
         }
         "revoke" => {
             s.usage("mygo cluster revoke <NODE> [--reason <TEXT>] [--yes] [--passphrase-stdin]");
@@ -267,25 +341,46 @@ fn subcommand_help(cmd: &str) {
             s.section("Options:");
             s.row("--reason <TEXT>", "Optional revocation reason");
             s.row("-y, --yes", "Skip interactive confirmation prompt");
-            s.row("--passphrase-stdin", "Read admin password from stdin instead of TTY prompt");
+            s.row(
+                "--passphrase-stdin",
+                "Read admin password from stdin instead of TTY prompt",
+            );
         }
         "admin" => {
             s.usage("mygo cluster admin <list|prepare> [OPTIONS]");
             println!("Inspect cluster admins or prepare a new admin key on this device.");
             s.section("Subcommands:");
             s.row("list", "List all active and revoked admin keys");
-            s.row("prepare [--label <L>] [--cluster-id <ID>]", "Generate a local admin vault and output mygo-admin-req-v1:...");
+            s.row(
+                "prepare [--label <L>] [--cluster-id <ID>]",
+                "Generate a local admin vault and output mygo-admin-req-v1:...",
+            );
         }
         "root" => {
             s.usage("mygo cluster root <grant-admin|revoke-admin|override> [OPTIONS]");
             println!("Perform Root governance operations using your 24-word recovery phrase.");
             s.section("Subcommands:");
-            s.row("grant-admin [REQ|-] [--expires <DUR>]", "Approve an admin request code");
-            s.row("revoke-admin <ADMIN> [--all] [--keep-node] [--reason <T>]", "Disable an admin key");
-            s.row("override <NODE> (--revoke | --role <R> ...) [--reason <T>]", "Force-revoke or reset any node");
+            s.row(
+                "grant-admin [REQ|-] [--expires <DUR>]",
+                "Approve an admin request code",
+            );
+            s.row(
+                "revoke-admin <ADMIN> [--all] [--keep-node] [--reason <T>]",
+                "Disable an admin key",
+            );
+            s.row(
+                "override <NODE> (--revoke | --role <R> ...) [--reason <T>]",
+                "Force-revoke or reset any node",
+            );
             s.section("Options:");
-            s.row("--mnemonic-stdin", "Read 24-word recovery phrase from stdin instead of TTY prompt");
-            s.row("-y, --yes", "Skip confirmation prompt on destructive operations");
+            s.row(
+                "--mnemonic-stdin",
+                "Read 24-word recovery phrase from stdin instead of TTY prompt",
+            );
+            s.row(
+                "-y, --yes",
+                "Skip confirmation prompt on destructive operations",
+            );
         }
         _ => help(),
     }
@@ -293,12 +388,30 @@ fn subcommand_help(cmd: &str) {
 
 fn print_acl_options(s: &Style) {
     s.section("Role & Permission Options:");
-    s.row("--role <ROLE>", "worker (default), member, observer, or custom");
-    s.row("--tools <LIST>", "Tools others can call on target: fs,proc,http,mcp,mygo_api,ext | all | none");
-    s.row("--data <LIST>", "Data scopes: catalog_r,catalog_w,secrets_r,secrets_w,sessions_r,sessions_w | all | none");
-    s.row("--exec <LIST>", "Session execution scopes: control,run | all | none");
-    s.row("--invoke <LIST>", "Tools target may call on other devices: fs,proc,http,mcp,mygo_api,ext | all | none");
-    s.row("--relay / --no-relay", "Allow or disallow 1-hop encrypted peer relay");
+    s.row(
+        "--role <ROLE>",
+        "worker (default), member, observer, or custom",
+    );
+    s.row(
+        "--tools <LIST>",
+        "Tools others can call on target: fs,proc,http,mcp,mygo_api,ext | all | none",
+    );
+    s.row(
+        "--data <LIST>",
+        "Data scopes: catalog_r,catalog_w,secrets_r,secrets_w,sessions_r,sessions_w | all | none",
+    );
+    s.row(
+        "--exec <LIST>",
+        "Session execution scopes: control,run | all | none",
+    );
+    s.row(
+        "--invoke <LIST>",
+        "Tools target may call on other devices: fs,proc,http,mcp,mygo_api,ext | all | none",
+    );
+    s.row(
+        "--relay / --no-relay",
+        "Allow or disallow 1-hop encrypted peer relay",
+    );
 }
 
 fn parse_role(raw: &str) -> Result<AclPreset, String> {
@@ -424,7 +537,9 @@ fn parse_exec_scopes(raw: &str) -> Result<ExecScopes, String> {
 fn parse_duration_secs(raw: &str, flag: &str) -> Result<i64, String> {
     let s = raw.trim().to_ascii_lowercase();
     if s.is_empty() {
-        return Err(format!("{flag} requires a positive duration (e.g. 10m, 1h, 24h, 7d)"));
+        return Err(format!(
+            "{flag} requires a positive duration (e.g. 10m, 1h, 24h, 7d)"
+        ));
     }
     let (num_part, mult): (&str, i64) = if let Some(n) = s.strip_suffix('s') {
         (n, 1)
@@ -517,7 +632,11 @@ fn scan_args(
     json_out: &mut bool,
     mut acl: Option<&mut AclOverrides>,
     mut pos: PosMode<'_>,
-    mut on_flag: impl FnMut(&str, Option<String>, &mut std::vec::IntoIter<String>) -> Result<bool, String>,
+    mut on_flag: impl FnMut(
+        &str,
+        Option<String>,
+        &mut std::vec::IntoIter<String>,
+    ) -> Result<bool, String>,
     cmd: &str,
 ) -> Result<(), String> {
     while let Some(arg) = iter.next() {
@@ -537,7 +656,11 @@ fn scan_args(
             continue;
         }
         if !on_flag(flag, inline, iter)? {
-            let kind = if matches!(pos, PosMode::None) { "argument" } else { "option" };
+            let kind = if matches!(pos, PosMode::None) {
+                "argument"
+            } else {
+                "option"
+            };
             return Err(format!("unexpected {kind} {arg:?} for '{cmd}'"));
         }
     }
@@ -550,7 +673,15 @@ fn parse_no_args(
     json_out: &mut bool,
     cmd: &str,
 ) -> Result<(), String> {
-    scan_args(iter, connect, json_out, None, PosMode::None, |_, _, _| Ok(false), cmd)
+    scan_args(
+        iter,
+        connect,
+        json_out,
+        None,
+        PosMode::None,
+        |_, _, _| Ok(false),
+        cmd,
+    )
 }
 
 fn try_parse_acl_flag(
@@ -622,7 +753,9 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                 if try_parse_common_flag(flag, inline, &mut iter, &mut connect, &mut json_out)? {
                     continue;
                 }
-                return Err(format!("unexpected option {flag:?} before cluster subcommand"));
+                return Err(format!(
+                    "unexpected option {flag:?} before cluster subcommand"
+                ));
             }
             subcmd = Some(arg);
         } else {
@@ -649,11 +782,17 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
         "self" => {
             let (mut name, mut description, mut domain) = (None, None, None);
             scan_args(
-                &mut iter, &mut connect, &mut json_out, None, PosMode::None,
+                &mut iter,
+                &mut connect,
+                &mut json_out,
+                None,
+                PosMode::None,
                 |flag, inline, it| {
                     match flag {
                         "--name" => name = Some(take_val(it, flag, inline)?),
-                        "--desc" | "--description" => description = Some(take_val(it, flag, inline)?),
+                        "--desc" | "--description" => {
+                            description = Some(take_val(it, flag, inline)?)
+                        }
                         "--domain" => domain = Some(take_val(it, flag, inline)?),
                         _ => return Ok(false),
                     }
@@ -662,9 +801,15 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                 "cluster self",
             )?;
             if name.is_none() && description.is_none() && domain.is_none() {
-                return Err("cluster self requires at least one of --name, --desc, or --domain".into());
+                return Err(
+                    "cluster self requires at least one of --name, --desc, or --domain".into(),
+                );
             }
-            Command::SelfMeta { name, description, domain }
+            Command::SelfMeta {
+                name,
+                description,
+                domain,
+            }
         }
         "identity" => {
             parse_no_args(&mut iter, &mut connect, &mut json_out, "cluster identity")?;
@@ -673,7 +818,11 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
         "init" => {
             let (mut label, mut passphrase_stdin) = (None, false);
             scan_args(
-                &mut iter, &mut connect, &mut json_out, None, PosMode::None,
+                &mut iter,
+                &mut connect,
+                &mut json_out,
+                None,
+                PosMode::None,
                 |flag, inline, it| {
                     match flag {
                         "--label" => label = Some(take_val(it, flag, inline)?),
@@ -684,12 +833,19 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                 },
                 "cluster init",
             )?;
-            Command::Init { label, passphrase_stdin }
+            Command::Init {
+                label,
+                passphrase_stdin,
+            }
         }
         "join" => {
             let (mut token, mut force) = (None, false);
             scan_args(
-                &mut iter, &mut connect, &mut json_out, None, PosMode::Arg(&mut token, true),
+                &mut iter,
+                &mut connect,
+                &mut json_out,
+                None,
+                PosMode::Arg(&mut token, true),
                 |flag, inline, _| {
                     if flag == "--force" && inline.is_none() {
                         force = true;
@@ -704,7 +860,11 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
         "leave" => {
             let mut yes = false;
             scan_args(
-                &mut iter, &mut connect, &mut json_out, None, PosMode::None,
+                &mut iter,
+                &mut connect,
+                &mut json_out,
+                None,
+                PosMode::None,
                 |flag, inline, _| {
                     if matches!(flag, "-y" | "--yes") && inline.is_none() {
                         yes = true;
@@ -719,7 +879,11 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
         "sync" => {
             let mut branch_id = None;
             scan_args(
-                &mut iter, &mut connect, &mut json_out, None, PosMode::None,
+                &mut iter,
+                &mut connect,
+                &mut json_out,
+                None,
+                PosMode::None,
                 |flag, inline, it| {
                     if matches!(flag, "-b" | "--branch") {
                         branch_id = Some(take_val(it, flag, inline)?);
@@ -733,13 +897,23 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
         }
         "ticket" => {
             let mut acl = AclOverrides::default();
-            let (mut node_expires_secs, mut ticket_ttl_secs, mut passphrase_stdin) = (None, None, false);
+            let (mut node_expires_secs, mut ticket_ttl_secs, mut passphrase_stdin) =
+                (None, None, false);
             scan_args(
-                &mut iter, &mut connect, &mut json_out, Some(&mut acl), PosMode::None,
+                &mut iter,
+                &mut connect,
+                &mut json_out,
+                Some(&mut acl),
+                PosMode::None,
                 |flag, inline, it| {
                     match flag {
-                        "--expires" => parse_optional_expires(it, flag, inline, &mut node_expires_secs)?,
-                        "--ttl" => ticket_ttl_secs = Some(parse_duration_secs(&take_val(it, flag, inline)?, "--ttl")?),
+                        "--expires" => {
+                            parse_optional_expires(it, flag, inline, &mut node_expires_secs)?
+                        }
+                        "--ttl" => {
+                            ticket_ttl_secs =
+                                Some(parse_duration_secs(&take_val(it, flag, inline)?, "--ttl")?)
+                        }
                         "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
                         _ => return Ok(false),
                     }
@@ -747,16 +921,28 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                 },
                 "cluster ticket",
             )?;
-            Command::Ticket { acl, node_expires_secs, ticket_ttl_secs, passphrase_stdin }
+            Command::Ticket {
+                acl,
+                node_expires_secs,
+                ticket_ttl_secs,
+                passphrase_stdin,
+            }
         }
         "grant" => {
             let mut acl = AclOverrides::default();
-            let (mut target_identity, mut node_expires_secs, mut passphrase_stdin) = (None, None, false);
+            let (mut target_identity, mut node_expires_secs, mut passphrase_stdin) =
+                (None, None, false);
             scan_args(
-                &mut iter, &mut connect, &mut json_out, Some(&mut acl), PosMode::Arg(&mut target_identity, true),
+                &mut iter,
+                &mut connect,
+                &mut json_out,
+                Some(&mut acl),
+                PosMode::Arg(&mut target_identity, true),
                 |flag, inline, it| {
                     match flag {
-                        "--expires" => parse_optional_expires(it, flag, inline, &mut node_expires_secs)?,
+                        "--expires" => {
+                            parse_optional_expires(it, flag, inline, &mut node_expires_secs)?
+                        }
                         "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
                         _ => return Ok(false),
                     }
@@ -770,16 +956,27 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                         .into(),
                 );
             }
-            Command::Grant { target_identity, acl, node_expires_secs, passphrase_stdin }
+            Command::Grant {
+                target_identity,
+                acl,
+                node_expires_secs,
+                passphrase_stdin,
+            }
         }
         "acl" => {
             let (mut target, mut acl, mut expires, mut passphrase_stdin) =
                 (None, AclOverrides::default(), ExpirySpec::Keep, false);
             scan_args(
-                &mut iter, &mut connect, &mut json_out, Some(&mut acl), PosMode::Arg(&mut target, false),
+                &mut iter,
+                &mut connect,
+                &mut json_out,
+                Some(&mut acl),
+                PosMode::Arg(&mut target, false),
                 |flag, inline, it| {
                     match flag {
-                        "--expires" => expires = parse_expiry_spec(&take_val(it, flag, inline)?, "--expires")?,
+                        "--expires" => {
+                            expires = parse_expiry_spec(&take_val(it, flag, inline)?, "--expires")?
+                        }
                         "--passphrase-stdin" if inline.is_none() => passphrase_stdin = true,
                         _ => return Ok(false),
                     }
@@ -798,12 +995,22 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                         .into(),
                 );
             }
-            Command::Acl { target, acl, expires, passphrase_stdin }
+            Command::Acl {
+                target,
+                acl,
+                expires,
+                passphrase_stdin,
+            }
         }
         "revoke" => {
-            let (mut target, mut reason, mut yes, mut passphrase_stdin) = (None, String::new(), false, false);
+            let (mut target, mut reason, mut yes, mut passphrase_stdin) =
+                (None, String::new(), false, false);
             scan_args(
-                &mut iter, &mut connect, &mut json_out, None, PosMode::Arg(&mut target, false),
+                &mut iter,
+                &mut connect,
+                &mut json_out,
+                None,
+                PosMode::Arg(&mut target, false),
                 |flag, inline, it| {
                     match flag {
                         "--reason" => reason = take_val(it, flag, inline)?,
@@ -815,13 +1022,19 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                 },
                 "cluster revoke",
             )?;
-            let target = target.ok_or_else(|| "cluster revoke requires a target <NODE>".to_owned())?;
-            Command::Revoke { target, reason, yes, passphrase_stdin }
+            let target =
+                target.ok_or_else(|| "cluster revoke requires a target <NODE>".to_owned())?;
+            Command::Revoke {
+                target,
+                reason,
+                yes,
+                passphrase_stdin,
+            }
         }
         "admin" => {
-            let sub = iter
-                .next()
-                .ok_or_else(|| "cluster admin requires a subcommand: 'list' or 'prepare'".to_owned())?;
+            let sub = iter.next().ok_or_else(|| {
+                "cluster admin requires a subcommand: 'list' or 'prepare'".to_owned()
+            })?;
             match sub.as_str() {
                 "list" => {
                     parse_no_args(&mut iter, &mut connect, &mut json_out, "cluster admin list")?;
@@ -830,7 +1043,11 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                 "prepare" => {
                     let (mut label, mut cluster_id, mut passphrase_stdin) = (None, None, false);
                     scan_args(
-                        &mut iter, &mut connect, &mut json_out, None, PosMode::None,
+                        &mut iter,
+                        &mut connect,
+                        &mut json_out,
+                        None,
+                        PosMode::None,
                         |flag, inline, it| {
                             match flag {
                                 "--label" => label = Some(take_val(it, flag, inline)?),
@@ -842,7 +1059,11 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                         },
                         "cluster admin prepare",
                     )?;
-                    Command::AdminPrepare { label, cluster_id, passphrase_stdin }
+                    Command::AdminPrepare {
+                        label,
+                        cluster_id,
+                        passphrase_stdin,
+                    }
                 }
                 other => {
                     return Err(format!(
@@ -860,10 +1081,16 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                 "grant-admin" => {
                     let (mut request, mut expires_secs, mut mnemonic_stdin) = (None, None, false);
                     scan_args(
-                        &mut iter, &mut connect, &mut json_out, None, PosMode::Arg(&mut request, true),
+                        &mut iter,
+                        &mut connect,
+                        &mut json_out,
+                        None,
+                        PosMode::Arg(&mut request, true),
                         |flag, inline, it| {
                             match flag {
-                                "--expires" => parse_optional_expires(it, flag, inline, &mut expires_secs)?,
+                                "--expires" => {
+                                    parse_optional_expires(it, flag, inline, &mut expires_secs)?
+                                }
                                 "--mnemonic-stdin" if inline.is_none() => mnemonic_stdin = true,
                                 _ => return Ok(false),
                             }
@@ -877,21 +1104,31 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                                 .into(),
                         );
                     }
-                    Command::RootGrantAdmin { request, expires_secs, mnemonic_stdin }
+                    Command::RootGrantAdmin {
+                        request,
+                        expires_secs,
+                        mnemonic_stdin,
+                    }
                 }
                 "revoke-admin" => {
-                    let (mut target, mut valid_through_seq, mut reason) = (None, None, String::new());
-                    let (mut all, mut keep_node, mut yes, mut mnemonic_stdin) = (false, false, false, false);
+                    let (mut target, mut valid_through_seq, mut reason) =
+                        (None, None, String::new());
+                    let (mut all, mut keep_node, mut yes, mut mnemonic_stdin) =
+                        (false, false, false, false);
                     scan_args(
-                        &mut iter, &mut connect, &mut json_out, None, PosMode::Arg(&mut target, false),
+                        &mut iter,
+                        &mut connect,
+                        &mut json_out,
+                        None,
+                        PosMode::Arg(&mut target, false),
                         |flag, inline, it| {
                             match flag {
                                 "--all" if inline.is_none() => all = true,
                                 "--valid-through" => {
                                     let v = take_val(it, flag, inline)?;
-                                    valid_through_seq = Some(
-                                        v.parse().map_err(|_| format!("invalid --valid-through value {v:?}"))?,
-                                    );
+                                    valid_through_seq = Some(v.parse().map_err(|_| {
+                                        format!("invalid --valid-through value {v:?}")
+                                    })?);
                                 }
                                 "--keep-node" if inline.is_none() => keep_node = true,
                                 "--reason" => reason = take_val(it, flag, inline)?,
@@ -904,22 +1141,42 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                         "cluster root revoke-admin",
                     )?;
                     let target = target.ok_or_else(|| {
-                        "cluster root revoke-admin requires <ADMIN> (label or admin_key_id)".to_owned()
+                        "cluster root revoke-admin requires <ADMIN> (label or admin_key_id)"
+                            .to_owned()
                     })?;
                     Command::RootRevokeAdmin {
-                        target, valid_through_seq, all, keep_node, reason, yes, mnemonic_stdin,
+                        target,
+                        valid_through_seq,
+                        all,
+                        keep_node,
+                        reason,
+                        yes,
+                        mnemonic_stdin,
                     }
                 }
                 "override" => {
-                    let (mut target, mut acl, mut expires, mut reason) =
-                        (None, AclOverrides::default(), ExpirySpec::Keep, String::new());
+                    let (mut target, mut acl, mut expires, mut reason) = (
+                        None,
+                        AclOverrides::default(),
+                        ExpirySpec::Keep,
+                        String::new(),
+                    );
                     let (mut revoke, mut yes, mut mnemonic_stdin) = (false, false, false);
                     scan_args(
-                        &mut iter, &mut connect, &mut json_out, Some(&mut acl), PosMode::Arg(&mut target, false),
+                        &mut iter,
+                        &mut connect,
+                        &mut json_out,
+                        Some(&mut acl),
+                        PosMode::Arg(&mut target, false),
                         |flag, inline, it| {
                             match flag {
                                 "--revoke" if inline.is_none() => revoke = true,
-                                "--expires" => expires = parse_expiry_spec(&take_val(it, flag, inline)?, "--expires")?,
+                                "--expires" => {
+                                    expires = parse_expiry_spec(
+                                        &take_val(it, flag, inline)?,
+                                        "--expires",
+                                    )?
+                                }
                                 "--reason" => reason = take_val(it, flag, inline)?,
                                 "-y" | "--yes" if inline.is_none() => yes = true,
                                 "--mnemonic-stdin" if inline.is_none() => mnemonic_stdin = true,
@@ -929,18 +1186,30 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Cli, String> {
                         },
                         "cluster root override",
                     )?;
-                    let target =
-                        target.ok_or_else(|| "cluster root override requires a target <NODE>".to_owned())?;
+                    let target = target.ok_or_else(|| {
+                        "cluster root override requires a target <NODE>".to_owned()
+                    })?;
                     if revoke
-                        && (acl.role.is_some() || acl.tools.is_some() || acl.has_non_tool_overrides())
+                        && (acl.role.is_some()
+                            || acl.tools.is_some()
+                            || acl.has_non_tool_overrides())
                     {
                         return Err("--revoke cannot be combined with --role or ACL flags".into());
                     }
                     if !revoke && acl.role.is_none() {
-                        return Err("cluster root override requires either --revoke or --role <ROLE>".into());
+                        return Err(
+                            "cluster root override requires either --revoke or --role <ROLE>"
+                                .into(),
+                        );
                     }
                     Command::RootOverride {
-                        target, revoke, acl, expires, reason, yes, mnemonic_stdin,
+                        target,
+                        revoke,
+                        acl,
+                        expires,
+                        reason,
+                        yes,
+                        mnemonic_stdin,
                     }
                 }
                 other => {
@@ -983,7 +1252,10 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Zeroizing<String>, String> {
 
     let stdin = io::stdin();
     if !stdin.is_terminal() {
-        return Err("stdin is not a TTY; pass --passphrase-stdin / --mnemonic-stdin to read from stdin".into());
+        return Err(
+            "stdin is not a TTY; pass --passphrase-stdin / --mnemonic-stdin to read from stdin"
+                .into(),
+        );
     }
     let orig = tcgetattr(&stdin).map_err(|e| format!("failed to read terminal attributes: {e}"))?;
     let mut noecho = orig.clone();
@@ -1034,7 +1306,10 @@ fn read_hidden_tty_line(prompt: &str) -> Result<Zeroizing<String>, String> {
 
     let stdin = io::stdin();
     if !stdin.is_terminal() {
-        return Err("stdin is not a TTY; pass --passphrase-stdin / --mnemonic-stdin to read from stdin".into());
+        return Err(
+            "stdin is not a TTY; pass --passphrase-stdin / --mnemonic-stdin to read from stdin"
+                .into(),
+        );
     }
     // SAFETY: `GetStdHandle(STD_INPUT_HANDLE)` returns the process's standard input handle without allocating.
     let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
@@ -1085,7 +1360,11 @@ fn read_secret_from_stdin() -> Result<Zeroizing<String>, String> {
     Ok(Zeroizing::new(trimmed))
 }
 
-fn obtain_passphrase(prompt: &str, confirm: bool, from_stdin: bool) -> Result<Zeroizing<String>, String> {
+fn obtain_passphrase(
+    prompt: &str,
+    confirm: bool,
+    from_stdin: bool,
+) -> Result<Zeroizing<String>, String> {
     if from_stdin {
         let p = read_secret_from_stdin()?;
         if confirm && p.len() < 8 {
@@ -1239,7 +1518,9 @@ fn v_bool(v: &Value, key: &str) -> bool {
 }
 
 fn v_arr<'a>(v: &'a Value, key: &str) -> &'a [Value] {
-    v.get(key).and_then(Value::as_array).map_or(&[], Vec::as_slice)
+    v.get(key)
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
 }
 
 fn resolve_by_query<'a>(
@@ -1255,7 +1536,10 @@ fn resolve_by_query<'a>(
     if let Some(hit) = items.iter().find(|item| v_str(item, id_key) == q) {
         return Ok(hit);
     }
-    let name_hits: Vec<&Value> = items.iter().filter(|item| name_of(item) == Some(q)).collect();
+    let name_hits: Vec<&Value> = items
+        .iter()
+        .filter(|item| name_of(item) == Some(q))
+        .collect();
     if name_hits.len() == 1 {
         return Ok(name_hits[0]);
     }
@@ -1311,8 +1595,8 @@ fn resolve_admin<'a>(status: &'a Value, query: &str) -> Result<&'a Value, String
 fn parse_peer_acl(peer: &Value) -> Result<(AclPreset, NodeAcl), String> {
     let preset: AclPreset = serde_json::from_value(peer["preset"].clone())
         .map_err(|e| format!("parse peer preset: {e}"))?;
-    let acl: NodeAcl = serde_json::from_value(peer["acl"].clone())
-        .map_err(|e| format!("parse peer acl: {e}"))?;
+    let acl: NodeAcl =
+        serde_json::from_value(peer["acl"].clone()).map_err(|e| format!("parse peer acl: {e}"))?;
     Ok((preset, acl))
 }
 
@@ -1355,14 +1639,20 @@ fn print_status(st: &Value) {
         println!(
             "  Cluster ID: {} {}",
             v_str(st, "cluster_id"),
-            s.dim(&format!("(gov rev #{})", st["gov_rev"].as_i64().unwrap_or(0)))
+            s.dim(&format!(
+                "(gov rev #{})",
+                st["gov_rev"].as_i64().unwrap_or(0)
+            ))
         );
     } else {
         println!("  Mode:       standalone");
     }
     let p2p = match me["p2p_port"].as_u64() {
         Some(port) => format!("UDP :{port}"),
-        None => format!("standby (default UDP :{})", me["default_p2p_port"].as_u64().unwrap_or(0)),
+        None => format!(
+            "standby (default UDP :{})",
+            me["default_p2p_port"].as_u64().unwrap_or(0)
+        ),
     };
     let mut net_flags = Vec::new();
     if v_bool(me, "local_only") {
@@ -1390,8 +1680,14 @@ fn print_status(st: &Value) {
     if let Some(pm) = me["net"]["port_map"].as_object() {
         let proto = pm.get("protocol").and_then(Value::as_str).unwrap_or("?");
         let ext = pm.get("external_v4").and_then(Value::as_str);
-        let global = pm.get("v4_is_global").and_then(Value::as_bool).unwrap_or(false);
-        let v6_pin = pm.get("ipv6_pinhole").and_then(Value::as_bool).unwrap_or(false);
+        let global = pm
+            .get("v4_is_global")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let v6_pin = pm
+            .get("ipv6_pinhole")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let w_ports = pm
             .get("witness_ports_mapped")
             .and_then(Value::as_bool)
@@ -1489,7 +1785,11 @@ fn print_status(st: &Value) {
             } else {
                 "offline".to_owned()
             };
-            let role = if v_bool(p, "is_admin") { "admin" } else { v_str(p, "preset") };
+            let role = if v_bool(p, "is_admin") {
+                "admin"
+            } else {
+                v_str(p, "preset")
+            };
             let p_os = v_str(p, "os");
             let os = if p_os.is_empty() {
                 String::new()
@@ -1509,7 +1809,9 @@ fn print_status(st: &Value) {
     if revoked_count > 0 {
         println!(
             "\n{}",
-            s.dim(&format!("({revoked_count} revoked device(s) hidden; use --json to view all)"))
+            s.dim(&format!(
+                "({revoked_count} revoked device(s) hidden; use --json to view all)"
+            ))
         );
     }
 }
@@ -1524,9 +1826,17 @@ fn print_admins(st: &Value) {
     let self_id = v_str(&st["self"], "node_id");
     s.section("Cluster Admins:");
     for a in admins {
-        let state = if v_bool(a, "revoked") { "revoked" } else { "active" };
+        let state = if v_bool(a, "revoked") {
+            "revoked"
+        } else {
+            "active"
+        };
         let bound = v_str(a, "bound_node_id");
-        let self_tag = if bound == self_id { " (this device)" } else { "" };
+        let self_tag = if bound == self_id {
+            " (this device)"
+        } else {
+            ""
+        };
         println!(
             "  {:<18} {:<8} root#{:<3} {} -> {}{}",
             v_str(a, "label"),
@@ -1591,14 +1901,28 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             }
             Ok(())
         }
-        Command::SelfMeta { name, description, domain } => {
+        Command::SelfMeta {
+            name,
+            description,
+            domain,
+        } => {
             let mut body = serde_json::Map::new();
-            for (k, v) in [("name", name), ("description", description), ("domain", domain)] {
+            for (k, v) in [
+                ("name", name),
+                ("description", description),
+                ("domain", domain),
+            ] {
                 if let Some(v) = v {
                     body.insert(k.into(), json!(v));
                 }
             }
-            let resp = send_required(&client, reqwest::Method::PATCH, "/cluster/self", Some(&Value::Object(body))).await?;
+            let resp = send_required(
+                &client,
+                reqwest::Method::PATCH,
+                "/cluster/self",
+                Some(&Value::Object(body)),
+            )
+            .await?;
             if json_out {
                 print_json(&resp);
                 return Ok(());
@@ -1607,7 +1931,11 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             println!(
                 "Updated this node: name={}{}",
                 v_str(&resp, "name"),
-                if domain.is_empty() { String::new() } else { format!(", domain={domain}") }
+                if domain.is_empty() {
+                    String::new()
+                } else {
+                    format!(", domain={domain}")
+                }
             );
             Ok(())
         }
@@ -1623,11 +1951,19 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             println!("{id_str}");
             Ok(())
         }
-        Command::Init { label, passphrase_stdin } => {
-            let pass = obtain_passphrase("Set local admin password (min 8 chars): ", true, passphrase_stdin)?;
+        Command::Init {
+            label,
+            passphrase_stdin,
+        } => {
+            let pass = obtain_passphrase(
+                "Set local admin password (min 8 chars): ",
+                true,
+                passphrase_stdin,
+            )?;
             let body = json!({ "admin_passphrase": &*pass, "label": label });
             drop(pass);
-            let resp = send_required(&client, reqwest::Method::POST, "/cluster/init", Some(&body)).await?;
+            let resp =
+                send_required(&client, reqwest::Method::POST, "/cluster/init", Some(&body)).await?;
             if json_out {
                 print_json(&resp);
                 return Ok(());
@@ -1637,15 +1973,23 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             println!("  Cluster ID:   {}", v_str(&resp, "cluster_id"));
             println!("  Admin Key ID: {}", v_str(&resp, "admin_key_id"));
             println!();
-            println!("{}", so.heading("24-Word Root Recovery Phrase (shown ONCE — never stored on disk):"));
+            println!(
+                "{}",
+                so.heading("24-Word Root Recovery Phrase (shown ONCE — never stored on disk):")
+            );
             print_mnemonic_grid(v_str(&resp, "mnemonic"));
             println!("\n{}", so.dim("Save these 24 words offline in a password manager before closing this terminal."));
             Ok(())
         }
         Command::Join { token, force } => {
             let tok = obtain_public_token(token, "Paste invite ticket or offline grant: ")?;
-            let body = if force { json!({ "token": tok, "force": true }) } else { json!({ "token": tok }) };
-            let resp = send_required(&client, reqwest::Method::POST, "/cluster/join", Some(&body)).await?;
+            let body = if force {
+                json!({ "token": tok, "force": true })
+            } else {
+                json!({ "token": tok })
+            };
+            let resp =
+                send_required(&client, reqwest::Method::POST, "/cluster/join", Some(&body)).await?;
             if json_out {
                 print_json(&resp);
                 return Ok(());
@@ -1661,16 +2005,22 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 resp["preset"].as_str().unwrap_or("custom")
             );
             if let Some(node_ren) = resp["renamed"]["node"].as_object()
-                && let (Some(from), Some(to)) =
-                    (node_ren.get("from").and_then(Value::as_str), node_ren.get("to").and_then(Value::as_str))
+                && let (Some(from), Some(to)) = (
+                    node_ren.get("from").and_then(Value::as_str),
+                    node_ren.get("to").and_then(Value::as_str),
+                )
             {
                 println!("  Auto-renamed node: {from} -> {to}");
             }
             Ok(())
         }
         Command::Leave { yes } => {
-            confirm_action("Leave the current cluster and return to standalone mode? (local data is kept)", yes)?;
-            let resp = send_required(&client, reqwest::Method::POST, "/cluster/leave", None).await?;
+            confirm_action(
+                "Leave the current cluster and return to standalone mode? (local data is kept)",
+                yes,
+            )?;
+            let resp =
+                send_required(&client, reqwest::Method::POST, "/cluster/leave", None).await?;
             if json_out {
                 print_json(&resp);
                 return Ok(());
@@ -1680,7 +2030,8 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
         }
         Command::Sync { branch_id } => {
             let body = branch_id.map_or_else(|| json!({}), |bid| json!({ "branch_id": bid }));
-            let resp = send_required(&client, reqwest::Method::POST, "/cluster/sync", Some(&body)).await?;
+            let resp =
+                send_required(&client, reqwest::Method::POST, "/cluster/sync", Some(&body)).await?;
             if json_out {
                 print_json(&resp);
                 return Ok(());
@@ -1693,7 +2044,12 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             );
             Ok(())
         }
-        Command::Ticket { acl: acl_ov, node_expires_secs, ticket_ttl_secs, passphrase_stdin } => {
+        Command::Ticket {
+            acl: acl_ov,
+            node_expires_secs,
+            ticket_ttl_secs,
+            passphrase_stdin,
+        } => {
             let (preset, acl) = acl_ov.build(AclPreset::Worker, None);
             let pass = obtain_passphrase("Local admin password: ", false, passphrase_stdin)?;
             let body = json!({
@@ -1704,12 +2060,20 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 "ticket_ttl_secs": ticket_ttl_secs,
             });
             drop(pass);
-            let resp = send_required(&client, reqwest::Method::POST, "/cluster/tickets", Some(&body)).await?;
+            let resp = send_required(
+                &client,
+                reqwest::Method::POST,
+                "/cluster/tickets",
+                Some(&body),
+            )
+            .await?;
             if json_out {
                 print_json(&resp);
                 return Ok(());
             }
-            let ticket = resp["ticket"].as_str().ok_or_else(|| "missing ticket in response".to_owned())?;
+            let ticket = resp["ticket"]
+                .as_str()
+                .ok_or_else(|| "missing ticket in response".to_owned())?;
             let ttl_min = (ticket_ttl_secs.unwrap_or(600) / 60).max(1);
             eprintln!("{}", se.dim(&format!(
                 "Single-use ticket issued (role: {}, valid for {ttl_min}m). Paste with 'mygo cluster join':",
@@ -1718,8 +2082,16 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             println!("{ticket}");
             Ok(())
         }
-        Command::Grant { target_identity, acl: acl_ov, node_expires_secs, passphrase_stdin } => {
-            let target_id = obtain_public_token(target_identity, "Paste target device identity (mygo-identity-v1:...): ")?;
+        Command::Grant {
+            target_identity,
+            acl: acl_ov,
+            node_expires_secs,
+            passphrase_stdin,
+        } => {
+            let target_id = obtain_public_token(
+                target_identity,
+                "Paste target device identity (mygo-identity-v1:...): ",
+            )?;
             let (preset, acl) = acl_ov.build(AclPreset::Worker, None);
             let pass = obtain_passphrase("Local admin password: ", false, passphrase_stdin)?;
             let body = json!({
@@ -1730,21 +2102,37 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 "node_expires_in_secs": node_expires_secs,
             });
             drop(pass);
-            let resp = send_required(&client, reqwest::Method::POST, "/cluster/grants", Some(&body)).await?;
+            let resp = send_required(
+                &client,
+                reqwest::Method::POST,
+                "/cluster/grants",
+                Some(&body),
+            )
+            .await?;
             if json_out {
                 print_json(&resp);
                 return Ok(());
             }
-            let grant = resp["grant"].as_str().ok_or_else(|| "missing grant in response".to_owned())?;
-            eprintln!("{}", se.dim(&format!(
-                "Offline grant issued for {} (role: {}). Paste with 'mygo cluster join':",
-                short_id(v_str(&resp, "target_node_id")),
-                preset.as_str()
-            )));
+            let grant = resp["grant"]
+                .as_str()
+                .ok_or_else(|| "missing grant in response".to_owned())?;
+            eprintln!(
+                "{}",
+                se.dim(&format!(
+                    "Offline grant issued for {} (role: {}). Paste with 'mygo cluster join':",
+                    short_id(v_str(&resp, "target_node_id")),
+                    preset.as_str()
+                ))
+            );
             println!("{grant}");
             Ok(())
         }
-        Command::Acl { target, acl: acl_ov, expires, passphrase_stdin } => {
+        Command::Acl {
+            target,
+            acl: acl_ov,
+            expires,
+            passphrase_stdin,
+        } => {
             let st = client.get_value("/cluster").await?;
             let peer = resolve_peer(&st, &target)?;
             let (cur_preset, cur_acl) = parse_peer_acl(peer)?;
@@ -1757,23 +2145,48 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             insert_expiry_field(&mut body, expires, peer["expires_at"].as_i64());
             drop(pass);
             let nid = v_str(peer, "node_id");
-            let resp = send_or_ok(&client, reqwest::Method::PATCH, &format!("/cluster/nodes/{nid}/acl"), Some(&Value::Object(body))).await?;
+            let resp = send_or_ok(
+                &client,
+                reqwest::Method::PATCH,
+                &format!("/cluster/nodes/{nid}/acl"),
+                Some(&Value::Object(body)),
+            )
+            .await?;
             if json_out {
                 print_json(&resp);
                 return Ok(());
             }
-            println!("Updated permissions for {} ({}) -> role: {}.", v_str(peer, "name"), short_id(nid), preset.as_str());
+            println!(
+                "Updated permissions for {} ({}) -> role: {}.",
+                v_str(peer, "name"),
+                short_id(nid),
+                preset.as_str()
+            );
             Ok(())
         }
-        Command::Revoke { target, reason, yes, passphrase_stdin } => {
+        Command::Revoke {
+            target,
+            reason,
+            yes,
+            passphrase_stdin,
+        } => {
             let st = client.get_value("/cluster").await?;
             let peer = resolve_peer(&st, &target)?;
             let (nid, name) = (v_str(peer, "node_id"), v_str(peer, "name"));
-            confirm_action(&format!("Permanently revoke device '{name}' ({})?", short_id(nid)), yes)?;
+            confirm_action(
+                &format!("Permanently revoke device '{name}' ({})?", short_id(nid)),
+                yes,
+            )?;
             let pass = obtain_passphrase("Local admin password: ", false, passphrase_stdin)?;
             let body = json!({ "admin_passphrase": &*pass, "reason": reason });
             drop(pass);
-            let _ = client.send_opt_value(reqwest::Method::DELETE, &format!("/cluster/nodes/{nid}"), Some(&body)).await?;
+            let _ = client
+                .send_opt_value(
+                    reqwest::Method::DELETE,
+                    &format!("/cluster/nodes/{nid}"),
+                    Some(&body),
+                )
+                .await?;
             if json_out {
                 print_json(&json!({ "revoked": true, "node_id": nid }));
                 return Ok(());
@@ -1790,16 +2203,33 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             }
             Ok(())
         }
-        Command::AdminPrepare { label, cluster_id, passphrase_stdin } => {
-            let pass = obtain_passphrase("Set local admin password for this device (min 8 chars): ", true, passphrase_stdin)?;
-            let body = json!({ "admin_passphrase": &*pass, "cluster_id": cluster_id, "label": label });
+        Command::AdminPrepare {
+            label,
+            cluster_id,
+            passphrase_stdin,
+        } => {
+            let pass = obtain_passphrase(
+                "Set local admin password for this device (min 8 chars): ",
+                true,
+                passphrase_stdin,
+            )?;
+            let body =
+                json!({ "admin_passphrase": &*pass, "cluster_id": cluster_id, "label": label });
             drop(pass);
-            let resp = send_required(&client, reqwest::Method::POST, "/cluster/admin/prepare", Some(&body)).await?;
+            let resp = send_required(
+                &client,
+                reqwest::Method::POST,
+                "/cluster/admin/prepare",
+                Some(&body),
+            )
+            .await?;
             if json_out {
                 print_json(&resp);
                 return Ok(());
             }
-            let req_str = resp["admin_request"].as_str().ok_or_else(|| "missing admin_request in response".to_owned())?;
+            let req_str = resp["admin_request"]
+                .as_str()
+                .ok_or_else(|| "missing admin_request in response".to_owned())?;
             eprintln!("{}", se.dim(&format!(
                 "Prepared admin key {}. Approve on any cluster node with 'mygo cluster root grant-admin' or WebUI:",
                 short_id(v_str(&resp, "admin_key_id"))
@@ -1807,12 +2237,25 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             println!("{req_str}");
             Ok(())
         }
-        Command::RootGrantAdmin { request, expires_secs, mnemonic_stdin } => {
-            let req_str = obtain_public_token(request, "Paste admin request code (mygo-admin-req-v1:...): ")?;
+        Command::RootGrantAdmin {
+            request,
+            expires_secs,
+            mnemonic_stdin,
+        } => {
+            let req_str = obtain_public_token(
+                request,
+                "Paste admin request code (mygo-admin-req-v1:...): ",
+            )?;
             let mnemonic = obtain_mnemonic(mnemonic_stdin)?;
             let body = json!({ "mnemonic": &*mnemonic, "admin_request": req_str, "expires_in_secs": expires_secs });
             drop(mnemonic);
-            let resp = send_required(&client, reqwest::Method::POST, "/cluster/root/grant-admin", Some(&body)).await?;
+            let resp = send_required(
+                &client,
+                reqwest::Method::POST,
+                "/cluster/root/grant-admin",
+                Some(&body),
+            )
+            .await?;
             if json_out {
                 print_json(&resp);
                 return Ok(());
@@ -1824,7 +2267,15 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             );
             Ok(())
         }
-        Command::RootRevokeAdmin { target, valid_through_seq, all, keep_node, reason, yes, mnemonic_stdin } => {
+        Command::RootRevokeAdmin {
+            target,
+            valid_through_seq,
+            all,
+            keep_node,
+            reason,
+            yes,
+            mnemonic_stdin,
+        } => {
             let st = client.get_value("/cluster").await?;
             let admin = resolve_admin(&st, &target)?;
             let (aid, label) = (v_str(admin, "admin_key_id"), v_str(admin, "label"));
@@ -1833,8 +2284,16 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 &format!(
                     "Disable admin '{label}' ({}){}{}?",
                     short_id(aid),
-                    if all { " and invalidate ALL past actions" } else { "" },
-                    if also_revoke_node { " and remove its bound device" } else { "" }
+                    if all {
+                        " and invalidate ALL past actions"
+                    } else {
+                        ""
+                    },
+                    if also_revoke_node {
+                        " and remove its bound device"
+                    } else {
+                        ""
+                    }
                 ),
                 yes,
             )?;
@@ -1847,7 +2306,13 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 "also_revoke_node": also_revoke_node,
             });
             drop(mnemonic);
-            let resp = send_or_ok(&client, reqwest::Method::POST, "/cluster/root/revoke-admin", Some(&body)).await?;
+            let resp = send_or_ok(
+                &client,
+                reqwest::Method::POST,
+                "/cluster/root/revoke-admin",
+                Some(&body),
+            )
+            .await?;
             if json_out {
                 print_json(&resp);
                 return Ok(());
@@ -1855,7 +2320,15 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
             println!("Disabled admin {label} ({}).", short_id(aid));
             Ok(())
         }
-        Command::RootOverride { target, revoke, acl: acl_ov, expires, reason, yes, mnemonic_stdin } => {
+        Command::RootOverride {
+            target,
+            revoke,
+            acl: acl_ov,
+            expires,
+            reason,
+            yes,
+            mnemonic_stdin,
+        } => {
             let st = client.get_value("/cluster").await?;
             let peer = resolve_peer(&st, &target)?;
             let (nid, name) = (v_str(peer, "node_id"), v_str(peer, "name"));
@@ -1883,7 +2356,13 @@ async fn run_async(opts: Options, ep: Endpoint) -> Result<(), String> {
                 insert_expiry_field(&mut body, expires, peer["expires_at"].as_i64());
             }
             drop(mnemonic);
-            let resp = send_or_ok(&client, reqwest::Method::POST, "/cluster/root/override-node", Some(&Value::Object(body))).await?;
+            let resp = send_or_ok(
+                &client,
+                reqwest::Method::POST,
+                "/cluster/root/override-node",
+                Some(&Value::Object(body)),
+            )
+            .await?;
             if json_out {
                 print_json(&resp);
                 return Ok(());

@@ -10,10 +10,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
 
-use crate::{
-    id::BranchId,
-    store::BranchStatus,
-};
+use crate::{id::BranchId, store::BranchStatus};
 
 const CLAIM_TTL: Duration = Duration::from_secs(10);
 const MAX_PRESENCE_BRANCHES_PER_NODE: usize = 256;
@@ -326,7 +323,11 @@ impl PresenceState {
         }
     }
 
-    pub fn apply_remote_presence(&self, from_peer: &str, mut incoming: NodePresence) -> Vec<BranchId> {
+    pub fn apply_remote_presence(
+        &self,
+        from_peer: &str,
+        mut incoming: NodePresence,
+    ) -> Vec<BranchId> {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap();
         Self::prune_expired_claims_locked(&mut inner, now);
@@ -426,7 +427,10 @@ impl PresenceState {
         changed
     }
 
-    pub fn try_acquire_local_claim(&self, bid: BranchId) -> std::result::Result<String, (String, bool)> {
+    pub fn try_acquire_local_claim(
+        &self,
+        bid: BranchId,
+    ) -> std::result::Result<String, (String, bool)> {
         let mut bytes = [0u8; 16];
         getrandom::fill(&mut bytes).map_err(|_| ("entropy unavailable".to_owned(), false))?;
         let claim_id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();

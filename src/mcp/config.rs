@@ -1,5 +1,5 @@
 use super::{oauth, stdio};
-use crate::{Json, App, Error, Result, id::McpServerId};
+use crate::{App, Error, Json, Result, id::McpServerId};
 use axum::{
     Router,
     extract::{Path, State},

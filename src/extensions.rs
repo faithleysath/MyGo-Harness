@@ -115,8 +115,7 @@ impl ExtensionManager {
                         Some(ext) => {
                             ext.enabled_default
                                 && ext.has_perm("proc.service")
-                                && (ext.pin_node_id.is_empty()
-                                    || ext.pin_node_id == local_node_id)
+                                && (ext.pin_node_id.is_empty() || ext.pin_node_id == local_node_id)
                         }
                         None => false,
                     };
@@ -149,7 +148,9 @@ impl ExtensionManager {
         };
         let now = Instant::now();
         for ext in exts {
-            if !ext.enabled_default || !ext.has_perm("cron.schedule") || ext.manifest.crons.is_empty()
+            if !ext.enabled_default
+                || !ext.has_perm("cron.schedule")
+                || ext.manifest.crons.is_empty()
             {
                 continue;
             }
@@ -310,7 +311,14 @@ impl ExtensionManager {
             }
             if let Some(res) = self
                 .runner
-                .call_hook(app, &ext, hook, hook_ctx.clone(), Some(bid), DEFAULT_HOOK_TIMEOUT)
+                .call_hook(
+                    app,
+                    &ext,
+                    hook,
+                    hook_ctx.clone(),
+                    Some(bid),
+                    DEFAULT_HOOK_TIMEOUT,
+                )
                 .await
             {
                 results.push(res);
@@ -414,12 +422,7 @@ impl ExtensionManager {
         });
     }
 
-    pub async fn dispatch_event(
-        &self,
-        app: &App,
-        ext_id: &str,
-        event: Value,
-    ) -> Result<Value> {
+    pub async fn dispatch_event(&self, app: &App, ext_id: &str, event: Value) -> Result<Value> {
         let ext = load_trusted_ext(app, ext_id, "hooks.lifecycle").await?;
         let Some(hooks_entry) = ext.manifest.entry.hooks.as_deref() else {
             return Err(Error::bad(format!("extension {ext_id} has no hooks entry")));
@@ -474,11 +477,10 @@ pub(super) async fn load_trusted_ext(
 
 fn build_step_hook_context(conn: &rusqlite::Connection, bid: BranchId) -> Result<Value> {
     let br = branch(conn, bid)?;
-    let (node_id, node_name): (String, String) = conn.query_row(
-        "SELECT node_id, name FROM local_node WHERE id=1",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let (node_id, node_name): (String, String) =
+        conn.query_row("SELECT node_id, name FROM local_node WHERE id=1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
     let ctx_window: Option<i64> = conn
         .prepare_cached("SELECT context_window_tokens FROM llm_models WHERE id=?1")?
         .query_row([br.model_id], |r| r.get(0))
@@ -553,7 +555,10 @@ pub fn routes() -> Router<App> {
             "/extensions/{id}",
             get(http_get).patch(http_patch).delete(http_delete),
         )
-        .route("/extensions/{id}/files", get(http_get_files).put(http_put_files))
+        .route(
+            "/extensions/{id}/files",
+            get(http_get_files).put(http_put_files),
+        )
         .route("/extensions/{id}/enable", post(http_enable))
         .route("/extensions/{id}/disable", post(http_disable))
         .route("/extensions/{id}/pin", post(http_pin))
@@ -584,10 +589,7 @@ async fn http_list(State(app): State<App>) -> Result<Json<Vec<ExtensionSummary>>
     Ok(Json(list))
 }
 
-async fn http_get(
-    State(app): State<App>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<Value>> {
+async fn http_get(State(app): State<App>, AxumPath(id): AxumPath<String>) -> Result<Json<Value>> {
     validate_ext_id(&id)?;
     let ext = load_ext_or_404(&app, &id).await?;
     let files_json: serde_json::Map<String, Value> = ext
@@ -963,7 +965,9 @@ async fn http_enable(
             "content_hash mismatch: extension changed since review",
         ));
     }
-    let perms = req.permissions.unwrap_or_else(|| loaded.manifest.permissions.clone());
+    let perms = req
+        .permissions
+        .unwrap_or_else(|| loaded.manifest.permissions.clone());
     let mode = req.mode.unwrap_or_else(|| loaded.scope.clone());
 
     match mode.as_str() {

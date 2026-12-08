@@ -125,7 +125,11 @@ pub async fn execute(
     let resolved = host
         .app
         .db
-        .call(move |s| Ok(crate::cluster::identity::resolve_node_target(&s.conn, &target)))
+        .call(move |s| {
+            Ok(crate::cluster::identity::resolve_node_target(
+                &s.conn, &target,
+            ))
+        })
         .await
         .map_err(|e| HostError::from(e.to_string()))?
         .map_err(|(code, msg)| HostError::coded(code, msg))?;
@@ -331,21 +335,27 @@ async fn local_fs(
             let path = files::validate_stream_read(args, data.is_some())?;
             let slot = host.streams.reserve()?;
             let file = files::open_stream_read(&host.app, &path, &host.cancel).await?;
-            Ok(Reply::value(json!(slot.insert(Resource::Reader(
-                streams::async_reader(file)
-            )))))
+            Ok(Reply::value(json!(
+                slot.insert(Resource::Reader(streams::async_reader(file)))
+            )))
         }
         "fs.write" if files::flag(args, "stream", false)? => {
             let (path, append) = files::validate_stream_write(args, data.is_some())?;
             let slot = host.streams.reserve()?;
             let file = files::open_stream_write(&host.app, &path, append, &host.cancel).await?;
-            Ok(Reply::value(json!(slot.insert(Resource::Writer(Box::new(file))))))
+            Ok(Reply::value(json!(
+                slot.insert(Resource::Writer(Box::new(file)))
+            )))
         }
         "fs.readDir" => {
-            let path = files::path_arg(args, "path")?.to_string_lossy().into_owned();
+            let path = files::path_arg(args, "path")?
+                .to_string_lossy()
+                .into_owned();
             let slot = host.streams.reserve()?;
             let dir = files::open_read_dir(&host.app, &path, &host.cancel).await?;
-            Ok(Reply::value(json!(slot.insert(Resource::Directory(Box::new(dir))))))
+            Ok(Reply::value(json!(
+                slot.insert(Resource::Directory(Box::new(dir)))
+            )))
         }
         _ => files::execute_local(&host.app, &host.cancel, op, args, data).await,
     }
@@ -637,7 +647,13 @@ pub(crate) async fn execute_http_prepared(
     let stream_deadline = deadline.map(|at| {
         (
             at,
-            format_http_message("http.request", "body", Some(&final_target), "timed out", None),
+            format_http_message(
+                "http.request",
+                "body",
+                Some(&final_target),
+                "timed out",
+                None,
+            ),
         )
     });
     Ok(PreparedHttpResponse {
@@ -761,7 +777,14 @@ pub(crate) async fn execute_mygo_prepared(
     let headers = collect_headers(response.headers());
     let stream_target = target.clone();
     let stream = Box::pin(response.into_body().into_data_stream().map_err(move |e| {
-        http_err("EHTTP", "mygo.request", "body", Some(&stream_target), &e.to_string(), None)
+        http_err(
+            "EHTTP",
+            "mygo.request",
+            "body",
+            Some(&stream_target),
+            &e.to_string(),
+            None,
+        )
     }));
     Ok(PreparedHttpResponse {
         status,
@@ -855,7 +878,11 @@ pub(crate) fn http_timeout_message(op: &str, stage: &str, args: &Value) -> Strin
     } else if op == "mygo.request" {
         args.get("path")
             .and_then(Value::as_str)
-            .filter(|p| p.starts_with('/') && !p.starts_with("//") && !p.bytes().any(|b| b.is_ascii_control() || b == b' '))
+            .filter(|p| {
+                p.starts_with('/')
+                    && !p.starts_with("//")
+                    && !p.bytes().any(|b| b.is_ascii_control() || b == b' ')
+            })
             .map(sanitize_mygo_path)
     } else {
         None
@@ -993,9 +1020,10 @@ fn classify_reqwest_error(e: reqwest::Error, target: &str, reading_body: bool) -
         ("ETLS", "tls")
     } else {
         let io_classified = io_kind.and_then(|kind| match kind {
-            io::ErrorKind::ConnectionRefused => {
-                Some(("ECONNREFUSED", if reading_body { "body" } else { "connect" }))
-            }
+            io::ErrorKind::ConnectionRefused => Some((
+                "ECONNREFUSED",
+                if reading_body { "body" } else { "connect" },
+            )),
             io::ErrorKind::ConnectionReset
             | io::ErrorKind::ConnectionAborted
             | io::ErrorKind::BrokenPipe

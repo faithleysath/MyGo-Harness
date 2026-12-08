@@ -60,7 +60,9 @@ pub fn app_bundle_path(scope: Scope) -> io::Result<PathBuf> {
 }
 
 pub fn bundle_executable_path(scope: Scope) -> io::Result<PathBuf> {
-    Ok(app_bundle_path(scope)?.join("Contents/MacOS").join(BIN_NAME))
+    Ok(app_bundle_path(scope)?
+        .join("Contents/MacOS")
+        .join(BIN_NAME))
 }
 
 pub fn cli_symlink_path(scope: Scope) -> io::Result<PathBuf> {
@@ -118,7 +120,10 @@ fn short_version(version: &str) -> &str {
         .split_once('+')
         .map_or(version, |(v, _)| v)
         .split_once('-')
-        .map_or_else(|| version.split_once('+').map_or(version, |(v, _)| v), |(v, _)| v)
+        .map_or_else(
+            || version.split_once('+').map_or(version, |(v, _)| v),
+            |(v, _)| v,
+        )
 }
 
 pub fn info_plist_xml(version: &str) -> String {
@@ -283,12 +288,14 @@ pub fn install_bundle_from_binary_with_options(
                 && !explicit.trim().is_empty()
             {
                 let trimmed = explicit.trim();
-                signing::find_identity(trimmed).valid_sha1.ok_or_else(|| {
-                    io::Error::other(format!(
-                        "MYGO_CODESIGN_IDENTITY={trimmed:?} was not found or is not trusted"
-                    ))
-                })?
-                .into()
+                signing::find_identity(trimmed)
+                    .valid_sha1
+                    .ok_or_else(|| {
+                        io::Error::other(format!(
+                            "MYGO_CODESIGN_IDENTITY={trimmed:?} was not found or is not trusted"
+                        ))
+                    })?
+                    .into()
             } else if dest.try_exists().unwrap_or(false)
                 && let info = signing::inspect_signing(&dest)
                 && matches!(info.mode, "self_signed" | "developer_id")
@@ -309,9 +316,9 @@ pub fn install_bundle_from_binary_with_options(
             }
         }
         (_, BundleSignPolicy::UpdatePreserve) => signing::resolve_update_identity(&dest)?,
-        (Scope::User, BundleSignPolicy::RequireLocalSigning) => {
-            Some(signing::ensure_local_signing_identity(DEFAULT_SIGNING_IDENTITY)?)
-        }
+        (Scope::User, BundleSignPolicy::RequireLocalSigning) => Some(
+            signing::ensure_local_signing_identity(DEFAULT_SIGNING_IDENTITY)?,
+        ),
         (Scope::System, BundleSignPolicy::RequireLocalSigning) => {
             return Err(io::Error::other(
                 "local self-signing is only supported for user-scope services (LaunchAgent)",

@@ -117,7 +117,8 @@ impl DbTx<'_> {
             Err(err) => {
                 self.hlc.invalidate_persisted();
                 self.validation_cache.clear();
-                self.conn.execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}"))?;
+                self.conn
+                    .execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}"))?;
                 Err(err)
             }
         }
@@ -339,7 +340,9 @@ impl Db {
         let has_octet_length = conn
             .query_row("SELECT octet_length('')", [], |r| r.get::<_, i64>(0))
             .is_ok();
-        conn.execute_batch("PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+        conn.execute_batch(
+            "PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
+        )?;
         let initialized: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*')",
             [],
@@ -523,7 +526,10 @@ impl Db {
     ) -> Result<T> {
         let (send, recv) = oneshot::channel();
         let cmd = Command::Call(Box::new(move |store| {
-            send_erased_reply(send, f(store).map(|v| Box::new(v) as Box<dyn std::any::Any + Send>))
+            send_erased_reply(
+                send,
+                f(store).map(|v| Box::new(v) as Box<dyn std::any::Any + Send>),
+            )
         }));
         let boxed = self.submit_erased(cmd, recv).await?;
         Ok(*boxed.downcast::<T>().expect("Db::call reply type"))
@@ -703,12 +709,22 @@ fn insert_enqueued_item(
         "INSERT INTO items(id,branch_id,kind,payload,idempotency_key,origin_node_id,origin_seq)
          VALUES(?1,?2,?3,?4,?5,?6,?7)",
     )?
-    .execute(params![id, bid, kind, payload, idempotency_key, tx.node_id, seq])?;
+    .execute(params![
+        id,
+        bid,
+        kind,
+        payload,
+        idempotency_key,
+        tx.node_id,
+        seq
+    ])?;
     on_item_inserted(tx, bid, id, kind, payload, None)?;
     let now = crate::utc::now_ms();
     let rev = next_catalog_rev(tx)?;
-    tx.prepare_cached("UPDATE branches SET updated_at=max(updated_at,?2), sync_rev=?3 WHERE id=?1")?
-        .execute(params![bid, now, rev])?;
+    tx.prepare_cached(
+        "UPDATE branches SET updated_at=max(updated_at,?2), sync_rev=?3 WHERE id=?1",
+    )?
+    .execute(params![bid, now, rev])?;
     tx.stage_graph();
     tx.stage_catalog();
     Ok(id)
@@ -1051,7 +1067,9 @@ impl Store {
         if self.presence.known_peer_count() == 0 {
             return None;
         }
-        self.presence.remote_owner(bid).map(|(id, _)| Cow::Owned(id))
+        self.presence
+            .remote_owner(bid)
+            .map(|(id, _)| Cow::Owned(id))
     }
 
     pub fn branch_view(&self, mut b: Branch) -> Branch {
@@ -1062,7 +1080,8 @@ impl Store {
     pub fn publish_branch_updated(&self, bid: BranchId, updated: Branch) -> Branch {
         let view = self.branch_view(updated);
         let data = json!(view);
-        self.streams.publish_branch(bid, "branch.updated", data.clone());
+        self.streams
+            .publish_branch(bid, "branch.updated", data.clone());
         self.publish_global("branch.updated", data);
         view
     }
@@ -1267,7 +1286,9 @@ pub fn branch(conn: &Connection, bid: BranchId) -> Result<Branch> {
 
 pub fn list_branches(conn: &Connection) -> Result<Vec<Branch>> {
     Ok(conn
-        .prepare_cached(branch_sql!("WHERE deleted=0 ORDER BY updated_at DESC, id DESC"))?
+        .prepare_cached(branch_sql!(
+            "WHERE deleted=0 ORDER BY updated_at DESC, id DESC"
+        ))?
         .query_map([], branch_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
@@ -1413,10 +1434,7 @@ pub fn insert_external_event(
     bid: BranchId,
     input: ExternalEventInput,
 ) -> Result<Enqueued> {
-    if input.source.trim().is_empty()
-        || input.source.len() > 128
-        || input.source.contains('\0')
-    {
+    if input.source.trim().is_empty() || input.source.len() > 128 || input.source.contains('\0') {
         return Err(Error::bad(
             "source must be a nonempty string up to 128 bytes without NUL",
         ));
@@ -1448,7 +1466,11 @@ pub fn insert_external_event(
     let content = match input.content {
         Value::String(s) => json!([{"type": "text", "text": s}]),
         Value::Array(arr) => Value::Array(arr),
-        _ => return Err(Error::bad("content must be a string or content block array")),
+        _ => {
+            return Err(Error::bad(
+                "content must be a string or content block array",
+            ));
+        }
     };
     let mut payload = json!({
         "source": input.source,
@@ -1470,7 +1492,9 @@ pub fn insert_external_event(
              ORDER BY id ASC LIMIT 1",
         )?;
         if let Some((id, existing)) = lookup
-            .query_row((bid, key), |r| Ok((r.get::<_, ItemId>(0)?, r.get::<_, Value>(1)?)))
+            .query_row((bid, key), |r| {
+                Ok((r.get::<_, ItemId>(0)?, r.get::<_, Value>(1)?))
+            })
             .optional()?
         {
             if existing != payload {
@@ -1733,11 +1757,7 @@ pub fn history_snapshot(
     Ok(ids)
 }
 
-pub fn history_by_ids(
-    conn: &Connection,
-    bid: BranchId,
-    ids: &[ItemId],
-) -> Result<Vec<ItemId>> {
+pub fn history_by_ids(conn: &Connection, bid: BranchId, ids: &[ItemId]) -> Result<Vec<ItemId>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -1789,9 +1809,17 @@ pub fn history_search_snapshot(
         );
     }
     if before.is_some() {
-        sql.push_str(if all_branches { " AND i.id<?1" } else { " AND i.id<?2" });
+        sql.push_str(if all_branches {
+            " AND i.id<?1"
+        } else {
+            " AND i.id<?2"
+        });
     } else if after.is_some() {
-        sql.push_str(if all_branches { " AND i.id>?1" } else { " AND i.id>?2" });
+        sql.push_str(if all_branches {
+            " AND i.id>?1"
+        } else {
+            " AND i.id>?2"
+        });
     }
     sql.push_str(" ORDER BY i.id ");
     sql.push_str(order);
@@ -1973,10 +2001,16 @@ fn stream_json_rows<T: Send + Sync + 'static>(
                 JsonStreamState::Ready(chunk) => chunk,
                 JsonStreamState::Fetch(offset, overflow) => {
                     let page = items.clone();
-                    match db.call(move |s| chunk_fn(&s.conn, &page, offset, overflow)).await {
+                    match db
+                        .call(move |s| chunk_fn(&s.conn, &page, offset, overflow))
+                        .await
+                    {
                         Ok(next) => next,
                         Err(error) => {
-                            return Some((Err(error), (JsonStreamState::Done, db, items, chunk_fn)));
+                            return Some((
+                                Err(error),
+                                (JsonStreamState::Done, db, items, chunk_fn),
+                            ));
                         }
                     }
                 }
@@ -1991,7 +2025,10 @@ fn stream_json_rows<T: Send + Sync + 'static>(
             } else {
                 JsonStreamState::Fetch(chunk.next, chunk.overflow)
             };
-            Some((Ok::<_, Error>(Bytes::from(chunk.bytes)), (next_state, db, items, chunk_fn)))
+            Some((
+                Ok::<_, Error>(Bytes::from(chunk.bytes)),
+                (next_state, db, items, chunk_fn),
+            ))
         },
     );
     Ok(Body::from_stream(stream))
@@ -2067,7 +2104,10 @@ pub fn tool_output_is_failure(output: &Value) -> bool {
     let Ok(parsed) = serde_json::from_str::<Value>(header) else {
         return false;
     };
-    matches!(parsed.get("status").and_then(Value::as_str), Some("error" | "failed"))
+    matches!(
+        parsed.get("status").and_then(Value::as_str),
+        Some("error" | "failed")
+    )
 }
 
 pub fn call_signature(name: &str, arguments: &str) -> Option<String> {
@@ -2246,10 +2286,8 @@ fn recent_tool_steps(conn: &Connection, bid: BranchId) -> Result<Vec<ToolStepSum
         }
     }
 
-    let mut steps: Vec<ToolStepSummary> = raw_steps
-        .into_iter()
-        .filter_map(summarize_step)
-        .collect();
+    let mut steps: Vec<ToolStepSummary> =
+        raw_steps.into_iter().filter_map(summarize_step).collect();
     steps.reverse();
     Ok(steps)
 }

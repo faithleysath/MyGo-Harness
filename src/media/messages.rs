@@ -379,7 +379,15 @@ impl Messages {
                 self.chat_field(page, call, Open::ChatReasoning);
                 page.join_text(parts(&payload["summary"])?, b"")?;
             }
-            "reasoning" if !chat && super::wire::reasoning_replayable(Protocol::AnthropicMessages, provider_id, model_key, payload) => {
+            "reasoning"
+                if !chat
+                    && super::wire::reasoning_replayable(
+                        Protocol::AnthropicMessages,
+                        provider_id,
+                        model_key,
+                        payload,
+                    ) =>
+            {
                 self.block(page, Open::AssistantBlocks);
                 if let Some(data) = payload["redacted_data"].as_str() {
                     page.json

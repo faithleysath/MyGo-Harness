@@ -487,8 +487,12 @@ async fn query(stop: bool, binary: PathBuf) -> io::Result<(RuntimeInfo, OwnedHan
             "invalid service IPC response",
         ));
     }
-    let info: RuntimeInfo = serde_json::from_slice(&bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid service runtime information"))?;
+    let info: RuntimeInfo = serde_json::from_slice(&bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid service runtime information",
+        )
+    })?;
     if info.pid != pid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,

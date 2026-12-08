@@ -52,7 +52,13 @@ fn days_in_month(year: i32, month: u8) -> u8 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        2 => if is_leap_year(year) { 29 } else { 28 },
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
         _ => 0,
     }
 }
@@ -69,7 +75,12 @@ impl UtcDate {
     pub fn from_unix_ms(ms: i64) -> Self {
         let days = ms.div_euclid(86_400_000);
         let (year, month, day) = civil_from_days(days);
-        Self { year, month, day, days }
+        Self {
+            year,
+            month,
+            day,
+            days,
+        }
     }
 
     /// Strict `YYYY-MM-DD` parser (exact 4-digit year, 2-digit month, 2-digit day).
@@ -82,7 +93,12 @@ impl UtcDate {
         let month = parse_digits_u32(&b[5..7])? as u8;
         let day = parse_digits_u32(&b[8..10])? as u8;
         let days = days_from_civil(year, month, day)?;
-        Some(Self { year, month, day, days })
+        Some(Self {
+            year,
+            month,
+            day,
+            days,
+        })
     }
 
     /// ISO weekday: Monday = 1 .. Sunday = 7.
@@ -130,8 +146,12 @@ fn parse_digits_u32(bytes: &[u8]) -> Option<u32> {
 /// Parses an RFC 3339 timestamp (`YYYY-MM-DD[T|t| ]HH:MM:SS[.frac](Z|z|±HH:MM)`) to Unix milliseconds.
 pub fn parse_rfc3339_ms(s: &str) -> Option<i64> {
     let b = s.as_bytes();
-    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ')
-        || b[13] != b':' || b[16] != b':'
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
     {
         return None;
     }
@@ -211,7 +231,11 @@ pub fn parse_http_date_ms(s: &str) -> Option<i64> {
     };
     let year_raw = parse_digits_u32(parts.next()?.as_bytes())? as i32;
     let year = if year_raw < 100 {
-        if year_raw >= 50 { 1900 + year_raw } else { 2000 + year_raw }
+        if year_raw >= 50 {
+            1900 + year_raw
+        } else {
+            2000 + year_raw
+        }
     } else {
         year_raw
     };

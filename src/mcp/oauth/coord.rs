@@ -55,7 +55,9 @@ fn evaluate_oauth_after_sync(
              FROM mcp_oauth o JOIN mcp_servers m ON m.id=o.server_id
              WHERE o.server_id=?1 AND o.generation=?2 AND m.deleted=0",
         )?
-        .query_row(params![server_id, generation], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row(params![server_id, generation], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .optional()?;
     let Some((raw_creds, rejected)) = row else {
         return Ok(ReconciledOAuth::GoneOrReauth);

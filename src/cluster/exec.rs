@@ -20,8 +20,8 @@ mod plane;
 mod presence;
 mod server;
 
-pub use plane::{DeleteGateGuard, ExecPlane, WriterTarget};
 pub(crate) use plane::is_membership_changed_err;
+pub use plane::{DeleteGateGuard, ExecPlane, WriterTarget};
 pub use presence::{
     BranchOccupancy, NodePresence, PeerNetSummary, PeerWorkload, PresenceState, RunClaim,
 };
@@ -223,7 +223,10 @@ async fn db_kill_task(db: &Db, bid: BranchId, tid: &str) -> Result<Value> {
     db.call(move |s| {
         branch(&s.conn, bid)?;
         codemode::stop_task(s, bid, id).ok_or_else(|| {
-            Error(axum::http::StatusCode::NOT_FOUND, "task is not active".into())
+            Error(
+                axum::http::StatusCode::NOT_FOUND,
+                "task is not active".into(),
+            )
         })
     })
     .await

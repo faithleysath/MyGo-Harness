@@ -1,7 +1,6 @@
 use std::sync::OnceLock;
 
-const BUILTIN_PACK_LZ4: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/builtin_extensions.lz4"));
+const BUILTIN_PACK_LZ4: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/builtin_extensions.lz4"));
 
 fn blob() -> &'static [u8] {
     static BLOB: OnceLock<Box<[u8]>> = OnceLock::new();

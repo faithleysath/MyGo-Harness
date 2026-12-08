@@ -3,7 +3,7 @@ use super::{
     client::{KNOWN_VERSIONS, McpError},
     config, connect,
 };
-use crate::{Json, App, Result, id::McpServerId};
+use crate::{App, Json, Result, id::McpServerId};
 use axum::{
     Router,
     extract::{Path, State},
@@ -44,9 +44,7 @@ impl Probe {
             .and_then(Value::as_array)
             .map(Vec::len)
             .ok_or_else(|| list_error(McpError::InvalidResponse))?;
-        let has_more = page
-            .get("nextCursor")
-            .is_some_and(|v| !v.is_null());
+        let has_more = page.get("nextCursor").is_some_and(|v| !v.is_null());
         self.lists.push(ListSummary {
             operation: self.stage,
             count,

@@ -445,7 +445,8 @@ impl Page {
             self.json.extend_from_slice(br#"{"content":["#);
             let mut first = true;
             if let Some(ref lbl) = label {
-                self.json.extend_from_slice(br#"{"type":"input_text","text":"#);
+                self.json
+                    .extend_from_slice(br#"{"type":"input_text","text":"#);
                 self.value(lbl)?;
                 self.json.push(b'}');
                 first = false;
@@ -492,9 +493,7 @@ impl Page {
             return Ok(());
         }
         let tool = kind == "function_call_output";
-        if tool
-            && let Some(raw_cid) = payload.get("call_id").and_then(Value::as_str)
-        {
+        if tool && let Some(raw_cid) = payload.get("call_id").and_then(Value::as_str) {
             let norm = wire_call_id(Protocol::OpenaiResponses, raw_cid);
             if matches!(norm, std::borrow::Cow::Owned(_)) {
                 payload["call_id"] = Value::String(norm.into_owned());
@@ -1111,8 +1110,14 @@ impl History {
                 .next()?
                 .ok_or_else(|| Error::internal("missing row in saved history"))?;
             loop {
-                if !self.row(&mut page, conn, row, &mut peek, batch_end, MAX_MEMO_BRANCH_BYTES - base_len)?
-                    || !page.blobs.is_empty()
+                if !self.row(
+                    &mut page,
+                    conn,
+                    row,
+                    &mut peek,
+                    batch_end,
+                    MAX_MEMO_BRANCH_BYTES - base_len,
+                )? || !page.blobs.is_empty()
                     || base_len + page.json.len() >= MAX_MEMO_BRANCH_BYTES
                 {
                     break;
@@ -1462,7 +1467,8 @@ pub(crate) async fn messages_input(db: Db, mut req: WireRequest) -> Result<Built
             let verified_base = Arc::downgrade(&next.base_hashes);
             let next = Some(*next);
             stats.streamed.store(true, Ordering::Relaxed);
-            type BlobStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Bytes>> + Send>>;
+            type BlobStream =
+                std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Bytes>> + Send>>;
             struct WireStreamState {
                 front: std::vec::IntoIter<Bytes>,
                 json: Bytes,

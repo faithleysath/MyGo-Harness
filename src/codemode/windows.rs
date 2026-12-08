@@ -473,7 +473,12 @@ pub(crate) fn spawn_stdio_in_job(
     argv: &[String],
     cwd: &Path,
     env_entries: Vec<(OsString, OsString)>,
-) -> io::Result<(JobProcess, NamedPipeServer, NamedPipeServer, NamedPipeServer)> {
+) -> io::Result<(
+    JobProcess,
+    NamedPipeServer,
+    NamedPipeServer,
+    NamedPipeServer,
+)> {
     let mut cmd = command_line(program, argv)?;
     let cwd = std::path::absolute(cwd)?;
     if !cwd.is_dir() {

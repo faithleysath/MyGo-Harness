@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
-use crate::{Json, 
-    App, Error, Result,
+use crate::{
+    App, Error, Json, Result,
     cluster::{
         exec::PeerWorkload,
         gov::{
@@ -120,9 +120,7 @@ fn load_self_gov_summary(
     let local_admin_key_id = vault.as_ref().map(|v| v.admin_key_id.clone());
     let is_active_admin = local_admin_key_id.as_deref().is_some_and(|aid| {
         admins.iter().any(|a| {
-            a.admin_key_id == aid
-                && !a.revoked
-                && a.expires_at.is_none_or(|exp| now_ms < exp)
+            a.admin_key_id == aid && !a.revoked && a.expires_at.is_none_or(|exp| now_ms < exp)
         })
     });
     if !local.is_clustered() {
@@ -166,7 +164,9 @@ async fn load_cluster_status(app: &App) -> Result<Value> {
             let local = load_local_node(&s.conn)?;
             let gov_rev: i64 =
                 s.conn
-                    .query_row("SELECT gov_rev FROM local_node WHERE id=1", [], |r| r.get(0))?;
+                    .query_row("SELECT gov_rev FROM local_node WHERE id=1", [], |r| {
+                        r.get(0)
+                    })?;
             let peers = list_peers(&s.conn)?;
             let gov_nodes = gov::list_gov_nodes(&s.conn)?;
             let admins = gov::list_gov_admins(&s.conn)?;
@@ -380,10 +380,7 @@ struct PatchSelf {
     domain: Option<String>,
 }
 
-async fn patch_self(
-    State(app): State<App>,
-    Json(body): Json<PatchSelf>,
-) -> Result<Json<Value>> {
+async fn patch_self(State(app): State<App>, Json(body): Json<PatchSelf>) -> Result<Json<Value>> {
     if body.name.is_none() && body.description.is_none() && body.domain.is_none() {
         return Err(Error::bad("expected name, description, or domain"));
     }
@@ -549,7 +546,10 @@ struct UpdateNodeAclBody {
     expires_in_secs: Option<i64>,
 }
 
-fn resolve_expires_at(expires_in_secs: Option<i64>, expires_at: Option<i64>) -> Result<Option<i64>> {
+fn resolve_expires_at(
+    expires_in_secs: Option<i64>,
+    expires_at: Option<i64>,
+) -> Result<Option<i64>> {
     match expires_in_secs {
         Some(secs) if secs <= 0 => Err(Error::bad("expires_in_secs must be positive")),
         Some(secs) => Ok(Some(crate::utc::now_ms() + secs * 1000)),
@@ -692,7 +692,11 @@ async fn root_override_node(
                 .ok_or_else(|| Error::bad("preset is required when action is set_acl"))?;
             let acl = body.acl.unwrap_or_else(|| preset.default_acl());
             let expires_at = resolve_expires_at(body.expires_in_secs, body.expires_at)?;
-            RootNodeOverride::SetAcl { preset, acl, expires_at }
+            RootNodeOverride::SetAcl {
+                preset,
+                acl,
+                expires_at,
+            }
         }
         RootOverrideAction::Revoke => RootNodeOverride::Revoke {
             reason: body.reason,
@@ -776,7 +780,9 @@ async fn proxy_node_api(
     }
     let clean_rest = rest.trim_start_matches('/');
     if clean_rest.is_empty()
-        || clean_rest.bytes().any(|b| b.is_ascii_control() || b == b' ')
+        || clean_rest
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b' ')
         || clean_rest.split('/').any(|seg| seg == "..")
     {
         return Err(Error::bad("invalid proxied API path"));
@@ -820,7 +826,9 @@ async fn proxy_node_api(
                 return Err(Error(StatusCode::NOT_FOUND, "node not found".into()));
             };
             let Some(target_gov) = gov::load_gov_node(&s.conn, &target_id)? else {
-                return Err(Error::forbidden("target node is not admitted in cluster governance"));
+                return Err(Error::forbidden(
+                    "target node is not admitted in cluster governance",
+                ));
             };
             if !target_gov.is_active() {
                 return Err(Error::forbidden("target node is revoked or expired"));

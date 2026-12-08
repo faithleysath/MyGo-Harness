@@ -3,14 +3,14 @@ use std::collections::HashSet;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
+use super::{
+    ActiveContextChange, GRAPH_MUT_SCOPE, GRAPH_SCOPE, collect_attachment_ids_from_value,
+    next_catalog_rev, next_origin_seq,
+};
 use crate::{
     Error, Result,
     id::{BranchId, CommitId, ItemId},
     store::DbTx,
-};
-use super::{
-    ActiveContextChange, GRAPH_MUT_SCOPE, GRAPH_SCOPE, collect_attachment_ids_from_value,
-    next_catalog_rev, next_origin_seq,
 };
 
 pub fn touch_branch_body(tx: &mut DbTx<'_>, bid: BranchId) -> Result<()> {
@@ -149,7 +149,9 @@ impl PendingKeys {
         match self {
             Self::Immediate => {
                 let key: Option<String> = conn
-                    .prepare_cached("SELECT idempotency_key FROM items WHERE id=?1 AND branch_id=?2")?
+                    .prepare_cached(
+                        "SELECT idempotency_key FROM items WHERE id=?1 AND branch_id=?2",
+                    )?
                     .query_row(params![id, bid], |r| r.get(0))
                     .optional()?
                     .flatten();
@@ -184,7 +186,9 @@ impl PendingKeys {
             let mut seen = HashSet::new();
             for (_bid, id) in pairs {
                 if let Some((bid, key)) = stmt
-                    .query_row([id], |r| Ok((r.get::<_, BranchId>(0)?, r.get::<_, String>(1)?)))
+                    .query_row([id], |r| {
+                        Ok((r.get::<_, BranchId>(0)?, r.get::<_, String>(1)?))
+                    })
                     .optional()?
                     && seen.insert((bid, key.clone()))
                 {
@@ -309,8 +313,10 @@ pub(super) fn on_commit_inserted(
             conn.prepare_cached("DELETE FROM unattached_items WHERE branch_id=?1 AND item_id=?2")?
                 .execute(params![bid, iid])?;
             if !keys.reconcile(conn, bid, iid)? {
-                conn.prepare_cached("DELETE FROM pending_inputs WHERE branch_id=?1 AND item_id=?2")?
-                    .execute(params![bid, iid])?;
+                conn.prepare_cached(
+                    "DELETE FROM pending_inputs WHERE branch_id=?1 AND item_id=?2",
+                )?
+                .execute(params![bid, iid])?;
             }
         }
     }

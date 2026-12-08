@@ -137,22 +137,21 @@ async fn dispatch_ext_api(
     }
 
     // Standard HTTP response object: { status?, headers?, body? } or plain JSON value
-    let (status_code, resp_headers, body_payload) =
-        if let Some(obj) = res.as_object()
-            && (obj.contains_key("status") || obj.contains_key("body") || obj.contains_key("headers"))
-        {
-            let st = obj
-                .get("status")
-                .and_then(Value::as_u64)
-                .and_then(|n| u16::try_from(n).ok())
-                .and_then(|c| StatusCode::from_u16(c).ok())
-                .unwrap_or(StatusCode::OK);
-            let hdrs = obj.get("headers").and_then(Value::as_object).cloned();
-            let b = obj.get("body").cloned().unwrap_or(Value::Null);
-            (st, hdrs, b)
-        } else {
-            (StatusCode::OK, None, res)
-        };
+    let (status_code, resp_headers, body_payload) = if let Some(obj) = res.as_object()
+        && (obj.contains_key("status") || obj.contains_key("body") || obj.contains_key("headers"))
+    {
+        let st = obj
+            .get("status")
+            .and_then(Value::as_u64)
+            .and_then(|n| u16::try_from(n).ok())
+            .and_then(|c| StatusCode::from_u16(c).ok())
+            .unwrap_or(StatusCode::OK);
+        let hdrs = obj.get("headers").and_then(Value::as_object).cloned();
+        let b = obj.get("body").cloned().unwrap_or(Value::Null);
+        (st, hdrs, b)
+    } else {
+        (StatusCode::OK, None, res)
+    };
 
     let mut builder = Response::builder().status(status_code);
     let mut has_ct = false;
@@ -177,13 +176,17 @@ async fn dispatch_ext_api(
             }
             s.into_bytes()
         }
-        Value::Object(ref m) if m.len() == 1 && m.get("base64").and_then(Value::as_str).is_some() => {
+        Value::Object(ref m)
+            if m.len() == 1 && m.get("base64").and_then(Value::as_str).is_some() =>
+        {
             if !has_ct {
                 builder = builder.header(header::CONTENT_TYPE, "application/octet-stream");
             }
             BASE64_STANDARD
                 .decode(m["base64"].as_str().unwrap())
-                .map_err(|e| Error::internal(format!("invalid base64 in extension response: {e}")))?
+                .map_err(|e| {
+                    Error::internal(format!("invalid base64 in extension response: {e}"))
+                })?
         }
         other => {
             if !has_ct {
@@ -310,7 +313,11 @@ async fn serve_ext_ui(
     };
     validate_file_path(&resolved_path)?;
 
-    let etag_val = format!("\"{}:{}\"", &ext.content_hash[..16.min(ext.content_hash.len())], resolved_path);
+    let etag_val = format!(
+        "\"{}:{}\"",
+        &ext.content_hash[..16.min(ext.content_hash.len())],
+        resolved_path
+    );
     if headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())

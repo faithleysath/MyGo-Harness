@@ -326,7 +326,9 @@ pub(crate) fn compiled_book(
 }
 
 pub(crate) fn snapshot(compiled: &CompiledBook, at_ms: i64) -> Option<Value> {
-    let end = compiled.starts.partition_point(|(start, _)| *start <= at_ms);
+    let end = compiled
+        .starts
+        .partition_point(|(start, _)| *start <= at_ms);
     let (_, index) = compiled.starts[..end].last()?;
     let book = &compiled.book;
     let version = &book.versions[*index];
@@ -386,7 +388,10 @@ pub struct Settlement {
     pub cost_nano_usd: Option<i64>,
 }
 
-pub fn cache_saved_nano_usd(snapshot: Option<&Value>, cache_read_tokens: Option<i64>) -> Option<i64> {
+pub fn cache_saved_nano_usd(
+    snapshot: Option<&Value>,
+    cache_read_tokens: Option<i64>,
+) -> Option<i64> {
     let cached = cache_read_tokens?;
     let snap = snapshot?;
     let idx = snap.get("matched_tier_index")?.as_u64()? as usize;
@@ -417,7 +422,12 @@ fn count(value: &Value) -> Option<i64> {
 }
 
 impl Settlement {
-    fn cost(&self, rates: &Rates, cache_write_5m: Option<i64>, cache_write_1h: Option<i64>) -> Option<i64> {
+    fn cost(
+        &self,
+        rates: &Rates,
+        cache_write_5m: Option<i64>,
+        cache_write_1h: Option<i64>,
+    ) -> Option<i64> {
         let mut sum_int = 0u128;
         let mut sum_frac = Vec::new();
         for (rate, quantity) in [
@@ -469,12 +479,8 @@ pub fn settle(
         let flat_write = usage.get("cache_creation_input_tokens").map(count);
         let (write_5m, write_1h, total_write) = match usage.get("cache_creation") {
             Some(Value::Object(cc)) => {
-                let w5 = cc
-                    .get("ephemeral_5m_input_tokens")
-                    .map_or(Some(0), count);
-                let w1h = cc
-                    .get("ephemeral_1h_input_tokens")
-                    .map_or(Some(0), count);
+                let w5 = cc.get("ephemeral_5m_input_tokens").map_or(Some(0), count);
+                let w1h = cc.get("ephemeral_1h_input_tokens").map_or(Some(0), count);
                 let sum = w5.and_then(|a| a.checked_add(w1h?));
                 match (flat_write, sum) {
                     (Some(Some(flat)), Some(s)) if flat == s => (w5, w1h, Some(flat)),

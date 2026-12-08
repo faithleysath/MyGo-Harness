@@ -263,7 +263,10 @@ impl Nat4WireProfile {
             Nat4WireKind::SplitEim => format!("split_eim({})", self.static_ports.len().max(1)),
             Nat4WireKind::Stepped => {
                 if self.drift_rate_pps > 0 {
-                    format!("step({:+},{}pps{adm}{mod_tag})", self.step, self.drift_rate_pps)
+                    format!(
+                        "step({:+},{}pps{adm}{mod_tag})",
+                        self.step, self.drift_rate_pps
+                    )
                 } else {
                     format!("step({:+}{adm}{mod_tag})", self.step)
                 }
@@ -440,8 +443,8 @@ fn own_rate_update(
         return cur_rate;
     }
     let net = u32::from(diff).saturating_sub(self_pkts);
-    let r = ((f64::from(net) / dt.as_secs_f64()).round() as u32)
-        .min(u32::from(MAX_DRIFT_RATE_PPS)) as u16;
+    let r = ((f64::from(net) / dt.as_secs_f64()).round() as u32).min(u32::from(MAX_DRIFT_RATE_PPS))
+        as u16;
     if r == 0 {
         cur_rate / 2
     } else if cur_rate > 0 {
@@ -621,12 +624,16 @@ fn detect_single_pba(ports: &[u16]) -> Option<PbaRange> {
                 || (b >= 512 && uniq.len() >= 5 && span >= 64))
         {
             let pad = (127 - span) / 2;
-            let tlo = u32::from(min_p).saturating_sub(pad).clamp(1024, 65535 - 127);
+            let tlo = u32::from(min_p)
+                .saturating_sub(pad)
+                .clamp(1024, 65535 - 127);
             lo = tlo;
             hi = tlo + 127;
         } else if b > 256 && (125..=248).contains(&span) && (uniq.len() >= 8 || seq_adj >= 2) {
             let pad = (255 - span) / 2;
-            let tlo = u32::from(min_p).saturating_sub(pad).clamp(1024, 65535 - 255);
+            let tlo = u32::from(min_p)
+                .saturating_sub(pad)
+                .clamp(1024, 65535 - 255);
             lo = tlo;
             hi = tlo + 255;
         }
@@ -730,7 +737,10 @@ fn detect_mod_residue(ports: &[u16], socket_groups: usize) -> Option<(u8, u8)> {
         8
     };
     if g > g_cap {
-        g = (2..=g_cap).rev().find(|&c| g.is_multiple_of(c)).unwrap_or(0);
+        g = (2..=g_cap)
+            .rev()
+            .find(|&c| g.is_multiple_of(c))
+            .unwrap_or(0);
     }
     if !(2..=g_cap).contains(&g) {
         return None;
@@ -926,8 +936,8 @@ impl QueueMemory {
 
         let has_lo = observed_ports.iter().any(|&p| (1024..32768).contains(&p))
             || self.tips.iter().any(|t| (1024..32768).contains(&t.port));
-        let has_hi = observed_ports.iter().any(|&p| p >= 33000)
-            || self.tips.iter().any(|t| t.port >= 33000);
+        let has_hi =
+            observed_ports.iter().any(|&p| p >= 33000) || self.tips.iter().any(|t| t.port >= 33000);
         let wrap_mode = if has_hi {
             if has_lo && (observed_ports.len() >= 3 || self.tips.len() >= 3) {
                 WrapMode::DualHalfCard
@@ -1026,9 +1036,7 @@ impl QueueMemory {
                 dir * (f64::from(self.rate_pps) * dt_s).round() as i32,
                 wrap_mode,
             );
-            if !out
-                .iter()
-                .any(|&p| port_min_dist(p, proj, wrap_mode) < 256)
+            if !out.iter().any(|&p| port_min_dist(p, proj, wrap_mode) < 256)
                 && out.len() < MAX_QUEUES
             {
                 out.push(proj);
@@ -1259,8 +1267,14 @@ fn classify_catalog(
         detect_mod_residue(&all_ports, 1 + alloc_ports.len()).unwrap_or((0, 0));
 
     // 5a. Split-EIM: 2..=4 static ports (zero stepping within clusters, repeated hits).
-    let stepping_cl = clusters.iter().filter(|c| c.count >= 2 && c.max_p > c.min_p).count();
-    let static_multi_cl = clusters.iter().filter(|c| c.count >= 2 && c.max_p == c.min_p).count();
+    let stepping_cl = clusters
+        .iter()
+        .filter(|c| c.count >= 2 && c.max_p > c.min_p)
+        .count();
+    let static_multi_cl = clusters
+        .iter()
+        .filter(|c| c.count >= 2 && c.max_p == c.min_p)
+        .count();
     let singleton_cl = clusters.iter().filter(|c| c.count == 1).count();
     let is_split_eim = (2..=MAX_STATIC_PORTS).contains(&clusters.len())
         && stepping_cl == 0
@@ -1377,7 +1391,11 @@ fn classify_catalog(
             kind: Nat4WireKind::Stepped,
             primary_ip: primary_ip.octets(),
             base_port,
-            addr_only_dep: if saw_same_ip_pair { addr_only_dep } else { false },
+            addr_only_dep: if saw_same_ip_pair {
+                addr_only_dep
+            } else {
+                false
+            },
             step: st,
             drift_rate_pps: drift_rate,
             wrap_mode,
@@ -1537,7 +1555,11 @@ fn select_strategy(own: &Nat4WireProfile, peer: &Nat4WireProfile) -> PunchStrate
     if own_seq && peer_seq {
         return PunchStrategy::CrossStepped;
     }
-    if own.single_pba().is_some() && peer.single_pba().is_some() && !own.is_cone_like() && !peer.is_cone_like() {
+    if own.single_pba().is_some()
+        && peer.single_pba().is_some()
+        && !own.is_cone_like()
+        && !peer.is_cone_like()
+    {
         return PunchStrategy::PbaGrid;
     }
     if (own.compact_pba_span().is_some() && peer_seq)
@@ -1569,7 +1591,11 @@ fn build_cross_stepped_ports(
     half: u16,
 ) -> Vec<u16> {
     let h = u32::from(half & !1).max(4);
-    let step = if peer.step != 0 { i32::from(peer.step) } else { 1 };
+    let step = if peer.step != 0 {
+        i32::from(peer.step)
+    } else {
+        1
+    };
     let step_mag = step.unsigned_abs();
     let dir = if step >= 0 { 1i32 } else { -1i32 };
     let drift_ports = (f64::from(peer.drift_rate_pps) * elapsed_s.clamp(0.0, 6.0)).round() as i32;
@@ -1589,7 +1615,11 @@ fn build_cross_stepped_ports(
     let mut out = Vec::with_capacity((h * 2) as usize);
     if initiator {
         for i in 1..=(h * 2) {
-            out.push(port_wrap_add(shifted_base, step * (i as i32), peer.wrap_mode));
+            out.push(port_wrap_add(
+                shifted_base,
+                step * (i as i32),
+                peer.wrap_mode,
+            ));
         }
     } else {
         for j in 1..=h {
@@ -1729,7 +1759,11 @@ fn build_multiqueue_cross_ports(
                 };
                 self_shift - 16 + step
             };
-            out.push(port_wrap_add(qbase, dir * (rate_shift + off), peer.wrap_mode));
+            out.push(port_wrap_add(
+                qbase,
+                dir * (rate_shift + off),
+                peer.wrap_mode,
+            ));
         }
     }
     out
@@ -1786,10 +1820,7 @@ fn birthday_or_focused_port(
             && (pba.lo..=pba.hi).contains(&peer.base_port)
             && idx < span
         {
-            if peer.wrap_mode == WrapMode::DualHalfCard
-                && span >= 128
-                && span.is_multiple_of(2)
-            {
+            if peer.wrap_mode == WrapMode::DualHalfCard && span >= 128 && span.is_multiple_of(2) {
                 let half = span / 2;
                 let mid = (u32::from(pba.lo) + half) as u16;
                 if idx < half {
@@ -1816,8 +1847,7 @@ fn birthday_or_focused_port(
             let focus = total_span.min(512);
             if focus > 0 && idx < focus {
                 let st = coprime_step(pstep, total_span);
-                let mut off =
-                    (bseed + u32::from(round) * 41 + pass * 131 + idx * st) % total_span;
+                let mut off = (bseed + u32::from(round) * 41 + pass * 131 + idx * st) % total_span;
                 for b in &peer.pba_blocks {
                     let bs = b.span();
                     if off < bs {
@@ -2076,7 +2106,12 @@ impl Nat4DirectHub {
 
     pub fn active_addr_for_peer(&self, peer_ep: EndpointId) -> Option<CustomAddr> {
         let key = *peer_ep.as_bytes();
-        let sid = self.latest_by_peer.lock().unwrap().get(&key).map(|&(s, _)| s)?;
+        let sid = self
+            .latest_by_peer
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(|&(s, _)| s)?;
         if self.tunnels.lock().unwrap().contains_key(&(key, sid)) {
             Some(make_nat4_addr(peer_ep, sid))
         } else {
@@ -2097,7 +2132,8 @@ impl Nat4DirectHub {
     pub fn local_addr_for(&self, addr: &CustomAddr) -> Option<String> {
         let (peer, sid) = parse_nat4_addr(addr)?;
         let map = self.tunnels.lock().unwrap();
-        map.get(&(*peer.as_bytes(), sid)).map(|t| t.local.to_string())
+        map.get(&(*peer.as_bytes(), sid))
+            .map(|t| t.local.to_string())
     }
 
     pub fn on_network_change(&self) {
@@ -2160,12 +2196,7 @@ impl Nat4DirectHub {
         }
     }
 
-    pub fn record_attempt_result(
-        &self,
-        node_id: &str,
-        succeeded: bool,
-        strategy: Option<&str>,
-    ) {
+    pub fn record_attempt_result(&self, node_id: &str, succeeded: bool, strategy: Option<&str>) {
         let now = Instant::now();
         let mut map = self.backoffs.lock().unwrap();
         let entry = map.entry(node_id.to_owned()).or_insert(PeerBackoff {
@@ -2365,7 +2396,8 @@ impl Nat4DirectHub {
         qmem.easy_fail_streak = 0;
         qmem.prev_port = 0;
         qmem.prev_at = None;
-        let catalog = classify_catalog(witnesses, &batch, &alloc_seq, &prev_blades, &mut qmem, now)?;
+        let catalog =
+            classify_catalog(witnesses, &batch, &alloc_seq, &prev_blades, &mut qmem, now)?;
         drop(qmem);
         tracing::info!(
             nat4_profile = %catalog.profile.label(),
@@ -2408,9 +2440,14 @@ impl Nat4DirectHub {
 
         match catalog.profile.kind {
             Nat4WireKind::MultiBlade if catalog.blades.len() >= 2 => {
-                let targets: Vec<SocketAddrV4> =
-                    catalog.blades.iter().map(|b| b.witness).take(MAX_BLADES).collect();
-                let fresh = probe_batch_v4(&sock, &targets, Duration::from_millis(420), false).await;
+                let targets: Vec<SocketAddrV4> = catalog
+                    .blades
+                    .iter()
+                    .map(|b| b.witness)
+                    .take(MAX_BLADES)
+                    .collect();
+                let fresh =
+                    probe_batch_v4(&sock, &targets, Duration::from_millis(420), false).await;
                 sampled_at = Instant::now();
                 let mut updated = Vec::new();
                 for prev in &catalog.blades {
@@ -2521,11 +2558,8 @@ impl Nat4DirectHub {
                         }
                     }
                     let dir_up = profile.step >= 0;
-                    let (bg_rate, jumped, fail_streak) = self
-                        .queue_mem
-                        .lock()
-                        .unwrap()
-                        .record_stepped_sample(
+                    let (bg_rate, jumped, fail_streak) =
+                        self.queue_mem.lock().unwrap().record_stepped_sample(
                             profile.primary_ipv4(),
                             profile.base_port,
                             profile.addr_only_dep,
@@ -3015,11 +3049,7 @@ fn desired_candidate_sockets(
             if own.is_cone_like() {
                 0
             } else if peer.is_cone_like() {
-                if own.is_predictable_seq() {
-                    15
-                } else {
-                    95
-                }
+                if own.is_predictable_seq() { 15 } else { 95 }
             } else {
                 15
             }
@@ -3027,7 +3057,8 @@ fn desired_candidate_sockets(
         PunchStrategy::DyadicComb => {
             if own.kind == Nat4WireKind::DestHashed && !initiator {
                 47
-            } else if own.kind == Nat4WireKind::DestHashed && peer.kind == Nat4WireKind::DestHashed {
+            } else if own.kind == Nat4WireKind::DestHashed && peer.kind == Nat4WireKind::DestHashed
+            {
                 31
             } else {
                 0
@@ -3036,11 +3067,7 @@ fn desired_candidate_sockets(
         PunchStrategy::SeqVsRandom => {
             // Sequential side stays on 1 primary socket so its ports advance predictably through
             // the window; random/large-PBA side opens a dense multi-socket wall aimed at that window.
-            if own.is_predictable_seq() {
-                0
-            } else {
-                95
-            }
+            if own.is_predictable_seq() { 0 } else { 95 }
         }
         PunchStrategy::BirthdayFallback => 63,
     };
@@ -3096,9 +3123,7 @@ async fn run_strategy_tx(
     let peer_ip = peer.primary_ipv4();
     let base_age_s = f64::from(peer.sample_age_ms) / 1000.0;
     let primary = &sockets[0];
-    let preferred_half = affinity
-        .filter(|a| a.ip == peer_ip)
-        .map(|a| a.port_half);
+    let preferred_half = affinity.filter(|a| a.ip == peer_ip).map(|a| a.port_half);
     let mut total_sent = 0u32;
 
     let elapsed_now = || base_age_s + peer_learned_at.elapsed().as_secs_f64();
@@ -3169,8 +3194,11 @@ async fn run_strategy_tx(
                 let el = elapsed_now();
                 if peer_is_blade {
                     let nb = peer.blades.len();
-                    let aff_idx = affinity
-                        .and_then(|a| peer.blades.iter().position(|b| Ipv4Addr::from(b.ip) == a.ip));
+                    let aff_idx = affinity.and_then(|a| {
+                        peer.blades
+                            .iter()
+                            .position(|b| Ipv4Addr::from(b.ip) == a.ip)
+                    });
                     let total_slots = 256usize;
                     let mut targets = Vec::with_capacity(total_slots);
                     if let Some(ai) = aff_idx
@@ -3181,7 +3209,8 @@ async fn run_strategy_tx(
                         for s in 0..aff_slots {
                             let b = &peer.blades[ai];
                             let p = blade_comb_port(b, el, pass, s as u32, BLADE_AFFINITY_STRIDE);
-                            targets.push(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(b.ip), p)));
+                            targets
+                                .push(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(b.ip), p)));
                         }
                         for (bi, b) in peer.blades.iter().enumerate() {
                             if bi == ai {
@@ -3358,8 +3387,14 @@ async fn run_strategy_tx(
                         break;
                     }
                     let el = elapsed_now();
-                    let ports =
-                        build_multiqueue_cross_ports(peer, initiator, pass, el, budget, preferred_half);
+                    let ports = build_multiqueue_cross_ports(
+                        peer,
+                        initiator,
+                        pass,
+                        el,
+                        budget,
+                        preferred_half,
+                    );
                     let targets = ports
                         .into_iter()
                         .map(|p| SocketAddr::V4(SocketAddrV4::new(peer_ip, p)));
@@ -3479,7 +3514,12 @@ async fn run_strategy_tx(
                                 peer.wrap_mode,
                             )
                         } else {
-                            dyadic_comb_port(peer, seed, round, pass * (sockets.len() as u32) + si as u32)
+                            dyadic_comb_port(
+                                peer,
+                                seed,
+                                round,
+                                pass * (sockets.len() as u32) + si as u32,
+                            )
                         };
                         let dst = SocketAddr::V4(SocketAddrV4::new(peer_ip, p));
                         if sock.send_to(&probe, dst).await.is_ok() {
@@ -3535,7 +3575,11 @@ async fn run_strategy_tx(
             } else {
                 // Random / large-PBA side aims all candidate sockets directly into the sequential
                 // peer's predicted window (rather than spraying random ports blindly).
-                let win_len = if peer.addr_only_dep { 64usize } else { 128usize };
+                let win_len = if peer.addr_only_dep {
+                    64usize
+                } else {
+                    128usize
+                };
                 let per_sock = if peer.addr_only_dep { 4usize } else { 16usize };
                 for pass in 0..6u32 {
                     if cancel.is_cancelled() {
@@ -3632,7 +3676,11 @@ fn build_peer_predicted_targets(
     let ip = peer.primary_ipv4();
     match peer.kind {
         Nat4WireKind::Stepped if peer.is_predictable_seq() => {
-            let step = if peer.step != 0 { i32::from(peer.step) } else { 1 };
+            let step = if peer.step != 0 {
+                i32::from(peer.step)
+            } else {
+                1
+            };
             let step_mag = step.unsigned_abs().max(1) as i32;
             let drift_ports =
                 (f64::from(peer.drift_rate_pps) * elapsed_s.clamp(0.0, 6.0)).round() as i32;

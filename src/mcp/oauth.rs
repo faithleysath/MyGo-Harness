@@ -7,7 +7,7 @@ mod transport;
 pub(in crate::mcp) use client::header_has_bearer_challenge;
 pub(super) use transport::HttpClient;
 
-use crate::{Json, App, Error, Result, id::McpServerId, store::Db};
+use crate::{App, Error, Json, Result, id::McpServerId, store::Db};
 use axum::{
     Router,
     extract::{Path, State},
@@ -400,9 +400,7 @@ pub(crate) async fn refresh_shared_as_coordinator(
     use crate::cluster::{ledger, sync::OAuthRefreshStatus};
 
     let gen_owned = generation.to_owned();
-    let gate = db
-        .call(move |s| Ok(s.mcp.refresh_gate(&gen_owned)))
-        .await?;
+    let gate = db.call(move |s| Ok(s.mcp.refresh_gate(&gen_owned))).await?;
     let _guard = gate.lock_owned().await;
 
     let gen_owned = generation.to_owned();
@@ -474,8 +472,7 @@ pub(crate) async fn refresh_shared_as_coordinator(
                     Some((r, endpoint))
                 });
 
-            let Some((row, endpoint)) = row
-            else {
+            let Some((row, endpoint)) = row else {
                 return Ok(Precheck::Early(CoordinatorRefreshOutcome {
                     status: OAuthRefreshStatus::ReauthRequired,
                     server: ledger::load_mcp_wire(&s.conn, id)?,
@@ -512,7 +509,12 @@ pub(crate) async fn refresh_shared_as_coordinator(
                     .is_some_and(|t| *blake3::hash(t.access_token.as_bytes()).as_bytes() == rh)
             });
             let reject_token = (matching_rejected && !rejected)
-                .then(|| creds.token_response.as_ref().map(|t| t.access_token.clone()))
+                .then(|| {
+                    creds
+                        .token_response
+                        .as_ref()
+                        .map(|t| t.access_token.clone())
+                })
                 .flatten();
             if !authorized && !matching_rejected {
                 return Ok(Precheck::Early(CoordinatorRefreshOutcome {

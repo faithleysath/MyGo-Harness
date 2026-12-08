@@ -64,7 +64,15 @@ async fn read_cap_frame<T: DeserializeOwned>(
     max_body: usize,
     byte_budget: &Arc<Semaphore>,
 ) -> std::result::Result<(T, PermittedBytes), ReadFrameErr> {
-    read_json_frame(recv, max_header, max_body, byte_budget, CAP_BYTE_UNIT, "capability").await
+    read_json_frame(
+        recv,
+        max_header,
+        max_body,
+        byte_budget,
+        CAP_BYTE_UNIT,
+        "capability",
+    )
+    .await
 }
 
 async fn read_next_server_msg(
@@ -339,7 +347,12 @@ impl RemoteByteWriter {
         let recv = self.guard.recv.as_mut().expect("recv present");
         if let Ok(Ok((CapServerMsg::Err(e), _))) = tokio::time::timeout(
             CAP_ERROR_PEEK_TIMEOUT,
-            read_cap_frame::<CapServerMsg>(recv, CAP_RESP_HEADER_MAX, CAP_CHUNK_MAX, &self.byte_budget),
+            read_cap_frame::<CapServerMsg>(
+                recv,
+                CAP_RESP_HEADER_MAX,
+                CAP_CHUNK_MAX,
+                &self.byte_budget,
+            ),
         )
         .await
         {
@@ -446,7 +459,10 @@ async fn write_chunked_frames<T: Serialize>(
 }
 
 async fn write_end_and_finish(send: &mut SendStream) {
-    if write_cap_frame(send, &CapServerMsg::End, None).await.is_ok() {
+    if write_cap_frame(send, &CapServerMsg::End, None)
+        .await
+        .is_ok()
+    {
         let _ = send.finish();
     }
 }
@@ -508,12 +524,20 @@ impl CapServer {
         peer_cancel: CancellationToken,
     ) {
         let Ok(_global) = self.global_sem.try_acquire() else {
-            Self::send_err(&mut send, "remote capability global concurrency limit reached").await;
+            Self::send_err(
+                &mut send,
+                "remote capability global concurrency limit reached",
+            )
+            .await;
             return;
         };
         let peer_sem = self.peer_sem(&from_peer);
         let Ok(_peer) = peer_sem.try_acquire() else {
-            Self::send_err(&mut send, "remote capability peer concurrency limit reached").await;
+            Self::send_err(
+                &mut send,
+                "remote capability peer concurrency limit reached",
+            )
+            .await;
             return;
         };
 
@@ -521,7 +545,12 @@ impl CapServer {
         let _cancel_on_exit = call_cancel.clone().drop_guard();
         let req = match tokio::time::timeout(
             CAP_REQ_READ_TIMEOUT,
-            read_cap_frame::<CapReq>(&mut recv, CAP_REQ_HEADER_MAX, CAP_REQ_BODY_MAX, &self.byte_budget),
+            read_cap_frame::<CapReq>(
+                &mut recv,
+                CAP_REQ_HEADER_MAX,
+                CAP_REQ_BODY_MAX,
+                &self.byte_budget,
+            ),
         )
         .await
         {
@@ -544,7 +573,11 @@ impl CapServer {
             }
         };
         let Some(prim) = prim else {
-            Self::send_err(&mut send, HostError::coded("EINVAL", "unsupported remote capability")).await;
+            Self::send_err(
+                &mut send,
+                HostError::coded("EINVAL", "unsupported remote capability"),
+            )
+            .await;
             return;
         };
         let caller_id = from_peer.clone();
@@ -691,7 +724,8 @@ impl CapServer {
             return;
         }
         if method == "proc.exec" {
-            self.handle_proc_call(args, data, send, recv, call_cancel).await;
+            self.handle_proc_call(args, data, send, recv, call_cancel)
+                .await;
             return;
         }
         let (data_vec, _data_permit) = unzip_permitted(data);
@@ -763,9 +797,13 @@ impl CapServer {
             }
         };
         let cwd_str = cwd.to_string_lossy().into_owned();
-        if write_cap_frame(&mut send, &CapServerMsg::CommandStarted { cwd: cwd_str }, None)
-            .await
-            .is_err()
+        if write_cap_frame(
+            &mut send,
+            &CapServerMsg::CommandStarted { cwd: cwd_str },
+            None,
+        )
+        .await
+        .is_err()
         {
             return;
         }
@@ -792,13 +830,7 @@ impl CapServer {
         let mut cmd_handle = self.app.workers.spawn(async move {
             let preview = CommandPreview::Remote(&cmd_progress);
             cm_io::execute_command_validated(
-                &program,
-                &argv,
-                &cwd,
-                &args,
-                stdin_vec,
-                cmd_cancel,
-                &preview,
+                &program, &argv, &cwd, &args, stdin_vec, cmd_cancel, &preview,
             )
             .await
         });
@@ -850,8 +882,16 @@ impl CapServer {
         };
         match result {
             Ok(val) => {
-                let stdout_bytes = val.get("stdout").and_then(Value::as_str).unwrap_or_default().as_bytes();
-                let stderr_bytes = val.get("stderr").and_then(Value::as_str).unwrap_or_default().as_bytes();
+                let stdout_bytes = val
+                    .get("stdout")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .as_bytes();
+                let stderr_bytes = val
+                    .get("stderr")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .as_bytes();
                 let mut body = Vec::with_capacity(stdout_bytes.len() + stderr_bytes.len());
                 body.extend_from_slice(stdout_bytes);
                 body.extend_from_slice(stderr_bytes);
@@ -1003,14 +1043,22 @@ impl CapServer {
             match msg {
                 Ok((CapClientMsg::Chunk, bytes)) => {
                     if let Err(e) = file.write_all(&bytes).await {
-                        Self::send_err(&mut send, HostError::from(e).context(format!("fs.write {path}"))).await;
+                        Self::send_err(
+                            &mut send,
+                            HostError::from(e).context(format!("fs.write {path}")),
+                        )
+                        .await;
                         let _ = recv.stop(1u32.into());
                         return;
                     }
                 }
                 Ok((CapClientMsg::Eof, _)) => {
                     if let Err(e) = file.flush().await {
-                        Self::send_err(&mut send, HostError::from(e).context(format!("fs.write {path}"))).await;
+                        Self::send_err(
+                            &mut send,
+                            HostError::from(e).context(format!("fs.write {path}")),
+                        )
+                        .await;
                         let _ = recv.stop(1u32.into());
                         return;
                     }
@@ -1261,16 +1309,16 @@ async fn open_cap_bi(
     cancel: &CancellationToken,
 ) -> std::result::Result<(Connection, CancellationToken, SendStream, RecvStream), HostError> {
     for attempt in 0..2 {
-        let (conn, peer_cancel) = net
-            .get_or_dial_cap_connection(peer, cancel)
-            .await
-            .map_err(|msg| {
-                if cancel.is_cancelled() {
-                    HostError::from("cancelled")
-                } else {
-                    HostError::coded("ENODEUNREACH", msg)
-                }
-            })?;
+        let (conn, peer_cancel) =
+            net.get_or_dial_cap_connection(peer, cancel)
+                .await
+                .map_err(|msg| {
+                    if cancel.is_cancelled() {
+                        HostError::from("cancelled")
+                    } else {
+                        HostError::coded("ENODEUNREACH", msg)
+                    }
+                })?;
         let bi = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err("cancelled".into()),
@@ -1329,7 +1377,9 @@ pub(crate) async fn execute_remote(
             Ok(Reply::value(json!(id)))
         }
         "fs.readDir" => {
-            let path = files::path_arg(&args, "path")?.to_string_lossy().into_owned();
+            let path = files::path_arg(&args, "path")?
+                .to_string_lossy()
+                .into_owned();
             let slot = host.streams.reserve()?;
             let (send, recv, budget) =
                 open_remote_fs_stream(host, &peer, &CapReq::FsReadDir { path }).await?;
@@ -1609,7 +1659,11 @@ async fn execute_remote_proc(
     };
 
     let mut send = Some(send);
-    let mut reader = Box::pin(read_next_server_msg(recv, CAP_RESP_BODY_MAX, budget.clone()));
+    let mut reader = Box::pin(read_next_server_msg(
+        recv,
+        CAP_RESP_BODY_MAX,
+        budget.clone(),
+    ));
 
     loop {
         tokio::select! {
@@ -1757,7 +1811,10 @@ async fn execute_remote_http_stream(
         .filter(|v| !v.is_null());
     let has_upload = upload_id.is_some();
     if has_upload && data.is_some() {
-        return Err(cm_io::http_validate_error(op, "cannot pass both upload and body"));
+        return Err(cm_io::http_validate_error(
+            op,
+            "cannot pass both upload and body",
+        ));
     }
     if data.as_ref().is_some_and(|b| b.len() > CAP_REQ_BODY_MAX) {
         return Err("host data exceeds 8 MiB".into());
@@ -2270,7 +2327,10 @@ pub(crate) async fn proxy_remote_http(
                     }
                     Ok(None) => return None,
                     Ok(Some(_)) => {
-                        return Some((Err(io::Error::other("unexpected remote stream frame")), None));
+                        return Some((
+                            Err(io::Error::other("unexpected remote stream frame")),
+                            None,
+                        ));
                     }
                     Err(e) => {
                         return Some((Err(io::Error::other(e.message().to_owned())), None));

@@ -1263,10 +1263,7 @@ pub async fn subscribe(State(app): State<App>, Path(bid): Path<BranchId>) -> Res
                     BranchSsePhase::SendReady => {
                         let frame = text_frame("ready", st.local.initial_payload());
                         let mut crx = st.cluster_rx.take().unwrap();
-                        if st.local.relay.is_none()
-                            && !st.multi_node
-                            && !*crx.borrow_and_update()
-                        {
+                        if st.local.relay.is_none() && !st.multi_node && !*crx.borrow_and_update() {
                             st.phase = BranchSsePhase::Solo(crx);
                         } else {
                             drop(crx);

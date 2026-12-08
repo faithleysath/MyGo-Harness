@@ -16,7 +16,12 @@ struct Grant {
 }
 
 // Keep decoding and network errors outside the transaction so neither can undo logout.
-fn take(tx: &mut DbTx<'_>, id: McpServerId, expected: Option<&str>, timeout: Duration) -> Result<Grant> {
+fn take(
+    tx: &mut DbTx<'_>,
+    id: McpServerId,
+    expected: Option<&str>,
+    timeout: Duration,
+) -> Result<Grant> {
     let (generation, grant) = tx.query_row(
         "SELECT generation,json_extract(config_json,'$.url'),credentials,binding FROM mcp_servers
          LEFT JOIN mcp_oauth ON server_id=id WHERE id=? AND deleted=0",

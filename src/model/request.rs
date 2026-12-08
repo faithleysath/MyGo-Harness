@@ -100,10 +100,7 @@ fn adaptive_thinking(model: &str) -> bool {
             let Some(major) = major.parse::<u8>().ok() else {
                 return false;
             };
-            let minor = rest
-                .first()
-                .and_then(|n| n.parse::<u8>().ok())
-                .unwrap_or(0);
+            let minor = rest.first().and_then(|n| n.parse::<u8>().ok()).unwrap_or(0);
             (major, minor) >= (4, 6)
         }
         [major, minor, family, ..] if is_family(family) => {

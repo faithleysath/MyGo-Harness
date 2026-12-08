@@ -1,5 +1,5 @@
-use crate::{Query, Json,
-    App, Error, Result, calls,
+use crate::{
+    App, Error, Json, Query, Result, calls,
     id::{BranchId, ItemId},
     model::{self, Failure},
     store::{self, Branch, BranchStatus, Store, branch},
@@ -504,7 +504,10 @@ impl App {
             let settled = self
                 .db
                 .call(move |s| {
-                    if s.active.get(&bid).is_none_or(|run| run.run_gen != control.run_gen) {
+                    if s.active
+                        .get(&bid)
+                        .is_none_or(|run| run.run_gen != control.run_gen)
+                    {
                         return Ok(());
                     }
                     s.active.remove(&bid);

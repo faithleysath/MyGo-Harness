@@ -461,10 +461,7 @@ pub(crate) fn prev_backup_path(dest: &Path) -> io::Result<PathBuf> {
     let parent = dest
         .parent()
         .ok_or_else(|| io::Error::other("executable has no parent directory"))?;
-    let name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("mygo");
+    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("mygo");
     Ok(parent.join(format!(".{name}.prev")))
 }
 
@@ -784,9 +781,7 @@ pub(crate) fn resolve_target_binary(scope: Option<Scope>) -> io::Result<PathBuf>
     fs::canonicalize(dest)
 }
 
-pub(crate) fn effective_release_config(
-    saved: ReleaseSettings,
-) -> io::Result<(String, String)> {
+pub(crate) fn effective_release_config(saved: ReleaseSettings) -> io::Result<(String, String)> {
     let channel = override_value(None, "MYGO_RELEASE_CHANNEL")?.unwrap_or(saved.release_channel);
     let source = override_value(None, "MYGO_RELEASE_SOURCE")?.unwrap_or(saved.release_source);
     check_channel(&channel)?;
@@ -841,14 +836,13 @@ pub fn run(scope: Scope, channel: Option<String>, source: Option<String>) -> io:
     check_channel(&channel)?;
     let sources = release_sources(&source)?;
     let downloaded = runtime.block_on(release::download(
-        &sources,
-        &channel,
-        &current,
-        &asset,
-        &dir,
+        &sources, &channel, &current, &asset, &dir,
     ))?;
     let Some((version, file)) = downloaded else {
-        println!("mygo {current} {}", crate::Style::stdout().good("is up to date"));
+        println!(
+            "mygo {current} {}",
+            crate::Style::stdout().good("is up to date")
+        );
         return Ok(false);
     };
     if installed_version(&dest)? != current {

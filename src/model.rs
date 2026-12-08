@@ -373,7 +373,10 @@ fn should_retry_http(
             }
         }
         if saw_limit && all_zero {
-            return (false, Some("model quota exhausted (HTTP 429, zero rate limit)"));
+            return (
+                false,
+                Some("model quota exhausted (HTTP 429, zero rate limit)"),
+            );
         }
     }
     let transient = status.is_server_error() || matches!(status.as_u16(), 408 | 429);
@@ -650,7 +653,8 @@ fn header_i64(headers: &reqwest::header::HeaderMap, name: &str) -> Option<i64> {
 
 fn extract_upstream_headers(headers: &reqwest::header::HeaderMap) -> Option<Value> {
     let mut up = Map::new();
-    if let Some(id) = header_str(headers, "x-request-id").or_else(|| header_str(headers, "request-id"))
+    if let Some(id) =
+        header_str(headers, "x-request-id").or_else(|| header_str(headers, "request-id"))
     {
         up.insert("request_id".into(), Value::String(id));
     }
@@ -662,12 +666,36 @@ fn extract_upstream_headers(headers: &reqwest::header::HeaderMap) -> Option<Valu
     }
     let mut rl = Map::new();
     for (out_key, h1, h2) in [
-        ("limit_requests", "x-ratelimit-limit-requests", "anthropic-ratelimit-requests-limit"),
-        ("remaining_requests", "x-ratelimit-remaining-requests", "anthropic-ratelimit-requests-remaining"),
-        ("limit_tokens", "x-ratelimit-limit-tokens", "anthropic-ratelimit-tokens-limit"),
-        ("remaining_tokens", "x-ratelimit-remaining-tokens", "anthropic-ratelimit-tokens-remaining"),
-        ("remaining_input_tokens", "", "anthropic-ratelimit-input-tokens-remaining"),
-        ("remaining_output_tokens", "", "anthropic-ratelimit-output-tokens-remaining"),
+        (
+            "limit_requests",
+            "x-ratelimit-limit-requests",
+            "anthropic-ratelimit-requests-limit",
+        ),
+        (
+            "remaining_requests",
+            "x-ratelimit-remaining-requests",
+            "anthropic-ratelimit-requests-remaining",
+        ),
+        (
+            "limit_tokens",
+            "x-ratelimit-limit-tokens",
+            "anthropic-ratelimit-tokens-limit",
+        ),
+        (
+            "remaining_tokens",
+            "x-ratelimit-remaining-tokens",
+            "anthropic-ratelimit-tokens-remaining",
+        ),
+        (
+            "remaining_input_tokens",
+            "",
+            "anthropic-ratelimit-input-tokens-remaining",
+        ),
+        (
+            "remaining_output_tokens",
+            "",
+            "anthropic-ratelimit-output-tokens-remaining",
+        ),
     ] {
         let val = (!h1.is_empty())
             .then(|| header_i64(headers, h1))
@@ -678,8 +706,16 @@ fn extract_upstream_headers(headers: &reqwest::header::HeaderMap) -> Option<Valu
         }
     }
     for (out_key, h1, h2) in [
-        ("reset_requests", "x-ratelimit-reset-requests", "anthropic-ratelimit-requests-reset"),
-        ("reset_tokens", "x-ratelimit-reset-tokens", "anthropic-ratelimit-tokens-reset"),
+        (
+            "reset_requests",
+            "x-ratelimit-reset-requests",
+            "anthropic-ratelimit-requests-reset",
+        ),
+        (
+            "reset_tokens",
+            "x-ratelimit-reset-tokens",
+            "anthropic-ratelimit-tokens-reset",
+        ),
         ("retry_after", "retry-after", "retry-after-ms"),
     ] {
         let val = header_str(headers, h1).or_else(|| header_str(headers, h2));
@@ -732,7 +768,10 @@ impl CallTelemetry {
         let upload_ms = if self.body_stats.streamed.load(Ordering::Relaxed) {
             let done = self.body_stats.body_done_ms.load(Ordering::Relaxed);
             if done != crate::media::RequestBodyStats::UNSET_MS {
-                let raw = i64::try_from(done).unwrap_or(i64::MAX).saturating_sub(self.build_ms).max(0);
+                let raw = i64::try_from(done)
+                    .unwrap_or(i64::MAX)
+                    .saturating_sub(self.build_ms)
+                    .max(0);
                 Some(self.ttfb_ms.map_or(raw, |ttfb| raw.min(ttfb)))
             } else {
                 None
@@ -847,13 +886,7 @@ impl Turn<'_> {
 
     async fn save_truncated_tool(&mut self, index: u32, item: Value) -> Result<()> {
         self.app
-            .accept_truncated_tool(
-                self.bid,
-                self.input.call_id,
-                item,
-                self.out,
-                self.run_gen,
-            )
+            .accept_truncated_tool(self.bid, self.input.call_id, item, self.out, self.run_gen)
             .await?;
         self.app
             .streams
@@ -1428,9 +1461,8 @@ impl App {
             }
             let app = self.clone();
             let hard = hard.clone();
-            out.tasks.spawn(async move {
-                tools::execute(app, call_ctx, &name, &args, hard).await
-            });
+            out.tasks
+                .spawn(async move { tools::execute(app, call_ctx, &name, &args, hard).await });
             return Ok(());
         }
         let kind = if kind == "message" && item["role"] == "assistant" {

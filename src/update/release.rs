@@ -484,7 +484,14 @@ pub(crate) async fn download(
     for (idx, source) in sources.iter().enumerate() {
         let result = tokio::time::timeout(
             Duration::from_secs(900),
-            download_inner(&mut clients, source.clone(), channel, current, asset, directory),
+            download_inner(
+                &mut clients,
+                source.clone(),
+                channel,
+                current,
+                asset,
+                directory,
+            ),
         )
         .await
         .map_err(|_| io::Error::new(ErrorKind::TimedOut, "update timed out"))
