@@ -43,6 +43,7 @@ export interface SidebarProps {
   onCreate: () => void;
   onDelete: (id: string) => void;
   onOpenGlobalSearch?: () => void;
+  onOpenSkillsVfs?: () => void;
   onCycleTheme: () => void;
   onOpenSettingsTab: (tab: SettingsTabId) => void;
   onToggleCollapse: () => void;
@@ -72,6 +73,7 @@ export function Sidebar({
   onCreate,
   onDelete,
   onOpenGlobalSearch,
+  onOpenSkillsVfs,
   onCycleTheme,
   onOpenSettingsTab,
   onToggleCollapse,
@@ -618,6 +620,20 @@ export function Sidebar({
           </button>
 
           <div class="sidebar-foot">
+            {onOpenSkillsVfs && (
+              <button
+                type="button"
+                class="foot-btn"
+                title={t("Global Skills & Distributed VFS")}
+                onClick={() => {
+                  onOpenSkillsVfs();
+                  onClose();
+                }}
+              >
+                <Icon n="bookOpen" s={14} />
+                <span class="truncate">{t("Skills")}</span>
+              </button>
+            )}
             <button type="button" class="foot-btn" title={themeLabel} onClick={onCycleTheme}>
               <Icon n={themeIcon} s={14} />
               <span class="truncate">{themeLabel}</span>

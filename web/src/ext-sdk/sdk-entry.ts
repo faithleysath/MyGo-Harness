@@ -11,6 +11,8 @@ export interface MyGoExtSdk {
   apiBase: string;
   branchId: string | null;
   sessionId: string | null;
+  nodeId: string | null;
+  node: unknown;
   theme: "light" | "dark";
   locale: ExtLocale;
   api: <T = unknown>(path: string, opts?: ExtFetchOpts) => Promise<T>;
@@ -18,6 +20,7 @@ export interface MyGoExtSdk {
   subscribeTheme: (cb: (theme: "light" | "dark") => void) => () => void;
   subscribeBranch: (cb: (branchId: string | null) => void) => () => void;
   subscribeSession: (cb: (sessionId: string | null) => void) => () => void;
+  subscribeNode: (cb: (node: unknown, nodeId: string | null) => void) => () => void;
   subscribeLocale: (cb: (locale: ExtLocale) => void) => () => void;
   notify: (text: string, tone?: "default" | "ok" | "danger") => void;
   close: () => void;
@@ -30,6 +33,8 @@ declare global {
     __MYGO_BRIDGE__?: boolean;
     __MYGO_BRANCH_ID__?: string | null;
     __MYGO_SESSION_ID__?: string | null;
+    __MYGO_NODE_ID__?: string | null;
+    __MYGO_NODE__?: unknown;
     __MYGO_THEME__?: "light" | "dark";
     __MYGO_LOCALE__?: ExtLocale;
   }
@@ -107,11 +112,17 @@ export function createMyGoExtSdk(opts?: { extId?: string }): MyGoExtSdk {
     typeof window !== "undefined"
       ? window.__MYGO_BRANCH_ID__ || window.__MYGO_SESSION_ID__ || null
       : null;
+  let currentNodeId: string | null =
+    typeof window !== "undefined" && typeof window.__MYGO_NODE_ID__ === "string"
+      ? window.__MYGO_NODE_ID__
+      : null;
+  let currentNode: unknown = typeof window !== "undefined" ? (window.__MYGO_NODE__ ?? null) : null;
   applyThemeToDoc(currentTheme);
   applyLocaleToDoc(currentLocale);
 
   const themeSubs = new Set<(t: "light" | "dark") => void>();
   const branchSubs = new Set<(bid: string | null) => void>();
+  const nodeSubs = new Set<(node: unknown, nodeId: string | null) => void>();
   const localeSubs = new Set<(l: ExtLocale) => void>();
   const pendingReqs = new Map<
     string,
@@ -146,6 +157,10 @@ export function createMyGoExtSdk(opts?: { extId?: string }): MyGoExtSdk {
           currentBranchId = next;
           for (const fn of branchSubs) fn(currentBranchId);
         }
+      } else if (msg.type === "mygo:ext-node") {
+        currentNodeId = typeof msg.nodeId === "string" ? msg.nodeId : null;
+        currentNode = msg.node ?? null;
+        for (const fn of nodeSubs) fn(currentNode, currentNodeId);
       }
     });
 
@@ -252,6 +267,12 @@ export function createMyGoExtSdk(opts?: { extId?: string }): MyGoExtSdk {
     get sessionId() {
       return currentBranchId;
     },
+    get nodeId() {
+      return currentNodeId;
+    },
+    get node() {
+      return currentNode;
+    },
     get theme() {
       return currentTheme;
     },
@@ -280,6 +301,11 @@ export function createMyGoExtSdk(opts?: { extId?: string }): MyGoExtSdk {
       branchSubs.add(cb);
       cb(currentBranchId);
       return () => branchSubs.delete(cb);
+    },
+    subscribeNode(cb: (node: unknown, nodeId: string | null) => void): () => void {
+      nodeSubs.add(cb);
+      cb(currentNode, currentNodeId);
+      return () => nodeSubs.delete(cb);
     },
     subscribeLocale(cb: (locale: ExtLocale) => void): () => void {
       localeSubs.add(cb);

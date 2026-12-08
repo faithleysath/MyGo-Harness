@@ -18,6 +18,8 @@ export interface ExtFrameProps {
   extId: string;
   path: string;
   branchId: string | null;
+  nodeId?: string | null;
+  node?: unknown;
   theme: "light" | "dark";
   locale?: "zh" | "en";
   title?: string;
@@ -31,6 +33,8 @@ function rewriteSdkImportMap(
   html: string,
   extId: string,
   branchId: string | null,
+  nodeId: string | null,
+  node: unknown,
   theme: "light" | "dark",
   locale: "zh" | "en"
 ): string {
@@ -43,7 +47,8 @@ function rewriteSdkImportMap(
     .replaceAll("./__mygo_sdk/preact.mjs", preactUrl)
     .replaceAll("./__mygo_sdk/sdk.mjs", sdkUrl);
 
-  const bootScript = `<script>window.__MYGO_EXT_ID__=${JSON.stringify(extId)};window.__MYGO_API_BASE__=${JSON.stringify(apiBase)};window.__MYGO_BRIDGE__=true;window.__MYGO_BRANCH_ID__=${JSON.stringify(branchId)};window.__MYGO_SESSION_ID__=${JSON.stringify(branchId)};window.__MYGO_THEME__=${JSON.stringify(theme)};window.__MYGO_LOCALE__=${JSON.stringify(locale)};</script>`;
+  const safeJson = (v: unknown) => JSON.stringify(v).replace(/<\/script/gi, "<\\/script");
+  const bootScript = `<script>window.__MYGO_EXT_ID__=${safeJson(extId)};window.__MYGO_API_BASE__=${safeJson(apiBase)};window.__MYGO_BRIDGE__=true;window.__MYGO_BRANCH_ID__=${safeJson(branchId)};window.__MYGO_SESSION_ID__=${safeJson(branchId)};window.__MYGO_NODE_ID__=${safeJson(nodeId)};window.__MYGO_NODE__=${safeJson(node ?? null)};window.__MYGO_THEME__=${safeJson(theme)};window.__MYGO_LOCALE__=${safeJson(locale)};</script>`;
   if (patched.includes("<head>")) {
     patched = patched.replace("<head>", `<head>${bootScript}`);
   } else {
@@ -56,6 +61,8 @@ export function ExtFrame({
   extId,
   path,
   branchId,
+  nodeId = null,
+  node = null,
   theme,
   locale = "zh",
   title,
@@ -71,8 +78,8 @@ export function ExtFrame({
   const [loading, setLoading] = useState<boolean>(true);
   const [frameHeight, setFrameHeight] = useState<number>(256);
 
-  const liveRef = useRef({ theme, branchId, locale, autoHeight, onToast, onClose });
-  liveRef.current = { theme, branchId, locale, autoHeight, onToast, onClose };
+  const liveRef = useRef({ theme, branchId, nodeId, node, locale, autoHeight, onToast, onClose });
+  liveRef.current = { theme, branchId, nodeId, node, locale, autoHeight, onToast, onClose };
 
   useEffect(() => {
     let alive = true;
@@ -85,7 +92,17 @@ export function ExtFrame({
       .then((html) => {
         if (!alive) return;
         const cur = liveRef.current;
-        setSrcdoc(rewriteSdkImportMap(String(html || ""), extId, cur.branchId, cur.theme, cur.locale));
+        setSrcdoc(
+          rewriteSdkImportMap(
+            String(html || ""),
+            extId,
+            cur.branchId,
+            cur.nodeId ?? null,
+            cur.node ?? null,
+            cur.theme,
+            cur.locale
+          )
+        );
         setLoading(false);
       })
       .catch((e) => {
@@ -98,7 +115,7 @@ export function ExtFrame({
     };
   }, [extId, path]);
 
-  // Sync live theme, locale & active branch ID into sandboxed iframe
+  // Sync live theme, locale, active branch & canvas node into sandboxed iframe
   useEffect(() => {
     iframeRef.current?.contentWindow?.postMessage({ type: "mygo:ext-theme", theme }, "*");
   }, [theme]);
@@ -111,6 +128,12 @@ export function ExtFrame({
     iframeRef.current?.contentWindow?.postMessage({ type: "mygo:ext-branch", branchId }, "*");
     iframeRef.current?.contentWindow?.postMessage({ type: "mygo:ext-session", sessionId: branchId }, "*");
   }, [branchId]);
+
+  useEffect(() => {
+    if (nodeId !== null || node !== null) {
+      iframeRef.current?.contentWindow?.postMessage({ type: "mygo:ext-node", nodeId, node }, "*");
+    }
+  }, [nodeId, node]);
 
   // Host RPC bridge: executes authenticated API requests on behalf of sandboxed iframe
   // without ever exposing raw Bearer tokens or DOM access to the extension.
@@ -127,6 +150,9 @@ export function ExtFrame({
         win.postMessage({ type: "mygo:ext-locale", locale: cur.locale }, "*");
         win.postMessage({ type: "mygo:ext-branch", branchId: cur.branchId }, "*");
         win.postMessage({ type: "mygo:ext-session", sessionId: cur.branchId }, "*");
+        if (cur.nodeId !== null || cur.node !== null) {
+          win.postMessage({ type: "mygo:ext-node", nodeId: cur.nodeId, node: cur.node }, "*");
+        }
         return;
       }
       if (msg.type === "mygo:ext-resize" && cur.autoHeight && typeof msg.height === "number" && Number.isFinite(msg.height)) {

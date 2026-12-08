@@ -63,6 +63,7 @@ import { Settings } from "./Settings.tsx";
 import type { SettingsTabId } from "./Settings.tsx";
 import { SIDEBAR_DEFAULT_WIDTH, Sidebar, clampSidebarWidth } from "./Sidebar.tsx";
 import type { SidebarExtMount } from "./Sidebar.tsx";
+import { SkillsVfsModal } from "./SkillsVfsModal.tsx";
 import { emptyComposer } from "./state.ts";
 import { Timeline } from "./Timeline.tsx";
 import type { BranchInfo, ClusterStatus, MainTab, SseStatus, ThemePref } from "./types.ts";
@@ -228,6 +229,8 @@ function TopBar({
   onOpenSidebar,
   onPatchBranch,
   onForkBranch,
+  onCompactBranch,
+  onOpenSkillsVfs,
 }: {
   branch: BranchInfo | null;
   runningBranchCount: number;
@@ -247,6 +250,8 @@ function TopBar({
     patch: Partial<Pick<BranchInfo, "title" | "model_id" | "reasoning_effort" | "cache_ttl" | "head_commit_id">>
   ) => void;
   onForkBranch: (bid: string) => void;
+  onCompactBranch?: (bid: string) => void;
+  onOpenSkillsVfs?: () => void;
 }) {
   const { locale, t } = useI18n();
   const [title, setTitle] = useState(branch?.title || "");
@@ -369,6 +374,17 @@ function TopBar({
         </div>
 
         <div class="topbar-right">
+          {onOpenSkillsVfs && (
+            <button
+              type="button"
+              class="btn-ghost btn-xs"
+              title={t("Global Skills & Distributed VFS")}
+              onClick={onOpenSkillsVfs}
+            >
+              <Icon n="bookOpen" s={13} />
+              <span class="hide-mobile">{t("Skills & VFS")}</span>
+            </button>
+          )}
           {branch &&
             branchActions &&
             branchActions.map((act) => {
@@ -386,6 +402,17 @@ function TopBar({
                 </button>
               );
             })}
+          {branch && branch.head_commit_id && onCompactBranch && (
+            <button
+              type="button"
+              class="btn-ghost btn-xs"
+              title={t("Compact older turns into a checkpoint")}
+              onClick={() => onCompactBranch(branch.id)}
+            >
+              <Icon n="layers" s={12} />
+              <span class="hide-mobile">{t("Compact")}</span>
+            </button>
+          )}
           {branch && (
             <button
               type="button"
@@ -465,6 +492,11 @@ function App() {
     tab: SettingsTabId;
     branchFilter: string;
   }>({ open: false, tab: "models", branchFilter: "" });
+  const [skillsModal, setSkillsModal] = useState<{
+    open: boolean;
+    tab: "skills" | "vfs";
+    skillName: string | null;
+  }>({ open: false, tab: "skills", skillName: null });
   const [changelogOpen, setChangelogOpen] = useState(false);
   const [dismissedErrKey, setDismissedErrKey] = useState("");
   const [errExpanded, setErrExpanded] = useState(false);
@@ -587,6 +619,25 @@ function App() {
     },
     [handleCreateBranch, t]
   );
+
+  const handleCompactBranch = useCallback(
+    (bid: string) => {
+      void apiFetch(`/branches/${encodeURIComponent(bid)}/compact`, {
+        method: "POST",
+        body: { keep_recent_turns: 1 },
+      })
+        .then(() => {
+          bumpGraphRefresh();
+          showToast(t("Checkpoint created (revert it anytime to restore history)"), "ok");
+        })
+        .catch((e) => showToast(errorMessage(e), "danger"));
+    },
+    [t]
+  );
+
+  const openSkillsModal = useCallback((tab: "skills" | "vfs" = "skills", skillName: string | null = null) => {
+    setSkillsModal({ open: true, tab, skillName });
+  }, []);
 
   const handleOpenGlobalSearch = useCallback(() => {
     setActiveExtMount(null);
@@ -863,6 +914,7 @@ function App() {
               }}
               onDelete={deleteBranch}
               onOpenGlobalSearch={handleOpenGlobalSearch}
+              onOpenSkillsVfs={() => openSkillsModal("skills")}
               onCycleTheme={cycleTheme}
               onOpenSettingsTab={(tab) => openSettings(tab)}
               onToggleCollapse={toggleSidebarCollapse}
@@ -924,6 +976,8 @@ function App() {
                     onOpenSidebar={openSidebar}
                     onPatchBranch={patchBranch}
                     onForkBranch={handleForkBranch}
+                    onCompactBranch={handleCompactBranch}
+                    onOpenSkillsVfs={() => openSkillsModal("skills")}
                   />
                   {effectiveBannerErr && parsedErr && (
                     <div class="status-banner" role="alert">
@@ -989,7 +1043,9 @@ function App() {
                   {activeTab === "canvas" && (
                     <CanvasView
                       activeBranch={activeBranch}
-                      refreshNonce={store.graphRefreshNonce + store.contextRefreshNonce}
+                      hasModels={availableModelsCount > 0}
+                      theme={resolvedTheme}
+                      refreshNonce={store.graphRefreshNonce + store.contextRefreshNonce + store.vfsRefreshNonce}
                       searchOpen={canvasSearchOpen}
                       onCloseSearch={() => setCanvasSearchOpen(false)}
                       callsById={store.callsById}
@@ -1000,6 +1056,8 @@ function App() {
                       multiNode={clusterNodes.length > 1}
                       onSelectBranch={selectBranch}
                       onCreateBranch={handleCreateBranch}
+                      onOpenModels={openModelsSettings}
+                      onOpenSkillsModal={openSkillsModal}
                       onRefreshGraph={bumpGraphRefresh}
                       onToast={showToast}
                     />
@@ -1172,6 +1230,15 @@ function App() {
               open={changelogOpen}
               updateCheck={store.updateCheck}
               onClose={() => setChangelogOpen(false)}
+            />
+            <SkillsVfsModal
+              open={skillsModal.open}
+              initialTab={skillsModal.tab}
+              initialSkillName={skillsModal.skillName}
+              skillsRefreshNonce={store.skillsRefreshNonce}
+              vfsRefreshNonce={store.vfsRefreshNonce}
+              onToast={showToast}
+              onClose={() => setSkillsModal((prev) => ({ ...prev, open: false }))}
             />
             <ModalDialog
               open={Boolean(actionModalMount) && !SAFE_MODE}

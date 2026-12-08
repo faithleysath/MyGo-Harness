@@ -1,20 +1,22 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { apiFetch, errorMessage } from "./api.ts";
+import { apiFetch, errorMessage, formatAbsTime } from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
 import { Timeline } from "./Timeline.tsx";
 import type {
   BranchInfo,
+  CanvasNodeView,
   GraphCardView,
   GraphSearchResp,
   GraphSearchResult,
   HistoryItem,
   LlmCallInfo,
   ModelInfo,
+  NodeCommentView,
   RetryNotice,
   TurnDetailResp,
 } from "./types.ts";
-import { ModalDialog } from "./ui.tsx";
+import { ModalDialog, useImeGuard } from "./ui.tsx";
 
 const EMPTY_SET = new Set<string>();
 const NOOP = () => {};
@@ -92,12 +94,8 @@ export function CanvasTurnDetailModal({
     switch (card.kind) {
       case "turn":
         return t("Turn detail");
-      case "system_block":
-        return t("System block");
-      case "content_block":
-        return t("Content block");
-      case "event_source":
-        return t("Event source");
+      case "node_snapshot":
+        return t("Node snapshot");
       case "checkpoint":
         return t("Checkpoint");
       case "revert":
@@ -288,7 +286,7 @@ export function CanvasSearchModal({
               ref={inputRef}
               type="text"
               value={query}
-              placeholder={t("Search branch name, prompt, system/content block, event source, commit ID…")}
+              placeholder={t("Search notes, artifacts, skills, branches, or commits…")}
               onInput={(e) => setQuery(e.currentTarget.value)}
               onKeyDown={(e) => {
                 if (e.key === "ArrowDown") {
@@ -323,7 +321,11 @@ export function CanvasSearchModal({
                   ? t("Draft")
                   : item.type === "branch"
                     ? t("Branch")
-                    : item.kind || "commit";
+                    : item.type === "skill"
+                      ? t("Skill")
+                      : item.type === "node"
+                        ? item.kind || t("Node")
+                        : item.kind || "commit";
               return (
                 <button
                   key={`${item.type}:${item.id}`}
@@ -339,11 +341,162 @@ export function CanvasSearchModal({
                     <span class="truncate">{item.label}</span>
                     <span class="mono xs muted truncate">{item.sub}</span>
                   </div>
-                  <span class={`pill xs ${item.type === "branch" ? "pill-running" : ""}`}>{badge}</span>
+                  <span class={`pill xs ${item.type === "branch" || item.type === "node" ? "pill-running" : ""}`}>{badge}</span>
                 </button>
               );
             })}
           </div>
+        </div>
+      </div>
+    </ModalDialog>
+  );
+}
+
+export function NodeCommentsModal({
+  node,
+  onChanged,
+  onToast,
+  onClose,
+}: {
+  node: CanvasNodeView | null;
+  onChanged: () => void;
+  onToast: (text: string, tone?: "default" | "ok" | "danger") => void;
+  onClose: () => void;
+}) {
+  const { t } = useI18n();
+  const ime = useImeGuard();
+  const [comments, setComments] = useState<NodeCommentView[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [body, setBody] = useState("");
+  const [posting, setPosting] = useState(false);
+
+  const load = async (nid: string) => {
+    setLoading(true);
+    try {
+      const res = await apiFetch<{ comments: NodeCommentView[] }>(
+        `/canvas/nodes/${encodeURIComponent(nid)}/comments`
+      );
+      setComments(res.comments || []);
+    } catch (e) {
+      onToast(errorMessage(e), "danger");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!node) {
+      setComments([]);
+      setBody("");
+      return;
+    }
+    void load(node.id);
+  }, [node?.id]);
+
+  const submit = async () => {
+    if (!node || !body.trim() || posting) return;
+    setPosting(true);
+    try {
+      await apiFetch(`/canvas/nodes/${encodeURIComponent(node.id)}/comments`, {
+        method: "POST",
+        body: { body: body.trim(), anchor: {}, author: "user" },
+      });
+      setBody("");
+      onChanged();
+      await load(node.id);
+    } catch (e) {
+      onToast(errorMessage(e), "danger");
+    } finally {
+      setPosting(false);
+    }
+  };
+
+  return (
+    <ModalDialog
+      open={Boolean(node)}
+      onClose={onClose}
+      ariaLabel={node ? `${t("Comments")} — ${node.title}` : t("Comments")}
+      className="modal modal-compact"
+    >
+      <div class="modal-head">
+        <div class="row gap-1 truncate">
+          <Icon n="message" s={14} />
+          <span class="modal-title truncate">{node?.title || t("Comments")}</span>
+        </div>
+        <button type="button" class="btn-icon btn-xs" aria-label={t("Close")} onClick={onClose}>
+          <Icon n="x" s={14} />
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="tab-stack">
+          <textarea
+            class="canvas-inline-textarea"
+            rows={2}
+            placeholder={t("Add a comment for teammates or Agent… (⌘Enter)")}
+            value={body}
+            onCompositionStart={ime.onCompositionStart}
+            onCompositionEnd={ime.onCompositionEnd}
+            onInput={(e) => setBody(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !ime.isImeEnter(e)) {
+                e.preventDefault();
+                void submit();
+              }
+            }}
+          />
+          <div class="row" style="justify-content:flex-end">
+            <button type="button" class="btn-primary btn-xs" disabled={posting || !body.trim()} onClick={() => void submit()}>
+              {posting ? t("Posting…") : t("Post comment")}
+            </button>
+          </div>
+          {loading ? (
+            <div class="muted small">{t("Loading…")}</div>
+          ) : comments.length === 0 ? (
+            <div class="muted small">{t("No comments yet.")}</div>
+          ) : (
+            <div class="wb-comments-list" style="max-height:300px;overflow-y:auto">
+              {comments.map((c) => (
+                <div key={c.id} class={`wb-comment-card ${c.status !== "open" ? "is-resolved" : ""}`}>
+                  <div class="wb-comment-top">
+                    <span class="xs muted">{c.author === "agent" ? "Agent" : t("You")} · {formatAbsTime(c.created_at)}</span>
+                    <div class="row gap-1">
+                      <button
+                        type="button"
+                        class="btn-ghost btn-xs"
+                        onClick={async () => {
+                          await apiFetch(`/canvas/comments/${encodeURIComponent(c.id)}`, {
+                            method: "PATCH",
+                            body: { status: c.status === "open" ? "resolved" : "open" },
+                          });
+                          onChanged();
+                          if (node) await load(node.id);
+                        }}
+                      >
+                        {c.status === "open" ? t("Resolve") : t("Reopen")}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn-icon btn-xs"
+                        onClick={async () => {
+                          await apiFetch(`/canvas/comments/${encodeURIComponent(c.id)}`, { method: "DELETE" });
+                          onChanged();
+                          if (node) await load(node.id);
+                        }}
+                      >
+                        <Icon n="trash" s={12} />
+                      </button>
+                    </div>
+                  </div>
+                  <p class="wb-comment-body">{c.body}</p>
+                  {c.reply && (
+                    <div class="wb-comment-reply">
+                      <span class="xs" style="font-weight:600;color:var(--accent)">Agent:</span> {c.reply}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     </ModalDialog>

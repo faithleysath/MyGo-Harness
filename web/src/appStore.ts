@@ -86,6 +86,8 @@ export interface AppState {
   callsById: Map<string, LlmCallInfo>;
   contextRefreshNonce: number;
   graphRefreshNonce: number;
+  vfsRefreshNonce: number;
+  skillsRefreshNonce: number;
   sseStatus: SseStatus;
   globalSseStatus: SseStatus;
   bannerErr: string;
@@ -125,6 +127,8 @@ function initialState(): AppState {
     callsById: new Map(),
     contextRefreshNonce: 0,
     graphRefreshNonce: 0,
+    vfsRefreshNonce: 0,
+    skillsRefreshNonce: 0,
     sseStatus: "open",
     globalSseStatus: "open",
     bannerErr: "",
@@ -949,14 +953,28 @@ function startGlobal(): void {
         sync.onEvent(name, data as BranchStatusEvent);
       } else if (name === "branch.deleted") {
         sync.onEvent(name, data as BranchDeletedEvent);
-      } else if (name === "graph.changed") {
+      } else if (name === "graph.changed" || name === "node.created" || name === "node.updated" || name === "node.deleted") {
         patchState((cur) => ({ graphRefreshNonce: cur.graphRefreshNonce + 1 }));
+      } else if (name === "vfs.updated") {
+        patchState((cur) => ({
+          vfsRefreshNonce: cur.vfsRefreshNonce + 1,
+          graphRefreshNonce:
+            data && typeof data === "object" && typeof (data as { path?: unknown }).path === "string" && (data as { path: string }).path.startsWith("/artifacts/")
+              ? cur.graphRefreshNonce + 1
+              : cur.graphRefreshNonce,
+        }));
+      } else if (name === "skills.updated") {
+        patchState((cur) => ({
+          skillsRefreshNonce: cur.skillsRefreshNonce + 1,
+          vfsRefreshNonce: cur.vfsRefreshNonce + 1,
+        }));
       } else if (
         name === "catalog.updated" ||
         name === "extension.updated" ||
         name === "extension.deleted"
       ) {
         void loadCatalog().catch(() => {});
+        patchState((cur) => ({ graphRefreshNonce: cur.graphRefreshNonce + 1 }));
       } else if (name === "cluster.updated") {
         void refreshClusterBadge();
       } else if (name === "mcp.updated") {

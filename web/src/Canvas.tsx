@@ -1,11 +1,15 @@
-import type { TargetedKeyboardEvent } from "preact";
+import type { ComponentChildren, TargetedKeyboardEvent } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { apiFetch, errorMessage, formatCost, makeIdempotencyKey, scopedStorageKey } from "./api.ts";
-import { CanvasSearchModal, CanvasTurnDetailModal } from "./CanvasModals.tsx";
+import { ArtifactWorkbench } from "./ArtifactWorkbench.tsx";
+import { CanvasSearchModal, CanvasTurnDetailModal, NodeCommentsModal } from "./CanvasModals.tsx";
 import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
+import { LiveNodeCard } from "./LiveNodeCard.tsx";
 import type {
   BranchInfo,
+  CanvasLinkView,
+  CanvasNodeView,
   GlobalGraphView,
   GraphBranchPointer,
   GraphCardView,
@@ -13,52 +17,50 @@ import type {
   GraphSearchResult,
   LlmCallInfo,
   ModelInfo,
+  NodeKindDescriptor,
   RetryNotice,
 } from "./types.ts";
-import { useImeGuard } from "./ui.tsx";
+import { ModalDialog, useImeGuard } from "./ui.tsx";
 
 const CARD_W = 296;
-const DRAFT_CARD_W = 316;
+const DRAFT_CARD_W = 324;
 const MIN_SCALE = 0.16;
 const MAX_SCALE = 2.2;
 const LOD_ZOOM = 0.36;
-const CULL_MARGIN = 360;
+const CULL_MARGIN = 400;
 
-type PaletteKind = "draft_turn" | "system_block" | "content_block" | "event_source" | "draft_checkpoint";
+type PaletteKind = "note" | "artifact" | "table" | "attachment" | "draft_turn" | string;
 
 interface LocalDraftNode {
   id: string;
-  kind: PaletteKind;
+  kind: "draft_turn";
   x: number;
   y: number;
   parentIds: string[]; // commit_ids
+  nodeIds: string[]; // live canvas_node ids (cnd_*)
   title: string;
   text: string;
-  source?: string;
   runMode?: "continue" | "new" | null;
   createdAt: number;
 }
 
-interface InlineEditState {
-  title: string;
-  text: string;
-  source: string;
-  saving: boolean;
-}
-
 interface WireDragState {
-  fromCardId: string;
-  fromCommitId: string;
+  fromType: "commit" | "live_node";
+  fromId: string; // card_id or cnd_id
+  fromCommitId?: string;
   startX: number;
   startY: number;
   curX: number;
   curY: number;
-  targetId: string | null; // card_id or local draft id
-  dropState: "none" | "valid" | "warn" | "invalid";
+  targetId: string | null;
+  targetType: "draft" | "live_node" | "commit" | null;
+  dropState: "none" | "valid" | "invalid";
 }
 
 interface PaletteDragState {
   kind: PaletteKind;
+  label: string;
+  color?: string;
   pointerId: number;
   startX: number;
   startY: number;
@@ -68,13 +70,146 @@ interface PaletteDragState {
   targetCardId: string | null;
 }
 
-function isResourceKind(kind: string): boolean {
-  return kind === "system_block" || kind === "content_block" || kind === "event_source";
+interface PendingArtifactDrop {
+  x: number;
+  y: number;
 }
 
-function cardWidth(kind: string): number {
-  return kind === "draft_turn" ? DRAFT_CARD_W : CARD_W;
+interface ArtifactStarter {
+  type: "html" | "slides" | "markdown" | "svg";
+  label: string;
+  desc: string;
+  title: string;
+  entry: string;
+  files: Record<string, string>;
 }
+
+const ARTIFACT_STARTERS: ArtifactStarter[] = [
+  {
+    type: "html",
+    label: "Interactive HTML",
+    desc: "Live sandboxed web page, app, or dashboard",
+    title: "Interactive Page",
+    entry: "index.html",
+    files: {
+      "index.html": `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Interactive Page</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main class="hero">
+    <span class="badge">LIVE ARTIFACT</span>
+    <h1>Spatial Workspace</h1>
+    <p>Edit code in Split view, toggle <strong>Pin Comment</strong> to annotate any element, or ask your Agent to iterate.</p>
+    <div class="actions">
+      <button id="cta" type="button">Clicks: 0</button>
+    </div>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>`,
+      "style.css": `*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;font-family:-apple-system,BlinkMacSystemFont,'Inter',sans-serif;background:linear-gradient(135deg,#f8fafc 0%,#eef2ff 100%);color:#0f172a;padding:24px}
+.hero{max-width:520px;background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:32px;box-shadow:0 12px 36px rgba(15,23,42,.08)}
+.badge{display:inline-block;padding:4px 10px;border-radius:999px;background:#eef2ff;color:#4f46e5;font-size:11px;font-weight:700;letter-spacing:.06em}
+h1{margin:14px 0 10px;font-size:28px;line-height:1.15;letter-spacing:-.02em}
+p{margin:0 0 22px;color:#475569;line-height:1.6;font-size:15px}
+button{padding:10px 18px;border:none;border-radius:10px;background:#4f46e5;color:#fff;font-size:14px;font-weight:600;cursor:pointer;transition:transform .12s,background .12s}
+button:hover{background:#4338ca;transform:translateY(-1px)}`,
+      "app.js": `let count = 0;
+const btn = document.getElementById('cta');
+btn?.addEventListener('click', () => {
+  count += 1;
+  btn.textContent = 'Clicks: ' + count;
+});`,
+    },
+  },
+  {
+    type: "slides",
+    label: "Slides Deck",
+    desc: "16:9 structured presentation deck (deck.json)",
+    title: "Product Pitch Deck",
+    entry: "deck.json",
+    files: {
+      "deck.json": JSON.stringify(
+        {
+          title: "Product Pitch Deck",
+          slides: [
+            {
+              eyebrow: "INTRO",
+              title: "Spatial AI Collaboration",
+              subtitle: "Notes, Artifacts, and Agents on one infinite canvas.",
+              bullets: [
+                "Live WYSIWYG previews directly on canvas",
+                "Anchored comments & one-click Agent iteration",
+                "Local-first SQLite VFS synced across nodes",
+              ],
+            },
+            {
+              eyebrow: "ARCHITECTURE",
+              title: "Mutable Workspace, Frozen History",
+              bullets: [
+                "Edit notes & artifacts freely without breaking LLM cache",
+                "Zero-copy CoW forks for side-by-side A/B exploration",
+                "Extensible plugin node kinds for real-world tools",
+              ],
+            },
+          ],
+        },
+        null,
+        2
+      ),
+    },
+  },
+  {
+    type: "markdown",
+    label: "Markdown Doc",
+    desc: "Long-form article or RFC with paragraph comments",
+    title: "Design Document",
+    entry: "README.md",
+    files: {
+      "README.md": `# Design Document
+
+## Goal
+Describe what we are building and why it matters.
+
+## Proposal
+Outline key user flows, trade-offs, and milestones. Toggle **Pin Comment** in the Workbench to annotate any section for teammates or your Agent.
+
+## Next Steps
+- Gather feedback on open questions
+- Prototype and compare A/B variants
+`,
+    },
+  },
+  {
+    type: "svg",
+    label: "SVG Graphic",
+    desc: "Scalable vector diagram, logo, or architecture chart",
+    title: "Vector Diagram",
+    entry: "diagram.svg",
+    files: {
+      "diagram.svg": `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 240">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#0ea5e9"/>
+    </linearGradient>
+  </defs>
+  <rect width="480" height="240" rx="18" fill="#0f172a"/>
+  <rect x="44" y="76" width="132" height="88" rx="14" fill="url(#g)"/>
+  <text x="110" y="126" fill="#fff" font-family="system-ui" font-size="16" font-weight="700" text-anchor="middle">Canvas</text>
+  <path d="M188 120 H292" stroke="#94a3b8" stroke-width="3" stroke-dasharray="6 5"/>
+  <rect x="304" y="76" width="132" height="88" rx="14" fill="#1e293b" stroke="#6366f1" stroke-width="2"/>
+  <text x="370" y="126" fill="#e2e8f0" font-family="system-ui" font-size="16" font-weight="700" text-anchor="middle">Agent</text>
+</svg>`,
+    },
+  },
+];
 
 function estCardHeight(card: GraphCardView): number {
   if (card.kind === "turn") {
@@ -83,14 +218,12 @@ function estCardHeight(card: GraphCardView): number {
     const steerH = (card.steers?.length || 0) * 44;
     return (hasUser && hasAsst ? 216 : 160) + steerH;
   }
-  if (card.kind === "checkpoint" || card.kind === "revert") return 152;
-  return 156;
+  return 152;
 }
 
 function estDraftHeight(d: LocalDraftNode): number {
-  if (d.kind === "draft_turn") return 216;
-  if (d.kind === "draft_checkpoint") return 134;
-  return 236;
+  const chipRows = Math.ceil((d.parentIds.length + d.nodeIds.length) / 2);
+  return 216 + chipRows * 16;
 }
 
 function bezierEdgePath(
@@ -138,24 +271,6 @@ function wireBezierPath(x1: number, y1: number, x2: number, y2: number): string 
   return `M ${x1} ${y1} C ${x1} ${y1 + ctrl}, ${x2} ${y2 - ctrl}, ${x2} ${y2}`;
 }
 
-function extractBlockFields(card: GraphCardView): { title: string; text: string; source: string } {
-  const p = card.payload || {};
-  const title = typeof p.title === "string" ? p.title : card.title || "";
-  const source = typeof p.source === "string" ? p.source : card.source || "custom-event";
-  if (card.kind === "system_block" || card.kind === "event_source") {
-    const text = typeof p.text === "string" ? p.text : card.text_preview || "";
-    return { title, text, source };
-  }
-  if (Array.isArray(p.content)) {
-    const texts: string[] = [];
-    for (const blk of p.content as Array<{ text?: unknown }>) {
-      if (blk && typeof blk.text === "string") texts.push(blk.text);
-    }
-    return { title, text: texts.join("\n\n"), source };
-  }
-  return { title, text: typeof p.text === "string" ? p.text : card.text_preview || "", source };
-}
-
 function computeAutoLayout(cards: GraphCardView[], edges: GraphEdgeView[]): Map<string, { x: number; y: number }> {
   const result = new Map<string, { x: number; y: number }>();
   if (cards.length === 0) return result;
@@ -181,20 +296,10 @@ function computeAutoLayout(cards: GraphCardView[], edges: GraphEdgeView[]): Map<
     }
   }
 
-  const isolatedBlocks: GraphCardView[] = [];
-  const mainCards: GraphCardView[] = [];
-  for (const c of cards) {
-    if (isResourceKind(c.kind) && (parents.get(c.card_id)?.length || 0) === 0 && (children.get(c.card_id)?.length || 0) === 0) {
-      isolatedBlocks.push(c);
-    } else {
-      mainCards.push(c);
-    }
-  }
-
   const level = new Map<string, number>();
   const queue: string[] = [];
   const remIn = new Map(inDegree);
-  for (const c of mainCards) {
+  for (const c of cards) {
     if ((remIn.get(c.card_id) || 0) === 0) {
       level.set(c.card_id, 0);
       queue.push(c.card_id);
@@ -212,14 +317,12 @@ function computeAutoLayout(cards: GraphCardView[], edges: GraphEdgeView[]): Map<
       if (deg === 0) queue.push(v);
     }
   }
-  for (const c of mainCards) {
-    if (!level.has(c.card_id)) {
-      level.set(c.card_id, Math.max(0, c.depth));
-    }
+  for (const c of cards) {
+    if (!level.has(c.card_id)) level.set(c.card_id, Math.max(0, c.depth));
   }
 
   const layers = new Map<number, GraphCardView[]>();
-  for (const c of mainCards) {
+  for (const c of cards) {
     const lv = level.get(c.card_id) || 0;
     if (!layers.has(lv)) layers.set(lv, []);
     layers.get(lv)!.push(c);
@@ -256,26 +359,12 @@ function computeAutoLayout(cards: GraphCardView[], edges: GraphEdgeView[]): Map<
     });
     curY += maxRowH + ROW_GAP;
   }
-
-  if (isolatedBlocks.length > 0) {
-    let maxX = 0;
-    for (const pos of result.values()) {
-      if (pos.x > maxX) maxX = pos.x;
-    }
-    const railX = mainCards.length > 0 ? Math.round(maxX + DX + 30) : 0;
-    isolatedBlocks
-      .sort((a, b) => a.created_at - b.created_at || a.card_id.localeCompare(b.card_id))
-      .forEach((c, i) => {
-        result.set(c.card_id, { x: railX, y: Math.round(i * 180) });
-      });
-  }
-
   return result;
 }
 
 function loadSavedCamera(): { tx: number; ty: number; scale: number } | null {
   try {
-    const raw = localStorage.getItem(scopedStorageKey("mygo_canvas_cam_v6"));
+    const raw = localStorage.getItem(scopedStorageKey("mygo_canvas_cam_v7"));
     if (!raw) return null;
     const c = JSON.parse(raw);
     if (c && Number.isFinite(c.tx) && Number.isFinite(c.ty) && Number.isFinite(c.scale)) {
@@ -291,10 +380,14 @@ function loadSavedCamera(): { tx: number; ty: number; scale: number } | null {
 
 function loadSavedDrafts(): LocalDraftNode[] {
   try {
-    const raw = localStorage.getItem(scopedStorageKey("mygo_canvas_drafts_v6"));
+    const raw = localStorage.getItem(scopedStorageKey("mygo_canvas_drafts_v7"));
     if (!raw) return [];
     const arr = JSON.parse(raw);
-    if (Array.isArray(arr)) return arr as LocalDraftNode[];
+    if (Array.isArray(arr)) {
+      return arr
+        .filter((d) => d && d.kind === "draft_turn")
+        .map((d) => ({ ...d, parentIds: Array.isArray(d.parentIds) ? d.parentIds : [], nodeIds: Array.isArray(d.nodeIds) ? d.nodeIds : [] }));
+    }
   } catch {}
   return [];
 }
@@ -307,6 +400,8 @@ function nextDraftId(): string {
 
 export interface CanvasViewProps {
   activeBranch: BranchInfo | null;
+  hasModels: boolean;
+  theme: "light" | "dark";
   refreshNonce: number;
   searchOpen: boolean;
   onCloseSearch: () => void;
@@ -318,12 +413,16 @@ export interface CanvasViewProps {
   multiNode?: boolean;
   onSelectBranch: (bid: string) => void;
   onCreateBranch: (opts?: { title?: string; from_branch_id?: string; head_commit_id?: string; select?: boolean }) => Promise<BranchInfo | null>;
+  onOpenModels: () => void;
+  onOpenSkillsModal: (tab?: "skills" | "vfs", skillName?: string | null) => void;
   onRefreshGraph: () => void;
   onToast: (text: string, tone?: "default" | "ok" | "danger") => void;
 }
 
 export function CanvasView({
   activeBranch,
+  hasModels,
+  theme,
   refreshNonce,
   searchOpen,
   onCloseSearch,
@@ -335,6 +434,8 @@ export function CanvasView({
   multiNode,
   onSelectBranch,
   onCreateBranch,
+  onOpenModels,
+  onOpenSkillsModal,
   onRefreshGraph,
   onToast,
 }: CanvasViewProps) {
@@ -348,30 +449,32 @@ export function CanvasView({
   const [vpSize, setVpSize] = useState({ w: 1200, h: 800 });
 
   const savedCam = useMemo(() => loadSavedCamera(), []);
-  const [cam, setCam] = useState(() => savedCam ?? { tx: 220, ty: 80, scale: 0.92 });
+  const [cam, setCam] = useState(() => savedCam ?? { tx: 220, ty: 80, scale: 0.94 });
   const camRef = useRef(cam);
   camRef.current = cam;
   const didInitialFitRef = useRef(Boolean(savedCam));
   const saveCamTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Local spatial drafts (Draft QA, Draft Checkpoint, unsaved new Resource blocks)
+  // Local spatial QA Drafts
   const [drafts, setDrafts] = useState<LocalDraftNode[]>(() => loadSavedDrafts());
   const draftsRef = useRef(drafts);
   draftsRef.current = drafts;
 
   useEffect(() => {
     try {
-      localStorage.setItem(scopedStorageKey("mygo_canvas_drafts_v6"), JSON.stringify(drafts));
+      localStorage.setItem(scopedStorageKey("mygo_canvas_drafts_v7"), JSON.stringify(drafts));
     } catch {}
   }, [drafts]);
 
-  // Inline editing for existing server resource blocks
-  const [editingBlocks, setEditingBlocks] = useState<Record<string, InlineEditState>>({});
   const [runningDraftIds, setRunningDraftIds] = useState<Record<string, boolean>>({});
-  const [busyActionId, setBusyActionId] = useState<string | null>(null);
+  const [workbenchNodeId, setWorkbenchNodeId] = useState<string | null>(null);
+  const [commentsNode, setCommentsNode] = useState<CanvasNodeView | null>(null);
+  const [pendingArtifactDrop, setPendingArtifactDrop] = useState<PendingArtifactDrop | null>(null);
 
-  // Drag position overrides & height cache
+  // Drag position / resize overrides & measured heights
   const [localPos, setLocalPos] = useState<Record<string, { x: number; y: number }>>({});
+  const [livePos, setLivePos] = useState<Record<string, { x: number; y: number }>>({});
+  const [liveSize, setLiveSize] = useState<Record<string, { w: number; h: number }>>({});
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [flashCardId, setFlashCardId] = useState<string | null>(null);
   const cardHeightsRef = useRef<Map<string, number>>(new Map());
@@ -389,13 +492,23 @@ export function CanvasView({
   const cardDragRef = useRef<{
     pointerId: number;
     id: string;
-    isDraft: boolean;
+    kind: "commit" | "draft" | "live_node";
     startClientX: number;
     startClientY: number;
     origX: number;
     origY: number;
     moved: boolean;
     altClonePending: boolean;
+  } | null>(null);
+  const resizeDragRef = useRef<{
+    pointerId: number;
+    nodeId: string;
+    startClientX: number;
+    startClientY: number;
+    origW: number;
+    origH: number;
+    origX: number;
+    origY: number;
   } | null>(null);
   const suppressClickRef = useRef(false);
 
@@ -409,17 +522,19 @@ export function CanvasView({
 
   const [selectedEdge, setSelectedEdge] = useState<
     | { kind: "server"; edge: GraphEdgeView }
-    | { kind: "draft"; draftId: string; parentCommitId: string; ord: number }
+    | { kind: "draft_commit"; draftId: string; parentCommitId: string; ord: number }
+    | { kind: "draft_node"; draftId: string; nodeId: string }
+    | { kind: "canvas_link"; link: CanvasLinkView }
     | null
   >(null);
   const [detailCard, setDetailCard] = useState<GraphCardView | null>(null);
 
-  // Persist camera with debounce
+  // Persist camera
   useEffect(() => {
     if (saveCamTimerRef.current) clearTimeout(saveCamTimerRef.current);
     saveCamTimerRef.current = setTimeout(() => {
       try {
-        localStorage.setItem(scopedStorageKey("mygo_canvas_cam_v6"), JSON.stringify(cam));
+        localStorage.setItem(scopedStorageKey("mygo_canvas_cam_v7"), JSON.stringify(cam));
       } catch {}
     }, 150);
     return () => {
@@ -431,7 +546,6 @@ export function CanvasView({
     if (measureRafRef.current) cancelAnimationFrame(measureRafRef.current);
   }, []);
 
-  // Fetch global graph (re-fetches whenever activeBranch or refreshNonce changes)
   const fetchGraph = useCallback(
     async (signal?: AbortSignal) => {
       try {
@@ -456,7 +570,6 @@ export function CanvasView({
     return () => ctrl.abort();
   }, [fetchGraph, refreshNonce]);
 
-  // Track viewport size for virtual culling & fitView
   useEffect(() => {
     const el = viewportRef.current;
     if (!el) return;
@@ -470,8 +583,19 @@ export function CanvasView({
   const cards = graph?.cards ?? [];
   const edges = graph?.edges ?? [];
   const graphBranches = graph?.branches ?? [];
+  const liveNodes = graph?.live_nodes ?? [];
+  const canvasLinks = graph?.canvas_links ?? [];
+  const nodeEdges = graph?.node_edges ?? [];
+  const nodeKinds = graph?.node_kinds ?? [];
+
+  const descriptorByKind = useMemo(
+    () => new Map<string, NodeKindDescriptor>(nodeKinds.map((k) => [k.kind, k])),
+    [nodeKinds]
+  );
+  const pluginKinds = useMemo(() => nodeKinds.filter((k) => !k.builtin), [nodeKinds]);
 
   const cardById = useMemo(() => new Map(cards.map((c) => [c.card_id, c])), [cards]);
+  const liveNodeById = useMemo(() => new Map(liveNodes.map((n) => [n.id, n])), [liveNodes]);
   const cardByCommitId = useMemo(() => {
     const m = new Map<string, GraphCardView>();
     for (const c of cards) {
@@ -537,10 +661,24 @@ export function CanvasView({
     [localPos, autoLayoutMap]
   );
 
-  const getHeight = useCallback(
-    (id: string, fallback: number) => cardHeightsRef.current.get(id) ?? fallback,
-    []
+  const getLivePos = useCallback(
+    (n: CanvasNodeView) => livePos[n.id] ?? { x: n.layout?.x ?? 0, y: n.layout?.y ?? 0 },
+    [livePos]
   );
+
+  const getLiveSize = useCallback(
+    (n: CanvasNodeView) => {
+      if (liveSize[n.id]) return liveSize[n.id];
+      const d = descriptorByKind.get(n.kind);
+      return {
+        w: Math.max(240, n.layout?.w || d?.default_w || 340),
+        h: Math.max(160, n.layout?.h || d?.default_h || 240),
+      };
+    },
+    [liveSize, descriptorByKind]
+  );
+
+  const getHeight = useCallback((id: string, fallback: number) => cardHeightsRef.current.get(id) ?? fallback, []);
 
   const screenToWorld = useCallback((clientX: number, clientY: number) => {
     const rect = viewportRef.current?.getBoundingClientRect();
@@ -556,16 +694,17 @@ export function CanvasView({
       let y = Math.round(wantY);
       const taken: Array<{ x: number; y: number }> = [];
       for (const c of cards) taken.push(getServerPos(c));
+      for (const n of liveNodes) taken.push(getLivePos(n));
       for (const d of draftsRef.current) taken.push({ x: d.x, y: d.y });
       for (let attempt = 0; attempt < 24; attempt += 1) {
         const hit = taken.some((p) => Math.abs(p.x - x) < 42 && Math.abs(p.y - y) < 42);
         if (!hit) break;
-        x += 34;
-        y += 34;
+        x += 36;
+        y += 36;
       }
       return { x, y };
     },
-    [cards, getServerPos]
+    [cards, liveNodes, getServerPos, getLivePos]
   );
 
   const zoomAround = useCallback((factor: number, clientX?: number, clientY?: number) => {
@@ -585,13 +724,14 @@ export function CanvasView({
   }, []);
 
   const fitView = useCallback(
-    (targetCards?: GraphCardView[]) => {
+    (targetCards?: GraphCardView[], targetLive?: CanvasNodeView[]) => {
       const list = targetCards ?? cards;
+      const lives = targetLive ?? liveNodes;
       const el = viewportRef.current;
       const vw = el?.clientWidth || vpSize.w;
       const vh = el?.clientHeight || vpSize.h;
-      if (list.length === 0 && draftsRef.current.length === 0) {
-        setCam({ tx: vw / 2 - CARD_W / 2, ty: 100, scale: 1 });
+      if (list.length === 0 && lives.length === 0 && draftsRef.current.length === 0) {
+        setCam({ tx: vw / 2 - 180, ty: 100, scale: 1 });
         return;
       }
       const fallbackLayout = targetCards ? computeAutoLayout(targetCards, edges) : autoLayoutMap;
@@ -611,15 +751,23 @@ export function CanvasView({
         maxX = Math.max(maxX, p.x + CARD_W);
         maxY = Math.max(maxY, p.y + h);
       }
+      for (const n of lives) {
+        const p = getLivePos(n);
+        const s = getLiveSize(n);
+        const h = cardHeightsRef.current.get(n.id) ?? s.h;
+        minX = Math.min(minX, p.x);
+        minY = Math.min(minY, p.y);
+        maxX = Math.max(maxX, p.x + s.w);
+        maxY = Math.max(maxY, p.y + h);
+      }
       for (const d of draftsRef.current) {
-        const w = cardWidth(d.kind);
         const h = cardHeightsRef.current.get(d.id) ?? estDraftHeight(d);
         minX = Math.min(minX, d.x);
         minY = Math.min(minY, d.y);
-        maxX = Math.max(maxX, d.x + w);
+        maxX = Math.max(maxX, d.x + DRAFT_CARD_W);
         maxY = Math.max(maxY, d.y + h);
       }
-      const pad = 88;
+      const pad = 96;
       const bw = Math.max(CARD_W, maxX - minX);
       const bh = Math.max(180, maxY - minY);
       const s = Math.max(MIN_SCALE, Math.min(1.0, Math.min((vw - pad * 2) / bw, (vh - pad * 2) / bh)));
@@ -627,18 +775,17 @@ export function CanvasView({
       const ty = (vh - bh * s) / 2 - minY * s;
       setCam({ tx, ty, scale: Number(s.toFixed(3)) });
     },
-    [cards, edges, autoLayoutMap, localPos, vpSize.h, vpSize.w]
+    [cards, liveNodes, edges, autoLayoutMap, localPos, getLivePos, getLiveSize, vpSize.h, vpSize.w]
   );
 
-  // Initial auto-fit only when user has no persisted camera
   useEffect(() => {
     if (!graph || didInitialFitRef.current) return;
     didInitialFitRef.current = true;
-    fitView(graph.cards);
+    fitView(graph.cards, graph.live_nodes || []);
   }, [graph, fitView]);
 
   const flyToPosition = useCallback(
-    (x: number, y: number, w = CARD_W, h = 160, highlightId?: string) => {
+    (x: number, y: number, w = CARD_W, h = 180, highlightId?: string) => {
       const el = viewportRef.current;
       const vw = el?.clientWidth || vpSize.w;
       const vh = el?.clientHeight || vpSize.h;
@@ -656,20 +803,27 @@ export function CanvasView({
     [vpSize.h, vpSize.w]
   );
 
-  const flyToCard = useCallback(
-    (cardId: string) => {
-      const c = cardById.get(cardId);
+  const flyToAny = useCallback(
+    (id: string) => {
+      const ln = liveNodeById.get(id);
+      if (ln) {
+        const p = getLivePos(ln);
+        const s = getLiveSize(ln);
+        flyToPosition(p.x, p.y, s.w, getHeight(ln.id, s.h), ln.id);
+        return;
+      }
+      const c = cardById.get(id);
       if (c) {
         const p = getServerPos(c);
         flyToPosition(p.x, p.y, CARD_W, getHeight(c.card_id, estCardHeight(c)), c.card_id);
         return;
       }
-      const d = draftsRef.current.find((x) => x.id === cardId);
+      const d = draftsRef.current.find((x) => x.id === id);
       if (d) {
-        flyToPosition(d.x, d.y, cardWidth(d.kind), getHeight(d.id, estDraftHeight(d)), d.id);
+        flyToPosition(d.x, d.y, DRAFT_CARD_W, getHeight(d.id, estDraftHeight(d)), d.id);
       }
     },
-    [cardById, getServerPos, getHeight, flyToPosition]
+    [liveNodeById, cardById, getLivePos, getLiveSize, getServerPos, getHeight, flyToPosition]
   );
 
   const focusActiveBranch = useCallback(() => {
@@ -680,18 +834,15 @@ export function CanvasView({
     const ptr = graphBranches.find((b) => b.id === activeBranch.id);
     const headCardId =
       ptr?.head_card_id || (activeBranch.head_commit_id ? cardByCommitId.get(activeBranch.head_commit_id)?.card_id : null);
-    if (headCardId) flyToCard(headCardId);
+    if (headCardId) flyToAny(headCardId);
     else fitView();
-  }, [activeBranch, graphBranches, cardByCommitId, flyToCard, fitView]);
+  }, [activeBranch, graphBranches, cardByCommitId, flyToAny, fitView]);
 
-  const persistLayout = useCallback(
+  const persistCommitLayout = useCallback(
     async (entries: Array<{ commit_id: string; x: number; y: number }>, silent = true) => {
       if (entries.length === 0) return;
       try {
-        await apiFetch("/graph/layout", {
-          method: "PATCH",
-          body: { layouts: entries },
-        });
+        await apiFetch("/graph/layout", { method: "PATCH", body: { layouts: entries } });
         if (!silent) onToast(t("Layout updated"), "ok");
       } catch (e) {
         onToast(errorMessage(e), "danger");
@@ -700,25 +851,53 @@ export function CanvasView({
     [onToast, t]
   );
 
+  const persistLiveNodeLayout = useCallback(
+    async (layouts: Array<{ id: string; x: number; y: number; w?: number; h?: number }>) => {
+      if (layouts.length === 0) return;
+      try {
+        await apiFetch("/canvas/nodes/layout", { method: "PATCH", body: { layouts } });
+      } catch (e) {
+        onToast(errorMessage(e), "danger");
+      }
+    },
+    [onToast]
+  );
+
   const handleAutoLayout = useCallback(async () => {
-    if (!graph || graph.cards.length === 0) return;
+    if (!graph) return;
     const posMap = computeAutoLayout(graph.cards, graph.edges);
     const nextLocal: Record<string, { x: number; y: number }> = {};
     const payload: Array<{ commit_id: string; x: number; y: number }> = [];
+    let minCommitX = 0;
     for (const [cid, pos] of posMap.entries()) {
       const card = cardById.get(cid);
       nextLocal[cid] = pos;
+      minCommitX = Math.min(minCommitX, pos.x);
       payload.push({ commit_id: card?.root_commit_id || cid, x: pos.x, y: pos.y });
     }
     setLocalPos(nextLocal);
-    await persistLayout(payload, false);
-    const updatedCards = graph.cards.map((c) => {
-      const p = posMap.get(c.card_id);
-      return p ? { ...c, layout: { ...c.layout, x: p.x, y: p.y, pinned: true } } : c;
-    });
-    setGraph({ ...graph, cards: updatedCards });
-    fitView(updatedCards);
-  }, [graph, cardById, persistLayout, fitView]);
+    if (payload.length > 0) await persistCommitLayout(payload, false);
+
+    // Arrange live nodes neatly on the left shelf if there are commits, or in a clean grid otherwise
+    const livePayload: Array<{ id: string; x: number; y: number }> = [];
+    const nextLive: Record<string, { x: number; y: number }> = {};
+    if (liveNodes.length > 0) {
+      const startX = payload.length > 0 ? minCommitX - 480 : 0;
+      const cols = payload.length > 0 ? 1 : Math.min(3, liveNodes.length);
+      liveNodes.forEach((n, i) => {
+        const col = i % cols;
+        const row = Math.floor(i / cols);
+        const x = Math.round(startX + col * 460);
+        const y = Math.round(row * 340);
+        nextLive[n.id] = { x, y };
+        livePayload.push({ id: n.id, x, y });
+      });
+      setLivePos(nextLive);
+      await persistLiveNodeLayout(livePayload);
+    }
+    onRefreshGraph();
+    setTimeout(() => fitView(), 60);
+  }, [graph, cardById, liveNodes, persistCommitLayout, persistLiveNodeLayout, onRefreshGraph, fitView]);
 
   const handleGc = useCallback(async () => {
     try {
@@ -735,7 +914,6 @@ export function CanvasView({
     }
   }, [onRefreshGraph, onToast, t]);
 
-  // Focus textarea/input helper using preventScroll: true (prevents viewport shift!)
   const focusCardField = useCallback((cardId: string, selector: string) => {
     requestAnimationFrame(() => {
       const el = viewportRef.current?.querySelector<HTMLElement>(
@@ -745,9 +923,15 @@ export function CanvasView({
     });
   }, []);
 
-  // Spawn Draft QA immediately (zero modal!)
+  // Spawn Draft QA immediately
   const spawnDraftTurn = useCallback(
-    (parentIds: string[], worldPos: { x: number; y: number }, initialPrompt = "", runMode: "continue" | "new" | null = null) => {
+    (
+      parentIds: string[],
+      nodeIds: string[],
+      worldPos: { x: number; y: number },
+      initialPrompt = "",
+      runMode: "continue" | "new" | null = null
+    ) => {
       const pos = findFreePos(worldPos.x, worldPos.y);
       const id = nextDraftId();
       const firstLine = initialPrompt.trim().split("\n")[0] || "";
@@ -757,6 +941,7 @@ export function CanvasView({
         x: pos.x,
         y: pos.y,
         parentIds: [...parentIds],
+        nodeIds: [...nodeIds],
         title: firstLine ? (firstLine.length > 18 ? `${firstLine.slice(0, 18)}…` : firstLine) : t("Draft QA"),
         text: initialPrompt,
         runMode,
@@ -769,112 +954,165 @@ export function CanvasView({
     [findFreePos, focusCardField, t]
   );
 
-  // Trigger checkpoint compaction on branch owning commitId
-  const compactCommitTarget = useCallback(
-    async (commitId: string, x?: number, y?: number) => {
-      const ownerBranch =
-        branchByHeadCommit.get(commitId) ||
-        (activeBranch?.head_commit_id === commitId ? activeBranch : null);
-      if (!ownerBranch) {
-        onToast(t("Connect a branch tip commit to create a checkpoint"), "danger");
-        return false;
+  // Create a live canvas node immediately via POST /canvas/nodes
+  const createLiveNodeAt = useCallback(
+    async (
+      kind: string,
+      worldPos: { x: number; y: number },
+      opts?: { title?: string; data?: Record<string, unknown>; files?: Record<string, string>; openWorkbench?: boolean }
+    ) => {
+      const pos = findFreePos(worldPos.x, worldPos.y);
+      const desc = descriptorByKind.get(kind);
+      let title = opts?.title;
+      let data: Record<string, unknown> = opts?.data ? { ...opts.data } : {};
+      if (!title) {
+        if (kind === "note") {
+          title = t("Untitled Note");
+          data = { markdown: "# New Note\n\nWrite thoughts, specs, or meeting notes here. Double-click to edit." };
+        } else if (kind === "table") {
+          title = t("Data Table");
+          data = { columns: ["Item", "Status", "Owner"], rows: [["Canvas Workbench", "In Progress", "You"], ["Skills & VFS", "Done", "Agent"]] };
+        } else if (kind === "attachment") {
+          title = t("Attachment");
+          data = {};
+        } else {
+          title = desc?.label || kind;
+          // Populate default fields from plugin schema if present
+          const fields = Array.isArray(desc?.schema?.fields)
+            ? (desc?.schema?.fields as Array<{ key?: string; default?: unknown }>)
+            : [];
+          for (const f of fields) {
+            if (f.key && f.default !== undefined && !(f.key in data)) {
+              data[f.key] = f.default;
+            }
+          }
+        }
       }
       try {
-        await apiFetch(`/branches/${encodeURIComponent(ownerBranch.id)}/compact`, {
+        const created = await apiFetch<CanvasNodeView>("/canvas/nodes", {
           method: "POST",
-          body: { keep_recent_turns: 1, x, y },
+          body: {
+            kind,
+            title,
+            data,
+            x: pos.x,
+            y: pos.y,
+            w: desc?.default_w,
+            h: desc?.default_h,
+            files: opts?.files || {},
+          },
         });
-        onToast(t("Checkpoint created (revert it anytime to restore history)"), "ok");
         onRefreshGraph();
-        return true;
+        if (opts?.openWorkbench) {
+          setWorkbenchNodeId(created.id);
+        }
+        return created;
       } catch (e) {
         onToast(errorMessage(e), "danger");
-        return false;
+        return null;
       }
     },
-    [branchByHeadCommit, activeBranch, onRefreshGraph, onToast, t]
+    [findFreePos, descriptorByKind, onRefreshGraph, onToast, t]
   );
 
   // Spawn from left draggable node rail
   const spawnPaletteNode = useCallback(
     (kind: PaletteKind, worldPos: { x: number; y: number }, dropTargetCardId: string | null) => {
-      const targetServerCard = dropTargetCardId ? cardById.get(dropTargetCardId) : undefined;
       if (kind === "draft_turn") {
-        const parents = targetServerCard ? [targetServerCard.head_commit_id] : [];
-        spawnDraftTurn(parents, worldPos);
+        const targetCommit = dropTargetCardId ? cardById.get(dropTargetCardId) : undefined;
+        const targetLive = dropTargetCardId ? liveNodeById.get(dropTargetCardId) : undefined;
+        spawnDraftTurn(
+          targetCommit ? [targetCommit.head_commit_id] : [],
+          targetLive ? [targetLive.id] : [],
+          worldPos
+        );
         return;
       }
-      if (kind === "draft_checkpoint") {
-        if (targetServerCard) {
-          void compactCommitTarget(targetServerCard.head_commit_id, Math.round(worldPos.x), Math.round(worldPos.y));
-          return;
-        }
-        const pos = findFreePos(worldPos.x, worldPos.y);
-        const id = nextDraftId();
-        setDrafts((prev) => [
-          ...prev,
-          {
-            id,
-            kind: "draft_checkpoint",
-            x: pos.x,
-            y: pos.y,
-            parentIds: [],
-            title: t("Unbound checkpoint"),
-            text: "",
-            createdAt: Date.now(),
-          },
-        ]);
-        onToast(t("Wire a branch tip into the checkpoint card to compact"), "default");
+      if (kind === "artifact") {
+        setPendingArtifactDrop({ x: Math.round(worldPos.x), y: Math.round(worldPos.y) });
         return;
       }
-
-      // Detached resource block -> inline editable right on canvas!
-      const pos = findFreePos(worldPos.x, worldPos.y);
-      const id = nextDraftId();
-      const defaultTitle =
-        kind === "system_block"
-          ? t("New system block")
-          : kind === "content_block"
-            ? t("New content block")
-            : t("New event source");
-      setDrafts((prev) => [
-        ...prev,
-        {
-          id,
-          kind,
-          x: pos.x,
-          y: pos.y,
-          parentIds: [],
-          title: defaultTitle,
-          text: "",
-          source: kind === "event_source" ? "custom-event" : undefined,
-          createdAt: Date.now(),
-        },
-      ]);
-      focusCardField(id, '[data-field="title"]');
+      void createLiveNodeAt(kind, worldPos);
     },
-    [cardById, spawnDraftTurn, compactCommitTarget, findFreePos, focusCardField, onToast, t]
+    [cardById, liveNodeById, spawnDraftTurn, createLiveNodeAt]
   );
 
-  // Resolve whether a Draft QA can continue an existing branch vs start a new parallel branch
+  const handlePickArtifactStarter = async (starter: ArtifactStarter) => {
+    const drop = pendingArtifactDrop || { x: 120, y: 120 };
+    setPendingArtifactDrop(null);
+    const created = await createLiveNodeAt("artifact", drop, {
+      title: starter.title,
+      data: { artifact_type: starter.type, entry: starter.entry },
+      files: starter.files,
+      openWorkbench: false,
+    });
+    if (created) {
+      onToast(`${t("Created artifact")}: ${created.title}`, "ok");
+    }
+  };
+
+  const handleForkArtifactNode = useCallback(
+    async (node: CanvasNodeView) => {
+      try {
+        const s = getLiveSize(node);
+        const forked = await apiFetch<CanvasNodeView>(`/canvas/nodes/${encodeURIComponent(node.id)}/fork`, {
+          method: "POST",
+          body: {
+            title: `${node.title} (B)`,
+            copy_comments: true,
+            offset_x: Math.round(s.w + 48),
+            offset_y: 0,
+          },
+        });
+        onRefreshGraph();
+        onToast(t("Forked CoW variant side-by-side"), "ok");
+        flyToPosition(forked.layout.x, forked.layout.y, forked.layout.w, forked.layout.h, forked.id);
+      } catch (e) {
+        onToast(errorMessage(e), "danger");
+      }
+    },
+    [getLiveSize, onRefreshGraph, onToast, flyToPosition, t]
+  );
+
+  const handleDeleteLiveNode = useCallback(
+    async (node: CanvasNodeView) => {
+      try {
+        await apiFetch(`/canvas/nodes/${encodeURIComponent(node.id)}`, { method: "DELETE" });
+        setDrafts((prev) =>
+          prev.map((d) => ({ ...d, nodeIds: d.nodeIds.filter((nid) => nid !== node.id) }))
+        );
+        if (workbenchNodeId === node.id) setWorkbenchNodeId(null);
+        if (commentsNode?.id === node.id) setCommentsNode(null);
+        onRefreshGraph();
+        onToast(t("Node deleted"), "ok");
+      } catch (e) {
+        onToast(errorMessage(e), "danger");
+      }
+    },
+    [workbenchNodeId, commentsNode, onRefreshGraph, onToast, t]
+  );
+
   const resolveDraftRunTarget = useCallback(
     (d: LocalDraftNode): { canContinue: boolean; branch: GraphBranchPointer | null; effectiveMode: "continue" | "new" } => {
       const p1 = d.parentIds[0];
       if (!p1) return { canContinue: false, branch: null, effectiveMode: "new" };
       const br = branchByHeadCommit.get(p1) || null;
       const canContinue = Boolean(br && (br.status === "idle" || br.status === "paused"));
-      const effectiveMode: "continue" | "new" =
-        canContinue && d.runMode !== "new" ? "continue" : "new";
+      const effectiveMode: "continue" | "new" = canContinue && d.runMode !== "new" ? "continue" : "new";
       return { canContinue, branch: br, effectiveMode };
     },
     [branchByHeadCommit]
   );
 
-  // Execute a Draft QA card -> real backend Turn!
   const handleRunDraftTurn = useCallback(
     async (draftId: string) => {
-      const d = draftsRef.current.find((x) => x.id === draftId && x.kind === "draft_turn");
+      const d = draftsRef.current.find((x) => x.id === draftId);
       if (!d || runningDraftIds[draftId]) return;
+      if (!hasModels) {
+        onToast(t("Add an AI model in Settings to run QA cards"), "default");
+        onOpenModels();
+        return;
+      }
       const promptText = d.text.trim();
       if (!promptText) {
         onToast(t("Enter a prompt before running"), "danger");
@@ -891,10 +1129,7 @@ export function CanvasView({
         if (rt.canContinue && rt.effectiveMode === "continue" && rt.branch) {
           targetBranchId = rt.branch.id;
         } else {
-          const created = await onCreateBranch({
-            title: shortTitle,
-            select: false,
-          });
+          const created = await onCreateBranch({ title: shortTitle, select: false });
           if (!created) return;
           targetBranchId = created.id;
         }
@@ -905,6 +1140,7 @@ export function CanvasView({
           body: {
             content: [{ type: "text", text: promptText }],
             parent_ids: d.parentIds,
+            node_ids: d.nodeIds,
             layout: { x: Math.round(d.x), y: Math.round(d.y) },
             auto_run: true,
             ...(runNode ? { node: runNode } : {}),
@@ -930,138 +1166,9 @@ export function CanvasView({
         });
       }
     },
-    [runningDraftIds, resolveDraftRunTarget, onCreateBranch, runNode, onSelectBranch, onRefreshGraph, onToast, focusCardField, t]
+    [runningDraftIds, hasModels, onOpenModels, resolveDraftRunTarget, onCreateBranch, runNode, onSelectBranch, onRefreshGraph, onToast, focusCardField, t]
   );
 
-  // Save a newly dropped local resource block -> POST /commits (detached!)
-  const handleSaveNewResourceDraft = useCallback(
-    async (draftId: string) => {
-      const d = draftsRef.current.find((x) => x.id === draftId && isResourceKind(x.kind));
-      if (!d || busyActionId === draftId) return;
-      const title = d.title.trim() || t("Untitled block");
-      const text = d.text.trim();
-      const source = (d.source || "custom-event").trim() || "custom-event";
-      if (!text && d.kind !== "event_source") {
-        onToast(t("Block content cannot be empty"), "danger");
-        return;
-      }
-      const payload =
-        d.kind === "system_block"
-          ? { title, text }
-          : d.kind === "content_block"
-            ? { title, content: [{ type: "text", text }] }
-            : { title, source, text };
-
-      setBusyActionId(draftId);
-      try {
-        await apiFetch("/commits", {
-          method: "POST",
-          body: {
-            kind: d.kind,
-            parent_ids: [],
-            payload,
-            send_to_llm: d.kind !== "event_source",
-            x: Math.round(d.x),
-            y: Math.round(d.y),
-          },
-        });
-        setDrafts((prev) => prev.filter((x) => x.id !== draftId));
-        onRefreshGraph();
-        onToast(t("Standalone block created"), "ok");
-      } catch (e) {
-        onToast(errorMessage(e), "danger");
-      } finally {
-        setBusyActionId(null);
-      }
-    },
-    [busyActionId, onRefreshGraph, onToast, t]
-  );
-
-  // Save inline edit on an existing server resource block
-  const handleSaveServerBlockEdit = useCallback(
-    async (card: GraphCardView) => {
-      const edit = editingBlocks[card.card_id];
-      if (!edit || edit.saving) return;
-      const title = edit.title.trim() || t("Untitled block");
-      const text = edit.text.trim();
-      const source = edit.source.trim() || "custom-event";
-      if (!text && card.kind !== "event_source") {
-        onToast(t("Block content cannot be empty"), "danger");
-        return;
-      }
-      const payload =
-        card.kind === "system_block"
-          ? { title, text }
-          : card.kind === "content_block"
-            ? { title, content: [{ type: "text", text }] }
-            : { title, source, text };
-
-      setEditingBlocks((prev) => ({ ...prev, [card.card_id]: { ...edit, saving: true } }));
-      try {
-        if (!card.attached) {
-          await apiFetch(`/commits/${encodeURIComponent(card.root_commit_id)}`, {
-            method: "PATCH",
-            body: { payload },
-          });
-          onToast(t("Block updated"), "ok");
-        } else {
-          if (!activeBranch) {
-            onToast(t("Select an active branch to replace an attached block"), "danger");
-            setEditingBlocks((prev) => ({ ...prev, [card.card_id]: { ...edit, saving: false } }));
-            return;
-          }
-          await apiFetch(`/branches/${encodeURIComponent(activeBranch.id)}/replace-commit`, {
-            method: "POST",
-            body: {
-              target_commit_id: card.root_commit_id,
-              payload,
-              reason: t("Updated block version"),
-            },
-          });
-          onToast(t("Appended revert + new block on active branch"), "ok");
-        }
-        setEditingBlocks((prev) => {
-          const next = { ...prev };
-          delete next[card.card_id];
-          return next;
-        });
-        onRefreshGraph();
-      } catch (e) {
-        onToast(errorMessage(e), "danger");
-        setEditingBlocks((prev) =>
-          prev[card.card_id] ? { ...prev, [card.card_id]: { ...prev[card.card_id], saving: false } } : prev
-        );
-      }
-    },
-    [editingBlocks, activeBranch, onRefreshGraph, onToast, t]
-  );
-
-  // Delete a detached server resource block
-  const handleDeleteDetachedCommit = useCallback(
-    async (card: GraphCardView) => {
-      try {
-        await apiFetch(`/commits/${encodeURIComponent(card.root_commit_id)}`, { method: "DELETE" });
-        setDrafts((prev) =>
-          prev.map((d) => ({
-            ...d,
-            parentIds: d.parentIds.filter((pid) => pid !== card.root_commit_id && pid !== card.head_commit_id),
-          }))
-        );
-        setEditingBlocks((prev) => {
-          const next = { ...prev };
-          delete next[card.card_id];
-          return next;
-        });
-        onRefreshGraph();
-        onToast(t("Standalone block deleted"), "ok");
-      } catch (e) {
-        onToast(errorMessage(e), "danger");
-      }
-    },
-    [onRefreshGraph, onToast, t]
-  );
-
-  // Revert (or undo-revert) a commit on the active branch
   const handleRevertCard = useCallback(
     async (card: GraphCardView) => {
       if (!activeBranch) {
@@ -1090,89 +1197,46 @@ export function CanvasView({
     [activeBranch, onRefreshGraph, onToast, t]
   );
 
-  // Alt+drag duplicate node!
-  const duplicateNodeAt = useCallback(
-    (origId: string, isDraft: boolean, pos: { x: number; y: number }): { id: string; isDraft: boolean } | null => {
-      if (isDraft) {
+  const duplicateTurnOrDraftAt = useCallback(
+    (origId: string, kind: "commit" | "draft", pos: { x: number; y: number }): { id: string; kind: "draft" } | null => {
+      if (kind === "draft") {
         const orig = draftsRef.current.find((d) => d.id === origId);
         if (!orig) return null;
         const newId = nextDraftId();
-        const copy: LocalDraftNode = {
-          ...orig,
-          id: newId,
-          x: pos.x,
-          y: pos.y,
-          parentIds: [...orig.parentIds],
-          createdAt: Date.now(),
-        };
-        setDrafts((prev) => [...prev, copy]);
+        setDrafts((prev) => [
+          ...prev,
+          { ...orig, id: newId, x: pos.x, y: pos.y, parentIds: [...orig.parentIds], nodeIds: [...orig.nodeIds], createdAt: Date.now() },
+        ]);
         onToast(t("Duplicated draft node"), "ok");
-        return { id: newId, isDraft: true };
+        return { id: newId, kind: "draft" };
       }
-
       const orig = cardById.get(origId);
-      if (!orig) return null;
-      if (orig.kind === "turn") {
-        // Clone immutable turn into editable Draft QA with identical parent wires & prompt!
-        const parents = incomingParentCommitIds.get(orig.card_id) || [];
-        const newId = nextDraftId();
-        const copy: LocalDraftNode = {
-          id: newId,
-          kind: "draft_turn",
-          x: pos.x,
-          y: pos.y,
-          parentIds: [...parents],
-          title: orig.title || t("Draft QA"),
-          text: orig.user_preview || "",
-          runMode: "new",
-          createdAt: Date.now(),
-        };
-        setDrafts((prev) => [...prev, copy]);
-        onToast(t("Duplicated as editable QA draft (same parents)"), "ok");
-        return { id: newId, isDraft: true };
-      }
-
-      if (isResourceKind(orig.kind)) {
-        // Clone resource block into a fresh detached local resource card (saved immediately to DB!)
-        const fields = extractBlockFields(orig);
-        const newId = nextDraftId();
-        const copy: LocalDraftNode = {
-          id: newId,
-          kind: orig.kind as PaletteKind,
-          x: pos.x,
-          y: pos.y,
-          parentIds: [],
-          title: fields.title || t("Untitled block"),
-          text: fields.text,
-          source: orig.kind === "event_source" ? fields.source : undefined,
-          createdAt: Date.now(),
-        };
-        setDrafts((prev) => [...prev, copy]);
-        onToast(t("Duplicated detached block (click Save to persist)"), "ok");
-        return { id: newId, isDraft: true };
-      }
-
-      // Checkpoint/revert -> duplicate as unbound checkpoint draft
+      if (!orig || orig.kind !== "turn") return null;
+      const parents = incomingParentCommitIds.get(orig.card_id) || [];
+      const linkedLive = nodeEdges.filter((e) => e.to_card_id === orig.card_id).map((e) => e.from_node_id);
       const newId = nextDraftId();
       setDrafts((prev) => [
         ...prev,
         {
           id: newId,
-          kind: "draft_checkpoint",
+          kind: "draft_turn",
           x: pos.x,
           y: pos.y,
-          parentIds: [],
-          title: t("Unbound checkpoint"),
-          text: "",
+          parentIds: [...parents],
+          nodeIds: [...new Set(linkedLive)],
+          title: orig.title || t("Draft QA"),
+          text: orig.user_preview || "",
+          runMode: "new",
           createdAt: Date.now(),
         },
       ]);
-      return { id: newId, isDraft: true };
+      onToast(t("Duplicated as editable QA draft (same parents)"), "ok");
+      return { id: newId, kind: "draft" };
     },
-    [cardById, incomingParentCommitIds, onToast, t]
+    [cardById, incomingParentCommitIds, nodeEdges, onToast, t]
   );
 
-  // Global keyboard shortcuts (Space pan, Alt copy cursor, f / 0 / + / - / Esc)
+  // Keyboard shortcuts
   useEffect(() => {
     const isTyping = (target: EventTarget | null) => {
       const el = target as HTMLElement | null;
@@ -1219,12 +1283,11 @@ export function CanvasView({
     };
   }, [fitView, zoomAround]);
 
-  // macOS trackpad ergonomics: 2-finger scroll pans; 2-finger pinch (ctrlKey) or Cmd+wheel zooms!
   const onViewportWheel = (e: WheelEvent) => {
     const target = e.target as HTMLElement | null;
-    if (target?.closest("textarea") && !e.ctrlKey && !e.metaKey) {
-      const ta = target.closest("textarea") as HTMLTextAreaElement;
-      if (ta.scrollHeight > ta.clientHeight) return;
+    if (target?.closest("textarea, .live-note-rendered, .live-table-scroll") && !e.ctrlKey && !e.metaKey) {
+      const box = target.closest("textarea, .live-note-rendered, .live-table-scroll") as HTMLElement;
+      if (box.scrollHeight > box.clientHeight + 2) return;
     }
     e.preventDefault();
     if (e.ctrlKey || e.metaKey) {
@@ -1235,15 +1298,22 @@ export function CanvasView({
     }
   };
 
-  // Hit-test target card under world coordinate during wire/palette drag
-  const hitTestCard = useCallback(
-    (wx: number, wy: number, excludeId?: string): { id: string; isDraft: boolean } | null => {
+  const hitTestAny = useCallback(
+    (wx: number, wy: number, excludeId?: string): { id: string; type: "draft" | "live_node" | "commit" } | null => {
       for (const d of draftsRef.current) {
         if (d.id === excludeId) continue;
-        const w = cardWidth(d.kind);
         const h = getHeight(d.id, estDraftHeight(d));
-        if (wx >= d.x - 16 && wx <= d.x + w + 16 && wy >= d.y - 16 && wy <= d.y + h + 16) {
-          return { id: d.id, isDraft: true };
+        if (wx >= d.x - 16 && wx <= d.x + DRAFT_CARD_W + 16 && wy >= d.y - 16 && wy <= d.y + h + 16) {
+          return { id: d.id, type: "draft" };
+        }
+      }
+      for (const n of liveNodes) {
+        if (n.id === excludeId) continue;
+        const p = getLivePos(n);
+        const s = getLiveSize(n);
+        const h = getHeight(n.id, s.h);
+        if (wx >= p.x - 16 && wx <= p.x + s.w + 16 && wy >= p.y - 16 && wy <= p.y + h + 16) {
+          return { id: n.id, type: "live_node" };
         }
       }
       for (const c of cards) {
@@ -1251,18 +1321,18 @@ export function CanvasView({
         const p = getServerPos(c);
         const h = getHeight(c.card_id, estCardHeight(c));
         if (wx >= p.x - 16 && wx <= p.x + CARD_W + 16 && wy >= p.y - 16 && wy <= p.y + h + 16) {
-          return { id: c.card_id, isDraft: false };
+          return { id: c.card_id, type: "commit" };
         }
       }
       return null;
     },
-    [cards, getServerPos, getHeight]
+    [liveNodes, cards, getLivePos, getLiveSize, getServerPos, getHeight]
   );
 
   const onViewportPointerDown = (e: PointerEvent) => {
     if (e.button !== 0 && e.button !== 1) return;
     const target = e.target as HTMLElement | null;
-    if (!spaceHeldRef.current && target?.closest(".canvas-card, .node-dock, .canvas-controls, .canvas-edge-bar")) {
+    if (!spaceHeldRef.current && target?.closest(".canvas-card, .node-dock, .canvas-controls, .canvas-edge-bar, .canvas-empty-actions")) {
       return;
     }
     setSelectedEdge(null);
@@ -1285,18 +1355,28 @@ export function CanvasView({
       return;
     }
 
+    if (resizeDragRef.current && resizeDragRef.current.pointerId === e.pointerId) {
+      const r = resizeDragRef.current;
+      const dx = (e.clientX - r.startClientX) / camRef.current.scale;
+      const dy = (e.clientY - r.startClientY) / camRef.current.scale;
+      const nw = Math.max(240, Math.min(960, Math.round(r.origW + dx)));
+      const nh = Math.max(160, Math.min(820, Math.round(r.origH + dy)));
+      setLiveSize((prev) => ({ ...prev, [r.nodeId]: { w: nw, h: nh } }));
+      return;
+    }
+
     if (cardDragRef.current && cardDragRef.current.pointerId === e.pointerId) {
       const drag = cardDragRef.current;
       const dx = (e.clientX - drag.startClientX) / camRef.current.scale;
       const dy = (e.clientY - drag.startClientY) / camRef.current.scale;
       if (!drag.moved && Math.hypot(dx, dy) > 3) {
         drag.moved = true;
-        if (drag.altClonePending) {
+        if (drag.altClonePending && drag.kind !== "live_node") {
           drag.altClonePending = false;
-          const dup = duplicateNodeAt(drag.id, drag.isDraft, { x: drag.origX, y: drag.origY });
+          const dup = duplicateTurnOrDraftAt(drag.id, drag.kind, { x: drag.origX, y: drag.origY });
           if (dup) {
             drag.id = dup.id;
-            drag.isDraft = dup.isDraft;
+            drag.kind = "draft";
           }
         }
         setDraggingId(drag.id);
@@ -1304,8 +1384,10 @@ export function CanvasView({
       if (drag.moved) {
         const nx = Math.round(drag.origX + dx);
         const ny = Math.round(drag.origY + dy);
-        if (drag.isDraft) {
+        if (drag.kind === "draft") {
           setDrafts((prev) => prev.map((d) => (d.id === drag.id ? { ...d, x: nx, y: ny } : d)));
+        } else if (drag.kind === "live_node") {
+          setLivePos((prev) => ({ ...prev, [drag.id]: { x: nx, y: ny } }));
         } else {
           setLocalPos((prev) => ({ ...prev, [drag.id]: { x: nx, y: ny } }));
         }
@@ -1314,21 +1396,24 @@ export function CanvasView({
     }
 
     if (wireDragRef.current) {
+      const wd = wireDragRef.current;
       const world = screenToWorld(e.clientX, e.clientY);
-      const hit = hitTestCard(world.x, world.y, wireDragRef.current.fromCardId);
+      const hit = hitTestAny(world.x, world.y, wd.fromId);
       let dropState: WireDragState["dropState"] = "none";
       let targetId: string | null = null;
+      let targetType: WireDragState["targetType"] = null;
       if (hit) {
         targetId = hit.id;
-        if (hit.isDraft) {
-          const d = draftsRef.current.find((x) => x.id === hit.id);
-          dropState = d && (d.kind === "draft_turn" || d.kind === "draft_checkpoint") ? "valid" : "invalid";
+        targetType = hit.type;
+        if (hit.type === "draft") {
+          dropState = "valid";
+        } else if (hit.type === "live_node" && wd.fromType === "live_node") {
+          dropState = "valid";
         } else {
-          const c = cardById.get(hit.id);
-          dropState = c && isResourceKind(c.kind) && !c.attached ? "warn" : "invalid";
+          dropState = "invalid";
         }
       }
-      setWireDrag((prev) => (prev ? { ...prev, curX: world.x, curY: world.y, targetId, dropState } : null));
+      setWireDrag((prev) => (prev ? { ...prev, curX: world.x, curY: world.y, targetId, targetType, dropState } : null));
       return;
     }
 
@@ -1336,8 +1421,8 @@ export function CanvasView({
       const pd = paletteDragRef.current;
       const moved = pd.moved || Math.hypot(e.clientX - pd.startX, e.clientY - pd.startY) > 6;
       const world = screenToWorld(e.clientX, e.clientY);
-      const hit = moved ? hitTestCard(world.x, world.y) : null;
-      const targetCardId = hit && !hit.isDraft ? hit.id : null;
+      const hit = moved && pd.kind === "draft_turn" ? hitTestAny(world.x, world.y) : null;
+      const targetCardId = hit && hit.type !== "draft" ? hit.id : null;
       setPaletteDrag({ ...pd, clientX: e.clientX, clientY: e.clientY, moved, targetCardId });
     }
   };
@@ -1353,6 +1438,17 @@ export function CanvasView({
       return;
     }
 
+    if (resizeDragRef.current && resizeDragRef.current.pointerId === e.pointerId) {
+      const r = resizeDragRef.current;
+      resizeDragRef.current = null;
+      const dx = (e.clientX - r.startClientX) / camRef.current.scale;
+      const dy = (e.clientY - r.startClientY) / camRef.current.scale;
+      const nw = Math.max(240, Math.min(960, Math.round(r.origW + dx)));
+      const nh = Math.max(160, Math.min(820, Math.round(r.origH + dy)));
+      void persistLiveNodeLayout([{ id: r.nodeId, x: r.origX, y: r.origY, w: nw, h: nh }]);
+      return;
+    }
+
     if (cardDragRef.current && cardDragRef.current.pointerId === e.pointerId) {
       const drag = cardDragRef.current;
       cardDragRef.current = null;
@@ -1362,14 +1458,18 @@ export function CanvasView({
         setTimeout(() => {
           suppressClickRef.current = false;
         }, 80);
-        if (!drag.isDraft) {
-          const dx = (e.clientX - drag.startClientX) / camRef.current.scale;
-          const dy = (e.clientY - drag.startClientY) / camRef.current.scale;
-          const nx = Math.round(drag.origX + dx);
-          const ny = Math.round(drag.origY + dy);
+        const dx = (e.clientX - drag.startClientX) / camRef.current.scale;
+        const dy = (e.clientY - drag.startClientY) / camRef.current.scale;
+        const nx = Math.round(drag.origX + dx);
+        const ny = Math.round(drag.origY + dy);
+        if (drag.kind === "commit") {
           const card = cardById.get(drag.id);
-          if (card) {
-            void persistLayout([{ commit_id: card.root_commit_id, x: nx, y: ny }], true);
+          if (card) void persistCommitLayout([{ commit_id: card.root_commit_id, x: nx, y: ny }], true);
+        } else if (drag.kind === "live_node") {
+          const n = liveNodeById.get(drag.id);
+          if (n) {
+            const s = getLiveSize(n);
+            void persistLiveNodeLayout([{ id: n.id, x: nx, y: ny, w: s.w, h: s.h }]);
           }
         }
       }
@@ -1381,45 +1481,50 @@ export function CanvasView({
       setWireDrag(null);
 
       if (!wd.targetId) {
-        // Released on blank canvas -> immediately spawn editable Draft QA (ZERO modal!)
-        const dropW = DRAFT_CARD_W;
-        spawnDraftTurn([wd.fromCommitId], { x: wd.curX - dropW / 2, y: wd.curY - 12 });
+        // Released on blank canvas -> immediately spawn Draft QA!
+        if (wd.fromType === "live_node") {
+          spawnDraftTurn([], [wd.fromId], { x: wd.curX - DRAFT_CARD_W / 2, y: wd.curY - 12 });
+        } else if (wd.fromCommitId) {
+          spawnDraftTurn([wd.fromCommitId], [], { x: wd.curX - DRAFT_CARD_W / 2, y: wd.curY - 12 });
+        }
         return;
       }
 
-      const targetDraft = draftsRef.current.find((d) => d.id === wd.targetId);
-      if (targetDraft) {
-        if (targetDraft.kind === "draft_turn") {
+      if (wd.targetType === "draft") {
+        const targetDraft = draftsRef.current.find((d) => d.id === wd.targetId);
+        if (!targetDraft) return;
+        if (wd.fromType === "live_node") {
+          if (targetDraft.nodeIds.includes(wd.fromId)) {
+            onToast(t("Node already attached to this QA draft"), "default");
+            return;
+          }
+          setDrafts((prev) =>
+            prev.map((d) => (d.id === targetDraft.id ? { ...d, nodeIds: [...d.nodeIds, wd.fromId] } : d))
+          );
+          onToast(t("Attached live node to QA draft"), "ok");
+        } else if (wd.fromCommitId) {
           if (targetDraft.parentIds.includes(wd.fromCommitId)) {
             onToast(t("Already connected to this QA draft"), "default");
             return;
           }
           setDrafts((prev) =>
             prev.map((d) =>
-              d.id === targetDraft.id ? { ...d, parentIds: [...d.parentIds, wd.fromCommitId] } : d
+              d.id === targetDraft.id ? { ...d, parentIds: [...d.parentIds, wd.fromCommitId!] } : d
             )
           );
           onToast(t("Connected parent to QA draft"), "ok");
-          return;
         }
-        if (targetDraft.kind === "draft_checkpoint") {
-          const ok = await compactCommitTarget(wd.fromCommitId, Math.round(targetDraft.x), Math.round(targetDraft.y));
-          if (ok) setDrafts((prev) => prev.filter((d) => d.id !== targetDraft.id));
-          return;
-        }
-        onToast(t("Wire into a QA draft card instead"), "danger");
         return;
       }
 
-      const targetServer = cardById.get(wd.targetId);
-      if (targetServer && isResourceKind(targetServer.kind) && !targetServer.attached) {
+      if (wd.targetType === "live_node" && wd.fromType === "live_node") {
         try {
-          await apiFetch("/commits/edges", {
+          await apiFetch("/canvas/links", {
             method: "PUT",
-            body: { parent_id: wd.fromCommitId, child_id: targetServer.root_commit_id },
+            body: { from_id: wd.fromId, to_id: wd.targetId, label: "" },
           });
           onRefreshGraph();
-          onToast(t("Attached block to branch"), "ok");
+          onToast(t("Linked canvas nodes"), "ok");
         } catch (err2) {
           onToast(errorMessage(err2), "danger");
         }
@@ -1439,23 +1544,24 @@ export function CanvasView({
       if (pd.moved) {
         if (insideVp) {
           const world = screenToWorld(e.clientX, e.clientY);
-          const w = cardWidth(pd.kind);
-          spawnPaletteNode(pd.kind, { x: world.x - w / 2, y: world.y - 24 }, pd.targetCardId);
+          spawnPaletteNode(pd.kind, { x: world.x - 160, y: world.y - 24 }, pd.targetCardId);
         }
       } else if (rect) {
-        // Quick click on left rail chip places node near center of viewport
         const world = screenToWorld(rect.left + rect.width / 2, rect.top + rect.height / 2);
-        const w = cardWidth(pd.kind);
-        spawnPaletteNode(pd.kind, { x: world.x - w / 2, y: world.y - 80 }, null);
+        spawnPaletteNode(pd.kind, { x: world.x - 160, y: world.y - 90 }, null);
       }
     }
   };
 
-  // Start dragging an existing card or local draft
-  const startCardDrag = (e: PointerEvent, id: string, isDraft: boolean, pos: { x: number; y: number }) => {
+  const startCardDrag = (
+    e: PointerEvent,
+    id: string,
+    kind: "commit" | "draft" | "live_node",
+    pos: { x: number; y: number }
+  ) => {
     if (e.button !== 0 || spaceHeldRef.current) return;
     const target = e.target as HTMLElement | null;
-    if (target?.closest("button, input, textarea, .canvas-port, .head-ribbon")) return;
+    if (target?.closest("button, input, textarea, select, .canvas-port, .head-ribbon, .canvas-resize-handle")) return;
     const onHandle = Boolean(target?.closest("[data-drag-handle]"));
     const onAltBody = e.altKey && Boolean(target?.closest(".canvas-card-body:not(.is-interactive)"));
     if (!onHandle && !onAltBody) return;
@@ -1463,7 +1569,7 @@ export function CanvasView({
     cardDragRef.current = {
       pointerId: e.pointerId,
       id,
-      isDraft,
+      kind,
       startClientX: e.clientX,
       startClientY: e.clientY,
       origX: pos.x,
@@ -1474,31 +1580,71 @@ export function CanvasView({
     viewportRef.current?.setPointerCapture(e.pointerId);
   };
 
-  // Start wiring from bottom + port
-  const startWireDrag = (e: PointerEvent, card: GraphCardView) => {
+  const startLiveResize = (e: PointerEvent, n: CanvasNodeView) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    const p = getLivePos(n);
+    const s = getLiveSize(n);
+    resizeDragRef.current = {
+      pointerId: e.pointerId,
+      nodeId: n.id,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      origW: s.w,
+      origH: s.h,
+      origX: p.x,
+      origY: p.y,
+    };
+    viewportRef.current?.setPointerCapture(e.pointerId);
+  };
+
+  const startWireFromCommit = (e: PointerEvent, card: GraphCardView) => {
     if (e.button !== 0) return;
     e.stopPropagation();
     const pos = getServerPos(card);
     const h = getHeight(card.card_id, estCardHeight(card));
     setWireDrag({
-      fromCardId: card.card_id,
+      fromType: "commit",
+      fromId: card.card_id,
       fromCommitId: card.head_commit_id,
       startX: pos.x + CARD_W / 2,
       startY: pos.y + h,
       curX: pos.x + CARD_W / 2,
       curY: pos.y + h + 28,
       targetId: null,
+      targetType: null,
       dropState: "none",
     });
     viewportRef.current?.setPointerCapture(e.pointerId);
   };
 
-  // Start dragging a node from the left vertical rail
-  const startPaletteDrag = (e: PointerEvent, kind: PaletteKind) => {
+  const startWireFromLiveNode = (e: PointerEvent, node: CanvasNodeView) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    const pos = getLivePos(node);
+    const s = getLiveSize(node);
+    const h = getHeight(node.id, s.h);
+    setWireDrag({
+      fromType: "live_node",
+      fromId: node.id,
+      startX: pos.x + s.w / 2,
+      startY: pos.y + h,
+      curX: pos.x + s.w / 2,
+      curY: pos.y + h + 28,
+      targetId: null,
+      targetType: null,
+      dropState: "none",
+    });
+    viewportRef.current?.setPointerCapture(e.pointerId);
+  };
+
+  const startPaletteDrag = (e: PointerEvent, kind: PaletteKind, label: string, color?: string) => {
     if (e.button !== 0) return;
     e.stopPropagation();
     setPaletteDrag({
       kind,
+      label,
+      color,
       pointerId: e.pointerId,
       startX: e.clientX,
       startY: e.clientY,
@@ -1510,7 +1656,6 @@ export function CanvasView({
     viewportRef.current?.setPointerCapture(e.pointerId);
   };
 
-  // Measure rendered card DOM height
   const measureCardRef = useCallback(
     (id: string) => (el: HTMLDivElement | null) => {
       if (!el) return;
@@ -1541,7 +1686,7 @@ export function CanvasView({
   const visibleServerCards = useMemo(() => {
     const out: GraphCardView[] = [];
     for (const c of cards) {
-      if (draggingId === c.card_id || editingBlocks[c.card_id]) {
+      if (draggingId === c.card_id) {
         out.push(c);
         continue;
       }
@@ -1552,18 +1697,28 @@ export function CanvasView({
       }
     }
     return out;
-  }, [cards, draggingId, editingBlocks, getServerPos, getHeight, visBounds]);
+  }, [cards, draggingId, getServerPos, getHeight, visBounds]);
+
+  const visibleLiveNodes = useMemo(() => {
+    return liveNodes.filter((n) => {
+      if (draggingId === n.id) return true;
+      const p = getLivePos(n);
+      const s = getLiveSize(n);
+      const h = getHeight(n.id, s.h);
+      return p.x + s.w >= visBounds.minX && p.x <= visBounds.maxX && p.y + h >= visBounds.minY && p.y <= visBounds.maxY;
+    });
+  }, [liveNodes, draggingId, getLivePos, getLiveSize, getHeight, visBounds]);
 
   const visibleDrafts = useMemo(() => {
     return drafts.filter((d) => {
       if (draggingId === d.id) return true;
-      const w = cardWidth(d.kind);
       const h = getHeight(d.id, estDraftHeight(d));
-      return d.x + w >= visBounds.minX && d.x <= visBounds.maxX && d.y + h >= visBounds.minY && d.y <= visBounds.maxY;
+      return d.x + DRAFT_CARD_W >= visBounds.minX && d.x <= visBounds.maxX && d.y + h >= visBounds.minY && d.y <= visBounds.maxY;
     });
   }, [drafts, draggingId, getHeight, visBounds]);
 
   const visibleServerIdSet = useMemo(() => new Set(visibleServerCards.map((c) => c.card_id)), [visibleServerCards]);
+  const visibleLiveIdSet = useMemo(() => new Set(visibleLiveNodes.map((n) => n.id)), [visibleLiveNodes]);
   const visibleDraftIdSet = useMemo(() => new Set(visibleDrafts.map((d) => d.id)), [visibleDrafts]);
 
   const visibleServerEdges = useMemo(
@@ -1571,25 +1726,19 @@ export function CanvasView({
     [edges, visibleServerIdSet]
   );
 
-  const visibleDraftEdges = useMemo(() => {
-    const list: Array<{ draft: LocalDraftNode; parentCard: GraphCardView; parentCommitId: string; ord: number }> = [];
-    for (const d of drafts) {
-      if (d.kind !== "draft_turn" || d.parentIds.length === 0) continue;
-      d.parentIds.forEach((pid, ord) => {
-        const pc = cardByCommitId.get(pid);
-        if (!pc) return;
-        if (visibleDraftIdSet.has(d.id) || visibleServerIdSet.has(pc.card_id)) {
-          list.push({ draft: d, parentCard: pc, parentCommitId: pid, ord });
-        }
-      });
-    }
-    return list;
-  }, [drafts, cardByCommitId, visibleDraftIdSet, visibleServerIdSet]);
+  const visibleNodeEdges = useMemo(
+    () => nodeEdges.filter((e) => visibleLiveIdSet.has(e.from_node_id) || visibleServerIdSet.has(e.to_card_id)),
+    [nodeEdges, visibleLiveIdSet, visibleServerIdSet]
+  );
 
-  // Disconnect selected edge
+  const visibleCanvasLinks = useMemo(
+    () => canvasLinks.filter((l) => visibleLiveIdSet.has(l.from_id) || visibleLiveIdSet.has(l.to_id)),
+    [canvasLinks, visibleLiveIdSet]
+  );
+
   const handleDisconnectSelectedEdge = useCallback(async () => {
     if (!selectedEdge) return;
-    if (selectedEdge.kind === "draft") {
+    if (selectedEdge.kind === "draft_commit") {
       setDrafts((prev) =>
         prev.map((d) =>
           d.id === selectedEdge.draftId
@@ -1601,63 +1750,85 @@ export function CanvasView({
       onToast(t("Disconnected wire"), "ok");
       return;
     }
-    try {
-      await apiFetch("/commits/edges", {
-        method: "DELETE",
-        body: {
-          parent_id: selectedEdge.edge.parent_commit_id,
-          child_id: selectedEdge.edge.child_commit_id,
-        },
-      });
+    if (selectedEdge.kind === "draft_node") {
+      setDrafts((prev) =>
+        prev.map((d) =>
+          d.id === selectedEdge.draftId
+            ? { ...d, nodeIds: d.nodeIds.filter((n) => n !== selectedEdge.nodeId) }
+            : d
+        )
+      );
       setSelectedEdge(null);
-      onRefreshGraph();
-      onToast(t("Disconnected edge"), "ok");
-    } catch (e) {
-      onToast(errorMessage(e), "danger");
+      onToast(t("Disconnected live node"), "ok");
+      return;
+    }
+    if (selectedEdge.kind === "canvas_link") {
+      try {
+        await apiFetch(
+          `/canvas/links?from_id=${encodeURIComponent(selectedEdge.link.from_id)}&to_id=${encodeURIComponent(selectedEdge.link.to_id)}`,
+          { method: "DELETE" }
+        );
+        setSelectedEdge(null);
+        onRefreshGraph();
+        onToast(t("Removed spatial link"), "ok");
+      } catch (e) {
+        onToast(errorMessage(e), "danger");
+      }
+      return;
     }
   }, [selectedEdge, onRefreshGraph, onToast, t]);
 
   const handleSearchSelect = useCallback(
     (res: GraphSearchResult | { type: "draft"; id: string }) => {
       if (res.type === "draft") {
-        flyToCard(res.id);
+        flyToAny(res.id);
+        return;
+      }
+      if (res.type === "node") {
+        flyToAny(res.node_id || res.id);
+        return;
+      }
+      if (res.type === "skill") {
+        onOpenSkillsModal("skills", res.id);
         return;
       }
       if (res.type === "branch") {
         onSelectBranch(res.id);
         const targetCard = res.commit_id ? cardByCommitId.get(res.commit_id) : undefined;
-        if (targetCard) flyToCard(targetCard.card_id);
+        if (targetCard) flyToAny(targetCard.card_id);
         return;
       }
       const targetCard =
         (res.card_id ? cardById.get(res.card_id) : undefined) ||
         (res.commit_id ? cardByCommitId.get(res.commit_id) : undefined);
-      if (targetCard) flyToCard(targetCard.card_id);
+      if (targetCard) flyToAny(targetCard.card_id);
     },
-    [onSelectBranch, cardByCommitId, cardById, flyToCard]
+    [onSelectBranch, onOpenSkillsModal, cardByCommitId, cardById, flyToAny]
   );
 
   const gridSize = Math.max(12, Math.round(24 * cam.scale));
   const bgPos = `${Math.round(cam.tx)}px ${Math.round(cam.ty)}px`;
-  const totalCount = cards.length + drafts.length;
-  const visibleCount = visibleServerCards.length + visibleDrafts.length;
+  const totalCount = cards.length + liveNodes.length + drafts.length;
+  const visibleCount = visibleServerCards.length + visibleLiveNodes.length + visibleDrafts.length;
 
-  const paletteItems: Array<{ kind: PaletteKind; label: string; tip: string }> = [
-    { kind: "draft_turn", label: t("QA card"), tip: t("Drag onto canvas to create a blank QA draft card") },
-    { kind: "system_block", label: t("Sys block"), tip: t("Drag onto canvas to create a reusable system prompt block") },
-    { kind: "content_block", label: t("Content"), tip: t("Drag onto canvas to create a standalone content block") },
-    { kind: "event_source", label: t("Event"), tip: t("Drag onto canvas to create an external event source") },
-    { kind: "draft_checkpoint", label: t("Checkpoint"), tip: t("Drag onto a branch tip card to compact older turns") },
+  const builtinPalette: Array<{ kind: PaletteKind; label: string; tip: string; color: string }> = [
+    { kind: "note", label: t("Note"), tip: t("Drag or click to add a live Markdown note"), color: "#3b82f6" },
+    { kind: "artifact", label: t("Artifact"), tip: t("Drag or click to add a live HTML, Slides, Markdown, or SVG Artifact"), color: "#8b5cf6" },
+    { kind: "table", label: t("Table"), tip: t("Drag or click to add an inline data table"), color: "#0ea5e9" },
+    { kind: "attachment", label: t("Attachment"), tip: t("Drag or click to attach images or files"), color: "#10b981" },
+    { kind: "draft_turn", label: t("QA card"), tip: t("Drag onto canvas to ask AI (wires to notes, artifacts, or prior turns)"), color: "var(--accent)" },
   ];
 
   const wireHintText = wireDrag
     ? wireDrag.targetId
       ? wireDrag.dropState === "valid"
-        ? t("Release to connect parent into this draft card")
-        : wireDrag.dropState === "warn"
-          ? t("Release to attach standalone block onto branch")
-          : t("Immutable history commit — drop on blank canvas or a QA draft instead")
-      : t("Release on blank space to spawn an editable QA card")
+        ? wireDrag.targetType === "live_node"
+          ? t("Release to link these canvas nodes")
+          : t("Release to connect into this QA draft card")
+        : t("Immutable history commit — drop on blank canvas or a QA draft instead")
+      : wireDrag.fromType === "live_node"
+        ? t("Release on blank space to ask AI with this node attached")
+        : t("Release on blank space to spawn an editable QA card")
     : "";
 
   return (
@@ -1676,8 +1847,9 @@ export function CanvasView({
           class="canvas-world"
           style={`transform:translate3d(${cam.tx}px,${cam.ty}px,0) scale(${cam.scale});`}
         >
-          {/* SVG Edges */}
+          {/* SVG Edges Layer */}
           <svg class="canvas-edges-svg" width="1" height="1" aria-hidden="true">
+            {/* Commit DAG Edges */}
             {visibleServerEdges.map((e) => {
               const fromCard = cardById.get(e.from_card_id);
               const toCard = cardById.get(e.to_card_id);
@@ -1695,17 +1867,11 @@ export function CanvasView({
               const edgeCls =
                 e.edge_kind === "revert_ref"
                   ? "edge-revert-ref"
-                  : e.edge_kind === "system"
-                    ? "edge-system"
-                    : e.edge_kind === "content"
-                      ? "edge-content"
-                      : e.edge_kind === "event_source"
-                        ? "edge-source"
-                        : e.edge_kind === "checkpoint"
-                          ? "edge-checkpoint"
-                          : e.ord > 0
-                            ? "edge-secondary"
-                            : "edge-primary";
+                  : e.edge_kind === "checkpoint"
+                    ? "edge-checkpoint"
+                    : e.ord > 0
+                      ? "edge-secondary"
+                      : "edge-primary";
               return (
                 <g key={`${e.parent_commit_id}->${e.child_commit_id}:${e.edge_kind}`}>
                   {e.edge_kind !== "revert_ref" && (
@@ -1726,42 +1892,123 @@ export function CanvasView({
               );
             })}
 
-            {/* Draft QA incoming wires */}
-            {visibleDraftEdges.map(({ draft, parentCard, parentCommitId, ord }) => {
-              const fp = getServerPos(parentCard);
-              const fh = getHeight(parentCard.card_id, estCardHeight(parentCard));
-              const th = getHeight(draft.id, estDraftHeight(draft));
-              const d = bezierEdgePath(fp, CARD_W, fh, { x: draft.x, y: draft.y }, DRAFT_CARD_W, th, false);
-              const isSelected =
-                selectedEdge?.kind === "draft" &&
-                selectedEdge.draftId === draft.id &&
-                selectedEdge.parentCommitId === parentCommitId;
-              const edgeCls =
-                parentCard.kind === "system_block"
-                  ? "edge-system"
-                  : parentCard.kind === "content_block"
-                    ? "edge-content"
-                    : parentCard.kind === "event_source"
-                      ? "edge-source"
-                      : ord === 0
-                        ? "edge-primary is-active"
-                        : "edge-secondary is-active";
+            {/* Live Node -> Turn Snapshot Reference Edges */}
+            {visibleNodeEdges.map((ne) => {
+              const fromNode = liveNodeById.get(ne.from_node_id);
+              const toCard = cardById.get(ne.to_card_id);
+              if (!fromNode || !toCard) return null;
+              const fp = getLivePos(fromNode);
+              const fs = getLiveSize(fromNode);
+              const fh = getHeight(fromNode.id, fs.h);
+              const tp = getServerPos(toCard);
+              const th = getHeight(toCard.card_id, estCardHeight(toCard));
+              const d = bezierEdgePath(fp, fs.w, fh, tp, CARD_W, th, false);
               return (
-                <g key={`draft:${parentCommitId}->${draft.id}`}>
+                <path
+                  key={`ne:${ne.snapshot_commit_id}:${ne.to_card_id}`}
+                  d={d}
+                  class={`canvas-edge edge-live-ref ${ne.stale ? "is-stale" : ""}`}
+                >
+                  <title>
+                    {ne.stale
+                      ? `${fromNode.title}: snapshot rev ${ne.snapshot_rev} (live is rev ${ne.live_rev})`
+                      : `${fromNode.title}: snapshot rev ${ne.snapshot_rev}`}
+                  </title>
+                </path>
+              );
+            })}
+
+            {/* Freeform Spatial Canvas Links (Live Node <-> Live Node) */}
+            {visibleCanvasLinks.map((lnk) => {
+              const fromNode = liveNodeById.get(lnk.from_id);
+              const toNode = liveNodeById.get(lnk.to_id);
+              if (!fromNode || !toNode) return null;
+              const fp = getLivePos(fromNode);
+              const fs = getLiveSize(fromNode);
+              const fh = getHeight(fromNode.id, fs.h);
+              const tp = getLivePos(toNode);
+              const ts = getLiveSize(toNode);
+              const th = getHeight(toNode.id, ts.h);
+              const d = bezierEdgePath(fp, fs.w, fh, tp, ts.w, th, false);
+              const isSelected =
+                selectedEdge?.kind === "canvas_link" &&
+                selectedEdge.link.from_id === lnk.from_id &&
+                selectedEdge.link.to_id === lnk.to_id;
+              return (
+                <g key={`lnk:${lnk.from_id}->${lnk.to_id}`}>
                   <path
                     d={d}
                     class="canvas-edge-hit"
                     onClick={(ev) => {
                       ev.stopPropagation();
-                      setSelectedEdge({ kind: "draft", draftId: draft.id, parentCommitId, ord });
+                      setSelectedEdge({ kind: "canvas_link", link: lnk });
                     }}
                   />
-                  <path d={d} class={`canvas-edge ${edgeCls} is-draft-edge ${isSelected ? "is-selected" : ""}`} />
+                  <path d={d} class={`canvas-edge edge-spatial-link ${isSelected ? "is-selected" : ""}`} />
                 </g>
               );
             })}
 
-            {/* Live wire preview while dragging */}
+            {/* Draft QA incoming wires (from commits AND from live nodes) */}
+            {drafts.map((d) => {
+              const th = getHeight(d.id, estDraftHeight(d));
+              const els: ComponentChildren[] = [];
+              d.parentIds.forEach((pid, ord) => {
+                const pc = cardByCommitId.get(pid);
+                if (!pc || (!visibleDraftIdSet.has(d.id) && !visibleServerIdSet.has(pc.card_id))) return;
+                const fp = getServerPos(pc);
+                const fh = getHeight(pc.card_id, estCardHeight(pc));
+                const pathD = bezierEdgePath(fp, CARD_W, fh, { x: d.x, y: d.y }, DRAFT_CARD_W, th, false);
+                const isSel =
+                  selectedEdge?.kind === "draft_commit" &&
+                  selectedEdge.draftId === d.id &&
+                  selectedEdge.parentCommitId === pid;
+                els.push(
+                  <g key={`dc:${pid}->${d.id}`}>
+                    <path
+                      d={pathD}
+                      class="canvas-edge-hit"
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        setSelectedEdge({ kind: "draft_commit", draftId: d.id, parentCommitId: pid, ord });
+                      }}
+                    />
+                    <path
+                      d={pathD}
+                      class={`canvas-edge ${ord === 0 ? "edge-primary is-active" : "edge-secondary is-active"} is-draft-edge ${isSel ? "is-selected" : ""}`}
+                    />
+                  </g>
+                );
+              });
+              d.nodeIds.forEach((nid) => {
+                const ln = liveNodeById.get(nid);
+                if (!ln || (!visibleDraftIdSet.has(d.id) && !visibleLiveIdSet.has(ln.id))) return;
+                const fp = getLivePos(ln);
+                const fs = getLiveSize(ln);
+                const fh = getHeight(ln.id, fs.h);
+                const pathD = bezierEdgePath(fp, fs.w, fh, { x: d.x, y: d.y }, DRAFT_CARD_W, th, false);
+                const isSel =
+                  selectedEdge?.kind === "draft_node" &&
+                  selectedEdge.draftId === d.id &&
+                  selectedEdge.nodeId === nid;
+                els.push(
+                  <g key={`dn:${nid}->${d.id}`}>
+                    <path
+                      d={pathD}
+                      class="canvas-edge-hit"
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        setSelectedEdge({ kind: "draft_node", draftId: d.id, nodeId: nid });
+                      }}
+                    />
+                    <path d={pathD} class={`canvas-edge edge-live-ref is-draft-edge ${isSel ? "is-selected" : ""}`} />
+                  </g>
+                );
+              });
+              return els;
+            })}
+
+            {/* Live wire preview */}
             {wireDrag && (
               <path
                 d={wireBezierPath(wireDrag.startX, wireDrag.startY, wireDrag.curX, wireDrag.curY)}
@@ -1770,7 +2017,46 @@ export function CanvasView({
             )}
           </svg>
 
-          {/* Committed Server Cards */}
+          {/* Live Spatial Canvas Nodes (Note, Artifact, Table, Attachment, Plugin Nodes) */}
+          {visibleLiveNodes.map((n) => {
+            const p = getLivePos(n);
+            const s = getLiveSize(n);
+            const isTarget = wireDrag?.targetId === n.id || paletteDrag?.targetCardId === n.id;
+            const dropCls = isTarget
+              ? wireDrag
+                ? wireDrag.dropState === "valid"
+                  ? "is-drop-valid"
+                  : "is-drop-invalid"
+                : "is-drop-valid"
+              : "";
+            return (
+              <LiveNodeCard
+                key={n.id}
+                node={n}
+                descriptor={descriptorByKind.get(n.kind)}
+                pos={p}
+                size={s}
+                activeBranchId={activeBranch?.id ?? null}
+                theme={theme}
+                isLod={isLod}
+                isDragging={draggingId === n.id}
+                isFlashing={flashCardId === n.id}
+                dropCls={dropCls}
+                onMeasure={measureCardRef(n.id)}
+                onStartDrag={(e) => startCardDrag(e, n.id, "live_node", p)}
+                onStartResize={(e) => startLiveResize(e, n)}
+                onStartWire={(e) => startWireFromLiveNode(e, n)}
+                onOpenWorkbench={(id) => setWorkbenchNodeId(id)}
+                onOpenComments={(node) => setCommentsNode(node)}
+                onForkArtifact={(node) => void handleForkArtifactNode(node)}
+                onDelete={(node) => void handleDeleteLiveNode(node)}
+                onRefreshGraph={onRefreshGraph}
+                onToast={onToast}
+              />
+            );
+          })}
+
+          {/* Committed Server Cards (Turns, Checkpoints, Reverts) */}
           {visibleServerCards.map((card) => {
             const pos = getServerPos(card);
             const orderNum = activeOrderMap.get(card.card_id);
@@ -1780,31 +2066,21 @@ export function CanvasView({
             const headBranches = branchPtrsByCardId.get(card.card_id) || [];
             const isActiveHead = headBranches.some((b) => b.id === activeBranch?.id);
             const isAnyRunning = headBranches.some((b) => b.status === "running" || b.status === "pausing");
-            const editState = editingBlocks[card.card_id];
-            const isWireTarget = wireDrag?.targetId === card.card_id;
-            const isPaletteTarget = paletteDrag?.targetCardId === card.card_id;
-            const dropCls = isWireTarget
-              ? wireDrag.dropState === "valid"
-                ? "is-drop-valid"
-                : wireDrag.dropState === "warn"
-                  ? "is-drop-warn"
+            const isTarget = wireDrag?.targetId === card.card_id || paletteDrag?.targetCardId === card.card_id;
+            const dropCls = isTarget
+              ? wireDrag
+                ? wireDrag.dropState === "valid"
+                  ? "is-drop-valid"
                   : "is-drop-invalid"
-              : isPaletteTarget
-                ? "is-drop-valid"
-                : "";
+                : "is-drop-valid"
+              : "";
 
             const kindBadge =
-              card.kind === "system_block"
-                ? { text: t("Sys block"), cls: "tag-system_block" }
-                : card.kind === "content_block"
-                  ? { text: t("Content"), cls: "tag-content_block" }
-                  : card.kind === "event_source"
-                    ? { text: t("Event"), cls: "tag-event_source" }
-                    : card.kind === "checkpoint"
-                      ? { text: t("Checkpoint"), cls: "tag-checkpoint" }
-                      : card.kind === "revert"
-                        ? { text: t("Revert"), cls: "tag-revert" }
-                        : null;
+              card.kind === "checkpoint"
+                ? { text: t("Checkpoint"), cls: "tag-checkpoint" }
+                : card.kind === "revert"
+                  ? { text: t("Revert"), cls: "tag-revert" }
+                  : null;
 
             const cardTitle =
               card.title ||
@@ -1821,11 +2097,10 @@ export function CanvasView({
                 key={card.card_id}
                 ref={measureCardRef(card.card_id)}
                 data-card-id={card.card_id}
-                class={`canvas-card card-kind-${card.kind} ${isOnActive ? "is-on-active" : ""} ${isActiveHead ? "is-active-head" : ""} ${isAnyRunning ? "is-running" : ""} ${isReverted ? "is-reverted" : ""} ${isCovered ? "is-covered" : ""} ${draggingId === card.card_id ? "is-dragging" : ""} ${dropCls} ${isLod && !editState ? "is-lod" : ""} ${flashCardId === card.card_id ? "is-flash" : ""}`}
+                class={`canvas-card card-kind-${card.kind} ${isOnActive ? "is-on-active" : ""} ${isActiveHead ? "is-active-head" : ""} ${isAnyRunning ? "is-running" : ""} ${isReverted ? "is-reverted" : ""} ${isCovered ? "is-covered" : ""} ${draggingId === card.card_id ? "is-dragging" : ""} ${dropCls} ${isLod ? "is-lod" : ""} ${flashCardId === card.card_id ? "is-flash" : ""}`}
                 style={`width:${CARD_W}px;transform:translate3d(${pos.x}px,${pos.y}px,0);`}
-                onPointerDown={(e) => startCardDrag(e, card.card_id, false, pos)}
+                onPointerDown={(e) => startCardDrag(e, card.card_id, "commit", pos)}
               >
-                {/* Floating Branch Head Ribbons */}
                 {headBranches.length > 0 && (
                   <div class="head-ribbons">
                     {headBranches.map((br) => {
@@ -1863,247 +2138,113 @@ export function CanvasView({
                   <div class="canvas-card-head-left">
                     {orderNum != null && <span class="canvas-order-badge mono">#{orderNum}</span>}
                     {kindBadge && <span class={`canvas-kind-tag ${kindBadge.cls}`}>{kindBadge.text}</span>}
-                    {card.is_external_event && (
-                      <span class="canvas-kind-tag tag-event_source">⚡ {card.source || "event"}</span>
-                    )}
                     <span class={`canvas-card-title truncate ${isReverted ? "reverted-strike" : ""}`}>
                       {cardTitle}
                     </span>
                   </div>
                   <div class="canvas-card-head-actions">
                     {isReverted && <span class="pill pill-failed xs">{t("Reverted")}</span>}
-                    {!card.attached && isResourceKind(card.kind) && (
-                      <span class="pill xs">{t("Detached")}</span>
-                    )}
                     {isCovered && !isReverted && <span class="pill xs">{t("Compacted")}</span>}
                   </div>
                 </div>
 
                 {!isLod && (
-                  editState ? (
-                    <div class="canvas-card-body is-interactive">
-                      {card.attached && (
-                        <div class="canvas-inline-warn">
-                          {t("Attached to branch: saving appends Revert + New version at the active branch tip without mutating history.")}
-                        </div>
+                  <>
+                    <div
+                      class="canvas-card-body is-clickable"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (suppressClickRef.current) return;
+                        setDetailCard(card);
+                      }}
+                    >
+                      {card.kind === "turn" ? (
+                        <>
+                          {card.user_preview && (
+                            <div class="canvas-qa-q">
+                              <span class="canvas-qa-label">Q</span>
+                              <p class={`canvas-qa-text ${isReverted ? "reverted-strike" : ""}`}>
+                                {card.user_preview}
+                              </p>
+                            </div>
+                          )}
+                          {card.steers && card.steers.length > 0 && (
+                            <div class="canvas-steers-list">
+                              {card.steers.map((st, idx) => (
+                                <div key={idx} class="canvas-steer-strip is-user">
+                                  <span>↳ {t("Steer")}</span>
+                                  <span class="truncate">{st.text}</span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          {card.assistant_preview ? (
+                            <div class="canvas-qa-a">
+                              <span class="canvas-qa-label">A</span>
+                              <p class={`canvas-qa-text ${isReverted ? "reverted-strike" : ""}`}>
+                                {card.assistant_preview}
+                              </p>
+                            </div>
+                          ) : (
+                            <div class="canvas-qa-a">
+                              <span class="canvas-qa-label">A</span>
+                              <p class="canvas-qa-text muted">
+                                {card.status === "running" ? t("Working…") : t("Queued / awaiting model…")}
+                              </p>
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <p class={`canvas-block-preview ${isReverted ? "reverted-strike" : ""}`}>
+                          {card.text_preview || t("(empty)")}
+                        </p>
                       )}
-                      <input
-                        type="text"
-                        class="canvas-inline-input"
-                        data-field="title"
-                        placeholder={t("Title")}
-                        value={editState.title}
-                        onInput={(e) =>
-                          setEditingBlocks((prev) => ({
-                            ...prev,
-                            [card.card_id]: { ...prev[card.card_id], title: e.currentTarget.value },
-                          }))
-                        }
-                      />
-                      {card.kind === "event_source" && (
-                        <input
-                          type="text"
-                          class="canvas-inline-input mono"
-                          data-field="source"
-                          placeholder="source key (e.g. github-webhook)"
-                          value={editState.source}
-                          onInput={(e) =>
-                            setEditingBlocks((prev) => ({
-                              ...prev,
-                              [card.card_id]: { ...prev[card.card_id], source: e.currentTarget.value },
-                            }))
-                          }
-                        />
-                      )}
-                      <textarea
-                        class="canvas-inline-textarea"
-                        data-field="text"
-                        rows={4}
-                        placeholder={t("Block content…")}
-                        value={editState.text}
-                        onCompositionStart={ime.onCompositionStart}
-                        onCompositionEnd={ime.onCompositionEnd}
-                        onInput={(e) =>
-                          setEditingBlocks((prev) => ({
-                            ...prev,
-                            [card.card_id]: { ...prev[card.card_id], text: e.currentTarget.value },
-                          }))
-                        }
-                        onKeyDown={(e: TargetedKeyboardEvent<HTMLTextAreaElement>) => {
-                          if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !ime.isImeEnter(e)) {
-                            e.preventDefault();
-                            void handleSaveServerBlockEdit(card);
-                          }
-                        }}
-                      />
-                      <div class="row" style="justify-content:space-between;gap:6px">
-                        {!card.attached ? (
-                          <button
-                            type="button"
-                            class="btn-danger-muted btn-xs"
-                            disabled={editState.saving}
-                            onClick={() => void handleDeleteDetachedCommit(card)}
-                          >
-                            {t("Delete")}
-                          </button>
+                    </div>
+
+                    <div class="canvas-card-foot">
+                      <div class="canvas-card-meta mono">
+                        {card.kind === "turn" ? (
+                          <>
+                            <span>{card.step_count} {t("steps")}</span>
+                            {card.tool_call_count > 0 && <span>{card.tool_call_count} {t("tools")}</span>}
+                            {card.total_cost_nano_usd > 0 && <span>{formatCost(card.total_cost_nano_usd)}</span>}
+                          </>
                         ) : (
-                          <span />
+                          <span>{card.head_commit_id.slice(0, 11)}</span>
                         )}
-                        <div class="row gap-1">
+                      </div>
+                      <div class="canvas-card-btns">
+                        {activeBranch && isOnActive && !isReverted && (
                           <button
                             type="button"
                             class="btn-ghost btn-xs"
-                            disabled={editState.saving}
-                            onClick={() =>
-                              setEditingBlocks((prev) => {
-                                const next = { ...prev };
-                                delete next[card.card_id];
-                                return next;
-                              })
-                            }
+                            title={card.kind === "revert" ? t("Undo this revert") : t("Revert on active branch")}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleRevertCard(card);
+                            }}
                           >
-                            {t("Cancel")}
+                            {card.kind === "revert" ? t("Undo revert") : t("Revert")}
                           </button>
-                          <button
-                            type="button"
-                            class="btn-primary btn-xs"
-                            disabled={editState.saving}
-                            onClick={() => void handleSaveServerBlockEdit(card)}
-                          >
-                            {editState.saving ? t("Saving…") : t("Save")}
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  ) : (
-                    <>
-                      <div
-                        class="canvas-card-body is-clickable"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (suppressClickRef.current) return;
-                          setDetailCard(card);
-                        }}
-                      >
-                        {card.kind === "turn" ? (
-                          <>
-                            {card.user_preview && (
-                              <div class="canvas-qa-q">
-                                <span class="canvas-qa-label">{card.is_external_event ? "⚡" : "Q"}</span>
-                                <p class={`canvas-qa-text ${isReverted ? "reverted-strike" : ""}`}>
-                                  {card.user_preview}
-                                </p>
-                              </div>
-                            )}
-                            {card.steers && card.steers.length > 0 && (
-                              <div class="canvas-steers-list">
-                                {card.steers.map((st, idx) => (
-                                  <div
-                                    key={idx}
-                                    class={`canvas-steer-strip ${st.kind === "user" ? "is-user" : ""}`}
-                                  >
-                                    <span>{st.kind === "event" ? `⚡ ${st.source || t("Event steer")}` : `↳ ${t("Steer")}`}</span>
-                                    <span class="truncate">{st.text}</span>
-                                  </div>
-                                ))}
-                              </div>
-                            )}
-                            {card.assistant_preview ? (
-                              <div class="canvas-qa-a">
-                                <span class="canvas-qa-label">A</span>
-                                <p class={`canvas-qa-text ${isReverted ? "reverted-strike" : ""}`}>
-                                  {card.assistant_preview}
-                                </p>
-                              </div>
-                            ) : (
-                              <div class="canvas-qa-a">
-                                <span class="canvas-qa-label">A</span>
-                                <p class="canvas-qa-text muted">
-                                  {card.status === "running" ? t("Working…") : t("Queued / awaiting model…")}
-                                </p>
-                              </div>
-                            )}
-                          </>
-                        ) : (
-                          <>
-                            {card.kind === "event_source" && card.source && (
-                              <div class="mono xs" style="color:var(--ok)">
-                                source = {card.source}
-                              </div>
-                            )}
-                            <p class={`canvas-block-preview ${isReverted ? "reverted-strike" : ""}`}>
-                              {card.text_preview || t("(empty)")}
-                            </p>
-                          </>
                         )}
                       </div>
+                    </div>
 
-                      <div class="canvas-card-foot">
-                        <div class="canvas-card-meta mono">
-                          {card.kind === "turn" ? (
-                            <>
-                              <span>{card.step_count} {t("steps")}</span>
-                              {card.tool_call_count > 0 && <span>{card.tool_call_count} {t("tools")}</span>}
-                              {card.total_cost_nano_usd > 0 && <span>{formatCost(card.total_cost_nano_usd)}</span>}
-                            </>
-                          ) : (
-                            <span>{card.head_commit_id.slice(0, 11)}</span>
-                          )}
-                        </div>
-                        <div class="canvas-card-btns">
-                          {isResourceKind(card.kind) && (
-                            <button
-                              type="button"
-                              class="btn-ghost btn-xs"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                const fields = extractBlockFields(card);
-                                setEditingBlocks((prev) => ({
-                                  ...prev,
-                                  [card.card_id]: { ...fields, saving: false },
-                                }));
-                                focusCardField(card.card_id, '[data-field="text"]');
-                              }}
-                            >
-                              {t("Edit")}
-                            </button>
-                          )}
-                          {activeBranch && isOnActive && !isReverted && (
-                            <button
-                              type="button"
-                              class="btn-ghost btn-xs"
-                              title={card.kind === "revert" ? t("Undo this revert") : t("Revert on active branch")}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleRevertCard(card);
-                              }}
-                            >
-                              {card.kind === "revert" ? t("Undo revert") : t("Revert")}
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    </>
-                  )
-                )}
-
-                {/* Bottom + Port: drag wire to blank canvas -> spawns Draft QA, or into existing Draft QA */}
-                {!isLod && (
-                  <button
-                    type="button"
-                    class="canvas-port canvas-port-out"
-                    title={t("Drag to blank canvas for a new QA card, or wire into an existing QA draft")}
-                    aria-label={t("Connect from node")}
-                    onPointerDown={(e) => startWireDrag(e, card)}
-                  />
+                    <button
+                      type="button"
+                      class="canvas-port canvas-port-out"
+                      title={t("Drag to blank canvas for a new QA card, or wire into an existing QA draft")}
+                      aria-label={t("Connect from node")}
+                      onPointerDown={(e) => startWireFromCommit(e, card)}
+                    />
+                  </>
                 )}
               </div>
             );
           })}
 
-          {/* Local Spatial Draft Cards (Draft QA, Draft Checkpoint, Unsaved Resource Blocks) */}
+          {/* Local Spatial QA Draft Cards */}
           {visibleDrafts.map((d) => {
-            const w = cardWidth(d.kind);
             const isWireTarget = wireDrag?.targetId === d.id;
             const dropCls = isWireTarget
               ? wireDrag.dropState === "valid"
@@ -2111,32 +2252,22 @@ export function CanvasView({
                 : "is-drop-invalid"
               : "";
             const runningThis = Boolean(runningDraftIds[d.id]);
-            const rt = d.kind === "draft_turn" ? resolveDraftRunTarget(d) : null;
+            const rt = resolveDraftRunTarget(d);
 
             return (
               <div
                 key={d.id}
                 ref={measureCardRef(d.id)}
                 data-card-id={d.id}
-                class={`canvas-card card-kind-${d.kind} ${draggingId === d.id ? "is-dragging" : ""} ${dropCls} ${isLod ? "is-lod" : ""} ${flashCardId === d.id ? "is-flash" : ""}`}
-                style={`width:${w}px;transform:translate3d(${d.x}px,${d.y}px,0);`}
-                onPointerDown={(e) => startCardDrag(e, d.id, true, { x: d.x, y: d.y })}
+                class={`canvas-card card-kind-draft_turn ${draggingId === d.id ? "is-dragging" : ""} ${dropCls} ${isLod ? "is-lod" : ""} ${flashCardId === d.id ? "is-flash" : ""}`}
+                style={`width:${DRAFT_CARD_W}px;transform:translate3d(${d.x}px,${d.y}px,0);`}
+                onPointerDown={(e) => startCardDrag(e, d.id, "draft", { x: d.x, y: d.y })}
               >
                 <span class={`canvas-port canvas-port-in ${dropCls === "is-drop-valid" ? "is-hot" : ""}`} aria-hidden="true" />
 
                 <div class="canvas-card-head" data-drag-handle="1">
                   <div class="canvas-card-head-left">
-                    <span class={`canvas-kind-tag tag-${d.kind}`}>
-                      {d.kind === "draft_turn"
-                        ? t("Draft QA")
-                        : d.kind === "draft_checkpoint"
-                          ? t("Checkpoint")
-                          : d.kind === "system_block"
-                            ? t("Sys block")
-                            : d.kind === "content_block"
-                              ? t("Content")
-                              : t("Event")}
-                    </span>
+                    <span class="canvas-kind-tag tag-draft_turn">{t("Draft QA")}</span>
                     <span class="canvas-card-title truncate">{d.title}</span>
                   </div>
                   <button
@@ -2153,68 +2284,83 @@ export function CanvasView({
                   </button>
                 </div>
 
-                {!isLod && d.kind === "draft_turn" && (
+                {!isLod && (
                   <>
                     <div class="canvas-draft-parents">
-                      {d.parentIds.length === 0 ? (
-                        <span class="xs muted">{t("No parents yet — wire cards into top port or run as new root")}</span>
+                      {d.parentIds.length === 0 && d.nodeIds.length === 0 ? (
+                        <span class="xs muted">{t("Wire notes, artifacts, or turns into top port — or run directly")}</span>
                       ) : (
-                        d.parentIds.map((pid, idx) => {
-                          const pc = cardByCommitId.get(pid);
-                          const label = pc?.title || pc?.user_preview?.slice(0, 14) || pid.slice(0, 10);
-                          const chipCls =
-                            idx === 0
-                              ? "is-p1"
-                              : pc?.kind === "system_block"
-                                ? "is-sys"
-                                : pc?.kind === "content_block"
-                                  ? "is-content"
-                                  : pc?.kind === "event_source"
-                                    ? "is-source"
-                                    : "";
-                          return (
-                            <span
-                              key={pid}
-                              class={`canvas-parent-chip ${chipCls}`}
-                              title={idx === 0 ? t("Primary parent (preserves prompt cache)") : t("Click to promote to primary parent (P1)")}
-                            >
-                              <button
-                                type="button"
-                                class="canvas-chip-label truncate"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  if (idx === 0) return;
-                                  setDrafts((prev) =>
-                                    prev.map((x) => {
-                                      if (x.id !== d.id) return x;
-                                      const nextPs = [pid, ...x.parentIds.filter((p) => p !== pid)];
-                                      return { ...x, parentIds: nextPs };
-                                    })
-                                  );
-                                  onToast(t("Promoted to primary parent (ord=0) for prompt cache"), "ok");
-                                }}
+                        <>
+                          {d.parentIds.map((pid, idx) => {
+                            const pc = cardByCommitId.get(pid);
+                            const label = pc?.title || pc?.user_preview?.slice(0, 14) || pid.slice(0, 10);
+                            return (
+                              <span
+                                key={pid}
+                                class={`canvas-parent-chip ${idx === 0 ? "is-p1" : ""}`}
+                                title={idx === 0 ? t("Primary parent (preserves prompt cache)") : t("Click to promote to primary parent (P1)")}
                               >
-                                {idx === 0 ? "P1" : `P${idx + 1}`} · {label}
-                              </button>
-                              <button
-                                type="button"
-                                aria-label={t("Unlink parent")}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setDrafts((prev) =>
-                                    prev.map((x) =>
-                                      x.id === d.id
-                                        ? { ...x, parentIds: x.parentIds.filter((p) => p !== pid) }
-                                        : x
-                                    )
-                                  );
-                                }}
-                              >
-                                ×
-                              </button>
-                            </span>
-                          );
-                        })
+                                <button
+                                  type="button"
+                                  class="canvas-chip-label truncate"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (idx === 0) return;
+                                    setDrafts((prev) =>
+                                      prev.map((x) =>
+                                        x.id === d.id
+                                          ? { ...x, parentIds: [pid, ...x.parentIds.filter((p) => p !== pid)] }
+                                          : x
+                                      )
+                                    );
+                                    onToast(t("Promoted to primary parent (ord=0) for prompt cache"), "ok");
+                                  }}
+                                >
+                                  {idx === 0 ? "P1" : `P${idx + 1}`} · {label}
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={t("Unlink parent")}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setDrafts((prev) =>
+                                      prev.map((x) =>
+                                        x.id === d.id ? { ...x, parentIds: x.parentIds.filter((p) => p !== pid) } : x
+                                      )
+                                    );
+                                  }}
+                                >
+                                  ×
+                                </button>
+                              </span>
+                            );
+                          })}
+                          {d.nodeIds.map((nid) => {
+                            const ln = liveNodeById.get(nid);
+                            const label = ln?.title || nid.slice(0, 10);
+                            return (
+                              <span key={nid} class="canvas-parent-chip is-live-node" title={t("Live node snapshot will be frozen into this turn")}>
+                                <span class="canvas-chip-label truncate">
+                                  ✦ {label}
+                                </span>
+                                <button
+                                  type="button"
+                                  aria-label={t("Unlink node")}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setDrafts((prev) =>
+                                      prev.map((x) =>
+                                        x.id === d.id ? { ...x, nodeIds: x.nodeIds.filter((n) => n !== nid) } : x
+                                      )
+                                    );
+                                  }}
+                                >
+                                  ×
+                                </button>
+                              </span>
+                            );
+                          })}
+                        </>
                       )}
                     </div>
 
@@ -2246,7 +2392,19 @@ export function CanvasView({
                     </div>
 
                     <div class="canvas-card-foot">
-                      {rt?.canContinue && rt.branch ? (
+                      {!hasModels ? (
+                        <button
+                          type="button"
+                          class="btn-ghost btn-xs"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenModels();
+                          }}
+                        >
+                          <Icon n="sliders" s={11} />
+                          <span>{t("Add AI Model")}</span>
+                        </button>
+                      ) : rt.canContinue && rt.branch ? (
                         <button
                           type="button"
                           class="canvas-mode-toggle truncate"
@@ -2281,100 +2439,6 @@ export function CanvasView({
                     </div>
                   </>
                 )}
-
-                {!isLod && d.kind === "draft_checkpoint" && (
-                  <div class="canvas-card-body is-interactive">
-                    <p class="xs muted" style="margin:0">
-                      {t("Drag a wire from any branch tip into this card, or compact the active branch directly.")}
-                    </p>
-                    <div class="row" style="justify-content:flex-end;gap:6px">
-                      <button
-                        type="button"
-                        class="btn-primary btn-xs"
-                        disabled={!activeBranch?.head_commit_id}
-                        onClick={async (e) => {
-                          e.stopPropagation();
-                          if (!activeBranch?.head_commit_id) return;
-                          const ok = await compactCommitTarget(activeBranch.head_commit_id, Math.round(d.x), Math.round(d.y));
-                          if (ok) setDrafts((prev) => prev.filter((x) => x.id !== d.id));
-                        }}
-                      >
-                        {t("Compact active branch")}
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {!isLod && isResourceKind(d.kind) && (
-                  <div class="canvas-card-body is-interactive">
-                    <input
-                      type="text"
-                      class="canvas-inline-input"
-                      data-field="title"
-                      placeholder={t("Title")}
-                      value={d.title}
-                      onInput={(e) => {
-                        const val = e.currentTarget.value;
-                        setDrafts((prev) => prev.map((x) => (x.id === d.id ? { ...x, title: val } : x)));
-                      }}
-                    />
-                    {d.kind === "event_source" && (
-                      <input
-                        type="text"
-                        class="canvas-inline-input mono"
-                        data-field="source"
-                        placeholder="source key (e.g. webhook-alerts)"
-                        value={d.source || ""}
-                        onInput={(e) => {
-                          const val = e.currentTarget.value;
-                          setDrafts((prev) => prev.map((x) => (x.id === d.id ? { ...x, source: val } : x)));
-                        }}
-                      />
-                    )}
-                    <textarea
-                      class="canvas-inline-textarea"
-                      data-field="text"
-                      rows={4}
-                      placeholder={
-                        d.kind === "system_block"
-                          ? t("System instruction text…")
-                          : d.kind === "content_block"
-                            ? t("Generic content block text…")
-                            : t("Event source description…")
-                      }
-                      value={d.text}
-                      onCompositionStart={ime.onCompositionStart}
-                      onCompositionEnd={ime.onCompositionEnd}
-                      onInput={(e) => {
-                        const val = e.currentTarget.value;
-                        setDrafts((prev) => prev.map((x) => (x.id === d.id ? { ...x, text: val } : x)));
-                      }}
-                      onKeyDown={(e: TargetedKeyboardEvent<HTMLTextAreaElement>) => {
-                        if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !ime.isImeEnter(e)) {
-                          e.preventDefault();
-                          void handleSaveNewResourceDraft(d.id);
-                        }
-                      }}
-                    />
-                    <div class="row" style="justify-content:flex-end;gap:6px">
-                      <button
-                        type="button"
-                        class="btn-ghost btn-xs"
-                        onClick={() => setDrafts((prev) => prev.filter((x) => x.id !== d.id))}
-                      >
-                        {t("Cancel")}
-                      </button>
-                      <button
-                        type="button"
-                        class="btn-primary btn-xs"
-                        disabled={busyActionId === d.id}
-                        onClick={() => void handleSaveNewResourceDraft(d.id)}
-                      >
-                        {busyActionId === d.id ? t("Saving…") : t("Save")}
-                      </button>
-                    </div>
-                  </div>
-                )}
               </div>
             );
           })}
@@ -2383,15 +2447,16 @@ export function CanvasView({
         {/* Left Centered Vertical Draggable Node Rail */}
         <div class="node-dock">
           <span class="dock-label">{t("Drag nodes")}</span>
-          {paletteItems.map((it) => (
+          {builtinPalette.map((it) => (
             <div
               key={it.kind}
               class="palette-node"
               data-palette-kind={it.kind}
+              style={`--pal-color:${it.color}`}
               role="button"
               tabIndex={0}
               title={it.tip}
-              onPointerDown={(e) => startPaletteDrag(e, it.kind)}
+              onPointerDown={(e) => startPaletteDrag(e, it.kind, it.label, it.color)}
               onKeyDown={(e) => {
                 if (e.key === "Enter" || e.key === " ") {
                   e.preventDefault();
@@ -2399,17 +2464,48 @@ export function CanvasView({
                   const world = rect
                     ? screenToWorld(rect.left + rect.width / 2, rect.top + rect.height / 2)
                     : { x: 200, y: 200 };
-                  spawnPaletteNode(it.kind, { x: world.x - cardWidth(it.kind) / 2, y: world.y - 80 }, null);
+                  spawnPaletteNode(it.kind, { x: world.x - 160, y: world.y - 80 }, null);
                 }
               }}
             >
-              <span class="palette-grip" aria-hidden="true">⋮⋮</span>
-              <span>{it.label}</span>
+              <span class="palette-dot" style={`background:${it.color}`} aria-hidden="true" />
+              <span class="truncate">{it.label}</span>
             </div>
           ))}
+          {pluginKinds.length > 0 && (
+            <>
+              <span class="tb-sep-h" />
+              <span class="dock-label">{t("Plugins")}</span>
+              {pluginKinds.map((pk) => (
+                <div
+                  key={pk.kind}
+                  class="palette-node is-plugin"
+                  data-palette-kind={pk.kind}
+                  style={`--pal-color:${pk.color}`}
+                  role="button"
+                  tabIndex={0}
+                  title={`${pk.label} (${pk.ext_id})`}
+                  onPointerDown={(e) => startPaletteDrag(e, pk.kind, pk.label, pk.color)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      const rect = viewportRef.current?.getBoundingClientRect();
+                      const world = rect
+                        ? screenToWorld(rect.left + rect.width / 2, rect.top + rect.height / 2)
+                        : { x: 200, y: 200 };
+                      spawnPaletteNode(pk.kind, { x: world.x - 160, y: world.y - 80 }, null);
+                    }
+                  }}
+                >
+                  <span class="palette-dot" style={`background:${pk.color}`} aria-hidden="true" />
+                  <span class="truncate">{pk.label}</span>
+                </div>
+              ))}
+            </>
+          )}
         </div>
 
-        {/* Right Centered Vertical View & Zoom Rail (NO bottom hint bar!) */}
+        {/* Right Centered Vertical View & Zoom Rail */}
         <div class="canvas-controls">
           <button
             type="button"
@@ -2481,15 +2577,15 @@ export function CanvasView({
         {selectedEdge && (
           <div class="canvas-edge-bar">
             <span class="small">
-              {selectedEdge.kind === "draft"
-                ? `${selectedEdge.ord === 0 ? t("Primary wire (ord=0)") : `${t("Secondary wire")} (ord=${selectedEdge.ord})`}`
-                : `${selectedEdge.edge.ord === 0 ? t("Primary edge (ord=0)") : `${t("Secondary edge")} (ord=${selectedEdge.edge.ord})`}`}
+              {selectedEdge.kind === "canvas_link"
+                ? t("Spatial link")
+                : selectedEdge.kind === "draft_node"
+                  ? t("Live node wire")
+                  : selectedEdge.kind === "draft_commit"
+                    ? `${selectedEdge.ord === 0 ? t("Primary wire (ord=0)") : `${t("Secondary wire")} (ord=${selectedEdge.ord})`}`
+                    : `${selectedEdge.edge.ord === 0 ? t("Primary edge (ord=0)") : `${t("Secondary edge")} (ord=${selectedEdge.edge.ord})`}`}
             </span>
-            {selectedEdge.kind === "draft" ||
-            (() => {
-              const target = cardById.get(selectedEdge.edge.to_card_id);
-              return Boolean(target && isResourceKind(target.kind) && !target.attached);
-            })() ? (
+            {selectedEdge.kind !== "server" ? (
               <button
                 type="button"
                 class="btn-danger-muted btn-xs"
@@ -2511,20 +2607,59 @@ export function CanvasView({
           </div>
         )}
 
-        {/* Transient Wire Hint (shown ONLY while actively dragging a wire) */}
+        {/* Transient Wire Hint */}
         {wireDrag && wireHintText && (
           <div
-            class={`canvas-wire-hint ${wireDrag.dropState === "valid" ? "is-ok" : wireDrag.dropState === "warn" ? "is-warn" : wireDrag.dropState === "invalid" ? "is-danger" : ""}`}
+            class={`canvas-wire-hint ${wireDrag.dropState === "valid" ? "is-ok" : wireDrag.dropState === "invalid" ? "is-danger" : ""}`}
           >
             {wireHintText}
           </div>
         )}
 
-        {/* Empty State */}
+        {/* Welcoming Spatial Empty State (works 100% Zero-AI!) */}
         {!loading && totalCount === 0 && (
           <div class="canvas-empty">
-            <Icon n="network" s={28} />
-            <div class="muted small">{t("Drag a node from the left rail onto the infinite canvas to begin.")}</div>
+            <Icon n="network" s={30} />
+            <div style="font-weight:600;color:var(--ink);font-size:15px">
+              {t("Your Spatial Workspace")}
+            </div>
+            <div class="muted small" style="max-width:420px">
+              {t("Create notes, live HTML/Slides artifacts, tables, or wire them into AI turns — works completely locally even without AI models.")}
+            </div>
+            <div class="canvas-empty-actions">
+              <button
+                type="button"
+                class="btn-primary btn-sm"
+                onClick={() => {
+                  const rect = viewportRef.current?.getBoundingClientRect();
+                  const w = rect ? screenToWorld(rect.left + rect.width / 2, rect.top + rect.height / 2) : { x: 120, y: 120 };
+                  void createLiveNodeAt("note", { x: w.x - 170, y: w.y - 110 });
+                }}
+              >
+                <Icon n="fileText" s={14} />
+                <span>{t("New Note")}</span>
+              </button>
+              <button
+                type="button"
+                class="btn-ghost btn-sm"
+                onClick={() => {
+                  const rect = viewportRef.current?.getBoundingClientRect();
+                  const w = rect ? screenToWorld(rect.left + rect.width / 2, rect.top + rect.height / 2) : { x: 160, y: 120 };
+                  setPendingArtifactDrop({ x: Math.round(w.x - 210), y: Math.round(w.y - 140) });
+                }}
+              >
+                <Icon n="spark" s={14} />
+                <span>{t("New Artifact")}</span>
+              </button>
+              <button
+                type="button"
+                class="btn-ghost btn-sm"
+                onClick={() => onOpenSkillsModal("skills")}
+              >
+                <Icon n="bookOpen" s={14} />
+                <span>{t("Skills & VFS")}</span>
+              </button>
+            </div>
             {err && <div class="err-inline small">{err}</div>}
           </div>
         )}
@@ -2535,18 +2670,79 @@ export function CanvasView({
         <div
           class="palette-ghost"
           data-kind={paletteDrag.kind}
-          style={`left:${paletteDrag.clientX}px;top:${paletteDrag.clientY}px;`}
+          style={`left:${paletteDrag.clientX}px;top:${paletteDrag.clientY}px;border-color:${paletteDrag.color || "var(--accent)"};`}
         >
-          <strong style="font-size:12.5px">
-            {paletteItems.find((i) => i.kind === paletteDrag.kind)?.label}
-          </strong>
+          <strong style="font-size:12.5px">{paletteDrag.label}</strong>
           <span class="xs muted">
             {paletteDrag.targetCardId ? t("Drop on card to connect") : t("Release to place here")}
           </span>
         </div>
       )}
 
-      {/* Read-only Node/Turn Detail Modal */}
+      {/* Quick Artifact Template Picker */}
+      <ModalDialog
+        open={Boolean(pendingArtifactDrop)}
+        onClose={() => setPendingArtifactDrop(null)}
+        ariaLabel={t("Choose Artifact Type")}
+        className="modal modal-compact"
+      >
+        <div class="modal-head">
+          <div class="row gap-1">
+            <Icon n="spark" s={14} />
+            <span class="modal-title">{t("New Live Artifact")}</span>
+          </div>
+          <button type="button" class="btn-icon btn-xs" aria-label={t("Close")} onClick={() => setPendingArtifactDrop(null)}>
+            <Icon n="x" s={14} />
+          </button>
+        </div>
+        <div class="modal-body">
+          <div class="art-starter-grid">
+            {ARTIFACT_STARTERS.map((st) => (
+              <button
+                key={st.type}
+                type="button"
+                class="art-starter-card"
+                onClick={() => void handlePickArtifactStarter(st)}
+              >
+                <div class="row" style="justify-content:space-between;width:100%">
+                  <strong>{st.label}</strong>
+                  <span class="pill xs mono">{st.type.toUpperCase()}</span>
+                </div>
+                <span class="xs muted">{st.desc}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      </ModalDialog>
+
+      {/* Full-Bleed Collaborative Artifact Workbench */}
+      <ArtifactWorkbench
+        nodeId={workbenchNodeId}
+        activeBranch={activeBranch}
+        hasModels={hasModels}
+        runNode={runNode}
+        theme={theme}
+        refreshNonce={refreshNonce}
+        onSelectBranch={onSelectBranch}
+        onCreateBranch={onCreateBranch}
+        onOpenModels={onOpenModels}
+        onRefreshGraph={onRefreshGraph}
+        onForked={(forked) => {
+          flyToPosition(forked.layout.x, forked.layout.y, forked.layout.w, forked.layout.h, forked.id);
+        }}
+        onToast={onToast}
+        onClose={() => setWorkbenchNodeId(null)}
+      />
+
+      {/* Lightweight Comments Modal for Non-Artifact Nodes */}
+      <NodeCommentsModal
+        node={commentsNode}
+        onChanged={onRefreshGraph}
+        onToast={onToast}
+        onClose={() => setCommentsNode(null)}
+      />
+
+      {/* Turn / Commit Detail Modal */}
       <CanvasTurnDetailModal
         card={detailCard}
         branch={activeBranch}

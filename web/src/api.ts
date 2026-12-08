@@ -451,3 +451,14 @@ export async function copyText(text: string): Promise<boolean> {
     return false;
   }
 }
+
+export async function fetchVfsBlobUrl(vfsPath: string): Promise<string> {
+  const clean = vfsPath.replace(/^\/+/, "");
+  const headers = new Headers();
+  const token = getToken();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  const res = await fetch(resolveApiPath(`/vfs/raw/${clean}`, "view"), { headers });
+  if (!res.ok) throw new ApiError(`HTTP ${res.status}`, res.status);
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
+}

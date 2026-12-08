@@ -27,6 +27,10 @@ const BUILTIN_COPY: Record<string, { zh: { name: string; desc: string }; en: { n
     zh: { name: "创造模式", desc: "支持 Agent 在 SQLite 中编写与更新扩展代码，启用操作仍由人类确认。" },
     en: { name: "Creator Mode", desc: "Lets the agent author and update SQLite extensions while humans control enabling." },
   },
+  "github-nodes": {
+    zh: { name: "GitHub 节点", desc: "向无限画布注册 GitHub PR 与 Issue 实时节点，支持一键拉取最新状态与自定义上下文注入。" },
+    en: { name: "GitHub Nodes", desc: "Registers live GitHub PR and Issue canvas nodes with one-click refresh and custom LLM context formatting." },
+  },
 };
 
 const MANIFEST_TAB = "manifest.json";
@@ -710,6 +714,23 @@ export function ExtensionsTab({
               <span class="meta-div" aria-hidden="true" />
               <span>{ext.files.length} {t("files")}</span>
             </div>
+
+            {ext.node_kinds && ext.node_kinds.length > 0 && (
+              <div class="ext-perm-row">
+                <span class="xs muted">{t("Canvas node kinds")}</span>
+                <div class="row gap-1" style="flex-wrap:wrap">
+                  {ext.node_kinds.map((nk) => (
+                    <span
+                      key={nk.kind}
+                      class="pill xs"
+                      style={nk.color ? `border-color:${nk.color};color:${nk.color}` : undefined}
+                    >
+                      {nk.label} (ext:{ext.id}:{nk.kind})
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {ext.requested_permissions.length > 0 && (
               <div class="ext-perm-row">

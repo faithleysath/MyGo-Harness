@@ -109,6 +109,154 @@ export interface GraphBranchPointer {
   runner_node_id?: string | null;
 }
 
+export interface GraphNodeEdgeView {
+  from_node_id: string;
+  to_card_id: string;
+  snapshot_commit_id: string;
+  snapshot_rev: number;
+  live_rev: number;
+  stale: boolean;
+}
+
+export interface CanvasNodeLayout {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  collapsed: boolean;
+  color: string;
+}
+
+export interface CanvasNodeView {
+  id: string;
+  kind: "note" | "artifact" | "table" | "attachment" | string;
+  title: string;
+  data: Record<string, unknown>;
+  rev: number;
+  layout: CanvasNodeLayout;
+  open_comment_count: number;
+  snapshot_count: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface NodeCommentAnchor {
+  type?: "element" | "text" | "pin" | "slide" | "cell" | "line" | string;
+  selector?: string;
+  quote?: string;
+  xPct?: number;
+  yPct?: number;
+  slide?: number;
+  row?: number;
+  col?: number;
+  line?: number;
+  [k: string]: unknown;
+}
+
+export interface NodeCommentView {
+  id: string;
+  node_id: string;
+  author: string;
+  anchor: NodeCommentAnchor;
+  body: string;
+  status: "open" | "resolved" | string;
+  reply: string;
+  resolved_by_commit_id?: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ArtifactSnapshotEntry {
+  path: string;
+  mime_type: string;
+  content_hash: string;
+  byte_len: number;
+}
+
+export interface ArtifactSnapshotView {
+  id: string;
+  node_id: string;
+  version: number;
+  commit_id?: string | null;
+  branch_id?: string | null;
+  label: string;
+  files: ArtifactSnapshotEntry[];
+  created_at: number;
+}
+
+export interface ArtifactSnapshotDetailResp {
+  snapshot: ArtifactSnapshotView;
+  contents: Record<string, string>;
+}
+
+export interface CanvasLinkView {
+  from_id: string;
+  to_id: string;
+  label: string;
+}
+
+export interface NodeKindDescriptor {
+  kind: string;
+  label: string;
+  icon: string;
+  color: string;
+  builtin: boolean;
+  ext_id?: string | null;
+  card_ui?: string | null;
+  default_w: number;
+  default_h: number;
+  schema: Record<string, unknown>;
+}
+
+export interface VfsEntryInfo {
+  path: string;
+  parent_dir: string;
+  name: string;
+  entry_type: "file" | "dir" | string;
+  mime_type: string;
+  byte_len: number;
+  rev: number;
+  content_hash?: string | null;
+  updated_at: number;
+}
+
+export interface VfsReadResp {
+  entry: VfsEntryInfo;
+  is_binary: boolean;
+  content: string | null;
+  content_base64: string | null;
+}
+
+export interface SkillSummary {
+  name: string;
+  description: string;
+  path: string;
+  rev: number;
+  content_hash: string;
+  updated_at: number;
+  files: string[];
+}
+
+export interface SkillFileDetail {
+  path: string;
+  content: string;
+  rev: number;
+  byte_len: number;
+  mime_type: string;
+}
+
+export interface SkillDetailResp {
+  skill: SkillSummary;
+  files: Record<string, SkillFileDetail>;
+}
+
+export interface CanvasNodeDetailResp {
+  node: CanvasNodeView;
+  comments: NodeCommentView[];
+  snapshots: ArtifactSnapshotView[];
+  files: VfsEntryInfo[];
+}
+
 export interface GlobalGraphView {
   active_branch_id: string | null;
   branches: GraphBranchPointer[];
@@ -118,13 +266,19 @@ export interface GlobalGraphView {
   covered_card_ids: string[];
   cards: GraphCardView[];
   edges: GraphEdgeView[];
+  live_nodes?: CanvasNodeView[];
+  canvas_links?: CanvasLinkView[];
+  node_edges?: GraphNodeEdgeView[];
+  node_kinds?: NodeKindDescriptor[];
 }
 
 export interface GraphSearchResult {
-  type: "branch" | "commit";
+  type: "branch" | "commit" | "node" | "skill";
   id: string;
   card_id?: string;
   commit_id?: string | null;
+  node_id?: string;
+  path?: string;
   kind?: string;
   label: string;
   sub: string;
@@ -162,7 +316,15 @@ export interface ExtensionSummary {
     hooks?: string | null;
     routes?: string | null;
     ui?: string | null;
+    nodes?: string | null;
   };
+  node_kinds?: Array<{
+    kind: string;
+    label: string;
+    icon?: string | null;
+    color?: string | null;
+    card_ui?: string | null;
+  }>;
   services: Array<{ name: string; description: string; default_pin_node?: string | null }>;
   crons: Array<{ name: string; interval_secs: number }>;
   ui_mounts: ExtensionUiMount[];
