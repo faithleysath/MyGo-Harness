@@ -134,6 +134,12 @@ const EXT_BOOTSTRAP_JS: &str = r#"
         return callHost('mygo.request', cfg);
       },
     }),
+    http: Object.freeze({
+      request(url, opts) {
+        const cfg = typeof url === 'string' ? Object.assign({}, opts || {}, { url }) : (url || {});
+        return callHost('http.request', cfg);
+      },
+    }),
     service: Object.freeze({
       start(name, spec) { return callHost('service.start', { name: String(name), spec: spec || {} }); },
       stop(name) { return callHost('service.stop', { name: String(name) }); },
@@ -551,6 +557,31 @@ impl ExtRunner {
         .await
     }
 
+    pub async fn call_node_handler(
+        &self,
+        app: &App,
+        ext: &LoadedExtension,
+        export_name: &str,
+        args: Vec<Value>,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let entry_path = ext
+            .manifest
+            .entry
+            .nodes
+            .as_deref()
+            .or(ext.manifest.entry.hooks.as_deref())
+            .ok_or_else(|| Error::bad(format!("extension {} has no nodes entry", ext.id)))?;
+        if !ext.has_perm("nodes.kind") {
+            return Err(Error::forbidden(format!(
+                "extension {} lacks nodes.kind permission",
+                ext.id
+            )));
+        }
+        self.invoke_raw(app, ext, entry_path, export_name, args, None, timeout, 0)
+            .await
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "low-level QuickJS invocation entrypoint forwarding all runtime execution parameters"
@@ -877,6 +908,7 @@ async fn dispatch_host_op(ctx: &ExtHostContext, op: &str, args: Value) -> Result
         }
         op if op.starts_with("branch.") => dispatch_branch_op(ctx, op, args).await,
         "mygo.request" => dispatch_mygo_request(ctx, args).await,
+        "http.request" => dispatch_ext_http_request(ctx, args).await,
         op if op.starts_with("service.") => dispatch_service_op(ctx, op, args).await,
         _ => Err(Error::bad(format!("unknown extension host op: {op}"))),
     }
@@ -1209,6 +1241,75 @@ async fn dispatch_branch_op(ctx: &ExtHostContext, op: &str, args: Value) -> Resu
         }
         _ => Err(Error::bad(format!("unknown extension host op: {op}"))),
     }
+}
+
+#[inline(never)]
+async fn dispatch_ext_http_request(ctx: &ExtHostContext, args: Value) -> Result<Value> {
+    ctx.require_perm("http.outbound")?;
+    let url = req_str(&args, "url", "http.request")?;
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err(Error::bad("http.request url must start with http:// or https://"));
+    }
+    let method_str = args
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("GET")
+        .to_ascii_uppercase();
+    let method: reqwest::Method = method_str
+        .parse()
+        .map_err(|_| Error::bad(format!("invalid HTTP method: {method_str}")))?;
+    let timeout_ms = args
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(15_000)
+        .clamp(500, 30_000);
+
+    let mut req = ctx
+        .app
+        .client
+        .request(method, url)
+        .timeout(Duration::from_millis(timeout_ms));
+    if let Some(headers) = args.get("headers").and_then(Value::as_object) {
+        for (k, v) in headers {
+            if let Some(sv) = v.as_str() {
+                req = req.header(k.as_str(), sv);
+            }
+        }
+    }
+    if let Some(body) = args.get("body")
+        && !body.is_null()
+    {
+        if let Some(s) = body.as_str() {
+            req = req.body(s.to_owned());
+        } else {
+            let encoded = serde_json::to_string(body)
+                .map_err(|e| Error::bad(format!("serialize http body failed: {e}")))?;
+            req = req
+                .header("content-type", "application/json")
+                .body(encoded);
+        }
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| Error::bad(format!("http.request failed: {e}")))?;
+    let status = resp.status().as_u16();
+    let ok = resp.status().is_success();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| Error::bad(format!("http.request body read failed: {e}")))?;
+    if bytes.len() > 2 * 1024 * 1024 {
+        return Err(Error::bad("http.request response exceeds 2 MiB"));
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let parsed_json = serde_json::from_str::<Value>(&text).ok();
+    Ok(json!({
+        "status": status,
+        "ok": ok,
+        "text": text,
+        "json": parsed_json,
+    }))
 }
 
 #[inline(never)]

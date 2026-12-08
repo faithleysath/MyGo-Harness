@@ -73,6 +73,42 @@ impl ExtensionManager {
         self.services.shutdown_all();
     }
 
+    /// Invokes a plugin node handler (`refresh_node`, `handle_action`, or `format_context`)
+    /// for an enabled & trusted extension declaring `nodes.kind`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_node_handler(
+        &self,
+        app: &App,
+        ext_id: &str,
+        export_name: &str,
+        sub_kind: &str,
+        node: &crate::nodes::CanvasNodeView,
+        action: Option<&str>,
+        action_args: Value,
+    ) -> Result<Value> {
+        let ceiling = app.cluster.net.local_cap_ceiling().clone();
+        let eid = ext_id.to_owned();
+        let ext = app
+            .db
+            .call(move |s| load_extension(&s.conn, &eid, &ceiling))
+            .await?
+            .ok_or_else(|| Error::not_found(format!("extension not found: {ext_id}")))?;
+        if !ext.enabled_default || !ext.is_trusted() {
+            return Err(Error::forbidden(format!(
+                "extension {ext_id} is disabled or not trusted"
+            )));
+        }
+        let ctx_arg = json!({
+            "kind": sub_kind,
+            "node": node,
+            "action": action,
+            "args": action_args,
+        });
+        self.runner
+            .call_node_handler(app, &ext, export_name, vec![ctx_arg], Duration::from_secs(20))
+            .await
+    }
+
     /// Starts the lightweight background cron & managed-service reconciliation loop
     /// honoring `pin_node_id`, deletions, revocations, and tamper fail-closed rules.
     pub fn start_cron_loop(&self, app: App) {

@@ -4,16 +4,20 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use super::{
-    ActiveContextChange, BranchMergeResult, BranchWire, CALLS_SCOPE, CatalogDelta,
-    CatalogMergeOutcome, DELTA_PAGE_LIMIT, ExtKvWire, ExtensionFileWire, ExtensionWire,
-    LlmCallWire, MAX_DELTA_BYTES, McpChange, McpOAuthGrantWire, McpServerWire, ModelWire,
-    ProviderWire, advance_vector, collect_bounded_metas, current_catalog_rev, est_wire_bytes,
-    legacy_byte_lengths, lww_take, lww_take_pair, lww_take_triple, next_catalog_rev, page_rows,
-    read_vector, reconcile_branch_context, sanitize_cache_ttl, upsert_tombstoned_branch,
+    ActiveContextChange, ArtifactSnapshotWire, BranchMergeResult, BranchWire, CALLS_SCOPE,
+    CanvasLinkWire, CanvasNodeWire, CatalogDelta, CatalogMergeOutcome, DELTA_PAGE_LIMIT, ExtKvWire,
+    ExtensionFileWire, ExtensionWire, LlmCallWire, MAX_DELTA_BYTES, McpChange, McpOAuthGrantWire,
+    McpServerWire, ModelWire, NodeCommentWire, ProviderWire, VfsEntryWire, advance_vector,
+    collect_bounded_metas, current_catalog_rev, est_wire_bytes, legacy_byte_lengths, lww_take,
+    lww_take_pair, lww_take_triple, next_catalog_rev, page_rows, read_vector,
+    reconcile_branch_context, sanitize_cache_ttl, upsert_tombstoned_branch,
 };
 use crate::{
     Error, Result,
-    id::{self, BranchId, CallId, McpServerId, ModelId, ProviderId},
+    id::{
+        self, ArtifactSnapshotId, BranchId, CallId, CanvasNodeId, McpServerId, ModelId,
+        NodeCommentId, ProviderId,
+    },
     store::DbTx,
 };
 
@@ -982,6 +986,207 @@ fn merge_llm_call_row(conn: &Connection, w: &LlmCallWire) -> Result<bool> {
     Ok(true)
 }
 
+fn merge_vfs_entry_wire(tx: &mut DbTx<'_>, w: &VfsEntryWire) -> Result<bool> {
+    tx.observe_hlc(&w.hlc_ts)?;
+    if let (Some(hash), Some(bytes)) = (&w.content_hash, &w.data) {
+        if bytes.len() <= crate::vfs::MAX_VFS_FILE_BYTES
+            && blake3::hash(bytes).as_bytes() == hash
+        {
+            tx.prepare_cached(
+                "INSERT INTO vfs_blobs(content_hash, byte_len, data)
+                 VALUES(?1, ?2, ?3) ON CONFLICT(content_hash) DO NOTHING",
+            )?
+            .execute(params![hash.as_slice(), bytes.len() as i64, bytes])?;
+        }
+    }
+    let existing: Option<(String, i64)> = tx
+        .prepare_cached("SELECT hlc_ts, rev FROM vfs_entries WHERE path=?1")?
+        .query_row([&w.path], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    if let Some((cur_ts, _)) = &existing
+        && cur_ts.as_str() >= w.hlc_ts.as_str()
+    {
+        return Ok(false);
+    }
+    let next_rev = existing.map(|(_, r)| r.max(w.rev)).unwrap_or(w.rev).max(1);
+    let srev = next_catalog_rev(tx.conn)?;
+    tx.prepare_cached(
+        "INSERT INTO vfs_entries(
+            path, entry_type, mime_type, content_hash, byte_len, rev, updated_at, deleted, hlc_ts, sync_rev
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+         ON CONFLICT(path) DO UPDATE SET
+            entry_type=excluded.entry_type, mime_type=excluded.mime_type,
+            content_hash=excluded.content_hash, byte_len=excluded.byte_len,
+            rev=max(vfs_entries.rev, excluded.rev), updated_at=excluded.updated_at,
+            deleted=excluded.deleted, hlc_ts=excluded.hlc_ts, sync_rev=excluded.sync_rev",
+    )?
+    .execute(params![
+        &w.path,
+        &w.entry_type,
+        &w.mime_type,
+        w.content_hash.as_ref().map(|h| h.as_slice()),
+        w.byte_len,
+        next_rev,
+        w.updated_at,
+        i64::from(w.deleted),
+        &w.hlc_ts,
+        srev
+    ])?;
+    Ok(true)
+}
+
+fn merge_canvas_node_wire(tx: &mut DbTx<'_>, w: &CanvasNodeWire) -> Result<bool> {
+    id::observe_id(w.id);
+    observe_hlcs!(tx, &w.title_ts, &w.data_ts, &w.layout_ts, &w.deleted_ts);
+    let existing: Option<CanvasNodeWire> = tx
+        .prepare_cached(
+            "SELECT id, kind, title, title_ts, data_json, data_ts, rev, x, y, w, h,
+                    collapsed, color, layout_ts, created_at, updated_at, deleted, deleted_ts, sync_rev
+             FROM canvas_nodes WHERE id=?1",
+        )?
+        .query_row([w.id], canvas_node_wire_from_row)
+        .optional()?;
+    let Some(mut cur) = existing else {
+        let srev = next_catalog_rev(tx.conn)?;
+        tx.prepare_cached(
+            "INSERT INTO canvas_nodes(
+                id, kind, title, title_ts, data_json, data_ts, rev, x, y, w, h,
+                collapsed, color, layout_ts, created_at, updated_at, deleted, deleted_ts, sync_rev
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+        )?
+        .execute(params![
+            w.id, &w.kind, &w.title, &w.title_ts, &w.data_json, &w.data_ts, w.rev,
+            w.x, w.y, w.w, w.h, i64::from(w.collapsed), &w.color, &w.layout_ts,
+            w.created_at, w.updated_at, i64::from(w.deleted), &w.deleted_ts, srev
+        ])?;
+        return Ok(true);
+    };
+    let mut changed = false;
+    changed |= lww_take(&mut cur.title, &mut cur.title_ts, w.title.clone(), &w.title_ts);
+    changed |= lww_take(&mut cur.data_json, &mut cur.data_ts, w.data_json.clone(), &w.data_ts);
+    if w.layout_ts > cur.layout_ts {
+        cur.x = w.x;
+        cur.y = w.y;
+        cur.w = w.w;
+        cur.h = w.h;
+        cur.collapsed = w.collapsed;
+        cur.color = w.color.clone();
+        cur.layout_ts = w.layout_ts.clone();
+        changed = true;
+    }
+    changed |= lww_take(&mut cur.deleted, &mut cur.deleted_ts, w.deleted, &w.deleted_ts);
+    if w.rev > cur.rev {
+        cur.rev = w.rev;
+        changed = true;
+    }
+    if w.updated_at > cur.updated_at {
+        cur.updated_at = w.updated_at;
+    }
+    if !changed {
+        return Ok(false);
+    }
+    let srev = next_catalog_rev(tx.conn)?;
+    tx.prepare_cached(
+        "UPDATE canvas_nodes
+         SET title=?2, title_ts=?3, data_json=?4, data_ts=?5, rev=?6,
+             x=?7, y=?8, w=?9, h=?10, collapsed=?11, color=?12, layout_ts=?13,
+             updated_at=?14, deleted=?15, deleted_ts=?16, sync_rev=?17
+         WHERE id=?1",
+    )?
+    .execute(params![
+        w.id, &cur.title, &cur.title_ts, &cur.data_json, &cur.data_ts, cur.rev,
+        cur.x, cur.y, cur.w, cur.h, i64::from(cur.collapsed), &cur.color, &cur.layout_ts,
+        cur.updated_at, i64::from(cur.deleted), &cur.deleted_ts, srev
+    ])?;
+    Ok(true)
+}
+
+fn merge_node_comment_wire(tx: &mut DbTx<'_>, w: &NodeCommentWire) -> Result<bool> {
+    id::observe_id(w.id);
+    id::observe_id(w.node_id);
+    if let Some(c) = w.resolved_by_commit_id {
+        id::observe_id(c);
+    }
+    tx.observe_hlc(&w.hlc_ts)?;
+    let existing_ts: Option<String> = tx
+        .prepare_cached("SELECT hlc_ts FROM node_comments WHERE id=?1")?
+        .query_row([w.id], |r| r.get(0))
+        .optional()?;
+    if let Some(cur_ts) = existing_ts
+        && cur_ts.as_str() >= w.hlc_ts.as_str()
+    {
+        return Ok(false);
+    }
+    let srev = next_catalog_rev(tx.conn)?;
+    tx.prepare_cached(
+        "INSERT INTO node_comments(
+            id, node_id, author, anchor_json, body, status, reply,
+            resolved_by_commit_id, created_at, updated_at, deleted, hlc_ts, sync_rev
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+         ON CONFLICT(id) DO UPDATE SET
+            author=excluded.author, anchor_json=excluded.anchor_json, body=excluded.body,
+            status=excluded.status, reply=excluded.reply,
+            resolved_by_commit_id=excluded.resolved_by_commit_id,
+            updated_at=excluded.updated_at, deleted=excluded.deleted,
+            hlc_ts=excluded.hlc_ts, sync_rev=excluded.sync_rev",
+    )?
+    .execute(params![
+        w.id, w.node_id, &w.author, &w.anchor_json, &w.body, &w.status, &w.reply,
+        w.resolved_by_commit_id, w.created_at, w.updated_at, i64::from(w.deleted),
+        &w.hlc_ts, srev
+    ])?;
+    Ok(true)
+}
+
+fn merge_artifact_snapshot_wire(tx: &mut DbTx<'_>, w: &ArtifactSnapshotWire) -> Result<bool> {
+    id::observe_id(w.id);
+    id::observe_id(w.node_id);
+    if let Some(c) = w.commit_id {
+        id::observe_id(c);
+    }
+    if let Some(b) = w.branch_id {
+        id::observe_id(b);
+    }
+    let srev = next_catalog_rev(tx.conn)?;
+    let ins = tx
+        .prepare_cached(
+            "INSERT INTO artifact_snapshots(
+                id, node_id, version, commit_id, branch_id, label, manifest_json, created_at, sync_rev
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(id) DO NOTHING",
+        )?
+        .execute(params![
+            w.id, w.node_id, w.version, w.commit_id, w.branch_id, &w.label, &w.manifest_json,
+            w.created_at, srev
+        ])?;
+    Ok(ins > 0)
+}
+
+fn merge_canvas_link_wire(tx: &mut DbTx<'_>, w: &CanvasLinkWire) -> Result<bool> {
+    tx.observe_hlc(&w.hlc_ts)?;
+    let existing_ts: Option<String> = tx
+        .prepare_cached("SELECT hlc_ts FROM canvas_links WHERE from_id=?1 AND to_id=?2")?
+        .query_row(params![&w.from_id, &w.to_id], |r| r.get(0))
+        .optional()?;
+    if let Some(cur_ts) = existing_ts
+        && cur_ts.as_str() >= w.hlc_ts.as_str()
+    {
+        return Ok(false);
+    }
+    let srev = next_catalog_rev(tx.conn)?;
+    tx.prepare_cached(
+        "INSERT INTO canvas_links(from_id, to_id, label, deleted, hlc_ts, sync_rev)
+         VALUES(?1,?2,?3,?4,?5,?6)
+         ON CONFLICT(from_id, to_id) DO UPDATE SET
+            label=excluded.label, deleted=excluded.deleted,
+            hlc_ts=excluded.hlc_ts, sync_rev=excluded.sync_rev",
+    )?
+    .execute(params![
+        &w.from_id, &w.to_id, &w.label, i64::from(w.deleted), &w.hlc_ts, srev
+    ])?;
+    Ok(true)
+}
+
 pub fn apply_catalog_delta(
     tx: &mut DbTx<'_>,
     delta: &CatalogDelta,
@@ -1050,6 +1255,36 @@ pub fn apply_catalog_delta(
                     }
                 }
             }
+            for ve in &delta.vfs_entries {
+                if merge_vfs_entry_wire(tx, ve)? {
+                    out.changed = true;
+                    out.notify_catalog = true;
+                }
+            }
+            for cn in &delta.canvas_nodes {
+                if merge_canvas_node_wire(tx, cn)? {
+                    out.changed = true;
+                    out.notify_catalog = true;
+                }
+            }
+            for nc in &delta.node_comments {
+                if merge_node_comment_wire(tx, nc)? {
+                    out.changed = true;
+                    out.notify_catalog = true;
+                }
+            }
+            for snap in &delta.artifact_snapshots {
+                if merge_artifact_snapshot_wire(tx, snap)? {
+                    out.changed = true;
+                    out.notify_catalog = true;
+                }
+            }
+            for lnk in &delta.canvas_links {
+                if merge_canvas_link_wire(tx, lnk)? {
+                    out.changed = true;
+                    out.notify_catalog = true;
+                }
+            }
             let mut origin_ok_cache: HashMap<String, bool> = HashMap::new();
             let mut origin_allowed = |conn: &Connection, origin: &str| -> Result<bool> {
                 if let Some(&allowed) = origin_ok_cache.get(origin) {
@@ -1098,6 +1333,78 @@ enum CatalogKey {
     ExtensionFile(String, String),
     ExtKv(String, String),
     Branch(BranchId),
+    VfsEntry(String),
+    CanvasNode(CanvasNodeId),
+    NodeComment(NodeCommentId),
+    ArtifactSnapshot(ArtifactSnapshotId),
+    CanvasLink(String, String),
+}
+
+fn canvas_node_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CanvasNodeWire> {
+    from_row_fields!(
+        r,
+        CanvasNodeWire {
+            id,
+            kind,
+            title,
+            title_ts,
+            data_json,
+            data_ts,
+            rev,
+            x,
+            y,
+            w,
+            h,
+            collapsed: |r: &rusqlite::Row<'_>, i| Ok(r.get::<_, i64>(i)? != 0),
+            color,
+            layout_ts,
+            created_at,
+            updated_at,
+            deleted: |r: &rusqlite::Row<'_>, i| Ok(r.get::<_, i64>(i)? != 0),
+            deleted_ts,
+            sync_rev
+        }
+    )
+}
+
+fn node_comment_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<NodeCommentWire> {
+    from_row_fields!(
+        r,
+        NodeCommentWire {
+            id,
+            node_id,
+            author,
+            anchor_json,
+            body,
+            status,
+            reply,
+            resolved_by_commit_id,
+            created_at,
+            updated_at,
+            deleted: |r: &rusqlite::Row<'_>, i| Ok(r.get::<_, i64>(i)? != 0),
+            hlc_ts,
+            sync_rev
+        }
+    )
+}
+
+fn artifact_snapshot_wire_from_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<ArtifactSnapshotWire> {
+    from_row_fields!(
+        r,
+        ArtifactSnapshotWire {
+            id,
+            node_id,
+            version,
+            commit_id,
+            branch_id,
+            label,
+            manifest_json,
+            created_at,
+            sync_rev
+        }
+    )
 }
 
 struct CatalogMeta {
@@ -1360,6 +1667,73 @@ pub fn read_catalog_delta(
     }
 
     if peer_scopes.sessions_read {
+        push_cat(
+            "SELECT path, sync_rev, byte_len + 256
+             FROM vfs_entries WHERE sync_rev > ?1 ORDER BY sync_rev ASC, path ASC LIMIT (?2+0)",
+            |r| {
+                Ok(CatalogMeta {
+                    sync_rev: r.get(1)?,
+                    est_bytes: est_wire_bytes(r.get(2)?, 512, 1, 256),
+                    key: CatalogKey::VfsEntry(r.get(0)?),
+                })
+            },
+        )?;
+        push_cat(
+            size_sql!(
+                has_octet_length,
+                "SELECT id, sync_rev, octet_length(title) + octet_length(data_json) + 384
+                 FROM canvas_nodes WHERE sync_rev > ?1 ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
+            ),
+            |r| {
+                Ok(CatalogMeta {
+                    sync_rev: r.get(1)?,
+                    est_bytes: est_wire_bytes(r.get(2)?, 512, 2, 256),
+                    key: CatalogKey::CanvasNode(r.get(0)?),
+                })
+            },
+        )?;
+        push_cat(
+            size_sql!(
+                has_octet_length,
+                "SELECT id, sync_rev, octet_length(anchor_json) + octet_length(body) + octet_length(reply) + 256
+                 FROM node_comments WHERE sync_rev > ?1 ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
+            ),
+            |r| {
+                Ok(CatalogMeta {
+                    sync_rev: r.get(1)?,
+                    est_bytes: est_wire_bytes(r.get(2)?, 256, 2, 192),
+                    key: CatalogKey::NodeComment(r.get(0)?),
+                })
+            },
+        )?;
+        push_cat(
+            size_sql!(
+                has_octet_length,
+                "SELECT id, sync_rev, octet_length(manifest_json) + octet_length(label) + 256
+                 FROM artifact_snapshots WHERE sync_rev > ?1 ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
+            ),
+            |r| {
+                Ok(CatalogMeta {
+                    sync_rev: r.get(1)?,
+                    est_bytes: est_wire_bytes(r.get(2)?, 256, 2, 192),
+                    key: CatalogKey::ArtifactSnapshot(r.get(0)?),
+                })
+            },
+        )?;
+        push_cat(
+            size_sql!(
+                has_octet_length,
+                "SELECT from_id, to_id, sync_rev, octet_length(label) + 192
+                 FROM canvas_links WHERE sync_rev > ?1 ORDER BY sync_rev ASC, from_id ASC, to_id ASC LIMIT (?2+0)"
+            ),
+            |r| {
+                Ok(CatalogMeta {
+                    sync_rev: r.get(2)?,
+                    est_bytes: est_wire_bytes(r.get(3)?, 192, 2, 128),
+                    key: CatalogKey::CanvasLink(r.get(0)?, r.get(1)?),
+                })
+            },
+        )?;
         push_catalog_metas(
             conn,
             size_sql!(
@@ -1404,6 +1778,11 @@ pub fn read_catalog_delta(
     let mut ext_files = Vec::new();
     let mut ext_kvs = Vec::new();
     let mut branches = Vec::new();
+    let mut vfs_paths = Vec::new();
+    let mut canvas_nodes = Vec::new();
+    let mut node_comments = Vec::new();
+    let mut artifact_snapshots = Vec::new();
+    let mut canvas_links = Vec::new();
     for (idx, meta) in metas.into_iter().enumerate() {
         if idx > 0 && total_bytes.saturating_add(meta.est_bytes) > MAX_DELTA_BYTES {
             delta.has_more = true;
@@ -1419,6 +1798,11 @@ pub fn read_catalog_delta(
             CatalogKey::ExtensionFile(eid, path) => ext_files.push((eid, path)),
             CatalogKey::ExtKv(eid, k) => ext_kvs.push((eid, k)),
             CatalogKey::Branch(id) => branches.push(id),
+            CatalogKey::VfsEntry(p) => vfs_paths.push(p),
+            CatalogKey::CanvasNode(id) => canvas_nodes.push(id),
+            CatalogKey::NodeComment(id) => node_comments.push(id),
+            CatalogKey::ArtifactSnapshot(id) => artifact_snapshots.push(id),
+            CatalogKey::CanvasLink(a, b) => canvas_links.push((a, b)),
         }
     }
     delta.providers = page_rows(
@@ -1503,6 +1887,83 @@ pub fn read_catalog_delta(
         &branches,
         branch_wire_from_row,
     )?;
+    if !vfs_paths.is_empty() {
+        let mut stmt = conn.prepare_cached(
+            "SELECT e.path, e.entry_type, e.mime_type, e.content_hash, e.byte_len, e.rev,
+                    e.updated_at, e.deleted, e.hlc_ts, e.sync_rev, b.data
+             FROM vfs_entries e
+             LEFT JOIN vfs_blobs b ON b.content_hash = e.content_hash
+             WHERE e.path = ?1",
+        )?;
+        for p in vfs_paths {
+            if let Some(row) = stmt
+                .query_row([&p], |r| {
+                    let hash_vec: Option<Vec<u8>> = r.get(3)?;
+                    let content_hash = hash_vec.and_then(|v| <[u8; 32]>::try_from(v).ok());
+                    let deleted = r.get::<_, i64>(7)? != 0;
+                    let data: Option<Vec<u8>> = if deleted { None } else { r.get(10)? };
+                    Ok(VfsEntryWire {
+                        path: r.get(0)?,
+                        entry_type: r.get(1)?,
+                        mime_type: r.get(2)?,
+                        content_hash,
+                        byte_len: r.get(4)?,
+                        rev: r.get(5)?,
+                        updated_at: r.get(6)?,
+                        deleted,
+                        hlc_ts: r.get(8)?,
+                        sync_rev: r.get(9)?,
+                        data,
+                    })
+                })
+                .optional()?
+            {
+                delta.vfs_entries.push(row);
+            }
+        }
+    }
+    delta.canvas_nodes = page_rows(
+        conn,
+        "SELECT canvas_nodes.id, kind, title, title_ts, data_json, data_ts, rev, x, y, w, h,
+                collapsed, color, layout_ts, created_at, updated_at, deleted, deleted_ts, sync_rev, j.key
+         FROM json_each(?1) j CROSS JOIN canvas_nodes WHERE canvas_nodes.id=j.value",
+        &canvas_nodes,
+        canvas_node_wire_from_row,
+    )?;
+    delta.node_comments = page_rows(
+        conn,
+        "SELECT node_comments.id, node_id, author, anchor_json, body, status, reply,
+                resolved_by_commit_id, created_at, updated_at, deleted, hlc_ts, sync_rev, j.key
+         FROM json_each(?1) j CROSS JOIN node_comments WHERE node_comments.id=j.value",
+        &node_comments,
+        node_comment_wire_from_row,
+    )?;
+    delta.artifact_snapshots = page_rows(
+        conn,
+        "SELECT artifact_snapshots.id, node_id, version, commit_id, branch_id, label,
+                manifest_json, created_at, sync_rev, j.key
+         FROM json_each(?1) j CROSS JOIN artifact_snapshots WHERE artifact_snapshots.id=j.value",
+        &artifact_snapshots,
+        artifact_snapshot_wire_from_row,
+    )?;
+    delta.canvas_links = load_pair_rows(
+        conn,
+        "SELECT from_id, to_id, label, deleted, hlc_ts, sync_rev FROM canvas_links WHERE from_id=?1 AND to_id=?2",
+        canvas_links,
+        |r| {
+            from_row_fields!(
+                r,
+                CanvasLinkWire {
+                    from_id,
+                    to_id,
+                    label,
+                    deleted: |r: &rusqlite::Row<'_>, i| Ok(r.get::<_, i64>(i)? != 0),
+                    hlc_ts,
+                    sync_rev
+                }
+            )
+        },
+    )?;
 
     if delta.providers.is_empty()
         && delta.models.is_empty()
@@ -1511,6 +1972,11 @@ pub fn read_catalog_delta(
         && delta.extension_files.is_empty()
         && delta.ext_kv.is_empty()
         && delta.branches.is_empty()
+        && delta.vfs_entries.is_empty()
+        && delta.canvas_nodes.is_empty()
+        && delta.node_comments.is_empty()
+        && delta.artifact_snapshots.is_empty()
+        && delta.canvas_links.is_empty()
     {
         delta.next_rev = head_rev;
     } else if !delta.has_more && total_rows > 0 {

@@ -661,15 +661,11 @@ async fn branch_diagnostics(
                 }
             }
 
-            let system_blocks_count: i64 = s.conn.prepare_cached(
-                "SELECT count(*) FROM branch_system_blocks WHERE branch_id=?1",
-            )?
-            .query_row([bid], |r| r.get(0))?;
-            let event_sources: Vec<String> = s.conn.prepare_cached(
-                "SELECT source FROM branch_event_sources WHERE branch_id=?1 ORDER BY position ASC",
-            )?
-            .query_map([bid], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+            let live_nodes_count: i64 = s
+                .conn
+                .prepare_cached("SELECT count(*) FROM canvas_nodes WHERE deleted=0")?
+                .query_row([], |r| r.get(0))?;
+            let skills_count = crate::vfs::list_skills(&s.conn).map_or(0, |v| v.len());
             let reverted_count = match info.head_commit_id {
                 Some(head) => crate::graph::project_branch(&s.conn, head)?
                     .map_or(0, |p| p.reverted_commits.len()),
@@ -708,8 +704,8 @@ async fn branch_diagnostics(
                     "cache_breaks": Vec::from(cache_breaks),
                 },
                 "dag": {
-                    "system_blocks_count": system_blocks_count,
-                    "event_sources": event_sources,
+                    "live_nodes_count": live_nodes_count,
+                    "skills_count": skills_count,
                     "reverted_count": reverted_count,
                 },
                 "sync_vectors": sync_vectors,

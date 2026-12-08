@@ -63,15 +63,6 @@ pub(super) fn external_event_label(payload: &Value) -> Result<String> {
     }
 }
 
-pub(super) fn content_block_label(payload: &Value) -> Option<String> {
-    payload
-        .get("title")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|title| format!("[Context Block: {title}]"))
-}
-
 pub(super) fn checkpoint_text(payload: &Value) -> Result<String> {
     let summary = payload
         .get("summary")
@@ -340,10 +331,9 @@ impl Messages {
                     mark_ephemeral_cache(page, before, cache_ttl);
                 }
             }
-            "content_block" => {
-                let label = content_block_label(payload);
+            "node_snapshot" => {
                 let before = page.json.len();
-                self.user(page, conn, parts(&payload["content"])?, label.as_deref())?;
+                self.user(page, conn, parts(&payload["content"])?, None)?;
                 if mark_cache && !chat {
                     mark_ephemeral_cache(page, before, cache_ttl);
                 }

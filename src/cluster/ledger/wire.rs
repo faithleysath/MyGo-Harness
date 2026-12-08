@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
-    id::{AttachmentId, BranchId, CallId, CommitId, ItemId, McpServerId, ModelId, ProviderId},
+    id::{
+        ArtifactSnapshotId, AttachmentId, BranchId, CallId, CanvasNodeId, CommitId, ItemId,
+        McpServerId, ModelId, NodeCommentId, ProviderId,
+    },
     model::Protocol,
 };
 
@@ -271,6 +274,84 @@ pub struct InvalidatedWarningWire {
     pub origin_seq: i64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VfsEntryWire {
+    pub path: String,
+    pub entry_type: String,
+    pub mime_type: String,
+    pub content_hash: Option<[u8; 32]>,
+    pub byte_len: i64,
+    pub rev: i64,
+    pub updated_at: i64,
+    pub deleted: bool,
+    pub hlc_ts: String,
+    pub sync_rev: i64,
+    pub data: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CanvasNodeWire {
+    pub id: CanvasNodeId,
+    pub kind: String,
+    pub title: String,
+    pub title_ts: String,
+    pub data_json: String,
+    pub data_ts: String,
+    pub rev: i64,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub collapsed: bool,
+    pub color: String,
+    pub layout_ts: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub deleted: bool,
+    pub deleted_ts: String,
+    pub sync_rev: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NodeCommentWire {
+    pub id: NodeCommentId,
+    pub node_id: CanvasNodeId,
+    pub author: String,
+    pub anchor_json: String,
+    pub body: String,
+    pub status: String,
+    pub reply: String,
+    pub resolved_by_commit_id: Option<CommitId>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub deleted: bool,
+    pub hlc_ts: String,
+    pub sync_rev: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ArtifactSnapshotWire {
+    pub id: ArtifactSnapshotId,
+    pub node_id: CanvasNodeId,
+    pub version: i64,
+    pub commit_id: Option<CommitId>,
+    pub branch_id: Option<BranchId>,
+    pub label: String,
+    pub manifest_json: String,
+    pub created_at: i64,
+    pub sync_rev: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CanvasLinkWire {
+    pub from_id: String,
+    pub to_id: String,
+    pub label: String,
+    pub deleted: bool,
+    pub hlc_ts: String,
+    pub sync_rev: i64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CatalogDelta {
     pub db_epoch: String,
@@ -283,6 +364,11 @@ pub struct CatalogDelta {
     pub extension_files: Vec<ExtensionFileWire>,
     pub ext_kv: Vec<ExtKvWire>,
     pub branches: Vec<BranchWire>,
+    pub vfs_entries: Vec<VfsEntryWire>,
+    pub canvas_nodes: Vec<CanvasNodeWire>,
+    pub node_comments: Vec<NodeCommentWire>,
+    pub artifact_snapshots: Vec<ArtifactSnapshotWire>,
+    pub canvas_links: Vec<CanvasLinkWire>,
     pub calls: Vec<LlmCallWire>,
     pub calls_vector: BTreeMap<String, i64>,
 }

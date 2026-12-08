@@ -29,6 +29,7 @@ mod macos;
 mod mcp;
 mod media;
 mod model;
+mod nodes;
 mod observability;
 mod pricing;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -41,6 +42,7 @@ mod system;
 mod tools;
 mod update;
 mod utc;
+mod vfs;
 mod webui;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod webui_cli;

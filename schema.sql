@@ -108,7 +108,7 @@ CREATE TABLE branches (
     status_ts TEXT NOT NULL DEFAULT '',
     local_status TEXT CHECK (local_status IS NULL OR local_status IN ('running','pausing','paused')),
     local_error TEXT NOT NULL DEFAULT '',
-    model_id TEXT NOT NULL,
+    model_id TEXT NOT NULL DEFAULT '',
     reasoning_effort TEXT,
     cache_ttl TEXT CHECK (cache_ttl IS NULL OR cache_ttl IN ('5m','1h')),
     selection_ts TEXT NOT NULL DEFAULT '',
@@ -117,8 +117,7 @@ CREATE TABLE branches (
     head_commit_id TEXT,
     head_ts TEXT NOT NULL DEFAULT '',
     deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0,1)),
-    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0),
-    CHECK (deleted = 1 OR model_id != '')
+    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0)
 );
 CREATE INDEX branches_active ON branches(id) WHERE deleted = 0;
 CREATE INDEX branches_by_rev ON branches(sync_rev, id);
@@ -247,7 +246,7 @@ CREATE TABLE commits (
     id TEXT PRIMARY KEY,
     depth INTEGER NOT NULL CHECK (depth > 0),
     kind TEXT NOT NULL DEFAULT 'message_item'
-        CHECK (kind IN ('message_item','system_block','content_block','event_source','revert','checkpoint','custom')),
+        CHECK (kind IN ('message_item','node_snapshot','revert','checkpoint','custom')),
     item_id TEXT,
     turn_id TEXT,
     payload TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(payload)),
@@ -316,29 +315,117 @@ CREATE TABLE branch_context (
     position INTEGER NOT NULL CHECK (position > 0),
     commit_id TEXT NOT NULL,
     item_id TEXT,
-    kind TEXT NOT NULL DEFAULT 'message_item' CHECK (kind IN ('message_item','content_block','checkpoint')),
+    kind TEXT NOT NULL DEFAULT 'message_item' CHECK (kind IN ('message_item','node_snapshot','checkpoint')),
     PRIMARY KEY (branch_id, position)
 ) WITHOUT ROWID;
 CREATE INDEX branch_context_by_item ON branch_context(branch_id, item_id) WHERE item_id IS NOT NULL;
 CREATE INDEX branch_context_by_commit ON branch_context(branch_id, commit_id);
 
--- Per-branch materialized ordered system blocks (collected from anywhere on the branch; never masked by checkpoints)
-CREATE TABLE branch_system_blocks (
+-- Per-branch local cache-preserving observation tracker (tracks seen global skills catalog, read skill files, and live node revs)
+CREATE TABLE branch_observations (
     branch_id TEXT NOT NULL,
-    position INTEGER NOT NULL CHECK (position > 0),
-    commit_id TEXT NOT NULL,
-    PRIMARY KEY (branch_id, position)
+    scope TEXT NOT NULL CHECK (scope IN ('skills_catalog','skill_file','canvas_node')),
+    target_key TEXT NOT NULL DEFAULT '',
+    seen_rev INTEGER NOT NULL DEFAULT 0,
+    seen_hash TEXT NOT NULL DEFAULT '',
+    meta_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(meta_json)),
+    PRIMARY KEY (branch_id, scope, target_key)
 ) WITHOUT ROWID;
 
--- Per-branch materialized active event sources (enables O(1) multi-branch event routing; never masked by checkpoints)
-CREATE TABLE branch_event_sources (
-    branch_id TEXT NOT NULL,
-    position INTEGER NOT NULL CHECK (position > 0),
-    commit_id TEXT NOT NULL,
-    source TEXT NOT NULL,
-    PRIMARY KEY (branch_id, position)
+-- Content-addressed immutable blobs backing the distributed SQLite VFS & Artifact snapshots
+CREATE TABLE vfs_blobs (
+    content_hash BLOB PRIMARY KEY CHECK (length(content_hash) = 32),
+    byte_len INTEGER NOT NULL CHECK (byte_len >= 0),
+    data BLOB NOT NULL CHECK (length(data) = byte_len)
+);
+
+-- Cluster-synced LWW CRDT distributed Virtual Filesystem (/skills/..., /artifacts/..., /files/...)
+CREATE TABLE vfs_entries (
+    path TEXT PRIMARY KEY CHECK (substr(path, 1, 1) = '/'),
+    entry_type TEXT NOT NULL CHECK (entry_type IN ('file','dir')),
+    mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    content_hash BLOB CHECK (content_hash IS NULL OR length(content_hash) = 32),
+    byte_len INTEGER NOT NULL DEFAULT 0 CHECK (byte_len >= 0),
+    rev INTEGER NOT NULL DEFAULT 1 CHECK (rev >= 1),
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
+    hlc_ts TEXT NOT NULL DEFAULT '',
+    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0)
+);
+CREATE INDEX vfs_entries_by_rev ON vfs_entries(sync_rev, path);
+CREATE INDEX vfs_entries_active ON vfs_entries(path) WHERE deleted = 0;
+
+-- Live mutable Canvas Entities (works standalone without any AI model; built-in + plugin node kinds)
+CREATE TABLE canvas_nodes (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    title_ts TEXT NOT NULL DEFAULT '',
+    data_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(data_json) = 'object'),
+    data_ts TEXT NOT NULL DEFAULT '',
+    rev INTEGER NOT NULL DEFAULT 1 CHECK (rev >= 1),
+    x REAL NOT NULL DEFAULT 0,
+    y REAL NOT NULL DEFAULT 0,
+    w REAL NOT NULL DEFAULT 320,
+    h REAL NOT NULL DEFAULT 220,
+    collapsed INTEGER NOT NULL DEFAULT 0 CHECK (collapsed IN (0, 1)),
+    color TEXT NOT NULL DEFAULT '',
+    layout_ts TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
+    deleted_ts TEXT NOT NULL DEFAULT '',
+    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0)
+);
+CREATE INDEX canvas_nodes_active ON canvas_nodes(kind, id) WHERE deleted = 0;
+CREATE INDEX canvas_nodes_by_rev ON canvas_nodes(sync_rev, id);
+
+-- Anchored collaborative comments on any live Canvas Node (Word / Figma style human-agent collaboration)
+CREATE TABLE node_comments (
+    id TEXT PRIMARY KEY,
+    node_id TEXT NOT NULL,
+    author TEXT NOT NULL DEFAULT 'user',
+    anchor_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(anchor_json) = 'object'),
+    body TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','resolved')),
+    reply TEXT NOT NULL DEFAULT '',
+    resolved_by_commit_id TEXT,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
+    hlc_ts TEXT NOT NULL DEFAULT '',
+    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0)
+);
+CREATE INDEX node_comments_by_node ON node_comments(node_id, status, id) WHERE deleted = 0;
+CREATE INDEX node_comments_by_rev ON node_comments(sync_rev, id);
+
+-- Immutable version snapshots of Artifact VFS directories (unified with Commit/Branch causal history)
+CREATE TABLE artifact_snapshots (
+    id TEXT PRIMARY KEY,
+    node_id TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    commit_id TEXT,
+    branch_id TEXT,
+    label TEXT NOT NULL DEFAULT '',
+    manifest_json TEXT NOT NULL CHECK (json_type(manifest_json) = 'array'),
+    created_at INTEGER NOT NULL DEFAULT 0,
+    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0)
+);
+CREATE INDEX artifact_snapshots_by_node ON artifact_snapshots(node_id, version DESC, id);
+CREATE INDEX artifact_snapshots_by_commit ON artifact_snapshots(commit_id) WHERE commit_id IS NOT NULL;
+CREATE INDEX artifact_snapshots_by_rev ON artifact_snapshots(sync_rev, id);
+
+-- Freeform spatial links between live canvas nodes (independent of LLM history)
+CREATE TABLE canvas_links (
+    from_id TEXT NOT NULL,
+    to_id TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
+    hlc_ts TEXT NOT NULL DEFAULT '',
+    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0),
+    PRIMARY KEY (from_id, to_id)
 ) WITHOUT ROWID;
-CREATE INDEX branch_event_sources_by_source ON branch_event_sources(source, branch_id);
+CREATE INDEX canvas_links_by_rev ON canvas_links(sync_rev, from_id, to_id);
 
 -- Per-branch mailbox tracking (uncommitted/withdrawn inputs & pending queue)
 CREATE TABLE unattached_items (
@@ -529,4 +616,4 @@ CREATE TABLE peer_gov_cursors (
     last_remote_gov_rev INTEGER NOT NULL CHECK (last_remote_gov_rev >= 0)
 ) WITHOUT ROWID;
 
-PRAGMA user_version = 6;
+PRAGMA user_version = 7;

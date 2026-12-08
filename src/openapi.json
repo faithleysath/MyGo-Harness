@@ -1089,77 +1089,6 @@
         }
       }
     },
-    "/branches/{bid}/replace-commit": {
-      "parameters": [
-        {
-          "name": "bid",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string",
-            "description": "Branch ID (brn_...)"
-          }
-        }
-      ],
-      "post": {
-        "tags": [
-          "Graph"
-        ],
-        "summary": "Atomically append revert(old) -> new_block for an attached system_block, content_block, or event_source",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ReplaceCommitRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "201": {
-            "description": "Replaced",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Bad request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Conflict",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/branches/{bid}/revert": {
       "parameters": [
         {
@@ -2671,7 +2600,7 @@
         "tags": [
           "Graph"
         ],
-        "summary": "Create a commit (system_block, content_block, event_source, revert, checkpoint, custom) standalone or attached",
+        "summary": "Create an immutable DAG commit (node_snapshot, revert, checkpoint, custom)",
         "requestBody": {
           "required": true,
           "content": {
@@ -2978,36 +2907,6 @@
           },
           "401": {
             "$ref": "#/components/responses/Error401"
-          }
-        }
-      }
-    },
-    "/events/ingest": {
-      "post": {
-        "tags": [
-          "Events"
-        ],
-        "summary": "Ingest an external event and route to all branches subscribed to its source via event_source commits",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ExternalEventIngestRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Delivery report",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
           }
         }
       }
@@ -6128,6 +6027,673 @@
           }
         }
       }
+    },
+    "/vfs": {
+      "get": {
+        "tags": [
+          "vfs"
+        ],
+        "summary": "List entries or glob-match paths in the cluster-synced SQLite distributed VFS",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "default": "/"
+            }
+          },
+          {
+            "name": "recursive",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "glob",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "VFS entry list"
+          }
+        }
+      }
+    },
+    "/vfs/file": {
+      "get": {
+        "tags": [
+          "vfs"
+        ],
+        "summary": "Read a file from the distributed VFS (UTF-8 text or base64)",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "VFS file content and metadata"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "vfs"
+        ],
+        "summary": "Write or update a file in the distributed VFS (BLAKE3 deduplicated)",
+        "responses": {
+          "200": {
+            "description": "Updated VFS entry metadata"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "vfs"
+        ],
+        "summary": "Soft-delete a file or directory tree from the distributed VFS",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "recursive",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Removal count"
+          }
+        }
+      }
+    },
+    "/vfs/mkdir": {
+      "post": {
+        "tags": [
+          "vfs"
+        ],
+        "summary": "Create a directory in the distributed VFS",
+        "responses": {
+          "200": {
+            "description": "Directory metadata"
+          }
+        }
+      }
+    },
+    "/vfs/copy": {
+      "post": {
+        "tags": [
+          "vfs"
+        ],
+        "summary": "Instant Copy-on-Write copy of a file or subtree in the distributed VFS",
+        "responses": {
+          "200": {
+            "description": "Copied count"
+          }
+        }
+      }
+    },
+    "/vfs/move": {
+      "post": {
+        "tags": [
+          "vfs"
+        ],
+        "summary": "Move or rename a file or subtree in the distributed VFS",
+        "responses": {
+          "200": {
+            "description": "Moved count"
+          }
+        }
+      }
+    },
+    "/vfs/raw/{path}": {
+      "get": {
+        "tags": [
+          "vfs"
+        ],
+        "summary": "Serve raw bytes of a VFS file with detected Content-Type",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Raw file bytes"
+          }
+        }
+      }
+    },
+    "/skills": {
+      "get": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "List global skills parsed from /skills/<name>/SKILL.md in VFS",
+        "responses": {
+          "200": {
+            "description": "Skill catalog and fingerprint"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "Create a global skill directory in distributed VFS (/skills/<name>/)",
+        "responses": {
+          "201": {
+            "description": "Created skill summary"
+          }
+        }
+      }
+    },
+    "/skills/{name}": {
+      "get": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "Get skill summary and all companion files",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Skill details and files"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "Delete a global skill directory from VFS",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          }
+        }
+      }
+    },
+    "/skills/{name}/files": {
+      "put": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "Update multi-file skill contents atomically in VFS",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated skill summary"
+          }
+        }
+      }
+    },
+    "/canvas/nodes": {
+      "get": {
+        "tags": [
+          "canvas"
+        ],
+        "summary": "List live mutable canvas nodes (note, artifact, table, attachment, and plugin kinds)",
+        "responses": {
+          "200": {
+            "description": "Canvas nodes"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "canvas"
+        ],
+        "summary": "Create a live canvas node (and seed VFS + v1 snapshot for artifacts)",
+        "responses": {
+          "201": {
+            "description": "Created canvas node"
+          }
+        }
+      }
+    },
+    "/canvas/nodes/kinds": {
+      "get": {
+        "tags": [
+          "canvas"
+        ],
+        "summary": "List built-in and enabled trusted plugin canvas node kinds",
+        "responses": {
+          "200": {
+            "description": "Node kind descriptors"
+          }
+        }
+      }
+    },
+    "/canvas/nodes/layout": {
+      "patch": {
+        "tags": [
+          "canvas"
+        ],
+        "summary": "Batch update spatial layout (x, y, w, h, collapsed, color) without bumping data rev",
+        "responses": {
+          "204": {
+            "description": "Updated"
+          }
+        }
+      }
+    },
+    "/canvas/nodes/{id}": {
+      "get": {
+        "tags": [
+          "canvas"
+        ],
+        "summary": "Get live canvas node with anchored comments, artifact snapshots, and VFS files",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Node detail"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "canvas"
+        ],
+        "summary": "Edit live canvas node title, data, or layout in place",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated node"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "canvas"
+        ],
+        "summary": "Soft-delete a live canvas node",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          }
+        }
+      }
+    },
+    "/canvas/nodes/{id}/fork": {
+      "post": {
+        "tags": [
+          "canvas"
+        ],
+        "summary": "Instant Copy-on-Write fork of an artifact node for side-by-side A/B comparison",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Forked artifact node"
+          }
+        }
+      }
+    },
+    "/canvas/nodes/{id}/snapshots": {
+      "get": {
+        "tags": [
+          "canvas"
+        ],
+        "summary": "List immutable artifact version snapshots",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Artifact snapshots"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "canvas"
+        ],
+        "summary": "Create an immutable version snapshot of an artifact's VFS directory",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Created snapshot"
+          }
+        }
+      }
+    },
+    "/canvas/nodes/{id}/snapshots/{snap_id}": {
+      "get": {
+        "tags": [
+          "canvas"
+        ],
+        "summary": "Read historical file contents of a specific artifact snapshot",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "snap_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Snapshot files"
+          }
+        }
+      }
+    },
+    "/canvas/nodes/{id}/snapshots/{snap_id}/restore": {
+      "post": {
+        "tags": [
+          "canvas"
+        ],
+        "summary": "Non-destructively restore an artifact to a historical snapshot version",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "snap_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Restored snapshot"
+          }
+        }
+      }
+    },
+    "/canvas/nodes/{id}/comments": {
+      "get": {
+        "tags": [
+          "canvas"
+        ],
+        "summary": "List anchored collaborative comments on a live canvas node",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Comments"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "canvas"
+        ],
+        "summary": "Add an anchored comment (element selector, text quote, slide, cell, or pin) on a node",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Created comment"
+          }
+        }
+      }
+    },
+    "/canvas/comments/{cid}": {
+      "patch": {
+        "tags": [
+          "canvas"
+        ],
+        "summary": "Edit, reply to, or resolve/reopen an anchored comment",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated comment"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "canvas"
+        ],
+        "summary": "Delete an anchored comment",
+        "parameters": [
+          {
+            "name": "cid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          }
+        }
+      }
+    },
+    "/canvas/nodes/{id}/refresh": {
+      "post": {
+        "tags": [
+          "canvas"
+        ],
+        "summary": "Trigger a plugin node's refresh_node handler to pull fresh external state",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Refreshed node"
+          }
+        }
+      }
+    },
+    "/canvas/nodes/{id}/action": {
+      "post": {
+        "tags": [
+          "canvas"
+        ],
+        "summary": "Invoke a custom action on a plugin node via its extension handle_action handler",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Action result"
+          }
+        }
+      }
+    },
+    "/canvas/links": {
+      "get": {
+        "tags": [
+          "canvas"
+        ],
+        "summary": "List freeform spatial links between canvas nodes",
+        "responses": {
+          "200": {
+            "description": "Links"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "canvas"
+        ],
+        "summary": "Create or update a freeform spatial link between canvas nodes",
+        "responses": {
+          "204": {
+            "description": "Upserted"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "canvas"
+        ],
+        "summary": "Remove a freeform spatial link",
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -8172,9 +8738,8 @@
           "kind": {
             "type": "string",
             "enum": [
-              "system_block",
-              "content_block",
-              "event_source",
+              "message_item",
+              "node_snapshot",
               "revert",
               "checkpoint",
               "custom"
@@ -8367,6 +8932,13 @@
           },
           "node": {
             "type": "string"
+          },
+          "node_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Live canvas node IDs (cnd_*) to freeze as immutable node_snapshot parents for this turn"
           }
         }
       },

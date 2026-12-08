@@ -153,15 +153,15 @@ function renderSummary(nodesToCompact, prevRoundCutoffIdx, cfg, pruneMap) {
     const n = nodesToCompact[i];
     const isOldRound = i < prevRoundCutoffIdx;
 
-    if (n.kind !== "message_item" && n.kind !== "content_block") {
+    if (n.kind !== "message_item" && n.kind !== "node_snapshot") {
       i += 1;
       continue;
     }
-    if (n.kind === "content_block") {
+    if (n.kind === "node_snapshot") {
       flushToolRun();
       const title = n.payload?.title ? ` ${n.payload.title}` : "";
       const txt = formatContentBlocks(n.payload?.content);
-      blocks.push(`[content ${n.commit_id}${title}]\n${escapeLineMarkers(truncateHead(txt, 600))}`);
+      blocks.push(`[snapshot ${n.commit_id}${title}]\n${escapeLineMarkers(truncateHead(txt, 600))}`);
       i += 1;
       continue;
     }
@@ -288,7 +288,7 @@ function renderSummary(nodesToCompact, prevRoundCutoffIdx, cfg, pruneMap) {
 function chooseCutPoint(rawNodes, keepRecentTokens, minNodesToCompact) {
   // Find safe turn/user boundary keeping ~keepRecentTokens at the tail.
   // Never cut inside an unclosed tool call sequence.
-  const msgNodes = rawNodes.filter((n) => n.kind === "message_item" || n.kind === "content_block");
+  const msgNodes = rawNodes.filter((n) => n.kind === "message_item" || n.kind === "node_snapshot");
   if (msgNodes.length <= minNodesToCompact) return null;
 
   let tailTokens = 0;
@@ -303,7 +303,7 @@ function chooseCutPoint(rawNodes, keepRecentTokens, minNodesToCompact) {
     cutIdx = i;
   }
 
-  // Snap cutIdx forward/backward to a clean user_message or content_block boundary so we never split a tool step.
+  // Snap cutIdx forward/backward to a clean user_message or node_snapshot boundary so we never split a tool step.
   while (cutIdx < msgNodes.length && msgNodes[cutIdx].item_kind !== "user_message") {
     cutIdx += 1;
   }
@@ -355,7 +355,7 @@ async function performCompaction(ext, opts) {
     }
   }
 
-  const msgNodes = rawNodes.filter((n) => n.kind === "message_item" || n.kind === "content_block");
+  const msgNodes = rawNodes.filter((n) => n.kind === "message_item" || n.kind === "node_snapshot");
   let cutIdx = -1;
   let keptFromCommitId = null;
   let nodesToCompact = [];

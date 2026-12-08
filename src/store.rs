@@ -1683,8 +1683,8 @@ pub fn publish_tools(
 }
 
 const BATCH_BYTES: usize = 64 * 1024;
-const MIN_SUPPORTED_SCHEMA_VERSION: i64 = 6;
-const SCHEMA_VERSION: i64 = 6;
+const MIN_SUPPORTED_SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 7;
 
 fn validate_schema_version(version: i64) -> Result<()> {
     if version > SCHEMA_VERSION {
@@ -1694,7 +1694,7 @@ fn validate_schema_version(version: i64) -> Result<()> {
     }
     if version < MIN_SUPPORTED_SCHEMA_VERSION {
         return Err(Error::internal(format!(
-            "incompatible database schema version {version} (expected {MIN_SUPPORTED_SCHEMA_VERSION}..={SCHEMA_VERSION}); remove the old database to initialize the v6 commit-branch schema"
+            "incompatible database schema version {version} (expected {MIN_SUPPORTED_SCHEMA_VERSION}..={SCHEMA_VERSION}); remove the old database to initialize the v7 VFS + live nodes schema"
         )));
     }
     Ok(())

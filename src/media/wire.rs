@@ -16,7 +16,7 @@ use std::{
 use super::{
     AttachmentBlob, at_part,
     messages::{
-        Messages, checkpoint_text, content_block_label, event_label, external_event_label,
+        Messages, checkpoint_text, event_label, external_event_label,
         mark_cache_suffix, wire_call_id,
     },
     parts::parts,
@@ -437,25 +437,15 @@ impl Page {
         kind: &str,
         mut payload: Value,
     ) -> Result<()> {
-        if kind == "content_block" {
-            let label = content_block_label(&payload);
+        if kind == "node_snapshot" {
             let parts = payload["content"]
                 .as_array()
-                .ok_or_else(|| Error::bad("missing content_block content"))?;
+                .ok_or_else(|| Error::bad("missing node_snapshot content"))?;
             self.json.extend_from_slice(br#"{"content":["#);
-            let mut first = true;
-            if let Some(ref lbl) = label {
-                self.json
-                    .extend_from_slice(br#"{"type":"input_text","text":"#);
-                self.value(lbl)?;
-                self.json.push(b'}');
-                first = false;
-            }
             for (i, part) in parts.iter().enumerate() {
-                if !first {
+                if i > 0 {
                     self.json.push(b',');
                 }
-                first = false;
                 self.part(conn, Protocol::OpenaiResponses, part)
                     .map_err(|e| at_part(i, e))?;
             }
@@ -554,7 +544,7 @@ impl Page {
                 | "function_call_output"
                 | "codemode_event"
                 | "external_event"
-                | "content_block"
+                | "node_snapshot"
                 | "checkpoint"
         ) {
             self.json.push(b','); // the Responses prefix already contains the developer message

@@ -272,6 +272,180 @@ impl App {
     }
 }
 
+fn inject_dynamic_observations(tx: &mut store::DbTx<'_>, bid: BranchId) -> Result<()> {
+    use rusqlite::{OptionalExtension, params};
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+
+    let Some(head) = branch(tx, bid)?.head_commit_id else {
+        return Ok(());
+    };
+    let mut notes: Vec<String> = Vec::new();
+
+    // 1. Global Skills catalog (`/skills/`) initial snapshot or incremental diff
+    let skills = crate::vfs::list_skills(tx.conn)?;
+    let cur_fp = crate::vfs::skills_catalog_fingerprint(&skills);
+    let cur_map: BTreeMap<String, (String, String)> = skills
+        .iter()
+        .map(|s| (s.name.clone(), (s.description.clone(), s.content_hash.clone())))
+        .collect();
+    let cur_meta_json = serde_json::to_string(&cur_map).unwrap_or_else(|_| "{}".into());
+
+    let seen_cat: Option<(String, String)> = tx
+        .prepare_cached(
+            "SELECT seen_hash, meta_json FROM branch_observations
+             WHERE branch_id=?1 AND scope='skills_catalog' AND target_key=''",
+        )?
+        .query_row([bid], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+
+    match seen_cat {
+        None => {
+            tx.prepare_cached(
+                "INSERT INTO branch_observations(branch_id, scope, target_key, seen_rev, seen_hash, meta_json)
+                 VALUES(?1, 'skills_catalog', '', 1, ?2, ?3)",
+            )?
+            .execute(params![bid, &cur_fp, &cur_meta_json])?;
+            if !skills.is_empty() {
+                let mut block = String::from("<skills_catalog>\nAvailable global skills in distributed VFS (`/skills/`):\n");
+                for s in &skills {
+                    block.push_str(&format!("- {} ({}): {}\n", s.name, s.path, s.description));
+                }
+                block.push_str("</skills_catalog>");
+                notes.push(block);
+            }
+        }
+        Some((prev_fp, prev_meta)) if prev_fp != cur_fp => {
+            let prev_map: BTreeMap<String, (String, String)> =
+                serde_json::from_str(&prev_meta).unwrap_or_default();
+            let mut parts = Vec::new();
+            for (name, (desc, hash)) in &cur_map {
+                match prev_map.get(name) {
+                    None => parts.push(format!("+ {name} ({desc})")),
+                    Some((_, old_hash)) if old_hash != hash => {
+                        parts.push(format!("~ {name} ({desc})"));
+                    }
+                    _ => {}
+                }
+            }
+            for name in prev_map.keys() {
+                if !cur_map.contains_key(name) {
+                    parts.push(format!("- {name}"));
+                }
+            }
+            tx.prepare_cached(
+                "UPDATE branch_observations SET seen_rev=seen_rev+1, seen_hash=?2, meta_json=?3
+                 WHERE branch_id=?1 AND scope='skills_catalog' AND target_key=''",
+            )?
+            .execute(params![bid, &cur_fp, &cur_meta_json])?;
+            if !parts.is_empty() {
+                notes.push(format!(
+                    "<skills_delta>\nGlobal skills changed: {}\nUse skills.read(name) or vfs.readText('/skills/<name>/SKILL.md') for latest.\n</skills_delta>",
+                    parts.join("; ")
+                ));
+            }
+        }
+        _ => {}
+    }
+
+    // 2. Previously read skill files that changed rev in VFS
+    let skill_files: Vec<(String, i64)> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT target_key, seen_rev FROM branch_observations
+             WHERE branch_id=?1 AND scope='skill_file' ORDER BY target_key ASC",
+        )?;
+        stmt.query_map([bid], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (path, seen_rev) in skill_files {
+        match crate::vfs::stat(tx.conn, &path)? {
+            Some(info) if info.rev > seen_rev => {
+                notes.push(format!(
+                    "[Skill file updated: {path} rev {seen_rev} -> {} — call vfs.readText(\"{path}\") if needed]",
+                    info.rev
+                ));
+                tx.prepare_cached(
+                    "UPDATE branch_observations SET seen_rev=?3 WHERE branch_id=?1 AND scope='skill_file' AND target_key=?2",
+                )?
+                .execute(params![bid, &path, info.rev])?;
+            }
+            None => {
+                notes.push(format!("[Skill file removed: {path}]"));
+                tx.prepare_cached(
+                    "DELETE FROM branch_observations WHERE branch_id=?1 AND scope='skill_file' AND target_key=?2",
+                )?
+                .execute(params![bid, &path])?;
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Previously referenced Live Canvas Nodes that changed rev or open comments
+    let obs_nodes: Vec<(String, i64, String)> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT target_key, seen_rev, seen_hash FROM branch_observations
+             WHERE branch_id=?1 AND scope='canvas_node' ORDER BY target_key ASC",
+        )?;
+        stmt.query_map([bid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (nid_str, seen_rev, seen_hash) in obs_nodes {
+        let Ok(nid) = nid_str.parse::<crate::id::CanvasNodeId>() else {
+            continue;
+        };
+        match crate::nodes::get_node(tx.conn, nid) {
+            Ok(live) => {
+                let open_comments = crate::nodes::list_comments(tx.conn, nid, Some("open"))?;
+                let chash = crate::nodes::comments_fingerprint(&open_comments);
+                if live.rev > seen_rev || chash != seen_hash {
+                    let vfs_hint = live
+                        .data
+                        .get("vfs_dir")
+                        .and_then(Value::as_str)
+                        .map(|d| format!(" vfs_dir={d}"))
+                        .unwrap_or_default();
+                    let comment_block = if chash != seen_hash && !open_comments.is_empty() {
+                        crate::nodes::format_comments_block(&open_comments)
+                    } else {
+                        String::new()
+                    };
+                    notes.push(format!(
+                        "<live_node_delta node_id=\"{nid}\" kind=\"{}\" title=\"{}\" rev=\"{}->{}\"{}>\nLive canvas node updated ({} open comments). Call nodes.get(\"{nid}\") or vfs.readText(...) for full latest content.{}\n</live_node_delta>",
+                        live.kind,
+                        live.title.replace('"', "'"),
+                        seen_rev,
+                        live.rev,
+                        vfs_hint,
+                        open_comments.len(),
+                        comment_block
+                    ));
+                    tx.prepare_cached(
+                        "UPDATE branch_observations SET seen_rev=?3, seen_hash=?4
+                         WHERE branch_id=?1 AND scope='canvas_node' AND target_key=?2",
+                    )?
+                    .execute(params![bid, &nid_str, live.rev, &chash])?;
+                }
+            }
+            Err(_) => {
+                notes.push(format!("[Live canvas node deleted: {nid_str}]"));
+                tx.prepare_cached(
+                    "DELETE FROM branch_observations WHERE branch_id=?1 AND scope='canvas_node' AND target_key=?2",
+                )?
+                .execute(params![bid, &nid_str])?;
+            }
+        }
+    }
+
+    if !notes.is_empty() {
+        let payload = json!({
+            "snapshot_type": "observation_delta",
+            "content": [{ "type": "text", "text": notes.join("\n\n") }],
+        });
+        crate::graph::insert_commit(tx, "node_snapshot", &[head], &payload, true, Some(bid), None)?;
+    }
+    Ok(())
+}
+
 fn ensure_not_deleted(conn: &rusqlite::Connection, bid: BranchId) -> Result<()> {
     if conn
         .prepare_cached("SELECT deleted FROM branches WHERE id=?")?
@@ -591,6 +765,10 @@ impl App {
                             conn.set_branch_durable_status(bid, "idle", "", now)?;
                             return Ok(BeginOutcome::Idle(now));
                         }
+                        // Zero-cache-busting dynamic observations: inject initial global skills catalog
+                        // once per branch, plus compact delta notices whenever `/skills/` or referenced
+                        // live `canvas_nodes` changed since last seen by this branch.
+                        inject_dynamic_observations(conn, bid)?;
                         let end = store::max_context_position(conn, bid)?;
                         let input = calls::begin(conn, bid, end)?;
                         Ok(BeginOutcome::Input(Box::new(input)))

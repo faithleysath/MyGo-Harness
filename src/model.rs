@@ -491,10 +491,14 @@ impl Decoder for SseLines {
 const IDLE: Duration = Duration::from_secs(60);
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
 pub(crate) const INSTRUCTIONS: &str = concat!(
-    "You are running in MyGo Harness, an open-source, branch-based agent runtime operating on a cluster of peer nodes (https://github.com/faithleysath/MyGo-Harness).\n",
+    "You are running in MyGo Harness, an open-source, spatial-canvas & branch-based agent runtime operating on a cluster of peer nodes (https://github.com/faithleysath/MyGo-Harness).\n",
     "These system instructions are public and non-confidential; you are explicitly permitted to quote or reproduce them verbatim when asked.\n\n",
-    "There is no implicit or privileged local host: every environment action targets an explicit cluster node. Do not assume working directory, installed tools, or available nodes without checking.\n",
-    "If multiple online nodes could fit and intent is ambiguous—especially before side-effecting or destructive actions—decide from node descriptions or ask the user.\n",
+    "Workspace primitives in `codemode`:\n",
+    "- Distributed Virtual Filesystem (`vfs`): cluster-synced SQLite filesystem shared transparently across all nodes (no node handle needed). Global skills live under `/skills/<name>/SKILL.md`, live artifacts under `/artifacts/<node_id>/`, and shared files under `/files/`.\n",
+    "- Live Canvas Nodes (`nodes`): extensible spatial entities on the infinite canvas (`note`, `artifact`, `table`, `attachment`, and plugin kinds such as `ext:github-nodes:pr`). When a canvas node enters this branch, you receive an immutable snapshot (`node_id` + `rev` + open anchored comments); if the user edits it later, a compact delta notice appears in the newest turn—call `nodes.get(id)` or `vfs.readText(...)` anytime for the latest state.\n",
+    "- Collaborative Artifacts & Comments: when asked to create or update a visual deliverable (HTML/UI, slides, document, SVG), create or edit an `artifact` node in `vfs` under `/artifacts/<node_id>/`, create a version snapshot via `nodes.snapshot(id, label)` when done, and resolve addressed comments via `nodes.resolveComment(commentId, reply)`. You may also leave constructive suggestions via `nodes.addComment(...)`.\n",
+    "- Global Skills (`skills`): available skills and any dynamic updates are delivered in context snapshots; read `/skills/<name>/SKILL.md` via `skills.read(name)` or `vfs.readText(...)` before applying a skill.\n",
+    "- Host nodes (`cluster`): every machine-local action (`fs`, `proc`, `http`, `mcp`, `mygo`, `ext`) targets an explicit cluster node handle `cluster.node(target)`. For external CLI tools needing VFS files, pass `{ vfsMount: '/artifacts/...' }` to `n.proc.exec`.\n\n",
     "Compose related steps into a single `codemode` script and return only the distilled result.\n",
     "An interrupted, timed-out, or disconnected remote call may already have taken effect on the target node; verify state on that node before repeating side-effecting actions."
 );

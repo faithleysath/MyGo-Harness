@@ -300,7 +300,7 @@ pub fn apply_graph_delta(
                         node.origin_seq
                     ])?;
                 if ins > 0 {
-                    if node.kind == "content_block" {
+                    if node.kind == "node_snapshot" {
                         index_content_block_attachments(tx.conn, node.id, &node.payload, false)?;
                     }
                     on_commit_inserted(tx.conn, node.item_id, &mut keys)?;
@@ -323,7 +323,7 @@ pub fn apply_graph_delta(
                     &node.mut_node_id,
                     node.mut_seq
                 ])?;
-                if node.kind == "content_block" {
+                if node.kind == "node_snapshot" {
                     index_content_block_attachments(tx.conn, node.id, &node.payload, true)?;
                 }
                 tx.clear_validation_cache();
@@ -709,7 +709,7 @@ pub fn read_graph_delta(
             commit_wire_from_row,
         )?;
         for n in loaded_commits {
-            if n.kind == "content_block" {
+            if n.kind == "node_snapshot" {
                 collect_attachment_refs_from_item(&n.payload, &mut referenced_attachments);
             }
             emitted_commit_ids.insert(n.id);
@@ -841,7 +841,7 @@ pub fn read_graph_delta(
                     MutRow::Edge(e) => delta.commit_edges.push(e),
                     MutRow::Layout(l) => delta.commit_layout.push(l),
                     MutRow::Commit(n) => {
-                        if n.kind == "content_block" {
+                        if n.kind == "node_snapshot" {
                             collect_attachment_refs_from_item(
                                 &n.payload,
                                 &mut referenced_attachments,

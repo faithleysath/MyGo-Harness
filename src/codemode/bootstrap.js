@@ -253,8 +253,8 @@
             }),
             proc: Object.freeze({
                 async exec(program, args = [], opts) {
-                    const { cwd, env, stdin, timeoutMs } = expectOpts(opts, 'proc.exec');
-                    return call('proc.exec', { node, program, args, cwd, env, timeoutMs }, stdin);
+                    const { cwd, env, stdin, timeoutMs, vfsMount } = expectOpts(opts, 'proc.exec');
+                    return call('proc.exec', { node, program, args, cwd, env, timeoutMs, vfsMount }, stdin);
                 },
             }),
             http: Object.freeze({
@@ -333,6 +333,66 @@
     }
 
     Object.assign(globalThis, {
+        vfs: Object.freeze({
+            async read(path, opts) {
+                const normalized = typeof opts === 'string'
+                    ? { encoding: opts }
+                    : expectOpts(opts, 'vfs.read');
+                return call('vfs.read', { path: String(path), encoding: normalized.encoding });
+            },
+            async readText(path) {
+                return call('vfs.read', { path: String(path), encoding: 'utf8' });
+            },
+            async write(path, data, opts) {
+                const { mimeType } = expectOpts(opts, 'vfs.write');
+                if (typeof data === 'string') {
+                    return call('vfs.write', { path: String(path), mimeType, text: data });
+                }
+                if (data instanceof Uint8Array) {
+                    return call('vfs.write', { path: String(path), mimeType }, data);
+                }
+                throw new TypeError('vfs.write data must be a string or Uint8Array');
+            },
+            async list(path = '/', opts) {
+                const { recursive = false } = expectOpts(opts, 'vfs.list');
+                return call('vfs.list', { path: String(path), recursive });
+            },
+            async glob(pattern) { return call('vfs.glob', { pattern: String(pattern) }); },
+            async stat(path) { return call('vfs.stat', { path: String(path) }); },
+            async mkdir(path) { return call('vfs.mkdir', { path: String(path) }); },
+            async remove(path, opts) {
+                const { recursive = false } = expectOpts(opts, 'vfs.remove');
+                return call('vfs.remove', { path: String(path), recursive });
+            },
+            async copy(from, to) { return call('vfs.copy', { from: String(from), to: String(to) }); },
+            async move(from, to) { return call('vfs.move', { from: String(from), to: String(to) }); },
+        }),
+        skills: Object.freeze({
+            async list() { return call('skills.list', {}); },
+            async read(name, file = 'SKILL.md') { return call('skills.read', { name: String(name), file: String(file) }); },
+        }),
+        nodes: Object.freeze({
+            async kinds() { return call('nodes.kinds', {}); },
+            async list(opts) {
+                const { kind, query } = expectOpts(opts, 'nodes.list');
+                return call('nodes.list', { kind, query });
+            },
+            async get(id) { return call('nodes.get', { id: String(id) }); },
+            async create(spec) { return call('nodes.create', expectOpts(spec, 'nodes.create')); },
+            async update(id, patch) { return call('nodes.update', { ...expectOpts(patch, 'nodes.update'), id: String(id) }); },
+            async remove(id) { return call('nodes.remove', { id: String(id) }); },
+            async snapshot(id, label) { return call('nodes.snapshot', { id: String(id), label }); },
+            async restoreSnapshot(id, snapshotId) { return call('nodes.restoreSnapshot', { id: String(id), snapshotId: String(snapshotId) }); },
+            async fork(id, opts) { return call('nodes.fork', { ...expectOpts(opts, 'nodes.fork'), id: String(id) }); },
+            async comments(id, opts) {
+                const { status } = expectOpts(opts, 'nodes.comments');
+                return call('nodes.comments', { id: String(id), status });
+            },
+            async addComment(id, opts) { return call('nodes.addComment', { ...expectOpts(opts, 'nodes.addComment'), id: String(id) }); },
+            async resolveComment(commentId, reply) { return call('nodes.resolveComment', { commentId: String(commentId), reply }); },
+            async refresh(id) { return call('nodes.refresh', { id: String(id) }); },
+            async action(id, action, args) { return call('nodes.action', { id: String(id), action: String(action), args }); },
+        }),
         cluster: Object.freeze({
             async nodes() { return call('cluster.nodes', {}); },
             node(target) { return createNode(target); },

@@ -80,13 +80,7 @@ fn reconcile_branch_context_inner(
             let deleted = conn
                 .prepare_cached("DELETE FROM branch_context WHERE branch_id=?")?
                 .execute([bid])?;
-            let sys_deleted = conn
-                .prepare_cached("DELETE FROM branch_system_blocks WHERE branch_id=?")?
-                .execute([bid])?;
-            let src_deleted = conn
-                .prepare_cached("DELETE FROM branch_event_sources WHERE branch_id=?")?
-                .execute([bid])?;
-            return Ok(if deleted > 0 || sys_deleted > 0 || src_deleted > 0 {
+            return Ok(if deleted > 0 {
                 ActiveContextChange::Cleared
             } else {
                 ActiveContextChange::Unchanged
@@ -497,8 +491,7 @@ pub(super) fn cleanup_deleted_branch_data(tx: &mut DbTx<'_>, bid: BranchId) -> R
         .execute([bid])?;
     for sql in [
         "DELETE FROM branch_context WHERE branch_id=?",
-        "DELETE FROM branch_system_blocks WHERE branch_id=?",
-        "DELETE FROM branch_event_sources WHERE branch_id=?",
+        "DELETE FROM branch_observations WHERE branch_id=?",
         "DELETE FROM pending_inputs WHERE branch_id=?",
         "DELETE FROM unattached_items WHERE branch_id=?",
     ] {

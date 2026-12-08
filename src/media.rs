@@ -927,12 +927,12 @@ fn check_branch_after(
             }
         }
     }
-    // Also validate active content_block commits (which may embed multimodal attachments).
+    // Also validate active node_snapshot commits (which may embed multimodal attachments).
     {
         let mut stmt = conn.prepare_cached(
             "SELECT n.id, n.payload FROM branch_context c
              JOIN commits n ON n.id=c.commit_id
-             WHERE c.branch_id=?1 AND c.position>?2 AND c.kind='content_block'
+             WHERE c.branch_id=?1 AND c.position>?2 AND c.kind='node_snapshot'
              ORDER BY c.position",
         )?;
         let mut rows = stmt.query((bid, position))?;
@@ -940,7 +940,7 @@ fn check_branch_after(
             let cid: CommitId = row.get(0)?;
             let payload: Value = row.get(1)?;
             if let Err(err) = validate_message(conn, &payload["content"], protocol, modalities) {
-                return Err(bad_to_conflict("content_block", cid, err));
+                return Err(bad_to_conflict("node_snapshot", cid, err));
             }
         }
     }

@@ -28,7 +28,7 @@ pub enum ActiveEntry {
         commit_id: CommitId,
         item_id: ItemId,
     },
-    ContentBlock {
+    NodeSnapshot {
         commit_id: CommitId,
     },
     Checkpoint {
@@ -40,7 +40,7 @@ impl ActiveEntry {
     pub fn commit_id(&self) -> CommitId {
         match *self {
             Self::MessageItem { commit_id, .. }
-            | Self::ContentBlock { commit_id }
+            | Self::NodeSnapshot { commit_id }
             | Self::Checkpoint { commit_id } => commit_id,
         }
     }
@@ -48,14 +48,14 @@ impl ActiveEntry {
     pub fn item_id(&self) -> Option<ItemId> {
         match *self {
             Self::MessageItem { item_id, .. } => Some(item_id),
-            Self::ContentBlock { .. } | Self::Checkpoint { .. } => None,
+            Self::NodeSnapshot { .. } | Self::Checkpoint { .. } => None,
         }
     }
 
     pub fn kind_str(&self) -> &'static str {
         match self {
             Self::MessageItem { .. } => "message_item",
-            Self::ContentBlock { .. } => "content_block",
+            Self::NodeSnapshot { .. } => "node_snapshot",
             Self::Checkpoint { .. } => "checkpoint",
         }
     }
@@ -64,8 +64,6 @@ impl ActiveEntry {
 #[derive(Clone, Debug)]
 pub struct BranchProjection {
     pub entries: Vec<ActiveEntry>,
-    pub system_blocks: Vec<CommitId>,
-    pub event_sources: Vec<(CommitId, String)>,
     pub custom_commits: Vec<CommitId>,
     #[allow(
         dead_code,
@@ -157,18 +155,10 @@ fn parse_revert_targets(payload: &str) -> Vec<CommitId> {
         .unwrap_or_default()
 }
 
-fn parse_event_source_key(payload: &str) -> Option<String> {
-    let val = serde_json::from_str::<Value>(payload).ok()?;
-    let src = val.get("source").and_then(Value::as_str)?.trim();
-    (!src.is_empty()).then(|| src.to_owned())
-}
-
 /// Deterministically projects the global multi-parent Commit DAG rooted at `head_id`:
 /// - Primary-parent-first (`ord=0`) DFS post-order preserves Prompt Cache prefix & deduplicates shared ancestors.
 /// - Reverse-topo `revert` resolution cancels target commits (supporting revert-of-revert).
-/// - `system_block` and `event_source` commits are collected in topological order from anywhere in the DAG
-///   and are NEVER masked by historical compaction checkpoints (only removable via `revert`).
-/// - Latest unreverted `checkpoint` masks earlier ordinary `message_item` and `content_block` commits.
+/// - Latest unreverted `checkpoint` masks earlier ordinary `message_item` and `node_snapshot` commits.
 ///
 /// Returns `Ok(None)` if any reachable commit is missing, cyclic, or references a missing item.
 pub fn project_branch(conn: &Connection, head_id: CommitId) -> Result<Option<BranchProjection>> {
@@ -285,8 +275,6 @@ pub(crate) fn project_branch_loaded(
     }
 
     let mut entries = Vec::with_capacity(topo.len());
-    let mut system_blocks = Vec::new();
-    let mut event_sources = Vec::new();
     let mut custom_commits = Vec::new();
     let mut checkpoint_emitted = false;
 
@@ -297,18 +285,6 @@ pub(crate) fn project_branch_loaded(
         let node = &graph.commits[&cid];
         match node.kind.as_str() {
             "revert" => continue,
-            "system_block" => {
-                if node.send_to_llm {
-                    system_blocks.push(cid);
-                }
-                continue;
-            }
-            "event_source" => {
-                if let Some(src) = parse_event_source_key(&node.payload) {
-                    event_sources.push((cid, src));
-                }
-                continue;
-            }
             "custom" => {
                 custom_commits.push(cid);
                 continue;
@@ -337,9 +313,9 @@ pub(crate) fn project_branch_loaded(
                     });
                 }
             }
-            "content_block" => {
+            "node_snapshot" => {
                 if node.send_to_llm {
-                    entries.push(ActiveEntry::ContentBlock { commit_id: cid });
+                    entries.push(ActiveEntry::NodeSnapshot { commit_id: cid });
                 }
             }
             "checkpoint" if active_checkpoint == Some(cid) && !checkpoint_emitted => {
@@ -358,8 +334,6 @@ pub(crate) fn project_branch_loaded(
 
     Ok(Some(BranchProjection {
         entries,
-        system_blocks,
-        event_sources,
         custom_commits,
         active_checkpoint,
         reverted_commits,
@@ -381,40 +355,18 @@ pub fn materialize_projection(
         stmt.query_map([bid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    let old_sys: Vec<CommitId> = {
-        let mut stmt = conn.prepare_cached(
-            "SELECT commit_id FROM branch_system_blocks WHERE branch_id=?1 ORDER BY position ASC",
-        )?;
-        stmt.query_map([bid], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let old_sources: Vec<(CommitId, String)> = {
-        let mut stmt = conn.prepare_cached(
-            "SELECT commit_id, source FROM branch_event_sources WHERE branch_id=?1 ORDER BY position ASC",
-        )?;
-        stmt.query_map([bid], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
 
     let Some(proj) = project_branch(conn, head_id)? else {
         let deleted = conn
             .prepare_cached("DELETE FROM branch_context WHERE branch_id=?1")?
             .execute([bid])?;
-        conn.prepare_cached("DELETE FROM branch_system_blocks WHERE branch_id=?1")?
-            .execute([bid])?;
-        conn.prepare_cached("DELETE FROM branch_event_sources WHERE branch_id=?1")?
-            .execute([bid])?;
-        return Ok(
-            if deleted > 0 || !old_sys.is_empty() || !old_sources.is_empty() {
-                ActiveContextChange::Cleared
-            } else {
-                ActiveContextChange::Incomplete
-            },
-        );
+        return Ok(if deleted > 0 {
+            ActiveContextChange::Cleared
+        } else {
+            ActiveContextChange::Incomplete
+        });
     };
 
-    let sys_changed = old_sys != proj.system_blocks;
-    let src_changed = old_sources != proj.event_sources;
     let mut common = 0usize;
     for (old, new) in old_entries.iter().zip(proj.entries.iter()) {
         if old.1 == new.commit_id() && old.2 == new.item_id() && old.3 == new.kind_str() {
@@ -424,33 +376,11 @@ pub fn materialize_projection(
         }
     }
 
-    if !sys_changed && !src_changed && common == old_entries.len() && common == proj.entries.len() {
+    if common == old_entries.len() && common == proj.entries.len() {
         return Ok(ActiveContextChange::Unchanged);
     }
 
-    if sys_changed {
-        conn.prepare_cached("DELETE FROM branch_system_blocks WHERE branch_id=?1")?
-            .execute([bid])?;
-        let mut ins_sys = conn.prepare_cached(
-            "INSERT INTO branch_system_blocks(branch_id, position, commit_id) VALUES(?1, ?2, ?3)",
-        )?;
-        for (i, cid) in proj.system_blocks.iter().enumerate() {
-            ins_sys.execute(params![bid, (i + 1) as i64, cid])?;
-        }
-    }
-
-    if src_changed {
-        conn.prepare_cached("DELETE FROM branch_event_sources WHERE branch_id=?1")?
-            .execute([bid])?;
-        let mut ins_src = conn.prepare_cached(
-            "INSERT INTO branch_event_sources(branch_id, position, commit_id, source) VALUES(?1, ?2, ?3, ?4)",
-        )?;
-        for (i, (cid, src)) in proj.event_sources.iter().enumerate() {
-            ins_src.execute(params![bid, (i + 1) as i64, cid, src])?;
-        }
-    }
-
-    let is_pure_append = !sys_changed && common == old_entries.len();
+    let is_pure_append = common == old_entries.len();
     if !is_pure_append {
         conn.prepare_cached("DELETE FROM branch_context WHERE branch_id=?1 AND position>?2")?
             .execute(params![bid, common as i64])?;
@@ -469,11 +399,7 @@ pub fn materialize_projection(
         ])?;
     }
 
-    let retained = if sys_changed {
-        None
-    } else {
-        (common > 0).then_some(common as i64)
-    };
+    let retained = (common > 0).then_some(common as i64);
     Ok(if is_pure_append {
         ActiveContextChange::Appended(retained)
     } else {
@@ -644,51 +570,38 @@ pub fn resolve_turn_id(
     if settled {
         return Ok(new_commit_id.to_string());
     }
-    let parent_row: Option<(String, Option<String>)> = conn
-        .prepare_cached("SELECT kind, turn_id FROM commits WHERE id=?1")?
-        .query_row([pid], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?;
-    match parent_row {
-        Some((kind, Some(tid))) if kind == "message_item" && !tid.is_empty() => Ok(tid),
-        _ => Ok(new_commit_id.to_string()),
-    }
-}
-
-/// Builds the branch's effective static system prompt:
-///   host INSTRUCTIONS + ordered `branch_system_blocks` + enabled trusted extensions' static prompts.
-pub fn effective_system_prompt(conn: &Connection, bid: BranchId) -> Result<(String, [u8; 32])> {
-    let mut out = String::from(crate::model::INSTRUCTIONS);
-
-    {
-        let mut stmt = conn.prepare_cached(
-            "SELECT c.payload FROM branch_system_blocks b
-             JOIN commits c ON c.id=b.commit_id
-             WHERE b.branch_id=?1 ORDER BY b.position ASC",
-        )?;
-        let mut rows = stmt.query([bid])?;
-        while let Some(r) = rows.next()? {
-            let payload: Value = r.get(0)?;
-            let text = payload
-                .get("text")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if !text.is_empty() {
-                out.push_str("\n\n");
-                if let Some(title) = payload
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty())
-                {
-                    out.push_str("## ");
-                    out.push_str(title);
-                    out.push('\n');
-                }
-                out.push_str(text);
+    let mut cur = pid;
+    for _ in 0..16 {
+        let parent_row: Option<(String, Option<String>)> = conn
+            .prepare_cached("SELECT kind, turn_id FROM commits WHERE id=?1")?
+            .query_row([cur], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        match parent_row {
+            Some((kind, Some(tid))) if kind == "message_item" && !tid.is_empty() => return Ok(tid),
+            Some((kind, _)) if kind == "node_snapshot" => {
+                let next_parent: Option<CommitId> = conn
+                    .prepare_cached(
+                        "SELECT parent_id FROM commit_edges
+                         WHERE child_id=?1 AND deleted=0 ORDER BY ord ASC LIMIT 1",
+                    )?
+                    .query_row([cur], |r| r.get(0))
+                    .optional()?;
+                let Some(np) = next_parent else {
+                    break;
+                };
+                cur = np;
             }
+            _ => break,
         }
     }
+    Ok(new_commit_id.to_string())
+}
+
+/// Builds the branch's static system prompt:
+///   hardcoded host INSTRUCTIONS + enabled trusted extensions' static prompts.
+/// Dynamic skills and live canvas node updates NEVER mutate this prefix (preserving Prompt Cache).
+pub fn effective_system_prompt(conn: &Connection, bid: BranchId) -> Result<(String, [u8; 32])> {
+    let mut out = String::from(crate::model::INSTRUCTIONS);
 
     let exts = crate::extensions::registry::resolve_branch_extensions(
         conn,
@@ -716,7 +629,7 @@ fn validate_commit_payload(
     model_id: Option<crate::id::ModelId>,
 ) -> Result<()> {
     match kind {
-        "content_block" => {
+        "node_snapshot" => {
             if let Some(content) = payload.get("content") {
                 if let Some(mid) = model_id {
                     let (modalities, _, _, protocol) =
@@ -724,41 +637,12 @@ fn validate_commit_payload(
                     crate::media::validate_message(conn, content, protocol, &modalities)?;
                 } else if !(content.is_string() || content.is_array()) {
                     return Err(Error::bad(
-                        "content_block payload.content must be string or array",
+                        "node_snapshot payload.content must be string or array",
                     ));
                 }
-            } else if let Some(text) = payload.get("text").and_then(Value::as_str) {
-                if text.trim().is_empty() || text.len() > 256 * 1024 {
-                    return Err(Error::bad(
-                        "content_block text must be nonempty and at most 256 KiB",
-                    ));
-                }
-            } else {
+            } else if payload.get("text").and_then(Value::as_str).is_none() {
                 return Err(Error::bad(
-                    "content_block requires payload.content or payload.text",
-                ));
-            }
-        }
-        "system_block" => {
-            let text = payload
-                .get("text")
-                .and_then(Value::as_str)
-                .ok_or_else(|| Error::bad("system_block requires payload.text string"))?;
-            if text.trim().is_empty() || text.len() > 256 * 1024 {
-                return Err(Error::bad(
-                    "system_block text must be nonempty and at most 256 KiB",
-                ));
-            }
-        }
-        "event_source" => {
-            let src = payload
-                .get("source")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if src.is_empty() || src.len() > 128 {
-                return Err(Error::bad(
-                    "event_source requires nonempty payload.source (<= 128 chars)",
+                    "node_snapshot requires payload.content or payload.text",
                 ));
             }
         }
@@ -794,7 +678,7 @@ fn validate_commit_payload(
     Ok(())
 }
 
-fn normalize_content_block_payload(payload: &Value) -> Value {
+fn normalize_snapshot_payload(payload: &Value) -> Value {
     let mut obj = payload.as_object().cloned().unwrap_or_default();
     if !obj.contains_key("content")
         && let Some(text) = obj.get("text").and_then(Value::as_str)
@@ -859,7 +743,7 @@ pub fn upsert_commit_layout(
     Ok(())
 }
 
-/// Inserts a non-message commit (`system_block`, `content_block`, `event_source`, `revert`, `checkpoint`, `custom`)
+/// Inserts a non-message commit (`node_snapshot`, `revert`, `checkpoint`, `custom`)
 /// into the global Commit DAG, optionally advancing `advance_branch_id`'s head.
 #[allow(
     clippy::too_many_arguments,
@@ -874,14 +758,11 @@ pub fn insert_commit(
     advance_branch_id: Option<BranchId>,
     layout: Option<(f64, f64)>,
 ) -> Result<CommitId> {
-    if !matches!(
-        kind,
-        "system_block" | "content_block" | "event_source" | "revert" | "checkpoint" | "custom"
-    ) {
+    if !matches!(kind, "node_snapshot" | "revert" | "checkpoint" | "custom") {
         return Err(Error::bad(format!("invalid commit kind {kind}")));
     }
-    let payload = if kind == "content_block" {
-        normalize_content_block_payload(raw_payload)
+    let payload = if kind == "node_snapshot" {
+        normalize_snapshot_payload(raw_payload)
     } else {
         raw_payload.clone()
     };
@@ -913,7 +794,7 @@ pub fn insert_commit(
     let depth = max_depth + 1;
     let ts = tx.tick_hlc()?;
     let seq = next_origin_seq(tx, GRAPH_SCOPE, tx.node_id)?;
-    let send_flag = if matches!(kind, "custom" | "revert" | "event_source") {
+    let send_flag = if matches!(kind, "custom" | "revert") {
         0
     } else {
         i64::from(send_to_llm)
@@ -940,7 +821,7 @@ pub fn insert_commit(
         upsert_commit_layout(tx, cid.as_str(), x, y, None, None)?;
     }
 
-    if kind == "content_block" {
+    if kind == "node_snapshot" {
         index_content_block_attachments_value(tx.conn, cid, &payload, false)?;
     }
 
@@ -1071,17 +952,6 @@ pub fn run_orphan_gc(tx: &mut DbTx<'_>) -> Result<usize> {
             }
         }
     }
-    // Preserve standalone parentless resource blocks (reusable library blocks on the canvas)
-    for (&cid, raw) in &graph.commits {
-        if matches!(
-            raw.kind.as_str(),
-            "system_block" | "content_block" | "event_source"
-        ) && graph.parents_of(cid).is_empty()
-        {
-            reachable.insert(cid);
-        }
-    }
-
     let orphans: Vec<(CommitId, Option<ItemId>)> = graph
         .commits
         .iter()
@@ -1139,10 +1009,6 @@ pub fn routes() -> Router<App> {
         .route("/commits/{cid}", patch(update_commit).delete(delete_commit))
         .route("/commits/edges", put(put_edge).delete(delete_edge))
         .route("/branches/{bid}/revert", post(revert_on_branch))
-        .route(
-            "/branches/{bid}/replace-commit",
-            post(replace_commit_on_branch),
-        )
         .route("/branches/{bid}/compact", post(compact_branch))
 }
 
@@ -1224,19 +1090,6 @@ struct RevertReq {
     reason: String,
     #[serde(default)]
     title: Option<String>,
-    #[serde(default)]
-    x: Option<f64>,
-    #[serde(default)]
-    y: Option<f64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReplaceCommitReq {
-    target_commit_id: CommitId,
-    payload: Value,
-    #[serde(default)]
-    reason: Option<String>,
     #[serde(default)]
     x: Option<f64>,
     #[serde(default)]
@@ -1343,6 +1196,16 @@ struct GraphBranchPointer {
 }
 
 #[derive(Serialize)]
+struct GraphNodeEdgeView {
+    from_node_id: String,
+    to_card_id: String,
+    snapshot_commit_id: CommitId,
+    snapshot_rev: i64,
+    live_rev: i64,
+    stale: bool,
+}
+
+#[derive(Serialize)]
 struct GlobalGraphView {
     active_branch_id: Option<BranchId>,
     branches: Vec<GraphBranchPointer>,
@@ -1352,6 +1215,10 @@ struct GlobalGraphView {
     covered_card_ids: Vec<String>,
     cards: Vec<GraphCardView>,
     edges: Vec<GraphEdgeView>,
+    live_nodes: Vec<crate::nodes::CanvasNodeView>,
+    canvas_links: Vec<crate::nodes::CanvasLinkView>,
+    node_edges: Vec<GraphNodeEdgeView>,
+    node_kinds: Vec<crate::nodes::NodeKindDescriptor>,
 }
 
 fn preview_chars(s: &str, max_chars: usize) -> String {
@@ -1504,10 +1371,13 @@ fn build_global_graph_view(
                 commit_to_card.insert(cid, tid.clone());
                 turn_groups.entry(tid).or_default().push(cid);
             }
-            "system_block" | "content_block" | "event_source" | "revert" | "checkpoint" => {
+            "revert" | "checkpoint" => {
                 let card_id = cid.to_string();
                 commit_to_card.insert(cid, card_id);
                 standalone_commits.push(cid);
+            }
+            "node_snapshot" => {
+                // Collapsed visually into live-node -> Turn reference edges; never spawns duplicate canvas cards
             }
             "custom" => {
                 let val: Value = serde_json::from_str(&raw.payload).unwrap_or(Value::Null);
@@ -1719,7 +1589,7 @@ fn build_global_graph_view(
         });
     }
 
-    // Build Standalone Commit Cards (system_block, content_block, event_source, revert, checkpoint, custom)
+    // Build Standalone Commit Cards (revert, checkpoint, canvas_visible custom)
     standalone_commits.sort_by_key(|cid| (graph.commits[cid].depth, *cid));
     for cid in standalone_commits {
         let raw = &graph.commits[&cid];
@@ -1730,16 +1600,7 @@ fn build_global_graph_view(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let source = if raw.kind == "event_source" {
-            payload
-                .get("source")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        } else {
-            None
-        };
+        let source = None;
         let target_commit_ids = if raw.kind == "revert" {
             parse_revert_targets(&raw.payload)
         } else {
@@ -1755,36 +1616,6 @@ fn build_global_graph_view(
             }
         }
         let (text_preview, char_len, media_cnt) = match raw.kind.as_str() {
-            "system_block" => {
-                let t = payload.get("text").and_then(Value::as_str).unwrap_or("");
-                (Some(preview_chars(t, 280)), Some(t.chars().count()), 0)
-            }
-            "content_block" => {
-                if let Some(content) = payload.get("content") {
-                    let (p, m) = extract_preview_from_content(content, 280);
-                    let len = payload
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .map(|s| s.chars().count())
-                        .unwrap_or_else(|| p.chars().count());
-                    (Some(p), Some(len), m)
-                } else {
-                    let t = payload.get("text").and_then(Value::as_str).unwrap_or("");
-                    (Some(preview_chars(t, 280)), Some(t.chars().count()), 0)
-                }
-            }
-            "event_source" => {
-                let desc = payload
-                    .get("description")
-                    .or_else(|| payload.get("text"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                (
-                    Some(preview_chars(desc, 220)),
-                    Some(desc.chars().count()),
-                    0,
-                )
-            }
             "revert" => {
                 let reason = payload.get("reason").and_then(Value::as_str).unwrap_or("");
                 (Some(preview_chars(reason, 220)), None, 0)
@@ -1839,16 +1670,62 @@ fn build_global_graph_view(
         });
     }
 
-    // Deduplicated card-to-card edges preserving ord
+    let live_nodes = crate::nodes::list_nodes(conn, None, None)?;
+    let live_node_rev: HashMap<String, i64> = live_nodes
+        .iter()
+        .map(|n| (n.id.to_string(), n.rev))
+        .collect();
+    let canvas_links = crate::nodes::list_canvas_links(conn)?;
+    let node_kinds = crate::nodes::list_node_kinds(conn)?;
+
+    // Deduplicated card-to-card edges preserving ord, collapsing `node_snapshot` commits
+    // into live-node -> Turn reference edges (`node_edges`) and bridging through snapshot parents.
     let mut edges: Vec<GraphEdgeView> = Vec::new();
+    let mut node_edges: Vec<GraphNodeEdgeView> = Vec::new();
     let mut seen_edges: HashSet<(String, String)> = HashSet::new();
+    let mut seen_node_edges: HashSet<(String, String)> = HashSet::new();
     let mut edge_children: Vec<CommitId> = graph.edges.keys().copied().collect();
     edge_children.sort();
     for child_cid in edge_children {
         let Some(to_card) = commit_to_card.get(&child_cid) else {
             continue;
         };
-        for &(ord, parent_cid) in graph.edges.get(&child_cid).into_iter().flatten() {
+        let mut stack: Vec<(i64, CommitId)> = graph
+            .edges
+            .get(&child_cid)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .rev()
+            .collect();
+        let mut visited_snap: HashSet<CommitId> = HashSet::new();
+        while let Some((ord, parent_cid)) = stack.pop() {
+            if let Some(raw_p) = graph.commits.get(&parent_cid)
+                && raw_p.kind == "node_snapshot"
+            {
+                if !visited_snap.insert(parent_cid) {
+                    continue;
+                }
+                if let Ok(val) = serde_json::from_str::<Value>(&raw_p.payload)
+                    && let Some(nid) = val.get("node_id").and_then(Value::as_str)
+                    && let Some(&lrev) = live_node_rev.get(nid)
+                    && seen_node_edges.insert((nid.to_owned(), to_card.clone()))
+                {
+                    let srev = val.get("rev").and_then(Value::as_i64).unwrap_or(1);
+                    node_edges.push(GraphNodeEdgeView {
+                        from_node_id: nid.to_owned(),
+                        to_card_id: to_card.clone(),
+                        snapshot_commit_id: parent_cid,
+                        snapshot_rev: srev,
+                        live_rev: lrev,
+                        stale: lrev > srev,
+                    });
+                }
+                for &(p_ord, gp_cid) in graph.edges.get(&parent_cid).into_iter().flatten().rev() {
+                    stack.push((if ord == 0 && p_ord == 0 { 0 } else { ord.max(1) }, gp_cid));
+                }
+                continue;
+            }
             let Some(from_card) = commit_to_card.get(&parent_cid) else {
                 continue;
             };
@@ -1864,9 +1741,6 @@ fn build_global_graph_view(
                 .map(|c| c.kind.as_str())
                 .unwrap_or("message_item");
             let edge_kind = match pkind {
-                "system_block" => "system",
-                "content_block" => "content",
-                "event_source" => "event_source",
                 "checkpoint" => "checkpoint",
                 _ if ord == 0 => "primary",
                 _ => "secondary",
@@ -1944,10 +1818,7 @@ fn build_global_graph_view(
         let mut seen_cov = HashSet::new();
         for cid in &proj.covered_commits {
             if let Some(raw) = graph.commits.get(cid)
-                && !matches!(
-                    raw.kind.as_str(),
-                    "system_block" | "event_source" | "revert"
-                )
+                && raw.kind != "revert"
                 && let Some(card_id) = commit_to_card.get(cid)
                 && seen_cov.insert(card_id.clone())
             {
@@ -1959,9 +1830,23 @@ fn build_global_graph_view(
     let branch_ptrs = branches_list
         .into_iter()
         .map(|b| {
-            let head_card_id = b
-                .head_commit_id
-                .and_then(|cid| commit_to_card.get(&cid).cloned());
+            let head_card_id = b.head_commit_id.and_then(|cid| {
+                if let Some(c) = commit_to_card.get(&cid) {
+                    return Some(c.clone());
+                }
+                // Walk past trailing node_snapshot commits to find visual head card
+                let mut cur = cid;
+                for _ in 0..16 {
+                    let Some(p) = graph.parents_of(cur).into_iter().next() else {
+                        break;
+                    };
+                    if let Some(c) = commit_to_card.get(&p) {
+                        return Some(c.clone());
+                    }
+                    cur = p;
+                }
+                None
+            });
             GraphBranchPointer {
                 id: b.id,
                 title: b.title,
@@ -1983,6 +1868,10 @@ fn build_global_graph_view(
         covered_card_ids,
         cards,
         edges,
+        live_nodes,
+        canvas_links,
+        node_edges,
+        node_kinds,
     })
 }
 
@@ -2041,6 +1930,37 @@ async fn search_graph(State(app): State<App>, Query(q): Query<SearchQuery>) -> R
                 .map(|b| s.branch_view(b))
                 .collect();
             let mut results = Vec::new();
+            // 1. Live Canvas Nodes (Note, Artifact, Table, Attachment, Plugin Nodes)
+            for n in crate::nodes::list_nodes(&s.conn, None, Some(&needle))? {
+                if results.len() >= limit {
+                    break;
+                }
+                results.push(json!({
+                    "type": "node",
+                    "id": n.id,
+                    "node_id": n.id,
+                    "kind": n.kind,
+                    "label": if n.title.is_empty() { n.id.to_string() } else { n.title.clone() },
+                    "sub": format!("{} · rev {}", n.kind, n.rev),
+                }));
+            }
+            // 2. Global Skills (/skills/)
+            for sk in crate::vfs::list_skills(&s.conn)? {
+                if results.len() >= limit {
+                    break;
+                }
+                let hay = format!("{} {} {}", sk.name, sk.description, sk.path).to_lowercase();
+                if needle.is_empty() || hay.contains(&needle) {
+                    results.push(json!({
+                        "type": "skill",
+                        "id": sk.name,
+                        "path": sk.path,
+                        "kind": "skill",
+                        "label": sk.name,
+                        "sub": sk.description,
+                    }));
+                }
+            }
             for br in &branches {
                 let hay = format!("{} {}", br.title, br.id).to_lowercase();
                 if needle.is_empty() || hay.contains(&needle) {
@@ -2191,24 +2111,17 @@ async fn update_commit(
                 let Some((kind, send_to_llm)) = row else {
                     return Err(Error::not_found("commit not found"));
                 };
-                if !matches!(
-                    kind.as_str(),
-                    "system_block" | "content_block" | "event_source" | "custom"
-                ) {
+                if kind != "custom" {
                     return Err(Error::conflict(
-                        "only detached block commits can be edited in place",
+                        "immutable commits cannot be edited in place; edit live canvas nodes directly via PATCH /canvas/nodes/{id}",
                     ));
                 }
                 if is_commit_attached(tx.conn, cid)? {
                     return Err(Error::conflict(
-                        "commit is already attached to a branch; use POST /branches/{bid}/replace-commit to append revert + new version",
+                        "commit is already attached to a branch and is immutable",
                     ));
                 }
-                let payload = if kind == "content_block" {
-                    normalize_content_block_payload(&req.payload)
-                } else {
-                    req.payload.clone()
-                };
+                let payload = req.payload.clone();
                 validate_commit_payload(tx, &kind, &payload, None)?;
                 let ts = tx.tick_hlc()?;
                 let mseq = next_origin_seq(tx, GRAPH_MUT_SCOPE, tx.node_id)?;
@@ -2216,9 +2129,6 @@ async fn update_commit(
                     "UPDATE commits SET payload=?2, payload_ts=?3, mut_node_id=?4, mut_seq=?5 WHERE id=?1",
                 )?
                 .execute(params![cid, &payload, ts, tx.node_id, mseq])?;
-                if kind == "content_block" {
-                    index_content_block_attachments_value(tx.conn, cid, &payload, true)?;
-                }
                 tx.stage_graph();
                 Ok(CommitResp {
                     id: cid,
@@ -2289,12 +2199,8 @@ async fn put_edge(State(app): State<App>, Json(req): Json<EdgeReq>) -> Result<St
                 if !parent_exists {
                     return Err(Error::not_found("parent commit not found"));
                 }
-                // Protect immutability: only detached resource blocks may receive a new incoming edge inline
-                if !matches!(
-                    child_kind.as_str(),
-                    "system_block" | "content_block" | "event_source"
-                ) || is_commit_attached(tx.conn, req.child_id)?
-                {
+                // Protect immutability: only detached custom commits may receive a new incoming edge inline
+                if child_kind != "custom" || is_commit_attached(tx.conn, req.child_id)? {
                     return Err(Error::conflict(
                         "immutable history commits cannot gain new parents; wire into a new turn instead",
                     ));
@@ -2360,11 +2266,7 @@ async fn delete_edge(State(app): State<App>, Json(req): Json<EdgeReq>) -> Result
                 let Some(child_kind) = child_kind else {
                     return Err(Error::not_found("child commit not found"));
                 };
-                if !matches!(
-                    child_kind.as_str(),
-                    "system_block" | "content_block" | "event_source"
-                ) || is_commit_attached(tx.conn, req.child_id)?
-                {
+                if child_kind != "custom" || is_commit_attached(tx.conn, req.child_id)? {
                     return Err(Error::conflict(
                         "immutable history edges cannot be disconnected; append a revert commit instead",
                     ));
@@ -2477,85 +2379,6 @@ async fn revert_on_branch(
     Ok((StatusCode::CREATED, Json(resp)))
 }
 
-async fn replace_commit_on_branch(
-    State(app): State<App>,
-    Path(bid): Path<BranchId>,
-    Json(req): Json<ReplaceCommitReq>,
-) -> Result<(StatusCode, Json<Value>)> {
-    if let WriterTarget::Remote(peer) = app.exec.resolve_branch_writer(bid, true).await? {
-        return Err(Error::conflict(format!(
-            "branch is currently running on remote node {peer}"
-        )));
-    }
-    let resp = app
-        .db
-        .write(
-            move |tx| {
-                let cur = branch(tx, bid)?;
-                if matches!(cur.status, BranchStatus::Running | BranchStatus::Pausing) {
-                    return Err(Error::conflict("pause the branch before replacing a commit"));
-                }
-                let Some(head) = cur.head_commit_id else {
-                    return Err(Error::bad("branch has no head commit"));
-                };
-                let old_kind: Option<String> = tx
-                    .prepare_cached("SELECT kind FROM commits WHERE id=?1")?
-                    .query_row([req.target_commit_id], |r| r.get(0))
-                    .optional()?;
-                let Some(old_kind) = old_kind else {
-                    return Err(Error::not_found("target commit not found"));
-                };
-                if !matches!(
-                    old_kind.as_str(),
-                    "system_block" | "content_block" | "event_source"
-                ) {
-                    return Err(Error::bad(
-                        "replace-commit only supports system_block, content_block, and event_source",
-                    ));
-                }
-                let rev_payload = json!({
-                    "title": format!("撤销旧版 {}", req.target_commit_id),
-                    "target_commit_ids": [req.target_commit_id],
-                    "reason": req.reason.unwrap_or_else(|| "替换为新版本".into()),
-                });
-                let rev_layout = req.x.zip(req.y);
-                let rev_id = insert_commit(
-                    tx,
-                    "revert",
-                    &[head],
-                    &rev_payload,
-                    false,
-                    Some(bid),
-                    rev_layout,
-                )?;
-                let new_layout = rev_layout.map(|(x, y)| (x, y + 175.0));
-                let new_id = insert_commit(
-                    tx,
-                    &old_kind,
-                    &[rev_id],
-                    &req.payload,
-                    old_kind != "event_source",
-                    Some(bid),
-                    new_layout,
-                )?;
-                Ok(json!({
-                    "revert_commit_id": rev_id,
-                    "new_commit_id": new_id,
-                    "kind": old_kind,
-                }))
-            },
-            move |s, resp| {
-                s.bump_view_rev(bid);
-                s.streams.publish_branch(bid, "branch.reset", json!({}));
-                s.streams
-                    .publish_global("graph.changed", json!({ "branch_id": bid }));
-                Ok(resp)
-            },
-        )
-        .await?;
-    Ok((StatusCode::CREATED, Json(resp)))
-}
-
 async fn compact_branch(
     State(app): State<App>,
     Path(bid): Path<BranchId>,
@@ -2609,7 +2432,7 @@ async fn compact_branch(
                 let fold_count = turn_roots.len() - keep_recent;
                 let kept_from = turn_roots[fold_count].1;
                 let summary = format!(
-                    "已折叠较早的 {} 个回合（保留最近 {} 个回合、全部系统提示词块与活跃事件源）。",
+                    "已折叠较早的 {} 个回合（保留最近 {} 个回合）。",
                     fold_count, keep_recent
                 );
                 let payload = json!({
@@ -2639,19 +2462,4 @@ async fn compact_branch(
         )
         .await?;
     Ok((StatusCode::CREATED, Json(resp)))
-}
-
-/// Returns all non-deleted branches that currently subscribe to `source` via an unreverted `event_source` commit.
-pub fn branches_subscribed_to_source(conn: &Connection, source: &str) -> Result<Vec<BranchId>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT DISTINCT s.branch_id
-         FROM branch_event_sources s
-         JOIN branches b ON b.id = s.branch_id
-         WHERE s.source = ?1 AND b.deleted = 0
-         ORDER BY s.branch_id ASC",
-    )?;
-    let rows = stmt
-        .query_map([source], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
 }

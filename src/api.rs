@@ -58,7 +58,6 @@ pub fn routes(app: App) -> Router {
     let system = crate::system::routes(app.clone());
     Router::new()
         .route("/events", get(events::subscribe_global))
-        .route("/events/ingest", post(ingest_external_event))
         .route(
             "/settings/release",
             get(get_release_settings).put(put_release_settings),
@@ -87,6 +86,8 @@ pub fn routes(app: App) -> Router {
             get(get_task).delete(kill_task),
         )
         .merge(crate::graph::routes())
+        .merge(crate::vfs::routes())
+        .merge(crate::nodes::routes())
         .merge(crate::extensions::routes())
         .merge(crate::cluster::api::routes())
         .merge(crate::catalog::routes())
@@ -608,6 +609,8 @@ struct CreateTurnRequest {
     #[serde(default)]
     extra_parent_ids: Vec<CommitId>,
     #[serde(default)]
+    node_ids: Vec<crate::id::CanvasNodeId>,
+    #[serde(default)]
     layout: Option<LayoutPos>,
     #[serde(default = "default_true")]
     auto_run: bool,
@@ -636,17 +639,61 @@ async fn create_turn(
             "branch is actively running on another node; pause before starting a new turn",
         ));
     }
+
+    // Resolve optional plugin `format_context` hooks outside the DB write lock (fail-open).
+    let mut custom_node_texts: std::collections::HashMap<crate::id::CanvasNodeId, String> =
+        std::collections::HashMap::new();
+    if !req.node_ids.is_empty() {
+        let nids = req.node_ids.clone();
+        let loaded = app
+            .db
+            .call(move |s| {
+                let mut out = Vec::new();
+                for nid in nids {
+                    if let Ok(n) = crate::nodes::get_node(&s.conn, nid) {
+                        out.push(n);
+                    }
+                }
+                Ok(out)
+            })
+            .await?;
+        for n in loaded {
+            if let Some((ext_id, sub_kind)) = crate::nodes::parse_plugin_kind(&n.kind)
+                && let Ok(val) = app
+                    .extensions
+                    .run_node_handler(
+                        &app,
+                        ext_id,
+                        "format_context",
+                        sub_kind,
+                        &n,
+                        None,
+                        Value::Null,
+                    )
+                    .await
+                && let Some(text) = val
+                    .as_str()
+                    .or_else(|| val.get("text").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                custom_node_texts.insert(n.id, text.to_owned());
+            }
+        }
+    }
+
     let layout = req.layout.map(|l| (l.x, l.y));
     let content = req.content;
     let explicit_parents = req.parent_ids;
     let extra_parents = req.extra_parent_ids;
+    let node_ids = req.node_ids;
 
     let (item_id, commit_id, mut updated_branch) = app
         .db
         .write(
             move |tx| {
                 let cur = branch(tx, bid)?;
-                let parents: Vec<CommitId> = match explicit_parents {
+                let mut parents: Vec<CommitId> = match explicit_parents {
                     Some(p) => p,
                     None => {
                         let mut v: Vec<CommitId> = cur.head_commit_id.into_iter().collect();
@@ -654,6 +701,34 @@ async fn create_turn(
                         v
                     }
                 };
+                // Materialize each referenced live Canvas Node into a frozen immutable `node_snapshot` commit!
+                for nid in node_ids {
+                    let custom_txt = custom_node_texts.remove(&nid);
+                    let snap_payload =
+                        crate::nodes::build_node_snapshot_payload(tx.conn, nid, custom_txt)?;
+                    let rev = snap_payload.get("rev").and_then(Value::as_i64).unwrap_or(1);
+                    let chash = snap_payload
+                        .get("comments_hash")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let snap_cid = crate::graph::insert_commit(
+                        tx,
+                        "node_snapshot",
+                        &[],
+                        &snap_payload,
+                        true,
+                        None,
+                        None,
+                    )?;
+                    tx.prepare_cached(
+                        "INSERT INTO branch_observations(branch_id, scope, target_key, seen_rev, seen_hash, meta_json)
+                         VALUES(?1, 'canvas_node', ?2, ?3, ?4, '{}')
+                         ON CONFLICT(branch_id, scope, target_key) DO UPDATE SET
+                            seen_rev=excluded.seen_rev, seen_hash=excluded.seen_hash",
+                    )?
+                    .execute(params![bid, nid.as_str(), rev, chash])?;
+                    parents.push(snap_cid);
+                }
                 let (item_id, commit_id) = crate::graph::enqueue_turn_with_parents(
                     tx, bid, content, &parents, key, layout,
                 )?;
@@ -1041,65 +1116,6 @@ fn deliver_event_publish(
         }
         store::Enqueued::Existing(id) => Ok((false, id)),
     }
-}
-
-/// Global external event ingestion (`POST /events/ingest`).
-/// Routes the event to every active branch subscribed to `req.source` via `event_source` commits:
-/// - Idle branches wake and start a new Turn card.
-/// - Running branches absorb the event via `pending_inputs` as an intra-turn steer strip (Option A).
-async fn ingest_external_event(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Json(req): Json<ExternalEventRequest>,
-) -> Result<Json<Value>> {
-    let key = parse_idempotency_key(&headers)?;
-    let source = req.source.trim().to_owned();
-    if source.is_empty() || source.len() > 128 {
-        return Err(Error::bad("source must be 1..=128 bytes"));
-    }
-    let wake = req.wake && req.notify;
-    let base_input = store::ExternalEventInput {
-        source: source.clone(),
-        event_type: req.event_type,
-        group_key: req.group_key,
-        notify: req.notify,
-        metadata: req.metadata,
-        content: req.content,
-        idempotency_key: key,
-    };
-    let source_for_query = source.clone();
-    let app_for_wake = app.clone();
-    let delivered = app
-        .db
-        .write(
-            move |tx| {
-                let bids = crate::graph::branches_subscribed_to_source(tx, &source_for_query)?;
-                let mut results = Vec::with_capacity(bids.len());
-                for bid in bids {
-                    let outcome = store::insert_external_event(tx, bid, base_input.clone())?;
-                    results.push((bid, outcome));
-                }
-                Ok(results)
-            },
-            move |s, results| {
-                let mut out = Vec::with_capacity(results.len());
-                for (bid, outcome) in results {
-                    let (created, id) =
-                        deliver_event_publish(s, &app_for_wake, bid, outcome, wake)?;
-                    out.push(json!({
-                        "branch_id": bid,
-                        "item_id": id,
-                        "created": created,
-                    }));
-                }
-                Ok(out)
-            },
-        )
-        .await?;
-    Ok(Json(json!({
-        "source": source,
-        "delivered": delivered,
-    })))
 }
 
 async fn enqueue_external_event(

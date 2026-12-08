@@ -26,6 +26,8 @@ pub const KNOWN_PERMISSIONS: &[&str] = &[
     "storage.kv",
     "proc.service",
     "http.routes",
+    "http.outbound",
+    "nodes.kind",
     "ui.panel",
     "mygo.api",
     "cron.schedule",
@@ -41,6 +43,26 @@ pub struct ExtensionEntry {
     pub routes: Option<String>,
     #[serde(default)]
     pub ui: Option<String>,
+    #[serde(default)]
+    pub nodes: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExtensionNodeKindSpec {
+    pub kind: String,
+    pub label: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub card_ui: Option<String>,
+    #[serde(default)]
+    pub default_w: Option<f64>,
+    #[serde(default)]
+    pub default_h: Option<f64>,
+    #[serde(default)]
+    pub schema: Value,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -97,6 +119,8 @@ pub struct ExtensionManifest {
     pub crons: Vec<ExtensionCronSpec>,
     #[serde(default)]
     pub ui_mounts: Vec<ExtensionUiMount>,
+    #[serde(default)]
+    pub node_kinds: Vec<ExtensionNodeKindSpec>,
 }
 
 fn default_version() -> String {
@@ -151,11 +175,31 @@ pub fn validate_manifest(m: &ExtensionManifest) -> Result<()> {
     {
         return Err(Error::bad("static_system_prompt exceeds 16 KiB"));
     }
-    for p in [&m.entry.tools, &m.entry.hooks, &m.entry.routes, &m.entry.ui]
-        .into_iter()
-        .flatten()
+    for p in [
+        &m.entry.tools,
+        &m.entry.hooks,
+        &m.entry.routes,
+        &m.entry.ui,
+        &m.entry.nodes,
+    ]
+    .into_iter()
+    .flatten()
     {
         validate_file_path(p)?;
+    }
+    for nk in &m.node_kinds {
+        if nk.kind.is_empty()
+            || nk.kind.len() > 48
+            || !nk
+                .kind
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        {
+            return Err(Error::bad(format!("invalid node kind '{}'", nk.kind)));
+        }
+        if let Some(ref ui) = nk.card_ui {
+            validate_file_path(ui)?;
+        }
     }
     for mount in &m.ui_mounts {
         if !matches!(
@@ -263,6 +307,7 @@ pub struct ExtensionSummary {
     pub services: Vec<ExtensionServiceSpec>,
     pub crons: Vec<ExtensionCronSpec>,
     pub ui_mounts: Vec<ExtensionUiMount>,
+    pub node_kinds: Vec<ExtensionNodeKindSpec>,
     pub files: Vec<String>,
 }
 
@@ -294,6 +339,7 @@ impl From<&LoadedExtension> for ExtensionSummary {
             services: ext.manifest.services.clone(),
             crons: ext.manifest.crons.clone(),
             ui_mounts: ext.manifest.ui_mounts.clone(),
+            node_kinds: ext.manifest.node_kinds.clone(),
             files: ext.files.keys().cloned().collect(),
         }
     }
