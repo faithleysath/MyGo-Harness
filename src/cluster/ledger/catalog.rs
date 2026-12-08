@@ -988,16 +988,15 @@ fn merge_llm_call_row(conn: &Connection, w: &LlmCallWire) -> Result<bool> {
 
 fn merge_vfs_entry_wire(tx: &mut DbTx<'_>, w: &VfsEntryWire) -> Result<bool> {
     tx.observe_hlc(&w.hlc_ts)?;
-    if let (Some(hash), Some(bytes)) = (&w.content_hash, &w.data) {
-        if bytes.len() <= crate::vfs::MAX_VFS_FILE_BYTES
-            && blake3::hash(bytes).as_bytes() == hash
-        {
-            tx.prepare_cached(
-                "INSERT INTO vfs_blobs(content_hash, byte_len, data)
-                 VALUES(?1, ?2, ?3) ON CONFLICT(content_hash) DO NOTHING",
-            )?
-            .execute(params![hash.as_slice(), bytes.len() as i64, bytes])?;
-        }
+    if let (Some(hash), Some(bytes)) = (&w.content_hash, &w.data)
+        && bytes.len() <= crate::vfs::MAX_VFS_FILE_BYTES
+        && blake3::hash(bytes).as_bytes() == hash
+    {
+        tx.prepare_cached(
+            "INSERT INTO vfs_blobs(content_hash, byte_len, data)
+             VALUES(?1, ?2, ?3) ON CONFLICT(content_hash) DO NOTHING",
+        )?
+        .execute(params![hash.as_slice(), bytes.len() as i64, bytes])?;
     }
     let existing: Option<(String, i64)> = tx
         .prepare_cached("SELECT hlc_ts, rev FROM vfs_entries WHERE path=?1")?
@@ -1055,15 +1054,41 @@ fn merge_canvas_node_wire(tx: &mut DbTx<'_>, w: &CanvasNodeWire) -> Result<bool>
              ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
         )?
         .execute(params![
-            w.id, &w.kind, &w.title, &w.title_ts, &w.data_json, &w.data_ts, w.rev,
-            w.x, w.y, w.w, w.h, i64::from(w.collapsed), &w.color, &w.layout_ts,
-            w.created_at, w.updated_at, i64::from(w.deleted), &w.deleted_ts, srev
+            w.id,
+            &w.kind,
+            &w.title,
+            &w.title_ts,
+            &w.data_json,
+            &w.data_ts,
+            w.rev,
+            w.x,
+            w.y,
+            w.w,
+            w.h,
+            i64::from(w.collapsed),
+            &w.color,
+            &w.layout_ts,
+            w.created_at,
+            w.updated_at,
+            i64::from(w.deleted),
+            &w.deleted_ts,
+            srev
         ])?;
         return Ok(true);
     };
     let mut changed = false;
-    changed |= lww_take(&mut cur.title, &mut cur.title_ts, w.title.clone(), &w.title_ts);
-    changed |= lww_take(&mut cur.data_json, &mut cur.data_ts, w.data_json.clone(), &w.data_ts);
+    changed |= lww_take(
+        &mut cur.title,
+        &mut cur.title_ts,
+        w.title.clone(),
+        &w.title_ts,
+    );
+    changed |= lww_take(
+        &mut cur.data_json,
+        &mut cur.data_ts,
+        w.data_json.clone(),
+        &w.data_ts,
+    );
     if w.layout_ts > cur.layout_ts {
         cur.x = w.x;
         cur.y = w.y;
@@ -1074,7 +1099,12 @@ fn merge_canvas_node_wire(tx: &mut DbTx<'_>, w: &CanvasNodeWire) -> Result<bool>
         cur.layout_ts = w.layout_ts.clone();
         changed = true;
     }
-    changed |= lww_take(&mut cur.deleted, &mut cur.deleted_ts, w.deleted, &w.deleted_ts);
+    changed |= lww_take(
+        &mut cur.deleted,
+        &mut cur.deleted_ts,
+        w.deleted,
+        &w.deleted_ts,
+    );
     if w.rev > cur.rev {
         cur.rev = w.rev;
         changed = true;
@@ -1094,9 +1124,23 @@ fn merge_canvas_node_wire(tx: &mut DbTx<'_>, w: &CanvasNodeWire) -> Result<bool>
          WHERE id=?1",
     )?
     .execute(params![
-        w.id, &cur.title, &cur.title_ts, &cur.data_json, &cur.data_ts, cur.rev,
-        cur.x, cur.y, cur.w, cur.h, i64::from(cur.collapsed), &cur.color, &cur.layout_ts,
-        cur.updated_at, i64::from(cur.deleted), &cur.deleted_ts, srev
+        w.id,
+        &cur.title,
+        &cur.title_ts,
+        &cur.data_json,
+        &cur.data_ts,
+        cur.rev,
+        cur.x,
+        cur.y,
+        cur.w,
+        cur.h,
+        i64::from(cur.collapsed),
+        &cur.color,
+        &cur.layout_ts,
+        cur.updated_at,
+        i64::from(cur.deleted),
+        &cur.deleted_ts,
+        srev
     ])?;
     Ok(true)
 }
@@ -1131,9 +1175,19 @@ fn merge_node_comment_wire(tx: &mut DbTx<'_>, w: &NodeCommentWire) -> Result<boo
             hlc_ts=excluded.hlc_ts, sync_rev=excluded.sync_rev",
     )?
     .execute(params![
-        w.id, w.node_id, &w.author, &w.anchor_json, &w.body, &w.status, &w.reply,
-        w.resolved_by_commit_id, w.created_at, w.updated_at, i64::from(w.deleted),
-        &w.hlc_ts, srev
+        w.id,
+        w.node_id,
+        &w.author,
+        &w.anchor_json,
+        &w.body,
+        &w.status,
+        &w.reply,
+        w.resolved_by_commit_id,
+        w.created_at,
+        w.updated_at,
+        i64::from(w.deleted),
+        &w.hlc_ts,
+        srev
     ])?;
     Ok(true)
 }
@@ -1182,7 +1236,12 @@ fn merge_canvas_link_wire(tx: &mut DbTx<'_>, w: &CanvasLinkWire) -> Result<bool>
             hlc_ts=excluded.hlc_ts, sync_rev=excluded.sync_rev",
     )?
     .execute(params![
-        &w.from_id, &w.to_id, &w.label, i64::from(w.deleted), &w.hlc_ts, srev
+        &w.from_id,
+        &w.to_id,
+        &w.label,
+        i64::from(w.deleted),
+        &w.hlc_ts,
+        srev
     ])?;
     Ok(true)
 }

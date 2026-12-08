@@ -18,9 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    App, Error, Json, Query, Result,
-    cluster::ledger::next_catalog_rev,
-    id::CanvasNodeId,
+    App, Error, Json, Query, Result, cluster::ledger::next_catalog_rev, id::CanvasNodeId,
     store::DbTx,
 };
 
@@ -252,12 +250,16 @@ pub fn mkdir(tx: &mut DbTx<'_>, raw_path: &str) -> Result<VfsEntryInfo> {
     ensure_parent_dirs(tx, &path)?;
     if let Some((etype, deleted)) = tx
         .prepare_cached("SELECT entry_type, deleted FROM vfs_entries WHERE path=?1")?
-        .query_row([&path], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)))
+        .query_row([&path], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+        })
         .optional()?
         && !deleted
         && etype != "dir"
     {
-        return Err(Error::conflict(format!("path {path} already exists as file")));
+        return Err(Error::conflict(format!(
+            "path {path} already exists as file"
+        )));
     }
     let now = crate::utc::now_ms();
     let ts = tx.tick_hlc()?;
@@ -295,7 +297,9 @@ pub fn write_file(
     ensure_parent_dirs(tx, &path)?;
     if let Some((etype, deleted)) = tx
         .prepare_cached("SELECT entry_type, deleted FROM vfs_entries WHERE path=?1")?
-        .query_row([&path], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)))
+        .query_row([&path], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+        })
         .optional()?
         && !deleted
         && etype == "dir"
@@ -370,7 +374,8 @@ pub fn stat(conn: &Connection, raw_path: &str) -> Result<Option<VfsEntryInfo>> {
 
 pub fn read_file(conn: &Connection, raw_path: &str) -> Result<(VfsEntryInfo, Vec<u8>)> {
     let path = normalize_path(raw_path)?;
-    let info = stat(conn, &path)?.ok_or_else(|| Error::not_found(format!("VFS file not found: {path}")))?;
+    let info = stat(conn, &path)?
+        .ok_or_else(|| Error::not_found(format!("VFS file not found: {path}")))?;
     if info.entry_type != "file" {
         return Err(Error::bad(format!("VFS path is a directory: {path}")));
     }
@@ -574,16 +579,31 @@ pub fn copy_tree(tx: &mut DbTx<'_>, raw_from: &str, raw_to: &str) -> Result<usiz
     if to == from || to.starts_with(&format!("{from}/")) {
         return Err(Error::bad("cannot copy path into itself"));
     }
-    let mut rows: Vec<(String, String, String, Option<Vec<u8>>, i64)> = Vec::new();
+    struct CopyRow {
+        dst_path: String,
+        entry_type: String,
+        mime_type: String,
+        content_hash: Option<Vec<u8>>,
+        byte_len: i64,
+    }
+    let mut rows: Vec<CopyRow> = Vec::new();
     if let Some((etype, mime, hash, len)) = tx
         .prepare_cached(
             "SELECT entry_type, mime_type, content_hash, byte_len
              FROM vfs_entries WHERE path=?1 AND deleted=0",
         )?
-        .query_row([&from], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .query_row([&from], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
         .optional()?
     {
-        rows.push((to.clone(), etype, mime, hash, len));
+        rows.push(CopyRow {
+            dst_path: to.clone(),
+            entry_type: etype,
+            mime_type: mime,
+            content_hash: hash,
+            byte_len: len,
+        });
     }
     let prefix = format!("{from}/");
     let like_pat = format!("{prefix}%");
@@ -596,24 +616,33 @@ pub fn copy_tree(tx: &mut DbTx<'_>, raw_from: &str, raw_to: &str) -> Result<usiz
         while let Some(r) = iter.next()? {
             let src_path: String = r.get(0)?;
             if let Some(rel) = src_path.strip_prefix(&prefix) {
-                rows.push((
-                    format!("{to}/{rel}"),
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                ));
+                rows.push(CopyRow {
+                    dst_path: format!("{to}/{rel}"),
+                    entry_type: r.get(1)?,
+                    mime_type: r.get(2)?,
+                    content_hash: r.get(3)?,
+                    byte_len: r.get(4)?,
+                });
             }
         }
     }
     if rows.is_empty() {
-        return Err(Error::not_found(format!("VFS source path not found: {from}")));
+        return Err(Error::not_found(format!(
+            "VFS source path not found: {from}"
+        )));
     }
     ensure_parent_dirs(tx, &to)?;
     let now = crate::utc::now_ms();
     let mut copied = 0usize;
     let mut touched_artifacts = HashSet::new();
-    for (dst_path, etype, mime, hash, byte_len) in rows {
+    for CopyRow {
+        dst_path,
+        entry_type: etype,
+        mime_type: mime,
+        content_hash: hash,
+        byte_len,
+    } in rows
+    {
         ensure_parent_dirs(tx, &dst_path)?;
         let ts = tx.tick_hlc()?;
         let srev = next_catalog_rev(tx.conn)?;
@@ -702,7 +731,10 @@ fn walk_local_dir(
         let path = entry.path();
         let name = entry.file_name();
         let name_s = name.to_string_lossy();
-        if matches!(name_s.as_ref(), ".git" | "node_modules" | ".DS_Store" | "__pycache__") {
+        if matches!(
+            name_s.as_ref(),
+            ".git" | "node_modules" | ".DS_Store" | "__pycache__"
+        ) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -795,7 +827,9 @@ fn parse_skill_md_meta(text: &str, fallback_name: &str) -> (String, String) {
     let mut name = fallback_name.to_owned();
     let mut desc = String::new();
     let trimmed = text.trim_start_matches('\u{feff}');
-    if let Some(rest) = trimmed.strip_prefix("---\n").or_else(|| trimmed.strip_prefix("---\r\n"))
+    if let Some(rest) = trimmed
+        .strip_prefix("---\n")
+        .or_else(|| trimmed.strip_prefix("---\r\n"))
         && let Some((fm, _body)) = rest.split_once("\n---")
     {
         for line in fm.lines() {
@@ -921,7 +955,10 @@ pub fn routes() -> Router<App> {
         .route("/vfs/move", post(api_vfs_move))
         .route("/vfs/raw/{*path}", get(api_vfs_raw))
         .route("/skills", get(api_list_skills).post(api_create_skill))
-        .route("/skills/{name}", get(api_get_skill).delete(api_delete_skill))
+        .route(
+            "/skills/{name}",
+            get(api_get_skill).delete(api_delete_skill),
+        )
         .route("/skills/{name}/files", put(api_put_skill_files))
 }
 
@@ -988,7 +1025,10 @@ struct VfsWriteReq {
     mime_type: Option<String>,
 }
 
-async fn api_vfs_write(State(app): State<App>, Json(req): Json<VfsWriteReq>) -> Result<Json<VfsEntryInfo>> {
+async fn api_vfs_write(
+    State(app): State<App>,
+    Json(req): Json<VfsWriteReq>,
+) -> Result<Json<VfsEntryInfo>> {
     let bytes = if let Some(b64) = req.content_base64 {
         BASE64_STANDARD
             .decode(b64.trim())
@@ -1071,10 +1111,7 @@ async fn api_vfs_mkdir(
         .write(
             move |tx| mkdir(tx, &req.path),
             |s, info| {
-                s.publish_global(
-                    "vfs.updated",
-                    json!({ "path": &info.path, "op": "mkdir" }),
-                );
+                s.publish_global("vfs.updated", json!({ "path": &info.path, "op": "mkdir" }));
                 Ok(info)
             },
         )
@@ -1154,7 +1191,9 @@ async fn api_vfs_raw(
 async fn api_list_skills(State(app): State<App>) -> Result<Json<Value>> {
     let skills = app.db.call(|s| list_skills(&s.conn)).await?;
     let fingerprint = skills_catalog_fingerprint(&skills);
-    Ok(Json(json!({ "skills": skills, "fingerprint": fingerprint })))
+    Ok(Json(
+        json!({ "skills": skills, "fingerprint": fingerprint }),
+    ))
 }
 
 #[derive(Deserialize)]

@@ -1722,7 +1722,14 @@ fn build_global_graph_view(
                     });
                 }
                 for &(p_ord, gp_cid) in graph.edges.get(&parent_cid).into_iter().flatten().rev() {
-                    stack.push((if ord == 0 && p_ord == 0 { 0 } else { ord.max(1) }, gp_cid));
+                    stack.push((
+                        if ord == 0 && p_ord == 0 {
+                            0
+                        } else {
+                            ord.max(1)
+                        },
+                        gp_cid,
+                    ));
                 }
                 continue;
             }

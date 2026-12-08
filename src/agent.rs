@@ -287,7 +287,12 @@ fn inject_dynamic_observations(tx: &mut store::DbTx<'_>, bid: BranchId) -> Resul
     let cur_fp = crate::vfs::skills_catalog_fingerprint(&skills);
     let cur_map: BTreeMap<String, (String, String)> = skills
         .iter()
-        .map(|s| (s.name.clone(), (s.description.clone(), s.content_hash.clone())))
+        .map(|s| {
+            (
+                s.name.clone(),
+                (s.description.clone(), s.content_hash.clone()),
+            )
+        })
         .collect();
     let cur_meta_json = serde_json::to_string(&cur_map).unwrap_or_else(|_| "{}".into());
 
@@ -307,7 +312,9 @@ fn inject_dynamic_observations(tx: &mut store::DbTx<'_>, bid: BranchId) -> Resul
             )?
             .execute(params![bid, &cur_fp, &cur_meta_json])?;
             if !skills.is_empty() {
-                let mut block = String::from("<skills_catalog>\nAvailable global skills in distributed VFS (`/skills/`):\n");
+                let mut block = String::from(
+                    "<skills_catalog>\nAvailable global skills in distributed VFS (`/skills/`):\n",
+                );
                 for s in &skills {
                     block.push_str(&format!("- {} ({}): {}\n", s.name, s.path, s.description));
                 }
@@ -441,7 +448,15 @@ fn inject_dynamic_observations(tx: &mut store::DbTx<'_>, bid: BranchId) -> Resul
             "snapshot_type": "observation_delta",
             "content": [{ "type": "text", "text": notes.join("\n\n") }],
         });
-        crate::graph::insert_commit(tx, "node_snapshot", &[head], &payload, true, Some(bid), None)?;
+        crate::graph::insert_commit(
+            tx,
+            "node_snapshot",
+            &[head],
+            &payload,
+            true,
+            Some(bid),
+            None,
+        )?;
     }
     Ok(())
 }

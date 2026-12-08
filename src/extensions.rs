@@ -75,7 +75,10 @@ impl ExtensionManager {
 
     /// Invokes a plugin node handler (`refresh_node`, `handle_action`, or `format_context`)
     /// for an enabled & trusted extension declaring `nodes.kind`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "plugin node handler dispatch forwards sub-kind, node view, action name, and args explicitly"
+    )]
     pub async fn run_node_handler(
         &self,
         app: &App,
@@ -105,7 +108,13 @@ impl ExtensionManager {
             "args": action_args,
         });
         self.runner
-            .call_node_handler(app, &ext, export_name, vec![ctx_arg], Duration::from_secs(20))
+            .call_node_handler(
+                app,
+                &ext,
+                export_name,
+                vec![ctx_arg],
+                Duration::from_secs(20),
+            )
             .await
     }
 

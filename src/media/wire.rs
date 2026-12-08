@@ -16,8 +16,8 @@ use std::{
 use super::{
     AttachmentBlob, at_part,
     messages::{
-        Messages, checkpoint_text, event_label, external_event_label,
-        mark_cache_suffix, wire_call_id,
+        Messages, checkpoint_text, event_label, external_event_label, mark_cache_suffix,
+        wire_call_id,
     },
     parts::parts,
 };

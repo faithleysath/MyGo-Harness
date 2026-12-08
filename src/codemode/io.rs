@@ -1162,17 +1162,20 @@ async fn command_local(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or("vfsMount object requires nonempty vfsPath")?;
-            let sb = obj
-                .get("syncBack")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            let sb = obj.get("syncBack").and_then(Value::as_bool).unwrap_or(true);
             Some((vp.to_owned(), sb))
         }
         Some(Value::Null) | None => None,
         Some(_) => return Err("vfsMount must be a string path or { vfsPath, syncBack? }".into()),
     };
 
-    let mut mount_ctx: Option<(String, bool, TempDirCleanup, std::collections::BTreeMap<String, [u8; 32]>)> = None;
+    struct VfsMountCtx {
+        vfs_path: String,
+        sync_back: bool,
+        cleanup: TempDirCleanup,
+        baseline: std::collections::BTreeMap<String, [u8; 32]>,
+    }
+    let mut mount_ctx: Option<VfsMountCtx> = None;
     if let Some((vfs_path, sync_back)) = vfs_mount {
         let norm = crate::vfs::normalize_path(&vfs_path).map_err(|e| e.to_string())?;
         let uniq = crate::id::ItemId::new().map_err(|e| e.to_string())?;
@@ -1203,7 +1206,12 @@ async fn command_local(
                 em.insert("MYGO_VFS_MOUNT".into(), json!(tmp_dir.to_string_lossy()));
             }
         }
-        mount_ctx = Some((norm, sync_back, cleanup, baseline));
+        mount_ctx = Some(VfsMountCtx {
+            vfs_path: norm,
+            sync_back,
+            cleanup,
+            baseline,
+        });
     }
 
     let guard = CommandGuard::start(&host.live, node_name, &program, cwd.to_str());
@@ -1219,7 +1227,13 @@ async fn command_local(
     )
     .await?;
 
-    if let Some((vfs_path, sync_back, cleanup, baseline)) = mount_ctx {
+    if let Some(VfsMountCtx {
+        vfs_path,
+        sync_back,
+        cleanup,
+        baseline,
+    }) = mount_ctx
+    {
         if sync_back {
             let sync_dir = cleanup.0.clone();
             let art_id = crate::vfs::artifact_node_id_for_path(&vfs_path);
@@ -1248,7 +1262,10 @@ async fn command_local(
                 .await
                 .map_err(|e| e.to_string())?;
             if let Some(obj) = out.as_object_mut() {
-                obj.insert("vfs_sync".into(), serde_json::to_value(&report).unwrap_or(Value::Null));
+                obj.insert(
+                    "vfs_sync".into(),
+                    serde_json::to_value(&report).unwrap_or(Value::Null),
+                );
             }
         }
         drop(cleanup);

@@ -285,9 +285,8 @@ pub fn list_nodes(
     }
     let mut snap_counts: BTreeMap<CanvasNodeId, usize> = BTreeMap::new();
     {
-        let mut stmt = conn.prepare_cached(
-            "SELECT node_id, count(*) FROM artifact_snapshots GROUP BY node_id",
-        )?;
+        let mut stmt = conn
+            .prepare_cached("SELECT node_id, count(*) FROM artifact_snapshots GROUP BY node_id")?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let nid: CanvasNodeId = r.get(0)?;
@@ -296,7 +295,9 @@ pub fn list_nodes(
         }
     }
 
-    let needle = query_filter.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let needle = query_filter
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
     let mut stmt = conn.prepare_cached(
         "SELECT id, kind, title, data_json, rev, x, y, w, h, collapsed, color, created_at, updated_at
          FROM canvas_nodes
@@ -405,7 +406,11 @@ pub fn create_node(tx: &mut DbTx<'_>, params_in: CreateNodeParams) -> Result<Can
             } else if initial_files.contains_key("README.md") {
                 "README.md".to_owned()
             } else {
-                initial_files.keys().next().cloned().unwrap_or_else(|| "index.html".into())
+                initial_files
+                    .keys()
+                    .next()
+                    .cloned()
+                    .unwrap_or_else(|| "index.html".into())
             };
             data_obj.insert("entry".into(), json!(default_entry));
         }
@@ -428,8 +433,8 @@ pub fn create_node(tx: &mut DbTx<'_>, params_in: CreateNodeParams) -> Result<Can
         });
     }
 
-    let data_json = serde_json::to_string(&Value::Object(data_obj))
-        .map_err(|e| Error::bad(e.to_string()))?;
+    let data_json =
+        serde_json::to_string(&Value::Object(data_obj)).map_err(|e| Error::bad(e.to_string()))?;
     let ts = tx.tick_hlc()?;
     let srev = next_catalog_rev(tx.conn)?;
     tx.prepare_cached(
@@ -511,8 +516,8 @@ pub fn update_node(
                 merged.insert(k, v);
             }
         }
-        let encoded = serde_json::to_string(&Value::Object(merged))
-            .map_err(|e| Error::bad(e.to_string()))?;
+        let encoded =
+            serde_json::to_string(&Value::Object(merged)).map_err(|e| Error::bad(e.to_string()))?;
         let ts = tx.tick_hlc()?;
         let srev = next_catalog_rev(tx.conn)?;
         tx.prepare_cached(
@@ -664,7 +669,11 @@ pub fn add_comment(
     if trimmed.is_empty() || trimmed.len() > 32 * 1024 {
         return Err(Error::bad("comment body must be nonempty and <= 32 KiB"));
     }
-    let anchor_obj = if anchor.is_object() { anchor } else { json!({}) };
+    let anchor_obj = if anchor.is_object() {
+        anchor
+    } else {
+        json!({})
+    };
     let anchor_json = serde_json::to_string(&anchor_obj).map_err(|e| Error::bad(e.to_string()))?;
     let cid = NodeCommentId::new()?;
     let now = crate::utc::now_ms();
@@ -809,7 +818,9 @@ pub fn create_artifact_snapshot(
     manifest.sort_by(|a, b| a.path.cmp(&b.path));
 
     let next_ver: i64 = tx
-        .prepare_cached("SELECT coalesce(max(version), 0) + 1 FROM artifact_snapshots WHERE node_id=?1")?
+        .prepare_cached(
+            "SELECT coalesce(max(version), 0) + 1 FROM artifact_snapshots WHERE node_id=?1",
+        )?
         .query_row([node_id], |r| r.get(0))?;
     let snap_id = ArtifactSnapshotId::new()?;
     let now = crate::utc::now_ms();
@@ -859,8 +870,7 @@ pub fn list_artifact_snapshots(
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
         let raw: String = r.get(6)?;
-        let files: Vec<ArtifactSnapshotEntry> =
-            serde_json::from_str(&raw).unwrap_or_default();
+        let files: Vec<ArtifactSnapshotEntry> = serde_json::from_str(&raw).unwrap_or_default();
         out.push(ArtifactSnapshotView {
             id: r.get(0)?,
             node_id: r.get(1)?,
@@ -885,8 +895,7 @@ pub fn get_artifact_snapshot(
     )?
     .query_row([snap_id], |r| {
         let raw: String = r.get(6)?;
-        let files: Vec<ArtifactSnapshotEntry> =
-            serde_json::from_str(&raw).unwrap_or_default();
+        let files: Vec<ArtifactSnapshotEntry> = serde_json::from_str(&raw).unwrap_or_default();
         Ok(ArtifactSnapshotView {
             id: r.get(0)?,
             node_id: r.get(1)?,
@@ -924,8 +933,9 @@ pub fn restore_artifact_snapshot(
     for f in &snap.files {
         let full = vfs::normalize_path(&format!("{prefix}{}", f.path.trim_start_matches('/')))?;
         let hash = vfs::hex_decode_32(&f.content_hash)?;
-        let bytes = vfs::read_blob_by_hash(tx.conn, &hash)?
-            .ok_or_else(|| Error::not_found(format!("missing blob for snapshot file {}", f.path)))?;
+        let bytes = vfs::read_blob_by_hash(tx.conn, &hash)?.ok_or_else(|| {
+            Error::not_found(format!("missing blob for snapshot file {}", f.path))
+        })?;
         vfs::write_file(tx, &full, &bytes, Some(&f.mime_type))?;
         target_paths.insert(full);
     }
@@ -1051,7 +1061,9 @@ pub fn list_canvas_links(conn: &Connection) -> Result<Vec<CanvasLinkView>> {
 
 pub fn put_canvas_link(tx: &mut DbTx<'_>, from_id: &str, to_id: &str, label: &str) -> Result<()> {
     if from_id.trim().is_empty() || to_id.trim().is_empty() || from_id == to_id {
-        return Err(Error::bad("from_id and to_id must be distinct nonempty IDs"));
+        return Err(Error::bad(
+            "from_id and to_id must be distinct nonempty IDs",
+        ));
     }
     let ts = tx.tick_hlc()?;
     let srev = next_catalog_rev(tx.conn)?;
@@ -1061,7 +1073,13 @@ pub fn put_canvas_link(tx: &mut DbTx<'_>, from_id: &str, to_id: &str, label: &st
          ON CONFLICT(from_id, to_id) DO UPDATE SET
             label=excluded.label, deleted=0, hlc_ts=excluded.hlc_ts, sync_rev=excluded.sync_rev",
     )?
-    .execute(params![from_id.trim(), to_id.trim(), label.trim(), &ts, srev])?;
+    .execute(params![
+        from_id.trim(),
+        to_id.trim(),
+        label.trim(),
+        &ts,
+        srev
+    ])?;
     tx.stage_catalog();
     Ok(())
 }
@@ -1176,9 +1194,7 @@ pub fn build_node_snapshot_payload(
                 )
             }
             "artifact" => {
-                let dir = vfs_dir
-                    .as_deref()
-                    .unwrap_or("");
+                let dir = vfs_dir.as_deref().unwrap_or("");
                 let entry = node
                     .data
                     .get("entry")
@@ -1206,7 +1222,11 @@ pub fn build_node_snapshot_payload(
                         body.push('\n');
                     }
                     // Include entry file inline (bounded) so LLM immediately understands the artifact!
-                    let entry_path = format!("{}/{}", dir.trim_end_matches('/'), entry.trim_start_matches('/'));
+                    let entry_path = format!(
+                        "{}/{}",
+                        dir.trim_end_matches('/'),
+                        entry.trim_start_matches('/')
+                    );
                     if let Ok((_, bytes)) = vfs::read_file(conn, &entry_path)
                         && let Ok(text) = std::str::from_utf8(&bytes)
                     {
@@ -1317,8 +1337,8 @@ pub fn build_node_snapshot_payload(
             }
             _ => {
                 // Plugin node default serialization
-                let data_pretty = serde_json::to_string_pretty(&node.data)
-                    .unwrap_or_else(|_| "{}".into());
+                let data_pretty =
+                    serde_json::to_string_pretty(&node.data).unwrap_or_else(|_| "{}".into());
                 format!(
                     "Node \"{}\" (kind={})\n```json\n{}\n```{}",
                     node.title,
@@ -1438,9 +1458,10 @@ pub fn list_node_kinds(conn: &Connection) -> Result<Vec<NodeKindDescriptor>> {
     ];
 
     // Stage 3: append enabled & trusted extension node kinds
-    if let Ok(exts) =
-        crate::extensions::registry::list_extensions(conn, &crate::cluster::gov::LocalCapCeiling::default())
-    {
+    if let Ok(exts) = crate::extensions::registry::list_extensions(
+        conn,
+        &crate::cluster::gov::LocalCapCeiling::default(),
+    ) {
         for ext in exts {
             if !ext.enabled_default || !ext.is_trusted() || !ext.has_perm("nodes.kind") {
                 continue;
@@ -1476,7 +1497,9 @@ pub fn routes() -> Router<App> {
         .route("/canvas/nodes/layout", patch(api_patch_nodes_layout))
         .route(
             "/canvas/nodes/{id}",
-            get(api_get_node).patch(api_patch_node).delete(api_delete_node),
+            get(api_get_node)
+                .patch(api_patch_node)
+                .delete(api_delete_node),
         )
         .route("/canvas/nodes/{id}/fork", post(api_fork_node))
         .route(
@@ -1597,10 +1620,7 @@ async fn api_create_node(
     Ok((StatusCode::CREATED, Json(node)))
 }
 
-async fn api_get_node(
-    State(app): State<App>,
-    Path(id): Path<CanvasNodeId>,
-) -> Result<Json<Value>> {
+async fn api_get_node(State(app): State<App>, Path(id): Path<CanvasNodeId>) -> Result<Json<Value>> {
     let resp = app
         .db
         .call(move |s| {
@@ -2023,11 +2043,21 @@ async fn api_refresh_plugin_node(
 ) -> Result<Json<CanvasNodeView>> {
     let node = app.db.call(move |s| get_node(&s.conn, id)).await?;
     let Some((ext_id, sub_kind)) = parse_plugin_kind(&node.kind) else {
-        return Err(Error::bad("refresh is only supported for plugin node kinds"));
+        return Err(Error::bad(
+            "refresh is only supported for plugin node kinds",
+        ));
     };
     let result = app
         .extensions
-        .run_node_handler(&app, ext_id, "refresh_node", sub_kind, &node, None, Value::Null)
+        .run_node_handler(
+            &app,
+            ext_id,
+            "refresh_node",
+            sub_kind,
+            &node,
+            None,
+            Value::Null,
+        )
         .await?;
     let title_upd = result
         .get("title")
@@ -2057,10 +2087,7 @@ async fn api_refresh_plugin_node(
                 )
             },
             |s, n| {
-                s.publish_global(
-                    "node.updated",
-                    json!({ "node_id": n.id, "rev": n.rev }),
-                );
+                s.publish_global("node.updated", json!({ "node_id": n.id, "rev": n.rev }));
                 Ok(n)
             },
         )
@@ -2099,11 +2126,13 @@ async fn api_plugin_node_action(
         .await?;
     // If the plugin returned `{ title?, data? }` under `patch`, apply it automatically.
     if let Some(patch) = res.get("patch").and_then(Value::as_object) {
-        let title_upd = patch.get("title").and_then(Value::as_str).map(str::to_owned);
+        let title_upd = patch
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let data_upd = patch.get("data").filter(|v| v.is_object()).cloned();
         if title_upd.is_some() || data_upd.is_some() {
-            let _ = app
-                .db
+            app.db
                 .write(
                     move |tx| {
                         update_node(
@@ -2122,10 +2151,7 @@ async fn api_plugin_node_action(
                         )
                     },
                     |s, n| {
-                        s.publish_global(
-                            "node.updated",
-                            json!({ "node_id": n.id, "rev": n.rev }),
-                        );
+                        s.publish_global("node.updated", json!({ "node_id": n.id, "rev": n.rev }));
                         Ok(())
                     },
                 )

@@ -1248,7 +1248,9 @@ async fn dispatch_ext_http_request(ctx: &ExtHostContext, args: Value) -> Result<
     ctx.require_perm("http.outbound")?;
     let url = req_str(&args, "url", "http.request")?;
     if !url.starts_with("https://") && !url.starts_with("http://") {
-        return Err(Error::bad("http.request url must start with http:// or https://"));
+        return Err(Error::bad(
+            "http.request url must start with http:// or https://",
+        ));
     }
     let method_str = args
         .get("method")
@@ -1284,9 +1286,7 @@ async fn dispatch_ext_http_request(ctx: &ExtHostContext, args: Value) -> Result<
         } else {
             let encoded = serde_json::to_string(body)
                 .map_err(|e| Error::bad(format!("serialize http body failed: {e}")))?;
-            req = req
-                .header("content-type", "application/json")
-                .body(encoded);
+            req = req.header("content-type", "application/json").body(encoded);
         }
     }
     let resp = req

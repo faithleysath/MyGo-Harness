@@ -88,7 +88,9 @@ pub async fn execute(
                 Some(b) => b,
                 None => opt_str(&args, "text")
                     .map(|s| s.as_bytes().to_vec())
-                    .ok_or_else(|| HostError::coded("EINVAL", "vfs.write requires string or Uint8Array data"))?,
+                    .ok_or_else(|| {
+                        HostError::coded("EINVAL", "vfs.write requires string or Uint8Array data")
+                    })?,
             };
             let norm = vfs::normalize_path(&path).map_err(|e| HostError::from(e.to_string()))?;
             let art_id = vfs::artifact_node_id_for_path(&norm);
@@ -116,7 +118,9 @@ pub async fn execute(
                 )
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
-            Ok(Reply::value(serde_json::to_value(&info).unwrap_or(Value::Null)))
+            Ok(Reply::value(
+                serde_json::to_value(&info).unwrap_or(Value::Null),
+            ))
         }
         "vfs.list" => {
             let path = opt_str(&args, "path").unwrap_or("/").to_owned();
@@ -127,7 +131,9 @@ pub async fn execute(
                 .call(move |s| vfs::list(&s.conn, &path, recursive))
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
-            Ok(Reply::value(serde_json::to_value(&entries).unwrap_or(Value::Null)))
+            Ok(Reply::value(
+                serde_json::to_value(&entries).unwrap_or(Value::Null),
+            ))
         }
         "vfs.glob" => {
             let pattern = req_str(&args, "pattern")?.to_owned();
@@ -137,7 +143,9 @@ pub async fn execute(
                 .call(move |s| vfs::glob(&s.conn, &pattern))
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
-            Ok(Reply::value(serde_json::to_value(&entries).unwrap_or(Value::Null)))
+            Ok(Reply::value(
+                serde_json::to_value(&entries).unwrap_or(Value::Null),
+            ))
         }
         "vfs.stat" => {
             let path = req_str(&args, "path")?.to_owned();
@@ -148,7 +156,9 @@ pub async fn execute(
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
             match info {
-                Some(v) => Ok(Reply::value(serde_json::to_value(&v).unwrap_or(Value::Null))),
+                Some(v) => Ok(Reply::value(
+                    serde_json::to_value(&v).unwrap_or(Value::Null),
+                )),
                 None => Err(HostError::coded("ENOENT", "VFS path not found")),
             }
         }
@@ -160,13 +170,18 @@ pub async fn execute(
                 .write(
                     move |tx| vfs::mkdir(tx, &path),
                     |s, info| {
-                        s.publish_global("vfs.updated", json!({ "path": &info.path, "op": "mkdir" }));
+                        s.publish_global(
+                            "vfs.updated",
+                            json!({ "path": &info.path, "op": "mkdir" }),
+                        );
                         Ok(info)
                     },
                 )
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
-            Ok(Reply::value(serde_json::to_value(&info).unwrap_or(Value::Null)))
+            Ok(Reply::value(
+                serde_json::to_value(&info).unwrap_or(Value::Null),
+            ))
         }
         "vfs.remove" => {
             let path = req_str(&args, "path")?.to_owned();
@@ -238,11 +253,16 @@ pub async fn execute(
                 .call(|s| vfs::list_skills(&s.conn))
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
-            Ok(Reply::value(serde_json::to_value(&list).unwrap_or(Value::Null)))
+            Ok(Reply::value(
+                serde_json::to_value(&list).unwrap_or(Value::Null),
+            ))
         }
         "skills.read" => {
             let name = req_str(&args, "name")?.to_owned();
-            let file = opt_str(&args, "file").unwrap_or("SKILL.md").trim_start_matches('/').to_owned();
+            let file = opt_str(&args, "file")
+                .unwrap_or("SKILL.md")
+                .trim_start_matches('/')
+                .to_owned();
             vfs::validate_skill_name(&name).map_err(|e| HostError::from(e.to_string()))?;
             let full = vfs::normalize_path(&format!("/skills/{name}/{file}"))
                 .map_err(|e| HostError::from(e.to_string()))?;
@@ -289,7 +309,9 @@ pub async fn execute(
                 .call(|s| nodes::list_node_kinds(&s.conn))
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
-            Ok(Reply::value(serde_json::to_value(&kinds).unwrap_or(Value::Null)))
+            Ok(Reply::value(
+                serde_json::to_value(&kinds).unwrap_or(Value::Null),
+            ))
         }
         "nodes.list" => {
             let kind = opt_str(&args, "kind").map(str::to_owned);
@@ -300,7 +322,9 @@ pub async fn execute(
                 .call(move |s| nodes::list_nodes(&s.conn, kind.as_deref(), q.as_deref()))
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
-            Ok(Reply::value(serde_json::to_value(&list).unwrap_or(Value::Null)))
+            Ok(Reply::value(
+                serde_json::to_value(&list).unwrap_or(Value::Null),
+            ))
         }
         "nodes.get" => {
             let nid: CanvasNodeId = req_str(&args, "id")?
@@ -313,7 +337,11 @@ pub async fn execute(
                 .call(move |s| {
                     let node = nodes::get_node(&s.conn, nid)?;
                     let comments = nodes::list_comments(&s.conn, nid, None)?;
-                    let open: Vec<_> = comments.iter().filter(|c| c.status == "open").cloned().collect();
+                    let open: Vec<_> = comments
+                        .iter()
+                        .filter(|c| c.status == "open")
+                        .cloned()
+                        .collect();
                     let chash = nodes::comments_fingerprint(&open);
                     let snapshots = nodes::list_artifact_snapshots(&s.conn, nid)?;
                     let files = if node.kind == "artifact" {
@@ -414,7 +442,9 @@ pub async fn execute(
                 )
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
-            Ok(Reply::value(serde_json::to_value(&node).unwrap_or(Value::Null)))
+            Ok(Reply::value(
+                serde_json::to_value(&node).unwrap_or(Value::Null),
+            ))
         }
         "nodes.update" => {
             let nid: CanvasNodeId = req_str(&args, "id")?
@@ -458,7 +488,9 @@ pub async fn execute(
                 )
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
-            Ok(Reply::value(serde_json::to_value(&node).unwrap_or(Value::Null)))
+            Ok(Reply::value(
+                serde_json::to_value(&node).unwrap_or(Value::Null),
+            ))
         }
         "nodes.remove" => {
             let nid: CanvasNodeId = req_str(&args, "id")?
@@ -484,7 +516,9 @@ pub async fn execute(
             let nid: CanvasNodeId = req_str(&args, "id")?
                 .parse()
                 .map_err(|_| HostError::coded("EINVAL", "invalid canvas node id"))?;
-            let label = opt_str(&args, "label").unwrap_or("Agent revision").to_owned();
+            let label = opt_str(&args, "label")
+                .unwrap_or("Agent revision")
+                .to_owned();
             let bid = host.bid;
             let snap = host
                 .app
@@ -504,7 +538,9 @@ pub async fn execute(
                 )
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
-            Ok(Reply::value(serde_json::to_value(&snap).unwrap_or(Value::Null)))
+            Ok(Reply::value(
+                serde_json::to_value(&snap).unwrap_or(Value::Null),
+            ))
         }
         "nodes.restoreSnapshot" => {
             let nid: CanvasNodeId = req_str(&args, "id")?
@@ -528,7 +564,9 @@ pub async fn execute(
                 )
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
-            Ok(Reply::value(serde_json::to_value(&snap).unwrap_or(Value::Null)))
+            Ok(Reply::value(
+                serde_json::to_value(&snap).unwrap_or(Value::Null),
+            ))
         }
         "nodes.fork" => {
             let nid: CanvasNodeId = req_str(&args, "id")?
@@ -542,7 +580,15 @@ pub async fn execute(
                 .db
                 .write(
                     move |tx| {
-                        nodes::fork_artifact_node(tx, nid, title, Some(bid), copy_comments, None, None)
+                        nodes::fork_artifact_node(
+                            tx,
+                            nid,
+                            title,
+                            Some(bid),
+                            copy_comments,
+                            None,
+                            None,
+                        )
                     },
                     |s, node| {
                         s.publish_global(
@@ -554,7 +600,9 @@ pub async fn execute(
                 )
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
-            Ok(Reply::value(serde_json::to_value(&forked).unwrap_or(Value::Null)))
+            Ok(Reply::value(
+                serde_json::to_value(&forked).unwrap_or(Value::Null),
+            ))
         }
         "nodes.comments" => {
             let nid: CanvasNodeId = req_str(&args, "id")?
@@ -567,7 +615,9 @@ pub async fn execute(
                 .call(move |s| nodes::list_comments(&s.conn, nid, status.as_deref()))
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
-            Ok(Reply::value(serde_json::to_value(&list).unwrap_or(Value::Null)))
+            Ok(Reply::value(
+                serde_json::to_value(&list).unwrap_or(Value::Null),
+            ))
         }
         "nodes.addComment" => {
             let nid: CanvasNodeId = req_str(&args, "id")?
@@ -591,7 +641,9 @@ pub async fn execute(
                 )
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
-            Ok(Reply::value(serde_json::to_value(&c).unwrap_or(Value::Null)))
+            Ok(Reply::value(
+                serde_json::to_value(&c).unwrap_or(Value::Null),
+            ))
         }
         "nodes.resolveComment" => {
             let cid: NodeCommentId = req_str(&args, "commentId")?
@@ -617,7 +669,9 @@ pub async fn execute(
                 )
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
-            Ok(Reply::value(serde_json::to_value(&c).unwrap_or(Value::Null)))
+            Ok(Reply::value(
+                serde_json::to_value(&c).unwrap_or(Value::Null),
+            ))
         }
         "nodes.refresh" | "nodes.action" => {
             let nid: CanvasNodeId = req_str(&args, "id")?
@@ -666,7 +720,10 @@ pub async fn execute(
                 res.get("patch")
             };
             if let Some(patch) = patch_src.and_then(Value::as_object) {
-                let title_upd = patch.get("title").and_then(Value::as_str).map(str::to_owned);
+                let title_upd = patch
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 let data_upd = patch.get("data").filter(|v| v.is_object()).cloned();
                 if title_upd.is_some() || data_upd.is_some() {
                     let updated = host
@@ -708,6 +765,9 @@ pub async fn execute(
             }
             Ok(Reply::value(res))
         }
-        _ => Err(HostError::coded("EINVAL", format!("unknown vfs/nodes op: {op}"))),
+        _ => Err(HostError::coded(
+            "EINVAL",
+            format!("unknown vfs/nodes op: {op}"),
+        )),
     }
 }
