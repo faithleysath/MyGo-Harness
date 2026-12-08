@@ -634,10 +634,6 @@ export function Sidebar({
                 <span class="truncate">{t("Skills")}</span>
               </button>
             )}
-            <button type="button" class="foot-btn" title={themeLabel} onClick={onCycleTheme}>
-              <Icon n={themeIcon} s={14} />
-              <span class="truncate">{themeLabel}</span>
-            </button>
             <button
               type="button"
               class="foot-btn"
@@ -649,6 +645,16 @@ export function Sidebar({
             >
               <Icon n="settings" s={14} />
               <span class="truncate">{t("Settings")}</span>
+            </button>
+            <button
+              type="button"
+              class="foot-btn"
+              style="flex:0 0 auto;padding:6px 8px"
+              title={themeLabel}
+              aria-label={themeLabel}
+              onClick={onCycleTheme}
+            >
+              <Icon n={themeIcon} s={14} />
             </button>
           </div>
         </div>

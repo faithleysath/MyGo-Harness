@@ -482,6 +482,7 @@ fn embed_static_text() {
             &["tools.js", "hooks.js", "routes.js", "ui/index.html"],
         ),
         ("creator-mode", &["tools.js"]),
+        ("github-nodes", &["nodes.js", "tools.js", "ui/card.html"]),
     ];
     let mut pack = Vec::new();
     let mut code = String::from("pub const BUILTIN_EXTENSIONS: &[BuiltinExtension] = &[\n");

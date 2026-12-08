@@ -1442,7 +1442,7 @@ pub fn list_node_kinds(conn: &Connection) -> Result<Vec<NodeKindDescriptor>> {
         crate::extensions::registry::list_extensions(conn, &crate::cluster::gov::LocalCapCeiling::default())
     {
         for ext in exts {
-            if !ext.enabled_default || !ext.has_perm("nodes.kind") {
+            if !ext.enabled_default || !ext.is_trusted() || !ext.has_perm("nodes.kind") {
                 continue;
             }
             for nk in &ext.manifest.node_kinds {

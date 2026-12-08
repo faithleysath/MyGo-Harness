@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <title>GitHub Node Card</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: transparent;
+      --surface: #ffffff;
+      --surface-2: #f4f5f7;
+      --ink: #16181d;
+      --muted: #646c78;
+      --border: rgba(15, 23, 42, 0.12);
+      --accent: #8b5cf6;
+      --ok: #16a34a;
+      --ok-soft: rgba(22, 163, 74, 0.14);
+      --merged: #8b5cf6;
+      --merged-soft: rgba(139, 92, 246, 0.15);
+      --danger: #dc2626;
+      --danger-soft: rgba(220, 38, 38, 0.14);
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+    }
+    [data-theme="dark"] {
+      color-scheme: dark;
+      --surface: #171b23;
+      --surface-2: #1f2430;
+      --ink: #eceef2;
+      --muted: #939ba8;
+      --border: rgba(255, 255, 255, 0.12);
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font: 12.5px/1.45 var(--sans);
+      -webkit-font-smoothing: antialiased;
+    }
+    .wrap {
+      padding: 10px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .between { justify-content: space-between; }
+    .mono { font-family: var(--mono); }
+    .xs { font-size: 11px; }
+    .muted { color: var(--muted); }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .badge-open { background: var(--ok-soft); color: var(--ok); }
+    .badge-merged { background: var(--merged-soft); color: var(--merged); }
+    .badge-closed { background: var(--danger-soft); color: var(--danger); }
+    .badge-idle { background: var(--surface-2); color: var(--muted); }
+    .label-pill {
+      padding: 1px 6px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      font-size: 10.5px;
+      color: var(--ink);
+    }
+    .diff-add { color: var(--ok); font-weight: 600; }
+    .diff-del { color: var(--danger); font-weight: 600; }
+    .body-preview {
+      margin: 0;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.48;
+      display: -webkit-box;
+      -webkit-line-clamp: 4;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      word-break: break-word;
+      white-space: pre-wrap;
+    }
+    .ref-form {
+      display: flex;
+      gap: 5px;
+      align-items: center;
+    }
+    .ref-input {
+      flex: 1;
+      min-width: 0;
+      padding: 5px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--ink);
+      font: 11.5px var(--mono);
+    }
+    .ref-input:focus { outline: none; border-color: var(--accent); }
+    button {
+      padding: 5px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--ink);
+      font: 600 11.5px var(--sans);
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); color: var(--accent); }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    button.primary:hover { opacity: 0.9; color: #fff; }
+    button:disabled { opacity: 0.55; cursor: default; }
+    .err {
+      padding: 5px 8px;
+      border-radius: 6px;
+      background: var(--danger-soft);
+      color: var(--danger);
+      font-size: 11px;
+    }
+    a.gh-link {
+      color: var(--accent);
+      text-decoration: none;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    a.gh-link:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module">
+    import { h, render, useEffect, useState } from "mygo/preact";
+    import { createMyGoExtSdk } from "mygo/sdk";
+
+    const sdk = createMyGoExtSdk({ extId: "github-nodes" });
+
+    function App() {
+      const [node, setNode] = useState(sdk.node || null);
+      const [nodeId, setNodeId] = useState(sdk.nodeId || null);
+      const [refInput, setRefInput] = useState("");
+      const [editingRef, setEditingRef] = useState(false);
+      const [busy, setBusy] = useState(false);
+      const [err, setErr] = useState("");
+
+      useEffect(() => {
+        return sdk.subscribeNode((n, nid) => {
+          setNode(n || null);
+          setNodeId(nid || null);
+          const d = (n && n.data) || {};
+          const curRef = d.ref || (d.owner && d.repo && d.number ? `${d.owner}/${d.repo}#${d.number}` : "");
+          if (curRef) setRefInput(curRef);
+        });
+      }, []);
+
+      const data = (node && node.data) || {};
+      const isPr = node && String(node.kind || "").endsWith(":pr");
+      const hasTarget = Boolean(data.owner && data.repo && data.number);
+      const state = String(data.state || "").toLowerCase();
+      const badgeCls =
+        state === "merged"
+          ? "badge-merged"
+          : state === "open"
+            ? "badge-open"
+            : state === "closed"
+              ? "badge-closed"
+              : "badge-idle";
+
+      const handleSetRef = async (e) => {
+        e.preventDefault();
+        if (!nodeId || !refInput.trim() || busy) return;
+        setBusy(true);
+        setErr("");
+        try {
+          const res = await sdk.mygo(`/canvas/nodes/${encodeURIComponent(nodeId)}/action`, {
+            method: "POST",
+            body: { action: "set_ref", args: { ref: refInput.trim(), refresh: true } },
+          });
+          if (res && res.warning) setErr(res.warning);
+          setEditingRef(false);
+          sdk.notify("GitHub node updated", "ok");
+        } catch (ex) {
+          setErr(ex && ex.message ? ex.message : String(ex));
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      const handleRefresh = async () => {
+        if (!nodeId || busy) return;
+        setBusy(true);
+        setErr("");
+        try {
+          await sdk.mygo(`/canvas/nodes/${encodeURIComponent(nodeId)}/refresh`, { method: "POST" });
+          sdk.notify("Synced with GitHub", "ok");
+        } catch (ex) {
+          setErr(ex && ex.message ? ex.message : String(ex));
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      if (!hasTarget || editingRef) {
+        return h("div", { class: "wrap" }, [
+          h("div", { class: "xs muted" }, isPr ? "Enter GitHub PR (owner/repo#123 or URL):" : "Enter GitHub Issue (owner/repo#123 or URL):"),
+          h("form", { class: "ref-form", onSubmit: handleSetRef }, [
+            h("input", {
+              type: "text",
+              class: "ref-input",
+              placeholder: "owner/repo#42",
+              value: refInput,
+              onInput: (e) => setRefInput(e.currentTarget.value),
+            }),
+            h("button", { type: "submit", class: "primary", disabled: busy || !refInput.trim() }, busy ? "…" : "Sync"),
+            hasTarget ? h("button", { type: "button", onClick: () => setEditingRef(false) }, "×") : null,
+          ]),
+          err ? h("div", { class: "err" }, err) : null,
+        ]);
+      }
+
+      const labels = Array.isArray(data.labels) ? data.labels.slice(0, 5) : [];
+
+      return h("div", { class: "wrap" }, [
+        h("div", { class: "row between" }, [
+          h("div", { class: "row" }, [
+            h("span", { class: `badge ${badgeCls}` }, state ? `${state}${data.draft ? " · draft" : ""}` : "UNSYNCED"),
+            h("span", { class: "mono xs muted" }, `${data.owner}/${data.repo}#${data.number}`),
+          ]),
+          h("div", { class: "row" }, [
+            h("button", { type: "button", onClick: () => setEditingRef(true), title: "Change PR/Issue" }, "Ref"),
+            h("button", { type: "button", disabled: busy, onClick: handleRefresh }, busy ? "…" : "Sync"),
+          ]),
+        ]),
+        h("div", { class: "row xs muted" }, [
+          data.author ? h("span", null, `@${data.author}`) : null,
+          isPr && typeof data.additions === "number"
+            ? h("span", { class: "mono" }, [
+                h("span", { class: "diff-add" }, `+${data.additions}`),
+                " ",
+                h("span", { class: "diff-del" }, `-${data.deletions || 0}`),
+                typeof data.changed_files === "number" ? ` · ${data.changed_files} files` : "",
+              ])
+            : null,
+          data.html_url
+            ? h("a", { class: "gh-link", href: data.html_url, target: "_blank", rel: "noopener noreferrer" }, "Open ↗")
+            : null,
+        ]),
+        labels.length > 0
+          ? h("div", { class: "row" }, labels.map((l) => h("span", { key: l, class: "label-pill" }, l)))
+          : null,
+        data.body
+          ? h("p", { class: "body-preview" }, String(data.body))
+          : h("div", { class: "xs muted" }, "Click Sync to load live details from GitHub."),
+        err || data.sync_error ? h("div", { class: "err" }, err || data.sync_error) : null,
+      ]);
+    }
+
+    render(h(App), document.getElementById("root"));
+  </script>
+</body>
+</html>

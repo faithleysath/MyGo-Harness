@@ -767,12 +767,16 @@ export function CanvasView({
         maxX = Math.max(maxX, d.x + DRAFT_CARD_W);
         maxY = Math.max(maxY, d.y + h);
       }
-      const pad = 96;
+      const padLeft = 168;
+      const padRight = 104;
+      const padY = 84;
+      const availW = Math.max(240, vw - padLeft - padRight);
+      const availH = Math.max(200, vh - padY * 2);
       const bw = Math.max(CARD_W, maxX - minX);
       const bh = Math.max(180, maxY - minY);
-      const s = Math.max(MIN_SCALE, Math.min(1.0, Math.min((vw - pad * 2) / bw, (vh - pad * 2) / bh)));
-      const tx = (vw - bw * s) / 2 - minX * s;
-      const ty = (vh - bh * s) / 2 - minY * s;
+      const s = Math.max(MIN_SCALE, Math.min(1.0, Math.min(availW / bw, availH / bh)));
+      const tx = padLeft + (availW - bw * s) / 2 - minX * s;
+      const ty = padY + (availH - bh * s) / 2 - minY * s;
       setCam({ tx, ty, scale: Number(s.toFixed(3)) });
     },
     [cards, liveNodes, edges, autoLayoutMap, localPos, getLivePos, getLiveSize, vpSize.h, vpSize.w]
