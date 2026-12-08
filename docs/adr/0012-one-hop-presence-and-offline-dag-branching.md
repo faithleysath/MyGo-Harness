@@ -3,7 +3,7 @@
 - **状态**：Accepted
 - **日期**：2026-12-05
 - **演进节点**：`d3d654d`（控制/执行面分离）→ `a0ca5d0` / `2f5024c`（曾实现 Single-Decree Paxos Voter/Edge 租约）→ `c5fda55`（**亲手删掉 Paxos，净删 2,520 行**改 6 跳 BGP Gossip）→ `68449ba`（**亲手删掉 6 跳 BGP Gossip，再净删 1,126 行**收束为 1-hop 直连网状）→ `f1c2941`（本机热路径 0-RTT 发信 + 1-RTT 敲门开跑 + 后台有序释放声明）
-- **相关位置**：`src/cluster/exec.rs`、`src/cluster/ledger.rs`、`how-it-work/08-cluster-sync-and-execution.md`
+- **相关位置**：`src/cluster/exec.rs`、`src/cluster/ledger.rs`
 
 ## 背景与问题
 

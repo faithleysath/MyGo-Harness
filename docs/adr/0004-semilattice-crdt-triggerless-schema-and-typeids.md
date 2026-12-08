@@ -3,7 +3,7 @@
 - **状态**：Accepted
 - **日期**：2026-12-05
 - **演进节点**：`fc513d8`（TypeID）→ `675c9d9`（初版哈希链账本）→ `a0ca5d0`（推翻改半格律 CRDT，净删近 5,000 行）→ `5090d17`（显式 `DbTx` 与无触发器 Schema）→ `dac6326` / `b5a6e52`（禁跨节点 ID 序比较与 `unattached_items`）
-- **相关位置**：`schema.sql`、`src/id.rs`、`src/store.rs`、`src/cluster/ledger.rs`、`how-it-work/08-cluster-sync-and-execution.md`
+- **相关位置**：`schema.sql`、`src/id.rs`、`src/store.rs`、`src/cluster/ledger.rs`
 
 ## 背景与问题
 

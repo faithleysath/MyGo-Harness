@@ -11,12 +11,11 @@
 <p align="center">
   <a href="https://github.com/faithleysath/MyGo-Harness/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/faithleysath/MyGo-Harness/ci.yml?branch=main&label=CI" alt="CI" /></a>
   <a href="https://github.com/faithleysath/MyGo-Harness/releases"><img src="https://img.shields.io/github/v/release/faithleysath/MyGo-Harness?include_prereleases" alt="Release" /></a>
-  <a href="how-it-work/README.md"><img src="https://img.shields.io/badge/架构文档-10%20篇-4d6bfe" alt="Architecture" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/faithleysath/MyGo-Harness" alt="MIT License" /></a>
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://github.com/faithleysath/MyGo-Harness/releases">Releases</a> · <a href="how-it-work/README.md">架构原理</a>
+  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://github.com/faithleysath/MyGo-Harness/releases">Releases</a> · <a href="docs/adr/README.md">架构决策</a>
 </p>
 
 ---
@@ -62,14 +61,9 @@ mygo daemon --foreground  # 前台运行，日志输出到 stderr
 - **完整 MCP 与 OAuth 2.1**：支持 `stdio`（带 Unix 崩溃生命线 / Windows `JobObject` 进程树托管）与 `streamable-http` 双传输及 OAuth 2.1，支持节点私有或全群共享。
 - **三平台统一 CLI**：macOS、Linux、Windows 提供一致的 `exec`、`cluster`、`webui`、`daemon`、`install`、`uninstall`、`service`、`update` 体验（Linux/macOS 支持 `--system`，三平台统一支持 `--channel stable|prerelease`、`--source`）；其中 `mygo cluster` 面向无头 SSH 服务器提供完整集群运维命令（无回显终端口令/助记词输入、裸编码串 `stdout` 管道友好与 `--json`）；macOS 额外提供最小 `MyGo Harness.app` 封装、本机自签防升级掉权与 CLI/WebUI 一键权限向导（`mygo permissions`）。
 
-### 架构与文档
+### 架构决策
 
-10 篇由浅入深的底层原理讲解见 [**How MyGo Harness Works**](how-it-work/README.md)：
-
-1. [核心抽象与 Agent 循环](how-it-work/01-agent-loop.md) · [底层底座与合批流式读写](how-it-work/02-storage-and-concurrency.md) · [模型目录、附件与计费](how-it-work/03-catalog-media-and-billing.md)
-2. [Codemode 沙箱与宿主能力](how-it-work/04-codemode-sandbox.md) · [前后台分流、等信与租期](how-it-work/05-codemode-lifecycle.md) · [MCP 双传输与 OAuth 2.1](how-it-work/06-mcp-and-oauth.md)
-3. [实时流、API 与 WebUI](how-it-work/07-realtime-api-and-webui.md) · [私有集群同步与 1-hop 直连协作](how-it-work/08-cluster-sync-and-execution.md) · [部署运维与瘦身发布](how-it-work/09-deployment-testing-and-tooling.md)
-4. [多父上下文图、内置无限画布与 QuickJS 渐进式扩展体系](how-it-work/10-canvas-and-extensions.md)
+底层基座核心架构决策记录见 [**docs/adr/README.md**](docs/adr/README.md)。
 
 ### 许可证
 

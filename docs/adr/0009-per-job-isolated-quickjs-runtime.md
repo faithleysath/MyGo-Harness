@@ -3,7 +3,7 @@
 - **状态**：Accepted
 - **日期**：2026-12-05
 - **演进节点**：`b6b2dac`（独立 QuickJS VM）→ `7520b50`（惰性预编译字节码缓存）
-- **相关位置**：`src/codemode/vm.rs`、`how-it-work/04-codemode-sandbox.md`
+- **相关位置**：`src/codemode/vm.rs`
 
 ## 背景与问题
 

@@ -3,7 +3,7 @@
 - **状态**：Accepted
 - **日期**：2026-12-05
 - **演进节点**：`b6b2dac`（90 秒后台欠条 + 进程组/`JobObject`）→ `6cd3356` / `1538de0`（`codemode_wait` + `LiveState` + `trigger_code`）→ `4869f6b`（`task.detach` + 前台 `output_too_large`）→ `af933e4`（Unix POSIX 管道崩溃生命线 `lifeline.rs` 与非交互环境净化）
-- **相关位置**：`src/codemode.rs`、`src/codemode/live.rs`、`src/codemode/process.rs`、`src/codemode/lifeline.rs`、`src/codemode/windows.rs`、`how-it-work/05-codemode-lifecycle.md`
+- **相关位置**：`src/codemode.rs`、`src/codemode/live.rs`、`src/codemode/process.rs`、`src/codemode/lifeline.rs`、`src/codemode/windows.rs`
 
 ## 背景与问题
 

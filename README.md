@@ -11,12 +11,11 @@
 <p align="center">
   <a href="https://github.com/faithleysath/MyGo-Harness/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/faithleysath/MyGo-Harness/ci.yml?branch=main&label=CI" alt="CI" /></a>
   <a href="https://github.com/faithleysath/MyGo-Harness/releases"><img src="https://img.shields.io/github/v/release/faithleysath/MyGo-Harness?include_prereleases" alt="Release" /></a>
-  <a href="how-it-work/README.md"><img src="https://img.shields.io/badge/architecture-10%20chapters-4d6bfe" alt="Architecture" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/faithleysath/MyGo-Harness" alt="MIT License" /></a>
 </p>
 
 <p align="center">
-  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://github.com/faithleysath/MyGo-Harness/releases">Releases</a> · <a href="how-it-work/README.md">Architecture</a>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://github.com/faithleysath/MyGo-Harness/releases">Releases</a> · <a href="docs/adr/README.md">ADRs</a>
 </p>
 
 ---
@@ -62,14 +61,9 @@ mygo daemon --foreground  # foreground mode, logs to stderr
 - **MCP & OAuth 2.1**: Supports both `stdio` (guarded by a POSIX pipe crash lifeline / Windows `JobObject`) and `streamable-http` MCP servers with OAuth 2.1, scoped per-node or shared across the cluster.
 - **Unified Cross-Platform CLI**: Consistent `exec`, `cluster`, `webui`, `daemon`, `install`, `uninstall`, `service`, and `update` commands across macOS, Linux, and Windows (`--system` on Linux/macOS, `--channel stable|prerelease`, `--source`), including full headless SSH cluster management (`mygo cluster init|ticket|join|acl|admin|root` with hidden TTY secret prompts and pure bare-token stdout piping), plus macOS `MyGo Harness.app` bundling, local self-signing, and one-click `mygo permissions` (and matching WebUI Settings panel) for unattended runs.
 
-### Architecture & Documentation
+### Architecture Decisions
 
-Read the 10-chapter deep dive in [**How MyGo Harness Works**](how-it-work/README.md) (Chinese):
-
-1. [Core Abstractions & Agent Loop](how-it-work/01-agent-loop.md) · [Storage, Batching & Streaming](how-it-work/02-storage-and-concurrency.md) · [Catalog, Media & Billing](how-it-work/03-catalog-media-and-billing.md)
-2. [Codemode Sandbox](how-it-work/04-codemode-sandbox.md) · [Codemode Lifecycle & Wait](how-it-work/05-codemode-lifecycle.md) · [MCP & OAuth 2.1](how-it-work/06-mcp-and-oauth.md)
-3. [Realtime Streams, API & WebUI](how-it-work/07-realtime-api-and-webui.md) · [P2P Cluster Sync & Execution](how-it-work/08-cluster-sync-and-execution.md) · [Deployment & Slim Releases](how-it-work/09-deployment-testing-and-tooling.md)
-4. [Multi-Parent Context Graph, Infinite Canvas & QuickJS Extensions](how-it-work/10-canvas-and-extensions.md)
+Core low-level architecture decisions live in [**docs/adr/README.md**](docs/adr/README.md).
 
 ### License
 

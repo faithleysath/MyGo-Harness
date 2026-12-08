@@ -3,7 +3,7 @@
 - **状态**：Accepted
 - **日期**：2026-12-05
 - **演进节点**：`b6e425e`（Go→Rust 重写）→ `ad4b995` / `245d81d`（顺手拼车与 `savepoint`）→ `5090d17`（显式 `DbTx`）
-- **相关位置**：`src/main.rs`、`src/store.rs`、`how-it-work/02-storage-and-concurrency.md`
+- **相关位置**：`src/main.rs`、`src/store.rs`
 
 ## 背景与问题
 

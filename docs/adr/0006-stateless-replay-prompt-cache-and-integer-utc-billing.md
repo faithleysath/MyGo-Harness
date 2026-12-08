@@ -3,7 +3,7 @@
 - **状态**：Accepted
 - **日期**：2026-12-05
 - **演进节点**：`21c0608`（多模态计费）→ `967df9b`（限定 UTC）→ `7eaccb9`（纯整数计费）→ `5aee860`（移除全局默认模型）→ `286cdef`（三协议适配）→ `000cd70` / `36520c3` / `af933e4` / `962dc6c`（3 断点 1h 缓存、截断自恢复、历史派生防死循环、分段 `WireMemo` 与 `cache_diff`）
-- **相关位置**：`src/model.rs`、`src/media/wire.rs`、`src/pricing.rs`、`src/calls.rs`、`how-it-work/03-catalog-media-and-billing.md`
+- **相关位置**：`src/model.rs`、`src/media/wire.rs`、`src/pricing.rs`、`src/calls.rs`
 
 ## 背景与问题
 

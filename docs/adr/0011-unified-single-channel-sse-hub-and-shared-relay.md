@@ -3,7 +3,7 @@
 - **状态**：Accepted
 - **日期**：2026-12-05
 - **演进节点**：`92f931c`（初版双通道 SSE）→ `c03ce9b` / `968b0d1` / `5c64071`（连续三轮双通道乱序与掉队修复）→ `28e500e`（合并为单通道 `Hub` + 取消安全恢复）→ `962dc6c`（预组帧共享 `Bytes`）→ `e9a72ef`（按会话共享远端 `mygo/exec/1` 中继）
-- **相关位置**：`src/events.rs`、`src/cluster/exec.rs`、`src/api.rs`、`how-it-work/07-realtime-api-and-webui.md`
+- **相关位置**：`src/events.rs`、`src/cluster/exec.rs`、`src/api.rs`
 
 ## 背景与问题
 

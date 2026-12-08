@@ -3,7 +3,7 @@
 - **状态**：Accepted
 - **日期**：2026-12-05（2026-12-06 补强 WAL 回滚哨兵与迁移前热备）
 - **演进节点**：`3066e8f`（WAL `synchronous=NORMAL`）→ `migrations/0004_wal_mark.sql`（`wal_mark` 哨兵与 `VACUUM INTO` 迁移前热备）
-- **相关位置**：`src/store.rs`、`src/store/sentinel.rs`、`schema.sql`、`migrations/0004_wal_mark.sql`、`how-it-work/02-storage-and-concurrency.md`
+- **相关位置**：`src/store.rs`、`src/store/sentinel.rs`、`schema.sql`、`migrations/0004_wal_mark.sql`
 
 ## 背景与问题
 
