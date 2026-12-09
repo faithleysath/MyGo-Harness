@@ -47,6 +47,8 @@ import type { CreateBranchOpts } from "./appStore.ts";
 import { ArtifactWorkbench } from "./ArtifactWorkbench.tsx";
 import { CanvasView } from "./Canvas.tsx";
 import { ChangelogModal } from "./ChangelogModal.tsx";
+import { CommandPalette } from "./CommandPalette.tsx";
+import type { CommandPaletteAction } from "./CommandPalette.tsx";
 import { Composer } from "./Composer.tsx";
 import type { ClusterNodeOption } from "./Composer.tsx";
 import { ExtFrame, SAFE_MODE, safeModeUrl } from "./ExtHost.tsx";
@@ -62,25 +64,36 @@ import {
 import type { LocalePref } from "./i18n.ts";
 import { BrandMark, Icon } from "./Icons.tsx";
 import { ContextView, TraceView } from "./Inspector.tsx";
+import { LibraryView } from "./LibraryView.tsx";
 import { RIGHT_DRAWER_DEFAULT_WIDTH, RightDrawer, clampRightDrawerWidth } from "./RightDrawer.tsx";
 import { Settings } from "./Settings.tsx";
 import type { SettingsTabId } from "./Settings.tsx";
 import { SIDEBAR_DEFAULT_WIDTH, Sidebar, clampSidebarWidth } from "./Sidebar.tsx";
 import type { SidebarExtMount } from "./Sidebar.tsx";
-import { SkillsVfsModal } from "./SkillsVfsModal.tsx";
 import { emptyComposer } from "./state.ts";
 import { Timeline } from "./Timeline.tsx";
 import type {
   BranchInfo,
+  BranchTab,
   CanvasNodeView,
   ClusterStatus,
   ComposerNodeRef,
   ContextItem,
-  MainTab,
   SseStatus,
   ThemePref,
+  WorkspaceRoute,
 } from "./types.ts";
-import { ModalDialog, ToastHost, parseErrorSummary, useImeGuard } from "./ui.tsx";
+import {
+  ActionMenu,
+  ConfirmDialog,
+  ModalDialog,
+  Spinner,
+  ToastHost,
+  parseErrorSummary,
+  useImeGuard,
+} from "./ui.tsx";
+import type { ActionMenuItem } from "./ui.tsx";
+import { UsageView } from "./UsageView.tsx";
 
 consumeHashToken();
 
@@ -124,17 +137,33 @@ function extractPinTitle(markdown: string, fallback: string): string {
   return fallback;
 }
 
-function readInitialTab(): MainTab {
+function readInitialRoute(): WorkspaceRoute {
   try {
-    const v = localStorage.getItem(scopedStorageKey("mygo_active_tab"));
-    if (v === "canvas" || v === "chat" || v === "trace" || v === "context") return v;
+    const v = localStorage.getItem(scopedStorageKey("mygo_route"));
+    if (v === "branch" || v === "canvas" || v === "library" || v === "usage") return v;
   } catch {}
-  return "canvas";
+  return "branch";
+}
+
+function readInitialBranchTab(): BranchTab {
+  try {
+    const v = localStorage.getItem(scopedStorageKey("mygo_branch_tab"));
+    if (v === "chat" || v === "trace" || v === "context") return v;
+  } catch {}
+  return "chat";
 }
 
 function resolveTheme(pref: ThemePref): "light" | "dark" {
   if (pref === "light" || pref === "dark") return pref;
   return matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+interface PendingConfirm {
+  title: string;
+  description?: string;
+  confirmLabel: string;
+  danger?: boolean;
+  onConfirm: () => Promise<void> | void;
 }
 
 function TokenGate({
@@ -206,7 +235,7 @@ function TokenGate({
           <span class="brand-name">MyGo</span>
         </div>
         <p class="muted">{t("Enter the daemon TCP Bearer token to connect.")}</p>
-        {err && <div class="err-inline">{err}</div>}
+        {err && <div class="err-inline" role="alert">{err}</div>}
         <div class="token-input-wrap">
           {show ? (
             <input
@@ -239,59 +268,81 @@ function TokenGate({
           </button>
         </div>
         <button type="submit" class="btn-primary" disabled={busy || !value.trim()}>
-          {busy ? t("Verifying…") : t("Connect")}
+          {busy && <Spinner size={13} />}
+          <span>{busy ? t("Verifying…") : t("Connect")}</span>
         </button>
         <div class="muted small">
-          {t("Run")} <code class="md-inline-code">mygo service status</code> {t("on the host to view the token.")}
+          {t("Run")} <code class="md-inline-code">mygo service status</code>{" "}
+          {t("on the host to view the token.")}
         </div>
       </form>
     </div>
   );
 }
 
+const BRANCH_TABS: BranchTab[] = ["chat", "trace", "context"];
+
 function TopBar({
+  route,
   branch,
   runningBranchCount,
   runnerNodeName,
   sseStatus,
   sidebarCollapsed,
   rightDrawerOpen,
-  activeTab,
+  branchTab,
+  libraryTab,
+  skillsCount,
   itemCount,
   branchActions,
   hasHiddenError,
   onReopenError,
-  onSelectTab,
+  onSelectBranchTab,
+  onSelectLibraryTab,
+  onJumpToActiveBranch,
   onOpenBranchAction,
   onOpenSidebar,
   onToggleRightDrawer,
-  onOpenSearch,
+  onOpenCommandPalette,
   onPatchBranch,
+  onLocateBranch,
   onForkBranch,
   onCompactBranch,
+  onOpenBranchUsage,
+  onRequestDeleteBranch,
 }: {
+  route: WorkspaceRoute;
   branch: BranchInfo | null;
   runningBranchCount: number;
   runnerNodeName: string | null;
   sseStatus: SseStatus;
   sidebarCollapsed: boolean;
   rightDrawerOpen: boolean;
-  activeTab: MainTab;
+  branchTab: BranchTab;
+  libraryTab: "skills" | "vfs";
+  skillsCount: number | null;
   itemCount: number;
   branchActions?: SidebarExtMount[];
   hasHiddenError: boolean;
   onReopenError: () => void;
-  onSelectTab: (tab: MainTab) => void;
+  onSelectBranchTab: (tab: BranchTab) => void;
+  onSelectLibraryTab: (tab: "skills" | "vfs") => void;
+  onJumpToActiveBranch: () => void;
   onOpenBranchAction?: (mount: SidebarExtMount) => void;
   onOpenSidebar: () => void;
   onToggleRightDrawer: () => void;
-  onOpenSearch?: () => void;
+  onOpenCommandPalette: () => void;
   onPatchBranch: (
     bid: string,
-    patch: Partial<Pick<BranchInfo, "title" | "model_id" | "reasoning_effort" | "cache_ttl" | "head_commit_id">>
+    patch: Partial<
+      Pick<BranchInfo, "title" | "model_id" | "reasoning_effort" | "cache_ttl" | "head_commit_id">
+    >
   ) => void;
+  onLocateBranch: (bid: string) => void;
   onForkBranch: (bid: string) => void;
-  onCompactBranch?: (bid: string) => void;
+  onCompactBranch: (bid: string) => void;
+  onOpenBranchUsage: (bid: string) => void;
+  onRequestDeleteBranch: (branch: BranchInfo) => void;
 }) {
   const { locale, t } = useI18n();
   const [title, setTitle] = useState(branch?.title || "");
@@ -305,6 +356,7 @@ function TopBar({
   }, [branch?.id, branch?.title]);
 
   const isBusy = branch?.status === "running" || branch?.status === "pausing";
+  const occupied = Boolean(isBusy || branch?.runner_node_id);
   const showStatusPill = Boolean(branch && (isBusy || branch.status === "paused"));
 
   const startEditTitle = () => {
@@ -333,8 +385,85 @@ function TopBar({
     setTitle(branch?.title || "");
   };
 
+  const onTabKeyDown = (e: KeyboardEvent) => {
+    const idx = BRANCH_TABS.indexOf(branchTab);
+    if (idx === -1) return;
+    if (e.key === "ArrowRight") {
+      e.preventDefault();
+      onSelectBranchTab(BRANCH_TABS[(idx + 1) % BRANCH_TABS.length]);
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      onSelectBranchTab(BRANCH_TABS[(idx - 1 + BRANCH_TABS.length) % BRANCH_TABS.length]);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      onSelectBranchTab(BRANCH_TABS[0]);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      onSelectBranchTab(BRANCH_TABS[BRANCH_TABS.length - 1]);
+    }
+  };
+
+  const overflowItems: ActionMenuItem[] = useMemo(() => {
+    if (!branch) return [];
+    const items: ActionMenuItem[] = [
+      {
+        label: t("Locate on Canvas"),
+        icon: "crosshair",
+        onClick: () => onLocateBranch(branch.id),
+      },
+      {
+        label: t("Fork branch"),
+        icon: "gitBranch",
+        onClick: () => onForkBranch(branch.id),
+      },
+    ];
+    if (branch.head_commit_id) {
+      items.push({
+        label: t("Compact"),
+        icon: "layers",
+        onClick: () => onCompactBranch(branch.id),
+      });
+    }
+    items.push({
+      label: t("Usage & Cost"),
+      icon: "chart",
+      onClick: () => onOpenBranchUsage(branch.id),
+    });
+    if (branchActions && branchActions.length > 0) {
+      items.push({ type: "separator" });
+      for (const act of branchActions) {
+        const label = act.label === "Migrate Node" ? t("Migrate Node") : act.label;
+        items.push({
+          label,
+          icon: "bolt",
+          onClick: () => onOpenBranchAction?.(act),
+        });
+      }
+    }
+    items.push({ type: "separator" });
+    items.push({
+      label: t("Delete branch"),
+      icon: "trash",
+      danger: true,
+      disabled: occupied,
+      onClick: () => onRequestDeleteBranch(branch),
+    });
+    return items;
+  }, [
+    branch,
+    branchActions,
+    occupied,
+    t,
+    onLocateBranch,
+    onForkBranch,
+    onCompactBranch,
+    onOpenBranchUsage,
+    onOpenBranchAction,
+    onRequestDeleteBranch,
+  ]);
+
   return (
-    <header class={`topbar-shell ${branch ? "has-tabs" : ""}`}>
+    <header class="topbar-shell">
       <div class="topbar-row-main">
         <div class="topbar-left">
           <button
@@ -347,124 +476,183 @@ function TopBar({
             <Icon n="sidebar" s={16} />
           </button>
 
-          {branch ? (
-            editingTitle ? (
-              <input
-                ref={titleInputRef}
-                class="title-input-edit"
-                placeholder={t("Untitled branch")}
-                value={title}
-                onCompositionStart={ime.onCompositionStart}
-                onCompositionEnd={ime.onCompositionEnd}
-                onInput={(e) => setTitle(e.currentTarget.value)}
-                onBlur={commitTitle}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !ime.isImeEnter(e)) e.currentTarget.blur();
-                  else if (e.key === "Escape") {
-                    e.preventDefault();
-                    cancelTitle();
-                  }
-                }}
-              />
-            ) : (
-              <button
-                type="button"
-                class="title-display"
-                title={t("Rename branch")}
-                onClick={startEditTitle}
-              >
-                <span class={`truncate ${!branch.title ? "muted" : ""}`}>
-                  {branch.title || t("Untitled branch")}
-                </span>
-                <Icon n="pencil" s={12} cls="title-edit-icon" />
-              </button>
-            )
-          ) : (
-            <span class="title-display">{t("Global Canvas")}</span>
-          )}
+          {route === "branch" && branch ? (
+            <>
+              {editingTitle ? (
+                <input
+                  ref={titleInputRef}
+                  class="title-input-edit"
+                  placeholder={t("Untitled branch")}
+                  value={title}
+                  onCompositionStart={ime.onCompositionStart}
+                  onCompositionEnd={ime.onCompositionEnd}
+                  onInput={(e) => setTitle(e.currentTarget.value)}
+                  onBlur={commitTitle}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !ime.isImeEnter(e)) e.currentTarget.blur();
+                    else if (e.key === "Escape") {
+                      e.preventDefault();
+                      cancelTitle();
+                    }
+                  }}
+                />
+              ) : (
+                <button
+                  type="button"
+                  class="title-display"
+                  title={t("Rename branch")}
+                  onClick={startEditTitle}
+                >
+                  <span class={`truncate ${!branch.title ? "muted" : ""}`}>
+                    {branch.title || t("Untitled branch")}
+                  </span>
+                  <Icon n="pencil" s={12} cls="title-edit-icon" />
+                </button>
+              )}
 
-          <div class="topbar-meta">
-            {showStatusPill && branch && (
-              <span class={`pill pill-${branch.status}`}>
-                {isBusy && <span class="pulse-dot" />}
-                {statusText(branch.status, locale)}
-              </span>
-            )}
-            {runningBranchCount > 1 && (
-              <span class="pill pill-running hide-mobile">
-                {runningBranchCount} {t("branches running")}
-              </span>
-            )}
-            {runnerNodeName && (
-              <span class="pill hide-mobile" title={t("Running on")}>@{runnerNodeName}</span>
-            )}
-            {hasHiddenError && (
-              <button
-                type="button"
-                class="pill pill-error err-reopen-pill"
-                onClick={onReopenError}
-              >
-                <Icon n="alert" s={12} />
-                <span>{t("Show error")}</span>
-              </button>
-            )}
-            {branch && sseStatus === "reconnecting" && (
-              <span class="pill pill-paused">{t("reconnecting")}</span>
-            )}
-          </div>
+              <div class="topbar-meta">
+                {showStatusPill && (
+                  <span class={`pill pill-${branch.status}`}>
+                    {isBusy && <span class="pulse-dot" />}
+                    {statusText(branch.status, locale)}
+                  </span>
+                )}
+                {runningBranchCount > 1 && (
+                  <span class="pill pill-running hide-mobile">
+                    {runningBranchCount} {t("branches running")}
+                  </span>
+                )}
+                {runnerNodeName && (
+                  <span class="pill hide-mobile" title={t("Running on")}>
+                    @{runnerNodeName}
+                  </span>
+                )}
+                {hasHiddenError && (
+                  <button
+                    type="button"
+                    class="pill pill-error err-reopen-pill"
+                    onClick={onReopenError}
+                  >
+                    <Icon n="alert" s={12} />
+                    <span>{t("Show error")}</span>
+                  </button>
+                )}
+                {sseStatus === "reconnecting" && (
+                  <span class="pill pill-paused">{t("reconnecting")}</span>
+                )}
+              </div>
+            </>
+          ) : route === "canvas" ? (
+            <>
+              <div class="topbar-page-title">
+                <Icon n="network" s={15} cls="muted" />
+                <span>{t("Spatial Canvas")}</span>
+              </div>
+              {branch && (
+                <button
+                  type="button"
+                  class="topbar-context-pill hide-mobile"
+                  title={t("Open conversation")}
+                  onClick={onJumpToActiveBranch}
+                >
+                  <span
+                    class={`status-dot ${branch.status === "running" || branch.status === "pausing" ? "dot-running" : "dot-idle"}`}
+                    aria-hidden="true"
+                  />
+                  <span class="truncate">{branch.title || t("Untitled branch")}</span>
+                </button>
+              )}
+            </>
+          ) : route === "library" ? (
+            <>
+              <div class="topbar-page-title">
+                <Icon n="bookOpen" s={15} cls="muted" />
+                <span>{t("Skills & Files")}</span>
+              </div>
+              <div class="segmented topbar-seg" role="tablist" aria-label={t("Skills & Files")}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={libraryTab === "skills"}
+                  class={`seg-btn ${libraryTab === "skills" ? "active" : ""}`}
+                  onClick={() => onSelectLibraryTab("skills")}
+                >
+                  <span>{t("Global Skills")}</span>
+                  {skillsCount != null && <span class="tab-count mono">{skillsCount}</span>}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={libraryTab === "vfs"}
+                  class={`seg-btn ${libraryTab === "vfs" ? "active" : ""}`}
+                  onClick={() => onSelectLibraryTab("vfs")}
+                >
+                  <span>{t("Workspace Files")}</span>
+                </button>
+              </div>
+            </>
+          ) : (
+            <div class="topbar-page-title">
+              <Icon n="chart" s={15} cls="muted" />
+              <span>{t("Usage & Cost")}</span>
+            </div>
+          )}
         </div>
 
         <div class="topbar-right">
-          {sidebarCollapsed && onOpenSearch && (
+          {route === "branch" && branch && (
+            <div
+              class="segmented topbar-seg"
+              role="tablist"
+              aria-label={t("View mode")}
+              onKeyDown={onTabKeyDown}
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={branchTab === "chat"}
+                tabIndex={branchTab === "chat" ? 0 : -1}
+                class={`seg-btn ${branchTab === "chat" ? "active" : ""}`}
+                onClick={() => onSelectBranchTab("chat")}
+              >
+                <span>{t("Chat")}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={branchTab === "trace"}
+                tabIndex={branchTab === "trace" ? 0 : -1}
+                class={`seg-btn ${branchTab === "trace" ? "active" : ""}`}
+                onClick={() => onSelectBranchTab("trace")}
+              >
+                <span>{t("Trace")}</span>
+                {itemCount > 0 && <span class="tab-count mono hide-mobile">{itemCount}</span>}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={branchTab === "context"}
+                tabIndex={branchTab === "context" ? 0 : -1}
+                class={`seg-btn ${branchTab === "context" ? "active" : ""}`}
+                onClick={() => onSelectBranchTab("context")}
+              >
+                <span>{t("Context")}</span>
+              </button>
+            </div>
+          )}
+
+          {sidebarCollapsed && (
             <button
               type="button"
               class="btn-icon"
-              title={`${t("Search branches & nodes")} (⌘K)`}
-              aria-label={t("Search branches & nodes")}
-              onClick={onOpenSearch}
+              title={`${t("Command Palette")} (⌘K)`}
+              aria-label={t("Command Palette")}
+              onClick={onOpenCommandPalette}
             >
               <Icon n="search" s={15} />
             </button>
           )}
-          {branch &&
-            branchActions &&
-            branchActions.map((act) => {
-              const label = act.label === "Migrate Node" ? t("Migrate Node") : act.label;
-              return (
-                <button
-                  key={act.key}
-                  type="button"
-                  class="btn-ghost btn-xs"
-                  title={label}
-                  onClick={() => onOpenBranchAction?.(act)}
-                >
-                  <Icon n="bolt" s={12} />
-                  <span class="hide-mobile">{label}</span>
-                </button>
-              );
-            })}
-          {branch && branch.head_commit_id && onCompactBranch && (
-            <button
-              type="button"
-              class="btn-ghost btn-xs"
-              title={t("Compact older turns into a checkpoint")}
-              onClick={() => onCompactBranch(branch.id)}
-            >
-              <Icon n="layers" s={12} />
-              <span class="hide-mobile">{t("Compact")}</span>
-            </button>
-          )}
-          {branch && (
-            <button
-              type="button"
-              class="btn-icon"
-              title={t("Fork branch")}
-              aria-label={t("Fork branch")}
-              onClick={() => onForkBranch(branch.id)}
-            >
-              <Icon n="gitBranch" s={15} />
-            </button>
-          )}
+
           <button
             type="button"
             class={`btn-icon ${rightDrawerOpen ? "is-active-toggle" : ""}`}
@@ -475,52 +663,18 @@ function TopBar({
           >
             <Icon n="panelRight" s={15} />
           </button>
+
+          {route === "branch" && branch && (
+            <ActionMenu
+              ariaLabel={t("Branch actions")}
+              align="right"
+              triggerClass="btn-icon"
+              iconSize={15}
+              items={overflowItems}
+            />
+          )}
         </div>
       </div>
-
-      {branch && (
-        <div class="topbar-tabs-row">
-          <div class="topbar-tablist" role="tablist" aria-label={t("View mode")}>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "canvas"}
-              class={`topbar-tab ${activeTab === "canvas" ? "active" : ""}`}
-              onClick={() => onSelectTab("canvas")}
-            >
-              <span>{t("Canvas")}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "chat"}
-              class={`topbar-tab ${activeTab === "chat" ? "active" : ""}`}
-              onClick={() => onSelectTab("chat")}
-            >
-              <span>{t("Chat")}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "trace"}
-              class={`topbar-tab ${activeTab === "trace" ? "active" : ""}`}
-              onClick={() => onSelectTab("trace")}
-            >
-              <span>{t("Trace")}</span>
-              {itemCount > 0 && <span class="tab-count mono">{itemCount}</span>}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "context"}
-              class={`topbar-tab ${activeTab === "context" ? "active" : ""}`}
-              onClick={() => onSelectTab("context")}
-            >
-              <span>{t("Context")}</span>
-            </button>
-          </div>
-        </div>
-      )}
     </header>
   );
 }
@@ -532,19 +686,26 @@ function App() {
   const locale = useMemo(() => resolveLocale(localePref), [localePref]);
   const t = getTranslator(locale);
 
-  const [activeTab, setActiveTabState] = useState<MainTab>(readInitialTab);
+  const [route, setRouteState] = useState<WorkspaceRoute>(readInitialRoute);
+  const [branchTab, setBranchTabState] = useState<BranchTab>(readInitialBranchTab);
+  const [libraryTab, setLibraryTab] = useState<"skills" | "vfs">("skills");
+  const [librarySkillHint, setLibrarySkillHint] = useState<string | null>(null);
+  const [skillsCount, setSkillsCount] = useState<number | null>(null);
+  const [libraryDirty, setLibraryDirty] = useState(false);
+  const [usageBranchFilter, setUsageBranchFilter] = useState("");
+
   const [activeExtMount, setActiveExtMount] = useState<SidebarExtMount | null>(null);
   const [actionModalMount, setActionModalMount] = useState<SidebarExtMount | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [canvasSearchOpen, setCanvasSearchOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [sidebarWidth, setSidebarWidth] = useState<number>(readSidebarWidth);
   const [rightDrawerOpen, setRightDrawerOpen] = useState<boolean>(readRightDrawerOpen);
   const [rightDrawerWidth, setRightDrawerWidth] = useState<number>(readRightDrawerWidth);
   const [drawerWorkbenchNodeId, setDrawerWorkbenchNodeId] = useState<string | null>(null);
   const [canvasFocusTarget, setCanvasFocusTarget] = useState<{
     id: string;
-    kind: "node" | "branch";
+    kind: "node" | "branch" | "card";
     nonce: number;
   } | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
@@ -557,24 +718,62 @@ function App() {
   const [settingsState, setSettingsState] = useState<{
     open: boolean;
     tab: SettingsTabId;
-    branchFilter: string;
-  }>({ open: false, tab: "models", branchFilter: "" });
-  const [skillsModal, setSkillsModal] = useState<{
-    open: boolean;
-    tab: "skills" | "vfs";
-    skillName: string | null;
-  }>({ open: false, tab: "skills", skillName: null });
+  }>({ open: false, tab: "models" });
   const [changelogOpen, setChangelogOpen] = useState(false);
   const [dismissedErrKey, setDismissedErrKey] = useState("");
   const [errExpanded, setErrExpanded] = useState(false);
+  const [confirmState, setConfirmState] = useState<PendingConfirm | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  const setActiveTab = useCallback((tab: MainTab) => {
-    setActiveTabState(tab);
+  const setRouteDirect = useCallback((next: WorkspaceRoute) => {
+    setRouteState(next);
     try {
-      localStorage.setItem(scopedStorageKey("mygo_active_tab"), tab);
+      localStorage.setItem(scopedStorageKey("mygo_route"), next);
     } catch {}
   }, []);
+
+  const setBranchTab = useCallback((tab: BranchTab) => {
+    setBranchTabState(tab);
+    try {
+      localStorage.setItem(scopedStorageKey("mygo_branch_tab"), tab);
+    } catch {}
+  }, []);
+
+  const guardNavigation = useCallback(
+    (action: () => void) => {
+      if (route === "library" && libraryDirty) {
+        setConfirmState({
+          title: t("Discard unsaved changes?"),
+          description: t("Your edits in Skills & Files have not been saved yet and will be lost."),
+          confirmLabel: t("Discard changes"),
+          danger: true,
+          onConfirm: () => {
+            setConfirmState(null);
+            setLibraryDirty(false);
+            action();
+          },
+        });
+        return;
+      }
+      action();
+    },
+    [route, libraryDirty, t]
+  );
+
+  const navigateRoute = useCallback(
+    (next: WorkspaceRoute, onDone?: () => void) => {
+      if (next === route && !activeExtMount) {
+        onDone?.();
+        return;
+      }
+      guardNavigation(() => {
+        setActiveExtMount(null);
+        setRouteDirect(next);
+        onDone?.();
+      });
+    },
+    [route, activeExtMount, guardNavigation, setRouteDirect]
+  );
 
   useEffect(() => {
     initAuth();
@@ -674,7 +873,7 @@ function App() {
   }, []);
 
   const openSettings = useCallback(
-    (tab: SettingsTabId, bid = "") => setSettingsState({ open: true, tab, branchFilter: bid }),
+    (tab: SettingsTabId) => setSettingsState({ open: true, tab }),
     []
   );
 
@@ -684,7 +883,45 @@ function App() {
   );
 
   const openModelsSettings = useCallback(() => openSettings("models"), [openSettings]);
-  const openUsageSettings = useCallback((bid: string) => openSettings("usage", String(bid)), [openSettings]);
+
+  const openUsageForBranch = useCallback(
+    (bid: string) => {
+      navigateRoute("usage", () => setUsageBranchFilter(String(bid)));
+    },
+    [navigateRoute]
+  );
+
+  const openLibrary = useCallback(
+    (tab: "skills" | "vfs" = "skills", skillName: string | null = null) => {
+      if (route === "library" && !activeExtMount) {
+        if (tab !== libraryTab && libraryDirty) {
+          guardNavigation(() => {
+            setLibraryTab(tab);
+            if (skillName) setLibrarySkillHint(skillName);
+          });
+          return;
+        }
+        setLibraryTab(tab);
+        if (skillName) setLibrarySkillHint(skillName);
+        return;
+      }
+      navigateRoute("library", () => {
+        setLibraryTab(tab);
+        if (skillName) setLibrarySkillHint(skillName);
+      });
+    },
+    [route, activeExtMount, libraryTab, libraryDirty, guardNavigation, navigateRoute]
+  );
+
+  const handleOpenBranch = useCallback(
+    (bid: string, tab: BranchTab = "chat") => {
+      navigateRoute("branch", () => {
+        selectBranch(bid);
+        setBranchTab(tab);
+      });
+    },
+    [navigateRoute, setBranchTab]
+  );
 
   const handleCreateBranch = useCallback(
     async (opts?: CreateBranchOpts): Promise<BranchInfo | null> => {
@@ -693,9 +930,17 @@ function App() {
         openSettings("models");
         return null;
       }
-      return res.status === "ok" ? res.branch : null;
+      if (res.status === "ok") {
+        if (opts?.select !== false) {
+          setActiveExtMount(null);
+          setRouteDirect("branch");
+          setBranchTab("chat");
+        }
+        return res.branch;
+      }
+      return null;
     },
-    [openSettings]
+    [openSettings, setRouteDirect, setBranchTab]
   );
 
   const handleForkBranch = useCallback(
@@ -711,7 +956,9 @@ function App() {
     (itemId: string) => {
       const bid = store.activeId;
       if (!bid) return;
-      void apiFetch<ContextItem[] | { items?: ContextItem[] }>(`/branches/${encodeURIComponent(bid)}/context`)
+      void apiFetch<ContextItem[] | { items?: ContextItem[] }>(
+        `/branches/${encodeURIComponent(bid)}/context`
+      )
         .then((res) => {
           const list = Array.isArray(res) ? res : res?.items || [];
           const match = list.find((it) => it.item_id === itemId && it.commit_id);
@@ -765,33 +1012,74 @@ function App() {
     void patchBranch(bid, { title: nextTitle });
   }, []);
 
+  const handleRequestDeleteBranch = useCallback(
+    (br: BranchInfo) => {
+      const label = br.title || t("Untitled branch");
+      setConfirmState({
+        title: `${t("Delete branch")} "${label}"?`,
+        description: t(
+          "This removes the conversation from your workspace. This action cannot be undone."
+        ),
+        confirmLabel: t("Delete permanently"),
+        danger: true,
+        onConfirm: async () => {
+          await deleteBranch(br.id);
+          setConfirmState(null);
+        },
+      });
+    },
+    [t]
+  );
+
   const handleLocateBranchOnCanvas = useCallback(
     (bid: string) => {
-      setActiveExtMount(null);
-      selectBranch(bid);
-      setActiveTab("canvas");
-      setCanvasFocusTarget({ id: bid, kind: "branch", nonce: Date.now() });
+      navigateRoute("canvas", () => {
+        selectBranch(bid);
+        setCanvasFocusTarget({ id: bid, kind: "branch", nonce: Date.now() });
+      });
     },
-    [setActiveTab]
+    [navigateRoute]
   );
 
   const handleLocateNodeOnCanvas = useCallback(
     (nodeId: string) => {
-      setActiveExtMount(null);
-      setActiveTab("canvas");
-      setCanvasFocusTarget({ id: nodeId, kind: "node", nonce: Date.now() });
+      navigateRoute("canvas", () => {
+        setCanvasFocusTarget({ id: nodeId, kind: "node", nonce: Date.now() });
+      });
     },
-    [setActiveTab]
+    [navigateRoute]
   );
 
-  const handleDeleteNodeFromDrawer = useCallback(
+  const handleLocateCommitOnCanvas = useCallback(
+    (cardId: string) => {
+      navigateRoute("canvas", () => {
+        setCanvasFocusTarget({ id: cardId, kind: "card", nonce: Date.now() });
+      });
+    },
+    [navigateRoute]
+  );
+
+  const handleRequestDeleteNodeFromDrawer = useCallback(
     (node: CanvasNodeView) => {
-      void apiFetch(`/canvas/nodes/${encodeURIComponent(node.id)}`, { method: "DELETE" })
-        .then(() => {
-          bumpGraphRefresh();
-          showToast(t("Node deleted"), "ok");
-        })
-        .catch((e) => showToast(errorMessage(e), "danger"));
+      setConfirmState({
+        title: `${t("Delete")} "${node.title || node.kind}"?`,
+        description: t(
+          "This permanently deletes the canvas node and its linked comments from the workspace."
+        ),
+        confirmLabel: t("Delete permanently"),
+        danger: true,
+        onConfirm: async () => {
+          try {
+            await apiFetch(`/canvas/nodes/${encodeURIComponent(node.id)}`, { method: "DELETE" });
+            bumpGraphRefresh();
+            showToast(t("Node deleted"), "ok");
+          } catch (e) {
+            showToast(errorMessage(e), "danger");
+          } finally {
+            setConfirmState(null);
+          }
+        },
+      });
     },
     [t]
   );
@@ -811,16 +1099,6 @@ function App() {
     [t]
   );
 
-  const openSkillsModal = useCallback((tab: "skills" | "vfs" = "skills", skillName: string | null = null) => {
-    setSkillsModal({ open: true, tab, skillName });
-  }, []);
-
-  const handleOpenGlobalSearch = useCallback(() => {
-    setActiveExtMount(null);
-    setActiveTab("canvas");
-    setCanvasSearchOpen(true);
-  }, [setActiveTab]);
-
   const handleClusterChanged = useCallback(() => {
     void refreshClusterBadge();
     void loadCatalog().catch(() => {});
@@ -828,7 +1106,7 @@ function App() {
   }, []);
 
   const handleSignOut = useCallback(() => {
-    setSettingsState({ open: false, tab: "models", branchFilter: "" });
+    setSettingsState({ open: false, tab: "models" });
     signOut();
   }, []);
 
@@ -840,11 +1118,12 @@ function App() {
       if (mod && key === "k") {
         e.preventDefault();
         if (settingsState.open) return;
-        handleOpenGlobalSearch();
+        setPaletteOpen((v) => !v);
       } else if (mod && e.key === ",") {
         e.preventDefault();
+        setPaletteOpen(false);
         setSettingsState((prev) =>
-          prev.open ? { ...prev, open: false } : { open: true, tab: prev.tab || "models", branchFilter: "" }
+          prev.open ? { ...prev, open: false } : { open: true, tab: prev.tab || "models" }
         );
       } else if (mod && e.key === "\\") {
         e.preventDefault();
@@ -853,14 +1132,31 @@ function App() {
         e.preventDefault();
         if (settingsState.open) return;
         toggleRightDrawer();
+      } else if (mod && !e.shiftKey && !e.altKey && e.key === "1" && !settingsState.open) {
+        e.preventDefault();
+        navigateRoute("canvas");
+      } else if (mod && !e.shiftKey && !e.altKey && e.key === "2" && !settingsState.open) {
+        e.preventDefault();
+        navigateRoute("library");
+      } else if (mod && !e.shiftKey && !e.altKey && e.key === "3" && !settingsState.open) {
+        e.preventDefault();
+        navigateRoute("usage");
       } else if (e.altKey && !mod && key === "n" && !settingsState.open) {
         e.preventDefault();
-        void handleCreateBranch();
+        guardNavigation(() => void handleCreateBranch());
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [store.authed, settingsState.open, toggleSidebarCollapse, toggleRightDrawer, handleCreateBranch, handleOpenGlobalSearch]);
+  }, [
+    store.authed,
+    settingsState.open,
+    toggleSidebarCollapse,
+    toggleRightDrawer,
+    navigateRoute,
+    guardNavigation,
+    handleCreateBranch,
+  ]);
 
   const items = store.itemsState.bid === store.activeId ? store.itemsState.list : EMPTY_ITEMS;
   const resolvedTheme = resolveTheme(themePref);
@@ -880,7 +1176,12 @@ function App() {
     for (const ext of trustedExtensions) {
       for (const m of ext.ui_mounts || []) {
         if (m.slot === "sidebar") {
-          out.push({ key: `${ext.id}:${m.path}`, extId: ext.id, label: m.label || ext.name, path: m.path });
+          out.push({
+            key: `${ext.id}:${m.path}`,
+            extId: ext.id,
+            label: m.label || ext.name,
+            path: m.path,
+          });
         }
       }
     }
@@ -892,7 +1193,12 @@ function App() {
     for (const ext of trustedExtensions) {
       for (const m of ext.ui_mounts || []) {
         if (m.slot === "branch_action" || m.slot === "session_action") {
-          out.push({ key: `${ext.id}:${m.path}`, extId: ext.id, label: m.label || ext.name, path: m.path });
+          out.push({
+            key: `${ext.id}:${m.path}`,
+            extId: ext.id,
+            label: m.label || ext.name,
+            path: m.path,
+          });
         }
       }
     }
@@ -912,7 +1218,12 @@ function App() {
   const clusterNodes = useMemo<ClusterNodeOption[]>(() => {
     if (!store.clusterStatus) return [];
     return [
-      { id: store.clusterStatus.self.node_id, name: store.clusterStatus.self.name, online: true, isSelf: true },
+      {
+        id: store.clusterStatus.self.node_id,
+        name: store.clusterStatus.self.name,
+        online: true,
+        isSelf: true,
+      },
       ...store.clusterStatus.peers
         .filter((p) => !p.revoked && !p.expired && p.acl.exec.run)
         .map((p) => ({
@@ -947,7 +1258,8 @@ function App() {
       ? `${activeBranch.id}:${activeBranch.last_error}`
       : "";
   const branchErrVisible = Boolean(branchErrKey && dismissedErrKey !== branchErrKey);
-  const effectiveBannerErr = store.bannerErr || (branchErrVisible ? activeBranch?.last_error || "" : "");
+  const effectiveBannerErr =
+    store.bannerErr || (branchErrVisible ? activeBranch?.last_error || "" : "");
   const parsedErr = useMemo(
     () => (effectiveBannerErr ? parseErrorSummary(effectiveBannerErr) : null),
     [effectiveBannerErr]
@@ -998,19 +1310,162 @@ function App() {
     : null;
 
   useEffect(() => {
-    if (PROXIED_NODE_ID) {
-      document.title = `[${remoteViewName}] MyGo`;
-    } else {
-      document.title = "MyGo";
-    }
+    document.title = PROXIED_NODE_ID ? `[${remoteViewName}] MyGo` : "MyGo";
   }, [remoteViewName]);
 
-  const showWorkspace = Boolean(activeBranch || activeTab === "canvas");
+  const paletteActions = useMemo<CommandPaletteAction[]>(
+    () => [
+      {
+        id: "new-chat",
+        label: t("New Chat"),
+        icon: "plus",
+        shortcut: "⌥N",
+        keywords: "new chat branch conversation create",
+        onRun: () => guardNavigation(() => void handleCreateBranch()),
+      },
+      {
+        id: "go-canvas",
+        label: t("Spatial Canvas"),
+        icon: "network",
+        shortcut: "⌘1",
+        keywords: "canvas graph board nodes",
+        onRun: () => navigateRoute("canvas"),
+      },
+      {
+        id: "go-library",
+        label: t("Skills & Files"),
+        icon: "bookOpen",
+        shortcut: "⌘2",
+        keywords: "skills vfs files library",
+        onRun: () => navigateRoute("library"),
+      },
+      {
+        id: "go-usage",
+        label: t("Usage & Cost"),
+        icon: "chart",
+        shortcut: "⌘3",
+        keywords: "usage cost tokens telemetry billing",
+        onRun: () => navigateRoute("usage"),
+      },
+      {
+        id: "toggle-drawer",
+        label: t("Toggle split panel"),
+        icon: "panelRight",
+        shortcut: "⌘.",
+        keywords: "split drawer companion panel",
+        onRun: toggleRightDrawer,
+      },
+      {
+        id: "open-settings",
+        label: t("Settings"),
+        icon: "settings",
+        shortcut: "⌘,",
+        keywords: "settings models providers mcp cluster preferences",
+        onRun: () => openSettings("models"),
+      },
+      {
+        id: "cycle-theme",
+        label: t("Switch appearance theme"),
+        icon: themePref === "dark" ? "moon" : themePref === "light" ? "sun" : "monitor",
+        keywords: "theme dark light system appearance",
+        onRun: cycleTheme,
+      },
+    ],
+    [
+      t,
+      themePref,
+      guardNavigation,
+      handleCreateBranch,
+      navigateRoute,
+      toggleRightDrawer,
+      openSettings,
+      cycleTheme,
+    ]
+  );
+
+  const showWorkspace = Boolean(route !== "branch" || activeBranch);
+  const drawerMode: "chat_companion" | "canvas_companion" =
+    route === "branch" ? "canvas_companion" : "chat_companion";
+
+  const renderChatStage = (isDrawer: boolean) => {
+    if (!activeBranch) return null;
+    return (
+      <div class={`chat-stage ${isDrawer ? "is-drawer" : ""} ${isChatEmpty ? "is-empty" : ""}`}>
+        <Timeline
+          branch={activeBranch}
+          items={items}
+          hasMore={store.hasMore}
+          loadingMore={store.loadingMore}
+          queuedIds={store.queuedIds}
+          retryNotice={store.retryNotice}
+          callsById={store.callsById}
+          activeModel={activeModel}
+          effortLabel={activeBranch.reasoning_effort}
+          runNodeName={activeRunNodeName}
+          nodeNameById={nodeNameById}
+          multiNode={clusterNodes.length > 1}
+          onLoadMore={loadMore}
+          onWithdraw={withdrawActiveMsg}
+          onOpenSettings={openModelsSettings}
+          onForkFromItem={handleForkFromItem}
+          onPinToCanvas={handlePinToCanvas}
+          onToast={showToast}
+        />
+        <Composer
+          branch={activeBranch}
+          providers={store.providers}
+          models={store.models}
+          draft={store.composers[activeBranch.id] || emptyComposer()}
+          uploading={Boolean(store.uploadingByBid[activeBranch.id])}
+          sending={Boolean(store.sendingByBid[activeBranch.id])}
+          tasks={store.tasks}
+          tasksOpen={store.tasksOpen}
+          onToggleTasksOpen={onToggleTasksOpen}
+          queuedCount={store.queuedIds.size}
+          summary={store.summary}
+          items={items}
+          callsById={store.callsById}
+          graphRefreshNonce={store.graphRefreshNonce}
+          vfsRefreshNonce={store.vfsRefreshNonce}
+          skillsRefreshNonce={store.skillsRefreshNonce}
+          clusterNodes={clusterNodes}
+          hostNodeId={PROXIED_NODE_ID ? store.hostClusterStatus?.self.node_id : undefined}
+          nodeNameById={nodeNameById}
+          runNode={store.runNodeByBid[activeBranch.id] || ""}
+          onChangeRunNode={onChangeRunNode}
+          onChangeText={onChangeText}
+          onUploadFiles={onUploadFiles}
+          onRemoveAttachment={onRemoveAttachment}
+          onAttachNodeRef={onAttachNodeRef}
+          onRemoveNodeRef={onRemoveNodeRef}
+          onSubmit={onSubmitComposer}
+          onPause={(mode) => pauseBranch(activeBranch.id, mode)}
+          onKillTask={(tid) => killTask(activeBranch.id, tid)}
+          onPatchBranch={patchBranch}
+          onOpenUsage={openUsageForBranch}
+          onOpenContext={() => {
+            setActiveExtMount(null);
+            setRouteDirect("branch");
+            setBranchTab("context");
+          }}
+          onOpenModels={openModelsSettings}
+        />
+      </div>
+    );
+  };
 
   return (
     <I18nContext.Provider value={locale}>
       {store.authed === null ? (
-        <div class="gate-wrap"><div class="muted">{t("Connecting…")}</div></div>
+        <div class="gate-wrap">
+          <div class="boot-card">
+            <BrandMark size={26} />
+            <div class="row gap-2 muted small">
+              <Spinner size={14} />
+              <span>{t("Connecting…")}</span>
+            </div>
+          </div>
+        </div>
       ) : !store.authed ? (
         <TokenGate
           themePref={themePref}
@@ -1025,10 +1480,16 @@ function App() {
             <div class="safe-mode-bar" role="status">
               <div class="row gap-1 truncate">
                 <Icon n="shield" s={14} />
-                <span class="truncate">{t("Safe mode active — extension UI panels are disabled.")}</span>
+                <span class="truncate">
+                  {t("Safe mode active — extension UI panels are disabled.")}
+                </span>
               </div>
               <div class="row gap-1">
-                <button type="button" class="btn-ghost btn-xs" onClick={() => openSettings("extensions")}>
+                <button
+                  type="button"
+                  class="btn-ghost btn-xs"
+                  onClick={() => openSettings("extensions")}
+                >
                   {t("Manage extensions")}
                 </button>
                 <a class="btn-ghost btn-xs" href={safeModeUrl(false)}>
@@ -1038,7 +1499,10 @@ function App() {
             </div>
           )}
           {PROXIED_NODE_ID && (
-            <div class={`remote-view-bar${remoteViewIssue ? " is-warn" : ""}`} role="status">
+            <div
+              class={`remote-view-bar${remoteViewIssue ? " is-warn" : ""}`}
+              role="status"
+            >
               <div class="remote-view-bar-main truncate">
                 <span
                   class={`status-dot ${remoteViewIssue ? "dot-error" : "dot-remote"}`}
@@ -1071,7 +1535,7 @@ function App() {
               branches={store.branches}
               extMounts={sidebarExtMounts}
               activeExtKey={activeExtMount?.key ?? null}
-              activeTab={activeTab}
+              route={route}
               activeId={store.activeId}
               open={sidebarOpen}
               collapsed={sidebarCollapsed}
@@ -1084,26 +1548,16 @@ function App() {
               nodeNameById={nodeNameById}
               themePref={themePref}
               searchInputRef={searchInputRef}
-              onSelect={(id) => {
-                setActiveExtMount(null);
-                selectBranch(id);
-              }}
-              onOpenCanvas={() => {
-                setActiveExtMount(null);
-                setActiveTab("canvas");
-              }}
-              onSelectExt={(m) => setActiveExtMount(m)}
-              onCreate={() => {
-                setActiveExtMount(null);
-                void handleCreateBranch();
-              }}
-              onDelete={deleteBranch}
+              onSelectBranch={(id) => handleOpenBranch(id, "chat")}
+              onNavigateRoute={(next) => navigateRoute(next)}
+              onSelectExt={(m) => guardNavigation(() => setActiveExtMount(m))}
+              onCreate={() => guardNavigation(() => void handleCreateBranch())}
+              onRequestDeleteBranch={handleRequestDeleteBranch}
               onRenameBranch={handleRenameBranch}
               onForkBranch={handleForkBranch}
               onCompactBranch={handleCompactBranch}
               onLocateBranch={handleLocateBranchOnCanvas}
-              onOpenGlobalSearch={handleOpenGlobalSearch}
-              onOpenSkillsVfs={() => openSkillsModal("skills")}
+              onOpenCommandPalette={() => setPaletteOpen(true)}
               onCycleTheme={cycleTheme}
               onOpenSettingsTab={(tab) => openSettings(tab)}
               onToggleCollapse={toggleSidebarCollapse}
@@ -1116,10 +1570,11 @@ function App() {
               {activeExtMount && !SAFE_MODE ? (
                 <div class="ext-panel-shell">
                   <header class="ext-panel-head">
-                    <div class="row gap-1 truncate">
+                    <div class="row gap-2 truncate">
                       <button
                         type="button"
                         class={`btn-icon ${sidebarCollapsed ? "" : "mobile-only"}`}
+                        aria-label={t("Show branches")}
                         onClick={openSidebar}
                       >
                         <Icon n="sidebar" s={16} />
@@ -1128,7 +1583,11 @@ function App() {
                       <strong>{activeExtMount.label}</strong>
                       <span class="mono xs muted">{activeExtMount.extId}</span>
                     </div>
-                    <button type="button" class="btn-ghost btn-xs" onClick={() => setActiveExtMount(null)}>
+                    <button
+                      type="button"
+                      class="btn-ghost btn-xs"
+                      onClick={() => setActiveExtMount(null)}
+                    >
                       {t("Back to workspace")}
                     </button>
                   </header>
@@ -1146,30 +1605,47 @@ function App() {
               ) : showWorkspace ? (
                 <>
                   <TopBar
+                    route={route}
                     branch={activeBranch}
                     runningBranchCount={runningBranchCount}
                     runnerNodeName={
                       activeBranch?.runner_node_id
-                        ? nodeNameById.get(activeBranch.runner_node_id) || activeBranch.runner_node_id
+                        ? nodeNameById.get(activeBranch.runner_node_id) ||
+                          activeBranch.runner_node_id
                         : null
                     }
                     sseStatus={store.sseStatus}
                     sidebarCollapsed={sidebarCollapsed}
                     rightDrawerOpen={rightDrawerOpen}
-                    activeTab={activeTab}
+                    branchTab={branchTab}
+                    libraryTab={libraryTab}
+                    skillsCount={skillsCount}
                     itemCount={items.length}
                     branchActions={branchActionMounts}
-                    hasHiddenError={Boolean(branchErrKey && !branchErrVisible && !store.bannerErr)}
+                    hasHiddenError={Boolean(
+                      branchErrKey && !branchErrVisible && !store.bannerErr
+                    )}
                     onReopenError={() => setDismissedErrKey("")}
-                    onSelectTab={setActiveTab}
+                    onSelectBranchTab={setBranchTab}
+                    onSelectLibraryTab={(nextTab) => {
+                      if (nextTab === libraryTab) return;
+                      guardNavigation(() => setLibraryTab(nextTab));
+                    }}
+                    onJumpToActiveBranch={() => {
+                      if (activeBranch) handleOpenBranch(activeBranch.id, "chat");
+                    }}
                     onOpenBranchAction={(m) => setActionModalMount(m)}
                     onOpenSidebar={openSidebar}
                     onToggleRightDrawer={toggleRightDrawer}
-                    onOpenSearch={handleOpenGlobalSearch}
+                    onOpenCommandPalette={() => setPaletteOpen(true)}
                     onPatchBranch={patchBranch}
+                    onLocateBranch={handleLocateBranchOnCanvas}
                     onForkBranch={handleForkBranch}
                     onCompactBranch={handleCompactBranch}
+                    onOpenBranchUsage={openUsageForBranch}
+                    onRequestDeleteBranch={handleRequestDeleteBranch}
                   />
+
                   {effectiveBannerErr && parsedErr && (
                     <div class="status-banner" role="alert">
                       <div class="status-banner-row">
@@ -1201,16 +1677,18 @@ function App() {
                             <Icon n="copy" s={11} />
                             <span>{t("Copy")}</span>
                           </button>
-                          {activeBranch?.status === "paused" && activeBranch.last_error && !store.bannerErr && (
-                            <button
-                              type="button"
-                              class="btn-primary btn-xs"
-                              onClick={() => resumeBranch(activeBranch.id)}
-                            >
-                              <Icon n="play" s={11} />
-                              <span>{t("Resume")}</span>
-                            </button>
-                          )}
+                          {activeBranch?.status === "paused" &&
+                            activeBranch.last_error &&
+                            !store.bannerErr && (
+                              <button
+                                type="button"
+                                class="btn-primary btn-xs"
+                                onClick={() => resumeBranch(activeBranch.id)}
+                              >
+                                <Icon n="play" s={11} />
+                                <span>{t("Resume")}</span>
+                              </button>
+                            )}
                           <button
                             type="button"
                             class="btn-icon btn-xs"
@@ -1233,91 +1711,60 @@ function App() {
 
                   <div class="workspace-split">
                     <div class="workspace-main">
-                      {activeTab === "canvas" && (
+                      {route === "canvas" && (
                         <CanvasView
                           activeBranch={activeBranch}
                           hasModels={availableModelsCount > 0}
                           theme={resolvedTheme}
-                          refreshNonce={store.graphRefreshNonce + store.contextRefreshNonce + store.vfsRefreshNonce}
-                          searchOpen={canvasSearchOpen}
+                          refreshNonce={
+                            store.graphRefreshNonce +
+                            store.contextRefreshNonce +
+                            store.vfsRefreshNonce
+                          }
                           focusTarget={canvasFocusTarget}
-                          onCloseSearch={() => setCanvasSearchOpen(false)}
                           callsById={store.callsById}
                           activeModel={activeModel}
                           retryNotice={store.retryNotice}
-                          runNode={activeBranch ? store.runNodeByBid[activeBranch.id] || "" : ""}
+                          runNode={
+                            activeBranch ? store.runNodeByBid[activeBranch.id] || "" : ""
+                          }
                           nodeNameById={nodeNameById}
                           multiNode={clusterNodes.length > 1}
                           onSelectBranch={selectBranch}
+                          onOpenBranchChat={(bid) => handleOpenBranch(bid, "chat")}
                           onCreateBranch={handleCreateBranch}
                           onOpenModels={openModelsSettings}
-                          onOpenSkillsModal={openSkillsModal}
                           onRefreshGraph={bumpGraphRefresh}
                           onToast={showToast}
                         />
                       )}
 
-                      {activeTab === "chat" && activeBranch && (
-                        <div class={`chat-stage ${isChatEmpty ? "is-empty" : ""}`}>
-                          <Timeline
-                            branch={activeBranch}
-                            items={items}
-                            hasMore={store.hasMore}
-                            loadingMore={store.loadingMore}
-                            queuedIds={store.queuedIds}
-                            retryNotice={store.retryNotice}
-                            callsById={store.callsById}
-                            activeModel={activeModel}
-                            effortLabel={activeBranch.reasoning_effort}
-                            runNodeName={activeRunNodeName}
-                            nodeNameById={nodeNameById}
-                            multiNode={clusterNodes.length > 1}
-                            onLoadMore={loadMore}
-                            onWithdraw={withdrawActiveMsg}
-                            onOpenSettings={openModelsSettings}
-                            onForkFromItem={handleForkFromItem}
-                            onPinToCanvas={handlePinToCanvas}
-                            onToast={showToast}
-                          />
-                          <Composer
-                            branch={activeBranch}
-                            providers={store.providers}
-                            models={store.models}
-                            draft={store.composers[activeBranch.id] || emptyComposer()}
-                            uploading={Boolean(store.uploadingByBid[activeBranch.id])}
-                            sending={Boolean(store.sendingByBid[activeBranch.id])}
-                            tasks={store.tasks}
-                            tasksOpen={store.tasksOpen}
-                            onToggleTasksOpen={onToggleTasksOpen}
-                            queuedCount={store.queuedIds.size}
-                            summary={store.summary}
-                            items={items}
-                            callsById={store.callsById}
-                            graphRefreshNonce={store.graphRefreshNonce}
-                            vfsRefreshNonce={store.vfsRefreshNonce}
-                            skillsRefreshNonce={store.skillsRefreshNonce}
-                            clusterNodes={clusterNodes}
-                            hostNodeId={PROXIED_NODE_ID ? store.hostClusterStatus?.self.node_id : undefined}
-                            nodeNameById={nodeNameById}
-                            runNode={store.runNodeByBid[activeBranch.id] || ""}
-                            onChangeRunNode={onChangeRunNode}
-                            onChangeText={onChangeText}
-                            onUploadFiles={onUploadFiles}
-                            onRemoveAttachment={onRemoveAttachment}
-                            onAttachNodeRef={onAttachNodeRef}
-                            onRemoveNodeRef={onRemoveNodeRef}
-                            onSubmit={onSubmitComposer}
-                            onPause={(mode) => pauseBranch(activeBranch.id, mode)}
-                            onKillTask={(tid) => killTask(activeBranch.id, tid)}
-                            onPatchBranch={patchBranch}
-                            onOpenUsage={openUsageSettings}
-                            onOpenContext={() => setActiveTab("context")}
-                            onOpenModels={openModelsSettings}
-                          />
-                        </div>
+                      {route === "library" && (
+                        <LibraryView
+                          tab={libraryTab}
+                          selectedSkillHint={librarySkillHint}
+                          skillsRefreshNonce={store.skillsRefreshNonce}
+                          vfsRefreshNonce={store.vfsRefreshNonce}
+                          onSkillsCountChange={setSkillsCount}
+                          onDirtyChange={setLibraryDirty}
+                          onToast={showToast}
+                        />
                       )}
 
-                      {activeTab === "trace" && activeBranch && (
+                      {route === "usage" && (
+                        <UsageView
+                          models={store.models}
+                          branches={store.branches}
+                          nodeNameById={nodeNameById}
+                          branchFilter={usageBranchFilter}
+                          onChangeBranchFilter={setUsageBranchFilter}
+                          onOpenBranch={(bid) => handleOpenBranch(bid, "chat")}
+                        />
+                      )}
+
+                      {route === "branch" && activeBranch && branchTab === "chat" && renderChatStage(false)}
+
+                      {route === "branch" && activeBranch && branchTab === "trace" && (
                         <TraceView
                           key={activeBranch.id}
                           items={items}
@@ -1331,7 +1778,7 @@ function App() {
                         />
                       )}
 
-                      {activeTab === "context" && activeBranch && (
+                      {route === "branch" && activeBranch && branchTab === "context" && (
                         <ContextView
                           key={activeBranch.id}
                           branch={activeBranch}
@@ -1347,7 +1794,7 @@ function App() {
 
                     {rightDrawerOpen && (
                       <RightDrawer
-                        mode={activeTab === "canvas" ? "chat_companion" : "canvas_companion"}
+                        mode={drawerMode}
                         width={rightDrawerWidth}
                         theme={resolvedTheme}
                         activeBranch={activeBranch}
@@ -1359,72 +1806,19 @@ function App() {
                             localStorage.removeItem("mygo_right_drawer_open");
                           } catch {}
                         }}
-                        onOpenCanvas={() => setActiveTab("canvas")}
-                        onOpenChat={() => setActiveTab("chat")}
+                        onOpenCanvas={() => navigateRoute("canvas")}
+                        onOpenChat={() => {
+                          if (activeBranch) handleOpenBranch(activeBranch.id, "chat");
+                        }}
                         onCreateBranch={() => void handleCreateBranch()}
                         onReferenceNode={handleReferenceNode}
                         onOpenWorkbench={(nid) => setDrawerWorkbenchNodeId(nid)}
                         onLocateNode={handleLocateNodeOnCanvas}
-                        onDeleteNode={handleDeleteNodeFromDrawer}
+                        onDeleteNode={handleRequestDeleteNodeFromDrawer}
                         chatContent={
-                          activeTab === "canvas" && activeBranch ? (
-                            <div class={`chat-stage is-drawer ${isChatEmpty ? "is-empty" : ""}`}>
-                              <Timeline
-                                branch={activeBranch}
-                                items={items}
-                                hasMore={store.hasMore}
-                                loadingMore={store.loadingMore}
-                                queuedIds={store.queuedIds}
-                                retryNotice={store.retryNotice}
-                                callsById={store.callsById}
-                                activeModel={activeModel}
-                                effortLabel={activeBranch.reasoning_effort}
-                                runNodeName={activeRunNodeName}
-                                nodeNameById={nodeNameById}
-                                multiNode={clusterNodes.length > 1}
-                                onLoadMore={loadMore}
-                                onWithdraw={withdrawActiveMsg}
-                                onOpenSettings={openModelsSettings}
-                                onForkFromItem={handleForkFromItem}
-                                onPinToCanvas={handlePinToCanvas}
-                              />
-                              <Composer
-                                branch={activeBranch}
-                                providers={store.providers}
-                                models={store.models}
-                                draft={store.composers[activeBranch.id] || emptyComposer()}
-                                uploading={Boolean(store.uploadingByBid[activeBranch.id])}
-                                sending={Boolean(store.sendingByBid[activeBranch.id])}
-                                tasks={store.tasks}
-                                tasksOpen={store.tasksOpen}
-                                onToggleTasksOpen={onToggleTasksOpen}
-                                queuedCount={store.queuedIds.size}
-                                summary={store.summary}
-                                items={items}
-                                callsById={store.callsById}
-                                graphRefreshNonce={store.graphRefreshNonce}
-                                vfsRefreshNonce={store.vfsRefreshNonce}
-                                skillsRefreshNonce={store.skillsRefreshNonce}
-                                clusterNodes={clusterNodes}
-                                hostNodeId={PROXIED_NODE_ID ? store.hostClusterStatus?.self.node_id : undefined}
-                                nodeNameById={nodeNameById}
-                                runNode={store.runNodeByBid[activeBranch.id] || ""}
-                                onChangeRunNode={onChangeRunNode}
-                                onChangeText={onChangeText}
-                                onUploadFiles={onUploadFiles}
-                                onRemoveAttachment={onRemoveAttachment}
-                                onAttachNodeRef={onAttachNodeRef}
-                                onRemoveNodeRef={onRemoveNodeRef}
-                                onSubmit={onSubmitComposer}
-                                onPause={(mode) => pauseBranch(activeBranch.id, mode)}
-                                onKillTask={(tid) => killTask(activeBranch.id, tid)}
-                                onPatchBranch={patchBranch}
-                                onOpenUsage={openUsageSettings}
-                                onOpenContext={() => setActiveTab("context")}
-                                onOpenModels={openModelsSettings}
-                              />
-                            </div>
-                          ) : undefined
+                          drawerMode === "chat_companion" && activeBranch
+                            ? renderChatStage(true)
+                            : undefined
                         }
                       />
                     )}
@@ -1448,9 +1842,11 @@ function App() {
                     {availableModelsCount === 0 ? (
                       <>
                         <p class="muted">
-                          {t("No available models configured yet — open Settings to add a provider and model.")}
+                          {t(
+                            "No available models configured yet — open Settings to add a provider and model."
+                          )}
                         </p>
-                        <div class="row gap-1">
+                        <div class="row gap-2">
                           <button
                             type="button"
                             class="btn-primary"
@@ -1462,7 +1858,7 @@ function App() {
                           <button
                             type="button"
                             class="btn-ghost"
-                            onClick={() => setActiveTab("canvas")}
+                            onClick={() => navigateRoute("canvas")}
                           >
                             <Icon n="network" s={14} />
                             <span>{t("Open Canvas")}</span>
@@ -1471,15 +1867,27 @@ function App() {
                       </>
                     ) : (
                       <>
-                        <p class="muted">{t("Select a branch from the sidebar, create a new one, or explore the global canvas.")}</p>
-                        <div class="row gap-1">
-                          <button type="button" class="btn-primary" onClick={() => void handleCreateBranch()}>
+                        <p class="muted">
+                          {t(
+                            "Select a branch from the sidebar, create a new one, or explore the global canvas."
+                          )}
+                        </p>
+                        <div class="row gap-2">
+                          <button
+                            type="button"
+                            class="btn-primary"
+                            onClick={() => void handleCreateBranch()}
+                          >
                             <Icon n="plus" s={14} />
-                            <span>{t("New Branch")}</span>
+                            <span>{t("New Chat")}</span>
                           </button>
-                          <button type="button" class="btn-ghost" onClick={() => setActiveTab("canvas")}>
+                          <button
+                            type="button"
+                            class="btn-ghost"
+                            onClick={() => navigateRoute("canvas")}
+                          >
                             <Icon n="network" s={14} />
-                            <span>{t("Canvas")}</span>
+                            <span>{t("Spatial Canvas")}</span>
                           </button>
                         </div>
                       </>
@@ -1489,15 +1897,25 @@ function App() {
               )}
             </main>
 
+            <CommandPalette
+              open={paletteOpen}
+              branches={store.branches}
+              activeBranchId={store.activeId}
+              actions={paletteActions}
+              onSelectBranch={(bid) => handleOpenBranch(bid, "chat")}
+              onLocateNode={handleLocateNodeOnCanvas}
+              onLocateCommit={(cardId) => handleLocateCommitOnCanvas(cardId)}
+              onOpenSkill={(name) => openLibrary("skills", name)}
+              onClose={() => setPaletteOpen(false)}
+            />
+
             <Settings
               open={settingsState.open}
               providers={store.providers}
               models={store.models}
               extensions={store.extensions}
-              branches={store.branches}
               clusterStatus={store.clusterStatus}
               hostClusterStatus={store.hostClusterStatus}
-              nodeNameById={nodeNameById}
               mcpRefreshNonce={store.mcpRefreshNonce}
               themePref={themePref}
               localePref={localePref}
@@ -1506,7 +1924,6 @@ function App() {
               updateChecking={store.updateChecking}
               updateCheckErr={store.updateCheckErr}
               initialTab={settingsState.tab}
-              initialBranchFilter={settingsState.branchFilter}
               onOpenChangelog={() => setChangelogOpen(true)}
               onSetThemePref={setThemePrefState}
               onSetLocalePref={setLocalePrefState}
@@ -1520,15 +1937,6 @@ function App() {
               open={changelogOpen}
               updateCheck={store.updateCheck}
               onClose={() => setChangelogOpen(false)}
-            />
-            <SkillsVfsModal
-              open={skillsModal.open}
-              initialTab={skillsModal.tab}
-              initialSkillName={skillsModal.skillName}
-              skillsRefreshNonce={store.skillsRefreshNonce}
-              vfsRefreshNonce={store.vfsRefreshNonce}
-              onToast={showToast}
-              onClose={() => setSkillsModal((prev) => ({ ...prev, open: false }))}
             />
             <ArtifactWorkbench
               nodeId={drawerWorkbenchNodeId}
@@ -1563,7 +1971,12 @@ function App() {
                       : actionModalMount?.label || t("Extension panel")}
                   </span>
                 </div>
-                <button type="button" class="btn-icon btn-xs" aria-label={t("Close")} onClick={() => setActionModalMount(null)}>
+                <button
+                  type="button"
+                  class="btn-icon btn-xs"
+                  aria-label={t("Close")}
+                  onClick={() => setActionModalMount(null)}
+                >
                   <Icon n="x" s={14} />
                 </button>
               </div>
@@ -1595,14 +2008,20 @@ function App() {
             >
               <div class="modal-head">
                 <span class="modal-title">
-                  {store.restartState === "reauth" ? t("Service restarted") : t("Restarting service")}
+                  {store.restartState === "reauth"
+                    ? t("Service restarted")
+                    : t("Restarting service")}
                 </span>
               </div>
               <div class="modal-body no-scrollbar">
                 {store.restartState === "restarting" ? (
                   <div class="tab-stack">
                     <div class="thinking-row" style="padding:0">
-                      <span class="dots" aria-hidden="true"><i /><i /><i /></span>
+                      <span class="dots" aria-hidden="true">
+                        <i />
+                        <i />
+                        <i />
+                      </span>
                       <span>
                         {store.restartTargetVersion
                           ? `${t("Updating to")} ${store.restartTargetVersion}…`
@@ -1616,10 +2035,16 @@ function App() {
                 ) : PROXIED_NODE_ID ? (
                   <div class="tab-stack">
                     <p class="small" style="margin:0">
-                      {t("Remote node did not reconnect in time. Check the node or switch back to your local node.")}
+                      {t(
+                        "Remote node did not reconnect in time. Check the node or switch back to your local node."
+                      )}
                     </p>
                     <div class="row gap-1">
-                      <button type="button" class="btn-primary btn-sm" onClick={() => location.reload()}>
+                      <button
+                        type="button"
+                        class="btn-primary btn-sm"
+                        onClick={() => location.reload()}
+                      >
                         {t("Retry")}
                       </button>
                       <a class="btn-ghost btn-sm" href={nodeWebuiUrl(null)}>
@@ -1630,10 +2055,16 @@ function App() {
                 ) : (
                   <div class="tab-stack">
                     <p class="small" style="margin:0">
-                      {t("The service restarted with a new session token. Run mygo webui (or open WebUI from the tray) to sign in automatically, or enter the new token manually.")}
+                      {t(
+                        "The service restarted with a new session token. Run mygo webui (or open WebUI from the tray) to sign in automatically, or enter the new token manually."
+                      )}
                     </p>
                     <div class="row gap-1">
-                      <button type="button" class="btn-primary btn-sm" onClick={dismissRestartOverlay}>
+                      <button
+                        type="button"
+                        class="btn-primary btn-sm"
+                        onClick={dismissRestartOverlay}
+                      >
                         {t("Sign in again")}
                       </button>
                     </div>
@@ -1641,6 +2072,15 @@ function App() {
                 )}
               </div>
             </ModalDialog>
+            <ConfirmDialog
+              open={Boolean(confirmState)}
+              title={confirmState?.title || ""}
+              description={confirmState?.description}
+              confirmLabel={confirmState?.confirmLabel || t("Delete")}
+              danger={confirmState?.danger ?? true}
+              onConfirm={() => confirmState?.onConfirm()}
+              onCancel={() => setConfirmState(null)}
+            />
             <ToastHost toasts={store.toasts} />
           </div>
         </div>

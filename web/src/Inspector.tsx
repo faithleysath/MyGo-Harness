@@ -6,7 +6,7 @@ import { formatBytes, formatShortTimeLoc, useI18n, utf8ByteLength } from "./i18n
 import { useDraft } from "./appStore.ts";
 import { Icon } from "./Icons.tsx";
 import { ContentBlocks, extractMessageText, extractReasoningText } from "./Timeline.tsx";
-import { CopyBtn, Lightbox } from "./ui.tsx";
+import { CopyBtn, EmptyState, Lightbox, SkeletonLines, Spinner } from "./ui.tsx";
 import type {
   BranchInfo,
   CallsSummary,
@@ -255,10 +255,29 @@ function InspectorShell({
       <div class="inspector-scroll">
         <div class="inspector-inner">
           {topBanner}
-          {loading && totalCount === 0 && <div class="empty-hint">{t("Loading…")}</div>}
-          {!loading && totalCount === 0 && !tail && <div class="empty-hint">{emptyText}</div>}
+          {loading && totalCount === 0 && <SkeletonLines rows={6} />}
+          {!loading && totalCount === 0 && !tail && (
+            <EmptyState icon="layers" title={emptyText} />
+          )}
           {totalCount > 0 && filtered.length === 0 && (
-            <div class="empty-hint">{t("No matching records")}</div>
+            <EmptyState
+              compact
+              icon="search"
+              title={t("No matching records")}
+              description={t("Try clearing the search query or switching the type filter.")}
+              actions={
+                <button
+                  type="button"
+                  class="btn-ghost btn-xs"
+                  onClick={() => {
+                    setKindFilter("all");
+                    setQuery("");
+                  }}
+                >
+                  {t("Reset filters")}
+                </button>
+              }
+            />
           )}
 
           {filtered.map((row) => (
@@ -613,7 +632,7 @@ export function ContextView({
           disabled={loading}
           onClick={() => setReloadNonce((n) => n + 1)}
         >
-          <Icon n="refresh" s={12} />
+          {loading ? <Spinner size={12} /> : <Icon n="refresh" s={12} />}
           <span>{t("Refresh")}</span>
         </button>
       }

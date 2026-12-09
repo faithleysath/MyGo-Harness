@@ -1,30 +1,36 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
 import { useI18n } from "./i18n.ts";
-import type { LocalePref } from "./i18n.ts";
-import { Icon } from "./Icons.tsx";
+import type { LocalePref, Msg } from "./i18n.ts";
+import { Icon, type IconName } from "./Icons.tsx";
 import { ClusterTab } from "./settings/ClusterTab.tsx";
 import { ExtensionsTab } from "./settings/ExtensionsTab.tsx";
 import { GeneralTab } from "./settings/GeneralTab.tsx";
 import { McpTab } from "./settings/McpTab.tsx";
 import { ModelsTab } from "./settings/ModelsTab.tsx";
-import { UsageTab } from "./settings/UsageTab.tsx";
-import type { BranchInfo, ClusterStatus, ExtensionSummary, ModelInfo, ProviderInfo, SystemInfo, ThemePref, UpdateCheck } from "./types.ts";
+import { SystemTab } from "./settings/SystemTab.tsx";
+import type {
+  ClusterStatus,
+  ExtensionSummary,
+  ModelInfo,
+  ProviderInfo,
+  SystemInfo,
+  ThemePref,
+  UpdateCheck,
+} from "./types.ts";
 import { ModalDialog } from "./ui.tsx";
 import type { ToastItem } from "./ui.tsx";
 
 type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;
 
-export type SettingsTabId = "models" | "mcp" | "extensions" | "cluster" | "usage" | "general";
+export type SettingsTabId = "models" | "mcp" | "extensions" | "cluster" | "general" | "system";
 
 export interface SettingsProps {
   open: boolean;
   providers: ProviderInfo[];
   models: ModelInfo[];
   extensions: ExtensionSummary[];
-  branches: BranchInfo[];
   clusterStatus?: ClusterStatus | null;
   hostClusterStatus?: ClusterStatus | null;
-  nodeNameById?: Map<string, string>;
   mcpRefreshNonce: number;
   themePref: ThemePref;
   localePref: LocalePref;
@@ -33,7 +39,6 @@ export interface SettingsProps {
   updateChecking: boolean;
   updateCheckErr: string;
   initialTab?: SettingsTabId;
-  initialBranchFilter?: string;
   onOpenChangelog: () => void;
   onSetThemePref: (pref: ThemePref) => void;
   onSetLocalePref: (pref: LocalePref) => void;
@@ -44,15 +49,18 @@ export interface SettingsProps {
   onClose: () => void;
 }
 
+interface NavGroup {
+  labelKey: Msg;
+  items: Array<{ id: SettingsTabId; labelKey: Msg; icon: IconName; dot?: boolean }>;
+}
+
 export function Settings({
   open,
   providers,
   models,
   extensions,
-  branches,
   clusterStatus,
   hostClusterStatus,
-  nodeNameById,
   mcpRefreshNonce,
   themePref,
   localePref,
@@ -61,7 +69,6 @@ export function Settings({
   updateChecking,
   updateCheckErr,
   initialTab,
-  initialBranchFilter,
   onOpenChangelog,
   onSetThemePref,
   onSetLocalePref,
@@ -88,14 +95,35 @@ export function Settings({
 
   const hasUpdate = Boolean(updateCheck?.update_available);
 
-  const tabs = [
-    { id: "models" as const, label: t("Models & Providers"), icon: "sliders" as const },
-    { id: "mcp" as const, label: t("MCP Servers"), icon: "plug" as const },
-    { id: "extensions" as const, label: t("Extensions"), icon: "bolt" as const },
-    { id: "cluster" as const, label: t("Cluster"), icon: "globe" as const },
-    { id: "usage" as const, label: t("Usage & Cost"), icon: "chart" as const },
-    { id: "general" as const, label: t("General"), icon: "settings" as const, dot: hasUpdate },
+  const navGroups: NavGroup[] = [
+    {
+      labelKey: "AI & Capabilities",
+      items: [
+        { id: "models", labelKey: "Models & Providers", icon: "sliders" },
+        { id: "mcp", labelKey: "MCP Servers", icon: "plug" },
+        { id: "extensions", labelKey: "Extensions", icon: "bolt" },
+      ],
+    },
+    {
+      labelKey: "Network & Sync",
+      items: [{ id: "cluster", labelKey: "Cluster", icon: "globe" }],
+    },
+    {
+      labelKey: "Preferences & System",
+      items: [
+        { id: "general", labelKey: "General", icon: "settings" },
+        { id: "system", labelKey: "System & Updates", icon: "activity", dot: hasUpdate },
+      ],
+    },
   ];
+
+  const activeTitle = (() => {
+    for (const g of navGroups) {
+      const hit = g.items.find((it) => it.id === tab);
+      if (hit) return t(hit.labelKey);
+    }
+    return t("Settings");
+  })();
 
   return (
     <ModalDialog
@@ -106,28 +134,37 @@ export function Settings({
       closeOnBackdrop={!editingForm}
     >
       <div class="modal-head">
-        <span class="modal-title">{t("Settings")}</span>
+        <div class="row gap-2">
+          <span class="modal-title">{t("Settings")}</span>
+          <span class="meta-div" aria-hidden="true" />
+          <span class="small muted">{activeTitle}</span>
+        </div>
         <button type="button" class="btn-icon" aria-label={t("Close settings")} onClick={onClose}>
           <Icon n="x" s={16} />
         </button>
       </div>
       <div class="settings-shell">
         <nav class="settings-nav no-scrollbar" aria-label={t("Settings")}>
-          {tabs.map((tb) => (
-            <button
-              key={tb.id}
-              type="button"
-              class={`tab-btn ${tab === tb.id ? "active" : ""}`}
-              aria-current={tab === tb.id ? "page" : undefined}
-              onClick={() => {
-                setTab(tb.id);
-                setEditingForm(false);
-              }}
-            >
-              <Icon n={tb.icon} s={14} />
-              <span class="truncate">{tb.label}</span>
-              {"dot" in tb && tb.dot && <span class="nav-dot" aria-hidden="true" />}
-            </button>
+          {navGroups.map((group) => (
+            <div key={group.labelKey} class="settings-nav-group">
+              <div class="settings-nav-heading">{t(group.labelKey)}</div>
+              {group.items.map((tb) => (
+                <button
+                  key={tb.id}
+                  type="button"
+                  class={`tab-btn ${tab === tb.id ? "active" : ""}`}
+                  aria-current={tab === tb.id ? "page" : undefined}
+                  onClick={() => {
+                    setTab(tb.id);
+                    setEditingForm(false);
+                  }}
+                >
+                  <Icon n={tb.icon} s={14} />
+                  <span class="truncate">{t(tb.labelKey)}</span>
+                  {tb.dot && <span class="nav-dot" aria-hidden="true" />}
+                </button>
+              ))}
+            </div>
           ))}
         </nav>
         <div class="modal-body no-scrollbar">
@@ -162,27 +199,24 @@ export function Settings({
               onToast={onToast}
             />
           )}
-          {tab === "usage" && (
-            <UsageTab
-              models={models}
-              branches={branches}
-              nodeNameById={nodeNameById}
-              initialBranchId={initialBranchFilter}
-            />
-          )}
           {tab === "general" && (
             <GeneralTab
               themePref={themePref}
               localePref={localePref}
+              onSetThemePref={onSetThemePref}
+              onSetLocalePref={onSetLocalePref}
+              onToast={onToast}
+              onSignOut={onSignOut}
+            />
+          )}
+          {tab === "system" && (
+            <SystemTab
               systemInfo={systemInfo}
               updateCheck={updateCheck}
               updateChecking={updateChecking}
               updateCheckErr={updateCheckErr}
               onOpenChangelog={onOpenChangelog}
-              onSetThemePref={onSetThemePref}
-              onSetLocalePref={onSetLocalePref}
               onToast={onToast}
-              onSignOut={onSignOut}
             />
           )}
         </div>

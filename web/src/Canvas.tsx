@@ -2,7 +2,7 @@ import type { ComponentChildren, TargetedKeyboardEvent } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { apiFetch, errorMessage, formatCost, makeIdempotencyKey, scopedStorageKey } from "./api.ts";
 import { ArtifactWorkbench } from "./ArtifactWorkbench.tsx";
-import { CanvasSearchModal, CanvasTurnDetailModal, NodeCommentsModal } from "./CanvasModals.tsx";
+import { CanvasTurnDetailModal, NodeCommentsModal } from "./CanvasModals.tsx";
 import { useI18n } from "./i18n.ts";
 import type { Locale } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
@@ -16,13 +16,12 @@ import type {
   GraphBranchPointer,
   GraphCardView,
   GraphEdgeView,
-  GraphSearchResult,
   LlmCallInfo,
   ModelInfo,
   NodeKindDescriptor,
   RetryNotice,
 } from "./types.ts";
-import { ContextMenu, ModalDialog, shouldAllowNativeContextMenu, useImeGuard } from "./ui.tsx";
+import { ConfirmDialog, ContextMenu, ModalDialog, Spinner, shouldAllowNativeContextMenu, useImeGuard } from "./ui.tsx";
 import type { ContextMenuItem, ContextMenuState } from "./ui.tsx";
 
 const CARD_W = 296;
@@ -438,9 +437,7 @@ export interface CanvasViewProps {
   hasModels: boolean;
   theme: "light" | "dark";
   refreshNonce: number;
-  searchOpen: boolean;
-  focusTarget?: { id: string; kind: "node" | "branch"; nonce: number } | null;
-  onCloseSearch: () => void;
+  focusTarget?: { id: string; kind: "node" | "branch" | "card"; nonce: number } | null;
   callsById: Map<string, LlmCallInfo>;
   activeModel?: ModelInfo;
   retryNotice: RetryNotice | null;
@@ -448,9 +445,9 @@ export interface CanvasViewProps {
   nodeNameById?: Map<string, string>;
   multiNode?: boolean;
   onSelectBranch: (bid: string) => void;
+  onOpenBranchChat?: (bid: string) => void;
   onCreateBranch: (opts?: { title?: string; from_branch_id?: string; head_commit_id?: string; select?: boolean }) => Promise<BranchInfo | null>;
   onOpenModels: () => void;
-  onOpenSkillsModal: (tab?: "skills" | "vfs", skillName?: string | null) => void;
   onRefreshGraph: () => void;
   onToast: (text: string, tone?: "default" | "ok" | "danger") => void;
 }
@@ -460,9 +457,7 @@ export function CanvasView({
   hasModels,
   theme,
   refreshNonce,
-  searchOpen,
   focusTarget,
-  onCloseSearch,
   callsById,
   activeModel,
   retryNotice,
@@ -470,9 +465,9 @@ export function CanvasView({
   nodeNameById,
   multiNode,
   onSelectBranch,
+  onOpenBranchChat,
   onCreateBranch,
   onOpenModels,
-  onOpenSkillsModal,
   onRefreshGraph,
   onToast,
 }: CanvasViewProps) {
@@ -510,6 +505,11 @@ export function CanvasView({
   const [pendingArtifactDrop, setPendingArtifactDrop] = useState<PendingArtifactDrop | null>(null);
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<
+    | { kind: "live_node"; node: CanvasNodeView }
+    | { kind: "orphan_card"; card: GraphCardView }
+    | null
+  >(null);
 
   // Drag position / resize overrides & measured heights
   const [localPos, setLocalPos] = useState<Record<string, { x: number; y: number }>>({});
@@ -907,6 +907,13 @@ export function CanvasView({
       setSelectedCardId(focusTarget.id);
       return;
     }
+    if (focusTarget.kind === "card") {
+      const target = cardById.get(focusTarget.id) || cardByCommitId.get(focusTarget.id);
+      const cid = target?.card_id || focusTarget.id;
+      flyToAny(cid);
+      setSelectedCardId(cid);
+      return;
+    }
     const ptr = graphBranches.find((b) => b.id === focusTarget.id);
     const targetCardId =
       ptr?.head_card_id || (ptr?.head_commit_id ? cardByCommitId.get(ptr.head_commit_id)?.card_id : null);
@@ -916,7 +923,7 @@ export function CanvasView({
     } else {
       fitView();
     }
-  }, [focusTarget, graph, graphBranches, cardByCommitId, flyToAny, fitView]);
+  }, [focusTarget, graph, graphBranches, cardById, cardByCommitId, flyToAny, fitView]);
 
   const persistLiveNodeLayout = useCallback(
     async (layouts: Array<{ id: string; x: number; y: number; w?: number; h?: number }>) => {
@@ -1363,12 +1370,11 @@ export function CanvasView({
         setSelectedEdge(null);
         setSelectedCardId(null);
         setCtxMenu(null);
-      } else if ((e.key === "Delete" || e.key === "Backspace") && selectedCardId && !workbenchNodeId && !commentsNode && !detailCard && !searchOpen && !pendingArtifactDrop) {
+      } else if ((e.key === "Delete" || e.key === "Backspace") && selectedCardId && !workbenchNodeId && !commentsNode && !detailCard && !pendingArtifactDrop && !pendingDelete) {
         const liveTarget = liveNodeById.get(selectedCardId);
         if (liveTarget) {
           e.preventDefault();
-          setSelectedCardId(null);
-          void handleDeleteLiveNode(liveTarget);
+          setPendingDelete({ kind: "live_node", node: liveTarget });
           return;
         }
         const draftTarget = draftsRef.current.find((d) => d.id === selectedCardId);
@@ -1382,7 +1388,7 @@ export function CanvasView({
         if (commitTarget) {
           e.preventDefault();
           if (!commitTarget.attached) {
-            void handleDeleteOrphanCard(commitTarget);
+            setPendingDelete({ kind: "orphan_card", card: commitTarget });
           } else {
             onToast(
               t("Attached history turns cannot be deleted directly. Right-click to collapse or revert, or delete the conversation."),
@@ -1408,7 +1414,7 @@ export function CanvasView({
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, [fitView, zoomAround, selectedCardId, workbenchNodeId, commentsNode, detailCard, searchOpen, pendingArtifactDrop, liveNodeById, cardById, handleDeleteLiveNode, handleDeleteOrphanCard, onToast, t]);
+  }, [fitView, zoomAround, selectedCardId, workbenchNodeId, commentsNode, detailCard, pendingArtifactDrop, pendingDelete, liveNodeById, cardById, onToast, t]);
 
   const onViewportWheel = (e: WheelEvent) => {
     const target = e.target as HTMLElement | null;
@@ -1978,34 +1984,6 @@ export function CanvasView({
     }
   }, [selectedEdge, onRefreshGraph, onToast, t]);
 
-  const handleSearchSelect = useCallback(
-    (res: GraphSearchResult | { type: "draft"; id: string }) => {
-      if (res.type === "draft") {
-        flyToAny(res.id);
-        return;
-      }
-      if (res.type === "node") {
-        flyToAny(res.node_id || res.id);
-        return;
-      }
-      if (res.type === "skill") {
-        onOpenSkillsModal("skills", res.id);
-        return;
-      }
-      if (res.type === "branch") {
-        onSelectBranch(res.id);
-        const targetCard = res.commit_id ? cardByCommitId.get(res.commit_id) : undefined;
-        if (targetCard) flyToAny(targetCard.card_id);
-        return;
-      }
-      const targetCard =
-        (res.card_id ? cardById.get(res.card_id) : undefined) ||
-        (res.commit_id ? cardByCommitId.get(res.commit_id) : undefined);
-      if (targetCard) flyToAny(targetCard.card_id);
-    },
-    [onSelectBranch, onOpenSkillsModal, cardByCommitId, cardById, flyToAny]
-  );
-
   const gridSize = Math.max(12, Math.round(24 * cam.scale));
   const bgPos = `${Math.round(cam.tx)}px ${Math.round(cam.ty)}px`;
   const totalCount = cards.length + liveNodes.length + drafts.length;
@@ -2425,10 +2403,7 @@ export function CanvasView({
                     icon: "trash",
                     shortcut: "⌫",
                     danger: true,
-                    onSelect: () => {
-                      setSelectedCardId(null);
-                      void handleDeleteLiveNode(n);
-                    },
+                    onSelect: () => setPendingDelete({ kind: "live_node", node: n }),
                   });
                   setCtxMenu({ x: e.clientX, y: e.clientY, ariaLabel: n.title || t("Context menu"), items });
                 }}
@@ -2439,7 +2414,7 @@ export function CanvasView({
                 onOpenWorkbench={(id) => setWorkbenchNodeId(id)}
                 onOpenComments={(node) => setCommentsNode(node)}
                 onForkArtifact={(node) => void handleForkArtifactNode(node)}
-                onDelete={(node) => void handleDeleteLiveNode(node)}
+                onDelete={(node) => setPendingDelete({ kind: "live_node", node })}
                 onRefreshGraph={onRefreshGraph}
                 onToast={onToast}
               />
@@ -2557,7 +2532,7 @@ export function CanvasView({
                       icon: "trash",
                       shortcut: "⌫",
                       danger: true,
-                      onSelect: () => void handleDeleteOrphanCard(card),
+                      onSelect: () => setPendingDelete({ kind: "orphan_card", card }),
                     });
                   }
                   setCtxMenu({ x: e.clientX, y: e.clientY, ariaLabel: cardTitle, items: menuItems });
@@ -2579,10 +2554,14 @@ export function CanvasView({
                           key={br.id}
                           type="button"
                           class={`head-ribbon ${isAct ? "is-active" : ""}`}
-                          title={`${br.title || br.id} (${br.status})`}
+                          title={`${br.title || br.id} (${br.status}) — ${t("Double-click to open chat")}`}
                           onClick={(e) => {
                             e.stopPropagation();
                             onSelectBranch(br.id);
+                          }}
+                          onDblClick={(e) => {
+                            e.stopPropagation();
+                            onOpenBranchChat?.(br.id);
                           }}
                         >
                           <span class={`status-dot ${dotCls}`} aria-hidden="true" />
@@ -2636,7 +2615,7 @@ export function CanvasView({
                         onPointerDown={(e) => e.stopPropagation()}
                         onClick={(e) => {
                           e.stopPropagation();
-                          void handleDeleteOrphanCard(card);
+                          setPendingDelete({ kind: "orphan_card", card });
                         }}
                       >
                         <Icon n="trash" s={12} />
@@ -3143,6 +3122,15 @@ export function CanvasView({
           </div>
         )}
 
+        {loading && totalCount === 0 && (
+          <div class="canvas-empty">
+            <div class="row gap-2 muted small">
+              <Spinner size={14} />
+              <span>{t("Loading…")}</span>
+            </div>
+          </div>
+        )}
+
         {/* Minimal, Serene Empty State */}
         {!loading && totalCount === 0 && (
           <div class="canvas-empty">
@@ -3287,12 +3275,33 @@ export function CanvasView({
         onClose={() => setDetailCard(null)}
       />
 
-      {/* ⌘K Search Command Palette */}
-      <CanvasSearchModal
-        open={searchOpen}
-        localDrafts={drafts.map((d) => ({ id: d.id, title: d.title, sub: d.text.slice(0, 48) || d.kind }))}
-        onSelectResult={handleSearchSelect}
-        onClose={onCloseSearch}
+      {/* Destructive Canvas Node / Turn Delete Guard */}
+      <ConfirmDialog
+        open={Boolean(pendingDelete)}
+        title={
+          pendingDelete?.kind === "live_node"
+            ? `${t("Delete")} "${pendingDelete.node.title || pendingDelete.node.kind}"?`
+            : t("Delete history card?")
+        }
+        description={
+          pendingDelete?.kind === "live_node"
+            ? t("This permanently deletes the canvas node and its linked comments from the workspace.")
+            : t("This permanently removes this unattached turn card from history.")
+        }
+        confirmLabel={t("Delete permanently")}
+        danger
+        onConfirm={async () => {
+          const target = pendingDelete;
+          if (!target) return;
+          setSelectedCardId(null);
+          if (target.kind === "live_node") {
+            await handleDeleteLiveNode(target.node);
+          } else {
+            await handleDeleteOrphanCard(target.card);
+          }
+          setPendingDelete(null);
+        }}
+        onCancel={() => setPendingDelete(null)}
       />
     </div>
   );

@@ -15,7 +15,9 @@ import {
 } from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import { Icon, type IconName } from "./Icons.tsx";
-import { CopyBtn } from "./ui.tsx";
+import { CopyBtn, MenuSelect, Spinner, useImeGuard } from "./ui.tsx";
+import type { MenuSelectOption } from "./ui.tsx";
+
 import type {
   ActiveTask,
   BranchDiagnostics,
@@ -31,8 +33,6 @@ import type {
   SkillSummary,
   VfsEntryInfo,
 } from "./types.ts";
-import { MenuSelect, useImeGuard } from "./ui.tsx";
-import type { MenuSelectOption } from "./ui.tsx";
 
 function formatRem(sec: number | null | undefined): string {
   if (sec == null) return "";
@@ -421,6 +421,14 @@ export function Composer({
     setDiagErr("");
     setCaretPos(0);
     setDismissedSig("");
+    if (
+      items.length === 0 &&
+      typeof window !== "undefined" &&
+      window.innerWidth > 768 &&
+      !document.querySelector("dialog[open]")
+    ) {
+      requestAnimationFrame(() => taRef.current?.focus({ preventScroll: true }));
+    }
   }, [branch.id]);
 
   useEffect(() => {
@@ -1085,7 +1093,7 @@ export function Composer({
                 aria-label={t("Steer")}
                 onClick={() => onSubmit(branch.id, false)}
               >
-                <Icon n="arrowUp" />
+                {busy ? <Spinner size={14} /> : <Icon n="arrowUp" />}
               </button>
             ) : hasPayload ? (
               <button
@@ -1096,7 +1104,7 @@ export function Composer({
                 aria-label={t("Send & Run")}
                 onClick={() => onSubmit(branch.id, true)}
               >
-                <Icon n="arrowUp" />
+                {busy ? <Spinner size={14} /> : <Icon n="arrowUp" />}
               </button>
             ) : (
               <button
@@ -1107,7 +1115,7 @@ export function Composer({
                 aria-label={branch.status === "paused" ? t("Resume") : t("Run")}
                 onClick={() => onSubmit(branch.id, true)}
               >
-                <Icon n="play" s={13} />
+                {busy ? <Spinner size={14} /> : <Icon n="play" s={13} />}
               </button>
             )}
           </div>

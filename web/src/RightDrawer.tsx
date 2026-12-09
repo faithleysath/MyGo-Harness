@@ -6,7 +6,7 @@ import { formatRelTimeLoc, useI18n } from "./i18n.ts";
 import { Icon, type IconName } from "./Icons.tsx";
 import { Markdown } from "./markdown.tsx";
 import type { BranchInfo, CanvasNodeDetailResp, CanvasNodeView, ComposerNodeRef } from "./types.ts";
-import { ContextMenu, shouldAllowNativeContextMenu } from "./ui.tsx";
+import { ContextMenu, EmptyState, SkeletonLines, shouldAllowNativeContextMenu } from "./ui.tsx";
 import type { ContextMenuItem, ContextMenuState } from "./ui.tsx";
 
 export const RIGHT_DRAWER_DEFAULT_WIDTH = 420;
@@ -260,14 +260,18 @@ export function RightDrawer({
           {activeBranch ? (
             <div class="right-drawer-chat">{chatContent}</div>
           ) : (
-            <div class="right-drawer-empty">
-              <Icon n="chat" s={24} cls="muted" />
-              <p class="muted small">{t("Start a chat to collaborate alongside your canvas.")}</p>
-              <button type="button" class="btn-primary btn-sm" onClick={onCreateBranch}>
-                <Icon n="plus" s={13} />
-                <span>{t("New Chat")}</span>
-              </button>
-            </div>
+            <EmptyState
+              compact
+              icon="chat"
+              title={t("Chat Companion")}
+              description={t("Start a chat to collaborate alongside your workspace.")}
+              actions={
+                <button type="button" class="btn-primary btn-sm" onClick={onCreateBranch}>
+                  <Icon n="plus" s={13} />
+                  <span>{t("New Chat")}</span>
+                </button>
+              }
+            />
           )}
         </div>
       ) : (
@@ -362,18 +366,23 @@ export function RightDrawer({
               <div class="right-drawer-list no-scrollbar">
                 {err && <div class="err-inline small">{err}</div>}
                 {loading && nodes.length === 0 && (
-                  <div class="right-drawer-empty muted small">{t("Loading…")}</div>
+                  <div style="padding:8px">
+                    <SkeletonLines rows={4} compact />
+                  </div>
                 )}
                 {!loading && filteredNodes.length === 0 && (
-                  <div class="right-drawer-empty">
-                    <Icon n="layout" s={22} cls="muted" />
-                    <strong class="small">{t("No canvas items yet")}</strong>
-                    <p class="muted small">{t("Create a note or artifact on the canvas, or pin any reply here.")}</p>
-                    <button type="button" class="btn-ghost btn-sm" onClick={onOpenCanvas}>
-                      <Icon n="network" s={13} />
-                      <span>{t("Open Canvas")}</span>
-                    </button>
-                  </div>
+                  <EmptyState
+                    compact
+                    icon="layout"
+                    title={t("No canvas items yet")}
+                    description={t("Create a note or artifact on the canvas, or pin any reply here.")}
+                    actions={
+                      <button type="button" class="btn-ghost btn-sm" onClick={onOpenCanvas}>
+                        <Icon n="network" s={13} />
+                        <span>{t("Open Canvas")}</span>
+                      </button>
+                    }
+                  />
                 )}
                 {filteredNodes.map((n) => (
                   <div

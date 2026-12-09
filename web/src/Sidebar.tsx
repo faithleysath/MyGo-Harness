@@ -4,13 +4,24 @@ import { PROXIED_NODE_ID, formatAbsTime, nodeWebuiUrl } from "./api.ts";
 import { dateGroupLabelLoc, formatRelTimeLoc, statusText, useI18n } from "./i18n.ts";
 import { BrandMark, Icon } from "./Icons.tsx";
 import type { SettingsTabId } from "./Settings.tsx";
-import type { BranchInfo, ClusterStatus, SseStatus, ThemePref, UpdateCheck } from "./types.ts";
-import { ContextMenu, InlineConfirm, shouldAllowNativeContextMenu, useImeGuard } from "./ui.tsx";
+import type {
+  BranchInfo,
+  ClusterStatus,
+  SseStatus,
+  ThemePref,
+  UpdateCheck,
+  WorkspaceRoute,
+} from "./types.ts";
+import {
+  ContextMenu,
+  shouldAllowNativeContextMenu,
+  useImeGuard,
+} from "./ui.tsx";
 import type { ContextMenuItem, ContextMenuState } from "./ui.tsx";
 
 export const SIDEBAR_DEFAULT_WIDTH = 256;
-export const SIDEBAR_MIN_WIDTH = 200;
-export const SIDEBAR_MAX_WIDTH = 420;
+export const SIDEBAR_MIN_WIDTH = 216;
+export const SIDEBAR_MAX_WIDTH = 384;
 
 export function clampSidebarWidth(w: number): number {
   return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, Math.round(w)));
@@ -27,7 +38,7 @@ export interface SidebarProps {
   branches: BranchInfo[];
   extMounts?: SidebarExtMount[];
   activeExtKey?: string | null;
-  activeTab?: string;
+  route: WorkspaceRoute;
   activeId: string | null;
   open: boolean;
   collapsed: boolean;
@@ -40,17 +51,16 @@ export interface SidebarProps {
   nodeNameById?: Map<string, string>;
   themePref: ThemePref;
   searchInputRef: RefObject<HTMLInputElement | null>;
-  onSelect: (id: string) => void;
-  onOpenCanvas?: () => void;
+  onSelectBranch: (id: string) => void;
+  onNavigateRoute: (route: Exclude<WorkspaceRoute, "branch">) => void;
   onSelectExt?: (mount: SidebarExtMount) => void;
   onCreate: () => void;
-  onDelete: (id: string) => void;
+  onRequestDeleteBranch: (branch: BranchInfo) => void;
   onRenameBranch?: (id: string, title: string) => void;
   onForkBranch?: (id: string) => void;
   onCompactBranch?: (id: string) => void;
   onLocateBranch?: (id: string) => void;
-  onOpenGlobalSearch?: () => void;
-  onOpenSkillsVfs?: () => void;
+  onOpenCommandPalette: () => void;
   onCycleTheme: () => void;
   onOpenSettingsTab: (tab: SettingsTabId) => void;
   onToggleCollapse: () => void;
@@ -63,7 +73,7 @@ export function Sidebar({
   branches,
   extMounts,
   activeExtKey,
-  activeTab,
+  route,
   activeId,
   open,
   collapsed,
@@ -76,17 +86,16 @@ export function Sidebar({
   nodeNameById,
   themePref,
   searchInputRef,
-  onSelect,
-  onOpenCanvas,
+  onSelectBranch,
+  onNavigateRoute,
   onSelectExt,
   onCreate,
-  onDelete,
+  onRequestDeleteBranch,
   onRenameBranch,
   onForkBranch,
   onCompactBranch,
   onLocateBranch,
-  onOpenGlobalSearch,
-  onOpenSkillsVfs,
+  onOpenCommandPalette,
   onCycleTheme,
   onOpenSettingsTab,
   onToggleCollapse,
@@ -95,7 +104,6 @@ export function Sidebar({
   onClose,
 }: SidebarProps) {
   const { locale, t } = useI18n();
-  const [confirmId, setConfirmId] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameVal, setRenameVal] = useState("");
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
@@ -109,7 +117,6 @@ export function Sidebar({
   const ime = useImeGuard();
 
   const startRename = (b: BranchInfo) => {
-    setConfirmId(null);
     setRenamingId(b.id);
     setRenameVal(b.title || "");
     requestAnimationFrame(() => {
@@ -176,7 +183,9 @@ export function Sidebar({
     (a, b) => (b.updated_at || 0) - (a.updated_at || 0) || (b.id > a.id ? 1 : b.id < a.id ? -1 : 0)
   );
 
-  const runningCount = branches.filter((b) => b.status === "running" || b.status === "pausing").length;
+  const runningCount = branches.filter(
+    (b) => b.status === "running" || b.status === "pausing"
+  ).length;
 
   const q = query.trim().toLowerCase();
   const filtered = q
@@ -186,7 +195,9 @@ export function Sidebar({
       })
     : sorted;
 
-  const uniqueGroups = new Set(filtered.map((s) => dateGroupLabelLoc(s.updated_at || s.created_at, locale)));
+  const uniqueGroups = new Set(
+    filtered.map((s) => dateGroupLabelLoc(s.updated_at || s.created_at, locale))
+  );
   const showGroups = uniqueGroups.size > 1;
   let lastGroup = "";
 
@@ -199,9 +210,7 @@ export function Sidebar({
     ? clusterStatus.peers.filter((p) => !p.revoked && !p.expired)
     : [];
   const totalNodes = clusterStatus ? 1 + activePeers.length : 0;
-  const onlineNodes = clusterStatus
-    ? 1 + activePeers.filter((p) => p.online).length
-    : 0;
+  const onlineNodes = clusterStatus ? 1 + activePeers.filter((p) => p.online).length : 0;
   const hostStatus = hostClusterStatus || clusterStatus;
   const hostActivePeers = hostStatus
     ? hostStatus.peers.filter((p) => !p.revoked && !p.expired)
@@ -212,7 +221,8 @@ export function Sidebar({
   const currentViewName =
     clusterStatus?.self.name ||
     (PROXIED_NODE_ID
-      ? hostActivePeers.find((p) => p.node_id === PROXIED_NODE_ID)?.name || PROXIED_NODE_ID.slice(0, 12)
+      ? hostActivePeers.find((p) => p.node_id === PROXIED_NODE_ID)?.name ||
+        PROXIED_NODE_ID.slice(0, 12)
       : hostStatus?.self.name || "MyGo");
   const isReconnecting = globalSseStatus === "reconnecting";
   const hasUpdate = Boolean(updateCheck?.update_available && updateCheck.latest);
@@ -256,6 +266,40 @@ export function Sidebar({
     }
   };
 
+  const buildBranchContextItems = (b: BranchInfo, occupied: boolean): ContextMenuItem[] => {
+    const items: ContextMenuItem[] = [];
+    if (onRenameBranch) {
+      items.push({ key: "rename", label: t("Rename"), icon: "pencil", onSelect: () => startRename(b) });
+    }
+    if (onForkBranch) {
+      items.push({ key: "fork", label: t("Fork branch"), icon: "gitBranch", onSelect: () => onForkBranch(b.id) });
+    }
+    if (onLocateBranch) {
+      items.push({
+        key: "locate",
+        label: t("Locate on Canvas"),
+        icon: "crosshair",
+        onSelect: () => {
+          onLocateBranch(b.id);
+          onClose();
+        },
+      });
+    }
+    if (onCompactBranch && b.head_commit_id) {
+      items.push({ key: "compact", label: t("Compact"), icon: "layers", onSelect: () => onCompactBranch(b.id) });
+    }
+    items.push({ type: "separator", key: "sep-del" });
+    items.push({
+      key: "delete",
+      label: t("Delete branch"),
+      icon: "trash",
+      danger: true,
+      disabled: occupied,
+      onSelect: () => onRequestDeleteBranch(b),
+    });
+    return items;
+  };
+
   return (
     <>
       {open && <div class="backdrop" onClick={onClose} />}
@@ -278,7 +322,7 @@ export function Sidebar({
                 aria-label={t("Collapse sidebar")}
                 onClick={onToggleCollapse}
               >
-                <Icon n="sidebar" />
+                <Icon n="sidebar" s={15} />
               </button>
               <button
                 type="button"
@@ -287,7 +331,7 @@ export function Sidebar({
                 aria-label={t("Close sidebar")}
                 onClick={onClose}
               >
-                <Icon n="x" />
+                <Icon n="x" s={15} />
               </button>
             </div>
           </div>
@@ -322,7 +366,9 @@ export function Sidebar({
                       >
                         <span class="status-dot dot-online" aria-hidden="true" />
                         <span class="node-switcher-info">
-                          <span class="truncate">{hostStatus.self.name || hostStatus.self.node_id.slice(0, 12)}</span>
+                          <span class="truncate">
+                            {hostStatus.self.name || hostStatus.self.node_id.slice(0, 12)}
+                          </span>
                           <span class="node-switcher-sub">{t("Host node")}</span>
                         </span>
                         {!PROXIED_NODE_ID && <Icon n="check" s={13} cls="node-switcher-check" />}
@@ -355,7 +401,10 @@ export function Sidebar({
                         return (
                           <div key={p.node_id} class="node-switcher-row is-disabled" title={sub}>
                             <div class="node-switcher-link">
-                              <span class={`status-dot ${p.online ? "dot-online" : ""}`} aria-hidden="true" />
+                              <span
+                                class={`status-dot ${p.online ? "dot-online" : ""}`}
+                                aria-hidden="true"
+                              />
                               <span class="node-switcher-info">
                                 <span class="truncate">{p.name || p.node_id.slice(0, 12)}</span>
                                 <span class="node-switcher-sub">{sub}</span>
@@ -365,7 +414,10 @@ export function Sidebar({
                         );
                       }
                       return (
-                        <div key={p.node_id} class={`node-switcher-row${isCurrent ? " is-current" : ""}`}>
+                        <div
+                          key={p.node_id}
+                          class={`node-switcher-row${isCurrent ? " is-current" : ""}`}
+                        >
                           <a
                             class="node-switcher-link"
                             href={href}
@@ -398,84 +450,97 @@ export function Sidebar({
                 )}
               </div>
             )}
-            <div class="new-session-wrap">
-              <div class="new-session-row">
-                <button
-                  type="button"
-                  class="new-session-btn"
-                  title={`${t("New Chat")} (Alt+N)`}
-                  onClick={() => {
-                    onCreate();
-                    onClose();
-                  }}
-                >
-                  <Icon n="plusCircle" s={15} />
-                  <span class="truncate">{t("New Chat")}</span>
-                </button>
-              </div>
-            </div>
+
+            <button
+              type="button"
+              class="new-session-btn"
+              title={`${t("New Chat")} (Alt+N)`}
+              onClick={() => {
+                onCreate();
+                onClose();
+              }}
+            >
+              <Icon n="plus" s={15} />
+              <span class="truncate">{t("New Chat")}</span>
+              <kbd class="kbd-hint">⌥N</kbd>
+            </button>
+
+            <button
+              type="button"
+              class="sidebar-cmd-trigger"
+              title={`${t("Command Palette")} (⌘K)`}
+              onClick={() => {
+                onOpenCommandPalette();
+                onClose();
+              }}
+            >
+              <span class="row gap-1 truncate">
+                <Icon n="search" s={13} />
+                <span class="truncate">{t("Search or jump…")}</span>
+              </span>
+              <kbd class="kbd-chip">⌘K</kbd>
+            </button>
           </div>
 
+          <div class="sidebar-section-head">
+            <span class="sidebar-section-label">{t("Workspace")}</span>
+          </div>
           <nav class="sidebar-nav" aria-label={t("Workspace")}>
-            {onOpenCanvas && (
-              <button
-                type="button"
-                class={`sidebar-nav-btn ${activeTab === "canvas" && !activeExtKey ? "active" : ""}`}
-                onClick={() => {
-                  onOpenCanvas();
-                  onClose();
-                }}
-              >
-                <span class="row gap-1 truncate">
-                  <Icon n="network" s={14} />
-                  <span class="truncate">{t("Canvas")}</span>
-                </span>
-              </button>
-            )}
-            {onOpenSkillsVfs && (
-              <button
-                type="button"
-                class="sidebar-nav-btn"
-                onClick={() => {
-                  onOpenSkillsVfs();
-                  onClose();
-                }}
-              >
-                <span class="row gap-1 truncate">
-                  <Icon n="bookOpen" s={14} />
-                  <span class="truncate">{t("Skills & Files")}</span>
-                </span>
-              </button>
-            )}
-            {onOpenGlobalSearch && (
-              <button
-                type="button"
-                class="sidebar-nav-btn"
-                title={`${t("Search branches & nodes")} (⌘K)`}
-                onClick={() => {
-                  onOpenGlobalSearch();
-                  onClose();
-                }}
-              >
-                <span class="row gap-1 truncate">
-                  <Icon n="search" s={14} />
-                  <span class="truncate">{t("Global Search")}</span>
-                </span>
-                <kbd class="kbd-hint">⌘K</kbd>
-              </button>
-            )}
+            <button
+              type="button"
+              class={`sidebar-nav-btn ${route === "canvas" && !activeExtKey ? "active" : ""}`}
+              aria-current={route === "canvas" && !activeExtKey ? "page" : undefined}
+              onClick={() => {
+                onNavigateRoute("canvas");
+                onClose();
+              }}
+            >
+              <span class="row gap-2 truncate">
+                <Icon n="network" s={14} />
+                <span class="truncate">{t("Spatial Canvas")}</span>
+              </span>
+              <kbd class="kbd-hint">⌘1</kbd>
+            </button>
+            <button
+              type="button"
+              class={`sidebar-nav-btn ${route === "library" && !activeExtKey ? "active" : ""}`}
+              aria-current={route === "library" && !activeExtKey ? "page" : undefined}
+              onClick={() => {
+                onNavigateRoute("library");
+                onClose();
+              }}
+            >
+              <span class="row gap-2 truncate">
+                <Icon n="bookOpen" s={14} />
+                <span class="truncate">{t("Skills & Files")}</span>
+              </span>
+              <kbd class="kbd-hint">⌘2</kbd>
+            </button>
+            <button
+              type="button"
+              class={`sidebar-nav-btn ${route === "usage" && !activeExtKey ? "active" : ""}`}
+              aria-current={route === "usage" && !activeExtKey ? "page" : undefined}
+              onClick={() => {
+                onNavigateRoute("usage");
+                onClose();
+              }}
+            >
+              <span class="row gap-2 truncate">
+                <Icon n="chart" s={14} />
+                <span class="truncate">{t("Usage & Cost")}</span>
+              </span>
+              <kbd class="kbd-hint">⌘3</kbd>
+            </button>
           </nav>
 
-          <div class="sessions-head">
-            <span class="sessions-label">
-              {t("Conversations")}
+          <div class="sidebar-section-head">
+            <span class="sidebar-section-label row gap-1">
+              <span>{t("Conversations")}</span>
               {runningCount > 0 && (
-                <span class="pill pill-running xs" style="margin-left:6px">
-                  {runningCount} {t("running")}
-                </span>
+                <span class="pill pill-running xs mono">{runningCount}</span>
               )}
             </span>
-            {branches.length > 0 && (
+            {(branches.length > 3 || searchOpen || query) && (
               <button
                 type="button"
                 class={`btn-icon btn-xs ${searchOpen || query ? "active-icon" : ""}`}
@@ -526,12 +591,14 @@ export function Sidebar({
           )}
 
           <div class="session-list no-scrollbar">
-            {sorted.length === 0 && <div class="empty-hint">{t("No branches yet.")}</div>}
+            {sorted.length === 0 && (
+              <div class="empty-hint">{t("No branches yet.")}</div>
+            )}
             {sorted.length > 0 && filtered.length === 0 && (
               <div class="empty-hint">{t("No matching branches")}</div>
             )}
             {filtered.map((b) => {
-              const active = b.id === activeId;
+              const active = route === "branch" && !activeExtKey && b.id === activeId;
               const busy = b.status === "running" || b.status === "pausing";
               const occupied = busy || Boolean(b.runner_node_id);
               const runnerName = b.runner_node_id
@@ -540,7 +607,6 @@ export function Sidebar({
               const isRemoteRunner = Boolean(runnerName && b.runner_node_id !== selfId);
               const dotClass =
                 b.status === "paused" && b.last_error ? "dot-error" : `dot-${b.status}`;
-              const confirming = confirmId === b.id;
               const group = dateGroupLabelLoc(b.updated_at || b.created_at, locale);
               const showGroup = showGroups && group !== lastGroup;
               lastGroup = group;
@@ -560,59 +626,16 @@ export function Sidebar({
                       if (shouldAllowNativeContextMenu(e)) return;
                       e.preventDefault();
                       e.stopPropagation();
-                      const items: ContextMenuItem[] = [];
-                      if (onRenameBranch) {
-                        items.push({
-                          key: "rename",
-                          label: t("Rename"),
-                          icon: "pencil",
-                          onSelect: () => startRename(b),
-                        });
-                      }
-                      if (onForkBranch) {
-                        items.push({
-                          key: "fork",
-                          label: t("Fork branch"),
-                          icon: "gitBranch",
-                          onSelect: () => onForkBranch(b.id),
-                        });
-                      }
-                      if (onLocateBranch) {
-                        items.push({
-                          key: "locate",
-                          label: t("Locate on Canvas"),
-                          icon: "crosshair",
-                          onSelect: () => {
-                            onLocateBranch(b.id);
-                            onClose();
-                          },
-                        });
-                      }
-                      if (onCompactBranch && b.head_commit_id) {
-                        items.push({
-                          key: "compact",
-                          label: t("Compact"),
-                          icon: "layers",
-                          onSelect: () => onCompactBranch(b.id),
-                        });
-                      }
-                      items.push({ type: "separator", key: "sep-del" });
-                      items.push({
-                        key: "delete",
-                        label: t("Delete branch"),
-                        icon: "trash",
-                        danger: true,
-                        disabled: occupied,
-                        onSelect: () => {
-                          setConfirmId(null);
-                          onDelete(b.id);
-                        },
+                      setCtxMenu({
+                        x: e.clientX,
+                        y: e.clientY,
+                        ariaLabel: displayTitle,
+                        items: buildBranchContextItems(b, occupied),
                       });
-                      setCtxMenu({ x: e.clientX, y: e.clientY, ariaLabel: displayTitle, items });
                     }}
                   >
                     {isRenaming ? (
-                      <div style="padding:3px 6px;flex:1;min-width:0">
+                      <div style="padding:4px 8px;flex:1;min-width:0">
                         <input
                           ref={renameInputRef}
                           type="text"
@@ -635,60 +658,53 @@ export function Sidebar({
                         />
                       </div>
                     ) : (
-                      <button
-                        type="button"
-                        class="session-item-btn"
-                        title={tip}
-                        aria-current={active ? "page" : undefined}
-                        onClick={() => {
-                          setConfirmId(null);
-                          onSelect(b.id);
-                          onClose();
-                        }}
-                      >
-                        <span class={`status-dot ${dotClass}`} aria-hidden="true" />
-                        <span class={`session-title ${!b.title ? "muted" : ""}`}>
-                          {displayTitle}
-                        </span>
-                        {isRemoteRunner ? (
-                          <span class="session-runner truncate mono" title={`@${runnerName}`}>
-                            @{runnerName}
+                      <>
+                        <button
+                          type="button"
+                          class="session-item-btn"
+                          title={tip}
+                          aria-current={active ? "page" : undefined}
+                          onClick={() => {
+                            onSelectBranch(b.id);
+                            onClose();
+                          }}
+                        >
+                          <span class={`status-dot ${dotClass}`} aria-hidden="true" />
+                          <span class={`session-title ${!b.title ? "muted" : ""}`}>
+                            {displayTitle}
                           </span>
-                        ) : (
-                          <span class="session-time" title={formatAbsTime(b.updated_at)}>
-                            {formatRelTimeLoc(b.updated_at, locale)}
-                          </span>
-                        )}
-                      </button>
-                    )}
-
-                    {!occupied && !isRenaming && (
-                      <div class={`session-del-wrap ${confirming ? "is-confirm" : ""}`}>
-                        {confirming ? (
-                          <InlineConfirm
-                            confirmLabel={t("Delete")}
-                            cancelLabel={t("Cancel")}
-                            onConfirm={() => {
-                              setConfirmId(null);
-                              onDelete(b.id);
-                            }}
-                            onCancel={() => setConfirmId(null)}
-                          />
-                        ) : (
+                          {isRemoteRunner ? (
+                            <span class="session-runner truncate mono" title={`@${runnerName}`}>
+                              @{runnerName}
+                            </span>
+                          ) : (
+                            <span class="session-time" title={formatAbsTime(b.updated_at)}>
+                              {formatRelTimeLoc(b.updated_at, locale)}
+                            </span>
+                          )}
+                        </button>
+                        <div class="session-more-wrap">
                           <button
                             type="button"
-                            class="session-del"
-                            title={t("Delete branch")}
-                            aria-label={t("Delete branch")}
+                            class="btn-icon btn-xs"
+                            title={t("More actions")}
+                            aria-label={t("More actions")}
+                            aria-haspopup="menu"
                             onClick={(e) => {
                               e.stopPropagation();
-                              setConfirmId(b.id);
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              setCtxMenu({
+                                x: Math.round(rect.left),
+                                y: Math.round(rect.bottom + 4),
+                                ariaLabel: displayTitle,
+                                items: buildBranchContextItems(b, occupied),
+                              });
                             }}
                           >
-                            <Icon n="trash" s={13} />
+                            <Icon n="more" s={14} />
                           </button>
-                        )}
-                      </div>
+                        </div>
+                      </>
                     )}
                   </div>
                 </div>
@@ -698,14 +714,15 @@ export function Sidebar({
 
           {extMounts && extMounts.length > 0 && (
             <div class="sidebar-ext-list">
-              <div class="sessions-head">
-                <span class="sessions-label">{t("Extensions")}</span>
+              <div class="sidebar-section-head">
+                <span class="sidebar-section-label">{t("Extensions")}</span>
               </div>
               {extMounts.map((m) => (
                 <button
                   key={m.key}
                   type="button"
                   class={`sidebar-ext-btn ${activeExtKey === m.key ? "active" : ""}`}
+                  aria-current={activeExtKey === m.key ? "page" : undefined}
                   onClick={() => {
                     onSelectExt?.(m);
                     onClose();
@@ -724,7 +741,7 @@ export function Sidebar({
               class="sidebar-update-pill"
               title={`${t("Update available")}: ${updateCheck.latest.tag_name}`}
               onClick={() => {
-                onOpenSettingsTab("general");
+                onOpenSettingsTab("system");
                 onClose();
               }}
             >
@@ -777,13 +794,13 @@ export function Sidebar({
             >
               <Icon n="settings" s={14} />
               <span class="truncate">{t("Settings")}</span>
+              <kbd class="kbd-hint">⌘,</kbd>
             </button>
             <button
               type="button"
-              class="foot-btn"
-              style="flex:0 0 auto;padding:6px 8px"
-              title={themeLabel}
-              aria-label={themeLabel}
+              class="foot-btn foot-icon-btn"
+              title={`${t("Appearance")}: ${themeLabel}`}
+              aria-label={`${t("Appearance")}: ${themeLabel}`}
               onClick={onCycleTheme}
             >
               <Icon n={themeIcon} s={14} />
@@ -801,7 +818,6 @@ export function Sidebar({
             aria-valuemax={SIDEBAR_MAX_WIDTH}
             aria-valuenow={width}
             tabIndex={0}
-            title={t("Drag to resize, double-click to reset")}
             onPointerDown={onResizeStart}
             onPointerMove={onResizeMove}
             onPointerUp={onResizeEnd}

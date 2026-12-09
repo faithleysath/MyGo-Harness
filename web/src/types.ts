@@ -43,7 +43,8 @@ declare module "preact" {
     switch?: boolean;
   }
 }
-export type MainTab = "canvas" | "chat" | "trace" | "context";
+export type WorkspaceRoute = "branch" | "canvas" | "library" | "usage";
+export type BranchTab = "chat" | "trace" | "context";
 export type SseStatus = "open" | "reconnecting";
 export type BranchStatus = "idle" | "running" | "pausing" | "paused";
 

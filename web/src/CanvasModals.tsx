@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import { apiFetch, errorMessage, formatAbsTime } from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
@@ -7,8 +7,6 @@ import type {
   BranchInfo,
   CanvasNodeView,
   GraphCardView,
-  GraphSearchResp,
-  GraphSearchResult,
   HistoryItem,
   LlmCallInfo,
   ModelInfo,
@@ -16,7 +14,7 @@ import type {
   RetryNotice,
   TurnDetailResp,
 } from "./types.ts";
-import { ModalDialog, useImeGuard } from "./ui.tsx";
+import { ConfirmDialog, EmptyState, ModalDialog, SkeletonLines, Spinner, useImeGuard } from "./ui.tsx";
 
 const EMPTY_SET = new Set<string>();
 const NOOP = () => {};
@@ -209,163 +207,6 @@ export function CanvasTurnDetailModal({
   );
 }
 
-export function CanvasSearchModal({
-  open,
-  localDrafts,
-  onSelectResult,
-  onClose,
-}: {
-  open: boolean;
-  localDrafts: Array<{ id: string; title: string; sub: string }>;
-  onSelectResult: (res: GraphSearchResult | { type: "draft"; id: string }) => void;
-  onClose: () => void;
-}) {
-  const { t } = useI18n();
-  const inputRef = useRef<HTMLInputElement>(null);
-  const [query, setQuery] = useState("");
-  const [results, setResults] = useState<GraphSearchResult[]>([]);
-  const [selIdx, setSelIdx] = useState(0);
-  const [loading, setLoading] = useState(false);
-
-  useEffect(() => {
-    if (!open) return;
-    setQuery("");
-    setSelIdx(0);
-    requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const ctrl = new AbortController();
-    setLoading(true);
-    const timer = setTimeout(() => {
-      const qs = new URLSearchParams({ q: query.trim(), limit: "40" });
-      apiFetch<GraphSearchResp>(`/graph/search?${qs.toString()}`, { signal: ctrl.signal })
-        .then((res) => {
-          if (ctrl.signal.aborted) return;
-          setResults(res.results || []);
-          setSelIdx(0);
-          setLoading(false);
-        })
-        .catch(() => {
-          if (!ctrl.signal.aborted) setLoading(false);
-        });
-    }, query ? 90 : 0);
-    return () => {
-      clearTimeout(timer);
-      ctrl.abort();
-    };
-  }, [open, query]);
-
-  const combined = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const matchedDrafts = localDrafts
-      .filter((d) => !q || d.title.toLowerCase().includes(q) || d.sub.toLowerCase().includes(q))
-      .map((d) => ({ type: "draft" as const, id: d.id, label: d.title, sub: d.sub }));
-    return [...matchedDrafts, ...results];
-  }, [localDrafts, results, query]);
-
-  return (
-    <ModalDialog
-      open={open}
-      onClose={onClose}
-      ariaLabel={t("Search branches & nodes")}
-      className="modal modal-compact canvas-search-modal"
-    >
-      <div class="modal-head">
-        <span class="modal-title">{t("Jump to branch or node")}</span>
-        <button type="button" class="btn-icon btn-xs" aria-label={t("Close")} onClick={onClose}>
-          <Icon n="x" s={14} />
-        </button>
-      </div>
-      <div class="modal-body">
-        <div class="tab-stack">
-          <div class="search-box">
-            <Icon n="search" s={14} />
-            <input
-              ref={inputRef}
-              type="text"
-              value={query}
-              placeholder={t("Search notes, artifacts, skills, branches, or commits…")}
-              onInput={(e) => setQuery(e.currentTarget.value)}
-              onKeyDown={(e) => {
-                if (e.key === "ArrowDown") {
-                  e.preventDefault();
-                  setSelIdx((i) => Math.min(combined.length - 1, i + 1));
-                } else if (e.key === "ArrowUp") {
-                  e.preventDefault();
-                  setSelIdx((i) => Math.max(0, i - 1));
-                } else if (e.key === "Enter" && combined[selIdx]) {
-                  e.preventDefault();
-                  onSelectResult(combined[selIdx]);
-                  onClose();
-                }
-              }}
-            />
-          </div>
-
-          <div class="canvas-search-list no-scrollbar">
-            {loading && combined.length === 0 && (
-              <div class="muted small" style="padding:14px;text-align:center">
-                {t("Searching…")}
-              </div>
-            )}
-            {!loading && combined.length === 0 && (
-              <div class="muted small" style="padding:14px;text-align:center">
-                {t("No matching branches or nodes.")}
-              </div>
-            )}
-            {combined.map((item, idx) => {
-              const kindLocalized = (k?: string) =>
-                k === "note"
-                  ? t("Note")
-                  : k === "artifact"
-                    ? t("Artifact")
-                    : k === "table"
-                      ? t("Table")
-                      : k === "attachment"
-                        ? t("Attachment")
-                        : k === "turn"
-                          ? t("Turn")
-                          : k === "checkpoint"
-                            ? t("Checkpoint")
-                            : k === "revert"
-                              ? t("Revert")
-                              : k || t("Node");
-              const badge =
-                item.type === "draft"
-                  ? t("Draft")
-                  : item.type === "branch"
-                    ? t("Branch")
-                    : item.type === "skill"
-                      ? t("Skill")
-                      : kindLocalized(item.kind);
-              return (
-                <button
-                  key={`${item.type}:${item.id}`}
-                  type="button"
-                  class={`canvas-search-item ${idx === selIdx ? "is-sel" : ""}`}
-                  onMouseEnter={() => setSelIdx(idx)}
-                  onClick={() => {
-                    onSelectResult(item);
-                    onClose();
-                  }}
-                >
-                  <div class="canvas-search-item-main truncate">
-                    <span class="truncate">{item.label}</span>
-                    <span class="mono xs muted truncate">{item.sub}</span>
-                  </div>
-                  <span class={`pill xs ${item.type === "branch" || item.type === "node" ? "pill-running" : ""}`}>{badge}</span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      </div>
-    </ModalDialog>
-  );
-}
-
 export function NodeCommentsModal({
   node,
   onChanged,
@@ -383,6 +224,7 @@ export function NodeCommentsModal({
   const [loading, setLoading] = useState(false);
   const [body, setBody] = useState("");
   const [posting, setPosting] = useState(false);
+  const [pendingDelId, setPendingDelId] = useState<string | null>(null);
 
   const load = async (nid: string) => {
     setLoading(true);
@@ -431,6 +273,7 @@ export function NodeCommentsModal({
       onClose={onClose}
       ariaLabel={node ? `${t("Comments")} — ${node.title}` : t("Comments")}
       className="modal modal-compact"
+      closeOnBackdrop={!body.trim()}
     >
       <div class="modal-head">
         <div class="row gap-1 truncate">
@@ -460,13 +303,14 @@ export function NodeCommentsModal({
           />
           <div class="row" style="justify-content:flex-end">
             <button type="button" class="btn-primary btn-xs" disabled={posting || !body.trim()} onClick={() => void submit()}>
-              {posting ? t("Posting…") : t("Post comment")}
+              {posting && <Spinner size={12} />}
+              <span>{posting ? t("Posting…") : t("Post comment")}</span>
             </button>
           </div>
           {loading ? (
-            <div class="muted small">{t("Loading…")}</div>
+            <SkeletonLines rows={3} compact />
           ) : comments.length === 0 ? (
-            <div class="muted small">{t("No comments yet.")}</div>
+            <EmptyState compact icon="message" title={t("No comments yet.")} />
           ) : (
             <div class="wb-comments-list" style="max-height:300px;overflow-y:auto">
               {comments.map((c) => (
@@ -494,11 +338,9 @@ export function NodeCommentsModal({
                       <button
                         type="button"
                         class="btn-icon btn-xs"
-                        onClick={async () => {
-                          await apiFetch(`/canvas/comments/${encodeURIComponent(c.id)}`, { method: "DELETE" });
-                          onChanged();
-                          if (node) await load(node.id);
-                        }}
+                        aria-label={t("Delete")}
+                        title={t("Delete")}
+                        onClick={() => setPendingDelId(c.id)}
                       >
                         <Icon n="trash" s={12} />
                       </button>
@@ -516,6 +358,27 @@ export function NodeCommentsModal({
           )}
         </div>
       </div>
+      <ConfirmDialog
+        open={Boolean(pendingDelId)}
+        title={t("Delete comment?")}
+        description={t("This comment will be permanently removed.")}
+        confirmLabel={t("Delete")}
+        danger
+        onConfirm={async () => {
+          const cid = pendingDelId;
+          if (!cid) return;
+          try {
+            await apiFetch(`/canvas/comments/${encodeURIComponent(cid)}`, { method: "DELETE" });
+            setPendingDelId(null);
+            onChanged();
+            if (node) await load(node.id);
+          } catch (e) {
+            setPendingDelId(null);
+            onToast(errorMessage(e), "danger");
+          }
+        }}
+        onCancel={() => setPendingDelId(null)}
+      />
     </ModalDialog>
   );
 }

@@ -299,28 +299,49 @@ export function MenuSelect({
   );
 }
 
-export interface ActionMenuItem {
-  label: string;
-  icon?: IconName;
-  danger?: boolean;
-  disabled?: boolean;
-  onClick: () => void;
-}
+export type ActionMenuItem =
+  | { type: "separator" }
+  | {
+      type?: "item";
+      label: string;
+      icon?: IconName;
+      shortcut?: string;
+      danger?: boolean;
+      disabled?: boolean;
+      onClick: () => void;
+    };
 
 export function ActionMenu({
   items,
   ariaLabel,
   align = "right",
+  triggerClass = "btn-icon btn-xs",
+  iconSize = 14,
 }: {
   items: ActionMenuItem[];
   ariaLabel: string;
   align?: "left" | "right";
+  triggerClass?: string;
+  iconSize?: number;
 }) {
   const [open, setOpen] = useState(false);
+  const [focusIdx, setFocusIdx] = useState(-1);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+
+  const actionableIndices = useMemo(() => {
+    const out: number[] = [];
+    items.forEach((it, idx) => {
+      if (it.type !== "separator" && !it.disabled) out.push(idx);
+    });
+    return out;
+  }, [items]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setFocusIdx(-1);
+      return;
+    }
     const onDown = (e: MouseEvent) => {
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
     };
@@ -329,6 +350,7 @@ export function ActionMenu({
         e.preventDefault();
         e.stopPropagation();
         setOpen(false);
+        triggerRef.current?.focus();
       }
     };
     document.addEventListener("mousedown", onDown);
@@ -341,41 +363,82 @@ export function ActionMenu({
 
   if (!items.length) return null;
 
+  const moveFocus = (dir: 1 | -1) => {
+    if (!actionableIndices.length) return;
+    const cur = actionableIndices.indexOf(focusIdx);
+    const next =
+      cur === -1
+        ? dir === 1
+          ? 0
+          : actionableIndices.length - 1
+        : (cur + dir + actionableIndices.length) % actionableIndices.length;
+    setFocusIdx(actionableIndices[next]);
+  };
+
+  const onWrapKeyDown = (e: KeyboardEvent) => {
+    if (!open) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      moveFocus(1);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      moveFocus(-1);
+    } else if (e.key === "Enter" || e.key === " ") {
+      if (focusIdx >= 0) {
+        const it = items[focusIdx];
+        if (it && it.type !== "separator" && !it.disabled) {
+          e.preventDefault();
+          setOpen(false);
+          it.onClick();
+        }
+      }
+    }
+  };
+
   return (
-    <div ref={wrapRef} class="action-menu-wrap">
+    <div ref={wrapRef} class="action-menu-wrap" onKeyDown={onWrapKeyDown}>
       <button
+        ref={triggerRef}
         type="button"
-        class={`btn-icon btn-xs ${open ? "active-icon" : ""}`}
+        class={`${triggerClass} ${open ? "active-icon" : ""}`}
         aria-label={ariaLabel}
         title={ariaLabel}
+        aria-haspopup="menu"
         aria-expanded={open}
         onClick={(e) => {
           e.stopPropagation();
           setOpen((v) => !v);
         }}
       >
-        <Icon n="more" s={14} />
+        <Icon n="more" s={iconSize} />
       </button>
       {open && (
         <div class={`menu-popover place-bottom align-${align} action-menu-pop`} role="menu">
           <div class="menu-list no-scrollbar">
-            {items.map((it, idx) => (
-              <button
-                key={idx}
-                type="button"
-                role="menuitem"
-                disabled={it.disabled}
-                class={`menu-opt ${it.danger ? "is-danger" : ""}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setOpen(false);
-                  it.onClick();
-                }}
-              >
-                {it.icon && <Icon n={it.icon} s={12} />}
-                <span class="menu-opt-main">{it.label}</span>
-              </button>
-            ))}
+            {items.map((it, idx) => {
+              if (it.type === "separator") {
+                return <div key={`sep-${idx}`} class="menu-sep" role="separator" />;
+              }
+              return (
+                <button
+                  key={idx}
+                  type="button"
+                  role="menuitem"
+                  disabled={it.disabled}
+                  class={`menu-opt ${it.danger ? "is-danger" : ""} ${idx === focusIdx ? "is-focused" : ""}`}
+                  onMouseEnter={() => !it.disabled && setFocusIdx(idx)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setOpen(false);
+                    it.onClick();
+                  }}
+                >
+                  {it.icon && <Icon n={it.icon} s={13} />}
+                  <span class="menu-opt-main truncate">{it.label}</span>
+                  {it.shortcut && <kbd class="menu-opt-kbd">{it.shortcut}</kbd>}
+                </button>
+              );
+            })}
           </div>
         </div>
       )}
@@ -401,6 +464,151 @@ export function ToastHost({ toasts }: { toasts: ToastItem[] }) {
         </div>
       ))}
     </div>
+  );
+}
+
+export function Spinner({ size = 14 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      class="ui-spinner"
+      aria-hidden="true"
+    >
+      <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.75" opacity="0.22" />
+      <path d="M14 8a6 6 0 0 0-6-6" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" />
+    </svg>
+  );
+}
+
+export function SkeletonLines({
+  rows = 4,
+  compact = false,
+}: {
+  rows?: number;
+  compact?: boolean;
+}) {
+  const widths = ["72%", "92%", "64%", "84%", "58%", "78%"];
+  return (
+    <div class={`ui-skeleton-stack ${compact ? "is-compact" : ""}`} aria-busy="true" aria-live="polite">
+      {Array.from({ length: rows }).map((_, i) => (
+        <div key={i} class="ui-skeleton-row" style={`animation-delay:${i * 75}ms`}>
+          <div class="ui-skeleton-bar" style={`width:${widths[i % widths.length]}`} />
+          {!compact && <div class="ui-skeleton-bar is-sub" style={`width:${widths[(i + 2) % widths.length]}`} />}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export function EmptyState({
+  icon,
+  title,
+  description,
+  actions,
+  compact = false,
+}: {
+  icon: IconName;
+  title: string;
+  description?: string;
+  actions?: ComponentChildren;
+  compact?: boolean;
+}) {
+  return (
+    <div class={`ui-empty-state ${compact ? "is-compact" : ""}`}>
+      <div class="ui-empty-icon" aria-hidden="true">
+        <Icon n={icon} s={compact ? 18 : 20} />
+      </div>
+      <h3 class="ui-empty-title">{title}</h3>
+      {description && <p class="ui-empty-desc">{description}</p>}
+      {actions && <div class="ui-empty-actions">{actions}</div>}
+    </div>
+  );
+}
+
+export interface ConfirmDialogProps {
+  open: boolean;
+  title: string;
+  description?: string;
+  confirmLabel: string;
+  cancelLabel?: string;
+  danger?: boolean;
+  busy?: boolean;
+  onConfirm: () => void | Promise<void>;
+  onCancel: () => void;
+}
+
+export function ConfirmDialog({
+  open,
+  title,
+  description,
+  confirmLabel,
+  cancelLabel,
+  danger = true,
+  busy = false,
+  onConfirm,
+  onCancel,
+}: ConfirmDialogProps) {
+  const { t } = useI18n();
+  const [submitting, setSubmitting] = useState(false);
+  const locked = busy || submitting;
+
+  useEffect(() => {
+    if (!open) setSubmitting(false);
+  }, [open]);
+
+  const handleConfirm = async () => {
+    if (locked) return;
+    setSubmitting(true);
+    try {
+      await onConfirm();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <ModalDialog
+      open={open}
+      onClose={() => {
+        if (!locked) onCancel();
+      }}
+      ariaLabel={title}
+      className="modal modal-compact confirm-dialog"
+      closeOnBackdrop={false}
+    >
+      <div class="confirm-body">
+        <div class={`confirm-icon ${danger ? "is-danger" : ""}`} aria-hidden="true">
+          <Icon n={danger ? "alert" : "spark"} s={18} />
+        </div>
+        <div class="confirm-copy">
+          <h2 class="confirm-title">{title}</h2>
+          {description && <p class="confirm-desc">{description}</p>}
+        </div>
+      </div>
+      <div class="confirm-foot">
+        <button
+          type="button"
+          class="btn-ghost btn-sm"
+          disabled={locked}
+          autoFocus
+          onClick={onCancel}
+        >
+          {cancelLabel || t("Cancel")}
+        </button>
+        <button
+          type="button"
+          class={`${danger ? "btn-danger-solid" : "btn-primary"} btn-sm`}
+          disabled={locked}
+          onClick={() => void handleConfirm()}
+        >
+          {locked && <Spinner size={12} />}
+          <span>{confirmLabel}</span>
+        </button>
+      </div>
+    </ModalDialog>
   );
 }
 
