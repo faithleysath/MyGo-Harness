@@ -18,23 +18,45 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    App, Error, Json, Query, Result, cluster::ledger::next_catalog_rev, id::CanvasNodeId,
+    App, Error, Json, Query, Result, blobs,
+    cluster::ledger::next_catalog_rev,
+    id::{BranchId, CommitId, VfsSnapshotId},
     store::DbTx,
 };
 
-pub const MAX_VFS_FILE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_VFS_FILE_BYTES: usize = 50 * 1024 * 1024;
 const MAX_VFS_PATH_LEN: usize = 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VfsEntryInfo {
     pub path: String,
+    pub parent_dir: String,
     pub name: String,
     pub entry_type: String,
     pub mime_type: String,
     pub content_hash: Option<String>,
     pub byte_len: i64,
-    pub rev: i64,
+    pub local_present: bool,
     pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VfsSnapshotEntry {
+    pub path: String,
+    pub mime_type: String,
+    pub content_hash: String,
+    pub byte_len: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VfsSnapshotView {
+    pub id: VfsSnapshotId,
+    pub root_path: String,
+    pub commit_id: Option<CommitId>,
+    pub branch_id: Option<BranchId>,
+    pub label: String,
+    pub files: Vec<VfsSnapshotEntry>,
+    pub created_at: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -42,7 +64,6 @@ pub struct SkillSummary {
     pub name: String,
     pub description: String,
     pub path: String,
-    pub rev: i64,
     pub content_hash: String,
     pub updated_at: i64,
     pub files: Vec<String>,
@@ -86,6 +107,12 @@ pub fn normalize_path(raw: &str) -> Result<String> {
     }
 }
 
+pub fn artifact_block_id_for_path(path: &str) -> Option<crate::id::BlockId> {
+    let rest = path.strip_prefix("/artifacts/")?;
+    let seg = rest.split('/').next()?;
+    seg.parse().ok()
+}
+
 pub fn base_name(path: &str) -> String {
     if path == "/" {
         return "/".into();
@@ -117,6 +144,8 @@ pub fn guess_mime(path: &str) -> &'static str {
         "ts" | "tsx" => "text/typescript; charset=utf-8",
         "json" => "application/json; charset=utf-8",
         "md" | "markdown" => "text/markdown; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "tsv" => "text/tab-separated-values; charset=utf-8",
         "svg" => "image/svg+xml",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
@@ -126,64 +155,33 @@ pub fn guess_mime(path: &str) -> &'static str {
         "woff2" => "font/woff2",
         "mp4" => "video/mp4",
         "webm" => "video/webm",
+        "mov" => "video/quicktime",
         "mp3" => "audio/mpeg",
         "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
         "pdf" => "application/pdf",
-        "txt" | "py" | "sh" | "rs" | "toml" | "yaml" | "yml" | "csv" | "xml" | "sql" => {
+        "zip" => "application/zip",
+        "txt" | "py" | "sh" | "rs" | "toml" | "yaml" | "yml" | "xml" | "sql" => {
             "text/plain; charset=utf-8"
         }
         _ => "application/octet-stream",
     }
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-pub fn hex_decode_32(hex: &str) -> Result<[u8; 32]> {
-    let b = hex.as_bytes();
-    if b.len() != 64 {
-        return Err(Error::bad("invalid 32-byte hex hash"));
-    }
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        let hi = (b[i * 2] as char)
-            .to_digit(16)
-            .ok_or_else(|| Error::bad("invalid hex character"))?;
-        let lo = (b[i * 2 + 1] as char)
-            .to_digit(16)
-            .ok_or_else(|| Error::bad("invalid hex character"))?;
-        out[i] = ((hi << 4) | lo) as u8;
-    }
-    Ok(out)
-}
-
 fn entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<VfsEntryInfo> {
     let path: String = r.get(0)?;
     let hash_bytes: Option<Vec<u8>> = r.get(3)?;
     Ok(VfsEntryInfo {
+        parent_dir: parent_path(&path).unwrap_or_else(|| "/".into()),
         name: base_name(&path),
         path,
         entry_type: r.get(1)?,
         mime_type: r.get(2)?,
-        content_hash: hash_bytes.map(|b| hex_encode(&b)),
+        content_hash: hash_bytes.map(|b| blobs::hex_encode(&b)),
         byte_len: r.get(4)?,
-        rev: r.get(5)?,
+        local_present: r.get::<_, i64>(5)? != 0,
         updated_at: r.get(6)?,
     })
-}
-
-/// If `path` is under `/artifacts/<cnd_id>/...`, returns that `CanvasNodeId`.
-pub fn artifact_node_id_for_path(path: &str) -> Option<CanvasNodeId> {
-    let rest = path.strip_prefix("/artifacts/")?;
-    let seg = rest.split('/').next()?;
-    seg.parse::<CanvasNodeId>().ok()
 }
 
 /// Ensures all intermediate parent directories for `path` exist as active `'dir'` entries.
@@ -221,11 +219,11 @@ pub fn ensure_parent_dirs(tx: &mut DbTx<'_>, path: &str) -> Result<()> {
         let srev = next_catalog_rev(tx.conn)?;
         tx.prepare_cached(
             "INSERT INTO vfs_entries(
-                path, entry_type, mime_type, content_hash, byte_len, rev, updated_at, deleted, hlc_ts, sync_rev
+                path, entry_type, mime_type, content_hash, byte_len, local_present, updated_at, deleted, hlc_ts, sync_rev
              ) VALUES(?1, 'dir', 'inode/directory', NULL, 0, 1, ?2, 0, ?3, ?4)
              ON CONFLICT(path) DO UPDATE SET
                 entry_type='dir', mime_type='inode/directory', content_hash=NULL, byte_len=0,
-                rev=vfs_entries.rev+1, updated_at=?2, deleted=0, hlc_ts=?3, sync_rev=?4",
+                local_present=1, updated_at=?2, deleted=0, hlc_ts=?3, sync_rev=?4",
         )?
         .execute(params![&dir, now, &ts, srev])?;
         tx.stage_catalog();
@@ -238,12 +236,13 @@ pub fn mkdir(tx: &mut DbTx<'_>, raw_path: &str) -> Result<VfsEntryInfo> {
     if path == "/" {
         return Ok(VfsEntryInfo {
             path: "/".into(),
+            parent_dir: "/".into(),
             name: "/".into(),
             entry_type: "dir".into(),
             mime_type: "inode/directory".into(),
             content_hash: None,
             byte_len: 0,
-            rev: 1,
+            local_present: true,
             updated_at: crate::utc::now_ms(),
         });
     }
@@ -266,32 +265,32 @@ pub fn mkdir(tx: &mut DbTx<'_>, raw_path: &str) -> Result<VfsEntryInfo> {
     let srev = next_catalog_rev(tx.conn)?;
     tx.prepare_cached(
         "INSERT INTO vfs_entries(
-            path, entry_type, mime_type, content_hash, byte_len, rev, updated_at, deleted, hlc_ts, sync_rev
+            path, entry_type, mime_type, content_hash, byte_len, local_present, updated_at, deleted, hlc_ts, sync_rev
          ) VALUES(?1, 'dir', 'inode/directory', NULL, 0, 1, ?2, 0, ?3, ?4)
          ON CONFLICT(path) DO UPDATE SET
             entry_type='dir', mime_type='inode/directory', content_hash=NULL, byte_len=0,
-            rev=CASE WHEN vfs_entries.deleted=1 THEN vfs_entries.rev+1 ELSE vfs_entries.rev END,
-            updated_at=?2, deleted=0, hlc_ts=?3, sync_rev=?4",
+            local_present=1, updated_at=?2, deleted=0, hlc_ts=?3, sync_rev=?4",
     )?
     .execute(params![&path, now, &ts, srev])?;
     tx.stage_catalog();
     stat(tx.conn, &path)?.ok_or_else(|| Error::internal("failed to stat created dir"))
 }
 
-pub fn write_file(
+/// Zero-copy VFS entry pointing to an already-stored `blobs.content_hash`.
+pub fn write_file_from_hash(
     tx: &mut DbTx<'_>,
     raw_path: &str,
-    bytes: &[u8],
+    hash: &[u8; 32],
+    byte_len: i64,
     mime_override: Option<&str>,
 ) -> Result<VfsEntryInfo> {
     let path = normalize_path(raw_path)?;
     if path == "/" {
         return Err(Error::bad("cannot write file at root '/'"));
     }
-    if bytes.len() > MAX_VFS_FILE_BYTES {
+    if byte_len < 0 || byte_len as usize > MAX_VFS_FILE_BYTES {
         return Err(Error::bad(format!(
-            "VFS file exceeds limit ({} bytes max)",
-            MAX_VFS_FILE_BYTES
+            "VFS file exceeds limit ({MAX_VFS_FILE_BYTES} bytes max)"
         )));
     }
     ensure_parent_dirs(tx, &path)?;
@@ -306,47 +305,49 @@ pub fn write_file(
     {
         return Err(Error::conflict(format!("path {path} is a directory")));
     }
-
-    let hash = blake3::hash(bytes);
-    let hash_bytes = hash.as_bytes();
-    let byte_len = bytes.len() as i64;
+    let present = blobs::blob_present(tx.conn, hash, Some(byte_len))?;
     let mime = mime_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| guess_mime(&path));
-
-    tx.prepare_cached(
-        "INSERT INTO vfs_blobs(content_hash, byte_len, data)
-         VALUES(?1, ?2, ?3) ON CONFLICT(content_hash) DO NOTHING",
-    )?
-    .execute(params![hash_bytes.as_slice(), byte_len, bytes])?;
-
     let now = crate::utc::now_ms();
     let ts = tx.tick_hlc()?;
     let srev = next_catalog_rev(tx.conn)?;
     tx.prepare_cached(
         "INSERT INTO vfs_entries(
-            path, entry_type, mime_type, content_hash, byte_len, rev, updated_at, deleted, hlc_ts, sync_rev
-         ) VALUES(?1, 'file', ?2, ?3, ?4, 1, ?5, 0, ?6, ?7)
+            path, entry_type, mime_type, content_hash, byte_len, local_present, updated_at, deleted, hlc_ts, sync_rev
+         ) VALUES(?1, 'file', ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8)
          ON CONFLICT(path) DO UPDATE SET
             entry_type='file', mime_type=?2, content_hash=?3, byte_len=?4,
-            rev=vfs_entries.rev+1, updated_at=?5, deleted=0, hlc_ts=?6, sync_rev=?7",
+            local_present=?5, updated_at=?6, deleted=0, hlc_ts=?7, sync_rev=?8",
     )?
-    .execute(params![&path, mime, hash_bytes.as_slice(), byte_len, now, &ts, srev])?;
-
-    // If this file belongs to a live Artifact node, bump its rev so canvas preview & LLM observations notice.
-    if let Some(nid) = artifact_node_id_for_path(&path) {
-        let nts = tx.tick_hlc()?;
-        let nsrev = next_catalog_rev(tx.conn)?;
-        tx.prepare_cached(
-            "UPDATE canvas_nodes
-             SET rev=rev+1, updated_at=?2, data_ts=?3, sync_rev=?4
-             WHERE id=?1 AND deleted=0",
-        )?
-        .execute(params![nid, now, &nts, nsrev])?;
-    }
+    .execute(params![
+        &path,
+        mime,
+        hash.as_slice(),
+        byte_len,
+        i64::from(present),
+        now,
+        &ts,
+        srev
+    ])?;
     tx.stage_catalog();
     stat(tx.conn, &path)?.ok_or_else(|| Error::internal("failed to stat written file"))
+}
+
+pub fn write_file(
+    tx: &mut DbTx<'_>,
+    raw_path: &str,
+    bytes: &[u8],
+    mime_override: Option<&str>,
+) -> Result<VfsEntryInfo> {
+    if bytes.len() > MAX_VFS_FILE_BYTES {
+        return Err(Error::bad(format!(
+            "VFS file exceeds limit ({MAX_VFS_FILE_BYTES} bytes max)"
+        )));
+    }
+    let hash = blobs::store_bytes(tx.conn, bytes)?;
+    write_file_from_hash(tx, raw_path, &hash, bytes.len() as i64, mime_override)
 }
 
 pub fn stat(conn: &Connection, raw_path: &str) -> Result<Option<VfsEntryInfo>> {
@@ -354,18 +355,19 @@ pub fn stat(conn: &Connection, raw_path: &str) -> Result<Option<VfsEntryInfo>> {
     if path == "/" {
         return Ok(Some(VfsEntryInfo {
             path: "/".into(),
+            parent_dir: "/".into(),
             name: "/".into(),
             entry_type: "dir".into(),
             mime_type: "inode/directory".into(),
             content_hash: None,
             byte_len: 0,
-            rev: 1,
+            local_present: true,
             updated_at: 0,
         }));
     }
     Ok(conn
         .prepare_cached(
-            "SELECT path, entry_type, mime_type, content_hash, byte_len, rev, updated_at
+            "SELECT path, entry_type, mime_type, content_hash, byte_len, local_present, updated_at
              FROM vfs_entries WHERE path=?1 AND deleted=0",
         )?
         .query_row([&path], entry_from_row)
@@ -383,20 +385,32 @@ pub fn read_file(conn: &Connection, raw_path: &str) -> Result<(VfsEntryInfo, Vec
         .content_hash
         .as_deref()
         .ok_or_else(|| Error::internal("missing content_hash on VFS file"))?;
-    let hash = hex_decode_32(hash_hex)?;
-    let data: Vec<u8> = conn
-        .prepare_cached("SELECT data FROM vfs_blobs WHERE content_hash=?1")?
-        .query_row([hash.as_slice()], |r| r.get(0))
-        .optional()?
-        .ok_or_else(|| Error::not_found(format!("missing VFS blob for {path}")))?;
+    let hash = blobs::hex_decode_32(hash_hex)?;
+    let data = blobs::read_bytes(conn, &hash)?
+        .ok_or_else(|| Error::conflict(format!("VFS blob unavailable locally for {path}")))?;
     Ok((info, data))
 }
 
-pub fn read_blob_by_hash(conn: &Connection, hash_bytes: &[u8]) -> Result<Option<Vec<u8>>> {
-    Ok(conn
-        .prepare_cached("SELECT data FROM vfs_blobs WHERE content_hash=?1")?
-        .query_row([hash_bytes], |r| r.get(0))
-        .optional()?)
+/// Ensures a VFS file's blob is present locally (pulling on-demand from peers if missing), then reads it.
+pub async fn ensure_and_read_file(app: &App, raw_path: &str) -> Result<(VfsEntryInfo, Vec<u8>)> {
+    let path = normalize_path(raw_path)?;
+    let info_opt = {
+        let p = path.clone();
+        app.db.call(move |s| stat(&s.conn, &p)).await?
+    };
+    let info = info_opt.ok_or_else(|| Error::not_found(format!("VFS file not found: {path}")))?;
+    if info.entry_type != "file" {
+        return Err(Error::bad(format!("VFS path is a directory: {path}")));
+    }
+    if !info.local_present
+        && let Some(hex) = info.content_hash.as_deref()
+    {
+        let hash = blobs::hex_decode_32(hex)?;
+        app.cluster
+            .ensure_blob_data(hash, Some(info.byte_len))
+            .await?;
+    }
+    app.db.call(move |s| read_file(&s.conn, &path)).await
 }
 
 pub fn list(conn: &Connection, raw_dir: &str, recursive: bool) -> Result<Vec<VfsEntryInfo>> {
@@ -408,7 +422,7 @@ pub fn list(conn: &Connection, raw_dir: &str, recursive: bool) -> Result<Vec<Vfs
     };
     let like_pat = format!("{prefix}%");
     let mut stmt = conn.prepare_cached(
-        "SELECT path, entry_type, mime_type, content_hash, byte_len, rev, updated_at
+        "SELECT path, entry_type, mime_type, content_hash, byte_len, local_present, updated_at
          FROM vfs_entries
          WHERE deleted=0 AND path LIKE ?1
          ORDER BY entry_type ASC, path ASC",
@@ -421,7 +435,6 @@ pub fn list(conn: &Connection, raw_dir: &str, recursive: bool) -> Result<Vec<Vfs
         return Ok(rows);
     }
 
-    // Direct children only (also synthesize implicit intermediate dirs if any file exists without explicit dir row)
     let mut direct = BTreeMap::<String, VfsEntryInfo>::new();
     for row in rows {
         let Some(rel) = row.path.strip_prefix(&prefix) else {
@@ -434,13 +447,14 @@ pub fn list(conn: &Connection, raw_dir: &str, recursive: bool) -> Result<Vec<Vfs
                 format!("{dir}/{first_seg}")
             };
             direct.entry(child_dir.clone()).or_insert(VfsEntryInfo {
+                parent_dir: dir.clone(),
                 path: child_dir,
                 name: first_seg.to_owned(),
                 entry_type: "dir".into(),
                 mime_type: "inode/directory".into(),
                 content_hash: None,
                 byte_len: 0,
-                rev: 1,
+                local_present: true,
                 updated_at: row.updated_at,
             });
         } else {
@@ -468,10 +482,8 @@ fn glob_match(pattern: &str, text: &str) -> bool {
         for j in 1..=n {
             if p[i - 1] == '*' {
                 if is_double_star || (i >= 2 && p[i - 2] == '*') {
-                    // '**' matches across '/'
                     dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
                 } else {
-                    // single '*' matches everything except '/'
                     dp[i][j] = dp[i - 1][j] || (s[j - 1] != '/' && dp[i][j - 1]);
                 }
             } else if p[i - 1] == '?' {
@@ -535,33 +547,16 @@ pub fn remove(tx: &mut DbTx<'_>, raw_path: &str, recursive: bool) -> Result<usiz
     }
     let now = crate::utc::now_ms();
     let mut count = 0usize;
-    let mut touched_artifacts = HashSet::new();
     for p in targets {
         let ts = tx.tick_hlc()?;
         let srev = next_catalog_rev(tx.conn)?;
-        let n = tx
+        count += tx
             .prepare_cached(
                 "UPDATE vfs_entries
-                 SET deleted=1, rev=rev+1, updated_at=?2, hlc_ts=?3, sync_rev=?4
+                 SET deleted=1, updated_at=?2, hlc_ts=?3, sync_rev=?4
                  WHERE path=?1 AND deleted=0",
             )?
             .execute(params![&p, now, &ts, srev])?;
-        if n > 0 {
-            count += n;
-            if let Some(nid) = artifact_node_id_for_path(&p) {
-                touched_artifacts.insert(nid);
-            }
-        }
-    }
-    for nid in touched_artifacts {
-        let nts = tx.tick_hlc()?;
-        let nsrev = next_catalog_rev(tx.conn)?;
-        tx.prepare_cached(
-            "UPDATE canvas_nodes
-             SET rev=rev+1, updated_at=?2, data_ts=?3, sync_rev=?4
-             WHERE id=?1 AND deleted=0",
-        )?
-        .execute(params![nid, now, &nts, nsrev])?;
     }
     if count > 0 {
         tx.stage_catalog();
@@ -569,7 +564,7 @@ pub fn remove(tx: &mut DbTx<'_>, raw_path: &str, recursive: bool) -> Result<usiz
     Ok(count)
 }
 
-/// Instant Copy-on-Write tree copy: reuses exact `vfs_blobs.content_hash` rows with zero blob duplication!
+/// Instant Copy-on-Write tree copy: reuses exact `blobs.content_hash` with zero blob duplication!
 pub fn copy_tree(tx: &mut DbTx<'_>, raw_from: &str, raw_to: &str) -> Result<usize> {
     let from = normalize_path(raw_from)?;
     let to = normalize_path(raw_to)?;
@@ -585,15 +580,16 @@ pub fn copy_tree(tx: &mut DbTx<'_>, raw_from: &str, raw_to: &str) -> Result<usiz
         mime_type: String,
         content_hash: Option<Vec<u8>>,
         byte_len: i64,
+        local_present: i64,
     }
     let mut rows: Vec<CopyRow> = Vec::new();
-    if let Some((etype, mime, hash, len)) = tx
+    if let Some((etype, mime, hash, len, lp)) = tx
         .prepare_cached(
-            "SELECT entry_type, mime_type, content_hash, byte_len
+            "SELECT entry_type, mime_type, content_hash, byte_len, local_present
              FROM vfs_entries WHERE path=?1 AND deleted=0",
         )?
         .query_row([&from], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
         .optional()?
     {
@@ -603,13 +599,14 @@ pub fn copy_tree(tx: &mut DbTx<'_>, raw_from: &str, raw_to: &str) -> Result<usiz
             mime_type: mime,
             content_hash: hash,
             byte_len: len,
+            local_present: lp,
         });
     }
     let prefix = format!("{from}/");
     let like_pat = format!("{prefix}%");
     {
         let mut stmt = tx.prepare_cached(
-            "SELECT path, entry_type, mime_type, content_hash, byte_len
+            "SELECT path, entry_type, mime_type, content_hash, byte_len, local_present
              FROM vfs_entries WHERE deleted=0 AND path LIKE ?1 ORDER BY path ASC",
         )?;
         let mut iter = stmt.query([&like_pat])?;
@@ -622,6 +619,7 @@ pub fn copy_tree(tx: &mut DbTx<'_>, raw_from: &str, raw_to: &str) -> Result<usiz
                     mime_type: r.get(2)?,
                     content_hash: r.get(3)?,
                     byte_len: r.get(4)?,
+                    local_present: r.get(5)?,
                 });
             }
         }
@@ -634,13 +632,13 @@ pub fn copy_tree(tx: &mut DbTx<'_>, raw_from: &str, raw_to: &str) -> Result<usiz
     ensure_parent_dirs(tx, &to)?;
     let now = crate::utc::now_ms();
     let mut copied = 0usize;
-    let mut touched_artifacts = HashSet::new();
     for CopyRow {
         dst_path,
         entry_type: etype,
         mime_type: mime,
         content_hash: hash,
         byte_len,
+        local_present,
     } in rows
     {
         ensure_parent_dirs(tx, &dst_path)?;
@@ -648,27 +646,24 @@ pub fn copy_tree(tx: &mut DbTx<'_>, raw_from: &str, raw_to: &str) -> Result<usiz
         let srev = next_catalog_rev(tx.conn)?;
         tx.prepare_cached(
             "INSERT INTO vfs_entries(
-                path, entry_type, mime_type, content_hash, byte_len, rev, updated_at, deleted, hlc_ts, sync_rev
-             ) VALUES(?1, ?2, ?3, ?4, ?5, 1, ?6, 0, ?7, ?8)
+                path, entry_type, mime_type, content_hash, byte_len, local_present, updated_at, deleted, hlc_ts, sync_rev
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)
              ON CONFLICT(path) DO UPDATE SET
                 entry_type=?2, mime_type=?3, content_hash=?4, byte_len=?5,
-                rev=vfs_entries.rev+1, updated_at=?6, deleted=0, hlc_ts=?7, sync_rev=?8",
+                local_present=?6, updated_at=?7, deleted=0, hlc_ts=?8, sync_rev=?9",
         )?
-        .execute(params![&dst_path, &etype, &mime, hash.as_deref(), byte_len, now, &ts, srev])?;
+        .execute(params![
+            &dst_path,
+            &etype,
+            &mime,
+            hash.as_deref(),
+            byte_len,
+            local_present,
+            now,
+            &ts,
+            srev
+        ])?;
         copied += 1;
-        if let Some(nid) = artifact_node_id_for_path(&dst_path) {
-            touched_artifacts.insert(nid);
-        }
-    }
-    for nid in touched_artifacts {
-        let nts = tx.tick_hlc()?;
-        let nsrev = next_catalog_rev(tx.conn)?;
-        tx.prepare_cached(
-            "UPDATE canvas_nodes
-             SET rev=rev+1, updated_at=?2, data_ts=?3, sync_rev=?4
-             WHERE id=?1 AND deleted=0",
-        )?
-        .execute(params![nid, now, &nts, nsrev])?;
     }
     tx.stage_catalog();
     Ok(copied)
@@ -680,9 +675,259 @@ pub fn move_tree(tx: &mut DbTx<'_>, raw_from: &str, raw_to: &str) -> Result<usiz
     Ok(copied)
 }
 
-/// Checks out a VFS directory (or single file) into `local_dir` for `proc.exec(..., { vfsMount })`.
-/// Returns a baseline map of relative POSIX paths -> BLAKE3 content hashes so `sync_dir_back_to_vfs`
-/// only writes actual diffs back to SQLite.
+/// Deterministic content hash over a single VFS file or an entire VFS subtree.
+pub fn subtree_fingerprint(conn: &Connection, raw_path: &str) -> Result<String> {
+    let path = normalize_path(raw_path)?;
+    let mut h = blake3::Hasher::new();
+    h.update(b"mygo-vfs-tree-v1\0");
+    if let Some(info) = stat(conn, &path)?
+        && info.entry_type == "file"
+    {
+        h.update(b"F\0");
+        h.update(info.content_hash.as_deref().unwrap_or("").as_bytes());
+        return Ok(h.finalize().to_hex().to_string());
+    }
+    let prefix = if path == "/" {
+        "/".to_owned()
+    } else {
+        format!("{path}/")
+    };
+    let mut entries = list(conn, &path, true)?;
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    for e in entries {
+        if e.entry_type != "file" {
+            continue;
+        }
+        let rel = e.path.strip_prefix(&prefix).unwrap_or(&e.name);
+        h.update(rel.as_bytes());
+        h.update(b"\0");
+        h.update(e.content_hash.as_deref().unwrap_or("").as_bytes());
+        h.update(b"\0");
+    }
+    Ok(h.finalize().to_hex().to_string())
+}
+
+// =============================================================================
+// Native Manual VFS Snapshots (`vfs_snapshots`)
+// =============================================================================
+
+pub fn create_snapshot(
+    tx: &mut DbTx<'_>,
+    raw_root: &str,
+    commit_id: Option<CommitId>,
+    branch_id: Option<BranchId>,
+    label: &str,
+) -> Result<VfsSnapshotView> {
+    let root_path = normalize_path(raw_root)?;
+    let mut manifest = Vec::new();
+    if let Some(info) = stat(tx.conn, &root_path)?
+        && info.entry_type == "file"
+    {
+        if let Some(hash) = info.content_hash {
+            manifest.push(VfsSnapshotEntry {
+                path: info.name,
+                mime_type: info.mime_type,
+                content_hash: hash,
+                byte_len: info.byte_len,
+            });
+        }
+    } else {
+        let prefix = if root_path == "/" {
+            "/".to_owned()
+        } else {
+            format!("{root_path}/")
+        };
+        let entries = list(tx.conn, &root_path, true)?;
+        for e in entries {
+            if e.entry_type != "file" {
+                continue;
+            }
+            let Some(hash) = e.content_hash else {
+                continue;
+            };
+            let rel = e.path.strip_prefix(&prefix).unwrap_or(&e.name).to_owned();
+            manifest.push(VfsSnapshotEntry {
+                path: rel,
+                mime_type: e.mime_type,
+                content_hash: hash,
+                byte_len: e.byte_len,
+            });
+        }
+        manifest.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+
+    let snap_id = VfsSnapshotId::new()?;
+    let now = crate::utc::now_ms();
+    let srev = next_catalog_rev(tx.conn)?;
+    let manifest_json =
+        serde_json::to_string(&manifest).map_err(|e| Error::internal(e.to_string()))?;
+    tx.prepare_cached(
+        "INSERT INTO vfs_snapshots(id, root_path, commit_id, branch_id, label, manifest_json, created_at, sync_rev)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?
+    .execute(params![
+        snap_id,
+        &root_path,
+        commit_id,
+        branch_id,
+        label.trim(),
+        &manifest_json,
+        now,
+        srev
+    ])?;
+    tx.stage_catalog();
+    Ok(VfsSnapshotView {
+        id: snap_id,
+        root_path,
+        commit_id,
+        branch_id,
+        label: label.trim().to_owned(),
+        files: manifest,
+        created_at: now,
+    })
+}
+
+pub fn list_snapshots(conn: &Connection, raw_root: &str) -> Result<Vec<VfsSnapshotView>> {
+    let trimmed = raw_root.trim();
+    if trimmed.is_empty() || trimmed == "*" || trimmed == "/" {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, root_path, commit_id, branch_id, label, manifest_json, created_at
+             FROM vfs_snapshots
+             ORDER BY created_at DESC, id DESC
+             LIMIT 200",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let raw: String = r.get(5)?;
+            let files: Vec<VfsSnapshotEntry> = serde_json::from_str(&raw).unwrap_or_default();
+            out.push(VfsSnapshotView {
+                id: r.get(0)?,
+                root_path: r.get(1)?,
+                commit_id: r.get(2)?,
+                branch_id: r.get(3)?,
+                label: r.get(4)?,
+                files,
+                created_at: r.get(6)?,
+            });
+        }
+        return Ok(out);
+    }
+    let root_path = normalize_path(trimmed)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, root_path, commit_id, branch_id, label, manifest_json, created_at
+         FROM vfs_snapshots
+         WHERE root_path=?1
+         ORDER BY created_at DESC, id DESC",
+    )?;
+    let mut rows = stmt.query([&root_path])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let raw: String = r.get(5)?;
+        let files: Vec<VfsSnapshotEntry> = serde_json::from_str(&raw).unwrap_or_default();
+        out.push(VfsSnapshotView {
+            id: r.get(0)?,
+            root_path: r.get(1)?,
+            commit_id: r.get(2)?,
+            branch_id: r.get(3)?,
+            label: r.get(4)?,
+            files,
+            created_at: r.get(6)?,
+        });
+    }
+    Ok(out)
+}
+
+pub fn get_snapshot(conn: &Connection, snap_id: VfsSnapshotId) -> Result<VfsSnapshotView> {
+    conn.prepare_cached(
+        "SELECT id, root_path, commit_id, branch_id, label, manifest_json, created_at
+         FROM vfs_snapshots WHERE id=?1",
+    )?
+    .query_row([snap_id], |r| {
+        let raw: String = r.get(5)?;
+        let files: Vec<VfsSnapshotEntry> = serde_json::from_str(&raw).unwrap_or_default();
+        Ok(VfsSnapshotView {
+            id: r.get(0)?,
+            root_path: r.get(1)?,
+            commit_id: r.get(2)?,
+            branch_id: r.get(3)?,
+            label: r.get(4)?,
+            files,
+            created_at: r.get(6)?,
+        })
+    })
+    .optional()?
+    .ok_or_else(|| Error::not_found(format!("VFS snapshot not found: {snap_id}")))
+}
+
+pub fn restore_snapshot(
+    tx: &mut DbTx<'_>,
+    expected_root: Option<&str>,
+    snap_id: VfsSnapshotId,
+) -> Result<VfsSnapshotView> {
+    let snap = get_snapshot(tx.conn, snap_id)?;
+    let root_path = match expected_root {
+        Some(r) => {
+            let norm = normalize_path(r)?;
+            if norm != snap.root_path {
+                return Err(Error::bad(
+                    "snapshot root_path does not match target VFS path",
+                ));
+            }
+            norm
+        }
+        None => snap.root_path.clone(),
+    };
+
+    let is_single_file = stat(tx.conn, &root_path)?
+        .is_some_and(|e| e.entry_type == "file")
+        && snap.files.len() == 1
+        && snap.files[0].path == base_name(&root_path);
+
+    if is_single_file {
+        let f = &snap.files[0];
+        let hash = blobs::hex_decode_32(&f.content_hash)?;
+        write_file_from_hash(tx, &root_path, &hash, f.byte_len, Some(&f.mime_type))?;
+    } else {
+        let prefix = if root_path == "/" {
+            "/".to_owned()
+        } else {
+            format!("{root_path}/")
+        };
+        let mut target_paths = HashSet::new();
+        for f in &snap.files {
+            let full = normalize_path(&format!("{prefix}{}", f.path.trim_start_matches('/')))?;
+            let hash = blobs::hex_decode_32(&f.content_hash)?;
+            write_file_from_hash(tx, &full, &hash, f.byte_len, Some(&f.mime_type))?;
+            target_paths.insert(full);
+        }
+        for e in list(tx.conn, &root_path, true)? {
+            if e.entry_type == "file" && !target_paths.contains(&e.path) {
+                remove(tx, &e.path, false)?;
+            }
+        }
+    }
+
+    create_snapshot(
+        tx,
+        &root_path,
+        None,
+        None,
+        &format!(
+            "Restored from {}",
+            if snap.label.is_empty() {
+                snap.id.to_string()
+            } else {
+                snap.label
+            }
+        ),
+    )
+}
+
+// =============================================================================
+// Host `proc.exec(..., { vfsMount })` Checkout & Diff Sync-Back
+// =============================================================================
+
 pub fn export_tree_to_dir(
     conn: &Connection,
     raw_vfs_dir: &str,
@@ -705,17 +950,43 @@ pub fn export_tree_to_dir(
         if e.entry_type == "dir" {
             fs::create_dir_all(&target).map_err(|err| Error::internal(err.to_string()))?;
         } else if let Some(hex) = e.content_hash.as_deref() {
-            let hash = hex_decode_32(hex)?;
+            let hash = blobs::hex_decode_32(hex)?;
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(|err| Error::internal(err.to_string()))?;
             }
-            if let Some(bytes) = read_blob_by_hash(conn, &hash)? {
+            if let Some(bytes) = blobs::read_bytes(conn, &hash)? {
                 fs::write(&target, &bytes).map_err(|err| Error::internal(err.to_string()))?;
                 baseline.insert(rel.to_owned(), hash);
             }
         }
     }
     Ok(baseline)
+}
+
+/// Async version that ensures any missing remote VFS blobs are pulled before checking out.
+pub async fn ensure_subtree_blobs(app: &App, raw_vfs_dir: &str) -> Result<()> {
+    let dir = normalize_path(raw_vfs_dir)?;
+    let missing: Vec<([u8; 32], i64)> = app
+        .db
+        .call(move |s| {
+            let entries = list(&s.conn, &dir, true)?;
+            let mut out = Vec::new();
+            for e in entries {
+                if e.entry_type == "file"
+                    && !e.local_present
+                    && let Some(hex) = e.content_hash.as_deref()
+                    && let Ok(h) = blobs::hex_decode_32(hex)
+                {
+                    out.push((h, e.byte_len));
+                }
+            }
+            Ok(out)
+        })
+        .await?;
+    for (h, len) in missing {
+        app.cluster.ensure_blob_data(h, Some(len)).await?;
+    }
+    Ok(())
 }
 
 fn walk_local_dir(
@@ -768,7 +1039,6 @@ fn walk_local_dir(
     Ok(())
 }
 
-/// Syncs modified/added/deleted files from a `vfsMount` temp dir back into SQLite VFS.
 pub fn sync_dir_back_to_vfs(
     tx: &mut DbTx<'_>,
     raw_vfs_dir: &str,
@@ -805,7 +1075,7 @@ pub fn sync_dir_back_to_vfs(
 }
 
 // =============================================================================
-// Global Skills Catalog (built directly on top of VFS `/skills/<name>/...`)
+// Global Skills Catalog (3-tier progressive disclosure built on VFS `/skills/<name>/...`)
 // =============================================================================
 
 pub fn validate_skill_name(name: &str) -> Result<()> {
@@ -886,7 +1156,6 @@ pub fn list_skills(conn: &Connection) -> Result<Vec<SkillSummary>> {
     let mut skills = Vec::with_capacity(grouped.len());
     for (dir_name, mut files) in grouped {
         files.sort_by(|a, b| a.path.cmp(&b.path));
-        let mut max_rev = 1i64;
         let mut max_updated = 0i64;
         let mut hasher = blake3::Hasher::new();
         let mut rel_paths = Vec::with_capacity(files.len());
@@ -894,7 +1163,6 @@ pub fn list_skills(conn: &Connection) -> Result<Vec<SkillSummary>> {
         let prefix = format!("/skills/{dir_name}/");
 
         for f in &files {
-            max_rev = max_rev.max(f.rev);
             max_updated = max_updated.max(f.updated_at);
             let rel = f.path.strip_prefix(&prefix).unwrap_or(&f.name);
             rel_paths.push(rel.to_owned());
@@ -916,7 +1184,6 @@ pub fn list_skills(conn: &Connection) -> Result<Vec<SkillSummary>> {
             name: dir_name.clone(),
             description,
             path: format!("/skills/{dir_name}"),
-            rev: max_rev,
             content_hash: hasher.finalize().to_hex().to_string(),
             updated_at: max_updated,
             files: rel_paths,
@@ -944,8 +1211,7 @@ pub fn skills_catalog_fingerprint(skills: &[SkillSummary]) -> String {
 // =============================================================================
 
 pub fn routes() -> Router<App> {
-    // Allow base64-encoded JSON payloads up to MAX_VFS_FILE_BYTES (16 MiB -> ~21.3 MiB base64 + framing).
-    const MAX_VFS_WRITE_BODY_BYTES: usize = 24 * 1024 * 1024;
+    const MAX_VFS_WRITE_BODY_BYTES: usize = 68 * 1024 * 1024;
     let file_route = Router::new()
         .route(
             "/vfs/file",
@@ -959,6 +1225,16 @@ pub fn routes() -> Router<App> {
         .route("/vfs/copy", post(api_vfs_copy))
         .route("/vfs/move", post(api_vfs_move))
         .route("/vfs/raw/{*path}", get(api_vfs_raw))
+        .route(
+            "/vfs/snapshots",
+            get(api_vfs_list_snapshots).post(api_vfs_create_snapshot),
+        )
+        .route("/vfs/snapshots/{snap_id}", get(api_vfs_get_snapshot))
+        .route(
+            "/vfs/snapshots/{snap_id}/restore",
+            post(api_vfs_restore_snapshot),
+        )
+        .route("/vfs/import-nodefs", post(api_vfs_import_nodefs))
         .route("/skills", get(api_list_skills).post(api_create_skill))
         .route(
             "/skills/{name}",
@@ -1005,7 +1281,7 @@ async fn api_vfs_read(
     State(app): State<App>,
     Query(q): Query<VfsPathQuery>,
 ) -> Result<Json<Value>> {
-    let (info, bytes) = app.db.call(move |s| read_file(&s.conn, &q.path)).await?;
+    let (info, bytes) = ensure_and_read_file(&app, &q.path).await?;
     let (content, is_binary, content_base64) = match std::str::from_utf8(&bytes) {
         Ok(text) => (Some(text.to_owned()), false, None),
         Err(_) => (None, true, Some(BASE64_STANDARD.encode(&bytes))),
@@ -1043,8 +1319,6 @@ async fn api_vfs_write(
     } else {
         return Err(Error::bad("expected content or content_base64"));
     };
-    let path_for_evt = normalize_path(&req.path)?;
-    let artifact_id = artifact_node_id_for_path(&path_for_evt);
     let info = app
         .db
         .write(
@@ -1052,14 +1326,8 @@ async fn api_vfs_write(
             move |s, info| {
                 s.publish_global(
                     "vfs.updated",
-                    json!({ "path": &info.path, "rev": info.rev, "op": "write" }),
+                    json!({ "path": &info.path, "content_hash": &info.content_hash, "op": "write" }),
                 );
-                if let Some(nid) = artifact_id {
-                    s.publish_global(
-                        "node.updated",
-                        json!({ "node_id": nid, "path": &info.path }),
-                    );
-                }
                 if info.path.starts_with("/skills/") {
                     s.publish_global("skills.updated", json!({ "path": &info.path }));
                 }
@@ -1075,7 +1343,6 @@ async fn api_vfs_delete(
     Query(q): Query<VfsPathQuery>,
 ) -> Result<Json<Value>> {
     let norm = normalize_path(&q.path)?;
-    let artifact_id = artifact_node_id_for_path(&norm);
     let norm_evt = norm.clone();
     let removed = app
         .db
@@ -1087,9 +1354,6 @@ async fn api_vfs_delete(
                         "vfs.updated",
                         json!({ "path": &norm_evt, "op": "delete", "removed": removed }),
                     );
-                    if let Some(nid) = artifact_id {
-                        s.publish_global("node.updated", json!({ "node_id": nid }));
-                    }
                     if norm_evt.starts_with("/skills/") || norm_evt == "/skills" {
                         s.publish_global("skills.updated", json!({ "path": &norm_evt }));
                     }
@@ -1136,7 +1400,6 @@ async fn api_vfs_copy(
     Json(req): Json<VfsTransferReq>,
 ) -> Result<Json<Value>> {
     let to_evt = normalize_path(&req.to)?;
-    let to_artifact = artifact_node_id_for_path(&to_evt);
     let copied = app
         .db
         .write(
@@ -1146,12 +1409,6 @@ async fn api_vfs_copy(
                     "vfs.updated",
                     json!({ "path": &to_evt, "op": "copy", "count": copied }),
                 );
-                if let Some(nid) = to_artifact {
-                    s.publish_global(
-                        "node.updated",
-                        json!({ "node_id": nid, "path": &to_evt }),
-                    );
-                }
                 if to_evt == "/skills" || to_evt.starts_with("/skills/") {
                     s.publish_global("skills.updated", json!({ "path": &to_evt }));
                 }
@@ -1168,8 +1425,6 @@ async fn api_vfs_move(
 ) -> Result<Json<Value>> {
     let from_evt = normalize_path(&req.from)?;
     let to_evt = normalize_path(&req.to)?;
-    let from_artifact = artifact_node_id_for_path(&from_evt);
-    let to_artifact = artifact_node_id_for_path(&to_evt);
     let moved = app
         .db
         .write(
@@ -1179,17 +1434,6 @@ async fn api_vfs_move(
                     "vfs.updated",
                     json!({ "from": &from_evt, "path": &to_evt, "op": "move", "count": moved }),
                 );
-                if let Some(nid) = from_artifact {
-                    s.publish_global("node.updated", json!({ "node_id": nid }));
-                }
-                if let Some(nid) = to_artifact
-                    && Some(nid) != from_artifact
-                {
-                    s.publish_global(
-                        "node.updated",
-                        json!({ "node_id": nid, "path": &to_evt }),
-                    );
-                }
                 if from_evt == "/skills"
                     || from_evt.starts_with("/skills/")
                     || to_evt == "/skills"
@@ -1209,7 +1453,7 @@ async fn api_vfs_raw(
     AxumPath(raw_path): AxumPath<String>,
 ) -> Result<Response> {
     let path = normalize_path(&format!("/{raw_path}"))?;
-    let (info, bytes) = app.db.call(move |s| read_file(&s.conn, &path)).await?;
+    let (info, bytes) = ensure_and_read_file(&app, &path).await?;
     let mut res = Response::new(Body::from(bytes));
     *res.status_mut() = StatusCode::OK;
     if let Ok(val) = HeaderValue::from_str(&info.mime_type) {
@@ -1222,6 +1466,173 @@ async fn api_vfs_raw(
     res.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     Ok(res)
+}
+
+#[derive(Deserialize)]
+struct SnapListQuery {
+    path: String,
+}
+
+async fn api_vfs_list_snapshots(
+    State(app): State<App>,
+    Query(q): Query<SnapListQuery>,
+) -> Result<Json<Value>> {
+    let snapshots = app
+        .db
+        .call(move |s| list_snapshots(&s.conn, &q.path))
+        .await?;
+    Ok(Json(json!({ "snapshots": snapshots })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateSnapReq {
+    path: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    branch_id: Option<BranchId>,
+    #[serde(default)]
+    commit_id: Option<CommitId>,
+}
+
+async fn api_vfs_create_snapshot(
+    State(app): State<App>,
+    Json(req): Json<CreateSnapReq>,
+) -> Result<(StatusCode, Json<VfsSnapshotView>)> {
+    let snap = app
+        .db
+        .write(
+            move |tx| {
+                create_snapshot(tx, &req.path, req.commit_id, req.branch_id, &req.label)
+            },
+            |s, snap| {
+                s.publish_global(
+                    "vfs.updated",
+                    json!({ "path": &snap.root_path, "op": "snapshot", "snapshot_id": snap.id }),
+                );
+                Ok(snap)
+            },
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(snap)))
+}
+
+async fn api_vfs_get_snapshot(
+    State(app): State<App>,
+    AxumPath(snap_id): AxumPath<VfsSnapshotId>,
+) -> Result<Json<Value>> {
+    let snap = app
+        .db
+        .call(move |s| get_snapshot(&s.conn, snap_id))
+        .await?;
+    // Ensure all snapshot file blobs are available locally before returning contents
+    for f in &snap.files {
+        if let Ok(h) = blobs::hex_decode_32(&f.content_hash) {
+            let _ = app.cluster.ensure_blob_data(h, Some(f.byte_len)).await;
+        }
+    }
+    let contents = app
+        .db
+        .call({
+            let snap_c = snap.clone();
+            move |s| {
+                let mut map = BTreeMap::new();
+                for f in &snap_c.files {
+                    if let Ok(h) = blobs::hex_decode_32(&f.content_hash)
+                        && let Ok(Some(bytes)) = blobs::read_bytes(&s.conn, &h)
+                        && let Ok(text) = String::from_utf8(bytes)
+                    {
+                        map.insert(f.path.clone(), text);
+                    }
+                }
+                Ok(map)
+            }
+        })
+        .await?;
+    Ok(Json(json!({ "snapshot": snap, "contents": contents })))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RestoreSnapReq {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+async fn api_vfs_restore_snapshot(
+    State(app): State<App>,
+    AxumPath(snap_id): AxumPath<VfsSnapshotId>,
+    body: axum::body::Bytes,
+) -> Result<Json<VfsSnapshotView>> {
+    let req: RestoreSnapReq = if body.is_empty() {
+        RestoreSnapReq::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| Error::bad(e.to_string()))?
+    };
+    let snap_meta = app
+        .db
+        .call(move |s| get_snapshot(&s.conn, snap_id))
+        .await?;
+    for f in &snap_meta.files {
+        let h = blobs::hex_decode_32(&f.content_hash)?;
+        app.cluster.ensure_blob_data(h, Some(f.byte_len)).await?;
+    }
+    let restored = app
+        .db
+        .write(
+            move |tx| restore_snapshot(tx, req.path.as_deref(), snap_id),
+            |s, snap| {
+                s.publish_global(
+                    "vfs.updated",
+                    json!({ "path": &snap.root_path, "op": "restore", "snapshot_id": snap.id }),
+                );
+                Ok(snap)
+            },
+        )
+        .await?;
+    Ok(Json(restored))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportNodefsReq {
+    node: String,
+    source_path: String,
+    #[serde(default)]
+    vfs_path: Option<String>,
+}
+
+async fn api_vfs_import_nodefs(
+    State(app): State<App>,
+    Json(req): Json<ImportNodefsReq>,
+) -> Result<(StatusCode, Json<VfsEntryInfo>)> {
+    let (mime_hint, bytes) =
+        crate::api::read_host_node_file(&app, &req.node, &req.source_path).await?;
+    let filename = req
+        .source_path
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("imported.bin");
+    let target_vfs = match req.vfs_path.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(p) => normalize_path(p)?,
+        None => normalize_path(&format!("/files/{filename}"))?,
+    };
+    let info = app
+        .db
+        .write(
+            move |tx| write_file(tx, &target_vfs, &bytes, Some(&mime_hint)),
+            |s, info| {
+                s.publish_global(
+                    "vfs.updated",
+                    json!({ "path": &info.path, "content_hash": &info.content_hash, "op": "import_nodefs" }),
+                );
+                Ok(info)
+            },
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(info)))
 }
 
 async fn api_list_skills(State(app): State<App>) -> Result<Json<Value>> {
@@ -1294,6 +1705,7 @@ async fn api_get_skill(
     AxumPath(name): AxumPath<String>,
 ) -> Result<Json<Value>> {
     validate_skill_name(&name)?;
+    let _ = ensure_subtree_blobs(&app, &format!("/skills/{name}")).await;
     let resp = app
         .db
         .call(move |s| {
@@ -1312,7 +1724,7 @@ async fn api_get_skill(
                     json!({
                         "path": info.path,
                         "content": text,
-                        "rev": info.rev,
+                        "content_hash": info.content_hash,
                         "byte_len": info.byte_len,
                         "mime_type": info.mime_type,
                     }),

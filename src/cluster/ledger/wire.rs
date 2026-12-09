@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Error, Result,
     id::{
-        ArtifactSnapshotId, AttachmentId, BranchId, CallId, CanvasNodeId, CommitId, ItemId,
-        McpServerId, ModelId, NodeCommentId, ProviderId,
+        AttachmentId, BlockCommentId, BlockId, BranchId, CallId, CommitId, ItemId, McpServerId,
+        ModelId, PointerId, ProviderId, VfsSnapshotId,
     },
     model::Protocol,
 };
@@ -36,8 +36,10 @@ pub struct McpChange {
 pub struct AttachmentRef {
     pub id: AttachmentId,
     pub mime_type: String,
+    pub filename: String,
     pub content_hash: [u8; 32],
     pub byte_len: i64,
+    pub vfs_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -119,7 +121,8 @@ pub struct ExtensionWire {
     pub id: String,
     pub content_hash: String,
     pub manifest_json: String,
-    pub enabled_default: bool,
+    pub enabled: bool,
+    pub auto_attach: bool,
     pub pin_node_id: String,
     pub config_json: String,
     pub deleted: bool,
@@ -131,10 +134,12 @@ pub struct ExtensionWire {
 pub struct ExtensionFileWire {
     pub ext_id: String,
     pub path: String,
-    pub content: Vec<u8>,
+    pub content_hash: [u8; 32],
+    pub byte_len: i64,
     pub deleted: bool,
     pub hlc_ts: String,
     pub sync_rev: i64,
+    pub data: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -150,6 +155,8 @@ pub struct ExtKvWire {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BranchWire {
     pub id: BranchId,
+    pub canvas_id: String,
+    pub canvas_ts: String,
     pub title: String,
     pub title_ts: String,
     pub created_at: i64,
@@ -161,8 +168,8 @@ pub struct BranchWire {
     pub reasoning_effort: Option<String>,
     pub cache_ttl: Option<String>,
     pub selection_ts: String,
-    pub extensions_json: String,
-    pub extensions_ts: String,
+    pub attached_extensions_json: String,
+    pub attached_extensions_ts: String,
     pub head_commit_id: Option<CommitId>,
     pub head_ts: String,
     pub deleted: bool,
@@ -230,9 +237,6 @@ pub struct CommitWire {
     pub turn_id: Option<String>,
     pub payload: String,
     pub send_to_llm: bool,
-    pub payload_ts: String,
-    pub mut_node_id: String,
-    pub mut_seq: i64,
     pub origin_node_id: String,
     pub origin_seq: i64,
 }
@@ -249,13 +253,32 @@ pub struct CommitEdgeWire {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CommitLayoutWire {
-    pub commit_id: String,
-    pub x: f64,
-    pub y: f64,
-    pub collapsed: bool,
-    pub color: String,
-    pub hlc_ts: String,
+pub struct ContextPointerWire {
+    pub id: PointerId,
+    pub commit_id: CommitId,
+    pub direction: String,
+    pub target_block_id: BlockId,
+    pub target_kind: String,
+    pub target_title: String,
+    pub snapshot_payload: String,
+    pub snapshot_hash: String,
+    pub comments_hash: String,
+    pub watch_muted: bool,
+    pub watch_ts: String,
+    pub origin_node_id: String,
+    pub origin_seq: i64,
+    pub mut_node_id: String,
+    pub mut_seq: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CommitObservationWire {
+    pub commit_id: CommitId,
+    pub scope: String,
+    pub target_key: String,
+    pub seen_hash: String,
+    pub comments_hash: String,
+    pub meta_json: String,
     pub origin_node_id: String,
     pub origin_seq: i64,
 }
@@ -281,7 +304,6 @@ pub struct VfsEntryWire {
     pub mime_type: String,
     pub content_hash: Option<[u8; 32]>,
     pub byte_len: i64,
-    pub rev: i64,
     pub updated_at: i64,
     pub deleted: bool,
     pub hlc_ts: String,
@@ -290,32 +312,60 @@ pub struct VfsEntryWire {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CanvasNodeWire {
-    pub id: CanvasNodeId,
+pub struct VfsSnapshotWire {
+    pub id: VfsSnapshotId,
+    pub root_path: String,
+    pub commit_id: Option<CommitId>,
+    pub branch_id: Option<BranchId>,
+    pub label: String,
+    pub manifest_json: String,
+    pub created_at: i64,
+    pub sync_rev: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BlockWire {
+    pub id: BlockId,
     pub kind: String,
+    pub parent_id: Option<BlockId>,
+    pub parent_ts: String,
+    pub order_key: String,
+    pub order_ts: String,
     pub title: String,
     pub title_ts: String,
-    pub data_json: String,
-    pub data_ts: String,
-    pub rev: i64,
+    pub props_json: String,
+    pub props_ts: String,
+    pub blob_hash: Option<[u8; 32]>,
+    pub vfs_path: Option<String>,
+    pub content_hash: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub deleted: bool,
+    pub deleted_ts: String,
+    pub sync_rev: i64,
+    pub blob_data: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CanvasPlacementWire {
+    pub canvas_id: String,
+    pub target_kind: String,
+    pub target_id: String,
     pub x: f64,
     pub y: f64,
     pub w: f64,
     pub h: f64,
     pub collapsed: bool,
     pub color: String,
-    pub layout_ts: String,
-    pub created_at: i64,
-    pub updated_at: i64,
     pub deleted: bool,
-    pub deleted_ts: String,
+    pub hlc_ts: String,
     pub sync_rev: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NodeCommentWire {
-    pub id: NodeCommentId,
-    pub node_id: CanvasNodeId,
+pub struct BlockCommentWire {
+    pub id: BlockCommentId,
+    pub block_id: BlockId,
     pub author: String,
     pub anchor_json: String,
     pub body: String,
@@ -330,20 +380,8 @@ pub struct NodeCommentWire {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ArtifactSnapshotWire {
-    pub id: ArtifactSnapshotId,
-    pub node_id: CanvasNodeId,
-    pub version: i64,
-    pub commit_id: Option<CommitId>,
-    pub branch_id: Option<BranchId>,
-    pub label: String,
-    pub manifest_json: String,
-    pub created_at: i64,
-    pub sync_rev: i64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CanvasLinkWire {
+    pub canvas_id: String,
     pub from_id: String,
     pub to_id: String,
     pub label: String,
@@ -365,9 +403,10 @@ pub struct CatalogDelta {
     pub ext_kv: Vec<ExtKvWire>,
     pub branches: Vec<BranchWire>,
     pub vfs_entries: Vec<VfsEntryWire>,
-    pub canvas_nodes: Vec<CanvasNodeWire>,
-    pub node_comments: Vec<NodeCommentWire>,
-    pub artifact_snapshots: Vec<ArtifactSnapshotWire>,
+    pub vfs_snapshots: Vec<VfsSnapshotWire>,
+    pub blocks: Vec<BlockWire>,
+    pub canvas_placements: Vec<CanvasPlacementWire>,
+    pub block_comments: Vec<BlockCommentWire>,
     pub canvas_links: Vec<CanvasLinkWire>,
     pub calls: Vec<LlmCallWire>,
     pub calls_vector: BTreeMap<String, i64>,
@@ -380,7 +419,8 @@ pub struct GraphDelta {
     pub items: Vec<ItemWire>,
     pub commits: Vec<CommitWire>,
     pub commit_edges: Vec<CommitEdgeWire>,
-    pub commit_layout: Vec<CommitLayoutWire>,
+    pub context_pointers: Vec<ContextPointerWire>,
+    pub commit_observations: Vec<CommitObservationWire>,
     pub turn_settled: Vec<TurnSettledWire>,
     pub invalidated_warnings: Vec<InvalidatedWarningWire>,
     pub advanced_vector: BTreeMap<String, i64>,

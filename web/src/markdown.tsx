@@ -1,9 +1,33 @@
-import type { ComponentChildren } from "preact";
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { copyText } from "./api.ts";
+import { createContext, type ComponentChildren } from "preact";
+import { useContext, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import {
+  acquireBlobUrl,
+  acquireBlockFileUrl,
+  acquireMediaUrl,
+  acquireNodeFsUrl,
+  acquireVfsUrl,
+  apiFetch,
+  copyText,
+  downloadAuthPath,
+  downloadVfsFile,
+  errorMessage,
+  formatBytesCompact,
+  importNodeFsToVfs,
+} from "./api.ts";
+import { showToast } from "./appStore.ts";
 import { HighlightedCode } from "./highlight.tsx";
 import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
+import type { BlockDetailResp } from "./types.ts";
+import { isCsvFile, parseCsv } from "./vfsUtils.ts";
+
+export interface MarkdownActions {
+  onOpenBlock?: (blockId: string) => void;
+  onOpenCanvas?: (canvasId: string) => void;
+  onLightbox?: (src: string, alt?: string) => void;
+}
+
+export const MarkdownActionsContext = createContext<MarkdownActions>({});
 
 const TABLE_SEP_RE = /^\s*\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/;
 const HR_RE = /^(\*\s*\*\s*\*|-{3,}|_{3,})\s*$/;
@@ -12,6 +36,7 @@ const HEADING_RE = /^(#{1,6})(?:\s+(.*)|\s*)$/;
 const UL_RE = /^\s*[-*+]\s+(.*)$/;
 const OL_RE = /^\s*\d+\.\s+(.*)$/;
 const TASK_RE = /^\[([ xX])\]\s+(.*)$/;
+const STANDALONE_EMBED_RE = /^\s*!\[([^\]]*)\]\(([^)\s]+)\)\s*$/;
 
 type HeadingTag = "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
 
@@ -25,6 +50,7 @@ function isBlockStart(line: string, nextLine: string | undefined): boolean {
     FENCE_OPEN_RE.test(line) ||
     HEADING_RE.test(line) ||
     HR_RE.test(line) ||
+    STANDALONE_EMBED_RE.test(line) ||
     line.startsWith(">") ||
     UL_RE.test(line) ||
     OL_RE.test(line) ||
@@ -42,6 +68,567 @@ function safeUrl(raw: string): string | null {
     }
   } catch {}
   return null;
+}
+
+function parseEmbedUri(rawUri: string):
+  | { kind: "block"; blockId: string }
+  | { kind: "vfs"; path: string }
+  | { kind: "nodefs"; node: string; path: string }
+  | { kind: "blob"; hash: string }
+  | { kind: "attachment"; id: string }
+  | { kind: "http"; url: string }
+  | null {
+  const uri = rawUri.trim();
+  if (uri.startsWith("block://")) {
+    const blockId = uri.slice("block://".length).split(/[?#]/)[0].trim();
+    return blockId ? { kind: "block", blockId } : null;
+  }
+  if (uri.startsWith("vfs://")) {
+    let p = uri.slice("vfs://".length).split(/[?#]/)[0].trim();
+    if (!p.startsWith("/")) p = `/${p}`;
+    return { kind: "vfs", path: p };
+  }
+  if (uri.startsWith("nodefs://")) {
+    const rest = uri.slice("nodefs://".length).split(/[?#]/)[0];
+    const slash = rest.indexOf("/");
+    if (slash > 0) {
+      const node = decodeURIComponent(rest.slice(0, slash));
+      const absPath = rest.slice(slash);
+      if (node && absPath) return { kind: "nodefs", node, path: absPath };
+    }
+    return null;
+  }
+  if (uri.startsWith("blob://")) {
+    const hash = uri.slice("blob://".length).split(/[?#]/)[0].replace(/^blake3_/, "").trim();
+    return hash ? { kind: "blob", hash } : null;
+  }
+  if (uri.startsWith("attachment://")) {
+    const id = uri.slice("attachment://".length).split(/[?#]/)[0].trim();
+    return id ? { kind: "attachment", id } : null;
+  }
+  const http = safeUrl(uri);
+  if (http && (http.startsWith("http://") || http.startsWith("https://"))) {
+    return { kind: "http", url: http };
+  }
+  return null;
+}
+
+function inferKindFromNameOrMime(name: string, mime?: string): "image" | "video" | "audio" | "csv" | "file" {
+  const m = (mime || "").toLowerCase().split(";")[0].trim();
+  const ext = name.includes(".") ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "";
+  if (m.startsWith("image/") || ["png", "jpg", "jpeg", "webp", "gif", "svg", "avif", "bmp"].includes(ext)) {
+    return "image";
+  }
+  if (m.startsWith("video/") || ["mp4", "webm", "mov", "m4v", "ogv"].includes(ext)) {
+    return "video";
+  }
+  if (m.startsWith("audio/") || ["mp3", "wav", "ogg", "m4a", "flac", "aac"].includes(ext)) {
+    return "audio";
+  }
+  if (isCsvFile(name, m)) return "csv";
+  return "file";
+}
+
+function CsvMiniTable({ text, maxRows = 12 }: { text: string; maxRows?: number }) {
+  const parsed = useMemo(() => parseCsv(text), [text]);
+  const visible = parsed.rows.slice(0, maxRows);
+  return (
+    <div class="md-table-wrap md-csv-mini">
+      <table>
+        <thead>
+          <tr>
+            {parsed.headers.map((h, i) => (
+              <th key={i}>{h}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {visible.map((r, ri) => (
+            <tr key={ri}>
+              {parsed.headers.map((_, ci) => (
+                <td key={ci}>{r[ci] ?? ""}</td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {parsed.rows.length > maxRows && (
+        <div class="muted text-xs" style={{ padding: "4px 8px" }}>
+          +{parsed.rows.length - maxRows} more rows
+        </div>
+      )}
+    </div>
+  );
+}
+
+function InlineAuthResource({
+  source,
+  label,
+  subtitle,
+  downloadPath,
+  extraAction,
+}: {
+  source: () => Promise<{ url: string; mimeType: string; release: () => void }>;
+  label: string;
+  subtitle?: string;
+  downloadPath?: string;
+  extraAction?: ComponentChildren;
+}) {
+  const { locale } = useI18n();
+  const actions = useContext(MarkdownActionsContext);
+  const [url, setUrl] = useState<string | null>(null);
+  const [mime, setMime] = useState<string>("");
+  const [csvText, setCsvText] = useState<string | null>(null);
+  const [err, setErr] = useState<string>("");
+
+  useEffect(() => {
+    let alive = true;
+    let releaseFn: (() => void) | null = null;
+    setErr("");
+    setCsvText(null);
+    source()
+      .then((res) => {
+        if (!alive) {
+          res.release();
+          return;
+        }
+        releaseFn = res.release;
+        setUrl(res.url);
+        setMime(res.mimeType);
+        if (inferKindFromNameOrMime(label, res.mimeType) === "csv") {
+          void fetch(res.url)
+            .then((r) => r.text())
+            .then((txt) => alive && setCsvText(txt))
+            .catch(() => {});
+        }
+      })
+      .catch((e) => {
+        if (alive) setErr(errorMessage(e));
+      });
+    return () => {
+      alive = false;
+      releaseFn?.();
+    };
+  }, [source, label]);
+
+  const kind = inferKindFromNameOrMime(label, mime);
+  const onDownload = () => {
+    if (downloadPath) {
+      void downloadAuthPath(downloadPath, label).catch((e) => showToast(errorMessage(e), "danger"));
+    } else if (url) {
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = label || "download";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+  };
+
+  if (err) {
+    return (
+      <div class="md-embed-card md-embed-err">
+        <Icon n="alert" s={14} />
+        <div class="md-embed-meta">
+          <div class="md-embed-title">{label}</div>
+          <div class="md-embed-sub mono">{subtitle ? `${subtitle} · ` : ""}{err}</div>
+        </div>
+        {extraAction}
+      </div>
+    );
+  }
+
+  if (kind === "image") {
+    return (
+      <figure class="md-embed-figure">
+        {url ? (
+          <img
+            src={url}
+            alt={label}
+            class="md-embed-img"
+            loading="lazy"
+            onClick={() => actions.onLightbox?.(url, label)}
+          />
+        ) : (
+          <div class="md-embed-loading">{locale === "zh" ? "加载图片中…" : "Loading image…"}</div>
+        )}
+        <figcaption class="md-embed-caption">
+          <span class="truncate">{label}</span>
+          {subtitle && <span class="mono muted truncate">{subtitle}</span>}
+          <span class="row gap-1">
+            {extraAction}
+            {url && (
+              <button type="button" class="btn-icon btn-xs" title={locale === "zh" ? "下载" : "Download"} onClick={onDownload}>
+                <Icon n="download" s={12} />
+              </button>
+            )}
+          </span>
+        </figcaption>
+      </figure>
+    );
+  }
+
+  if (kind === "video") {
+    return (
+      <figure class="md-embed-figure">
+        {url ? (
+          <video class="md-embed-video" controls playsInline preload="metadata" src={url} />
+        ) : (
+          <div class="md-embed-loading">{locale === "zh" ? "加载视频中…" : "Loading video…"}</div>
+        )}
+        <figcaption class="md-embed-caption">
+          <span class="truncate">{label}</span>
+          {subtitle && <span class="mono muted truncate">{subtitle}</span>}
+          <span class="row gap-1">
+            {extraAction}
+            {url && (
+              <button type="button" class="btn-icon btn-xs" title={locale === "zh" ? "下载" : "Download"} onClick={onDownload}>
+                <Icon n="download" s={12} />
+              </button>
+            )}
+          </span>
+        </figcaption>
+      </figure>
+    );
+  }
+
+  if (kind === "audio") {
+    return (
+      <div class="md-embed-card">
+        <Icon n="music" s={16} />
+        <div class="md-embed-meta" style={{ flex: 1 }}>
+          <div class="md-embed-title">{label}</div>
+          {subtitle && <div class="md-embed-sub mono">{subtitle}</div>}
+          {url && <audio class="md-embed-audio" controls preload="metadata" src={url} />}
+        </div>
+        <div class="row gap-1">
+          {extraAction}
+          {url && (
+            <button type="button" class="btn-icon btn-xs" title={locale === "zh" ? "下载" : "Download"} onClick={onDownload}>
+              <Icon n="download" s={13} />
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (kind === "csv" && csvText !== null) {
+    return (
+      <div class="md-embed-block-card">
+        <div class="md-embed-block-head">
+          <span class="row gap-1">
+            <Icon n="table" s={13} />
+            <strong>{label}</strong>
+            <span class="pill xs">CSV</span>
+          </span>
+          <span class="row gap-1">
+            {extraAction}
+            <button type="button" class="btn-ghost btn-xs" onClick={onDownload}>
+              <Icon n="download" s={12} /> {locale === "zh" ? "下载" : "Download"}
+            </button>
+          </span>
+        </div>
+        <CsvMiniTable text={csvText} />
+      </div>
+    );
+  }
+
+  return (
+    <div class="md-embed-card">
+      <Icon n="paperclip" s={15} />
+      <div class="md-embed-meta">
+        <div class="md-embed-title">{label}</div>
+        <div class="md-embed-sub mono">
+          {mime || "application/octet-stream"}
+          {subtitle ? ` · ${subtitle}` : ""}
+        </div>
+      </div>
+      <div class="row gap-1">
+        {extraAction}
+        <button type="button" class="btn-ghost btn-xs" onClick={onDownload}>
+          <Icon n="download" s={12} /> {locale === "zh" ? "下载" : "Download"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function InlineVfsEmbed({ path, alt }: { path: string; alt: string }) {
+  const name = alt || path.split("/").filter(Boolean).pop() || path;
+  const loader = useMemo(() => () => acquireVfsUrl(path), [path]);
+  return (
+    <InlineAuthResource
+      source={loader}
+      label={name}
+      subtitle={path}
+      extraAction={
+        <button
+          type="button"
+          class="btn-icon btn-xs"
+          title="Download from VFS"
+          onClick={() => void downloadVfsFile(path, name).catch((e) => showToast(errorMessage(e), "danger"))}
+        >
+          <Icon n="download" s={12} />
+        </button>
+      }
+    />
+  );
+}
+
+function InlineNodeFsEmbed({ node, path, alt }: { node: string; path: string; alt: string }) {
+  const { locale } = useI18n();
+  const [saving, setSaving] = useState(false);
+  const [savedPath, setSavedPath] = useState<string | null>(null);
+  const name = alt || path.split("/").filter(Boolean).pop() || path;
+  const loader = useMemo(() => () => acquireNodeFsUrl(node, path), [node, path]);
+
+  const onSaveToVfs = async () => {
+    setSaving(true);
+    try {
+      const entry = await importNodeFsToVfs(node, path);
+      setSavedPath(entry.path);
+      showToast(
+        locale === "zh" ? `已保存到 VFS：${entry.path}` : `Saved to VFS: ${entry.path}`,
+        "ok"
+      );
+    } catch (e) {
+      showToast(errorMessage(e), "danger");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <InlineAuthResource
+      source={loader}
+      label={name}
+      subtitle={`nodefs://${node}${path}`}
+      extraAction={
+        <button
+          type="button"
+          class="btn-ghost btn-xs"
+          disabled={saving}
+          onClick={onSaveToVfs}
+          title={
+            locale === "zh"
+              ? "此预览仅缓存在浏览器，点击可导入到分布式 VFS 持久化同步"
+              : "Live browser-only preview; click to save into distributed VFS"
+          }
+        >
+          <Icon n={savedPath ? "check" : "upload"} s={11} />{" "}
+          {savedPath
+            ? locale === "zh"
+              ? "已存 VFS"
+              : "In VFS"
+            : saving
+              ? "…"
+              : locale === "zh"
+                ? "存到 VFS"
+                : "Save to VFS"}
+        </button>
+      }
+    />
+  );
+}
+
+function InlineBlockEmbed({ blockId, alt }: { blockId: string; alt: string }) {
+  const { locale } = useI18n();
+  const actions = useContext(MarkdownActionsContext);
+  const [detail, setDetail] = useState<BlockDetailResp | null>(null);
+  const [err, setErr] = useState<string>("");
+  const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    apiFetch<BlockDetailResp>(`/blocks/${encodeURIComponent(blockId)}`)
+      .then((res) => {
+        if (alive) setDetail(res);
+      })
+      .catch((e) => {
+        if (alive) setErr(errorMessage(e));
+      });
+    return () => {
+      alive = false;
+    };
+  }, [blockId]);
+
+  if (err) {
+    return (
+      <div class="md-embed-card md-embed-err">
+        <Icon n="alert" s={14} />
+        <div class="md-embed-meta">
+          <div class="md-embed-title">{alt || blockId}</div>
+          <div class="md-embed-sub mono">block://{blockId} · {err}</div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!detail) {
+    return (
+      <div class="md-embed-card">
+        <Icon n="layers" s={14} />
+        <div class="md-embed-meta">
+          <div class="md-embed-title">{alt || blockId}</div>
+          <div class="md-embed-sub mono">{locale === "zh" ? "加载块中…" : "Loading block…"}</div>
+        </div>
+      </div>
+    );
+  }
+
+  const blk = detail.block;
+  const title = blk.title || alt || blk.id;
+  const kindLabel =
+    blk.kind === "doc"
+      ? "DOC"
+      : blk.kind === "artifact"
+        ? "ARTIFACT"
+        : blk.kind === "file"
+          ? "FILE"
+          : blk.kind === "canvas"
+            ? "CANVAS"
+            : blk.kind.toUpperCase();
+
+  const handleOpen = () => {
+    if (blk.kind === "canvas") {
+      actions.onOpenCanvas?.(blk.id);
+    } else {
+      actions.onOpenBlock?.(blk.id);
+    }
+  };
+
+  const fileMime = typeof blk.props.mime_type === "string" ? blk.props.mime_type : "";
+  const fileName = typeof blk.props.filename === "string" ? blk.props.filename : title;
+  const fileBytes = typeof blk.props.byte_len === "number" ? blk.props.byte_len : null;
+  const docMd = detail.markdown || (typeof blk.props.markdown === "string" ? blk.props.markdown : "");
+
+  return (
+    <div class={`md-embed-block-card kind-${blk.kind.split(":")[0]}`}>
+      <div class="md-embed-block-head" onClick={handleOpen} style={{ cursor: "pointer" }}>
+        <div class="row gap-2" style={{ minWidth: 0 }}>
+          <span class="pill xs mono">{kindLabel}</span>
+          <strong class="truncate">{title}</strong>
+          {blk.open_comment_count > 0 && (
+            <span class="pill pill-paused xs" title={locale === "zh" ? "未解决批注" : "Open comments"}>
+              <Icon n="message" s={10} /> {blk.open_comment_count}
+            </span>
+          )}
+        </div>
+        <div class="row gap-1">
+          {blk.kind === "doc" && docMd && (
+            <button
+              type="button"
+              class="btn-ghost btn-xs"
+              onClick={(e) => {
+                e.stopPropagation();
+                setExpanded((v) => !v);
+              }}
+            >
+              {expanded ? (locale === "zh" ? "收起" : "Collapse") : (locale === "zh" ? "展开" : "Expand")}
+            </button>
+          )}
+          <button
+            type="button"
+            class="btn-ghost btn-xs"
+            onClick={(e) => {
+              e.stopPropagation();
+              handleOpen();
+            }}
+          >
+            <Icon n={blk.kind === "canvas" ? "arrowRight" : "external"} s={11} />{" "}
+            {blk.kind === "canvas"
+              ? locale === "zh"
+                ? "进入画布"
+                : "Enter"
+              : blk.kind === "artifact"
+                ? locale === "zh"
+                  ? "打开工作台"
+                  : "Workbench"
+                : locale === "zh"
+                  ? "打开"
+                  : "Open"}
+          </button>
+        </div>
+      </div>
+
+      {blk.kind === "doc" && docMd && (
+        <div class={`md-embed-block-body ${expanded ? "expanded" : "clamped"}`}>
+          <Markdown text={docMd} />
+        </div>
+      )}
+
+      {blk.kind === "file" && (
+        <div class="md-embed-block-body">
+          <InlineAuthResource
+            source={() => acquireBlockFileUrl(blk.id, blk.content_hash)}
+            label={fileName}
+            subtitle={[
+              fileMime || null,
+              fileBytes !== null ? formatBytesCompact(fileBytes) : null,
+              blk.vfs_path || null,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+            downloadPath={`/blocks/${encodeURIComponent(blk.id)}/file`}
+          />
+        </div>
+      )}
+
+      {blk.kind === "artifact" && (
+        <div class="md-embed-block-sub mono muted">
+          {typeof blk.props.artifact_type === "string" ? blk.props.artifact_type.toUpperCase() : "ARTIFACT"}
+          {blk.vfs_path ? ` · ${blk.vfs_path}` : ""}
+          {detail.files.length > 0 ? ` · ${detail.files.length} files` : ""}
+          {detail.snapshots.length > 0 ? ` · ${detail.snapshots.length} snapshots` : ""}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function renderEmbed(alt: string, rawUri: string, key: string, inline = false): ComponentChildren {
+  const parsed = parseEmbedUri(rawUri);
+  if (!parsed) return `![${alt}](${rawUri})`;
+  if (parsed.kind === "block") {
+    return <InlineBlockEmbed key={key} blockId={parsed.blockId} alt={alt} />;
+  }
+  if (parsed.kind === "vfs") {
+    return <InlineVfsEmbed key={key} path={parsed.path} alt={alt} />;
+  }
+  if (parsed.kind === "nodefs") {
+    return <InlineNodeFsEmbed key={key} node={parsed.node} path={parsed.path} alt={alt} />;
+  }
+  if (parsed.kind === "blob") {
+    return (
+      <InlineAuthResource
+        key={key}
+        source={() => acquireBlobUrl(parsed.hash)}
+        label={alt || `blob_${parsed.hash.slice(0, 8)}`}
+        subtitle={`blob://${parsed.hash.slice(0, 12)}`}
+        downloadPath={`/blobs/${encodeURIComponent(parsed.hash)}`}
+      />
+    );
+  }
+  if (parsed.kind === "attachment") {
+    return (
+      <InlineAuthResource
+        key={key}
+        source={() => acquireMediaUrl(parsed.id)}
+        label={alt || parsed.id}
+        downloadPath={`/attachments/${encodeURIComponent(parsed.id)}`}
+      />
+    );
+  }
+  return (
+    <img
+      key={key}
+      src={parsed.url}
+      alt={alt}
+      class={inline ? "md-inline-img" : "md-embed-img"}
+      loading="lazy"
+    />
+  );
 }
 
 function isSpace(ch: string): boolean {
@@ -65,10 +652,25 @@ function buildCloseParenMap(text: string): Map<number, number> {
   return map;
 }
 
+function BlockRefLink({ blockId, label }: { blockId: string; label: string }) {
+  const actions = useContext(MarkdownActionsContext);
+  return (
+    <button
+      type="button"
+      class="md-block-chip"
+      onClick={() => actions.onOpenBlock?.(blockId)}
+      title={`block://${blockId}`}
+    >
+      <Icon n="layers" s={11} />
+      <span>{label || blockId}</span>
+    </button>
+  );
+}
+
 function renderInline(text: string, keyPrefix: string): ComponentChildren[] {
   const nodes: ComponentChildren[] = [];
   const pattern =
-    /(`[^`\n]+`)|(\*\*[^*\n]+?\*\*)|(__[^_\n]+?__)|(~~[^~\n]+?~~)|(\*[^*\n]+?\*)|((?<![A-Za-z0-9_])_[^\s_](?:[^_\n]*[^\s_])?_(?![A-Za-z0-9_]))|(\[[^\[\]\n]+\]\()/g;
+    /(`[^`\n]+`)|(\*\*[^*\n]+?\*\*)|(__[^_\n]+?__)|(~~[^~\n]+?~~)|(\*[^*\n]+?\*)|((?<![A-Za-z0-9_])_[^\s_](?:[^_\n]*[^\s_])?_(?![A-Za-z0-9_]))|(!\[[^\[\]\n]*\]\()|(\[[^\[\]\n]+\]\()/g;
   let last = 0;
   let idx = 0;
   let closeParens: Map<number, number> | null = null;
@@ -86,22 +688,40 @@ function renderInline(text: string, keyPrefix: string): ComponentChildren[] {
     } else if (m[5] || m[6]) {
       nodes.push(<em key={k}>{renderInline(tok.slice(1, -1), k)}</em>);
     } else if (m[7]) {
+      // Embed: ![alt](uri)
+      const alt = tok.slice(2, -2);
+      closeParens ??= buildCloseParenMap(text);
+      const end = closeParens.get(pattern.lastIndex - 1) ?? -1;
+      if (end === -1) {
+        nodes.push("![", alt, "](");
+      } else {
+        const uri = text.slice(pattern.lastIndex, end);
+        pattern.lastIndex = end + 1;
+        nodes.push(renderEmbed(alt, uri, k, true));
+      }
+    } else if (m[8]) {
       const label = tok.slice(1, -2);
       closeParens ??= buildCloseParenMap(text);
       const end = closeParens.get(pattern.lastIndex - 1) ?? -1;
       if (end === -1) {
         nodes.push("[", ...renderInline(label, k), "](");
       } else {
-        const href = safeUrl(text.slice(pattern.lastIndex, end));
+        const rawHref = text.slice(pattern.lastIndex, end).trim();
         pattern.lastIndex = end + 1;
-        if (href) {
-          nodes.push(
-            <a key={k} href={href} target="_blank" rel="noopener noreferrer">
-              {renderInline(label, k)}
-            </a>
-          );
+        if (rawHref.startsWith("block://")) {
+          const bid = rawHref.slice("block://".length).split(/[?#]/)[0].trim();
+          nodes.push(<BlockRefLink key={k} blockId={bid} label={label} />);
         } else {
-          nodes.push(text.slice(m.index, end + 1));
+          const href = safeUrl(rawHref);
+          if (href) {
+            nodes.push(
+              <a key={k} href={href} target="_blank" rel="noopener noreferrer">
+                {renderInline(label, k)}
+              </a>
+            );
+          } else {
+            nodes.push(text.slice(m.index, end + 1));
+          }
         }
       }
     }
@@ -192,6 +812,17 @@ function parseMarkdownBlocks(text: string, keyPrefix = "b"): ComponentChildren[]
       }
       if (i < lines.length) i += 1;
       blocks.push(<CodeBlock key={key} lang={lang} code={buf.join("\n")} />);
+      continue;
+    }
+
+    const standaloneEmbed = line.match(STANDALONE_EMBED_RE);
+    if (standaloneEmbed) {
+      blocks.push(
+        <div key={key} class="md-embed-slot">
+          {renderEmbed(standaloneEmbed[1], standaloneEmbed[2], `emb-${key}`, false)}
+        </div>
+      );
+      i += 1;
       continue;
     }
 

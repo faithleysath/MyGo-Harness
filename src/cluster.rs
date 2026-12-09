@@ -1330,6 +1330,14 @@ impl Cluster {
         self.sync.sync_graph_on_demand().await
     }
 
+    pub async fn ensure_blob_data(
+        &self,
+        hash: [u8; 32],
+        expected_len: Option<i64>,
+    ) -> Result<()> {
+        self.sync.ensure_blob_data(hash, expected_len).await
+    }
+
     pub async fn ensure_attachment_data(&self, id: AttachmentId) -> Result<()> {
         self.sync.ensure_attachment_data(id).await
     }

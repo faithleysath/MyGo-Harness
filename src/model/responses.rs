@@ -66,6 +66,7 @@ pub(super) async fn body(
             end: input.end,
             head: input.wire_head,
             system_hash: input.system_hash,
+            modalities: input.modalities.clone(),
             ephemeral_tail: input.ephemeral_tail.clone(),
             prefix,
             protocol: Protocol::OpenaiResponses,

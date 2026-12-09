@@ -2,15 +2,15 @@ use axum::{
     Router,
     extract::{Path, State},
     http::StatusCode,
-    routing::{get, patch, post, put},
+    routing::{delete, get, post},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::{
-    App, Error, Json, Query, Result,
+    App, Error, Json, Query, Result, blocks,
     cluster::{
         exec::WriterTarget,
         ledger::{
@@ -18,8 +18,9 @@ use crate::{
             index_content_block_attachments_value, next_origin_seq, on_item_inserted,
         },
     },
-    id::{BranchId, CommitId, ItemId},
+    id::{BlockId, BranchId, CommitId, ItemId, PointerId},
     store::{self, BranchStatus, DbTx, branch},
+    vfs,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,7 +29,7 @@ pub enum ActiveEntry {
         commit_id: CommitId,
         item_id: ItemId,
     },
-    NodeSnapshot {
+    ContextSnapshot {
         commit_id: CommitId,
     },
     Checkpoint {
@@ -40,7 +41,7 @@ impl ActiveEntry {
     pub fn commit_id(&self) -> CommitId {
         match *self {
             Self::MessageItem { commit_id, .. }
-            | Self::NodeSnapshot { commit_id }
+            | Self::ContextSnapshot { commit_id }
             | Self::Checkpoint { commit_id } => commit_id,
         }
     }
@@ -48,14 +49,14 @@ impl ActiveEntry {
     pub fn item_id(&self) -> Option<ItemId> {
         match *self {
             Self::MessageItem { item_id, .. } => Some(item_id),
-            Self::NodeSnapshot { .. } | Self::Checkpoint { .. } => None,
+            Self::ContextSnapshot { .. } | Self::Checkpoint { .. } => None,
         }
     }
 
     pub fn kind_str(&self) -> &'static str {
         match self {
             Self::MessageItem { .. } => "message_item",
-            Self::NodeSnapshot { .. } => "node_snapshot",
+            Self::ContextSnapshot { .. } => "context_snapshot",
             Self::Checkpoint { .. } => "checkpoint",
         }
     }
@@ -64,15 +65,15 @@ impl ActiveEntry {
 #[derive(Clone, Debug)]
 pub struct BranchProjection {
     pub entries: Vec<ActiveEntry>,
-    pub custom_commits: Vec<CommitId>,
+    pub meta_markers: Vec<CommitId>,
     #[allow(
         dead_code,
         reason = "projected active checkpoint commit retained on BranchProjection for DAG consumers"
     )]
     pub active_checkpoint: Option<CommitId>,
-    pub reverted_commits: HashSet<CommitId>,
     pub covered_commits: HashSet<CommitId>,
     pub ancestor_commits: HashSet<CommitId>,
+    pub ordered_uncovered: Vec<CommitId>,
 }
 
 #[derive(Clone)]
@@ -140,25 +141,9 @@ impl LoadedGraph {
     }
 }
 
-fn parse_revert_targets(payload: &str) -> Vec<CommitId> {
-    let Ok(val) = serde_json::from_str::<Value>(payload) else {
-        return Vec::new();
-    };
-    val.get("target_commit_ids")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .filter_map(|s| s.parse::<CommitId>().ok())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// Deterministically projects the global multi-parent Commit DAG rooted at `head_id`:
 /// - Primary-parent-first (`ord=0`) DFS post-order preserves Prompt Cache prefix & deduplicates shared ancestors.
-/// - Reverse-topo `revert` resolution cancels target commits (supporting revert-of-revert).
-/// - Latest unreverted `checkpoint` masks earlier ordinary `message_item` and `node_snapshot` commits.
+/// - Latest `checkpoint` masks earlier ordinary `message_item` and `context_snapshot` commits.
 ///
 /// Returns `Ok(None)` if any reachable commit is missing, cyclic, or references a missing item.
 pub fn project_branch(conn: &Connection, head_id: CommitId) -> Result<Option<BranchProjection>> {
@@ -221,28 +206,14 @@ pub(crate) fn project_branch_loaded(
 
     let ancestor_commits: HashSet<CommitId> = state.keys().copied().collect();
 
-    // Reverse topological pass: active unreverted `revert` commits cancel their targets.
-    let mut reverted_commits: HashSet<CommitId> = HashSet::new();
-    for &cid in topo.iter().rev() {
-        if reverted_commits.contains(&cid) {
-            continue;
-        }
-        let node = &graph.commits[&cid];
-        if node.kind == "revert" {
-            for tid in parse_revert_targets(&node.payload) {
-                reverted_commits.insert(tid);
-            }
-        }
-    }
-
-    // Latest unreverted checkpoint along the branch.
+    // Latest checkpoint along the branch.
     let active_checkpoint = topo
         .iter()
         .rev()
         .copied()
-        .find(|id| !reverted_commits.contains(id) && graph.commits[id].kind == "checkpoint");
+        .find(|id| graph.commits[id].kind == "checkpoint");
 
-    // Ancestors masked by `active_checkpoint` (never hides `system_block` or `event_source`).
+    // Ancestors masked by `active_checkpoint`.
     let mut covered_commits = HashSet::new();
     let mut insert_checkpoint_before: Option<CommitId> = None;
     if let Some(cp_id) = active_checkpoint {
@@ -275,23 +246,16 @@ pub(crate) fn project_branch_loaded(
     }
 
     let mut entries = Vec::with_capacity(topo.len());
-    let mut custom_commits = Vec::new();
+    let mut meta_markers = Vec::new();
+    let mut ordered_uncovered = Vec::with_capacity(topo.len());
     let mut checkpoint_emitted = false;
 
     for cid in topo {
-        if reverted_commits.contains(&cid) {
+        let node = &graph.commits[&cid];
+        if node.kind == "meta_marker" {
+            meta_markers.push(cid);
             continue;
         }
-        let node = &graph.commits[&cid];
-        match node.kind.as_str() {
-            "revert" => continue,
-            "custom" => {
-                custom_commits.push(cid);
-                continue;
-            }
-            _ => {}
-        }
-
         if let Some(cp_id) = active_checkpoint
             && !checkpoint_emitted
             && insert_checkpoint_before == Some(cid)
@@ -302,6 +266,7 @@ pub(crate) fn project_branch_loaded(
         if covered_commits.contains(&cid) {
             continue;
         }
+        ordered_uncovered.push(cid);
         match node.kind.as_str() {
             "message_item" => {
                 if node.send_to_llm
@@ -313,9 +278,9 @@ pub(crate) fn project_branch_loaded(
                     });
                 }
             }
-            "node_snapshot" => {
+            "context_snapshot" => {
                 if node.send_to_llm {
-                    entries.push(ActiveEntry::NodeSnapshot { commit_id: cid });
+                    entries.push(ActiveEntry::ContextSnapshot { commit_id: cid });
                 }
             }
             "checkpoint" if active_checkpoint == Some(cid) && !checkpoint_emitted => {
@@ -334,12 +299,101 @@ pub(crate) fn project_branch_loaded(
 
     Ok(Some(BranchProjection {
         entries,
-        custom_commits,
+        meta_markers,
         active_checkpoint,
-        reverted_commits,
         covered_commits,
         ancestor_commits,
+        ordered_uncovered,
     }))
+}
+
+/// Deterministically rebuilds `branch_observations` from a branch's current `head_commit_id`.
+pub fn rematerialize_branch_observations(
+    conn: &Connection,
+    bid: BranchId,
+    head_id: CommitId,
+) -> Result<()> {
+    let Some(proj) = project_branch(conn, head_id)? else {
+        conn.prepare_cached("DELETE FROM branch_observations WHERE branch_id=?1")?
+            .execute([bid])?;
+        return Ok(());
+    };
+    materialize_observations(conn, bid, &proj.ordered_uncovered)
+}
+
+/// Deterministically rebuilds `branch_observations` from uncovered causal commits in the DAG
+/// (combining `commit_observations` and `context_pointers` mute states).
+fn materialize_observations(
+    conn: &Connection,
+    bid: BranchId,
+    ordered_uncovered: &[CommitId],
+) -> Result<()> {
+    conn.prepare_cached("DELETE FROM branch_observations WHERE branch_id=?1")?
+        .execute([bid])?;
+    if ordered_uncovered.is_empty() {
+        return Ok(());
+    }
+
+    // (scope, target_key) -> (seen_hash, comments_hash, meta_json, muted)
+    let mut watermarks: BTreeMap<(String, String), (String, String, String, bool)> = BTreeMap::new();
+    let mut obs_stmt = conn.prepare_cached(
+        "SELECT scope, target_key, seen_hash, comments_hash, meta_json
+         FROM commit_observations WHERE commit_id=?1",
+    )?;
+    let mut ptr_stmt = conn.prepare_cached(
+        "SELECT target_block_id, snapshot_hash, comments_hash, watch_muted
+         FROM context_pointers WHERE commit_id=?1",
+    )?;
+
+    for &cid in ordered_uncovered {
+        let mut rows = obs_stmt.query([cid])?;
+        while let Some(r) = rows.next()? {
+            let scope: String = r.get(0)?;
+            let target_key: String = r.get(1)?;
+            let seen_hash: String = r.get(2)?;
+            let comments_hash: String = r.get(3)?;
+            let meta_json: String = r.get(4)?;
+            // Preserve existing mute state only if later commit didn't establish a fresh pointer
+            let prev_muted = watermarks
+                .get(&(scope.clone(), target_key.clone()))
+                .map(|v| v.3)
+                .unwrap_or(false);
+            watermarks.insert(
+                (scope, target_key),
+                (seen_hash, comments_hash, meta_json, prev_muted),
+            );
+        }
+        drop(rows);
+
+        let mut prows = ptr_stmt.query([cid])?;
+        while let Some(r) = prows.next()? {
+            let target_bid: String = r.get(0)?;
+            let sh: String = r.get(1)?;
+            let ch: String = r.get(2)?;
+            let muted = r.get::<_, i64>(3)? != 0;
+            watermarks.insert(
+                ("block".into(), target_bid),
+                (sh, ch, "{}".into(), muted),
+            );
+        }
+    }
+
+    let mut ins = conn.prepare_cached(
+        "INSERT INTO branch_observations(branch_id, scope, target_key, seen_hash, comments_hash, meta_json, muted)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+    )?;
+    for ((scope, target_key), (seen_hash, comments_hash, meta_json, muted)) in watermarks {
+        ins.execute(params![
+            bid,
+            &scope,
+            &target_key,
+            &seen_hash,
+            &comments_hash,
+            &meta_json,
+            i64::from(muted)
+        ])?;
+    }
+    Ok(())
 }
 
 pub fn materialize_projection(
@@ -360,12 +414,17 @@ pub fn materialize_projection(
         let deleted = conn
             .prepare_cached("DELETE FROM branch_context WHERE branch_id=?1")?
             .execute([bid])?;
+        conn.prepare_cached("DELETE FROM branch_observations WHERE branch_id=?1")?
+            .execute([bid])?;
         return Ok(if deleted > 0 {
             ActiveContextChange::Cleared
         } else {
             ActiveContextChange::Incomplete
         });
     };
+
+    // Always keep `branch_observations` deterministically derived from DAG!
+    materialize_observations(conn, bid, &proj.ordered_uncovered)?;
 
     let mut common = 0usize;
     for (old, new) in old_entries.iter().zip(proj.entries.iter()) {
@@ -432,35 +491,6 @@ pub fn branch_ancestor_topo(conn: &Connection, head_id: CommitId) -> Result<Vec<
     Ok(topo)
 }
 
-/// Checks whether adding edge `parent_id -> child_id` creates a cycle in the global Commit DAG.
-pub fn would_create_cycle(
-    conn: &Connection,
-    child_id: CommitId,
-    parent_id: CommitId,
-) -> Result<bool> {
-    if child_id == parent_id {
-        return Ok(true);
-    }
-    let graph = LoadedGraph::load(conn)?;
-    let mut visited = HashSet::new();
-    let mut queue = VecDeque::new();
-    queue.push_back(parent_id);
-    while let Some(cur) = queue.pop_front() {
-        if cur == child_id {
-            return Ok(true);
-        }
-        if !visited.insert(cur) {
-            continue;
-        }
-        for p in graph.parents_of(cur) {
-            if !visited.contains(&p) {
-                queue.push_back(p);
-            }
-        }
-    }
-    Ok(false)
-}
-
 /// Returns true if `commit_id` is reachable from ANY active (non-deleted) branch or has active children.
 pub fn is_commit_attached(conn: &Connection, commit_id: CommitId) -> Result<bool> {
     let has_child: bool = conn
@@ -485,7 +515,6 @@ pub fn is_commit_attached(conn: &Connection, commit_id: CommitId) -> Result<bool
     if in_ctx {
         return Ok(true);
     }
-    // Check reachability from any active branch (covers reverted/covered commits too).
     let heads: Vec<CommitId> = conn
         .prepare_cached(
             "SELECT head_commit_id FROM branches WHERE deleted=0 AND head_commit_id IS NOT NULL",
@@ -549,9 +578,6 @@ pub fn is_valid_branch_point(conn: &Connection, commit_id: CommitId) -> Result<b
 }
 
 /// Computes the deterministic `turn_id` for a newly appended `message_item` commit.
-/// Starting a new turn (after root, settled commit, or non-message commit) creates a fresh `turn_id`
-/// anchored at the new commit's ID; intra-turn steps/tools/steers (including Option A mid-run
-/// external events) inherit the active `turn_id`.
 pub fn resolve_turn_id(
     conn: &Connection,
     parent_id: Option<CommitId>,
@@ -574,7 +600,7 @@ pub fn resolve_turn_id(
             .optional()?;
         match parent_row {
             Some((kind, Some(tid))) if kind == "message_item" && !tid.is_empty() => return Ok(tid),
-            Some((kind, _)) if kind == "node_snapshot" => {
+            Some((kind, _)) if kind == "context_snapshot" => {
                 let next_parent: Option<CommitId> = conn
                     .prepare_cached(
                         "SELECT parent_id FROM commit_edges
@@ -594,9 +620,33 @@ pub fn resolve_turn_id(
 }
 
 /// Builds the branch's static system prompt:
-///   hardcoded host INSTRUCTIONS + enabled trusted extensions' static prompts.
-/// Dynamic skills and live canvas node updates NEVER mutate this prefix (preserving Prompt Cache).
+///   hardcoded host INSTRUCTIONS + branch-attached trusted extensions' static prompts.
+/// Dynamic skills and live block updates NEVER mutate this prefix (preserving Prompt Cache).
 pub fn effective_system_prompt(conn: &Connection, bid: BranchId) -> Result<(String, [u8; 32])> {
+    let (segments, full) = system_prompt_segments(conn, bid)?;
+    let _ = segments;
+    let hash = *blake3::hash(full.as_bytes()).as_bytes();
+    Ok((full, hash))
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SystemPromptSegment {
+    pub source: String,
+    pub label: String,
+    pub text: String,
+    pub est_tokens: usize,
+}
+
+pub fn system_prompt_segments(
+    conn: &Connection,
+    bid: BranchId,
+) -> Result<(Vec<SystemPromptSegment>, String)> {
+    let mut segments = vec![SystemPromptSegment {
+        source: "builtin".into(),
+        label: "MyGo Harness Core Instructions".into(),
+        text: crate::model::INSTRUCTIONS.to_owned(),
+        est_tokens: crate::model::INSTRUCTIONS.len().div_ceil(4),
+    }];
     let mut out = String::from(crate::model::INSTRUCTIONS);
 
     let exts = crate::extensions::registry::resolve_branch_extensions(
@@ -610,54 +660,35 @@ pub fn effective_system_prompt(conn: &Connection, bid: BranchId) -> Result<(Stri
             if !trimmed.is_empty() {
                 out.push_str("\n\n");
                 out.push_str(trimmed);
+                segments.push(SystemPromptSegment {
+                    source: format!("ext:{}", ext.id),
+                    label: if ext.manifest.name.is_empty() {
+                        ext.id.clone()
+                    } else {
+                        ext.manifest.name.clone()
+                    },
+                    text: trimmed.to_owned(),
+                    est_tokens: trimmed.len().div_ceil(4),
+                });
             }
         }
     }
-
-    let hash = *blake3::hash(out.as_bytes()).as_bytes();
-    Ok((out, hash))
+    Ok((segments, out))
 }
 
-fn validate_commit_payload(
-    conn: &Connection,
-    kind: &str,
-    payload: &Value,
-    model_id: Option<crate::id::ModelId>,
-) -> Result<()> {
+fn validate_commit_payload(kind: &str, payload: &Value) -> Result<()> {
     match kind {
-        "node_snapshot" => {
+        "context_snapshot" => {
             if let Some(content) = payload.get("content") {
-                if let Some(mid) = model_id {
-                    let (modalities, _, _, protocol) =
-                        crate::catalog::available_capabilities(conn, mid)?;
-                    crate::media::validate_message(conn, content, protocol, &modalities)?;
-                } else if !(content.is_string() || content.is_array()) {
+                if !(content.is_string() || content.is_array()) {
                     return Err(Error::bad(
-                        "node_snapshot payload.content must be string or array",
+                        "context_snapshot payload.content must be string or array",
                     ));
                 }
             } else if payload.get("text").and_then(Value::as_str).is_none() {
                 return Err(Error::bad(
-                    "node_snapshot requires payload.content or payload.text",
+                    "context_snapshot requires payload.content or payload.text",
                 ));
-            }
-        }
-        "revert" => {
-            let arr = payload
-                .get("target_commit_ids")
-                .and_then(Value::as_array)
-                .ok_or_else(|| Error::bad("revert requires payload.target_commit_ids array"))?;
-            if arr.is_empty() || arr.len() > 256 {
-                return Err(Error::bad(
-                    "revert target_commit_ids must have 1..=256 entries",
-                ));
-            }
-            for item in arr {
-                let s = item
-                    .as_str()
-                    .ok_or_else(|| Error::bad("revert target_commit_ids must be cmt_ strings"))?;
-                s.parse::<CommitId>()
-                    .map_err(|e| Error::bad(format!("invalid target commit id: {e}")))?;
             }
         }
         "checkpoint" => {
@@ -701,46 +732,8 @@ fn insert_parent_edges(
     Ok(())
 }
 
-pub fn upsert_commit_layout(
-    tx: &mut DbTx<'_>,
-    commit_id: &str,
-    x: f64,
-    y: f64,
-    collapsed: Option<bool>,
-    color: Option<&str>,
-) -> Result<()> {
-    let ts = tx.tick_hlc()?;
-    let lseq = next_origin_seq(tx, GRAPH_MUT_SCOPE, tx.node_id)?;
-    let (cur_col, cur_color): (bool, String) = tx
-        .prepare_cached("SELECT collapsed, color FROM commit_layout WHERE commit_id=?1")?
-        .query_row([commit_id], |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?)))
-        .optional()?
-        .unwrap_or((false, String::new()));
-    let next_col = collapsed.unwrap_or(cur_col);
-    let next_color = color.unwrap_or(&cur_color);
-    tx.prepare_cached(
-        "INSERT INTO commit_layout(commit_id, x, y, collapsed, color, hlc_ts, origin_node_id, origin_seq)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-         ON CONFLICT(commit_id) DO UPDATE SET
-            x=excluded.x, y=excluded.y, collapsed=excluded.collapsed, color=excluded.color,
-            hlc_ts=excluded.hlc_ts, origin_node_id=excluded.origin_node_id, origin_seq=excluded.origin_seq",
-    )?
-    .execute(params![
-        commit_id,
-        x,
-        y,
-        i64::from(next_col),
-        next_color,
-        ts,
-        tx.node_id,
-        lseq
-    ])?;
-    tx.stage_graph();
-    Ok(())
-}
-
-/// Inserts a non-message commit (`node_snapshot`, `revert`, `checkpoint`, `custom`)
-/// into the global Commit DAG, optionally advancing `advance_branch_id`'s head.
+/// Inserts a non-message commit (`context_snapshot`, `checkpoint`, `meta_marker`)
+/// into the global immutable Commit DAG, optionally advancing `advance_branch_id`'s head.
 #[allow(
     clippy::too_many_arguments,
     reason = "DAG commit insertion takes kind, parents, payload, layout, and optional branch advance explicitly"
@@ -754,19 +747,15 @@ pub fn insert_commit(
     advance_branch_id: Option<BranchId>,
     layout: Option<(f64, f64)>,
 ) -> Result<CommitId> {
-    if !matches!(kind, "node_snapshot" | "revert" | "checkpoint" | "custom") {
+    if !matches!(kind, "context_snapshot" | "checkpoint" | "meta_marker") {
         return Err(Error::bad(format!("invalid commit kind {kind}")));
     }
-    let payload = if kind == "node_snapshot" {
+    let payload = if kind == "context_snapshot" {
         normalize_snapshot_payload(raw_payload)
     } else {
         raw_payload.clone()
     };
-    let model_id = match advance_branch_id {
-        Some(bid) => Some(branch(tx, bid)?.model_id),
-        None => None,
-    };
-    validate_commit_payload(tx, kind, &payload, model_id)?;
+    validate_commit_payload(kind, &payload)?;
 
     let mut dedup_parents = Vec::with_capacity(parent_ids.len());
     let mut seen = HashSet::new();
@@ -790,15 +779,15 @@ pub fn insert_commit(
     let depth = max_depth + 1;
     let ts = tx.tick_hlc()?;
     let seq = next_origin_seq(tx, GRAPH_SCOPE, tx.node_id)?;
-    let send_flag = if matches!(kind, "custom" | "revert") {
+    let send_flag = if kind == "meta_marker" {
         0
     } else {
         i64::from(send_to_llm)
     };
 
     tx.prepare_cached(
-        "INSERT INTO commits(id, depth, kind, item_id, turn_id, payload, send_to_llm, payload_ts, origin_node_id, origin_seq)
-         VALUES(?1, ?2, ?3, NULL, NULL, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO commits(id, depth, kind, item_id, turn_id, payload, send_to_llm, origin_node_id, origin_seq)
+         VALUES(?1, ?2, ?3, NULL, NULL, ?4, ?5, ?6, ?7)",
     )?
     .execute(params![
         cid,
@@ -806,23 +795,35 @@ pub fn insert_commit(
         kind,
         payload,
         send_flag,
-        ts,
         tx.node_id,
         seq
     ])?;
 
     insert_parent_edges(tx, cid, &dedup_parents, &ts)?;
 
-    if let Some((x, y)) = layout {
-        upsert_commit_layout(tx, cid.as_str(), x, y, None, None)?;
+    if let Some((x, y)) = layout
+        && let Some(bid) = advance_branch_id
+        && let Ok(br) = branch(tx, bid)
+        && !br.canvas_id.is_empty()
+    {
+        blocks::upsert_placement(
+            tx,
+            &br.canvas_id,
+            "commit",
+            cid.as_str(),
+            x,
+            y,
+            None,
+            None,
+            None,
+            None,
+        )?;
     }
 
-    if kind == "node_snapshot" {
+    if kind == "context_snapshot" {
         index_content_block_attachments_value(tx.conn, cid, &payload, false)?;
     }
 
-    // Non-conversation commits inherit their primary parent's settled state (roots start settled)
-    // so appending a block/event_source/revert/checkpoint on an idle branch leaves it idle.
     if let Some(bid) = advance_branch_id {
         let should_settle = match dedup_parents.first().copied() {
             None => true,
@@ -846,8 +847,7 @@ pub fn insert_commit(
     Ok(cid)
 }
 
-/// Inserts a new user message attached to explicit ordered `parent_ids` on an idle branch
-/// (continuing with extra parents like an isolated `content_block`, or starting a forked/merged branch).
+/// Inserts a new user message attached to explicit ordered `parent_ids` on an idle branch.
 pub fn enqueue_turn_with_parents(
     tx: &mut DbTx<'_>,
     bid: BranchId,
@@ -902,14 +902,27 @@ pub fn enqueue_turn_with_parents(
     let turn_id = cid.to_string();
 
     tx.prepare_cached(
-        "INSERT INTO commits(id, depth, kind, item_id, turn_id, payload, send_to_llm, payload_ts, origin_node_id, origin_seq)
-         VALUES(?1, ?2, 'message_item', ?3, ?4, '{}', 1, '', ?5, ?6)",
+        "INSERT INTO commits(id, depth, kind, item_id, turn_id, payload, send_to_llm, origin_node_id, origin_seq)
+         VALUES(?1, ?2, 'message_item', ?3, ?4, '{}', 1, ?5, ?6)",
     )?
     .execute(params![cid, depth, item_id, turn_id, tx.node_id, cseq])?;
 
     insert_parent_edges(tx, cid, &dedup_parents, &ts)?;
-    if let Some((x, y)) = layout {
-        upsert_commit_layout(tx, cid.as_str(), x, y, None, None)?;
+    if let Some((x, y)) = layout
+        && !cur.canvas_id.is_empty()
+    {
+        blocks::upsert_placement(
+            tx,
+            &cur.canvas_id,
+            "turn",
+            &turn_id,
+            x,
+            y,
+            None,
+            None,
+            None,
+            None,
+        )?;
     }
 
     tx.prepare_cached("DELETE FROM unattached_items WHERE branch_id=?1 AND item_id=?2")?
@@ -925,8 +938,7 @@ pub fn enqueue_turn_with_parents(
     Ok((item_id, cid))
 }
 
-/// Reclaims unreachable orphan commits & items from deleted branches while preserving
-/// all commits reachable from active branches and standalone parentless resource blocks.
+/// Reclaims unreachable orphan commits, pointers, observations & items from deleted branches.
 pub fn run_orphan_gc(tx: &mut DbTx<'_>) -> Result<usize> {
     let graph = LoadedGraph::load(tx.conn)?;
     let heads: Vec<CommitId> = tx
@@ -962,8 +974,10 @@ pub fn run_orphan_gc(tx: &mut DbTx<'_>) -> Result<usize> {
     for &(cid, item_id) in &orphans {
         tx.prepare_cached("DELETE FROM commit_edges WHERE child_id=?1 OR parent_id=?1")?
             .execute([cid])?;
-        tx.prepare_cached("DELETE FROM commit_layout WHERE commit_id=?1")?
-            .execute([cid.as_str()])?;
+        tx.prepare_cached("DELETE FROM context_pointers WHERE commit_id=?1")?
+            .execute([cid])?;
+        tx.prepare_cached("DELETE FROM commit_observations WHERE commit_id=?1")?
+            .execute([cid])?;
         tx.prepare_cached("DELETE FROM turn_settled WHERE commit_id=?1")?
             .execute([cid])?;
         tx.prepare_cached("DELETE FROM item_attachments WHERE item_id=?1")?
@@ -991,25 +1005,540 @@ pub fn run_orphan_gc(tx: &mut DbTx<'_>) -> Result<usize> {
 }
 
 // =============================================================================
-// HTTP API Routes & View Serialization
+// 0% Black-Box Context X-Ray Preview (`GET /branches/{bid}/context-preview`)
+// =============================================================================
+
+#[derive(Serialize)]
+struct ContextPreviewMedia {
+    kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    filename: Option<String>,
+    mime_type: String,
+    degraded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vfs_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blob_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attachment_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ContextPreviewSegment {
+    index: usize,
+    role: String,
+    category: String,
+    source_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commit_id: Option<CommitId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    item_id: Option<ItemId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pointer_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn_id: Option<String>,
+    est_tokens: usize,
+    cached: bool,
+    content_preview: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    media_items: Vec<ContextPreviewMedia>,
+}
+
+pub fn build_context_preview(
+    conn: &Connection,
+    bid: BranchId,
+    ephemeral_tail: Option<Vec<Value>>,
+) -> Result<Value> {
+    let br = branch(conn, bid)?;
+    let (modalities, _, _, protocol) = crate::catalog::available_capabilities(conn, br.model_id)?;
+    let (model_key, ctx_window): (String, Option<i64>) = conn
+        .prepare_cached("SELECT model_key, context_window_tokens FROM llm_models WHERE id=?1")?
+        .query_row([br.model_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let provider_id: crate::id::ProviderId = conn
+        .prepare_cached("SELECT provider_id FROM llm_models WHERE id=?1")?
+        .query_row([br.model_id], |r| r.get(0))?;
+
+    let (system_segments, full_system) = system_prompt_segments(conn, bid)?;
+    let system_tokens = full_system.len().div_ceil(4);
+
+    let tool_defs = crate::tools::definitions();
+    let mut tools_summary = Vec::new();
+    let mut tools_tokens = 0usize;
+    if let Some(arr) = tool_defs.as_array() {
+        for t in arr {
+            let name = t.get("name").and_then(Value::as_str).unwrap_or("");
+            let desc = t.get("description").and_then(Value::as_str).unwrap_or("");
+            let est = t.to_string().len().div_ceil(4);
+            tools_tokens += est;
+            tools_summary.push(json!({
+                "name": name,
+                "est_tokens": est,
+                "description": desc,
+            }));
+        }
+    }
+
+    // Last succeeded call end position marks the Prompt Cache breakpoint
+    let cached_end_pos: i64 = conn
+        .prepare_cached(
+            "SELECT coalesce(input_end_position, 0)
+             FROM llm_calls WHERE branch_id=?1 AND status='succeeded'
+             ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row([bid], |r| r.get(0))
+        .optional()?
+        .unwrap_or(0);
+
+    let mut segments: Vec<ContextPreviewSegment> = Vec::new();
+    let mut history_tokens = 0usize;
+    let mut pointers_deltas_tokens = 0usize;
+    let mut cached_prefix_tokens = system_tokens + tools_tokens;
+    let mut cache_breakpoint_index: Option<usize> = None;
+
+    let mut stmt = conn.prepare_cached(
+        "SELECT bc.position, bc.commit_id, bc.item_id, bc.kind,
+                c.turn_id, c.payload, i.kind, i.payload
+         FROM branch_context bc
+         JOIN commits c ON c.id = bc.commit_id
+         LEFT JOIN items i ON i.id = bc.item_id
+         WHERE bc.branch_id = ?1
+         ORDER BY bc.position ASC",
+    )?;
+    let mut rows = stmt.query([bid])?;
+    while let Some(r) = rows.next()? {
+        let pos: i64 = r.get(0)?;
+        let commit_id: CommitId = r.get(1)?;
+        let item_id: Option<ItemId> = r.get(2)?;
+        let bc_kind: String = r.get(3)?;
+        let turn_id: Option<String> = r.get(4)?;
+        let c_payload_str: String = r.get(5)?;
+        let item_kind: Option<String> = r.get(6)?;
+        let i_payload_str: Option<String> = r.get(7)?;
+        let is_cached = cached_end_pos > 0 && pos <= cached_end_pos;
+
+        let idx = segments.len();
+        if is_cached {
+            cache_breakpoint_index = Some(idx);
+        }
+
+        match bc_kind.as_str() {
+            "checkpoint" => {
+                let cp: Value = serde_json::from_str(&c_payload_str).unwrap_or_else(|_| json!({}));
+                let text = cp.get("summary").and_then(Value::as_str).unwrap_or("");
+                let est = text.len().div_ceil(4);
+                history_tokens += est;
+                if is_cached {
+                    cached_prefix_tokens += est;
+                }
+                segments.push(ContextPreviewSegment {
+                    index: idx,
+                    role: "user".into(),
+                    category: "checkpoint".into(),
+                    source_label: "Compaction Checkpoint".into(),
+                    commit_id: Some(commit_id),
+                    item_id: None,
+                    block_id: None,
+                    pointer_id: None,
+                    turn_id: None,
+                    est_tokens: est,
+                    cached: is_cached,
+                    content_preview: text.to_owned(),
+                    media_items: Vec::new(),
+                });
+            }
+            "context_snapshot" => {
+                let sp: Value = serde_json::from_str(&c_payload_str).unwrap_or_else(|_| json!({}));
+                let snap_type = sp
+                    .get("snapshot_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("context_snapshot");
+                let (cat, label) = match snap_type {
+                    "block_pointer" => (
+                        "pointer".to_owned(),
+                        format!(
+                            "Pointer: {}",
+                            sp.get("title")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Live Block")
+                        ),
+                    ),
+                    "skills_catalog" => ("skills".to_owned(), "Global Skills Catalog".to_owned()),
+                    "observation_delta" => ("delta".to_owned(), "Live Context Delta".to_owned()),
+                    _ => ("pointer".to_owned(), "Context Snapshot".to_owned()),
+                };
+                let (text, media) =
+                    summarize_content_for_xray(conn, &sp["content"], protocol, &modalities);
+                let est = text.len().div_ceil(4) + media.iter().filter(|m| !m.degraded).count() * 256;
+                pointers_deltas_tokens += est;
+                if is_cached {
+                    cached_prefix_tokens += est;
+                }
+                segments.push(ContextPreviewSegment {
+                    index: idx,
+                    role: "user".into(),
+                    category: cat,
+                    source_label: label,
+                    commit_id: Some(commit_id),
+                    item_id: None,
+                    block_id: sp
+                        .get("block_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    pointer_id: sp
+                        .get("pointer_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    turn_id,
+                    est_tokens: est,
+                    cached: is_cached,
+                    content_preview: text,
+                    media_items: media,
+                });
+            }
+            _ => {
+                let ik = item_kind.as_deref().unwrap_or("unknown");
+                let ip: Value = i_payload_str
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_else(|| json!({}));
+                match ik {
+                    "reasoning" => {
+                        let replay = crate::media::reasoning_replayable(
+                            protocol,
+                            provider_id,
+                            &model_key,
+                            &ip,
+                        );
+                        let (text, _) =
+                            summarize_content_for_xray(conn, &ip["summary"], protocol, &modalities);
+                        let est = if replay { text.len().div_ceil(4) } else { 0 };
+                        if replay {
+                            history_tokens += est;
+                            if is_cached {
+                                cached_prefix_tokens += est;
+                            }
+                        }
+                        segments.push(ContextPreviewSegment {
+                            index: idx,
+                            role: "assistant".into(),
+                            category: if replay { "history" } else { "skipped" }.into(),
+                            source_label: if replay {
+                                "Model Reasoning (replayed)".into()
+                            } else {
+                                "Model Reasoning (skipped for current model)".into()
+                            },
+                            commit_id: Some(commit_id),
+                            item_id,
+                            block_id: None,
+                            pointer_id: None,
+                            turn_id,
+                            est_tokens: est,
+                            cached: is_cached && replay,
+                            content_preview: if text.is_empty() {
+                                "(encrypted reasoning)".into()
+                            } else {
+                                text
+                            },
+                            media_items: Vec::new(),
+                        });
+                    }
+                    "function_call" => {
+                        let name = ip.get("name").and_then(Value::as_str).unwrap_or("tool");
+                        let args = ip.get("arguments").and_then(Value::as_str).unwrap_or("");
+                        let est = (name.len() + args.len()).div_ceil(4);
+                        history_tokens += est;
+                        if is_cached {
+                            cached_prefix_tokens += est;
+                        }
+                        segments.push(ContextPreviewSegment {
+                            index: idx,
+                            role: "assistant".into(),
+                            category: "tool".into(),
+                            source_label: format!("Tool Call · {name}"),
+                            commit_id: Some(commit_id),
+                            item_id,
+                            block_id: None,
+                            pointer_id: None,
+                            turn_id,
+                            est_tokens: est,
+                            cached: is_cached,
+                            content_preview: args.to_owned(),
+                            media_items: Vec::new(),
+                        });
+                    }
+                    "function_call_output" => {
+                        let (text, media) =
+                            summarize_content_for_xray(conn, &ip["output"], protocol, &modalities);
+                        let est = text.len().div_ceil(4)
+                            + media.iter().filter(|m| !m.degraded).count() * 256;
+                        history_tokens += est;
+                        if is_cached {
+                            cached_prefix_tokens += est;
+                        }
+                        segments.push(ContextPreviewSegment {
+                            index: idx,
+                            role: "tool".into(),
+                            category: "tool".into(),
+                            source_label: "Tool Output".into(),
+                            commit_id: Some(commit_id),
+                            item_id,
+                            block_id: None,
+                            pointer_id: None,
+                            turn_id,
+                            est_tokens: est,
+                            cached: is_cached,
+                            content_preview: text,
+                            media_items: media,
+                        });
+                    }
+                    "assistant_message" => {
+                        let (text, media) =
+                            summarize_content_for_xray(conn, &ip["content"], protocol, &modalities);
+                        let est = text.len().div_ceil(4);
+                        history_tokens += est;
+                        if is_cached {
+                            cached_prefix_tokens += est;
+                        }
+                        segments.push(ContextPreviewSegment {
+                            index: idx,
+                            role: "assistant".into(),
+                            category: "history".into(),
+                            source_label: "Assistant".into(),
+                            commit_id: Some(commit_id),
+                            item_id,
+                            block_id: None,
+                            pointer_id: None,
+                            turn_id,
+                            est_tokens: est,
+                            cached: is_cached,
+                            content_preview: text,
+                            media_items: media,
+                        });
+                    }
+                    _ => {
+                        let (text, media) =
+                            summarize_content_for_xray(conn, &ip["content"], protocol, &modalities);
+                        let est = text.len().div_ceil(4)
+                            + media.iter().filter(|m| !m.degraded).count() * 256;
+                        history_tokens += est;
+                        if is_cached {
+                            cached_prefix_tokens += est;
+                        }
+                        let label = match ik {
+                            "user_message" => "User".into(),
+                            "codemode_event" => format!(
+                                "Task Event ({})",
+                                ip.get("event").and_then(Value::as_str).unwrap_or("event")
+                            ),
+                            "external_event" => format!(
+                                "External Event ({})",
+                                ip.get("source")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("external")
+                            ),
+                            other => other.to_owned(),
+                        };
+                        segments.push(ContextPreviewSegment {
+                            index: idx,
+                            role: "user".into(),
+                            category: "history".into(),
+                            source_label: label,
+                            commit_id: Some(commit_id),
+                            item_id,
+                            block_id: None,
+                            pointer_id: None,
+                            turn_id,
+                            est_tokens: est,
+                            cached: is_cached,
+                            content_preview: text,
+                            media_items: media,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Preview pending dynamic observations (skills catalog / deltas) that WILL be injected before next LLM call!
+    let pending_notes = crate::agent::preview_dynamic_observations(conn, bid)?;
+    for (cat, label, text) in pending_notes {
+        let est = text.len().div_ceil(4);
+        pointers_deltas_tokens += est;
+        let idx = segments.len();
+        segments.push(ContextPreviewSegment {
+            index: idx,
+            role: "user".into(),
+            category: cat,
+            source_label: format!("{label} (next-step pending)"),
+            commit_id: None,
+            item_id: None,
+            block_id: None,
+            pointer_id: None,
+            turn_id: None,
+            est_tokens: est,
+            cached: false,
+            content_preview: text,
+            media_items: Vec::new(),
+        });
+    }
+
+    // Preview ephemeral tail from transform_context hooks
+    let mut ephemeral_tokens = 0usize;
+    if let Some(tail) = ephemeral_tail {
+        for item in tail {
+            let txt = item
+                .as_str()
+                .or_else(|| item.get("text").and_then(Value::as_str))
+                .unwrap_or("")
+                .trim();
+            if txt.is_empty() {
+                continue;
+            }
+            let est = txt.len().div_ceil(4);
+            ephemeral_tokens += est;
+            let idx = segments.len();
+            segments.push(ContextPreviewSegment {
+                index: idx,
+                role: "user".into(),
+                category: "ephemeral".into(),
+                source_label: "Ephemeral Extension Context (not stored)".into(),
+                commit_id: None,
+                item_id: None,
+                block_id: None,
+                pointer_id: None,
+                turn_id: None,
+                est_tokens: est,
+                cached: false,
+                content_preview: txt.to_owned(),
+                media_items: Vec::new(),
+            });
+        }
+    }
+
+    let total_tokens =
+        system_tokens + tools_tokens + history_tokens + pointers_deltas_tokens + ephemeral_tokens;
+
+    Ok(json!({
+        "branch_id": bid,
+        "model_id": br.model_id,
+        "model_key": model_key,
+        "protocol": protocol,
+        "context_window_tokens": ctx_window,
+        "modalities": modalities,
+        "budget": {
+            "system_tokens": system_tokens,
+            "tools_tokens": tools_tokens,
+            "history_tokens": history_tokens,
+            "pointers_and_deltas_tokens": pointers_deltas_tokens,
+            "ephemeral_tokens": ephemeral_tokens,
+            "total_tokens": total_tokens,
+            "cached_prefix_tokens": cached_prefix_tokens.min(total_tokens),
+            "cache_breakpoint_index": cache_breakpoint_index,
+        },
+        "system_segments": system_segments,
+        "tools_summary": tools_summary,
+        "segments": segments,
+    }))
+}
+
+fn summarize_content_for_xray(
+    conn: &Connection,
+    content: &Value,
+    protocol: crate::model::Protocol,
+    modalities: &Value,
+) -> (String, Vec<ContextPreviewMedia>) {
+    if let Some(s) = content.as_str() {
+        return (s.to_owned(), Vec::new());
+    }
+    let Some(arr) = content.as_array() else {
+        return (String::new(), Vec::new());
+    };
+    let mut texts = Vec::new();
+    let mut media = Vec::new();
+    for part in arr {
+        match part.get("type").and_then(Value::as_str) {
+            Some("text" | "input_text" | "output_text" | "summary_text" | "refusal") => {
+                if let Some(t) = part
+                    .get("text")
+                    .or_else(|| part.get("refusal"))
+                    .and_then(Value::as_str)
+                    && !t.is_empty()
+                {
+                    texts.push(t.to_owned());
+                }
+            }
+            Some(kind @ ("image" | "audio" | "video" | "file")) => {
+                let info = crate::media::resolve_part_media_meta(conn, part);
+                let supported = crate::media::can_send_inline_media(
+                    protocol,
+                    modalities,
+                    kind,
+                    &info.mime_type,
+                );
+                let live_vfs = info
+                    .vfs_path
+                    .as_deref()
+                    .filter(|p| vfs::stat(conn, p).ok().flatten().is_some())
+                    .map(str::to_owned);
+                let note = if supported {
+                    live_vfs
+                        .as_deref()
+                        .map(|p| format!("Sent inline + VFS hint: {p}"))
+                        .or_else(|| Some("Sent inline".into()))
+                } else {
+                    Some(crate::media::format_degraded_file_placeholder(
+                        info.filename.as_deref(),
+                        &info.mime_type,
+                        info.byte_len,
+                        live_vfs.as_deref(),
+                    ))
+                };
+                if !supported
+                    && let Some(ref n) = note
+                {
+                    texts.push(n.clone());
+                }
+                media.push(ContextPreviewMedia {
+                    kind: kind.to_owned(),
+                    filename: info.filename,
+                    mime_type: info.mime_type,
+                    degraded: !supported,
+                    vfs_path: live_vfs,
+                    blob_hash: info.blob_hash,
+                    attachment_id: info.attachment_id,
+                    note,
+                });
+            }
+            _ => {}
+        }
+    }
+    (texts.join("\n"), media)
+}
+
+// =============================================================================
+// HTTP API Routes & Global Graph View Serialization
 // =============================================================================
 
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/graph", get(get_graph))
         .route("/graph/turns/{turn_id}", get(get_turn_detail))
-        .route("/graph/layout", patch(patch_layout).put(patch_layout))
         .route("/graph/search", get(search_graph))
         .route("/graph/gc", post(post_gc))
         .route("/commits", post(create_commit))
-        .route("/commits/{cid}", patch(update_commit).delete(delete_commit))
-        .route("/commits/edges", put(put_edge).delete(delete_edge))
-        .route("/branches/{bid}/revert", post(revert_on_branch))
+        .route("/commits/{cid}", delete(delete_commit))
         .route("/branches/{bid}/compact", post(compact_branch))
+        .route("/branches/{bid}/context-preview", get(get_context_preview))
 }
 
 #[derive(Deserialize)]
 struct GraphQuery {
+    #[serde(default)]
+    canvas_id: Option<BlockId>,
     #[serde(default)]
     branch_id: Option<BranchId>,
 }
@@ -1041,55 +1570,6 @@ struct CreateCommitReq {
 
 fn default_true() -> bool {
     true
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UpdateCommitReq {
-    payload: Value,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EdgeReq {
-    parent_id: CommitId,
-    child_id: CommitId,
-    #[serde(default)]
-    ord: Option<i64>,
-    #[serde(default)]
-    advance_branch_id: Option<BranchId>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LayoutEntryReq {
-    commit_id: String,
-    x: f64,
-    y: f64,
-    #[serde(default)]
-    collapsed: Option<bool>,
-    #[serde(default)]
-    color: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LayoutPatchReq {
-    layouts: Vec<LayoutEntryReq>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RevertReq {
-    target_commit_ids: Vec<CommitId>,
-    #[serde(default)]
-    reason: String,
-    #[serde(default)]
-    title: Option<String>,
-    #[serde(default)]
-    x: Option<f64>,
-    #[serde(default)]
-    y: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -1149,10 +1629,6 @@ struct GraphCardView {
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    target_commit_ids: Vec<CommitId>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    target_card_ids: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     steers: Vec<TurnSteerView>,
     is_external_event: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1182,6 +1658,7 @@ struct GraphEdgeView {
 #[derive(Serialize)]
 struct GraphBranchPointer {
     id: BranchId,
+    canvas_id: String,
     title: String,
     head_commit_id: Option<CommitId>,
     head_card_id: Option<String>,
@@ -1192,29 +1669,36 @@ struct GraphBranchPointer {
 }
 
 #[derive(Serialize)]
-struct GraphNodeEdgeView {
-    from_node_id: String,
+struct GraphPointerEdgeView {
+    pointer_id: PointerId,
+    direction: String,
+    from_block_id: BlockId,
     to_card_id: String,
-    snapshot_commit_id: CommitId,
-    snapshot_rev: i64,
-    live_rev: i64,
+    commit_id: CommitId,
+    target_kind: String,
+    target_title: String,
+    snapshot_hash: String,
     stale: bool,
+    target_deleted: bool,
+    watch_muted: bool,
 }
 
 #[derive(Serialize)]
 struct GlobalGraphView {
+    canvas_id: Option<BlockId>,
+    canvases: Vec<blocks::CanvasTreeItem>,
     active_branch_id: Option<BranchId>,
     branches: Vec<GraphBranchPointer>,
     active_order: Vec<String>,
     active_ancestor_card_ids: Vec<String>,
-    reverted_card_ids: Vec<String>,
     covered_card_ids: Vec<String>,
     cards: Vec<GraphCardView>,
     edges: Vec<GraphEdgeView>,
-    live_nodes: Vec<crate::nodes::CanvasNodeView>,
-    canvas_links: Vec<crate::nodes::CanvasLinkView>,
-    node_edges: Vec<GraphNodeEdgeView>,
-    node_kinds: Vec<crate::nodes::NodeKindDescriptor>,
+    blocks: Vec<blocks::BlockView>,
+    placements: Vec<blocks::PlacementView>,
+    canvas_links: Vec<blocks::CanvasLinkView>,
+    pointers: Vec<GraphPointerEdgeView>,
+    block_kinds: Vec<blocks::BlockKindDescriptor>,
 }
 
 fn preview_chars(s: &str, max_chars: usize) -> String {
@@ -1251,7 +1735,7 @@ fn extract_preview_from_content(content: &Value, max_chars: usize) -> (String, u
                     texts.push(t.trim());
                 }
             }
-            Some("image" | "audio" | "video") => media += 1,
+            Some("image" | "audio" | "video" | "file") => media += 1,
             _ => {}
         }
     }
@@ -1259,13 +1743,13 @@ fn extract_preview_from_content(content: &Value, max_chars: usize) -> (String, u
     (preview_chars(&joined, max_chars), media)
 }
 
-fn layout_view(stored: Option<&(f64, f64, bool, String)>) -> CardLayoutView {
+fn layout_view(stored: Option<&blocks::PlacementView>) -> CardLayoutView {
     match stored {
-        Some((x, y, collapsed, color)) => CardLayoutView {
-            x: *x,
-            y: *y,
-            collapsed: *collapsed,
-            color: color.clone(),
+        Some(p) => CardLayoutView {
+            x: p.x,
+            y: p.y,
+            collapsed: p.collapsed,
+            color: p.color.clone(),
             pinned: true,
         },
         None => CardLayoutView {
@@ -1283,48 +1767,75 @@ async fn get_graph(
     Query(q): Query<GraphQuery>,
 ) -> Result<Json<GlobalGraphView>> {
     crate::api::sync_graph_if_clustered(&app).await?;
+    // Ensure a default root canvas exists on brand new databases
+    let _ = app
+        .db
+        .write(blocks::ensure_default_canvas, |_, id| Ok(id))
+        .await?;
     let view = app
         .db
-        .call(move |s| build_global_graph_view(s, q.branch_id))
+        .call(move |s| build_global_graph_view(s, q.canvas_id, q.branch_id))
         .await?;
     Ok(Json(view))
 }
 
 fn build_global_graph_view(
     store: &store::Store,
+    requested_canvas_id: Option<BlockId>,
     requested_branch_id: Option<BranchId>,
 ) -> Result<GlobalGraphView> {
     let conn = &store.conn;
     let graph = LoadedGraph::load(conn)?;
-    let branches_list: Vec<store::Branch> = store::list_branches(conn)?
+    let canvases = blocks::list_canvas_tree(conn)?;
+    let all_branches: Vec<store::Branch> = store::list_branches(conn)?
         .into_iter()
         .map(|b| store.branch_view(b))
         .collect();
+
+    // Determine target canvas_id
+    let canvas_id: Option<BlockId> = requested_canvas_id
+        .or_else(|| {
+            requested_branch_id
+                .and_then(|bid| all_branches.iter().find(|b| b.id == bid))
+                .and_then(|b| b.canvas_id.parse::<BlockId>().ok())
+        })
+        .or_else(|| canvases.first().map(|c| c.id));
+
+    let canvas_id_str = canvas_id.map(|c| c.to_string()).unwrap_or_default();
+
+    // Filter branches belonging to this canvas (or unassigned legacy ones into default canvas)
+    let is_root_default = canvases.first().map(|c| c.id) == canvas_id;
+    let branches_list: Vec<store::Branch> = all_branches
+        .into_iter()
+        .filter(|b| {
+            if canvas_id_str.is_empty() {
+                true
+            } else {
+                b.canvas_id == canvas_id_str || (b.canvas_id.is_empty() && is_root_default)
+            }
+        })
+        .collect();
+
     let active_branch = requested_branch_id
         .and_then(|id| branches_list.iter().find(|b| b.id == id))
         .or_else(|| branches_list.first());
     let active_branch_id = active_branch.map(|b| b.id);
 
-    // Compute set of all commits reachable from any non-deleted branch (or having children)
-    let mut attached_commits: HashSet<CommitId> = HashSet::new();
+    // Reachable commits for THIS canvas's branches
+    let mut canvas_commits: HashSet<CommitId> = HashSet::new();
     {
         let mut q: VecDeque<CommitId> = branches_list
             .iter()
             .filter_map(|b| b.head_commit_id)
             .collect();
         while let Some(cur) = q.pop_front() {
-            if !attached_commits.insert(cur) {
+            if !canvas_commits.insert(cur) {
                 continue;
             }
             for p in graph.parents_of(cur) {
-                if !attached_commits.contains(&p) {
+                if !canvas_commits.contains(&p) {
                     q.push_back(p);
                 }
-            }
-        }
-        for ps in graph.edges.values() {
-            for &(_, p) in ps {
-                attached_commits.insert(p);
             }
         }
     }
@@ -1338,24 +1849,23 @@ fn build_global_graph_view(
         }
     }
 
-    let mut layouts: HashMap<String, (f64, f64, bool, String)> = HashMap::new();
-    {
-        let mut stmt =
-            conn.prepare_cached("SELECT commit_id, x, y, collapsed, color FROM commit_layout")?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            layouts.insert(
-                r.get(0)?,
-                (r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0, r.get(4)?),
-            );
-        }
+    let placements = blocks::list_placements(
+        conn,
+        (!canvas_id_str.is_empty()).then_some(canvas_id_str.as_str()),
+    )?;
+    let mut placement_map: HashMap<(&str, &str), &blocks::PlacementView> = HashMap::new();
+    for p in &placements {
+        placement_map.insert((p.target_kind.as_str(), p.target_id.as_str()), p);
     }
 
     let mut commit_to_card: HashMap<CommitId, String> = HashMap::new();
     let mut turn_groups: HashMap<String, Vec<CommitId>> = HashMap::new();
     let mut standalone_commits: Vec<CommitId> = Vec::new();
 
-    for (&cid, raw) in &graph.commits {
+    for &cid in &canvas_commits {
+        let Some(raw) = graph.commits.get(&cid) else {
+            continue;
+        };
         match raw.kind.as_str() {
             "message_item" => {
                 let tid = raw
@@ -1367,22 +1877,12 @@ fn build_global_graph_view(
                 commit_to_card.insert(cid, tid.clone());
                 turn_groups.entry(tid).or_default().push(cid);
             }
-            "revert" | "checkpoint" => {
+            "checkpoint" => {
                 let card_id = cid.to_string();
                 commit_to_card.insert(cid, card_id);
                 standalone_commits.push(cid);
             }
-            "node_snapshot" => {
-                // Collapsed visually into live-node -> Turn reference edges; never spawns duplicate canvas cards
-            }
-            "custom" => {
-                let val: Value = serde_json::from_str(&raw.payload).unwrap_or(Value::Null);
-                if val.get("canvas_visible").and_then(Value::as_bool) == Some(true) {
-                    let card_id = cid.to_string();
-                    commit_to_card.insert(cid, card_id);
-                    standalone_commits.push(cid);
-                }
-            }
+            // `context_snapshot` collapses into pointer edges; `meta_marker` never appears on canvas!
             _ => {}
         }
     }
@@ -1415,7 +1915,6 @@ fn build_global_graph_view(
         }
     }
 
-    // Track running/paused branch statuses per head commit
     let mut head_status: HashMap<CommitId, BranchStatus> = HashMap::new();
     for br in &branches_list {
         if let Some(h) = br.head_commit_id {
@@ -1429,7 +1928,6 @@ fn build_global_graph_view(
     let mut cards: Vec<GraphCardView> =
         Vec::with_capacity(turn_groups.len() + standalone_commits.len());
 
-    // Build Turn Cards
     let mut turn_entries: Vec<(String, Vec<CommitId>)> = turn_groups.into_iter().collect();
     turn_entries.sort_by(|a, b| a.0.cmp(&b.0));
     for (tid, mut cids) in turn_entries {
@@ -1437,7 +1935,6 @@ fn build_global_graph_view(
         let root_commit_id = cids[0];
         let head_commit_id = *cids.last().unwrap();
         let depth = graph.commits[&head_commit_id].depth;
-        let attached = cids.iter().any(|c| attached_commits.contains(c));
 
         let mut user_preview: Option<String> = None;
         let mut assistant_preview: Option<String> = None;
@@ -1503,7 +2000,6 @@ fn build_global_graph_view(
                         event_source = Some(src.to_owned());
                         user_preview = Some(formatted);
                     } else {
-                        // Option A: mid-run external event absorbed into the active Turn as an inline steer!
                         steers.push(TurnSteerView {
                             kind: "event".into(),
                             text: formatted,
@@ -1548,12 +2044,7 @@ fn build_global_graph_view(
         } else {
             0
         };
-        let layout = layout_view(
-            layouts
-                .get(&tid)
-                .or_else(|| layouts.get(root_commit_id.as_str()))
-                .or_else(|| layouts.get(head_commit_id.as_str())),
-        );
+        let layout = layout_view(placement_map.get(&("turn", tid.as_str())).copied());
         let title = user_preview.as_deref().map(|s| preview_chars(s, 28));
         cards.push(GraphCardView {
             card_id: tid,
@@ -1563,14 +2054,12 @@ fn build_global_graph_view(
             commit_ids: cids,
             depth,
             created_at: root_commit_id.timestamp_ms(),
-            attached,
+            attached: true,
             title,
             user_preview,
             assistant_preview,
             text_preview: None,
             source: event_source,
-            target_commit_ids: Vec::new(),
-            target_card_ids: Vec::new(),
             steers,
             is_external_event,
             char_len: None,
@@ -1585,7 +2074,7 @@ fn build_global_graph_view(
         });
     }
 
-    // Build Standalone Commit Cards (revert, checkpoint, canvas_visible custom)
+    // Build Checkpoint Cards
     standalone_commits.sort_by_key(|cid| (graph.commits[cid].depth, *cid));
     for cid in standalone_commits {
         let raw = &graph.commits[&cid];
@@ -1596,46 +2085,9 @@ fn build_global_graph_view(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let source = None;
-        let target_commit_ids = if raw.kind == "revert" {
-            parse_revert_targets(&raw.payload)
-        } else {
-            Vec::new()
-        };
-        let mut target_card_ids = Vec::new();
-        let mut seen_tcards = HashSet::new();
-        for tid in &target_commit_ids {
-            if let Some(tc) = commit_to_card.get(tid)
-                && seen_tcards.insert(tc.clone())
-            {
-                target_card_ids.push(tc.clone());
-            }
-        }
-        let (text_preview, char_len, media_cnt) = match raw.kind.as_str() {
-            "revert" => {
-                let reason = payload.get("reason").and_then(Value::as_str).unwrap_or("");
-                (Some(preview_chars(reason, 220)), None, 0)
-            }
-            "checkpoint" => {
-                let s = payload.get("summary").and_then(Value::as_str).unwrap_or("");
-                (Some(preview_chars(s, 300)), Some(s.chars().count()), 0)
-            }
-            _ => {
-                let s = payload
-                    .get("summary")
-                    .or_else(|| payload.get("text"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                (Some(preview_chars(s, 220)), Some(s.chars().count()), 0)
-            }
-        };
+        let summary = payload.get("summary").and_then(Value::as_str).unwrap_or("");
         let card_id = cid.to_string();
-        let layout = layout_view(layouts.get(&card_id));
-        let att_count = att_counts
-            .get(&card_id)
-            .copied()
-            .unwrap_or(0)
-            .max(media_cnt);
+        let layout = layout_view(placement_map.get(&("commit", card_id.as_str())).copied());
         cards.push(GraphCardView {
             card_id,
             kind: raw.kind.clone(),
@@ -1644,20 +2096,18 @@ fn build_global_graph_view(
             commit_ids: vec![cid],
             depth: raw.depth,
             created_at: cid.timestamp_ms(),
-            attached: attached_commits.contains(&cid),
+            attached: true,
             title,
             user_preview: None,
             assistant_preview: None,
-            text_preview,
-            source,
-            target_commit_ids,
-            target_card_ids,
+            text_preview: Some(preview_chars(summary, 300)),
+            source: None,
             steers: Vec::new(),
             is_external_event: false,
-            char_len,
+            char_len: Some(summary.chars().count()),
             step_count: 0,
             tool_call_count: 0,
-            attachment_count: att_count,
+            attachment_count: 0,
             model_id: None,
             total_cost_nano_usd: 0,
             status: "settled".into(),
@@ -1666,20 +2116,29 @@ fn build_global_graph_view(
         });
     }
 
-    let live_nodes = crate::nodes::list_nodes(conn, None, None)?;
-    let live_node_rev: HashMap<String, i64> = live_nodes
-        .iter()
-        .map(|n| (n.id.to_string(), n.rev))
-        .collect();
-    let canvas_links = crate::nodes::list_canvas_links(conn)?;
-    let node_kinds = crate::nodes::list_node_kinds(conn)?;
+    // Live blocks directly on this canvas (including nested sub-canvas portal cards!)
+    let mut live_blocks = match canvas_id {
+        Some(cid) => blocks::list_blocks(conn, Some(Some(cid)), None, None, false)?,
+        None => Vec::new(),
+    };
+    for blk in &mut live_blocks {
+        if blk.kind == "doc"
+            && let Ok(md) = blocks::render_doc_markdown(conn, blk.id)
+            && let Some(obj) = blk.props.as_object_mut()
+        {
+            obj.insert("markdown".into(), json!(md));
+        }
+    }
+    let canvas_links = blocks::list_canvas_links(
+        conn,
+        (!canvas_id_str.is_empty()).then_some(canvas_id_str.as_str()),
+    )?;
+    let block_kinds = blocks::list_block_kinds(conn)?;
 
-    // Deduplicated card-to-card edges preserving ord, collapsing `node_snapshot` commits
-    // into live-node -> Turn reference edges (`node_edges`) and bridging through snapshot parents.
+    // Build card-to-card DAG edges bridging over `context_snapshot` & `meta_marker` commits
     let mut edges: Vec<GraphEdgeView> = Vec::new();
-    let mut node_edges: Vec<GraphNodeEdgeView> = Vec::new();
     let mut seen_edges: HashSet<(String, String)> = HashSet::new();
-    let mut seen_node_edges: HashSet<(String, String)> = HashSet::new();
+    let mut snapshot_to_child_card: HashMap<CommitId, String> = HashMap::new();
     let mut edge_children: Vec<CommitId> = graph.edges.keys().copied().collect();
     edge_children.sort();
     for child_cid in edge_children {
@@ -1694,28 +2153,18 @@ fn build_global_graph_view(
             .into_iter()
             .rev()
             .collect();
-        let mut visited_snap: HashSet<CommitId> = HashSet::new();
+        let mut visited_bridge: HashSet<CommitId> = HashSet::new();
         while let Some((ord, parent_cid)) = stack.pop() {
             if let Some(raw_p) = graph.commits.get(&parent_cid)
-                && raw_p.kind == "node_snapshot"
+                && matches!(raw_p.kind.as_str(), "context_snapshot" | "meta_marker")
             {
-                if !visited_snap.insert(parent_cid) {
+                if !visited_bridge.insert(parent_cid) {
                     continue;
                 }
-                if let Ok(val) = serde_json::from_str::<Value>(&raw_p.payload)
-                    && let Some(nid) = val.get("node_id").and_then(Value::as_str)
-                    && let Some(&lrev) = live_node_rev.get(nid)
-                    && seen_node_edges.insert((nid.to_owned(), to_card.clone()))
-                {
-                    let srev = val.get("rev").and_then(Value::as_i64).unwrap_or(1);
-                    node_edges.push(GraphNodeEdgeView {
-                        from_node_id: nid.to_owned(),
-                        to_card_id: to_card.clone(),
-                        snapshot_commit_id: parent_cid,
-                        snapshot_rev: srev,
-                        live_rev: lrev,
-                        stale: lrev > srev,
-                    });
+                if raw_p.kind == "context_snapshot" {
+                    snapshot_to_child_card
+                        .entry(parent_cid)
+                        .or_insert_with(|| to_card.clone());
                 }
                 for &(p_ord, gp_cid) in graph.edges.get(&parent_cid).into_iter().flatten().rev() {
                     stack.push((
@@ -1732,10 +2181,7 @@ fn build_global_graph_view(
             let Some(from_card) = commit_to_card.get(&parent_cid) else {
                 continue;
             };
-            if from_card == to_card {
-                continue;
-            }
-            if !seen_edges.insert((from_card.clone(), to_card.clone())) {
+            if from_card == to_card || !seen_edges.insert((from_card.clone(), to_card.clone())) {
                 continue;
             }
             let pkind = graph
@@ -1759,37 +2205,78 @@ fn build_global_graph_view(
         }
     }
 
-    // Synthetic dotted reference arcs from `revert` cards back to each reverted target card
-    let mut seen_rev_arcs: HashSet<(String, String)> = HashSet::new();
-    for card in &cards {
-        if card.kind != "revert" {
-            continue;
-        }
-        for (&target_cid, target_card_id) in card
-            .target_commit_ids
-            .iter()
-            .zip(card.target_card_ids.iter())
-        {
-            if target_card_id == &card.card_id {
+    // Build bidirectional one-shot Pointer edges (`context_pointers`) for commits on this canvas
+    let mut pointers: Vec<GraphPointerEdgeView> = Vec::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, commit_id, direction, target_block_id, target_kind, target_title,
+                    snapshot_hash, comments_hash, watch_muted
+             FROM context_pointers ORDER BY id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut live_hash_cache: HashMap<BlockId, Option<String>> = HashMap::new();
+        let mut live_cmt_cache: HashMap<BlockId, String> = HashMap::new();
+        while let Some(r) = rows.next()? {
+            let pid: PointerId = r.get(0)?;
+            let cid: CommitId = r.get(1)?;
+            if !canvas_commits.contains(&cid) {
                 continue;
             }
-            if seen_rev_arcs.insert((card.card_id.clone(), target_card_id.clone())) {
-                edges.push(GraphEdgeView {
-                    from_card_id: card.card_id.clone(),
-                    to_card_id: target_card_id.clone(),
-                    parent_commit_id: card.head_commit_id,
-                    child_commit_id: target_cid,
-                    ord: 0,
-                    edge_kind: "revert_ref".into(),
-                });
-            }
+            let to_card = commit_to_card
+                .get(&cid)
+                .or_else(|| snapshot_to_child_card.get(&cid));
+            let Some(to_card_id) = to_card else {
+                continue;
+            };
+            let direction: String = r.get(2)?;
+            let target_bid: BlockId = r.get(3)?;
+            let target_kind: String = r.get(4)?;
+            let target_title: String = r.get(5)?;
+            let snap_hash: String = r.get(6)?;
+            let snap_chash: String = r.get(7)?;
+            let watch_muted = r.get::<_, i64>(8)? != 0;
+
+            let live_h = if let Some(cached) = live_hash_cache.get(&target_bid) {
+                cached.clone()
+            } else {
+                let h = blocks::compute_live_block_hash(conn, target_bid)?;
+                live_hash_cache.insert(target_bid, h.clone());
+                h
+            };
+            let target_deleted = live_h.is_none();
+            let stale = if target_deleted {
+                false
+            } else {
+                let c_h = if let Some(c) = live_cmt_cache.get(&target_bid) {
+                    c.clone()
+                } else {
+                    let open = blocks::list_comments(conn, target_bid, Some("open"))?;
+                    let fp = blocks::comments_fingerprint(&open);
+                    live_cmt_cache.insert(target_bid, fp.clone());
+                    fp
+                };
+                live_h.as_deref() != Some(snap_hash.as_str()) || c_h != snap_chash
+            };
+
+            pointers.push(GraphPointerEdgeView {
+                pointer_id: pid,
+                direction,
+                from_block_id: target_bid,
+                to_card_id: to_card_id.clone(),
+                commit_id: cid,
+                target_kind,
+                target_title,
+                snapshot_hash: snap_hash,
+                stale,
+                target_deleted,
+                watch_muted,
+            });
         }
     }
 
-    // Active branch projection overlays (active order, ancestors, reverted, covered)
+    // Active branch projection overlays
     let mut active_order = Vec::new();
     let mut active_ancestor_card_ids = Vec::new();
-    let mut reverted_card_ids = Vec::new();
     let mut covered_card_ids = Vec::new();
     if let Some(head_id) = active_branch.and_then(|b| b.head_commit_id)
         && let Some(proj) = project_branch_loaded(conn, &graph, head_id)?
@@ -1810,19 +2297,9 @@ fn build_global_graph_view(
                 active_ancestor_card_ids.push(card_id.clone());
             }
         }
-        let mut seen_rev = HashSet::new();
-        for cid in &proj.reverted_commits {
-            if let Some(card_id) = commit_to_card.get(cid)
-                && seen_rev.insert(card_id.clone())
-            {
-                reverted_card_ids.push(card_id.clone());
-            }
-        }
         let mut seen_cov = HashSet::new();
         for cid in &proj.covered_commits {
-            if let Some(raw) = graph.commits.get(cid)
-                && raw.kind != "revert"
-                && let Some(card_id) = commit_to_card.get(cid)
+            if let Some(card_id) = commit_to_card.get(cid)
                 && seen_cov.insert(card_id.clone())
             {
                 covered_card_ids.push(card_id.clone());
@@ -1837,7 +2314,6 @@ fn build_global_graph_view(
                 if let Some(c) = commit_to_card.get(&cid) {
                     return Some(c.clone());
                 }
-                // Walk past trailing node_snapshot commits to find visual head card
                 let mut cur = cid;
                 for _ in 0..16 {
                     let Some(p) = graph.parents_of(cur).into_iter().next() else {
@@ -1852,6 +2328,7 @@ fn build_global_graph_view(
             });
             GraphBranchPointer {
                 id: b.id,
+                canvas_id: b.canvas_id,
                 title: b.title,
                 head_commit_id: b.head_commit_id,
                 head_card_id,
@@ -1863,18 +2340,20 @@ fn build_global_graph_view(
         .collect();
 
     Ok(GlobalGraphView {
+        canvas_id,
+        canvases,
         active_branch_id,
         branches: branch_ptrs,
         active_order,
         active_ancestor_card_ids,
-        reverted_card_ids,
         covered_card_ids,
         cards,
         edges,
-        live_nodes,
+        blocks: live_blocks,
+        placements,
         canvas_links,
-        node_edges,
-        node_kinds,
+        pointers,
+        block_kinds,
     })
 }
 
@@ -1933,22 +2412,26 @@ async fn search_graph(State(app): State<App>, Query(q): Query<SearchQuery>) -> R
                 .map(|b| s.branch_view(b))
                 .collect();
             let mut results = Vec::new();
-            // 1. Live Canvas Nodes (Note, Artifact, Table, Attachment, Plugin Nodes)
-            for n in crate::nodes::list_nodes(&s.conn, None, Some(&needle))? {
+            // 1. Live Blocks (Canvas, Doc, Artifact, File, Plugin)
+            for b in blocks::list_blocks(&s.conn, None, None, Some(&needle), false)? {
                 if results.len() >= limit {
                     break;
                 }
+                if blocks::SUB_BLOCK_KINDS.contains(&b.kind.as_str()) {
+                    continue;
+                }
                 results.push(json!({
-                    "type": "node",
-                    "id": n.id,
-                    "node_id": n.id,
-                    "kind": n.kind,
-                    "label": if n.title.is_empty() { n.id.to_string() } else { n.title.clone() },
-                    "sub": format!("{} · rev {}", n.kind, n.rev),
+                    "type": "block",
+                    "id": b.id,
+                    "block_id": b.id,
+                    "parent_id": b.parent_id,
+                    "kind": b.kind,
+                    "label": if b.title.is_empty() { b.id.to_string() } else { b.title.clone() },
+                    "sub": b.kind,
                 }));
             }
             // 2. Global Skills (/skills/)
-            for sk in crate::vfs::list_skills(&s.conn)? {
+            for sk in vfs::list_skills(&s.conn)? {
                 if results.len() >= limit {
                     break;
                 }
@@ -1964,22 +2447,29 @@ async fn search_graph(State(app): State<App>, Query(q): Query<SearchQuery>) -> R
                     }));
                 }
             }
+            // 3. Branches
             for br in &branches {
+                if results.len() >= limit {
+                    break;
+                }
                 let hay = format!("{} {}", br.title, br.id).to_lowercase();
                 if needle.is_empty() || hay.contains(&needle) {
                     results.push(json!({
                         "type": "branch",
                         "id": br.id,
+                        "canvas_id": br.canvas_id,
                         "commit_id": br.head_commit_id,
                         "label": if br.title.is_empty() { br.id.to_string() } else { br.title.clone() },
                         "sub": format!("{:?}", br.status),
                     }));
                 }
             }
+            // 4. History Commits
             let mut stmt = s.conn.prepare_cached(
                 "SELECT c.id, c.kind, c.turn_id, c.payload, i.kind, i.payload
                  FROM commits c
                  LEFT JOIN items i ON i.id = c.item_id
+                 WHERE c.kind != 'meta_marker'
                  ORDER BY c.id DESC",
             )?;
             let mut rows = stmt.query([])?;
@@ -2015,7 +2505,6 @@ async fn search_graph(State(app): State<App>, Query(q): Query<SearchQuery>) -> R
                         v.get("title")
                             .or_else(|| v.get("text"))
                             .or_else(|| v.get("summary"))
-                            .or_else(|| v.get("reason"))
                             .and_then(Value::as_str)
                             .map(|s| preview_chars(s, 60))
                             .unwrap_or_default()
@@ -2040,10 +2529,26 @@ async fn search_graph(State(app): State<App>, Query(q): Query<SearchQuery>) -> R
 }
 
 async fn post_gc(State(app): State<App>) -> Result<Json<Value>> {
-    let removed = app.db.write(run_orphan_gc, |_, n| Ok(n)).await?;
-    app.streams
-        .publish_global("graph.changed", json!({ "gc_removed": removed }));
-    Ok(Json(json!({ "removed_commits": removed })))
+    let (removed_commits, removed_blobs) = app
+        .db
+        .write(
+            |tx| {
+                let c = run_orphan_gc(tx)?;
+                let cutoff = crate::utc::now_ms() - crate::media::ATTACHMENT_GC_GRACE_MS;
+                let b = crate::blobs::gc_orphan_blobs(tx, cutoff, 256)?;
+                Ok((c, b))
+            },
+            |_, res| Ok(res),
+        )
+        .await?;
+    app.streams.publish_global(
+        "graph.changed",
+        json!({ "gc_removed": removed_commits, "gc_blobs": removed_blobs }),
+    );
+    Ok(Json(json!({
+        "removed_commits": removed_commits,
+        "removed_blobs": removed_blobs,
+    })))
 }
 
 async fn create_commit(
@@ -2098,58 +2603,6 @@ async fn create_commit(
     ))
 }
 
-async fn update_commit(
-    State(app): State<App>,
-    Path(cid): Path<CommitId>,
-    Json(req): Json<UpdateCommitReq>,
-) -> Result<Json<CommitResp>> {
-    let resp = app
-        .db
-        .write(
-            move |tx| {
-                let row: Option<(String, bool)> = tx
-                    .prepare_cached("SELECT kind, send_to_llm FROM commits WHERE id=?1")?
-                    .query_row([cid], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))
-                    .optional()?;
-                let Some((kind, send_to_llm)) = row else {
-                    return Err(Error::not_found("commit not found"));
-                };
-                if kind != "custom" {
-                    return Err(Error::conflict(
-                        "immutable commits cannot be edited in place; edit live canvas nodes directly via PATCH /canvas/nodes/{id}",
-                    ));
-                }
-                if is_commit_attached(tx.conn, cid)? {
-                    return Err(Error::conflict(
-                        "commit is already attached to a branch and is immutable",
-                    ));
-                }
-                let payload = req.payload.clone();
-                validate_commit_payload(tx, &kind, &payload, None)?;
-                let ts = tx.tick_hlc()?;
-                let mseq = next_origin_seq(tx, GRAPH_MUT_SCOPE, tx.node_id)?;
-                tx.prepare_cached(
-                    "UPDATE commits SET payload=?2, payload_ts=?3, mut_node_id=?4, mut_seq=?5 WHERE id=?1",
-                )?
-                .execute(params![cid, &payload, ts, tx.node_id, mseq])?;
-                tx.stage_graph();
-                Ok(CommitResp {
-                    id: cid,
-                    kind,
-                    payload,
-                    send_to_llm,
-                })
-            },
-            |s, resp| {
-                s.streams
-                    .publish_global("graph.changed", json!({ "commit_id": resp.id }));
-                Ok(resp)
-            },
-        )
-        .await?;
-    Ok(Json(resp))
-}
-
 async fn delete_commit(State(app): State<App>, Path(cid): Path<CommitId>) -> Result<StatusCode> {
     app.db
         .write(
@@ -2167,13 +2620,15 @@ async fn delete_commit(State(app): State<App>, Path(cid): Path<CommitId>) -> Res
                     .flatten();
                 if is_commit_attached(tx.conn, cid)? {
                     return Err(Error::conflict(
-                        "commit is attached to a branch; append a revert commit on that branch instead",
+                        "commit is attached to an active branch; fork or rewind the branch head instead",
                     ));
                 }
                 tx.prepare_cached("DELETE FROM commit_edges WHERE child_id=?1 OR parent_id=?1")?
                     .execute([cid])?;
-                tx.prepare_cached("DELETE FROM commit_layout WHERE commit_id=?1")?
-                    .execute([cid.as_str()])?;
+                tx.prepare_cached("DELETE FROM context_pointers WHERE commit_id=?1")?
+                    .execute([cid])?;
+                tx.prepare_cached("DELETE FROM commit_observations WHERE commit_id=?1")?
+                    .execute([cid])?;
                 tx.prepare_cached("DELETE FROM turn_settled WHERE commit_id=?1")?
                     .execute([cid])?;
                 tx.prepare_cached("DELETE FROM item_attachments WHERE item_id=?1")?
@@ -2203,203 +2658,6 @@ async fn delete_commit(State(app): State<App>, Path(cid): Path<CommitId>) -> Res
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-async fn put_edge(State(app): State<App>, Json(req): Json<EdgeReq>) -> Result<StatusCode> {
-    app.db
-        .write(
-            move |tx| {
-                let child_kind: Option<String> = tx
-                    .prepare_cached("SELECT kind FROM commits WHERE id=?1")?
-                    .query_row([req.child_id], |r| r.get(0))
-                    .optional()?;
-                let Some(child_kind) = child_kind else {
-                    return Err(Error::not_found("child commit not found"));
-                };
-                let parent_exists: bool = tx
-                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM commits WHERE id=?1)")?
-                    .query_row([req.parent_id], |r| r.get(0))?;
-                if !parent_exists {
-                    return Err(Error::not_found("parent commit not found"));
-                }
-                // Protect immutability: only detached custom commits may receive a new incoming edge inline
-                if child_kind != "custom" || is_commit_attached(tx.conn, req.child_id)? {
-                    return Err(Error::conflict(
-                        "immutable history commits cannot gain new parents; wire into a new turn instead",
-                    ));
-                }
-                if would_create_cycle(tx, req.child_id, req.parent_id)? {
-                    return Err(Error::conflict("adding this edge would create a cycle"));
-                }
-                let ord = match req.ord {
-                    Some(o) if o >= 0 => o,
-                    _ => {
-                        let max_ord: i64 = tx
-                            .prepare_cached(
-                                "SELECT coalesce(max(ord), -1) FROM commit_edges WHERE child_id=?1 AND deleted=0",
-                            )?
-                            .query_row([req.child_id], |r| r.get(0))?;
-                        max_ord + 1
-                    }
-                };
-                let ts = tx.tick_hlc()?;
-                let eseq = next_origin_seq(tx, GRAPH_MUT_SCOPE, tx.node_id)?;
-                tx.prepare_cached(
-                    "INSERT INTO commit_edges(child_id, parent_id, ord, deleted, hlc_ts, origin_node_id, origin_seq)
-                     VALUES(?1, ?2, ?3, 0, ?4, ?5, ?6)
-                     ON CONFLICT(child_id, parent_id) DO UPDATE SET
-                        ord=excluded.ord, deleted=0, hlc_ts=excluded.hlc_ts,
-                        origin_node_id=excluded.origin_node_id, origin_seq=excluded.origin_seq",
-                )?
-                .execute(params![req.child_id, req.parent_id, ord, ts, tx.node_id, eseq])?;
-
-                // Advance any branch whose head was parent_id (or explicitly requested advance_branch_id)
-                let to_advance: Vec<BranchId> = if let Some(bid) = req.advance_branch_id {
-                    vec![bid]
-                } else {
-                    tx.prepare_cached(
-                        "SELECT id FROM branches WHERE deleted=0 AND head_commit_id=?1",
-                    )?
-                    .query_map([req.parent_id], |r| r.get(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-                };
-                for bid in to_advance {
-                    advance_branch_head(tx, bid, req.child_id, Some(crate::utc::now_ms()))?;
-                }
-                tx.stage_graph();
-                Ok(())
-            },
-            |s, ()| {
-                s.streams.publish_global("graph.changed", json!({}));
-                Ok(())
-            },
-        )
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn delete_edge(State(app): State<App>, Json(req): Json<EdgeReq>) -> Result<StatusCode> {
-    app.db
-        .write(
-            move |tx| {
-                let child_kind: Option<String> = tx
-                    .prepare_cached("SELECT kind FROM commits WHERE id=?1")?
-                    .query_row([req.child_id], |r| r.get(0))
-                    .optional()?;
-                let Some(child_kind) = child_kind else {
-                    return Err(Error::not_found("child commit not found"));
-                };
-                if child_kind != "custom" || is_commit_attached(tx.conn, req.child_id)? {
-                    return Err(Error::conflict(
-                        "immutable history edges cannot be disconnected; append a revert commit instead",
-                    ));
-                }
-                let ts = tx.tick_hlc()?;
-                let eseq = next_origin_seq(tx, GRAPH_MUT_SCOPE, tx.node_id)?;
-                tx.prepare_cached(
-                    "UPDATE commit_edges SET deleted=1, hlc_ts=?3, origin_node_id=?4, origin_seq=?5
-                     WHERE child_id=?1 AND parent_id=?2",
-                )?
-                .execute(params![req.child_id, req.parent_id, ts, tx.node_id, eseq])?;
-                tx.stage_graph();
-                Ok(())
-            },
-            |s, ()| {
-                s.streams.publish_global("graph.changed", json!({}));
-                Ok(())
-            },
-        )
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn patch_layout(
-    State(app): State<App>,
-    Json(req): Json<LayoutPatchReq>,
-) -> Result<StatusCode> {
-    if req.layouts.len() > 2048 {
-        return Err(Error::bad("at most 2048 layout entries per batch"));
-    }
-    app.db
-        .write(
-            move |tx| {
-                for entry in &req.layouts {
-                    if !entry.x.is_finite() || !entry.y.is_finite() {
-                        return Err(Error::bad("layout x/y must be finite numbers"));
-                    }
-                    upsert_commit_layout(
-                        tx,
-                        &entry.commit_id,
-                        entry.x,
-                        entry.y,
-                        entry.collapsed,
-                        entry.color.as_deref(),
-                    )?;
-                }
-                Ok(())
-            },
-            |_, ()| Ok(()),
-        )
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn revert_on_branch(
-    State(app): State<App>,
-    Path(bid): Path<BranchId>,
-    Json(req): Json<RevertReq>,
-) -> Result<(StatusCode, Json<CommitResp>)> {
-    if let WriterTarget::Remote(peer) = app.exec.resolve_branch_writer(bid, true).await? {
-        return Err(Error::conflict(format!(
-            "branch is currently running on remote node {peer}"
-        )));
-    }
-    let layout = req.x.zip(req.y);
-    let resp = app
-        .db
-        .write(
-            move |tx| {
-                let cur = branch(tx, bid)?;
-                if matches!(cur.status, BranchStatus::Running | BranchStatus::Pausing) {
-                    return Err(Error::conflict(
-                        "pause the branch before reverting a commit",
-                    ));
-                }
-                let Some(head) = cur.head_commit_id else {
-                    return Err(Error::bad("branch has no commits to revert"));
-                };
-                let title = req.title.unwrap_or_else(|| {
-                    if req.target_commit_ids.len() == 1 {
-                        format!("撤销 {}", req.target_commit_ids[0])
-                    } else {
-                        format!("撤销 {} 个节点", req.target_commit_ids.len())
-                    }
-                });
-                let payload = json!({
-                    "title": title,
-                    "target_commit_ids": req.target_commit_ids,
-                    "reason": req.reason,
-                });
-                let cid = insert_commit(tx, "revert", &[head], &payload, false, Some(bid), layout)?;
-                Ok(CommitResp {
-                    id: cid,
-                    kind: "revert".into(),
-                    payload,
-                    send_to_llm: false,
-                })
-            },
-            move |s, resp| {
-                s.bump_view_rev(bid);
-                s.streams.publish_branch(bid, "branch.reset", json!({}));
-                s.streams.publish_global(
-                    "graph.changed",
-                    json!({ "branch_id": bid, "commit_id": resp.id }),
-                );
-                Ok(resp)
-            },
-        )
-        .await?;
-    Ok((StatusCode::CREATED, Json(resp)))
 }
 
 async fn compact_branch(
@@ -2434,7 +2692,6 @@ async fn compact_branch(
                 let Some(proj) = project_branch(tx.conn, head)? else {
                     return Err(Error::conflict("branch projection is incomplete"));
                 };
-                // Find distinct turn_ids in active entries
                 let mut turn_roots: Vec<(String, CommitId)> = Vec::new();
                 let mut seen_turns: HashSet<String> = HashSet::new();
                 for entry in &proj.entries {
@@ -2455,7 +2712,7 @@ async fn compact_branch(
                 let fold_count = turn_roots.len() - keep_recent;
                 let kept_from = turn_roots[fold_count].1;
                 let summary = format!(
-                    "已折叠较早的 {} 个回合（保留最近 {} 个回合）。",
+                    "Folded {} earlier turn(s) (kept most recent {}).",
                     fold_count, keep_recent
                 );
                 let payload = json!({
@@ -2485,4 +2742,30 @@ async fn compact_branch(
         )
         .await?;
     Ok((StatusCode::CREATED, Json(resp)))
+}
+
+async fn get_context_preview(
+    State(app): State<App>,
+    Path(bid): Path<BranchId>,
+) -> Result<Json<Value>> {
+    let model_key: String = app
+        .db
+        .call(move |s| {
+            let br = branch(&s.conn, bid)?;
+            Ok(s.conn
+                .prepare_cached("SELECT model_key FROM llm_models WHERE id=?1")?
+                .query_row([br.model_id], |r| r.get(0))?)
+        })
+        .await?;
+    let ephemeral_tail = app
+        .extensions
+        .run_transform_context(&app, bid, &model_key)
+        .await
+        .ok()
+        .flatten();
+    let preview = app
+        .db
+        .call(move |s| build_context_preview(&s.conn, bid, ephemeral_tail))
+        .await?;
+    Ok(Json(preview))
 }

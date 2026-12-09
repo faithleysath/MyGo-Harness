@@ -3,7 +3,8 @@
   "version": "1.0.0",
   "name": "Node Awareness",
   "description": "Injects ephemeral current execution node context and logs a persistent external_event whenever a branch switches nodes.",
-  "enabled_default": false,
+  "enabled": false,
+  "auto_attach": true,
   "entry": {
     "hooks": "hooks.js"
   },

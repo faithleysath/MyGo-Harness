@@ -361,8 +361,8 @@ pub fn append_commit_items_at(
         let origin_seq = next_origin_seq(tx, GRAPH_SCOPE, tx.node_id)?;
         let turn_id = crate::graph::resolve_turn_id(tx, parent_id, cid)?;
         tx.prepare_cached(
-            "INSERT INTO commits(id, depth, kind, item_id, turn_id, payload, send_to_llm, payload_ts, origin_node_id, origin_seq)
-             VALUES(?1, ?2, 'message_item', ?3, ?4, '{}', 1, '', ?5, ?6)",
+            "INSERT INTO commits(id, depth, kind, item_id, turn_id, payload, send_to_llm, origin_node_id, origin_seq)
+             VALUES(?1, ?2, 'message_item', ?3, ?4, '{}', 1, ?5, ?6)",
         )?
         .execute(params![cid, depth, item_id, turn_id, tx.node_id, origin_seq])?;
         if let Some(pid) = parent_id {
@@ -449,16 +449,16 @@ pub(super) fn upsert_tombstoned_branch(tx: &mut DbTx<'_>, bid: BranchId) -> Resu
     let rev = next_catalog_rev(tx)?;
     tx.prepare_cached(
         "INSERT INTO branches(
-            id, title, title_ts, created_at, updated_at,
+            id, canvas_id, canvas_ts, title, title_ts, created_at, updated_at,
             status, last_error, status_ts, model_id, reasoning_effort, cache_ttl, selection_ts,
-            extensions_json, extensions_ts, head_commit_id, head_ts, deleted, sync_rev
-         ) VALUES(?1,'','',0,0,'idle','','','',NULL,NULL,'','[]','',NULL,'',1,?2)
+            attached_extensions_json, attached_extensions_ts, head_commit_id, head_ts, deleted, sync_rev
+         ) VALUES(?1,'','','','',0,0,'idle','','','',NULL,NULL,'','[]','',NULL,'',1,?2)
          ON CONFLICT(id) DO UPDATE SET
-            deleted=1, title='', title_ts='', created_at=0, updated_at=0,
+            deleted=1, canvas_id='', canvas_ts='', title='', title_ts='', created_at=0, updated_at=0,
             status='idle', last_error='', status_ts='',
             local_status=NULL, local_error='',
             model_id='', reasoning_effort=NULL, cache_ttl=NULL, selection_ts='',
-            extensions_json='[]', extensions_ts='',
+            attached_extensions_json='[]', attached_extensions_ts='',
             head_commit_id=NULL, head_ts='', sync_rev=excluded.sync_rev",
     )?
     .execute(params![bid, rev])?;

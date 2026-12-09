@@ -92,6 +92,9 @@ enum RpcReq {
         offset: u64,
         len: u32,
     },
+    GetBlobMeta {
+        content_hash: [u8; 32],
+    },
     HasMcpServer {
         server_id: McpServerId,
     },
@@ -134,6 +137,9 @@ enum RpcResp {
         hashes: Vec<[u8; 32]>,
     },
     AttachmentChunk,
+    BlobMeta {
+        byte_len: i64,
+    },
     McpServerPresence {
         active: bool,
     },
@@ -235,7 +241,7 @@ fn missing_attachment(
     let (hash, len, stored_len) = conn
         .prepare_cached(
             "SELECT a.content_hash,a.byte_len,b.byte_len FROM attachments a
-         LEFT JOIN attachment_blobs b ON b.content_hash=a.content_hash WHERE a.id=?1",
+         LEFT JOIN blobs b ON b.content_hash=a.content_hash WHERE a.id=?1",
         )?
         .query_row([id], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<i64>>(2)?))
@@ -394,6 +400,12 @@ impl SyncEngine {
                     + d.extension_files.len()
                     + d.ext_kv.len()
                     + d.branches.len()
+                    + d.vfs_entries.len()
+                    + d.vfs_snapshots.len()
+                    + d.blocks.len()
+                    + d.canvas_placements.len()
+                    + d.block_comments.len()
+                    + d.canvas_links.len()
                     + d.calls.len()
                     > 24
             }
@@ -402,7 +414,8 @@ impl SyncEngine {
                 let rows = d.items.len()
                     + d.commits.len()
                     + d.commit_edges.len()
-                    + d.commit_layout.len()
+                    + d.context_pointers.len()
+                    + d.commit_observations.len()
                     + d.turn_settled.len()
                     + d.invalidated_warnings.len()
                     + d.attachments.len();
@@ -413,6 +426,10 @@ impl SyncEngine {
                         .map(String::len)
                         .sum::<usize>()
                     + d.commits.iter().map(|n| n.payload.len()).sum::<usize>()
+                    + d.context_pointers
+                        .iter()
+                        .map(|p| p.snapshot_payload.len())
+                        .sum::<usize>()
                     > OFFLOAD_BYTES_THRESHOLD
             }
             RpcResp::OAuthRefreshResult {
@@ -1088,7 +1105,7 @@ impl SyncEngine {
                             .join(",");
                         let sql = format!(
                             "WITH requested(hash) AS (VALUES {values}) SELECT hash FROM requested
-                             WHERE EXISTS(SELECT 1 FROM attachment_blobs WHERE content_hash=hash)"
+                             WHERE EXISTS(SELECT 1 FROM blobs WHERE content_hash=hash)"
                         );
                         let mut stmt = s.conn.prepare_cached(&sql)?;
                         let rows =
@@ -1097,6 +1114,18 @@ impl SyncEngine {
                     })
                     .await?;
                 Ok((RpcResp::AttachmentsAvailable { hashes: available }, None))
+            }
+            RpcReq::GetBlobMeta { content_hash } => {
+                require_sessions_read()?;
+                let byte_len = self
+                    .db
+                    .call(move |s| {
+                        Ok(s.conn
+                            .prepare_cached("SELECT byte_len FROM blobs WHERE content_hash=?1")?
+                            .query_row([content_hash.as_slice()], |r| r.get::<_, i64>(0))?)
+                    })
+                    .await?;
+                Ok((RpcResp::BlobMeta { byte_len }, None))
             }
             RpcReq::GetAttachmentChunk {
                 content_hash,
@@ -1114,7 +1143,7 @@ impl SyncEngine {
                         let (rowid, byte_len): (i64, i64) = s
                             .conn
                             .prepare_cached(
-                                "SELECT rowid, byte_len FROM attachment_blobs WHERE content_hash=?",
+                                "SELECT rowid, byte_len FROM blobs WHERE content_hash=?",
                             )?
                             .query_row([content_hash.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))?;
                         let total = usize::try_from(byte_len).unwrap_or(0);
@@ -1125,7 +1154,7 @@ impl SyncEngine {
                         }
                         let blob = s.conn.blob_open(
                             rusqlite::MAIN_DB,
-                            "attachment_blobs",
+                            "blobs",
                             "data",
                             rowid,
                             true,
@@ -1424,7 +1453,8 @@ impl SyncEngine {
             && delta.items.len() == 1
             && delta.commits.is_empty()
             && delta.commit_edges.is_empty()
-            && delta.commit_layout.is_empty()
+            && delta.context_pointers.is_empty()
+            && delta.commit_observations.is_empty()
             && delta.turn_settled.is_empty()
             && delta.invalidated_warnings.is_empty();
         if staged > ledger::MAX_DELTA_BYTES as u64 && !single_oversized {
@@ -2136,6 +2166,162 @@ impl SyncEngine {
             self.pull_graph_peers(&peers, mgen),
         );
         Ok(())
+    }
+
+    pub async fn ensure_blob_data(
+        &self,
+        hash: [u8; 32],
+        expected_len: Option<i64>,
+    ) -> Result<()> {
+        let local_check = self
+            .db
+            .call(move |s| {
+                if crate::blobs::blob_present(&s.conn, &hash, expected_len)? {
+                    return Ok(None);
+                }
+                let known_len = if expected_len.is_some() {
+                    expected_len
+                } else {
+                    s.conn
+                        .prepare_cached(
+                            "SELECT byte_len FROM attachments WHERE content_hash=?1
+                             UNION ALL SELECT byte_len FROM vfs_entries WHERE content_hash=?1 AND entry_type='file'
+                             UNION ALL SELECT byte_len FROM extension_files WHERE content_hash=?1
+                             LIMIT 1",
+                        )?
+                        .query_row([hash.as_slice()], |r| r.get::<_, i64>(0))
+                        .optional()?
+                };
+                Ok(Some(known_len))
+            })
+            .await?;
+        let Some(mut target_len) = local_check else {
+            return Ok(());
+        };
+        let lock = self
+            .att_locks
+            .get_or_insert_with(&hash, || AsyncMutex::new(()));
+        let _guard = lock.lock().await;
+        if self
+            .db
+            .call(move |s| crate::blobs::blob_present(&s.conn, &hash, target_len))
+            .await?
+        {
+            return Ok(());
+        }
+        let mgen = self.net.membership_gen();
+        let online = self.net.online_peer_ids();
+        if online.is_empty() {
+            return Err(Error::conflict("blob bytes are unavailable locally and no peers are online"));
+        }
+        let req = Bytes::from(encode_rpc(&RpcReq::HasAttachments { hashes: vec![hash] })?);
+        let mut holders = Vec::new();
+        for peer in online {
+            if let Ok((RpcResp::AttachmentsAvailable { hashes }, _)) =
+                self.rpc_encoded(&peer, mgen, req.clone(), RPC_TIMEOUT_SHORT).await
+                && hashes.contains(&hash)
+            {
+                holders.push(peer);
+            }
+        }
+        if holders.is_empty() {
+            return Err(Error::conflict("blob bytes are unavailable on online peers"));
+        }
+        if target_len.is_none() {
+            for peer in &holders {
+                if let Ok((RpcResp::BlobMeta { byte_len }, _)) = self
+                    .rpc(peer, mgen, &RpcReq::GetBlobMeta { content_hash: hash }, RPC_TIMEOUT_SHORT)
+                    .await
+                {
+                    target_len = Some(byte_len);
+                    break;
+                }
+            }
+        }
+        let byte_len = target_len
+            .ok_or_else(|| Error::conflict("unable to determine blob size from online peers"))?;
+        if byte_len == 0 {
+            if blake3::hash(&[]).as_bytes() != &hash {
+                return Err(Error::bad("empty blob hash mismatch"));
+            }
+            return self
+                .db
+                .call(move |s| {
+                    let tx = s.conn.transaction()?;
+                    crate::blobs::store_bytes(&tx, &[])?;
+                    tx.commit()?;
+                    Ok(())
+                })
+                .await;
+        }
+        if !(1..=crate::blobs::MAX_BLOB_BYTES as i64).contains(&byte_len) {
+            return Err(Error::bad("blob exceeds allowed byte budget"));
+        }
+        let total_len = byte_len as usize;
+        let buffered = total_len.min(RPC_BODY_MAX * MAX_CHUNK_CONCURRENCY);
+        let units = (total_len + buffered).div_ceil(RPC_BYTE_UNIT);
+        let budget = self.acquire_staging_budget(units as u32, "blob").await?;
+        let (_, rx) = watch::channel(holders);
+        let chunks = ordered_chunks(total_len, |offset, len| {
+            let sources = rx.clone();
+            async move {
+                let peers = sources.borrow().clone();
+                for peer in peers {
+                    if self.net.membership_gen() != mgen {
+                        return Err(Error::conflict("cluster membership changed during blob fetch"));
+                    }
+                    let req = RpcReq::GetAttachmentChunk {
+                        content_hash: hash,
+                        offset: offset as u64,
+                        len: len as u32,
+                    };
+                    if let Ok((RpcResp::AttachmentChunk, bytes)) =
+                        self.rpc(&peer, mgen, &req, RPC_TIMEOUT_DATA).await
+                        && bytes.len() == len
+                    {
+                        return Ok(bytes);
+                    }
+                }
+                Err(Error::conflict(format!("failed to download blob at offset {offset}")))
+            }
+        });
+        tokio::pin!(chunks);
+        let mut staged = (
+            self.run_blocking(tempfile::tempfile).await??,
+            blake3::Hasher::new(),
+            budget,
+        );
+        while let Some(chunk) = chunks.try_next().await? {
+            staged = self
+                .run_blocking(move || -> Result<_> {
+                    staged.0.write_all(&chunk)?;
+                    staged.1.update(&chunk);
+                    Ok(staged)
+                })
+                .await??;
+        }
+        let (mut file, hasher, budget) = staged;
+        if hasher.count() != total_len as u64 || hasher.finalize().as_bytes() != &hash {
+            return Err(Error::bad("blob failed BLAKE3 integrity verification"));
+        }
+        self.db
+            .call(move |s| {
+                let _budget = budget;
+                assert_membership_gen(&s.conn, mgen)?;
+                file.rewind()?;
+                let tx = s.conn.transaction()?;
+                crate::blobs::store_blob_with_hash(&tx, &hash, byte_len, |blob| {
+                    if std::io::copy(&mut file, blob)? != byte_len as u64 {
+                        return Err(Error::internal("blob staging file length changed"));
+                    }
+                    Ok(())
+                })?;
+                tx.commit()?;
+                s.presence
+                    .set_has_null_attachments(crate::blobs::has_missing_blobs(&s.conn)?);
+                Ok(())
+            })
+            .await
     }
 
     pub async fn ensure_attachment_data(&self, id: AttachmentId) -> Result<()> {

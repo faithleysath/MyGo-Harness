@@ -160,7 +160,7 @@ function VfsThumb({ entry }: { entry: VfsEntryInfo }) {
     let alive = true;
     let release: (() => void) | null = null;
     setFailed(false);
-    acquireVfsThumbUrl(entry.path, entry.rev)
+    acquireVfsThumbUrl(entry.path, entry.content_hash || entry.updated_at)
       .then((handle) => {
         if (!alive) {
           handle.release();
@@ -176,7 +176,7 @@ function VfsThumb({ entry }: { entry: VfsEntryInfo }) {
       alive = false;
       release?.();
     };
-  }, [canThumb, visible, entry.path, entry.rev]);
+  }, [canThumb, visible, entry.path, entry.content_hash, entry.updated_at]);
 
   return (
     <div ref={hostRef} class={`vfs-card-media cat-${cls.category}`}>
@@ -345,7 +345,7 @@ export function VfsExplorer({
               entry_type: "dir",
               mime_type: "inode/directory",
               byte_len: 0,
-              rev: 1,
+              local_present: true,
               updated_at: entry.updated_at,
             });
           }

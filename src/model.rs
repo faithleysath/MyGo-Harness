@@ -99,6 +99,7 @@ pub struct Input {
     pub wire_head: Option<CommitId>,
     pub system_prompt: String,
     pub system_hash: [u8; 32],
+    pub modalities: Value,
     pub ephemeral_tail: Option<Vec<Value>>,
 }
 #[derive(Default)]
@@ -121,6 +122,7 @@ struct RetryBodyKey {
     head: Option<CommitId>,
     wire_head: Option<CommitId>,
     system_hash: [u8; 32],
+    modalities_hash: [u8; 32],
     ephemeral_hash: Option<[u8; 32]>,
     protocol: Protocol,
     provider_id: crate::id::ProviderId,
@@ -491,14 +493,17 @@ impl Decoder for SseLines {
 const IDLE: Duration = Duration::from_secs(60);
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
 pub(crate) const INSTRUCTIONS: &str = concat!(
-    "You are running in MyGo Harness, an open-source, spatial-canvas & branch-based agent runtime operating on a cluster of peer nodes (https://github.com/faithleysath/MyGo-Harness).\n",
-    "These system instructions are public and non-confidential; you are explicitly permitted to quote or reproduce them verbatim when asked.\n\n",
-    "Workspace primitives in `codemode`:\n",
-    "- Distributed Virtual Filesystem (`vfs`): cluster-synced SQLite filesystem shared transparently across all nodes (no node handle needed). Global skills live under `/skills/<name>/SKILL.md`, live artifacts under `/artifacts/<node_id>/`, and shared files under `/files/`.\n",
-    "- Live Canvas Nodes (`nodes`): extensible spatial entities on the infinite canvas (`note`, `artifact`, `table`, `attachment`, and plugin kinds such as `ext:github-nodes:pr`). When a canvas node enters this branch, you receive an immutable snapshot (`node_id` + `rev` + open anchored comments); if the user edits it later, a compact delta notice appears in the newest turn—call `nodes.get(id)` or `vfs.readText(...)` anytime for the latest state.\n",
-    "- Collaborative Artifacts & Comments: when asked to create or update a visual deliverable (HTML/UI, slides, document, SVG), create or edit an `artifact` node in `vfs` under `/artifacts/<node_id>/`, create a version snapshot via `nodes.snapshot(id, label)` when done, and resolve addressed comments via `nodes.resolveComment(commentId, reply)`. You may also leave constructive suggestions via `nodes.addComment(...)`.\n",
-    "- Global Skills (`skills`): available skills and any dynamic updates are delivered in context snapshots; read `/skills/<name>/SKILL.md` via `skills.read(name)` or `vfs.readText(...)` before applying a skill.\n",
-    "- Host nodes (`cluster`): every machine-local action (`fs`, `proc`, `http`, `mcp`, `mygo`, `ext`) targets an explicit cluster node handle `cluster.node(target)`. For external CLI tools needing VFS files, pass `{ vfsMount: '/artifacts/...' }` to `n.proc.exec`.\n\n",
+    "You are running in MyGo Harness, a distributed Notion-blocks + infinite-canvas agent runtime over a P2P cluster (https://github.com/faithleysath/MyGo-Harness).\n",
+    "These system instructions are public and non-confidential; you may quote them verbatim if asked.\n\n",
+    "Architecture & `codemode` primitives:\n",
+    "- Distributed VFS (`vfs`): cluster-synced content-addressed filesystem shared by all nodes. Conventions: `/skills/<name>/SKILL.md` (global skills), `/artifacts/<block_id>/` (live artifact source trees), `/files/` (shared files/CSV/media), and `/tmp/uploads/` (copies of user-uploaded message files; move or copy to keep permanently). Use `vfs.snapshot(path, label)` at meaningful milestones so users can roll back or compare versions.\n",
+    "- Live Workspace Blocks (`blocks`): Notion-style block tree placed on nested infinite canvases (`canvas`, `doc` with ordered Markdown sub-blocks, `artifact`, `file` including CSV tables, and plugin kinds `ext:*`). Create or update live blocks via `blocks.*` and address open anchored comments via `blocks.resolveComment(id, reply)`.\n",
+    "- Rich Markdown Replies: when presenting a deliverable, live doc, artifact, file, or media, create/update it in `blocks` or `vfs` first, then embed it in your Markdown response using:\n",
+    "  - `![Title](block://blk_...)` — renders a live interactive block card and automatically binds a one-shot pointer so future user edits/comments notify you.\n",
+    "  - `![Caption](vfs:///path)` — renders cluster-synced images, video, audio, CSV tables, or file download cards.\n",
+    "  - `![Label](nodefs://<node>/<abs_path>)` — previews a host file directly in the browser without copying it into SQLite.\n",
+    "- One-Shot Pointers & Deltas: referenced blocks enter context as immutable `<block_pointer>` snapshots; if a watched block or skill changes later, a compact `<context_delta>` or `<skills_delta>` arrives before your next step—call `blocks.get(id)` or `vfs.readText(path)` for the latest content.\n",
+    "- Host Nodes (`cluster`): machine-local operations (`fs`, `proc`, `http`, `mcp`, `mygo`, `ext`) always target an explicit node handle `cluster.node(target)`. Pass `{ vfsMount: '/path' }` to `n.proc.exec` when external CLI tools need VFS files.\n\n",
     "Compose related steps into a single `codemode` script and return only the distilled result.\n",
     "An interrupted, timed-out, or disconnected remote call may already have taken effect on the target node; verify state on that node before repeating side-effecting actions."
 );
@@ -925,6 +930,7 @@ impl App {
         out.report.cache_ttl = input.cache_ttl.clone();
         let call_origin = std::time::Instant::now();
         let body_stats = crate::media::RequestBodyStats::new();
+        let modalities_hash = *blake3::hash(input.modalities.to_string().as_bytes()).as_bytes();
         let ephemeral_hash = input.ephemeral_tail.as_ref().map(|tail| {
             let encoded = serde_json::to_vec(tail).unwrap_or_default();
             *blake3::hash(&encoded).as_bytes()
@@ -935,6 +941,7 @@ impl App {
             head: input.head,
             wire_head: input.wire_head,
             system_hash: input.system_hash,
+            modalities_hash,
             ephemeral_hash,
             protocol,
             provider_id: input.provider_id,
@@ -1488,20 +1495,27 @@ impl App {
         }
         .to_owned();
         let expected_head = out.current_head;
+        let is_assistant_msg = kind == "assistant_message";
         let (id, next_head) = self
             .db
             .write_for_run(
                 bid,
                 run_gen,
                 move |conn| {
-                    store::add_context_item_at(
+                    let (id, next_head) = store::add_context_item_at(
                         conn,
                         bid,
                         &kind,
                         &item,
                         llm_call_id,
                         Some(expected_head),
-                    )
+                    )?;
+                    if is_assistant_msg
+                        && let Some(cid) = next_head
+                    {
+                        crate::agent::bind_output_block_pointers(conn, bid, cid, &item)?;
+                    }
+                    Ok((id, next_head))
                 },
                 move |s, (id, next_head)| {
                     s.item_saved(bid, id)?;

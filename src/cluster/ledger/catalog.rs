@@ -4,19 +4,19 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use super::{
-    ActiveContextChange, ArtifactSnapshotWire, BranchMergeResult, BranchWire, CALLS_SCOPE,
-    CanvasLinkWire, CanvasNodeWire, CatalogDelta, CatalogMergeOutcome, DELTA_PAGE_LIMIT, ExtKvWire,
-    ExtensionFileWire, ExtensionWire, LlmCallWire, MAX_DELTA_BYTES, McpChange, McpOAuthGrantWire,
-    McpServerWire, ModelWire, NodeCommentWire, ProviderWire, VfsEntryWire, advance_vector,
-    collect_bounded_metas, current_catalog_rev, est_wire_bytes, legacy_byte_lengths, lww_take,
-    lww_take_pair, lww_take_triple, next_catalog_rev, page_rows, read_vector,
-    reconcile_branch_context, sanitize_cache_ttl, upsert_tombstoned_branch,
+    ActiveContextChange, BlockCommentWire, BlockWire, BranchMergeResult, BranchWire, CALLS_SCOPE,
+    CanvasLinkWire, CanvasPlacementWire, CatalogDelta, CatalogMergeOutcome, DELTA_PAGE_LIMIT,
+    ExtKvWire, ExtensionFileWire, ExtensionWire, LlmCallWire, MAX_DELTA_BYTES, McpChange,
+    McpOAuthGrantWire, McpServerWire, ModelWire, ProviderWire, VfsEntryWire, VfsSnapshotWire,
+    advance_vector, collect_bounded_metas, current_catalog_rev, est_wire_bytes,
+    legacy_byte_lengths, lww_take, lww_take_pair, lww_take_triple, next_catalog_rev, page_rows,
+    read_vector, reconcile_branch_context, sanitize_cache_ttl, upsert_tombstoned_branch,
 };
 use crate::{
-    Error, Result,
+    Error, Result, blobs,
     id::{
-        self, ArtifactSnapshotId, BranchId, CallId, CanvasNodeId, McpServerId, ModelId,
-        NodeCommentId, ProviderId,
+        self, BlockCommentId, BlockId, BranchId, CallId, McpServerId, ModelId, ProviderId,
+        VfsSnapshotId,
     },
     store::DbTx,
 };
@@ -650,17 +650,25 @@ pub fn merge_extension_wire(tx: &mut DbTx<'_>, w: &ExtensionWire) -> Result<bool
     }
     let rev = next_catalog_rev(conn)?;
     conn.prepare_cached(
-        "INSERT INTO extensions(id, scope, content_hash, manifest_json, enabled_default, pin_node_id, config_json, deleted, hlc_ts, sync_rev)
-         VALUES(?1, 'cluster', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        "INSERT INTO extensions(id, scope, content_hash, manifest_json, enabled, auto_attach, pin_node_id, config_json, deleted, hlc_ts, sync_rev)
+         VALUES(?1, 'cluster', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(id) DO UPDATE SET
             content_hash=excluded.content_hash, manifest_json=excluded.manifest_json,
-            enabled_default=excluded.enabled_default, pin_node_id=excluded.pin_node_id,
-            config_json=excluded.config_json, deleted=excluded.deleted,
-            hlc_ts=excluded.hlc_ts, sync_rev=excluded.sync_rev",
+            enabled=excluded.enabled, auto_attach=excluded.auto_attach,
+            pin_node_id=excluded.pin_node_id, config_json=excluded.config_json,
+            deleted=excluded.deleted, hlc_ts=excluded.hlc_ts, sync_rev=excluded.sync_rev",
     )?
     .execute(params![
-        w.id, w.content_hash, w.manifest_json, w.enabled_default,
-        w.pin_node_id, w.config_json, w.deleted, w.hlc_ts, rev
+        w.id,
+        w.content_hash,
+        w.manifest_json,
+        i64::from(w.enabled),
+        i64::from(w.auto_attach),
+        w.pin_node_id,
+        w.config_json,
+        i64::from(w.deleted),
+        w.hlc_ts,
+        rev
     ])?;
     Ok(true)
 }
@@ -694,15 +702,44 @@ fn merge_hlc_ext_child<V: rusqlite::ToSql>(
 }
 
 pub fn merge_extension_file_wire(tx: &mut DbTx<'_>, w: &ExtensionFileWire) -> Result<bool> {
-    merge_hlc_ext_child(
-        tx,
-        "SELECT hlc_ts FROM extension_files WHERE ext_id=?1 AND path=?2",
-        "INSERT INTO extension_files(ext_id, path, content, deleted, hlc_ts, sync_rev)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+    tx.observe_hlc(&w.hlc_ts)?;
+    if let Some(bytes) = &w.data
+        && bytes.len() <= blobs::MAX_BLOB_BYTES
+        && blake3::hash(bytes).as_bytes() == &w.content_hash
+    {
+        blobs::store_bytes(tx.conn, bytes)?;
+    }
+    let cur_ts: Option<String> = tx
+        .prepare_cached("SELECT hlc_ts FROM extension_files WHERE ext_id=?1 AND path=?2")?
+        .query_row(params![&w.ext_id, &w.path], |r| r.get(0))
+        .optional()?;
+    if cur_ts.as_deref().is_some_and(|t| w.hlc_ts.as_str() <= t) {
+        return Ok(false);
+    }
+    let present = w.deleted || blobs::blob_present(tx.conn, &w.content_hash, Some(w.byte_len))?;
+    if !present {
+        tx.staged.attachment_presence_changed = true;
+    }
+    let rev = next_catalog_rev(tx)?;
+    tx.prepare_cached(
+        "INSERT INTO extension_files(ext_id, path, content_hash, byte_len, local_present, deleted, hlc_ts, sync_rev)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(ext_id, path) DO UPDATE SET
-            content=excluded.content, deleted=excluded.deleted, hlc_ts=excluded.hlc_ts, sync_rev=excluded.sync_rev",
-        &w.ext_id, &w.path, &w.content, w.deleted, &w.hlc_ts,
-    )
+            content_hash=excluded.content_hash, byte_len=excluded.byte_len,
+            local_present=excluded.local_present, deleted=excluded.deleted,
+            hlc_ts=excluded.hlc_ts, sync_rev=excluded.sync_rev",
+    )?
+    .execute(params![
+        &w.ext_id,
+        &w.path,
+        w.content_hash.as_slice(),
+        w.byte_len,
+        i64::from(present),
+        i64::from(w.deleted),
+        &w.hlc_ts,
+        rev
+    ])?;
+    Ok(true)
 }
 
 pub fn merge_ext_kv_wire(tx: &mut DbTx<'_>, w: &ExtKvWire) -> Result<bool> {
@@ -722,15 +759,19 @@ pub fn merge_branch_wire(tx: &mut DbTx<'_>, w: &BranchWire) -> Result<BranchMerg
     if !w.model_id.is_empty() {
         let _ = id::observe_id_str(&w.model_id);
     }
+    if !w.canvas_id.is_empty() {
+        let _ = id::observe_id_str(&w.canvas_id);
+    }
     if let Some(head) = w.head_commit_id {
         id::observe_id(head);
     }
     observe_hlcs!(
         tx,
+        &w.canvas_ts,
         &w.title_ts,
         &w.status_ts,
         &w.selection_ts,
-        &w.extensions_ts,
+        &w.attached_extensions_ts,
         &w.head_ts
     );
     let conn = tx.conn;
@@ -757,12 +798,12 @@ pub fn merge_branch_wire(tx: &mut DbTx<'_>, w: &BranchWire) -> Result<BranchMerg
         "idle"
     };
     let wire_cache_ttl = sanitize_cache_ttl(w.cache_ttl.as_deref());
-    let wire_exts = if serde_json::from_str::<Value>(&w.extensions_json).is_ok_and(|v| v.is_array())
-    {
-        w.extensions_json.clone()
-    } else {
-        "[]".to_owned()
-    };
+    let wire_exts =
+        if serde_json::from_str::<Value>(&w.attached_extensions_json).is_ok_and(|v| v.is_array()) {
+            w.attached_extensions_json.clone()
+        } else {
+            "[]".to_owned()
+        };
     let wire_err = if wire_status == "paused" {
         crate::calls::truncate_utf8(
             w.last_error.as_str(),
@@ -779,11 +820,17 @@ pub fn merge_branch_wire(tx: &mut DbTx<'_>, w: &BranchWire) -> Result<BranchMerg
             incoming.status = wire_status.to_owned();
             incoming.last_error = wire_err;
             incoming.cache_ttl = wire_cache_ttl;
-            incoming.extensions_json = wire_exts;
+            incoming.attached_extensions_json = wire_exts;
             (&incoming, w.head_commit_id.is_some())
         }
         Some(s) => {
-            let mut changed = lww_take(&mut s.title, &mut s.title_ts, w.title.clone(), &w.title_ts);
+            let mut changed = lww_take(
+                &mut s.canvas_id,
+                &mut s.canvas_ts,
+                w.canvas_id.clone(),
+                &w.canvas_ts,
+            );
+            changed |= lww_take(&mut s.title, &mut s.title_ts, w.title.clone(), &w.title_ts);
             let next_created =
                 if s.created_at == 0 || (w.created_at > 0 && w.created_at < s.created_at) {
                     w.created_at
@@ -819,10 +866,10 @@ pub fn merge_branch_wire(tx: &mut DbTx<'_>, w: &BranchWire) -> Result<BranchMerg
                 );
             }
             changed |= lww_take(
-                &mut s.extensions_json,
-                &mut s.extensions_ts,
+                &mut s.attached_extensions_json,
+                &mut s.attached_extensions_ts,
                 wire_exts,
-                &w.extensions_ts,
+                &w.attached_extensions_ts,
             );
             let head_changed = lww_take(
                 &mut s.head_commit_id,
@@ -840,22 +887,26 @@ pub fn merge_branch_wire(tx: &mut DbTx<'_>, w: &BranchWire) -> Result<BranchMerg
     let rev = next_catalog_rev(conn)?;
     conn.prepare_cached(
         "INSERT INTO branches(
-            id, title, title_ts, created_at, updated_at,
+            id, canvas_id, canvas_ts, title, title_ts, created_at, updated_at,
             status, last_error, status_ts, model_id, reasoning_effort, cache_ttl, selection_ts,
-            extensions_json, extensions_ts, head_commit_id, head_ts, deleted, sync_rev
-         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,0,?17)
+            attached_extensions_json, attached_extensions_ts, head_commit_id, head_ts, deleted, sync_rev
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,0,?19)
          ON CONFLICT(id) DO UPDATE SET
+            canvas_id=excluded.canvas_id, canvas_ts=excluded.canvas_ts,
             title=excluded.title, title_ts=excluded.title_ts,
             created_at=excluded.created_at, updated_at=excluded.updated_at,
             status=excluded.status, last_error=excluded.last_error, status_ts=excluded.status_ts,
             model_id=excluded.model_id, reasoning_effort=excluded.reasoning_effort,
             cache_ttl=excluded.cache_ttl, selection_ts=excluded.selection_ts,
-            extensions_json=excluded.extensions_json, extensions_ts=excluded.extensions_ts,
+            attached_extensions_json=excluded.attached_extensions_json,
+            attached_extensions_ts=excluded.attached_extensions_ts,
             head_commit_id=excluded.head_commit_id, head_ts=excluded.head_ts,
             sync_rev=excluded.sync_rev",
     )?
     .execute(params![
         w.id,
+        merged.canvas_id,
+        merged.canvas_ts,
         merged.title,
         merged.title_ts,
         merged.created_at,
@@ -867,8 +918,8 @@ pub fn merge_branch_wire(tx: &mut DbTx<'_>, w: &BranchWire) -> Result<BranchMerg
         merged.reasoning_effort,
         merged.cache_ttl,
         merged.selection_ts,
-        merged.extensions_json,
-        merged.extensions_ts,
+        merged.attached_extensions_json,
+        merged.attached_extensions_ts,
         merged.head_commit_id,
         merged.head_ts,
         rev
@@ -992,31 +1043,38 @@ fn merge_vfs_entry_wire(tx: &mut DbTx<'_>, w: &VfsEntryWire) -> Result<bool> {
         && bytes.len() <= crate::vfs::MAX_VFS_FILE_BYTES
         && blake3::hash(bytes).as_bytes() == hash
     {
-        tx.prepare_cached(
-            "INSERT INTO vfs_blobs(content_hash, byte_len, data)
-             VALUES(?1, ?2, ?3) ON CONFLICT(content_hash) DO NOTHING",
-        )?
-        .execute(params![hash.as_slice(), bytes.len() as i64, bytes])?;
+        blobs::store_bytes(tx.conn, bytes)?;
     }
-    let existing: Option<(String, i64)> = tx
-        .prepare_cached("SELECT hlc_ts, rev FROM vfs_entries WHERE path=?1")?
-        .query_row([&w.path], |r| Ok((r.get(0)?, r.get(1)?)))
+    let existing_ts: Option<String> = tx
+        .prepare_cached("SELECT hlc_ts FROM vfs_entries WHERE path=?1")?
+        .query_row([&w.path], |r| r.get(0))
         .optional()?;
-    if let Some((cur_ts, _)) = &existing
-        && cur_ts.as_str() >= w.hlc_ts.as_str()
+    if existing_ts
+        .as_deref()
+        .is_some_and(|cur_ts| cur_ts >= w.hlc_ts.as_str())
     {
         return Ok(false);
     }
-    let next_rev = existing.map(|(_, r)| r.max(w.rev)).unwrap_or(w.rev).max(1);
+    let present = if w.deleted || w.entry_type != "file" {
+        true
+    } else if let Some(hash) = &w.content_hash {
+        let ok = blobs::blob_present(tx.conn, hash, Some(w.byte_len))?;
+        if !ok {
+            tx.staged.attachment_presence_changed = true;
+        }
+        ok
+    } else {
+        true
+    };
     let srev = next_catalog_rev(tx.conn)?;
     tx.prepare_cached(
         "INSERT INTO vfs_entries(
-            path, entry_type, mime_type, content_hash, byte_len, rev, updated_at, deleted, hlc_ts, sync_rev
+            path, entry_type, mime_type, content_hash, byte_len, local_present, updated_at, deleted, hlc_ts, sync_rev
          ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
          ON CONFLICT(path) DO UPDATE SET
             entry_type=excluded.entry_type, mime_type=excluded.mime_type,
             content_hash=excluded.content_hash, byte_len=excluded.byte_len,
-            rev=max(vfs_entries.rev, excluded.rev), updated_at=excluded.updated_at,
+            local_present=excluded.local_present, updated_at=excluded.updated_at,
             deleted=excluded.deleted, hlc_ts=excluded.hlc_ts, sync_rev=excluded.sync_rev",
     )?
     .execute(params![
@@ -1025,7 +1083,7 @@ fn merge_vfs_entry_wire(tx: &mut DbTx<'_>, w: &VfsEntryWire) -> Result<bool> {
         &w.mime_type,
         w.content_hash.as_ref().map(|h| h.as_slice()),
         w.byte_len,
-        next_rev,
+        i64::from(present),
         w.updated_at,
         i64::from(w.deleted),
         &w.hlc_ts,
@@ -1034,40 +1092,86 @@ fn merge_vfs_entry_wire(tx: &mut DbTx<'_>, w: &VfsEntryWire) -> Result<bool> {
     Ok(true)
 }
 
-fn merge_canvas_node_wire(tx: &mut DbTx<'_>, w: &CanvasNodeWire) -> Result<bool> {
+fn merge_vfs_snapshot_wire(tx: &mut DbTx<'_>, w: &VfsSnapshotWire) -> Result<bool> {
     id::observe_id(w.id);
-    observe_hlcs!(tx, &w.title_ts, &w.data_ts, &w.layout_ts, &w.deleted_ts);
-    let existing: Option<CanvasNodeWire> = tx
+    if let Some(c) = w.commit_id {
+        id::observe_id(c);
+    }
+    if let Some(b) = w.branch_id {
+        id::observe_id(b);
+    }
+    let srev = next_catalog_rev(tx.conn)?;
+    let ins = tx
         .prepare_cached(
-            "SELECT id, kind, title, title_ts, data_json, data_ts, rev, x, y, w, h,
-                    collapsed, color, layout_ts, created_at, updated_at, deleted, deleted_ts, sync_rev
-             FROM canvas_nodes WHERE id=?1",
+            "INSERT INTO vfs_snapshots(
+                id, root_path, commit_id, branch_id, label, manifest_json, created_at, sync_rev
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(id) DO NOTHING",
         )?
-        .query_row([w.id], canvas_node_wire_from_row)
+        .execute(params![
+            w.id,
+            &w.root_path,
+            w.commit_id,
+            w.branch_id,
+            &w.label,
+            &w.manifest_json,
+            w.created_at,
+            srev
+        ])?;
+    Ok(ins > 0)
+}
+
+fn merge_block_wire(tx: &mut DbTx<'_>, w: &BlockWire) -> Result<bool> {
+    id::observe_id(w.id);
+    if let Some(p) = w.parent_id {
+        id::observe_id(p);
+    }
+    observe_hlcs!(
+        tx,
+        &w.parent_ts,
+        &w.order_ts,
+        &w.title_ts,
+        &w.props_ts,
+        &w.deleted_ts
+    );
+    if let (Some(hash), Some(bytes)) = (&w.blob_hash, &w.blob_data)
+        && bytes.len() <= blobs::MAX_BLOB_BYTES
+        && blake3::hash(bytes).as_bytes() == hash
+    {
+        blobs::store_bytes(tx.conn, bytes)?;
+    }
+    let existing: Option<BlockWire> = tx
+        .prepare_cached(
+            "SELECT id, kind, parent_id, parent_ts, order_key, order_ts, title, title_ts,
+                    props_json, props_ts, blob_hash, vfs_path, content_hash,
+                    created_at, updated_at, deleted, deleted_ts, sync_rev
+             FROM blocks WHERE id=?1",
+        )?
+        .query_row([w.id], block_wire_from_row)
         .optional()?;
     let Some(mut cur) = existing else {
         let srev = next_catalog_rev(tx.conn)?;
         tx.prepare_cached(
-            "INSERT INTO canvas_nodes(
-                id, kind, title, title_ts, data_json, data_ts, rev, x, y, w, h,
-                collapsed, color, layout_ts, created_at, updated_at, deleted, deleted_ts, sync_rev
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+            "INSERT INTO blocks(
+                id, kind, parent_id, parent_ts, order_key, order_ts, title, title_ts,
+                props_json, props_ts, blob_hash, vfs_path, content_hash,
+                created_at, updated_at, deleted, deleted_ts, sync_rev
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
         )?
         .execute(params![
             w.id,
             &w.kind,
+            w.parent_id,
+            &w.parent_ts,
+            &w.order_key,
+            &w.order_ts,
             &w.title,
             &w.title_ts,
-            &w.data_json,
-            &w.data_ts,
-            w.rev,
-            w.x,
-            w.y,
-            w.w,
-            w.h,
-            i64::from(w.collapsed),
-            &w.color,
-            &w.layout_ts,
+            &w.props_json,
+            &w.props_ts,
+            w.blob_hash.as_ref().map(|h| h.as_slice()),
+            w.vfs_path.as_deref(),
+            &w.content_hash,
             w.created_at,
             w.updated_at,
             i64::from(w.deleted),
@@ -1077,26 +1181,19 @@ fn merge_canvas_node_wire(tx: &mut DbTx<'_>, w: &CanvasNodeWire) -> Result<bool>
         return Ok(true);
     };
     let mut changed = false;
+    changed |= lww_take(&mut cur.parent_id, &mut cur.parent_ts, w.parent_id, &w.parent_ts);
     changed |= lww_take(
-        &mut cur.title,
-        &mut cur.title_ts,
-        w.title.clone(),
-        &w.title_ts,
+        &mut cur.order_key,
+        &mut cur.order_ts,
+        w.order_key.clone(),
+        &w.order_ts,
     );
-    changed |= lww_take(
-        &mut cur.data_json,
-        &mut cur.data_ts,
-        w.data_json.clone(),
-        &w.data_ts,
-    );
-    if w.layout_ts > cur.layout_ts {
-        cur.x = w.x;
-        cur.y = w.y;
-        cur.w = w.w;
-        cur.h = w.h;
-        cur.collapsed = w.collapsed;
-        cur.color = w.color.clone();
-        cur.layout_ts = w.layout_ts.clone();
+    changed |= lww_take(&mut cur.title, &mut cur.title_ts, w.title.clone(), &w.title_ts);
+    if w.props_ts > cur.props_ts {
+        cur.props_json = w.props_json.clone();
+        cur.props_ts = w.props_ts.clone();
+        cur.blob_hash = w.blob_hash;
+        cur.vfs_path = w.vfs_path.clone();
         changed = true;
     }
     changed |= lww_take(
@@ -1105,38 +1202,41 @@ fn merge_canvas_node_wire(tx: &mut DbTx<'_>, w: &CanvasNodeWire) -> Result<bool>
         w.deleted,
         &w.deleted_ts,
     );
-    if w.rev > cur.rev {
-        cur.rev = w.rev;
-        changed = true;
-    }
     if w.updated_at > cur.updated_at {
         cur.updated_at = w.updated_at;
     }
     if !changed {
         return Ok(false);
     }
+    let chash = crate::blocks::compute_block_row_hash(
+        &cur.kind,
+        &cur.title,
+        &cur.props_json,
+        cur.blob_hash.as_ref().map(|h| h.as_slice()),
+        cur.vfs_path.as_deref(),
+    );
     let srev = next_catalog_rev(tx.conn)?;
     tx.prepare_cached(
-        "UPDATE canvas_nodes
-         SET title=?2, title_ts=?3, data_json=?4, data_ts=?5, rev=?6,
-             x=?7, y=?8, w=?9, h=?10, collapsed=?11, color=?12, layout_ts=?13,
-             updated_at=?14, deleted=?15, deleted_ts=?16, sync_rev=?17
+        "UPDATE blocks
+         SET parent_id=?2, parent_ts=?3, order_key=?4, order_ts=?5,
+             title=?6, title_ts=?7, props_json=?8, props_ts=?9,
+             blob_hash=?10, vfs_path=?11, content_hash=?12,
+             updated_at=?13, deleted=?14, deleted_ts=?15, sync_rev=?16
          WHERE id=?1",
     )?
     .execute(params![
         w.id,
+        cur.parent_id,
+        &cur.parent_ts,
+        &cur.order_key,
+        &cur.order_ts,
         &cur.title,
         &cur.title_ts,
-        &cur.data_json,
-        &cur.data_ts,
-        cur.rev,
-        cur.x,
-        cur.y,
-        cur.w,
-        cur.h,
-        i64::from(cur.collapsed),
-        &cur.color,
-        &cur.layout_ts,
+        &cur.props_json,
+        &cur.props_ts,
+        cur.blob_hash.as_ref().map(|h| h.as_slice()),
+        cur.vfs_path.as_deref(),
+        &chash,
         cur.updated_at,
         i64::from(cur.deleted),
         &cur.deleted_ts,
@@ -1145,26 +1245,69 @@ fn merge_canvas_node_wire(tx: &mut DbTx<'_>, w: &CanvasNodeWire) -> Result<bool>
     Ok(true)
 }
 
-fn merge_node_comment_wire(tx: &mut DbTx<'_>, w: &NodeCommentWire) -> Result<bool> {
-    id::observe_id(w.id);
-    id::observe_id(w.node_id);
-    if let Some(c) = w.resolved_by_commit_id {
-        id::observe_id(c);
-    }
+fn merge_canvas_placement_wire(tx: &mut DbTx<'_>, w: &CanvasPlacementWire) -> Result<bool> {
     tx.observe_hlc(&w.hlc_ts)?;
     let existing_ts: Option<String> = tx
-        .prepare_cached("SELECT hlc_ts FROM node_comments WHERE id=?1")?
-        .query_row([w.id], |r| r.get(0))
+        .prepare_cached(
+            "SELECT hlc_ts FROM canvas_placements
+             WHERE canvas_id=?1 AND target_kind=?2 AND target_id=?3",
+        )?
+        .query_row(params![&w.canvas_id, &w.target_kind, &w.target_id], |r| r.get(0))
         .optional()?;
-    if let Some(cur_ts) = existing_ts
-        && cur_ts.as_str() >= w.hlc_ts.as_str()
+    if existing_ts
+        .as_deref()
+        .is_some_and(|cur_ts| cur_ts >= w.hlc_ts.as_str())
     {
         return Ok(false);
     }
     let srev = next_catalog_rev(tx.conn)?;
     tx.prepare_cached(
-        "INSERT INTO node_comments(
-            id, node_id, author, anchor_json, body, status, reply,
+        "INSERT INTO canvas_placements(
+            canvas_id, target_kind, target_id, x, y, w, h, collapsed, color, deleted, hlc_ts, sync_rev
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+         ON CONFLICT(canvas_id, target_kind, target_id) DO UPDATE SET
+            x=excluded.x, y=excluded.y, w=excluded.w, h=excluded.h,
+            collapsed=excluded.collapsed, color=excluded.color,
+            deleted=excluded.deleted, hlc_ts=excluded.hlc_ts, sync_rev=excluded.sync_rev",
+    )?
+    .execute(params![
+        &w.canvas_id,
+        &w.target_kind,
+        &w.target_id,
+        w.x,
+        w.y,
+        w.w,
+        w.h,
+        i64::from(w.collapsed),
+        &w.color,
+        i64::from(w.deleted),
+        &w.hlc_ts,
+        srev
+    ])?;
+    Ok(true)
+}
+
+fn merge_block_comment_wire(tx: &mut DbTx<'_>, w: &BlockCommentWire) -> Result<bool> {
+    id::observe_id(w.id);
+    id::observe_id(w.block_id);
+    if let Some(c) = w.resolved_by_commit_id {
+        id::observe_id(c);
+    }
+    tx.observe_hlc(&w.hlc_ts)?;
+    let existing_ts: Option<String> = tx
+        .prepare_cached("SELECT hlc_ts FROM block_comments WHERE id=?1")?
+        .query_row([w.id], |r| r.get(0))
+        .optional()?;
+    if existing_ts
+        .as_deref()
+        .is_some_and(|cur_ts| cur_ts >= w.hlc_ts.as_str())
+    {
+        return Ok(false);
+    }
+    let srev = next_catalog_rev(tx.conn)?;
+    tx.prepare_cached(
+        "INSERT INTO block_comments(
+            id, block_id, author, anchor_json, body, status, reply,
             resolved_by_commit_id, created_at, updated_at, deleted, hlc_ts, sync_rev
          ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
          ON CONFLICT(id) DO UPDATE SET
@@ -1176,7 +1319,7 @@ fn merge_node_comment_wire(tx: &mut DbTx<'_>, w: &NodeCommentWire) -> Result<boo
     )?
     .execute(params![
         w.id,
-        w.node_id,
+        w.block_id,
         &w.author,
         &w.anchor_json,
         &w.body,
@@ -1192,50 +1335,30 @@ fn merge_node_comment_wire(tx: &mut DbTx<'_>, w: &NodeCommentWire) -> Result<boo
     Ok(true)
 }
 
-fn merge_artifact_snapshot_wire(tx: &mut DbTx<'_>, w: &ArtifactSnapshotWire) -> Result<bool> {
-    id::observe_id(w.id);
-    id::observe_id(w.node_id);
-    if let Some(c) = w.commit_id {
-        id::observe_id(c);
-    }
-    if let Some(b) = w.branch_id {
-        id::observe_id(b);
-    }
-    let srev = next_catalog_rev(tx.conn)?;
-    let ins = tx
-        .prepare_cached(
-            "INSERT INTO artifact_snapshots(
-                id, node_id, version, commit_id, branch_id, label, manifest_json, created_at, sync_rev
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
-             ON CONFLICT(id) DO NOTHING",
-        )?
-        .execute(params![
-            w.id, w.node_id, w.version, w.commit_id, w.branch_id, &w.label, &w.manifest_json,
-            w.created_at, srev
-        ])?;
-    Ok(ins > 0)
-}
-
 fn merge_canvas_link_wire(tx: &mut DbTx<'_>, w: &CanvasLinkWire) -> Result<bool> {
     tx.observe_hlc(&w.hlc_ts)?;
     let existing_ts: Option<String> = tx
-        .prepare_cached("SELECT hlc_ts FROM canvas_links WHERE from_id=?1 AND to_id=?2")?
-        .query_row(params![&w.from_id, &w.to_id], |r| r.get(0))
+        .prepare_cached(
+            "SELECT hlc_ts FROM canvas_links WHERE canvas_id=?1 AND from_id=?2 AND to_id=?3",
+        )?
+        .query_row(params![&w.canvas_id, &w.from_id, &w.to_id], |r| r.get(0))
         .optional()?;
-    if let Some(cur_ts) = existing_ts
-        && cur_ts.as_str() >= w.hlc_ts.as_str()
+    if existing_ts
+        .as_deref()
+        .is_some_and(|cur_ts| cur_ts >= w.hlc_ts.as_str())
     {
         return Ok(false);
     }
     let srev = next_catalog_rev(tx.conn)?;
     tx.prepare_cached(
-        "INSERT INTO canvas_links(from_id, to_id, label, deleted, hlc_ts, sync_rev)
-         VALUES(?1,?2,?3,?4,?5,?6)
-         ON CONFLICT(from_id, to_id) DO UPDATE SET
+        "INSERT INTO canvas_links(canvas_id, from_id, to_id, label, deleted, hlc_ts, sync_rev)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)
+         ON CONFLICT(canvas_id, from_id, to_id) DO UPDATE SET
             label=excluded.label, deleted=excluded.deleted,
             hlc_ts=excluded.hlc_ts, sync_rev=excluded.sync_rev",
     )?
     .execute(params![
+        &w.canvas_id,
         &w.from_id,
         &w.to_id,
         &w.label,
@@ -1320,20 +1443,26 @@ pub fn apply_catalog_delta(
                     out.notify_catalog = true;
                 }
             }
-            for cn in &delta.canvas_nodes {
-                if merge_canvas_node_wire(tx, cn)? {
+            for snap in &delta.vfs_snapshots {
+                if merge_vfs_snapshot_wire(tx, snap)? {
                     out.changed = true;
                     out.notify_catalog = true;
                 }
             }
-            for nc in &delta.node_comments {
-                if merge_node_comment_wire(tx, nc)? {
+            for blk in &delta.blocks {
+                if merge_block_wire(tx, blk)? {
                     out.changed = true;
                     out.notify_catalog = true;
                 }
             }
-            for snap in &delta.artifact_snapshots {
-                if merge_artifact_snapshot_wire(tx, snap)? {
+            for pl in &delta.canvas_placements {
+                if merge_canvas_placement_wire(tx, pl)? {
+                    out.changed = true;
+                    out.notify_catalog = true;
+                }
+            }
+            for bc in &delta.block_comments {
+                if merge_block_comment_wire(tx, bc)? {
                     out.changed = true;
                     out.notify_catalog = true;
                 }
@@ -1393,45 +1522,45 @@ enum CatalogKey {
     ExtKv(String, String),
     Branch(BranchId),
     VfsEntry(String),
-    CanvasNode(CanvasNodeId),
-    NodeComment(NodeCommentId),
-    ArtifactSnapshot(ArtifactSnapshotId),
-    CanvasLink(String, String),
+    VfsSnapshot(VfsSnapshotId),
+    Block(BlockId),
+    CanvasPlacement(String, String, String),
+    BlockComment(BlockCommentId),
+    CanvasLink(String, String, String),
 }
 
-fn canvas_node_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CanvasNodeWire> {
-    from_row_fields!(
-        r,
-        CanvasNodeWire {
-            id,
-            kind,
-            title,
-            title_ts,
-            data_json,
-            data_ts,
-            rev,
-            x,
-            y,
-            w,
-            h,
-            collapsed: |r: &rusqlite::Row<'_>, i| Ok(r.get::<_, i64>(i)? != 0),
-            color,
-            layout_ts,
-            created_at,
-            updated_at,
-            deleted: |r: &rusqlite::Row<'_>, i| Ok(r.get::<_, i64>(i)? != 0),
-            deleted_ts,
-            sync_rev
-        }
-    )
+fn block_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BlockWire> {
+    let hash_vec: Option<Vec<u8>> = r.get(10)?;
+    let blob_hash = hash_vec.and_then(|v| <[u8; 32]>::try_from(v).ok());
+    Ok(BlockWire {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        parent_id: r.get(2)?,
+        parent_ts: r.get(3)?,
+        order_key: r.get(4)?,
+        order_ts: r.get(5)?,
+        title: r.get(6)?,
+        title_ts: r.get(7)?,
+        props_json: r.get(8)?,
+        props_ts: r.get(9)?,
+        blob_hash,
+        vfs_path: r.get(11)?,
+        content_hash: r.get(12)?,
+        created_at: r.get(13)?,
+        updated_at: r.get(14)?,
+        deleted: r.get::<_, i64>(15)? != 0,
+        deleted_ts: r.get(16)?,
+        sync_rev: r.get(17)?,
+        blob_data: None,
+    })
 }
 
-fn node_comment_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<NodeCommentWire> {
+fn block_comment_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BlockCommentWire> {
     from_row_fields!(
         r,
-        NodeCommentWire {
+        BlockCommentWire {
             id,
-            node_id,
+            block_id,
             author,
             anchor_json,
             body,
@@ -1447,15 +1576,12 @@ fn node_comment_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<NodeCom
     )
 }
 
-fn artifact_snapshot_wire_from_row(
-    r: &rusqlite::Row<'_>,
-) -> rusqlite::Result<ArtifactSnapshotWire> {
+fn vfs_snapshot_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<VfsSnapshotWire> {
     from_row_fields!(
         r,
-        ArtifactSnapshotWire {
+        VfsSnapshotWire {
             id,
-            node_id,
-            version,
+            root_path,
             commit_id,
             branch_id,
             label,
@@ -1506,10 +1632,11 @@ fn extension_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExtensionW
             id,
             content_hash,
             manifest_json,
-            enabled_default,
+            enabled: |r: &rusqlite::Row<'_>, i| Ok(r.get::<_, i64>(i)? != 0),
+            auto_attach: |r: &rusqlite::Row<'_>, i| Ok(r.get::<_, i64>(i)? != 0),
             pin_node_id,
             config_json,
-            deleted,
+            deleted: |r: &rusqlite::Row<'_>, i| Ok(r.get::<_, i64>(i)? != 0),
             hlc_ts,
             sync_rev
         }
@@ -1521,6 +1648,8 @@ fn branch_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BranchWire> {
         r,
         BranchWire {
             id,
+            canvas_id,
+            canvas_ts,
             title,
             title_ts,
             created_at,
@@ -1535,8 +1664,8 @@ fn branch_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BranchWire> {
             reasoning_effort,
             cache_ttl,
             selection_ts,
-            extensions_json,
-            extensions_ts,
+            attached_extensions_json,
+            attached_extensions_ts,
             head_commit_id,
             head_ts,
             deleted,
@@ -1689,7 +1818,7 @@ pub fn read_catalog_delta(
             |r| Ok(CatalogMeta { sync_rev: r.get(1)?, est_bytes: est_wire_bytes(r.get(2)?, 512, 2, 256), key: CatalogKey::Extension(r.get(0)?) }),
         )?;
         push_cat(
-            "SELECT f.ext_id, f.path, f.sync_rev, length(f.content) + 256
+            "SELECT f.ext_id, f.path, f.sync_rev, CASE WHEN f.byte_len <= 65536 THEN f.byte_len ELSE 0 END + 256
              FROM extension_files f JOIN extensions e ON e.id = f.ext_id AND e.scope = 'cluster'
              WHERE f.sync_rev > ?1 ORDER BY f.sync_rev ASC, f.ext_id ASC, f.path ASC LIMIT (?2+0)",
             |r| {
@@ -1727,7 +1856,7 @@ pub fn read_catalog_delta(
 
     if peer_scopes.sessions_read {
         push_cat(
-            "SELECT path, sync_rev, byte_len + 256
+            "SELECT path, sync_rev, CASE WHEN byte_len <= 65536 THEN byte_len ELSE 0 END + 256
              FROM vfs_entries WHERE sync_rev > ?1 ORDER BY sync_rev ASC, path ASC LIMIT (?2+0)",
             |r| {
                 Ok(CatalogMeta {
@@ -1740,14 +1869,40 @@ pub fn read_catalog_delta(
         push_cat(
             size_sql!(
                 has_octet_length,
-                "SELECT id, sync_rev, octet_length(title) + octet_length(data_json) + 384
-                 FROM canvas_nodes WHERE sync_rev > ?1 ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
+                "SELECT id, sync_rev, octet_length(manifest_json) + octet_length(label) + 256
+                 FROM vfs_snapshots WHERE sync_rev > ?1 ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
+            ),
+            |r| {
+                Ok(CatalogMeta {
+                    sync_rev: r.get(1)?,
+                    est_bytes: est_wire_bytes(r.get(2)?, 256, 2, 192),
+                    key: CatalogKey::VfsSnapshot(r.get(0)?),
+                })
+            },
+        )?;
+        push_cat(
+            size_sql!(
+                has_octet_length,
+                "SELECT id, sync_rev, octet_length(title) + octet_length(props_json) + 384
+                 FROM blocks WHERE sync_rev > ?1 ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
             ),
             |r| {
                 Ok(CatalogMeta {
                     sync_rev: r.get(1)?,
                     est_bytes: est_wire_bytes(r.get(2)?, 512, 2, 256),
-                    key: CatalogKey::CanvasNode(r.get(0)?),
+                    key: CatalogKey::Block(r.get(0)?),
+                })
+            },
+        )?;
+        push_cat(
+            "SELECT canvas_id, target_kind, target_id, sync_rev, 256
+             FROM canvas_placements WHERE sync_rev > ?1
+             ORDER BY sync_rev ASC, canvas_id ASC, target_kind ASC, target_id ASC LIMIT (?2+0)",
+            |r| {
+                Ok(CatalogMeta {
+                    sync_rev: r.get(3)?,
+                    est_bytes: 256,
+                    key: CatalogKey::CanvasPlacement(r.get(0)?, r.get(1)?, r.get(2)?),
                 })
             },
         )?;
@@ -1755,41 +1910,28 @@ pub fn read_catalog_delta(
             size_sql!(
                 has_octet_length,
                 "SELECT id, sync_rev, octet_length(anchor_json) + octet_length(body) + octet_length(reply) + 256
-                 FROM node_comments WHERE sync_rev > ?1 ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
+                 FROM block_comments WHERE sync_rev > ?1 ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
             ),
             |r| {
                 Ok(CatalogMeta {
                     sync_rev: r.get(1)?,
                     est_bytes: est_wire_bytes(r.get(2)?, 256, 2, 192),
-                    key: CatalogKey::NodeComment(r.get(0)?),
+                    key: CatalogKey::BlockComment(r.get(0)?),
                 })
             },
         )?;
         push_cat(
             size_sql!(
                 has_octet_length,
-                "SELECT id, sync_rev, octet_length(manifest_json) + octet_length(label) + 256
-                 FROM artifact_snapshots WHERE sync_rev > ?1 ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
+                "SELECT canvas_id, from_id, to_id, sync_rev, octet_length(label) + 256
+                 FROM canvas_links WHERE sync_rev > ?1
+                 ORDER BY sync_rev ASC, canvas_id ASC, from_id ASC, to_id ASC LIMIT (?2+0)"
             ),
             |r| {
                 Ok(CatalogMeta {
-                    sync_rev: r.get(1)?,
-                    est_bytes: est_wire_bytes(r.get(2)?, 256, 2, 192),
-                    key: CatalogKey::ArtifactSnapshot(r.get(0)?),
-                })
-            },
-        )?;
-        push_cat(
-            size_sql!(
-                has_octet_length,
-                "SELECT from_id, to_id, sync_rev, octet_length(label) + 192
-                 FROM canvas_links WHERE sync_rev > ?1 ORDER BY sync_rev ASC, from_id ASC, to_id ASC LIMIT (?2+0)"
-            ),
-            |r| {
-                Ok(CatalogMeta {
-                    sync_rev: r.get(2)?,
-                    est_bytes: est_wire_bytes(r.get(3)?, 192, 2, 128),
-                    key: CatalogKey::CanvasLink(r.get(0)?, r.get(1)?),
+                    sync_rev: r.get(3)?,
+                    est_bytes: est_wire_bytes(r.get(4)?, 192, 2, 128),
+                    key: CatalogKey::CanvasLink(r.get(0)?, r.get(1)?, r.get(2)?),
                 })
             },
         )?;
@@ -1838,9 +1980,10 @@ pub fn read_catalog_delta(
     let mut ext_kvs = Vec::new();
     let mut branches = Vec::new();
     let mut vfs_paths = Vec::new();
-    let mut canvas_nodes = Vec::new();
-    let mut node_comments = Vec::new();
-    let mut artifact_snapshots = Vec::new();
+    let mut vfs_snapshots = Vec::new();
+    let mut blocks = Vec::new();
+    let mut canvas_placements = Vec::new();
+    let mut block_comments = Vec::new();
     let mut canvas_links = Vec::new();
     for (idx, meta) in metas.into_iter().enumerate() {
         if idx > 0 && total_bytes.saturating_add(meta.est_bytes) > MAX_DELTA_BYTES {
@@ -1858,10 +2001,11 @@ pub fn read_catalog_delta(
             CatalogKey::ExtKv(eid, k) => ext_kvs.push((eid, k)),
             CatalogKey::Branch(id) => branches.push(id),
             CatalogKey::VfsEntry(p) => vfs_paths.push(p),
-            CatalogKey::CanvasNode(id) => canvas_nodes.push(id),
-            CatalogKey::NodeComment(id) => node_comments.push(id),
-            CatalogKey::ArtifactSnapshot(id) => artifact_snapshots.push(id),
-            CatalogKey::CanvasLink(a, b) => canvas_links.push((a, b)),
+            CatalogKey::VfsSnapshot(id) => vfs_snapshots.push(id),
+            CatalogKey::Block(id) => blocks.push(id),
+            CatalogKey::CanvasPlacement(c, tk, ti) => canvas_placements.push((c, tk, ti)),
+            CatalogKey::BlockComment(id) => block_comments.push(id),
+            CatalogKey::CanvasLink(c, a, b) => canvas_links.push((c, a, b)),
         }
     }
     delta.providers = page_rows(
@@ -1897,27 +2041,32 @@ pub fn read_catalog_delta(
     }
     delta.extensions = page_rows(
         conn,
-        "SELECT e.id, content_hash, manifest_json, enabled_default, pin_node_id, config_json, deleted, hlc_ts, sync_rev, j.key
+        "SELECT e.id, content_hash, manifest_json, enabled, auto_attach, pin_node_id, config_json, deleted, hlc_ts, sync_rev, j.key
          FROM json_each(?1) j CROSS JOIN extensions e WHERE e.id=j.value AND e.scope='cluster'",
         &extensions,
         extension_wire_from_row,
     )?;
     delta.extension_files = load_pair_rows(
         conn,
-        "SELECT ext_id, path, content, deleted, hlc_ts, sync_rev FROM extension_files WHERE ext_id=?1 AND path=?2",
+        "SELECT f.ext_id, f.path, f.content_hash, f.byte_len, f.deleted, f.hlc_ts, f.sync_rev,
+                CASE WHEN f.deleted=0 AND f.byte_len <= 65536 THEN b.data ELSE NULL END
+         FROM extension_files f
+         LEFT JOIN blobs b ON b.content_hash = f.content_hash
+         WHERE f.ext_id=?1 AND f.path=?2",
         ext_files,
         |r| {
-            from_row_fields!(
-                r,
-                ExtensionFileWire {
-                    ext_id,
-                    path,
-                    content,
-                    deleted,
-                    hlc_ts,
-                    sync_rev
-                }
-            )
+            let hash_vec: Vec<u8> = r.get(2)?;
+            let content_hash = <[u8; 32]>::try_from(hash_vec).unwrap_or([0u8; 32]);
+            Ok(ExtensionFileWire {
+                ext_id: r.get(0)?,
+                path: r.get(1)?,
+                content_hash,
+                byte_len: r.get(3)?,
+                deleted: r.get::<_, i64>(4)? != 0,
+                hlc_ts: r.get(5)?,
+                sync_rev: r.get(6)?,
+                data: r.get(7)?,
+            })
         },
     )?;
     delta.ext_kv = load_pair_rows(
@@ -1948,10 +2097,11 @@ pub fn read_catalog_delta(
     )?;
     if !vfs_paths.is_empty() {
         let mut stmt = conn.prepare_cached(
-            "SELECT e.path, e.entry_type, e.mime_type, e.content_hash, e.byte_len, e.rev,
-                    e.updated_at, e.deleted, e.hlc_ts, e.sync_rev, b.data
+            "SELECT e.path, e.entry_type, e.mime_type, e.content_hash, e.byte_len,
+                    e.updated_at, e.deleted, e.hlc_ts, e.sync_rev,
+                    CASE WHEN e.deleted=0 AND e.byte_len <= 65536 THEN b.data ELSE NULL END
              FROM vfs_entries e
-             LEFT JOIN vfs_blobs b ON b.content_hash = e.content_hash
+             LEFT JOIN blobs b ON b.content_hash = e.content_hash
              WHERE e.path = ?1",
         )?;
         for p in vfs_paths {
@@ -1959,19 +2109,18 @@ pub fn read_catalog_delta(
                 .query_row([&p], |r| {
                     let hash_vec: Option<Vec<u8>> = r.get(3)?;
                     let content_hash = hash_vec.and_then(|v| <[u8; 32]>::try_from(v).ok());
-                    let deleted = r.get::<_, i64>(7)? != 0;
-                    let data: Option<Vec<u8>> = if deleted { None } else { r.get(10)? };
+                    let deleted = r.get::<_, i64>(6)? != 0;
+                    let data: Option<Vec<u8>> = if deleted { None } else { r.get(9)? };
                     Ok(VfsEntryWire {
                         path: r.get(0)?,
                         entry_type: r.get(1)?,
                         mime_type: r.get(2)?,
                         content_hash,
                         byte_len: r.get(4)?,
-                        rev: r.get(5)?,
-                        updated_at: r.get(6)?,
+                        updated_at: r.get(5)?,
                         deleted,
-                        hlc_ts: r.get(8)?,
-                        sync_rev: r.get(9)?,
+                        hlc_ts: r.get(7)?,
+                        sync_rev: r.get(8)?,
                         data,
                     })
                 })
@@ -1981,48 +2130,106 @@ pub fn read_catalog_delta(
             }
         }
     }
-    delta.canvas_nodes = page_rows(
+    delta.vfs_snapshots = page_rows(
         conn,
-        "SELECT canvas_nodes.id, kind, title, title_ts, data_json, data_ts, rev, x, y, w, h,
-                collapsed, color, layout_ts, created_at, updated_at, deleted, deleted_ts, sync_rev, j.key
-         FROM json_each(?1) j CROSS JOIN canvas_nodes WHERE canvas_nodes.id=j.value",
-        &canvas_nodes,
-        canvas_node_wire_from_row,
-    )?;
-    delta.node_comments = page_rows(
-        conn,
-        "SELECT node_comments.id, node_id, author, anchor_json, body, status, reply,
-                resolved_by_commit_id, created_at, updated_at, deleted, hlc_ts, sync_rev, j.key
-         FROM json_each(?1) j CROSS JOIN node_comments WHERE node_comments.id=j.value",
-        &node_comments,
-        node_comment_wire_from_row,
-    )?;
-    delta.artifact_snapshots = page_rows(
-        conn,
-        "SELECT artifact_snapshots.id, node_id, version, commit_id, branch_id, label,
+        "SELECT vfs_snapshots.id, root_path, commit_id, branch_id, label,
                 manifest_json, created_at, sync_rev, j.key
-         FROM json_each(?1) j CROSS JOIN artifact_snapshots WHERE artifact_snapshots.id=j.value",
-        &artifact_snapshots,
-        artifact_snapshot_wire_from_row,
+         FROM json_each(?1) j CROSS JOIN vfs_snapshots WHERE vfs_snapshots.id=j.value",
+        &vfs_snapshots,
+        vfs_snapshot_wire_from_row,
     )?;
-    delta.canvas_links = load_pair_rows(
+    if !blocks.is_empty() {
+        let loaded = page_rows(
+            conn,
+            "SELECT bl.id, bl.kind, bl.parent_id, bl.parent_ts, bl.order_key, bl.order_ts,
+                    bl.title, bl.title_ts, bl.props_json, bl.props_ts, bl.blob_hash, bl.vfs_path,
+                    bl.content_hash, bl.created_at, bl.updated_at, bl.deleted, bl.deleted_ts, bl.sync_rev, j.key
+             FROM json_each(?1) j CROSS JOIN blocks bl WHERE bl.id=j.value",
+            &blocks,
+            block_wire_from_row,
+        )?;
+        let mut blob_stmt = conn.prepare_cached(
+            "SELECT data FROM blobs WHERE content_hash=?1 AND byte_len <= 65536",
+        )?;
+        for mut blk in loaded {
+            if !blk.deleted
+                && let Some(h) = blk.blob_hash
+            {
+                blk.blob_data = blob_stmt
+                    .query_row([h.as_slice()], |r| r.get::<_, Vec<u8>>(0))
+                    .optional()?;
+            }
+            delta.blocks.push(blk);
+        }
+    }
+    if !canvas_placements.is_empty() {
+        let mut stmt = conn.prepare_cached(
+            "SELECT canvas_id, target_kind, target_id, x, y, w, h, collapsed, color, deleted, hlc_ts, sync_rev
+             FROM canvas_placements
+             WHERE canvas_id=?1 AND target_kind=?2 AND target_id=?3",
+        )?;
+        for (c, tk, ti) in canvas_placements {
+            if let Some(row) = stmt
+                .query_row(params![c, tk, ti], |r| {
+                    from_row_fields!(
+                        r,
+                        CanvasPlacementWire {
+                            canvas_id,
+                            target_kind,
+                            target_id,
+                            x,
+                            y,
+                            w,
+                            h,
+                            collapsed: |r: &rusqlite::Row<'_>, i| Ok(r.get::<_, i64>(i)? != 0),
+                            color,
+                            deleted: |r: &rusqlite::Row<'_>, i| Ok(r.get::<_, i64>(i)? != 0),
+                            hlc_ts,
+                            sync_rev
+                        }
+                    )
+                })
+                .optional()?
+            {
+                delta.canvas_placements.push(row);
+            }
+        }
+    }
+    delta.block_comments = page_rows(
         conn,
-        "SELECT from_id, to_id, label, deleted, hlc_ts, sync_rev FROM canvas_links WHERE from_id=?1 AND to_id=?2",
-        canvas_links,
-        |r| {
-            from_row_fields!(
-                r,
-                CanvasLinkWire {
-                    from_id,
-                    to_id,
-                    label,
-                    deleted: |r: &rusqlite::Row<'_>, i| Ok(r.get::<_, i64>(i)? != 0),
-                    hlc_ts,
-                    sync_rev
-                }
-            )
-        },
+        "SELECT block_comments.id, block_id, author, anchor_json, body, status, reply,
+                resolved_by_commit_id, created_at, updated_at, deleted, hlc_ts, sync_rev, j.key
+         FROM json_each(?1) j CROSS JOIN block_comments WHERE block_comments.id=j.value",
+        &block_comments,
+        block_comment_wire_from_row,
     )?;
+    if !canvas_links.is_empty() {
+        let mut stmt = conn.prepare_cached(
+            "SELECT canvas_id, from_id, to_id, label, deleted, hlc_ts, sync_rev
+             FROM canvas_links WHERE canvas_id=?1 AND from_id=?2 AND to_id=?3",
+        )?;
+        for (c, a, b) in canvas_links {
+            if let Some(row) = stmt
+                .query_row(params![c, a, b], |r| {
+                    from_row_fields!(
+                        r,
+                        CanvasLinkWire {
+                            canvas_id,
+                            from_id,
+                            to_id,
+                            label,
+                            deleted: |r: &rusqlite::Row<'_>, i| Ok(r.get::<_, i64>(i)? != 0),
+                            hlc_ts,
+                            sync_rev
+                        }
+                    )
+                })
+                .optional()?
+            {
+                delta.canvas_links.push(row);
+            }
+        }
+    }
 
     if delta.providers.is_empty()
         && delta.models.is_empty()
@@ -2032,9 +2239,10 @@ pub fn read_catalog_delta(
         && delta.ext_kv.is_empty()
         && delta.branches.is_empty()
         && delta.vfs_entries.is_empty()
-        && delta.canvas_nodes.is_empty()
-        && delta.node_comments.is_empty()
-        && delta.artifact_snapshots.is_empty()
+        && delta.vfs_snapshots.is_empty()
+        && delta.blocks.is_empty()
+        && delta.canvas_placements.is_empty()
+        && delta.block_comments.is_empty()
         && delta.canvas_links.is_empty()
     {
         delta.next_rev = head_rev;

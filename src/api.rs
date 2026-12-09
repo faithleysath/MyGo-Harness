@@ -2,22 +2,27 @@ use crate::{
     App, Error, ErrorBody, Json, Query, Result, agent,
     cluster::exec::{DeleteGateGuard, WriterTarget},
     events,
-    id::{BranchId, CommitId, ItemId, ModelId},
+    id::{BlockId, BranchId, CommitId, ItemId, ModelId, PointerId},
     store::{self, Branch, BranchStatus, branch},
     update::config::ReleaseSettings,
 };
 use axum::{
     Router,
+    body::Body,
     extract::{Path, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use subtle::ConstantTimeEq;
+use tokio::io::AsyncReadExt;
 
 pub async fn authorize_tcp(
     State(token): State<Arc<str>>,
@@ -85,9 +90,11 @@ pub fn routes(app: App) -> Router {
             "/branches/{bid}/tasks/{tid}",
             get(get_task).delete(kill_task),
         )
+        .route("/nodes/{target}/fs/raw", get(read_node_fs_raw))
         .merge(crate::graph::routes())
+        .merge(crate::blobs::routes())
         .merge(crate::vfs::routes())
-        .merge(crate::nodes::routes())
+        .merge(crate::blocks::routes())
         .merge(crate::extensions::routes())
         .merge(crate::cluster::api::routes())
         .merge(crate::catalog::routes())
@@ -231,7 +238,10 @@ fn extract_title(fields: &mut Map<String, Value>) -> Result<Option<String>> {
 }
 
 fn extract_extensions(fields: &mut Map<String, Value>) -> Result<Option<Vec<Value>>> {
-    let Some(value) = fields.remove("extensions") else {
+    let Some(value) = fields
+        .remove("attached_extensions")
+        .or_else(|| fields.remove("extensions"))
+    else {
         return Ok(None);
     };
     let arr = value
@@ -255,6 +265,18 @@ fn extract_extensions(fields: &mut Map<String, Value>) -> Result<Option<Vec<Valu
     Ok(Some(arr.clone()))
 }
 
+fn validate_canvas_block(conn: &Connection, canvas_id: &BlockId) -> Result<()> {
+    let kind: Option<String> = conn
+        .prepare_cached("SELECT kind FROM blocks WHERE id=?1 AND deleted=0")?
+        .query_row([canvas_id], |r| r.get(0))
+        .optional()?;
+    match kind.as_deref() {
+        Some("canvas") => Ok(()),
+        Some(_) => Err(Error::bad("canvas_id must reference a block with kind='canvas'")),
+        None => Err(Error::not_found(format!("canvas block not found: {canvas_id}"))),
+    }
+}
+
 async fn create_branch(
     State(app): State<App>,
     body: Option<Document>,
@@ -262,6 +284,8 @@ async fn create_branch(
     let mut fields = body.map(|x| x.0).unwrap_or_default();
     let title = extract_title(&mut fields)?.unwrap_or_default();
     let explicit_extensions = extract_extensions(&mut fields)?;
+    let canvas_id_req: Option<BlockId> =
+        parse_opt_id(&mut fields, "canvas_id", "a blk_ ID string", true)?;
     let head_commit_req: Option<CommitId> =
         parse_opt_id(&mut fields, "head_commit_id", "a cmt_ ID string", true)?;
     let from_branch_req: Option<BranchId> =
@@ -301,6 +325,19 @@ async fn create_branch(
                 let extensions_json = serde_json::to_string(&extensions)
                     .map_err(|e| Error::internal(e.to_string()))?;
 
+                let canvas_id = if let Some(cid) = canvas_id_req {
+                    validate_canvas_block(conn, &cid)?;
+                    cid.to_string()
+                } else if let Some(src_cid) = source_branch
+                    .as_ref()
+                    .map(|b| b.canvas_id.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    src_cid.to_owned()
+                } else {
+                    crate::blocks::ensure_default_canvas(conn)?.to_string()
+                };
+
                 let head_commit_id = head_commit_req
                     .or_else(|| source_branch.as_ref().and_then(|b| b.head_commit_id));
                 if let Some(hid) = head_commit_id
@@ -321,10 +358,12 @@ async fn create_branch(
                     ""
                 };
                 conn.execute(
-                    "INSERT INTO branches(id,title,title_ts,created_at,updated_at,status_ts,model_id,reasoning_effort,cache_ttl,selection_ts,extensions_json,extensions_ts,head_commit_id,head_ts,sync_rev)
-                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO branches(id,canvas_id,canvas_ts,title,title_ts,created_at,updated_at,status_ts,model_id,reasoning_effort,cache_ttl,selection_ts,attached_extensions_json,attached_extensions_ts,head_commit_id,head_ts,sync_rev)
+                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     params![
                         id,
+                        canvas_id,
+                        ts,
                         title,
                         ts,
                         now,
@@ -408,12 +447,17 @@ pub(crate) async fn patch_branch_local(
         || fields.contains_key("cache_ttl");
     let title = extract_title(&mut fields)?;
     let extensions_req = extract_extensions(&mut fields)?;
+    let canvas_id_req: Option<BlockId> =
+        parse_opt_id(&mut fields, "canvas_id", "a blk_ ID string", false)?;
     let head_commit_req: Option<CommitId> =
         parse_opt_id(&mut fields, "head_commit_id", "a cmt_ ID string", false)?;
     app.db
         .write(
             move |conn| {
                 let cur_br = branch(conn, bid)?;
+                if let Some(ref cid) = canvas_id_req {
+                    validate_canvas_block(conn, cid)?;
+                }
                 if head_commit_req.is_some()
                     && matches!(cur_br.status, BranchStatus::Running | BranchStatus::Pausing)
                 {
@@ -469,6 +513,8 @@ pub(crate) async fn patch_branch_local(
                 let rev = crate::cluster::ledger::next_catalog_rev(conn)?;
                 let title_ts = title.as_ref().map(|_| ts.as_str());
                 let sel_ts = has_selection.then_some(ts.as_str());
+                let canvas_str = canvas_id_req.map(|c| c.to_string());
+                let canvas_ts = canvas_str.as_ref().map(|_| ts.as_str());
                 let ext_json = extensions_req
                     .as_ref()
                     .map(|e| serde_json::to_string(e).map_err(|err| Error::internal(err.to_string())))
@@ -482,10 +528,12 @@ pub(crate) async fn patch_branch_local(
                          selection_ts=coalesce(?5, selection_ts),
                          title=coalesce(?6, title),
                          title_ts=coalesce(?7, title_ts),
-                         extensions_json=coalesce(?8, extensions_json),
-                         extensions_ts=coalesce(?9, extensions_ts),
-                         updated_at=max(updated_at, ?10),
-                         sync_rev=?11
+                         attached_extensions_json=coalesce(?8, attached_extensions_json),
+                         attached_extensions_ts=coalesce(?9, attached_extensions_ts),
+                         canvas_id=coalesce(?10, canvas_id),
+                         canvas_ts=coalesce(?11, canvas_ts),
+                         updated_at=max(updated_at, ?12),
+                         sync_rev=?13
                      WHERE id=?1 AND deleted=0",
                     params![
                         bid,
@@ -497,6 +545,8 @@ pub(crate) async fn patch_branch_local(
                         title_ts,
                         ext_json,
                         ext_ts,
+                        canvas_str,
+                        canvas_ts,
                         now,
                         rev
                     ],
@@ -609,7 +659,7 @@ struct CreateTurnRequest {
     #[serde(default)]
     extra_parent_ids: Vec<CommitId>,
     #[serde(default)]
-    node_ids: Vec<crate::id::CanvasNodeId>,
+    block_ids: Vec<BlockId>,
     #[serde(default)]
     layout: Option<LayoutPos>,
     #[serde(default = "default_true")]
@@ -623,6 +673,30 @@ struct CreateTurnResponse {
     item_id: ItemId,
     commit_id: CommitId,
     branch: Branch,
+}
+
+fn collect_content_block_ids(content: &Value, out: &mut Vec<BlockId>, seen: &mut HashSet<BlockId>) {
+    match content {
+        Value::String(s) => {
+            for bid in crate::blocks::extract_markdown_block_ids(s) {
+                if seen.insert(bid) {
+                    out.push(bid);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for part in arr {
+                if let Some(txt) = part.get("text").and_then(Value::as_str) {
+                    for bid in crate::blocks::extract_markdown_block_ids(txt) {
+                        if seen.insert(bid) {
+                            out.push(bid);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 async fn create_turn(
@@ -640,33 +714,42 @@ async fn create_turn(
         ));
     }
 
+    // Deduplicate explicit block_ids + any `block://blk_...` links inside user Markdown content.
+    let mut block_ids = Vec::new();
+    let mut seen_blocks = HashSet::new();
+    for b in req.block_ids {
+        if seen_blocks.insert(b) {
+            block_ids.push(b);
+        }
+    }
+    collect_content_block_ids(&req.content, &mut block_ids, &mut seen_blocks);
+
     // Resolve optional plugin `format_context` hooks outside the DB write lock (fail-open).
-    let mut custom_node_texts: std::collections::HashMap<crate::id::CanvasNodeId, String> =
-        std::collections::HashMap::new();
-    if !req.node_ids.is_empty() {
-        let nids = req.node_ids.clone();
+    let mut custom_block_texts: HashMap<BlockId, String> = HashMap::new();
+    if !block_ids.is_empty() {
+        let bids = block_ids.clone();
         let loaded = app
             .db
             .call(move |s| {
                 let mut out = Vec::new();
-                for nid in nids {
-                    if let Ok(n) = crate::nodes::get_node(&s.conn, nid) {
-                        out.push(n);
+                for id in bids {
+                    if let Ok(b) = crate::blocks::get_block(&s.conn, id) {
+                        out.push(b);
                     }
                 }
                 Ok(out)
             })
             .await?;
-        for n in loaded {
-            if let Some((ext_id, sub_kind)) = crate::nodes::parse_plugin_kind(&n.kind)
+        for b in loaded {
+            if let Some((ext_id, sub_kind)) = crate::blocks::parse_plugin_kind(&b.kind)
                 && let Ok(val) = app
                     .extensions
-                    .run_node_handler(
+                    .run_block_handler(
                         &app,
                         ext_id,
                         "format_context",
                         sub_kind,
-                        &n,
+                        &b,
                         None,
                         Value::Null,
                     )
@@ -677,7 +760,7 @@ async fn create_turn(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             {
-                custom_node_texts.insert(n.id, text.to_owned());
+                custom_block_texts.insert(b.id, text.to_owned());
             }
         }
     }
@@ -686,7 +769,6 @@ async fn create_turn(
     let content = req.content;
     let explicit_parents = req.parent_ids;
     let extra_parents = req.extra_parent_ids;
-    let node_ids = req.node_ids;
 
     let (item_id, commit_id, mut updated_branch) = app
         .db
@@ -701,32 +783,51 @@ async fn create_turn(
                         v
                     }
                 };
-                // Materialize each referenced live Canvas Node into a frozen immutable `node_snapshot` commit!
-                for nid in node_ids {
-                    let custom_txt = custom_node_texts.remove(&nid);
-                    let snap_payload =
-                        crate::nodes::build_node_snapshot_payload(tx.conn, nid, custom_txt)?;
-                    let rev = snap_payload.get("rev").and_then(Value::as_i64).unwrap_or(1);
-                    let chash = snap_payload
-                        .get("comments_hash")
+                // Materialize each referenced live Block into an immutable `context_snapshot` + one-shot `in` pointer!
+                for blk_id in block_ids {
+                    let custom_txt = custom_block_texts.remove(&blk_id);
+                    let ptr_id = PointerId::new()?;
+                    let Ok((snap_payload, snap_hash, c_hash)) =
+                        crate::blocks::build_block_snapshot_payload(
+                            tx.conn,
+                            blk_id,
+                            ptr_id,
+                            custom_txt,
+                        )
+                    else {
+                        continue;
+                    };
+                    let target_kind = snap_payload
+                        .get("kind")
                         .and_then(Value::as_str)
-                        .unwrap_or("");
+                        .unwrap_or("doc")
+                        .to_owned();
+                    let target_title = snap_payload
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
                     let snap_cid = crate::graph::insert_commit(
                         tx,
-                        "node_snapshot",
+                        "context_snapshot",
                         &[],
                         &snap_payload,
                         true,
                         None,
                         None,
                     )?;
-                    tx.prepare_cached(
-                        "INSERT INTO branch_observations(branch_id, scope, target_key, seen_rev, seen_hash, meta_json)
-                         VALUES(?1, 'canvas_node', ?2, ?3, ?4, '{}')
-                         ON CONFLICT(branch_id, scope, target_key) DO UPDATE SET
-                            seen_rev=excluded.seen_rev, seen_hash=excluded.seen_hash",
-                    )?
-                    .execute(params![bid, nid.as_str(), rev, chash])?;
+                    crate::blocks::insert_context_pointer(
+                        tx,
+                        ptr_id,
+                        snap_cid,
+                        "in",
+                        blk_id,
+                        &target_kind,
+                        &target_title,
+                        &snap_payload,
+                        &snap_hash,
+                        &c_hash,
+                    )?;
                     parents.push(snap_cid);
                 }
                 let (item_id, commit_id) = crate::graph::enqueue_turn_with_parents(
@@ -1345,4 +1446,158 @@ async fn kill_task(
 ) -> Result<Json<Value>> {
     sync_graph_if_clustered(&app).await?;
     app.exec.kill_task(bid, tid).await.map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NodeFsRawQuery {
+    path: String,
+}
+
+/// Reads a bounded file directly from the local or a remote cluster node's host filesystem
+/// while strictly enforcing `LocalCapCeiling` and cluster `fs` ACLs. Never writes bytes to SQLite.
+pub async fn read_host_node_file(app: &App, target: &str, path: &str) -> Result<(String, Vec<u8>)> {
+    let target = target.trim();
+    let path = path.trim();
+    if target.is_empty() || path.is_empty() || path.contains('\0') {
+        return Err(Error::bad("target and path are required"));
+    }
+    let ceiling = app.cluster.net.local_cap_ceiling().clone();
+    let target_owned = target.to_owned();
+    let resolved_peer = app
+        .db
+        .call(move |s| {
+            let local = crate::cluster::identity::load_local_node(&s.conn)?;
+            if target_owned.eq_ignore_ascii_case("local")
+                || target_owned.eq_ignore_ascii_case("self")
+                || target_owned == local.node_id
+                || target_owned.eq_ignore_ascii_case(&local.name)
+            {
+                if !ceiling.allowed_provide.fs {
+                    return Err(Error::forbidden(
+                        "local filesystem read disabled by node capability ceiling",
+                    ));
+                }
+                return Ok(None);
+            }
+            if !local.is_clustered() {
+                return Err(Error::not_found(format!(
+                    "node '{target_owned}' not found (standalone mode)"
+                )));
+            }
+            let peers = crate::cluster::identity::list_peers(&s.conn)?;
+            let Some(peer) = peers.into_iter().find(|p| {
+                p.node_id == target_owned || p.name.eq_ignore_ascii_case(&target_owned)
+            }) else {
+                return Err(Error::not_found(format!("node not found: {target_owned}")));
+            };
+            let Some(target_gov) = crate::cluster::gov::load_gov_node(&s.conn, &peer.node_id)?
+            else {
+                return Err(Error::forbidden("target node is not admitted in governance"));
+            };
+            if !target_gov.is_active() {
+                return Err(Error::forbidden("target node is revoked or expired"));
+            }
+            let self_acl = crate::cluster::gov::self_effective_acl(&s.conn, &ceiling)?;
+            let eff = crate::cluster::gov::effective_remote_capabilities(
+                &self_acl,
+                &target_gov.acl,
+                &local.node_id,
+                &peer.node_id,
+                &crate::cluster::gov::LocalCapCeiling::default(),
+            );
+            if !eff.fs {
+                return Err(Error::forbidden(
+                    "remote filesystem read denied by cluster ACL",
+                ));
+            }
+            Ok(Some(peer))
+        })
+        .await?;
+
+    let bytes = match resolved_peer {
+        None => {
+            let mut file =
+                crate::codemode::files::open_stream_read(app, path, &app.stopping)
+                    .await
+                    .map_err(|e| match e.code() {
+                        Some("ENOENT") => Error::not_found(e.message().to_owned()),
+                        Some("EACCES" | "EPERM") => Error::forbidden(e.message().to_owned()),
+                        _ => Error::bad(e.message().to_owned()),
+                    })?;
+            let max_bytes = crate::blobs::MAX_BLOB_BYTES;
+            let mut buf = Vec::new();
+            let mut limited = (&mut file).take((max_bytes + 1) as u64);
+            limited
+                .read_to_end(&mut buf)
+                .await
+                .map_err(|e| Error::bad(format!("failed reading local file: {e}")))?;
+            if buf.len() > max_bytes {
+                return Err(Error::bad(format!(
+                    "file exceeds maximum preview size ({max_bytes} bytes)"
+                )));
+            }
+            buf
+        }
+        Some(peer) => crate::cluster::cap::read_remote_fs_bytes(
+            app,
+            &peer,
+            path,
+            crate::blobs::MAX_BLOB_BYTES,
+        )
+        .await
+        .map_err(|e| match e.code() {
+            Some("ENOENT") => Error::not_found(e.message().to_owned()),
+            Some("EACCES" | "EPERM") => Error::forbidden(e.message().to_owned()),
+            Some("ENODEUNREACH") => Error(StatusCode::SERVICE_UNAVAILABLE, e.message().to_owned()),
+            _ => Error::bad(e.message().to_owned()),
+        })?,
+    };
+    let mime = crate::vfs::guess_mime(path).to_owned();
+    Ok((mime, bytes))
+}
+
+async fn read_node_fs_raw(
+    State(app): State<App>,
+    Path(target): Path<String>,
+    Query(q): Query<NodeFsRawQuery>,
+    headers: HeaderMap,
+) -> Result<Response> {
+    let (mime, bytes) = read_host_node_file(&app, &target, &q.path).await?;
+    let hash = blake3::hash(&bytes);
+    let etag = format!("\"{}\"", &hash.to_hex()[..16]);
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|p| p.trim() == etag))
+    {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, HeaderValue::from_str(&etag).unwrap()),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, max-age=60"),
+                ),
+            ],
+        )
+            .into_response());
+    }
+    let mut res = Response::new(Body::from(bytes));
+    *res.status_mut() = StatusCode::OK;
+    if let Ok(v) = HeaderValue::from_str(&mime) {
+        res.headers_mut().insert(header::CONTENT_TYPE, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&etag) {
+        res.headers_mut().insert(header::ETAG, v);
+    }
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=60"),
+    );
+    res.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(res)
 }

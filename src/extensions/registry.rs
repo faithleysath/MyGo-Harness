@@ -103,8 +103,10 @@ pub struct ExtensionManifest {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default, alias = "enabled_default")]
+    pub enabled: bool,
     #[serde(default)]
-    pub enabled_default: bool,
+    pub auto_attach: bool,
     #[serde(default)]
     pub static_system_prompt: Option<String>,
     #[serde(default)]
@@ -119,7 +121,7 @@ pub struct ExtensionManifest {
     pub crons: Vec<ExtensionCronSpec>,
     #[serde(default)]
     pub ui_mounts: Vec<ExtensionUiMount>,
-    #[serde(default)]
+    #[serde(default, alias = "block_kinds")]
     pub node_kinds: Vec<ExtensionNodeKindSpec>,
 }
 
@@ -258,7 +260,8 @@ pub struct LoadedExtension {
     pub actual_hash: String,
     pub manifest: ExtensionManifest,
     pub manifest_json: String,
-    pub enabled_default: bool,
+    pub enabled: bool,
+    pub auto_attach: bool,
     pub pin_node_id: String,
     pub config: Value,
     pub files: BTreeMap<String, Vec<u8>>,
@@ -295,7 +298,7 @@ pub struct ExtensionSummary {
     pub scope: String,
     pub content_hash: String,
     pub enabled: bool,
-    pub enabled_default: bool,
+    pub auto_attach: bool,
     pub pin_node_id: String,
     pub config: Value,
     pub is_builtin: bool,
@@ -326,8 +329,8 @@ impl From<&LoadedExtension> for ExtensionSummary {
             description: ext.manifest.description.clone(),
             scope: ext.scope.clone(),
             content_hash: ext.content_hash.clone(),
-            enabled: ext.enabled_default && ext.is_trusted(),
-            enabled_default: ext.enabled_default,
+            enabled: ext.enabled && ext.is_trusted(),
+            auto_attach: ext.auto_attach,
             pin_node_id: ext.pin_node_id.clone(),
             config: ext.config.clone(),
             is_builtin: ext.is_builtin,
@@ -490,20 +493,21 @@ fn write_builtin(
 ) -> Result<()> {
     let ts = tx.tick_hlc()?;
     let upsert_sql = if reset {
-        "INSERT INTO extensions(id, scope, content_hash, manifest_json, enabled_default, pin_node_id, config_json, deleted, hlc_ts, sync_rev)
-         VALUES(?1, 'local', ?2, ?3, ?4, '', '{}', 0, ?5, 0)
+        "INSERT INTO extensions(id, scope, content_hash, manifest_json, enabled, auto_attach, pin_node_id, config_json, deleted, hlc_ts, sync_rev)
+         VALUES(?1, 'local', ?2, ?3, ?4, ?5, '', '{}', 0, ?6, 0)
          ON CONFLICT(id) DO UPDATE SET
            scope='local',
            content_hash=excluded.content_hash,
            manifest_json=excluded.manifest_json,
-           enabled_default=excluded.enabled_default,
+           enabled=excluded.enabled,
+           auto_attach=excluded.auto_attach,
            config_json='{}',
            deleted=0,
            hlc_ts=excluded.hlc_ts,
            sync_rev=0"
     } else {
-        "INSERT INTO extensions(id, scope, content_hash, manifest_json, enabled_default, pin_node_id, config_json, deleted, hlc_ts, sync_rev)
-         VALUES(?1, 'local', ?2, ?3, ?4, '', '{}', 0, ?5, 0)
+        "INSERT INTO extensions(id, scope, content_hash, manifest_json, enabled, auto_attach, pin_node_id, config_json, deleted, hlc_ts, sync_rev)
+         VALUES(?1, 'local', ?2, ?3, ?4, ?5, '', '{}', 0, ?6, 0)
          ON CONFLICT(id) DO UPDATE SET
            content_hash=excluded.content_hash,
            manifest_json=excluded.manifest_json,
@@ -514,18 +518,21 @@ fn write_builtin(
         b.id,
         hash,
         manifest_json,
-        i64::from(manifest.enabled_default),
+        i64::from(manifest.enabled),
+        i64::from(manifest.auto_attach),
         ts
     ])?;
 
     tx.prepare_cached("DELETE FROM extension_files WHERE ext_id=?1")?
         .execute([b.id])?;
-    let mut ins_f = tx.prepare_cached(
-        "INSERT INTO extension_files(ext_id, path, content, deleted, hlc_ts, sync_rev)
-         VALUES(?1, ?2, ?3, 0, ?4, 0)",
-    )?;
     for f in b.files {
-        ins_f.execute(params![b.id, f.path, f.content(), ts])?;
+        let bytes = f.content();
+        let file_hash = crate::blobs::store_bytes(tx, bytes)?;
+        tx.prepare_cached(
+            "INSERT INTO extension_files(ext_id, path, content_hash, byte_len, local_present, deleted, hlc_ts, sync_rev)
+             VALUES(?1, ?2, ?3, ?4, 1, 0, ?5, 0)",
+        )?
+        .execute(params![b.id, f.path, file_hash.as_slice(), bytes.len() as i64, ts])?;
     }
 
     let perms_json = serde_json::to_string(&manifest.permissions).unwrap_or_else(|_| "[]".into());
@@ -595,9 +602,9 @@ pub fn load_extension(
     ext_id: &str,
     ceiling: &LocalCapCeiling,
 ) -> Result<Option<LoadedExtension>> {
-    let row: Option<(String, String, String, i64, String, String)> = conn
+    let row: Option<(String, String, String, i64, i64, String, String)> = conn
         .prepare_cached(
-            "SELECT scope, content_hash, manifest_json, enabled_default, pin_node_id, config_json
+            "SELECT scope, content_hash, manifest_json, enabled, auto_attach, pin_node_id, config_json
              FROM extensions WHERE id=?1 AND deleted=0",
         )?
         .query_row([ext_id], |r| {
@@ -608,10 +615,12 @@ pub fn load_extension(
                 r.get(3)?,
                 r.get(4)?,
                 r.get(5)?,
+                r.get(6)?,
             ))
         })
         .optional()?;
-    let Some((scope, content_hash, manifest_json, enabled_default, pin_node_id, config_json)) = row
+    let Some((scope, content_hash, manifest_json, enabled, auto_attach, pin_node_id, config_json)) =
+        row
     else {
         return Ok(None);
     };
@@ -622,11 +631,18 @@ pub fn load_extension(
     let mut files = BTreeMap::new();
     {
         let mut stmt = conn.prepare_cached(
-            "SELECT path, content FROM extension_files WHERE ext_id=?1 AND deleted=0 ORDER BY path",
+            "SELECT f.path, b.data
+             FROM extension_files f
+             LEFT JOIN blobs b ON b.content_hash = f.content_hash
+             WHERE f.ext_id=?1 AND f.deleted=0
+             ORDER BY f.path",
         )?;
         let mut rows = stmt.query([ext_id])?;
         while let Some(r) = rows.next()? {
-            files.insert(r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?);
+            let path: String = r.get(0)?;
+            if let Some(bytes) = r.get::<_, Option<Vec<u8>>>(1)? {
+                files.insert(path, bytes);
+            }
         }
     }
 
@@ -650,7 +666,8 @@ pub fn load_extension(
         actual_hash,
         manifest,
         manifest_json,
-        enabled_default: enabled_default != 0,
+        enabled: enabled != 0,
+        auto_attach: auto_attach != 0,
         pin_node_id,
         config,
         files,
@@ -682,8 +699,9 @@ pub fn list_extensions(
     Ok(out)
 }
 
-/// Resolves enabled + trusted extensions for a given branch, applying per-branch overrides from
-/// `branches.extensions_json` (supports `["ext_id"]` or `[{"id":"ext_id","enabled":true|false,"config":{...}}]`).
+/// Resolves enabled + trusted extensions attached to a given branch, applying per-branch overrides
+/// from `branches.attached_extensions_json` (supports `["ext_id"]` or
+/// `[{"id":"ext_id","enabled":true|false,"config":{...}}]`).
 pub fn resolve_branch_extensions(
     conn: &Connection,
     bid: BranchId,
@@ -692,8 +710,9 @@ pub fn resolve_branch_extensions(
     resolve_optional_branch_extensions(conn, Some(bid), ceiling)
 }
 
-/// Resolves enabled + trusted extensions on this node, optionally applying a branch's
-/// `extensions_json` overrides when `bid` is provided and present on this node.
+/// Resolves enabled + trusted extensions attached to a branch (or system-enabled + `auto_attach`
+/// extensions when `bid` is `None`). System-level `enabled` must ALWAYS be true for an extension
+/// to attach; `auto_attach` controls default branch attachment unless overridden per branch.
 pub fn resolve_optional_branch_extensions(
     conn: &Connection,
     bid: Option<BranchId>,
@@ -701,7 +720,9 @@ pub fn resolve_optional_branch_extensions(
 ) -> Result<Vec<LoadedExtension>> {
     let raw_overrides: String = match bid {
         Some(bid) => conn
-            .prepare_cached("SELECT extensions_json FROM branches WHERE id=?1 AND deleted=0")?
+            .prepare_cached(
+                "SELECT attached_extensions_json FROM branches WHERE id=?1 AND deleted=0",
+            )?
             .query_row([bid], |r| r.get(0))
             .optional()?
             .unwrap_or_else(|| "[]".into()),
@@ -739,17 +760,17 @@ pub fn resolve_optional_branch_extensions(
     let all = list_extensions(conn, ceiling)?;
     let mut active = Vec::new();
     for mut ext in all {
-        if !ext.is_trusted() {
+        if !ext.enabled || !ext.is_trusted() {
             continue;
         }
-        let enabled = if force_disabled.contains(&ext.id) {
+        let attached = if force_disabled.contains(&ext.id) {
             false
         } else if force_enabled.contains(&ext.id) {
             true
         } else {
-            ext.enabled_default
+            ext.auto_attach
         };
-        if !enabled {
+        if !attached {
             continue;
         }
         if let Some(ov) = config_overrides.get(&ext.id)
@@ -764,11 +785,12 @@ pub fn resolve_optional_branch_extensions(
     Ok(active)
 }
 
-/// Inserts or updates an extension package in DB (computes deterministic BLAKE3 content_hash).
-/// Does NOT auto-approve; caller must approve separately via local trust or Admin governance.
+/// Inserts or updates an extension package in DB (computes deterministic BLAKE3 content_hash,
+/// writes file bytes into unified `blobs`). Does NOT auto-approve; caller must approve separately
+/// via local trust or Admin governance.
 #[allow(
     clippy::too_many_arguments,
-    reason = "atomic extension upsert writes manifest, pin, config, files, and HLC state together"
+    reason = "atomic extension upsert writes manifest, flags, pin, config, files, and HLC state together"
 )]
 pub fn upsert_extension(
     tx: &mut DbTx<'_>,
@@ -776,7 +798,8 @@ pub fn upsert_extension(
     manifest_json: &str,
     files: &BTreeMap<String, Vec<u8>>,
     scope: &str,
-    enabled_default: Option<bool>,
+    enabled_opt: Option<bool>,
+    auto_attach_opt: Option<bool>,
     pin_node_id: Option<&str>,
     config_json: Option<&str>,
 ) -> Result<String> {
@@ -795,7 +818,8 @@ pub fn upsert_extension(
     let content_hash = compute_content_hash(manifest_json, files);
     let ts = tx.tick_hlc()?;
     let rev = scope_sync_rev(tx, scope)?;
-    let enabled = enabled_default.unwrap_or(manifest.enabled_default);
+    let enabled = enabled_opt.unwrap_or(manifest.enabled);
+    let auto_attach = auto_attach_opt.unwrap_or(manifest.auto_attach);
     let pin = pin_node_id.unwrap_or("");
     let cfg = config_json.unwrap_or("{}");
     if serde_json::from_str::<Value>(cfg).is_err_and(|_| true) {
@@ -803,13 +827,14 @@ pub fn upsert_extension(
     }
 
     tx.prepare_cached(
-        "INSERT INTO extensions(id, scope, content_hash, manifest_json, enabled_default, pin_node_id, config_json, deleted, hlc_ts, sync_rev)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)
+        "INSERT INTO extensions(id, scope, content_hash, manifest_json, enabled, auto_attach, pin_node_id, config_json, deleted, hlc_ts, sync_rev)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10)
          ON CONFLICT(id) DO UPDATE SET
            scope=excluded.scope,
            content_hash=excluded.content_hash,
            manifest_json=excluded.manifest_json,
-           enabled_default=excluded.enabled_default,
+           enabled=excluded.enabled,
+           auto_attach=excluded.auto_attach,
            pin_node_id=CASE WHEN excluded.pin_node_id != '' THEN excluded.pin_node_id ELSE extensions.pin_node_id END,
            config_json=excluded.config_json,
            deleted=0,
@@ -822,6 +847,7 @@ pub fn upsert_extension(
         content_hash,
         manifest_json,
         i64::from(enabled),
+        i64::from(auto_attach),
         pin,
         cfg,
         ts,
@@ -838,31 +864,40 @@ pub fn upsert_extension(
             existing_paths.push(r.get::<_, String>(0)?);
         }
     }
+    let empty_hash = *blake3::hash(b"").as_bytes();
     for old_path in existing_paths {
         if !files.contains_key(&old_path) {
             let frev = scope_sync_rev(tx, scope)?;
             tx.prepare_cached(
-                "UPDATE extension_files SET deleted=1, content=X'', hlc_ts=?3, sync_rev=?4
+                "UPDATE extension_files SET deleted=1, content_hash=?3, byte_len=0, local_present=1, hlc_ts=?4, sync_rev=?5
                  WHERE ext_id=?1 AND path=?2",
             )?
-            .execute(params![manifest.id, old_path, ts, frev])?;
+            .execute(params![manifest.id, old_path, empty_hash.as_slice(), ts, frev])?;
         }
     }
 
-    {
-        let mut ins = tx.prepare_cached(
-            "INSERT INTO extension_files(ext_id, path, content, deleted, hlc_ts, sync_rev)
-             VALUES(?1, ?2, ?3, 0, ?4, ?5)
+    for (path, bytes) in files {
+        let file_hash = crate::blobs::store_bytes(tx, bytes)?;
+        let frev = scope_sync_rev(tx, scope)?;
+        tx.prepare_cached(
+            "INSERT INTO extension_files(ext_id, path, content_hash, byte_len, local_present, deleted, hlc_ts, sync_rev)
+             VALUES(?1, ?2, ?3, ?4, 1, 0, ?5, ?6)
              ON CONFLICT(ext_id, path) DO UPDATE SET
-               content=excluded.content,
+               content_hash=excluded.content_hash,
+               byte_len=excluded.byte_len,
+               local_present=1,
                deleted=0,
                hlc_ts=excluded.hlc_ts,
                sync_rev=excluded.sync_rev",
-        )?;
-        for (path, bytes) in files {
-            let frev = scope_sync_rev(tx, scope)?;
-            ins.execute(params![manifest.id, path, bytes, ts, frev])?;
-        }
+        )?
+        .execute(params![
+            manifest.id,
+            path,
+            file_hash.as_slice(),
+            bytes.len() as i64,
+            ts,
+            frev
+        ])?;
     }
 
     if scope == "cluster" {

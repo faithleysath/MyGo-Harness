@@ -882,9 +882,11 @@ export function CopyBtn({ text, label }: { text: string; label?: string }) {
 
 export function Lightbox({
   attachmentId,
+  directSrc,
   onClose,
 }: {
-  attachmentId: string | null;
+  attachmentId?: string | null;
+  directSrc?: { url: string; alt?: string } | null;
   onClose: () => void;
 }) {
   const { t } = useI18n();
@@ -894,7 +896,15 @@ export function Lightbox({
   onCloseRef.current = onClose;
 
   useEffect(() => {
-    if (!attachmentId) return;
+    if (directSrc) {
+      setUrl(directSrc.url);
+      setAltId(directSrc.alt || "Image");
+      return;
+    }
+    if (!attachmentId) {
+      setUrl(null);
+      return;
+    }
     let alive = true;
     let release: (() => void) | null = null;
     setAltId(attachmentId);
@@ -914,9 +924,9 @@ export function Lightbox({
       alive = false;
       release?.();
     };
-  }, [attachmentId]);
+  }, [attachmentId, directSrc]);
 
-  const isOpen = Boolean(attachmentId && url);
+  const isOpen = Boolean((attachmentId || directSrc) && url);
 
   return (
     <ModalDialog

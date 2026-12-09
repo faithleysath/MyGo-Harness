@@ -513,9 +513,9 @@ function retainThumb(key: string, entry: ThumbEntry): { url: string; release: ()
 
 export async function acquireVfsThumbUrl(
   path: string,
-  rev: number
+  versionKey: string | number
 ): Promise<{ url: string; release: () => void }> {
-  const key = `${path}@${rev}`;
+  const key = `${path}@${versionKey}`;
   const cached = thumbCache.get(key);
   if (cached) {
     thumbCache.delete(key);
@@ -546,7 +546,91 @@ export async function acquireVfsThumbUrl(
   }
   const entry = await pending;
   if (entry.evicted && !evictedThumbs.has(key)) {
-    return acquireVfsThumbUrl(path, rev);
+    return acquireVfsThumbUrl(path, versionKey);
   }
   return retainThumb(key, entry);
+}
+
+export function isCsvFile(name?: string | null, mime?: string | null): boolean {
+  const m = (mime || "").toLowerCase().split(";")[0].trim();
+  if (m === "text/csv" || m === "application/csv") return true;
+  const ext = getExtension(name || "");
+  return ext === "csv";
+}
+
+export interface ParsedCsv {
+  headers: string[];
+  rows: string[][];
+}
+
+export function parseCsv(text: string): ParsedCsv {
+  const rawRows: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
+  let inQuotes = false;
+  const src = text.replace(/^\uFEFF/, "");
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (src[i + 1] === '"') {
+          cell += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      row.push(cell);
+      cell = "";
+    } else if (ch === "\r") {
+      if (src[i + 1] === "\n") i += 1;
+      row.push(cell);
+      rawRows.push(row);
+      row = [];
+      cell = "";
+    } else if (ch === "\n") {
+      row.push(cell);
+      rawRows.push(row);
+      row = [];
+      cell = "";
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell);
+    rawRows.push(row);
+  }
+  // Drop trailing blank lines
+  while (rawRows.length > 1 && rawRows[rawRows.length - 1].every((c) => c === "")) {
+    rawRows.pop();
+  }
+  if (rawRows.length === 0) return { headers: ["Column 1"], rows: [[""]] };
+  const headers = rawRows[0];
+  const colCount = Math.max(1, headers.length);
+  const rows = rawRows.slice(1).map((r) => {
+    const copy = r.slice(0, colCount);
+    while (copy.length < colCount) copy.push("");
+    return copy;
+  });
+  return { headers, rows };
+}
+
+function escapeCsvCell(val: string): string {
+  const s = String(val ?? "");
+  if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+  return s;
+}
+
+export function serializeCsv(headers: string[], rows: string[][]): string {
+  const lines = [headers.map(escapeCsvCell).join(",")];
+  for (const r of rows) {
+    lines.push(headers.map((_, idx) => escapeCsvCell(r[idx] ?? "")).join(","));
+  }
+  return lines.join("\n") + "\n";
 }

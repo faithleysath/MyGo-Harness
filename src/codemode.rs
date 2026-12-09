@@ -248,6 +248,7 @@ pub struct Host {
     pub(crate) live: Arc<Mutex<LiveState>>,
     pub(crate) app: App,
     pub(crate) bid: BranchId,
+    pub(crate) canvas_id: String,
     pub(crate) origin: ItemId,
     trigger: bool,
     last_task_query: Arc<tokio::sync::Mutex<Option<Instant>>>,
@@ -261,6 +262,7 @@ impl Host {
     fn new(
         app: &App,
         call: &Call,
+        canvas_id: String,
         deadline: watch::Receiver<Instant>,
         cancel: CancellationToken,
         trigger: bool,
@@ -270,6 +272,7 @@ impl Host {
             app: app.clone(),
             client: app.codemode.client.clone(),
             bid: call.bid,
+            canvas_id,
             origin: call.id,
             trigger,
             last_task_query: Arc::default(),
@@ -830,12 +833,13 @@ impl Wait {
     fn submit_trigger(
         &self,
         app: &App,
+        canvas_id: String,
         code: String,
         cancel: CancellationToken,
     ) -> std::result::Result<oneshot::Receiver<Outcome>, String> {
         let (_, lease) = watch::channel(self.start + WAIT_LIMIT);
         let slot = VmSlot::reserve(app, self.call.bid)?;
-        let host = Host::new(app, &self.call, lease, cancel.clone(), true);
+        let host = Host::new(app, &self.call, canvas_id, lease, cancel.clone(), true);
         let (done, finish) = oneshot::channel();
         app.codemode.pool.submit(Job {
             _slot: slot,
@@ -904,7 +908,18 @@ pub async fn wait(
             }
         };
         if let Some(code) = code.take() {
-            match wait.submit_trigger(&app, code, cancel.clone()) {
+            let bid_c = wait.call.bid;
+            let canvas_id = app
+                .db
+                .call(move |s| {
+                    Ok(s.conn
+                        .prepare_cached("SELECT canvas_id FROM branches WHERE id=?1")?
+                        .query_row([bid_c], |r| r.get::<_, String>(0))
+                        .unwrap_or_default())
+                })
+                .await
+                .unwrap_or_default();
+            match wait.submit_trigger(&app, canvas_id, code, cancel.clone()) {
                 Ok(rx) => finish = Some(rx),
                 Err(error) => {
                     outcome = Some(Outcome::failed(error));
@@ -1031,10 +1046,11 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
         if s.closing {
             return call.reply(s, json!({"status":"error","error":"daemon closing"}));
         }
-        let deleted: bool = s
+        let (deleted, canvas_id): (bool, String) = s
             .conn
-            .prepare_cached("SELECT coalesce((SELECT deleted FROM branches WHERE id=?), 1)")?
-            .query_row([call.bid], |r| r.get(0))?;
+            .prepare_cached("SELECT deleted, canvas_id FROM branches WHERE id=?")?
+            .query_row([call.bid], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, String>(1)?)))
+            .unwrap_or((true, String::new()));
         if deleted {
             return call.reply(
                 s,
@@ -1052,7 +1068,7 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
             Ok(slot) => slot,
             Err(error) => return call.reply(s, json!({"status":"error","error":error})),
         };
-        let host = Host::new(&app, &call, lease, cancel.clone(), false);
+        let host = Host::new(&app, &call, canvas_id, lease, cancel.clone(), false);
         let task = Task {
             last_status_fingerprint: None,
             live: host.live.clone(),

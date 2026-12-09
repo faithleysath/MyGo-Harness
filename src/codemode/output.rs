@@ -1,6 +1,6 @@
 use tokio::sync::Semaphore;
 
-use crate::id::AttachmentId;
+use crate::id::{AttachmentId, BlockId};
 
 const MIB: usize = 1024 * 1024;
 pub(crate) const TASK_BYTES: usize = 52 * MIB;
@@ -18,6 +18,20 @@ pub enum Part {
     Attachment {
         kind: String,
         id: AttachmentId,
+    },
+    VfsRef {
+        kind: String,
+        vfs_path: String,
+    },
+    BlockRef {
+        kind: String,
+        block_id: BlockId,
+    },
+    BlobRef {
+        kind: String,
+        blob_hash: String,
+        mime: Option<String>,
+        filename: Option<String>,
     },
     Bytes {
         kind: String,
@@ -181,21 +195,70 @@ impl Blocks {
         }
     }
     pub fn push_attachment(&mut self, kind: String, id: AttachmentId) -> Result<(), String> {
-        if !matches!(kind.as_str(), "image" | "audio" | "video") {
+        if !matches!(kind.as_str(), "image" | "audio" | "video" | "file") {
             return Err("invalid attachment reference".into());
         }
         self.reserve(kind.len())?;
         self.parts.push(Part::Attachment { kind, id });
         Ok(())
     }
+    pub fn push_vfs_ref(&mut self, kind: String, vfs_path: String) -> Result<(), String> {
+        if !matches!(kind.as_str(), "image" | "audio" | "video" | "file") {
+            return Err("invalid media/file reference kind".into());
+        }
+        if vfs_path.trim().is_empty() {
+            return Err("vfs_path must be nonempty".into());
+        }
+        self.reserve(kind.len() + vfs_path.len())?;
+        self.parts.push(Part::VfsRef { kind, vfs_path });
+        Ok(())
+    }
+    pub fn push_block_ref(&mut self, kind: String, block_id: BlockId) -> Result<(), String> {
+        if !matches!(kind.as_str(), "image" | "audio" | "video" | "file") {
+            return Err("invalid media/file reference kind".into());
+        }
+        self.reserve(kind.len() + 32)?;
+        self.parts.push(Part::BlockRef { kind, block_id });
+        Ok(())
+    }
+    pub fn push_blob_ref(
+        &mut self,
+        kind: String,
+        blob_hash: String,
+        mime: Option<String>,
+        filename: Option<String>,
+    ) -> Result<(), String> {
+        if !matches!(kind.as_str(), "image" | "audio" | "video" | "file") {
+            return Err("invalid media/file reference kind".into());
+        }
+        crate::blobs::hex_decode_32(&blob_hash)
+            .map_err(|_| "blob_hash must be a 64-char hex BLAKE3 digest".to_owned())?;
+        self.reserve(kind.len() + blob_hash.len())?;
+        self.parts.push(Part::BlobRef {
+            kind,
+            blob_hash,
+            mime,
+            filename,
+        });
+        Ok(())
+    }
     pub fn push_bytes(&mut self, kind: String, mime: String, bytes: &[u8]) -> Result<(), String> {
         if bytes.is_empty()
             || bytes.len() > crate::media::MAX_ATTACHMENT_BYTES
-            || !matches!(kind.as_str(), "image" | "audio" | "video")
-            || !mime
-                .parse::<mime::Mime>()
-                .is_ok_and(|m| m.type_().as_str() == kind && !m.essence_str().contains('*'))
+            || !matches!(kind.as_str(), "image" | "audio" | "video" | "file")
         {
+            return Err(
+                "invalid media bytes, MIME type or attachment size (maximum 50 MiB)".into(),
+            );
+        }
+        let mime_ok = if kind == "file" {
+            mime.parse::<mime::Mime>()
+                .is_ok_and(|m| !m.essence_str().contains('*'))
+        } else {
+            mime.parse::<mime::Mime>()
+                .is_ok_and(|m| m.type_().as_str() == kind && !m.essence_str().contains('*'))
+        };
+        if !mime_ok {
             return Err(
                 "invalid media bytes, MIME type or attachment size (maximum 50 MiB)".into(),
             );

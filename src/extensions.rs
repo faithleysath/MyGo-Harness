@@ -73,19 +73,19 @@ impl ExtensionManager {
         self.services.shutdown_all();
     }
 
-    /// Invokes a plugin node handler (`refresh_node`, `handle_action`, or `format_context`)
+    /// Invokes a plugin block handler (`refresh_node`, `handle_action`, or `format_context`)
     /// for an enabled & trusted extension declaring `nodes.kind`.
     #[allow(
         clippy::too_many_arguments,
-        reason = "plugin node handler dispatch forwards sub-kind, node view, action name, and args explicitly"
+        reason = "plugin block handler dispatch forwards sub-kind, block view, action name, and args explicitly"
     )]
-    pub async fn run_node_handler(
+    pub async fn run_block_handler(
         &self,
         app: &App,
         ext_id: &str,
         export_name: &str,
         sub_kind: &str,
-        node: &crate::nodes::CanvasNodeView,
+        block: &crate::blocks::BlockView,
         action: Option<&str>,
         action_args: Value,
     ) -> Result<Value> {
@@ -96,14 +96,15 @@ impl ExtensionManager {
             .call(move |s| load_extension(&s.conn, &eid, &ceiling))
             .await?
             .ok_or_else(|| Error::not_found(format!("extension not found: {ext_id}")))?;
-        if !ext.enabled_default || !ext.is_trusted() {
+        if !ext.enabled || !ext.is_trusted() {
             return Err(Error::forbidden(format!(
                 "extension {ext_id} is disabled or not trusted"
             )));
         }
         let ctx_arg = json!({
             "kind": sub_kind,
-            "node": node,
+            "block": block,
+            "node": block,
             "action": action,
             "args": action_args,
         });
@@ -158,7 +159,7 @@ impl ExtensionManager {
                 for eid in active_exts {
                     let keep = match load_extension(&s.conn, &eid, &ceiling)? {
                         Some(ext) => {
-                            ext.enabled_default
+                            ext.enabled
                                 && ext.has_perm("proc.service")
                                 && (ext.pin_node_id.is_empty() || ext.pin_node_id == local_node_id)
                         }
@@ -193,7 +194,7 @@ impl ExtensionManager {
         };
         let now = Instant::now();
         for ext in exts {
-            if !ext.enabled_default
+            if !ext.enabled
                 || !ext.has_perm("cron.schedule")
                 || ext.manifest.crons.is_empty()
             {
@@ -492,6 +493,30 @@ impl ExtensionManager {
 }
 
 pub(super) async fn load_ext_or_404(app: &App, ext_id: &str) -> Result<LoadedExtension> {
+    let eid_pull = ext_id.to_owned();
+    let missing: Vec<([u8; 32], i64)> = app
+        .db
+        .call(move |s| {
+            let mut stmt = s.conn.prepare_cached(
+                "SELECT content_hash, byte_len FROM extension_files
+                 WHERE ext_id=?1 AND deleted=0 AND local_present=0",
+            )?;
+            let mut rows = stmt.query([&eid_pull])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                let raw: Vec<u8> = r.get(0)?;
+                let len: i64 = r.get(1)?;
+                if let Ok(arr) = <[u8; 32]>::try_from(raw.as_slice()) {
+                    out.push((arr, len));
+                }
+            }
+            Ok(out)
+        })
+        .await?;
+    for (hash, len) in missing {
+        let _ = app.cluster.ensure_blob_data(hash, Some(len)).await;
+    }
+
     let ceiling = app.cluster.net.local_cap_ceiling().clone();
     let eid = ext_id.to_owned();
     app.db
@@ -506,7 +531,7 @@ pub(super) async fn load_trusted_ext(
     perm: &str,
 ) -> Result<LoadedExtension> {
     let ext = load_ext_or_404(app, ext_id).await?;
-    if !ext.enabled_default || !ext.is_trusted() {
+    if !ext.enabled || !ext.is_trusted() {
         return Err(Error::forbidden(format!(
             "extension {ext_id} is disabled or not trusted ({:?})",
             ext.trust_status
@@ -665,7 +690,8 @@ async fn http_get_files(
         "ext_id": ext.id,
         "scope": ext.scope,
         "content_hash": ext.content_hash,
-        "enabled": ext.enabled_default && ext.is_trusted(),
+        "enabled": ext.enabled && ext.is_trusted(),
+        "auto_attach": ext.auto_attach,
         "is_builtin": ext.is_builtin,
         "has_builtin": builtin::find_builtin(&ext.id).is_some(),
         "manifest": ext.manifest,
@@ -714,8 +740,9 @@ async fn http_put_files(
     let next_enabled = if from_sandbox || scope == "cluster" {
         false
     } else {
-        existing.enabled_default
+        existing.enabled
     };
+    let next_auto_attach = existing.auto_attach;
     let refresh_local_trust = !from_sandbox && scope == "local" && next_enabled;
     let ceiling = app.cluster.net.local_cap_ceiling().clone();
     let eid = id.clone();
@@ -736,6 +763,7 @@ async fn http_put_files(
                     &files,
                     &scope,
                     Some(next_enabled),
+                    Some(next_auto_attach),
                     Some(&cur_pin),
                     Some(&cur_cfg_json),
                 )?;
@@ -778,8 +806,10 @@ struct InstallExtReq {
     files: BTreeMap<String, Value>,
     #[serde(default = "default_local_scope")]
     scope: String,
+    #[serde(default, alias = "enabled_default")]
+    enabled: Option<bool>,
     #[serde(default)]
-    enabled_default: Option<bool>,
+    auto_attach: Option<bool>,
     #[serde(default)]
     pin_node_id: Option<String>,
     #[serde(default)]
@@ -812,8 +842,9 @@ async fn http_install(
     let want_enabled = if from_sandbox {
         false
     } else {
-        req.enabled_default.unwrap_or(false)
+        req.enabled.unwrap_or(false)
     };
+    let want_auto_attach = req.auto_attach.unwrap_or(manifest.auto_attach);
     let auto_trust_local = !from_sandbox && req.scope == "local" && want_enabled;
 
     app.extensions.runner.reset_ext(&ext_id);
@@ -828,6 +859,7 @@ async fn http_install(
                     &files,
                     &req.scope,
                     Some(want_enabled),
+                    Some(want_auto_attach),
                     req.pin_node_id.as_deref(),
                     cfg_json.as_deref(),
                 )?;
@@ -865,8 +897,10 @@ async fn http_install(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PatchExtReq {
+    #[serde(default, alias = "enabled_default")]
+    enabled: Option<bool>,
     #[serde(default)]
-    enabled_default: Option<bool>,
+    auto_attach: Option<bool>,
     #[serde(default)]
     pin_node_id: Option<String>,
     #[serde(default)]
@@ -880,7 +914,7 @@ async fn http_patch(
     Json(req): Json<PatchExtReq>,
 ) -> Result<Json<ExtensionSummary>> {
     validate_ext_id(&id)?;
-    if req.enabled_default == Some(true) {
+    if req.enabled == Some(true) {
         reject_if_sandbox(&headers)?;
     }
     if let Some(ref c) = req.config
@@ -890,7 +924,7 @@ async fn http_patch(
     }
     let ceiling = app.cluster.net.local_cap_ceiling().clone();
     let local_node_id = app.cluster.net.local_node_id().to_owned();
-    let stop_if_disabled = req.enabled_default == Some(false);
+    let stop_if_disabled = req.enabled == Some(false);
     let stop_if_repinned = req
         .pin_node_id
         .as_deref()
@@ -904,7 +938,8 @@ async fn http_patch(
                 let loaded_pre = load_extension(tx, &eid, &ceiling)?
                     .ok_or_else(|| Error(StatusCode::NOT_FOUND, "extension not found".into()))?;
                 let scope = loaded_pre.scope.clone();
-                let next_enabled = req.enabled_default.unwrap_or(loaded_pre.enabled_default);
+                let next_enabled = req.enabled.unwrap_or(loaded_pre.enabled);
+                let next_auto_attach = req.auto_attach.unwrap_or(loaded_pre.auto_attach);
                 let next_pin = req
                     .pin_node_id
                     .unwrap_or_else(|| loaded_pre.pin_node_id.clone());
@@ -942,12 +977,13 @@ async fn http_patch(
                 let ts = tx.tick_hlc()?;
                 let rev = scope_sync_rev(tx, &scope)?;
                 tx.prepare_cached(
-                    "UPDATE extensions SET enabled_default=?2, pin_node_id=?3, config_json=?4, hlc_ts=?5, sync_rev=?6
+                    "UPDATE extensions SET enabled=?2, auto_attach=?3, pin_node_id=?4, config_json=?5, hlc_ts=?6, sync_rev=?7
                      WHERE id=?1",
                 )?
                 .execute(params![
                     eid,
                     i64::from(next_enabled),
+                    i64::from(next_auto_attach),
                     next_pin,
                     next_cfg,
                     ts,
@@ -1039,7 +1075,7 @@ async fn http_enable(
                         let ts = tx.tick_hlc()?;
                         let rev = scope_sync_rev(tx, &scope)?;
                         tx.prepare_cached(
-                            "UPDATE extensions SET enabled_default=1, hlc_ts=?2, sync_rev=?3 WHERE id=?1",
+                            "UPDATE extensions SET enabled=1, hlc_ts=?2, sync_rev=?3 WHERE id=?1",
                         )?
                         .execute(params![eid2, ts, rev])?;
                         if scope == "cluster" {
@@ -1073,7 +1109,7 @@ async fn http_enable(
                         let ts = tx.tick_hlc()?;
                         let rev = scope_sync_rev(tx, "cluster")?;
                         tx.prepare_cached(
-                            "UPDATE extensions SET enabled_default=1, hlc_ts=?2, sync_rev=?3 WHERE id=?1",
+                            "UPDATE extensions SET enabled=1, hlc_ts=?2, sync_rev=?3 WHERE id=?1",
                         )?
                         .execute(params![eid2, ts, rev])?;
                         tx.stage_catalog();
@@ -1136,7 +1172,7 @@ async fn http_disable(
                 let ts = tx.tick_hlc()?;
                 let rev = scope_sync_rev(tx, &scope)?;
                 tx.prepare_cached(
-                    "UPDATE extensions SET enabled_default=0, hlc_ts=?2, sync_rev=?3 WHERE id=?1",
+                    "UPDATE extensions SET enabled=0, hlc_ts=?2, sync_rev=?3 WHERE id=?1",
                 )?
                 .execute(params![eid, ts, rev])?;
                 if scope == "cluster" {
@@ -1238,7 +1274,8 @@ async fn http_pin(
         headers,
         AxumPath(id),
         Json(PatchExtReq {
-            enabled_default: None,
+            enabled: None,
+            auto_attach: None,
             pin_node_id: Some(req.pin_node_id),
             config: None,
         }),

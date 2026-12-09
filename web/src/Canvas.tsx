@@ -2,23 +2,24 @@ import type { ComponentChildren, TargetedKeyboardEvent } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { apiFetch, errorMessage, formatCost, makeIdempotencyKey, scopedStorageKey } from "./api.ts";
 import { ArtifactWorkbench } from "./ArtifactWorkbench.tsx";
-import { CanvasTurnDetailModal, NodeCommentsModal } from "./CanvasModals.tsx";
+import { CanvasTurnDetailModal, NodeCommentsModal, PointerInspectorModal } from "./CanvasModals.tsx";
 import { useI18n } from "./i18n.ts";
 import type { Locale } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
 import type { IconName } from "./Icons.tsx";
 import { LiveNodeCard } from "./LiveNodeCard.tsx";
 import type {
+  BlockKindDescriptor,
+  BlockView,
   BranchInfo,
   CanvasLinkView,
-  CanvasNodeView,
   GlobalGraphView,
   GraphBranchPointer,
   GraphCardView,
   GraphEdgeView,
   LlmCallInfo,
   ModelInfo,
-  NodeKindDescriptor,
+  PlacementView,
   RetryNotice,
 } from "./types.ts";
 import { ConfirmDialog, ContextMenu, ModalDialog, Spinner, shouldAllowNativeContextMenu, useImeGuard } from "./ui.tsx";
@@ -31,7 +32,7 @@ const MAX_SCALE = 2.2;
 const LOD_ZOOM = 0.36;
 const CULL_MARGIN = 400;
 
-type PaletteKind = "note" | "artifact" | "table" | "attachment" | "draft_turn" | string;
+type PaletteKind = "doc" | "artifact" | "csv" | "file" | "canvas" | "draft_turn" | string;
 
 interface LocalDraftNode {
   id: string;
@@ -266,18 +267,8 @@ function bezierEdgePath(
   fromH: number,
   toPos: { x: number; y: number },
   toW: number,
-  toH: number,
-  isRevertRef = false
+  toH: number
 ): string {
-  if (isRevertRef) {
-    const sx = fromPos.x;
-    const sy = fromPos.y + Math.min(fromH * 0.5, 52);
-    const ex = toPos.x;
-    const ey = toPos.y + Math.min(toH * 0.5, 52);
-    const arcX = Math.min(sx, ex) - Math.min(180, Math.max(60, Math.abs(sy - ey) * 0.25));
-    return `M ${sx} ${sy} C ${arcX} ${sy}, ${arcX} ${ey}, ${ex} ${ey}`;
-  }
-
   const bx = fromPos.x + fromW / 2;
   const by = fromPos.y + fromH;
   const tx = toPos.x + toW / 2;
@@ -320,7 +311,7 @@ function computeAutoLayout(cards: GraphCardView[], edges: GraphEdgeView[]): Map<
     inDegree.set(c.card_id, 0);
   }
   for (const e of edges) {
-    if (e.edge_kind === "revert_ref" || e.from_card_id === e.to_card_id) continue;
+    if (e.from_card_id === e.to_card_id) continue;
     if (!byId.has(e.from_card_id) || !byId.has(e.to_card_id)) continue;
     const ps = parents.get(e.to_card_id)!;
     if (!ps.includes(e.from_card_id)) {
@@ -433,6 +424,7 @@ function nextDraftId(): string {
 }
 
 export interface CanvasViewProps {
+  canvasId: string | null;
   activeBranch: BranchInfo | null;
   hasModels: boolean;
   theme: "light" | "dark";
@@ -445,14 +437,16 @@ export interface CanvasViewProps {
   nodeNameById?: Map<string, string>;
   multiNode?: boolean;
   onSelectBranch: (bid: string) => void;
+  onEnterCanvas?: (canvasId: string) => void;
   onOpenBranchChat?: (bid: string) => void;
-  onCreateBranch: (opts?: { title?: string; from_branch_id?: string; head_commit_id?: string; select?: boolean }) => Promise<BranchInfo | null>;
+  onCreateBranch: (opts?: { title?: string; canvas_id?: string | null; from_branch_id?: string; head_commit_id?: string; select?: boolean }) => Promise<BranchInfo | null>;
   onOpenModels: () => void;
   onRefreshGraph: () => void;
   onToast: (text: string, tone?: "default" | "ok" | "danger") => void;
 }
 
 export function CanvasView({
+  canvasId,
   activeBranch,
   hasModels,
   theme,
@@ -465,6 +459,7 @@ export function CanvasView({
   nodeNameById,
   multiNode,
   onSelectBranch,
+  onEnterCanvas,
   onOpenBranchChat,
   onCreateBranch,
   onOpenModels,
@@ -501,12 +496,13 @@ export function CanvasView({
 
   const [runningDraftIds, setRunningDraftIds] = useState<Record<string, boolean>>({});
   const [workbenchNodeId, setWorkbenchNodeId] = useState<string | null>(null);
-  const [commentsNode, setCommentsNode] = useState<CanvasNodeView | null>(null);
+  const [commentsNode, setCommentsNode] = useState<BlockView | null>(null);
+  const [inspectPointerId, setInspectPointerId] = useState<string | null>(null);
   const [pendingArtifactDrop, setPendingArtifactDrop] = useState<PendingArtifactDrop | null>(null);
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [pendingDelete, setPendingDelete] = useState<
-    | { kind: "live_node"; node: CanvasNodeView }
+    | { kind: "live_node"; node: BlockView }
     | { kind: "orphan_card"; card: GraphCardView }
     | null
   >(null);
@@ -589,7 +585,10 @@ export function CanvasView({
   const fetchGraph = useCallback(
     async (signal?: AbortSignal) => {
       try {
-        const qs = activeBranch?.id ? `?branch_id=${encodeURIComponent(activeBranch.id)}` : "";
+        const params = new URLSearchParams();
+        if (canvasId) params.set("canvas_id", canvasId);
+        if (activeBranch?.id) params.set("branch_id", activeBranch.id);
+        const qs = params.toString() ? `?${params.toString()}` : "";
         const data = await apiFetch<GlobalGraphView>(`/graph${qs}`, { signal });
         if (signal?.aborted) return;
         setGraph(data);
@@ -601,8 +600,17 @@ export function CanvasView({
         setLoading(false);
       }
     },
-    [activeBranch?.id]
+    [canvasId, activeBranch?.id]
   );
+
+  useEffect(() => {
+    setLocalPos({});
+    setLivePos({});
+    setLiveSize({});
+    setSelectedCardId(null);
+    setSelectedEdge(null);
+    didInitialFitRef.current = false;
+  }, [canvasId]);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -620,16 +628,26 @@ export function CanvasView({
     return () => ro.disconnect();
   }, []);
 
+  const effectiveCanvasId = graph?.canvas_id ?? canvasId ?? "";
   const cards = graph?.cards ?? [];
   const edges = graph?.edges ?? [];
   const graphBranches = graph?.branches ?? [];
-  const liveNodes = graph?.live_nodes ?? [];
+  const liveNodes = graph?.blocks ?? [];
+  const placements = graph?.placements ?? [];
   const canvasLinks = graph?.canvas_links ?? [];
-  const nodeEdges = graph?.node_edges ?? [];
-  const nodeKinds = graph?.node_kinds ?? [];
+  const pointerEdges = graph?.pointers ?? [];
+  const nodeKinds = graph?.block_kinds ?? [];
+
+  const placementByTarget = useMemo(() => {
+    const m = new Map<string, PlacementView>();
+    for (const p of placements) {
+      m.set(`${p.target_kind}:${p.target_id}`, p);
+    }
+    return m;
+  }, [placements]);
 
   const descriptorByKind = useMemo(
-    () => new Map<string, NodeKindDescriptor>(nodeKinds.map((k) => [k.kind, k])),
+    () => new Map<string, BlockKindDescriptor>(nodeKinds.map((k) => [k.kind, k])),
     [nodeKinds]
   );
   const pluginKinds = useMemo(() => nodeKinds.filter((k) => !k.builtin), [nodeKinds]);
@@ -674,14 +692,11 @@ export function CanvasView({
   }, [graph?.active_order]);
 
   const activeAncestorSet = useMemo(() => new Set(graph?.active_ancestor_card_ids ?? []), [graph?.active_ancestor_card_ids]);
-  const revertedSet = useMemo(() => new Set(graph?.reverted_card_ids ?? []), [graph?.reverted_card_ids]);
   const coveredSet = useMemo(() => new Set(graph?.covered_card_ids ?? []), [graph?.covered_card_ids]);
 
   const incomingParentCommitIds = useMemo(() => {
     const m = new Map<string, string[]>();
-    const sortedEdges = [...edges]
-      .filter((e) => e.edge_kind !== "revert_ref")
-      .sort((a, b) => a.ord - b.ord);
+    const sortedEdges = [...edges].sort((a, b) => a.ord - b.ord);
     for (const e of sortedEdges) {
       if (!m.has(e.to_card_id)) m.set(e.to_card_id, []);
       const arr = m.get(e.to_card_id)!;
@@ -695,27 +710,37 @@ export function CanvasView({
   const getServerPos = useCallback(
     (card: GraphCardView) => {
       if (localPos[card.card_id]) return localPos[card.card_id];
+      const pl =
+        placementByTarget.get(`turn:${card.card_id}`) ||
+        placementByTarget.get(`commit:${card.root_commit_id}`) ||
+        placementByTarget.get(`commit:${card.card_id}`);
+      if (pl) return { x: pl.x, y: pl.y };
       if (card.layout?.pinned) return { x: card.layout.x, y: card.layout.y };
       return autoLayoutMap.get(card.card_id) ?? { x: card.layout?.x ?? 0, y: card.layout?.y ?? 0 };
     },
-    [localPos, autoLayoutMap]
+    [localPos, placementByTarget, autoLayoutMap]
   );
 
   const getLivePos = useCallback(
-    (n: CanvasNodeView) => livePos[n.id] ?? { x: n.layout?.x ?? 0, y: n.layout?.y ?? 0 },
-    [livePos]
+    (n: BlockView) => {
+      if (livePos[n.id]) return livePos[n.id];
+      const pl = placementByTarget.get(`block:${n.id}`);
+      return pl ? { x: pl.x, y: pl.y } : { x: 0, y: 0 };
+    },
+    [livePos, placementByTarget]
   );
 
   const getLiveSize = useCallback(
-    (n: CanvasNodeView) => {
+    (n: BlockView) => {
       if (liveSize[n.id]) return liveSize[n.id];
+      const pl = placementByTarget.get(`block:${n.id}`);
       const d = descriptorByKind.get(n.kind);
       return {
-        w: Math.max(240, n.layout?.w || d?.default_w || 340),
-        h: Math.max(160, n.layout?.h || d?.default_h || 240),
+        w: Math.max(240, pl?.w || d?.default_w || 340),
+        h: Math.max(140, pl?.h || d?.default_h || 240),
       };
     },
-    [liveSize, descriptorByKind]
+    [liveSize, placementByTarget, descriptorByKind]
   );
 
   const getHeight = useCallback((id: string, fallback: number) => cardHeightsRef.current.get(id) ?? fallback, []);
@@ -764,7 +789,7 @@ export function CanvasView({
   }, []);
 
   const fitView = useCallback(
-    (targetCards?: GraphCardView[], targetLive?: CanvasNodeView[]) => {
+    (targetCards?: GraphCardView[], targetLive?: BlockView[]) => {
       const list = targetCards ?? cards;
       const lives = targetLive ?? liveNodes;
       const el = viewportRef.current;
@@ -825,7 +850,7 @@ export function CanvasView({
   useEffect(() => {
     if (!graph || didInitialFitRef.current) return;
     didInitialFitRef.current = true;
-    fitView(graph.cards, graph.live_nodes || []);
+    fitView(graph.cards, graph.blocks || []);
   }, [graph, fitView]);
 
   const flyToPosition = useCallback(
@@ -882,20 +907,36 @@ export function CanvasView({
     else fitView();
   }, [activeBranch, graphBranches, cardByCommitId, flyToAny, fitView]);
 
-  const persistCommitLayout = useCallback(
+  const persistPlacements = useCallback(
     async (
-      entries: Array<{ commit_id: string; x: number; y: number; collapsed?: boolean }>,
+      entries: Array<{
+        target_kind: "block" | "turn" | "commit";
+        target_id: string;
+        x: number;
+        y: number;
+        w?: number;
+        h?: number;
+        collapsed?: boolean;
+      }>,
       silent = true
     ) => {
-      if (entries.length === 0) return;
+      if (entries.length === 0 || !effectiveCanvasId) return;
       try {
-        await apiFetch("/graph/layout", { method: "PATCH", body: { layouts: entries } });
+        await apiFetch("/canvas/placements", {
+          method: "PATCH",
+          body: {
+            placements: entries.map((e) => ({
+              canvas_id: effectiveCanvasId,
+              ...e,
+            })),
+          },
+        });
         if (!silent) onToast(t("Layout updated"), "ok");
       } catch (e) {
         onToast(errorMessage(e), "danger");
       }
     },
-    [onToast, t]
+    [effectiveCanvasId, onToast, t]
   );
 
   const lastFocusNonceRef = useRef<number>(0);
@@ -925,35 +966,32 @@ export function CanvasView({
     }
   }, [focusTarget, graph, graphBranches, cardById, cardByCommitId, flyToAny, fitView]);
 
-  const persistLiveNodeLayout = useCallback(
-    async (layouts: Array<{ id: string; x: number; y: number; w?: number; h?: number }>) => {
-      if (layouts.length === 0) return;
-      try {
-        await apiFetch("/canvas/nodes/layout", { method: "PATCH", body: { layouts } });
-      } catch (e) {
-        onToast(errorMessage(e), "danger");
-      }
-    },
-    [onToast]
-  );
-
   const handleAutoLayout = useCallback(async () => {
     if (!graph) return;
     const posMap = computeAutoLayout(graph.cards, graph.edges);
     const nextLocal: Record<string, { x: number; y: number }> = {};
-    const payload: Array<{ commit_id: string; x: number; y: number }> = [];
+    const payload: Array<{
+      target_kind: "block" | "turn" | "commit";
+      target_id: string;
+      x: number;
+      y: number;
+      w?: number;
+      h?: number;
+    }> = [];
     let minCommitX = 0;
     for (const [cid, pos] of posMap.entries()) {
       const card = cardById.get(cid);
       nextLocal[cid] = pos;
       minCommitX = Math.min(minCommitX, pos.x);
-      payload.push({ commit_id: card?.root_commit_id || cid, x: pos.x, y: pos.y });
+      payload.push({
+        target_kind: card?.kind === "turn" ? "turn" : "commit",
+        target_id: card?.kind === "turn" ? cid : card?.root_commit_id || cid,
+        x: pos.x,
+        y: pos.y,
+      });
     }
     setLocalPos(nextLocal);
-    if (payload.length > 0) await persistCommitLayout(payload, false);
 
-    // Arrange live nodes neatly on the left shelf if there are commits, or in a clean grid otherwise
-    const livePayload: Array<{ id: string; x: number; y: number }> = [];
     const nextLive: Record<string, { x: number; y: number }> = {};
     if (liveNodes.length > 0) {
       const startX = payload.length > 0 ? minCommitX - 480 : 0;
@@ -963,15 +1001,16 @@ export function CanvasView({
         const row = Math.floor(i / cols);
         const x = Math.round(startX + col * 460);
         const y = Math.round(row * 340);
+        const s = getLiveSize(n);
         nextLive[n.id] = { x, y };
-        livePayload.push({ id: n.id, x, y });
+        payload.push({ target_kind: "block", target_id: n.id, x, y, w: s.w, h: s.h });
       });
       setLivePos(nextLive);
-      await persistLiveNodeLayout(livePayload);
     }
+    if (payload.length > 0) await persistPlacements(payload, false);
     onRefreshGraph();
     setTimeout(() => fitView(), 60);
-  }, [graph, cardById, liveNodes, persistCommitLayout, persistLiveNodeLayout, onRefreshGraph, fitView]);
+  }, [graph, cardById, liveNodes, getLiveSize, persistPlacements, onRefreshGraph, fitView]);
 
   const focusCardField = useCallback((cardId: string, selector: string) => {
     requestAnimationFrame(() => {
@@ -1013,55 +1052,80 @@ export function CanvasView({
     [findFreePos, focusCardField, t]
   );
 
-  // Create a live canvas node immediately via POST /canvas/nodes
+  // Create a live workspace block immediately via POST /blocks
   const createLiveNodeAt = useCallback(
     async (
-      kind: string,
+      paletteKind: string,
       worldPos: { x: number; y: number },
-      opts?: { title?: string; data?: Record<string, unknown>; files?: Record<string, string>; openWorkbench?: boolean }
+      opts?: {
+        title?: string;
+        props?: Record<string, unknown>;
+        markdown?: string;
+        content?: string;
+        filename?: string;
+        mime_type?: string;
+        files?: Record<string, string>;
+        openWorkbench?: boolean;
+      }
     ) => {
       const pos = findFreePos(worldPos.x, worldPos.y);
-      const desc = descriptorByKind.get(kind);
+      const actualKind = paletteKind === "csv" ? "file" : paletteKind;
+      const desc = descriptorByKind.get(actualKind);
       let title = opts?.title;
-      let data: Record<string, unknown> = opts?.data ? { ...opts.data } : {};
+      const props: Record<string, unknown> = opts?.props ? { ...opts.props } : {};
+      let markdown = opts?.markdown;
+      let content = opts?.content;
+      let filename = opts?.filename;
+      let mimeType = opts?.mime_type;
+
       if (!title) {
-        if (kind === "note") {
-          title = t("Untitled Note");
-          data = { markdown: "" };
-        } else if (kind === "table") {
-          title = t("Data Table");
-          data =
+        if (paletteKind === "doc") {
+          title = locale === "zh" ? "未命名文档" : "Untitled Doc";
+          markdown = markdown ?? "";
+        } else if (paletteKind === "csv") {
+          title = locale === "zh" ? "数据表格" : "Data Table";
+          filename = "table.csv";
+          mimeType = "text/csv";
+          content =
             locale === "zh"
-              ? { columns: ["事项", "状态", "负责人"], rows: [["需求梳理", "进行中", "我"], ["方案评审", "已完成", "AI"]] }
-              : { columns: ["Item", "Status", "Owner"], rows: [["Product Spec", "In Progress", "Me"], ["Design Review", "Done", "AI"]] };
-        } else if (kind === "attachment") {
-          title = t("Attachment");
-          data = {};
+              ? "事项,状态,负责人\n需求梳理,进行中,我\n方案评审,已完成,AI\n"
+              : "Item,Status,Owner\nProduct Spec,In Progress,Me\nDesign Review,Done,AI\n";
+        } else if (paletteKind === "file") {
+          title = locale === "zh" ? "文件" : "File";
+        } else if (paletteKind === "canvas") {
+          title = locale === "zh" ? "子画布" : "Sub-Canvas";
         } else {
-          title = desc?.label || kind;
-          // Populate default fields from plugin schema if present
+          title = desc?.label || actualKind;
           const fields = Array.isArray(desc?.schema?.fields)
             ? (desc?.schema?.fields as Array<{ key?: string; default?: unknown }>)
             : [];
           for (const f of fields) {
-            if (f.key && f.default !== undefined && !(f.key in data)) {
-              data[f.key] = f.default;
+            if (f.key && f.default !== undefined && !(f.key in props)) {
+              props[f.key] = f.default;
             }
           }
         }
       }
       try {
-        const created = await apiFetch<CanvasNodeView>("/canvas/nodes", {
+        const created = await apiFetch<BlockView>("/blocks", {
           method: "POST",
           body: {
-            kind,
+            kind: actualKind,
             title,
-            data,
-            x: pos.x,
-            y: pos.y,
-            w: desc?.default_w,
-            h: desc?.default_h,
+            ...(effectiveCanvasId ? { parent_id: effectiveCanvasId } : {}),
+            props,
+            ...(markdown !== undefined ? { markdown } : {}),
+            ...(content !== undefined ? { content } : {}),
+            ...(filename ? { filename } : {}),
+            ...(mimeType ? { mime_type: mimeType } : {}),
+            layout: {
+              x: pos.x,
+              y: pos.y,
+              w: desc?.default_w,
+              h: desc?.default_h,
+            },
             files: opts?.files || {},
+            ...(activeBranch?.id ? { branch_id: activeBranch.id } : {}),
           },
         });
         setSelectedCardId(created.id);
@@ -1075,10 +1139,10 @@ export function CanvasView({
         return null;
       }
     },
-    [findFreePos, descriptorByKind, onRefreshGraph, onToast, locale, t]
+    [findFreePos, descriptorByKind, effectiveCanvasId, activeBranch?.id, onRefreshGraph, onToast, locale]
   );
 
-  // Spawn from left draggable node rail
+  // Spawn from bottom creation dock
   const spawnPaletteNode = useCallback(
     (kind: PaletteKind, worldPos: { x: number; y: number }, dropTargetCardId: string | null) => {
       if (kind === "draft_turn") {
@@ -1086,7 +1150,7 @@ export function CanvasView({
         const targetLive = dropTargetCardId ? liveNodeById.get(dropTargetCardId) : undefined;
         spawnDraftTurn(
           targetCommit ? [targetCommit.head_commit_id] : [],
-          targetLive ? [targetLive.id] : [],
+          targetLive && targetLive.kind !== "canvas" ? [targetLive.id] : [],
           worldPos
         );
         return;
@@ -1105,7 +1169,7 @@ export function CanvasView({
     setPendingArtifactDrop(null);
     const created = await createLiveNodeAt("artifact", drop, {
       title: starter.title,
-      data: { artifact_type: starter.type, entry: starter.entry },
+      props: { artifact_type: starter.type, entry: starter.entry },
       files: starter.files,
       openWorkbench: false,
     });
@@ -1115,32 +1179,29 @@ export function CanvasView({
   };
 
   const handleForkArtifactNode = useCallback(
-    async (node: CanvasNodeView) => {
+    async (node: BlockView) => {
       try {
-        const s = getLiveSize(node);
-        const forked = await apiFetch<CanvasNodeView>(`/canvas/nodes/${encodeURIComponent(node.id)}/fork`, {
+        const forked = await apiFetch<BlockView>(`/blocks/${encodeURIComponent(node.id)}/fork`, {
           method: "POST",
           body: {
             title: `${node.title} (B)`,
             copy_comments: true,
-            offset_x: Math.round(s.w + 48),
-            offset_y: 0,
           },
         });
         onRefreshGraph();
         onToast(t("Forked CoW variant side-by-side"), "ok");
-        flyToPosition(forked.layout.x, forked.layout.y, forked.layout.w, forked.layout.h, forked.id);
+        setSelectedCardId(forked.id);
       } catch (e) {
         onToast(errorMessage(e), "danger");
       }
     },
-    [getLiveSize, onRefreshGraph, onToast, flyToPosition, t]
+    [onRefreshGraph, onToast, t]
   );
 
   const handleDeleteLiveNode = useCallback(
-    async (node: CanvasNodeView) => {
+    async (node: BlockView) => {
       try {
-        await apiFetch(`/canvas/nodes/${encodeURIComponent(node.id)}`, { method: "DELETE" });
+        await apiFetch(`/blocks/${encodeURIComponent(node.id)}`, { method: "DELETE" });
         setDrafts((prev) =>
           prev.map((d) => ({ ...d, nodeIds: d.nodeIds.filter((nid) => nid !== node.id) }))
         );
@@ -1171,12 +1232,20 @@ export function CanvasView({
             }
           : prev
       );
-      void persistCommitLayout(
-        [{ commit_id: card.root_commit_id, x: Math.round(pos.x), y: Math.round(pos.y), collapsed: nextCollapsed }],
+      void persistPlacements(
+        [
+          {
+            target_kind: card.kind === "turn" ? "turn" : "commit",
+            target_id: card.kind === "turn" ? card.card_id : card.root_commit_id,
+            x: Math.round(pos.x),
+            y: Math.round(pos.y),
+            collapsed: nextCollapsed,
+          },
+        ],
         true
       );
     },
-    [getServerPos, persistCommitLayout]
+    [getServerPos, persistPlacements]
   );
 
   const handleDeleteOrphanCard = useCallback(
@@ -1234,7 +1303,11 @@ export function CanvasView({
         if (rt.canContinue && rt.effectiveMode === "continue" && rt.branch) {
           targetBranchId = rt.branch.id;
         } else {
-          const created = await onCreateBranch({ title: shortTitle, select: false });
+          const created = await onCreateBranch({
+            title: shortTitle,
+            canvas_id: effectiveCanvasId || undefined,
+            select: false,
+          });
           if (!created) return;
           targetBranchId = created.id;
         }
@@ -1245,7 +1318,7 @@ export function CanvasView({
           body: {
             content: [{ type: "text", text: promptText }],
             parent_ids: d.parentIds,
-            node_ids: d.nodeIds,
+            block_ids: d.nodeIds,
             layout: { x: Math.round(d.x), y: Math.round(d.y) },
             auto_run: true,
             ...(runNode ? { node: runNode } : {}),
@@ -1274,34 +1347,6 @@ export function CanvasView({
     [runningDraftIds, hasModels, onOpenModels, resolveDraftRunTarget, onCreateBranch, runNode, onSelectBranch, onRefreshGraph, onToast, focusCardField, t]
   );
 
-  const handleRevertCard = useCallback(
-    async (card: GraphCardView) => {
-      if (!activeBranch) {
-        onToast(t("Select an active branch first"), "danger");
-        return;
-      }
-      try {
-        const targetIds = card.kind === "turn" ? card.commit_ids : [card.head_commit_id];
-        await apiFetch(`/branches/${encodeURIComponent(activeBranch.id)}/revert`, {
-          method: "POST",
-          body: {
-            target_commit_ids: targetIds.length ? targetIds : [card.head_commit_id],
-            title:
-              card.kind === "revert"
-                ? `${t("Restore")} ${card.title || card.card_id}`
-                : `${t("Revert")} ${card.title || card.user_preview?.slice(0, 18) || card.card_id}`,
-            reason: card.kind === "revert" ? t("Undo revert") : t("Reverted from canvas"),
-          },
-        });
-        onRefreshGraph();
-        onToast(card.kind === "revert" ? t("Reverted commit restored") : t("Appended revert commit"), "ok");
-      } catch (e) {
-        onToast(errorMessage(e), "danger");
-      }
-    },
-    [activeBranch, onRefreshGraph, onToast, t]
-  );
-
   const duplicateTurnOrDraftAt = useCallback(
     (origId: string, kind: "commit" | "draft", pos: { x: number; y: number }): { id: string; kind: "draft" } | null => {
       if (kind === "draft") {
@@ -1318,7 +1363,9 @@ export function CanvasView({
       const orig = cardById.get(origId);
       if (!orig || orig.kind !== "turn") return null;
       const parents = incomingParentCommitIds.get(orig.card_id) || [];
-      const linkedLive = nodeEdges.filter((e) => e.to_card_id === orig.card_id).map((e) => e.from_node_id);
+      const linkedLive = pointerEdges
+        .filter((e) => e.direction === "in" && e.to_card_id === orig.card_id)
+        .map((e) => e.from_block_id);
       const newId = nextDraftId();
       setDrafts((prev) => [
         ...prev,
@@ -1338,7 +1385,7 @@ export function CanvasView({
       onToast(t("Duplicated as editable QA draft (same parents)"), "ok");
       return { id: newId, kind: "draft" };
     },
-    [cardById, incomingParentCommitIds, nodeEdges, onToast, t]
+    [cardById, incomingParentCommitIds, pointerEdges, onToast, t]
   );
 
   // Keyboard shortcuts
@@ -1391,7 +1438,9 @@ export function CanvasView({
             setPendingDelete({ kind: "orphan_card", card: commitTarget });
           } else {
             onToast(
-              t("Attached history turns cannot be deleted directly. Right-click to collapse or revert, or delete the conversation."),
+              locale === "zh"
+                ? "已挂载的历史对话不能直接删除，请从早期节点分叉（Fork）或删除分支。"
+                : "Attached history turns cannot be deleted directly. Fork from an earlier turn or delete the branch.",
               "default"
             );
           }
@@ -1488,7 +1537,7 @@ export function CanvasView({
       return;
     }
     const world = screenToWorld(e.clientX, e.clientY);
-    void createLiveNodeAt("note", { x: Math.round(world.x - 160), y: Math.round(world.y - 80) });
+    void createLiveNodeAt("doc", { x: Math.round(world.x - 160), y: Math.round(world.y - 80) });
   };
 
   const onViewportContextMenu = (e: MouseEvent) => {
@@ -1507,10 +1556,10 @@ export function CanvasView({
       ariaLabel: t("Canvas"),
       items: [
         {
-          key: "new-note",
-          label: t("New Note"),
+          key: "new-doc",
+          label: locale === "zh" ? "新建文档" : "New Doc",
           icon: "fileText",
-          onSelect: () => void createLiveNodeAt("note", { x: wx - 150, y: wy - 70 }),
+          onSelect: () => void createLiveNodeAt("doc", { x: wx - 150, y: wy - 70 }),
         },
         {
           key: "new-artifact",
@@ -1519,16 +1568,22 @@ export function CanvasView({
           onSelect: () => setPendingArtifactDrop({ x: wx - 200, y: wy - 120 }),
         },
         {
-          key: "new-table",
-          label: t("New Table"),
+          key: "new-csv",
+          label: locale === "zh" ? "新建 CSV 表格" : "New CSV Table",
           icon: "table",
-          onSelect: () => void createLiveNodeAt("table", { x: wx - 180, y: wy - 90 }),
+          onSelect: () => void createLiveNodeAt("csv", { x: wx - 180, y: wy - 90 }),
         },
         {
           key: "add-file",
           label: t("Add File"),
           icon: "paperclip",
-          onSelect: () => void createLiveNodeAt("attachment", { x: wx - 140, y: wy - 80 }),
+          onSelect: () => void createLiveNodeAt("file", { x: wx - 140, y: wy - 80 }),
+        },
+        {
+          key: "new-subcanvas",
+          label: locale === "zh" ? "新建嵌套子画布" : "New Sub-Canvas",
+          icon: "network",
+          onSelect: () => void createLiveNodeAt("canvas", { x: wx - 140, y: wy - 70 }),
         },
         {
           key: "ask-ai",
@@ -1651,7 +1706,7 @@ export function CanvasView({
       const dy = (e.clientY - r.startClientY) / camRef.current.scale;
       const nw = Math.max(240, Math.min(960, Math.round(r.origW + dx)));
       const nh = Math.max(160, Math.min(820, Math.round(r.origH + dy)));
-      void persistLiveNodeLayout([{ id: r.nodeId, x: r.origX, y: r.origY, w: nw, h: nh }]);
+      void persistPlacements([{ target_kind: "block", target_id: r.nodeId, x: r.origX, y: r.origY, w: nw, h: nh }]);
       return;
     }
 
@@ -1670,12 +1725,24 @@ export function CanvasView({
         const ny = Math.round(drag.origY + dy);
         if (drag.kind === "commit") {
           const card = cardById.get(drag.id);
-          if (card) void persistCommitLayout([{ commit_id: card.root_commit_id, x: nx, y: ny }], true);
+          if (card) {
+            void persistPlacements(
+              [
+                {
+                  target_kind: card.kind === "turn" ? "turn" : "commit",
+                  target_id: card.kind === "turn" ? card.card_id : card.root_commit_id,
+                  x: nx,
+                  y: ny,
+                },
+              ],
+              true
+            );
+          }
         } else if (drag.kind === "live_node") {
           const n = liveNodeById.get(drag.id);
           if (n) {
             const s = getLiveSize(n);
-            void persistLiveNodeLayout([{ id: n.id, x: nx, y: ny, w: s.w, h: s.h }]);
+            void persistPlacements([{ target_kind: "block", target_id: n.id, x: nx, y: ny, w: s.w, h: s.h }]);
           }
         }
       }
@@ -1727,7 +1794,7 @@ export function CanvasView({
         try {
           await apiFetch("/canvas/links", {
             method: "PUT",
-            body: { from_id: wd.fromId, to_id: wd.targetId, label: "" },
+            body: { canvas_id: effectiveCanvasId, from_id: wd.fromId, to_id: wd.targetId, label: "" },
           });
           onRefreshGraph();
           onToast(t("Linked canvas nodes"), "ok");
@@ -1786,7 +1853,7 @@ export function CanvasView({
     viewportRef.current?.setPointerCapture(e.pointerId);
   };
 
-  const startLiveResize = (e: PointerEvent, n: CanvasNodeView) => {
+  const startLiveResize = (e: PointerEvent, n: BlockView) => {
     if (e.button !== 0) return;
     e.stopPropagation();
     const p = getLivePos(n);
@@ -1824,7 +1891,7 @@ export function CanvasView({
     viewportRef.current?.setPointerCapture(e.pointerId);
   };
 
-  const startWireFromLiveNode = (e: PointerEvent, node: CanvasNodeView) => {
+  const startWireFromLiveNode = (e: PointerEvent, node: BlockView) => {
     if (e.button !== 0) return;
     e.stopPropagation();
     const pos = getLivePos(node);
@@ -1932,9 +1999,9 @@ export function CanvasView({
     [edges, visibleServerIdSet]
   );
 
-  const visibleNodeEdges = useMemo(
-    () => nodeEdges.filter((e) => visibleLiveIdSet.has(e.from_node_id) || visibleServerIdSet.has(e.to_card_id)),
-    [nodeEdges, visibleLiveIdSet, visibleServerIdSet]
+  const visiblePointerEdges = useMemo(
+    () => pointerEdges.filter((e) => visibleLiveIdSet.has(e.from_block_id) || visibleServerIdSet.has(e.to_card_id)),
+    [pointerEdges, visibleLiveIdSet, visibleServerIdSet]
   );
 
   const visibleCanvasLinks = useMemo(
@@ -1970,10 +2037,15 @@ export function CanvasView({
     }
     if (selectedEdge.kind === "canvas_link") {
       try {
-        await apiFetch(
-          `/canvas/links?from_id=${encodeURIComponent(selectedEdge.link.from_id)}&to_id=${encodeURIComponent(selectedEdge.link.to_id)}`,
-          { method: "DELETE" }
-        );
+        await apiFetch("/canvas/links", {
+          method: "DELETE",
+          body: {
+            canvas_id: selectedEdge.link.canvas_id || effectiveCanvasId,
+            from_id: selectedEdge.link.from_id,
+            to_id: selectedEdge.link.to_id,
+            label: selectedEdge.link.label || "",
+          },
+        });
         setSelectedEdge(null);
         onRefreshGraph();
         onToast(t("Removed spatial link"), "ok");
@@ -1982,22 +2054,23 @@ export function CanvasView({
       }
       return;
     }
-  }, [selectedEdge, onRefreshGraph, onToast, t]);
+  }, [selectedEdge, effectiveCanvasId, onRefreshGraph, onToast, t]);
 
   const gridSize = Math.max(12, Math.round(24 * cam.scale));
   const bgPos = `${Math.round(cam.tx)}px ${Math.round(cam.ty)}px`;
   const totalCount = cards.length + liveNodes.length + drafts.length;
 
   const builtinPalette: Array<{ kind: PaletteKind; label: string; tip: string; icon: IconName; accent?: boolean }> = [
-    { kind: "note", label: t("Note"), tip: t("Drag or click to add a live Markdown note"), icon: "fileText" },
+    { kind: "doc", label: locale === "zh" ? "文档" : "Doc", tip: t("Drag or click to add a live Markdown note"), icon: "fileText" },
     { kind: "artifact", label: t("Artifact"), tip: t("Drag or click to add a live HTML, Slides, Markdown, or SVG Artifact"), icon: "spark" },
-    { kind: "table", label: t("Table"), tip: t("Drag or click to add an inline data table"), icon: "table" },
-    { kind: "attachment", label: t("Attachment"), tip: t("Drag or click to attach images or files"), icon: "paperclip" },
+    { kind: "csv", label: "CSV", tip: t("Drag or click to add an inline data table"), icon: "table" },
+    { kind: "file", label: locale === "zh" ? "文件" : "File", tip: t("Drag or click to attach images or files"), icon: "paperclip" },
+    { kind: "canvas", label: locale === "zh" ? "子画布" : "Sub-Canvas", tip: locale === "zh" ? "创建嵌套子画布入口" : "Add a nested sub-canvas portal", icon: "network" },
     { kind: "draft_turn", label: t("Ask AI"), tip: t("Drag onto canvas to ask AI (wires to notes, artifacts, or prior turns)"), icon: "chat", accent: true },
   ];
 
   const handleAskAiFromNode = useCallback(
-    (node: CanvasNodeView) => {
+    (node: BlockView) => {
       const p = getLivePos(node);
       const s = getLiveSize(node);
       const id = spawnDraftTurn([], [node.id], { x: p.x + s.w + 48, y: p.y });
@@ -2047,63 +2120,28 @@ export function CanvasView({
               const tp = getServerPos(toCard);
               const fh = getHeight(fromCard.card_id, estCardHeight(fromCard));
               const th = getHeight(toCard.card_id, estCardHeight(toCard));
-              const d = bezierEdgePath(fp, CARD_W, fh, tp, CARD_W, th, e.edge_kind === "revert_ref");
+              const d = bezierEdgePath(fp, CARD_W, fh, tp, CARD_W, th);
               const isSelected =
                 selectedEdge?.kind === "server" &&
                 selectedEdge.edge.parent_commit_id === e.parent_commit_id &&
                 selectedEdge.edge.child_commit_id === e.child_commit_id;
               const isOnActive = activeAncestorSet.has(e.from_card_id) && activeAncestorSet.has(e.to_card_id);
               const edgeCls =
-                e.edge_kind === "revert_ref"
-                  ? "edge-revert-ref"
-                  : e.edge_kind === "checkpoint"
-                    ? "edge-checkpoint"
-                    : e.ord > 0
-                      ? "edge-secondary"
-                      : "edge-primary";
+                e.edge_kind === "checkpoint"
+                  ? "edge-checkpoint"
+                  : e.ord > 0
+                    ? "edge-secondary"
+                    : "edge-primary";
               return (
                 <g key={`${e.parent_commit_id}->${e.child_commit_id}:${e.edge_kind}`}>
-                  {e.edge_kind !== "revert_ref" && (
-                    <path
-                      d={d}
-                      class="canvas-edge-hit"
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        setSelectedEdge({ kind: "server", edge: e });
-                      }}
-                      onContextMenu={(ev) => {
-                        if (e.ord === 0) return;
-                        ev.preventDefault();
-                        ev.stopPropagation();
-                        setSelectedEdge({ kind: "server", edge: e });
-                        setCtxMenu({
-                          x: ev.clientX,
-                          y: ev.clientY,
-                          ariaLabel: t("Context menu"),
-                          items: [
-                            {
-                              key: "del-edge",
-                              label: t("Remove edge"),
-                              icon: "trash",
-                              danger: true,
-                              onSelect: () => {
-                                void apiFetch("/commits/edges", {
-                                  method: "DELETE",
-                                  body: { parent_id: e.parent_commit_id, child_id: e.child_commit_id },
-                                })
-                                  .then(() => {
-                                    setSelectedEdge(null);
-                                    onRefreshGraph();
-                                    onToast(t("Removed spatial link"), "ok");
-                                  })
-                                  .catch((err2) => onToast(errorMessage(err2), "danger"));
-                              },
-                            },
-                          ],
-                        });
-                      }}
-                    />
-                  )}
+                  <path
+                    d={d}
+                    class="canvas-edge-hit"
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      setSelectedEdge({ kind: "server", edge: e });
+                    }}
+                  />
                   <path
                     d={d}
                     class={`canvas-edge ${edgeCls} ${isOnActive ? "is-active" : "is-dim"} ${isSelected ? "is-selected" : ""}`}
@@ -2112,29 +2150,40 @@ export function CanvasView({
               );
             })}
 
-            {/* Live Node -> Turn Snapshot Reference Edges */}
-            {visibleNodeEdges.map((ne) => {
-              const fromNode = liveNodeById.get(ne.from_node_id);
-              const toCard = cardById.get(ne.to_card_id);
-              if (!fromNode || !toCard) return null;
-              const fp = getLivePos(fromNode);
-              const fs = getLiveSize(fromNode);
-              const fh = getHeight(fromNode.id, fs.h);
-              const tp = getServerPos(toCard);
-              const th = getHeight(toCard.card_id, estCardHeight(toCard));
-              const d = bezierEdgePath(fp, fs.w, fh, tp, CARD_W, th, false);
+            {/* Bidirectional One-Shot Pointer Edges (Block <-> Turn) */}
+            {visiblePointerEdges.map((pe) => {
+              const liveBlk = liveNodeById.get(pe.from_block_id);
+              const card = cardById.get(pe.to_card_id);
+              if (!liveBlk || !card) return null;
+              const bp = getLivePos(liveBlk);
+              const bs = getLiveSize(liveBlk);
+              const bh = getHeight(liveBlk.id, bs.h);
+              const cp = getServerPos(card);
+              const ch = getHeight(card.card_id, estCardHeight(card));
+              const d =
+                pe.direction === "out"
+                  ? bezierEdgePath(cp, CARD_W, ch, bp, bs.w, bh)
+                  : bezierEdgePath(bp, bs.w, bh, cp, CARD_W, ch);
               return (
-                <path
-                  key={`ne:${ne.snapshot_commit_id}:${ne.to_card_id}`}
-                  d={d}
-                  class={`canvas-edge edge-live-ref ${ne.stale ? "is-stale" : ""}`}
-                >
-                  <title>
-                    {ne.stale
-                      ? `${fromNode.title}: snapshot rev ${ne.snapshot_rev} (live is rev ${ne.live_rev})`
-                      : `${fromNode.title}: snapshot rev ${ne.snapshot_rev}`}
-                  </title>
-                </path>
+                <g key={`ptr:${pe.pointer_id}`}>
+                  <path
+                    d={d}
+                    class="canvas-edge-hit"
+                    style="cursor:pointer"
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      setInspectPointerId(pe.pointer_id);
+                    }}
+                  />
+                  <path
+                    d={d}
+                    class={`canvas-edge ${pe.direction === "out" ? "edge-live-out" : "edge-live-ref"} ${pe.stale ? "is-stale" : ""} ${pe.watch_muted ? "is-muted" : ""}`}
+                  >
+                    <title>
+                      {`${pe.direction === "out" ? "OUT" : "IN"} · ${pe.target_title}${pe.target_deleted ? " (deleted)" : pe.stale ? " (stale)" : ""} — Click to inspect snapshot`}
+                    </title>
+                  </path>
+                </g>
               );
             })}
 
@@ -2149,7 +2198,7 @@ export function CanvasView({
               const tp = getLivePos(toNode);
               const ts = getLiveSize(toNode);
               const th = getHeight(toNode.id, ts.h);
-              const d = bezierEdgePath(fp, fs.w, fh, tp, ts.w, th, false);
+              const d = bezierEdgePath(fp, fs.w, fh, tp, ts.w, th);
               const isSelected =
                 selectedEdge?.kind === "canvas_link" &&
                 selectedEdge.link.from_id === lnk.from_id &&
@@ -2178,10 +2227,15 @@ export function CanvasView({
                             icon: "trash",
                             danger: true,
                             onSelect: () => {
-                              void apiFetch(
-                                `/canvas/links?from_id=${encodeURIComponent(lnk.from_id)}&to_id=${encodeURIComponent(lnk.to_id)}`,
-                                { method: "DELETE" }
-                              )
+                              void apiFetch("/canvas/links", {
+                                method: "DELETE",
+                                body: {
+                                  canvas_id: lnk.canvas_id || effectiveCanvasId,
+                                  from_id: lnk.from_id,
+                                  to_id: lnk.to_id,
+                                  label: lnk.label || "",
+                                },
+                              })
                                 .then(() => {
                                   setSelectedEdge(null);
                                   onRefreshGraph();
@@ -2208,7 +2262,7 @@ export function CanvasView({
                 if (!pc || (!visibleDraftIdSet.has(d.id) && !visibleServerIdSet.has(pc.card_id))) return;
                 const fp = getServerPos(pc);
                 const fh = getHeight(pc.card_id, estCardHeight(pc));
-                const pathD = bezierEdgePath(fp, CARD_W, fh, { x: d.x, y: d.y }, DRAFT_CARD_W, th, false);
+                const pathD = bezierEdgePath(fp, CARD_W, fh, { x: d.x, y: d.y }, DRAFT_CARD_W, th);
                 const isSel =
                   selectedEdge?.kind === "draft_commit" &&
                   selectedEdge.draftId === d.id &&
@@ -2276,7 +2330,7 @@ export function CanvasView({
                 const fp = getLivePos(ln);
                 const fs = getLiveSize(ln);
                 const fh = getHeight(ln.id, fs.h);
-                const pathD = bezierEdgePath(fp, fs.w, fh, { x: d.x, y: d.y }, DRAFT_CARD_W, th, false);
+                const pathD = bezierEdgePath(fp, fs.w, fh, { x: d.x, y: d.y }, DRAFT_CARD_W, th);
                 const isSel =
                   selectedEdge?.kind === "draft_node" &&
                   selectedEdge.draftId === d.id &&
@@ -2413,6 +2467,7 @@ export function CanvasView({
                 onAskAi={handleAskAiFromNode}
                 onOpenWorkbench={(id) => setWorkbenchNodeId(id)}
                 onOpenComments={(node) => setCommentsNode(node)}
+                onEnterCanvas={onEnterCanvas}
                 onForkArtifact={(node) => void handleForkArtifactNode(node)}
                 onDelete={(node) => setPendingDelete({ kind: "live_node", node })}
                 onRefreshGraph={onRefreshGraph}
@@ -2421,12 +2476,11 @@ export function CanvasView({
             );
           })}
 
-          {/* Committed Server Cards (Turns, Checkpoints, Reverts) */}
+          {/* Committed Server Cards (Turns, Checkpoints) */}
           {visibleServerCards.map((card) => {
             const pos = getServerPos(card);
             const orderNum = activeOrderMap.get(card.card_id);
             const isOnActive = activeAncestorSet.has(card.card_id);
-            const isReverted = revertedSet.has(card.card_id);
             const isCovered = coveredSet.has(card.card_id);
             const headBranches = branchPtrsByCardId.get(card.card_id) || [];
             const isActiveHead = headBranches.some((b) => b.id === activeBranch?.id);
@@ -2443,9 +2497,7 @@ export function CanvasView({
             const kindBadge =
               card.kind === "checkpoint"
                 ? { text: t("Checkpoint"), cls: "tag-checkpoint" }
-                : card.kind === "revert"
-                  ? { text: t("Revert"), cls: "tag-revert" }
-                  : null;
+                : null;
 
             const cardTitle =
               card.title ||
@@ -2453,9 +2505,7 @@ export function CanvasView({
                 ? card.user_preview?.slice(0, 22) || t("Turn")
                 : card.kind === "checkpoint"
                   ? t("Checkpoint")
-                  : card.kind === "revert"
-                    ? t("Revert")
-                    : card.card_id.slice(0, 12));
+                  : card.card_id.slice(0, 12));
 
             const isCollapsed = Boolean(card.layout.collapsed);
             const isOrphan = !card.attached;
@@ -2465,7 +2515,7 @@ export function CanvasView({
                 key={card.card_id}
                 ref={measureCardRef(card.card_id)}
                 data-card-id={card.card_id}
-                class={`canvas-card card-kind-${card.kind} ${selectedCardId === card.card_id ? "is-selected" : ""} ${isOnActive ? "is-on-active" : ""} ${isActiveHead ? "is-active-head" : ""} ${isAnyRunning ? "is-running" : ""} ${isReverted ? "is-reverted" : ""} ${isCovered ? "is-covered" : ""} ${isCollapsed ? "is-collapsed" : ""} ${isOrphan ? "is-orphan" : ""} ${draggingId === card.card_id ? "is-dragging" : ""} ${dropCls} ${isLod ? "is-lod" : ""} ${flashCardId === card.card_id ? "is-flash" : ""}`}
+                class={`canvas-card card-kind-${card.kind} ${selectedCardId === card.card_id ? "is-selected" : ""} ${isOnActive ? "is-on-active" : ""} ${isActiveHead ? "is-active-head" : ""} ${isAnyRunning ? "is-running" : ""} ${isCovered ? "is-covered" : ""} ${isCollapsed ? "is-collapsed" : ""} ${isOrphan ? "is-orphan" : ""} ${draggingId === card.card_id ? "is-dragging" : ""} ${dropCls} ${isLod ? "is-lod" : ""} ${flashCardId === card.card_id ? "is-flash" : ""}`}
                 style={`width:${CARD_W}px;transform:translate3d(${pos.x}px,${pos.y}px,0);`}
                 onPointerDown={(e) => {
                   setSelectedCardId(card.card_id);
@@ -2503,6 +2553,7 @@ export function CanvasView({
                       onSelect: () => {
                         void onCreateBranch({
                           from_branch_id: activeBranch?.id,
+                          canvas_id: effectiveCanvasId || undefined,
                           head_commit_id: card.head_commit_id,
                         }).then((br) => {
                           if (br) onToast(t("Forked from this turn"), "ok");
@@ -2516,14 +2567,6 @@ export function CanvasView({
                       onSelect: () => handleToggleCollapseCard(card),
                     },
                   ];
-                  if (activeBranch && isOnActive && !isReverted) {
-                    menuItems.push({
-                      key: "revert",
-                      label: card.kind === "revert" ? t("Undo revert") : t("Revert"),
-                      icon: "rotateCw",
-                      onSelect: () => void handleRevertCard(card),
-                    });
-                  }
                   if (isOrphan) {
                     menuItems.push({ type: "separator", key: "sep-del" });
                     menuItems.push({
@@ -2586,13 +2629,12 @@ export function CanvasView({
                   <div class="canvas-card-head-left">
                     {orderNum != null && <span class="canvas-order-badge mono">#{orderNum}</span>}
                     {kindBadge && <span class={`canvas-kind-tag ${kindBadge.cls}`}>{kindBadge.text}</span>}
-                    <span class={`canvas-card-title truncate ${isReverted ? "reverted-strike" : ""}`}>
+                    <span class="canvas-card-title truncate">
                       {cardTitle}
                     </span>
                   </div>
                   <div class="canvas-card-head-actions">
-                    {isReverted && <span class="pill pill-failed xs">{t("Reverted")}</span>}
-                    {isCovered && !isReverted && <span class="pill xs">{t("Compacted")}</span>}
+                    {isCovered && <span class="pill xs">{t("Compacted")}</span>}
                     <button
                       type="button"
                       class="btn-icon btn-xs hover-reveal"
@@ -2639,7 +2681,7 @@ export function CanvasView({
                           {card.user_preview && (
                             <div class="canvas-qa-q">
                               <span class="canvas-qa-label">{locale === "zh" ? "问" : "Q"}</span>
-                              <p class={`canvas-qa-text ${isReverted ? "reverted-strike" : ""}`}>
+                              <p class="canvas-qa-text">
                                 {card.user_preview}
                               </p>
                             </div>
@@ -2657,7 +2699,7 @@ export function CanvasView({
                           {card.assistant_preview ? (
                             <div class="canvas-qa-a">
                               <span class="canvas-qa-label">{locale === "zh" ? "答" : "A"}</span>
-                              <p class={`canvas-qa-text ${isReverted ? "reverted-strike" : ""}`}>
+                              <p class="canvas-qa-text">
                                 {card.assistant_preview}
                               </p>
                             </div>
@@ -2671,7 +2713,7 @@ export function CanvasView({
                           )}
                         </>
                       ) : (
-                        <p class={`canvas-block-preview ${isReverted ? "reverted-strike" : ""}`}>
+                        <p class="canvas-block-preview">
                           {card.text_preview || t("(empty)")}
                         </p>
                       )}
@@ -2686,24 +2728,10 @@ export function CanvasView({
                             {card.total_cost_nano_usd > 0 && <span>{formatCost(card.total_cost_nano_usd)}</span>}
                           </>
                         ) : (
-                          <span>{card.kind === "checkpoint" ? t("Checkpoint") : t("Revert")}</span>
+                          <span>{t("Checkpoint")}</span>
                         )}
                       </div>
-                      <div class="canvas-card-btns">
-                        {activeBranch && isOnActive && !isReverted && (
-                          <button
-                            type="button"
-                            class="btn-ghost btn-xs"
-                            title={card.kind === "revert" ? t("Undo this revert") : t("Revert on active branch")}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleRevertCard(card);
-                            }}
-                          >
-                            {card.kind === "revert" ? t("Undo revert") : t("Revert")}
-                          </button>
-                        )}
-                      </div>
+                      <div class="canvas-card-btns" />
                     </div>
 
                     <button
@@ -2959,7 +2987,7 @@ export function CanvasView({
         <div class="node-dock no-scrollbar" role="toolbar" aria-label={t("Drag nodes")}>
           {builtinPalette.map((it, idx) => (
             <>
-              {idx === 4 && <span class="dock-sep" aria-hidden="true" />}
+              {idx === 5 && <span class="dock-sep" aria-hidden="true" />}
               <div
                 key={it.kind}
                 class={`palette-node ${it.accent ? "is-accent" : ""}`}
@@ -3145,11 +3173,11 @@ export function CanvasView({
                 onClick={() => {
                   const rect = viewportRef.current?.getBoundingClientRect();
                   const w = rect ? screenToWorld(rect.left + rect.width / 2, rect.top + rect.height / 2) : { x: 120, y: 120 };
-                  void createLiveNodeAt("note", { x: w.x - 170, y: w.y - 110 });
+                  void createLiveNodeAt("doc", { x: w.x - 170, y: w.y - 110 });
                 }}
               >
                 <Icon n="fileText" s={14} />
-                <span>{t("New Note")}</span>
+                <span>{locale === "zh" ? "新建文档" : "New Doc"}</span>
               </button>
               <button
                 type="button"
@@ -3169,11 +3197,11 @@ export function CanvasView({
                 onClick={() => {
                   const rect = viewportRef.current?.getBoundingClientRect();
                   const w = rect ? screenToWorld(rect.left + rect.width / 2, rect.top + rect.height / 2) : { x: 160, y: 120 };
-                  void createLiveNodeAt("table", { x: w.x - 190, y: w.y - 110 });
+                  void createLiveNodeAt("csv", { x: w.x - 190, y: w.y - 110 });
                 }}
               >
                 <Icon n="table" s={14} />
-                <span>{t("New Table")}</span>
+                <span>{locale === "zh" ? "新建 CSV" : "New CSV"}</span>
               </button>
             </div>
             {err && <div class="err-inline small">{err}</div>}
@@ -3247,18 +3275,30 @@ export function CanvasView({
         onOpenModels={onOpenModels}
         onRefreshGraph={onRefreshGraph}
         onForked={(forked) => {
-          flyToPosition(forked.layout.x, forked.layout.y, forked.layout.w, forked.layout.h, forked.id);
+          setSelectedCardId(forked.id);
         }}
         onToast={onToast}
         onClose={() => setWorkbenchNodeId(null)}
       />
 
-      {/* Lightweight Comments Modal for Non-Artifact Nodes */}
+      {/* Lightweight Comments Modal for Non-Artifact Blocks */}
       <NodeCommentsModal
         node={commentsNode}
         onChanged={onRefreshGraph}
         onToast={onToast}
         onClose={() => setCommentsNode(null)}
+      />
+
+      {/* One-Shot Pointer Frozen Snapshot Inspector Modal */}
+      <PointerInspectorModal
+        pointerId={inspectPointerId}
+        onJumpToBlock={(bid) => {
+          flyToAny(bid);
+          setSelectedCardId(bid);
+        }}
+        onChanged={onRefreshGraph}
+        onToast={onToast}
+        onClose={() => setInspectPointerId(null)}
       />
 
       {/* Turn / Commit Detail Modal */}
@@ -3270,8 +3310,6 @@ export function CanvasView({
         retryNotice={retryNotice}
         nodeNameById={nodeNameById}
         multiNode={multiNode}
-        isReverted={detailCard ? revertedSet.has(detailCard.card_id) : false}
-        onRevert={activeBranch ? (c) => void handleRevertCard(c) : undefined}
         onClose={() => setDetailCard(null)}
       />
 

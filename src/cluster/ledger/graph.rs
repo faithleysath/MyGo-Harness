@@ -4,16 +4,16 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
 use super::{
-    ActiveContextChange, AttachmentRef, CommitEdgeWire, CommitLayoutWire, CommitWire,
-    DELTA_PAGE_LIMIT, GRAPH_MUT_SCOPE, GRAPH_SCOPE, GraphDelta, GraphMergeOutcome,
-    InvalidatedWarningWire, ItemWire, MAX_DELTA_BYTES, MAX_INLINE_ITEM_PAYLOAD_BYTES, PendingKeys,
-    TurnSettledWire, advance_vector, collect_bounded_metas, est_wire_bytes, legacy_byte_lengths,
-    on_commit_inserted, on_item_inserted_with_keys, page_rows, read_vector,
-    reconcile_branch_context,
+    ActiveContextChange, AttachmentRef, CommitEdgeWire, CommitObservationWire, CommitWire,
+    ContextPointerWire, DELTA_PAGE_LIMIT, GRAPH_MUT_SCOPE, GRAPH_SCOPE, GraphDelta,
+    GraphMergeOutcome, InvalidatedWarningWire, ItemWire, MAX_DELTA_BYTES,
+    MAX_INLINE_ITEM_PAYLOAD_BYTES, PendingKeys, TurnSettledWire, advance_vector,
+    collect_bounded_metas, est_wire_bytes, legacy_byte_lengths, on_commit_inserted,
+    on_item_inserted_with_keys, page_rows, read_vector, reconcile_branch_context,
 };
 use crate::{
-    Error, Result,
-    id::{self, AttachmentId, BranchId, CommitId, ItemId},
+    Error, Result, blobs,
+    id::{self, AttachmentId, BranchId, CommitId, ItemId, PointerId},
     store::DbTx,
 };
 
@@ -25,19 +25,21 @@ pub fn merge_attachment_refs(conn: &Connection, refs: &[AttachmentRef]) -> Resul
         if r.byte_len <= 0 || r.byte_len > crate::media::MAX_ATTACHMENT_BYTES as i64 {
             return Err(Error::bad("invalid attachment metadata byte_len"));
         }
-        let present = crate::media::attachment_blob_present(conn, &r.content_hash, r.byte_len)?;
+        let present = blobs::blob_present(conn, &r.content_hash, Some(r.byte_len))?;
         let inserted = conn
             .prepare_cached(
-                "INSERT INTO attachments(id, mime_type, content_hash, byte_len, created_at, local_present)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO NOTHING",
+                "INSERT INTO attachments(id, mime_type, filename, content_hash, byte_len, vfs_path, created_at, local_present)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(id) DO NOTHING",
             )?
             .execute(params![
                 r.id,
                 &r.mime_type,
-                &r.content_hash,
+                &r.filename,
+                r.content_hash.as_slice(),
                 r.byte_len,
+                r.vfs_path.as_deref(),
                 now,
-                present
+                i64::from(present)
             ])?;
         has_missing |= inserted > 0 && !present;
     }
@@ -116,11 +118,31 @@ fn commit_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CommitWire> {
             turn_id,
             payload,
             send_to_llm: |r: &rusqlite::Row<'_>, i| Ok(r.get::<_, i64>(i)? != 0),
-            payload_ts,
-            mut_node_id,
-            mut_seq,
             origin_node_id,
             origin_seq
+        }
+    )
+}
+
+fn context_pointer_wire_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ContextPointerWire> {
+    from_row_fields!(
+        r,
+        ContextPointerWire {
+            id,
+            commit_id,
+            direction,
+            target_block_id,
+            target_kind,
+            target_title,
+            snapshot_payload,
+            snapshot_hash,
+            comments_hash,
+            watch_muted: |r: &rusqlite::Row<'_>, i| Ok(r.get::<_, i64>(i)? != 0),
+            watch_ts,
+            origin_node_id,
+            origin_seq,
+            mut_node_id,
+            mut_seq
         }
     )
 }
@@ -140,19 +162,25 @@ pub fn apply_graph_delta(
             .iter()
             .map(|i| i.origin_node_id.as_str())
             .chain(delta.commits.iter().map(|n| n.origin_node_id.as_str()))
-            .chain(
-                delta
-                    .commits
-                    .iter()
-                    .filter(|n| !n.mut_node_id.is_empty())
-                    .map(|n| n.mut_node_id.as_str()),
-            )
             .chain(delta.commit_edges.iter().map(|e| e.origin_node_id.as_str()))
             .chain(
                 delta
-                    .commit_layout
+                    .context_pointers
                     .iter()
-                    .map(|l| l.origin_node_id.as_str()),
+                    .map(|p| p.origin_node_id.as_str()),
+            )
+            .chain(
+                delta
+                    .context_pointers
+                    .iter()
+                    .filter(|p| !p.mut_node_id.is_empty())
+                    .map(|p| p.mut_node_id.as_str()),
+            )
+            .chain(
+                delta
+                    .commit_observations
+                    .iter()
+                    .map(|o| o.origin_node_id.as_str()),
             )
             .chain(delta.turn_settled.iter().map(|t| t.origin_node_id.as_str()))
             .chain(
@@ -269,64 +297,30 @@ pub fn apply_graph_delta(
             if let Some(iid) = node.item_id {
                 id::observe_id(iid);
             }
-            if !node.payload_ts.is_empty() {
-                tx.observe_hlc(&node.payload_ts)?;
-            }
-            let existing_ts: Option<String> = tx
-                .prepare_cached("SELECT payload_ts FROM commits WHERE id=?1")?
-                .query_row([node.id], |r| r.get(0))
-                .optional()?;
-            if existing_ts.is_none() {
-                let ins = tx
-                    .prepare_cached(
-                        "INSERT INTO commits(
-                            id, depth, kind, item_id, turn_id,
-                            payload, send_to_llm, payload_ts, mut_node_id, mut_seq, origin_node_id, origin_seq
-                         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                         ON CONFLICT(id) DO NOTHING",
-                    )?
-                    .execute(params![
-                        node.id,
-                        node.depth,
-                        &node.kind,
-                        node.item_id,
-                        &node.turn_id,
-                        &node.payload,
-                        i64::from(node.send_to_llm),
-                        &node.payload_ts,
-                        &node.mut_node_id,
-                        node.mut_seq,
-                        &node.origin_node_id,
-                        node.origin_seq
-                    ])?;
-                if ins > 0 {
-                    if node.kind == "node_snapshot" {
-                        index_content_block_attachments(tx.conn, node.id, &node.payload, false)?;
-                    }
-                    on_commit_inserted(tx.conn, node.item_id, &mut keys)?;
-                    out.changed = true;
-                    graph_content_changed = true;
-                }
-            } else if let Some(cur_ts) = existing_ts
-                && !node.payload_ts.is_empty()
-                && node.payload_ts > cur_ts
-            {
-                tx.prepare_cached(
-                    "UPDATE commits
-                     SET payload=?2, payload_ts=?3, mut_node_id=?4, mut_seq=?5
-                     WHERE id=?1",
+            let ins = tx
+                .prepare_cached(
+                    "INSERT INTO commits(
+                        id, depth, kind, item_id, turn_id,
+                        payload, send_to_llm, origin_node_id, origin_seq
+                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(id) DO NOTHING",
                 )?
                 .execute(params![
                     node.id,
+                    node.depth,
+                    &node.kind,
+                    node.item_id,
+                    &node.turn_id,
                     &node.payload,
-                    &node.payload_ts,
-                    &node.mut_node_id,
-                    node.mut_seq
+                    i64::from(node.send_to_llm),
+                    &node.origin_node_id,
+                    node.origin_seq
                 ])?;
-                if node.kind == "node_snapshot" {
-                    index_content_block_attachments(tx.conn, node.id, &node.payload, true)?;
+            if ins > 0 {
+                if node.kind == "context_snapshot" {
+                    index_content_block_attachments(tx.conn, node.id, &node.payload, false)?;
                 }
-                tx.clear_validation_cache();
+                on_commit_inserted(tx.conn, node.item_id, &mut keys)?;
                 out.changed = true;
                 graph_content_changed = true;
             }
@@ -370,38 +364,92 @@ pub fn apply_graph_delta(
             }
         }
 
-        for layout in &delta.commit_layout {
-            if !layout.hlc_ts.is_empty() {
-                tx.observe_hlc(&layout.hlc_ts)?;
+        for ptr in &delta.context_pointers {
+            id::observe_id(ptr.id);
+            id::observe_id(ptr.commit_id);
+            id::observe_id(ptr.target_block_id);
+            if !ptr.watch_ts.is_empty() {
+                tx.observe_hlc(&ptr.watch_ts)?;
             }
-            let cur_ts: Option<String> = tx
-                .prepare_cached("SELECT hlc_ts FROM commit_layout WHERE commit_id=?1")?
-                .query_row([&layout.commit_id], |r| r.get(0))
+            let existing_watch_ts: Option<String> = tx
+                .prepare_cached("SELECT watch_ts FROM context_pointers WHERE id=?1")?
+                .query_row([ptr.id], |r| r.get(0))
                 .optional()?;
-            if cur_ts.as_deref().is_none_or(|t| layout.hlc_ts.as_str() > t) {
+            if existing_watch_ts.is_none() {
+                let ins = tx
+                    .prepare_cached(
+                        "INSERT INTO context_pointers(
+                            id, commit_id, direction, target_block_id, target_kind, target_title,
+                            snapshot_payload, snapshot_hash, comments_hash,
+                            watch_muted, watch_ts, origin_node_id, origin_seq, mut_node_id, mut_seq
+                         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+                         ON CONFLICT(id) DO NOTHING",
+                    )?
+                    .execute(params![
+                        ptr.id,
+                        ptr.commit_id,
+                        &ptr.direction,
+                        ptr.target_block_id,
+                        &ptr.target_kind,
+                        &ptr.target_title,
+                        &ptr.snapshot_payload,
+                        &ptr.snapshot_hash,
+                        &ptr.comments_hash,
+                        i64::from(ptr.watch_muted),
+                        &ptr.watch_ts,
+                        &ptr.origin_node_id,
+                        ptr.origin_seq,
+                        &ptr.mut_node_id,
+                        ptr.mut_seq
+                    ])?;
+                if ins > 0 {
+                    out.changed = true;
+                    graph_content_changed = true;
+                }
+            } else if let Some(cur_ts) = existing_watch_ts
+                && !ptr.watch_ts.is_empty()
+                && ptr.watch_ts > cur_ts
+            {
                 tx.prepare_cached(
-                    "INSERT INTO commit_layout(commit_id, x, y, collapsed, color, hlc_ts, origin_node_id, origin_seq)
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                     ON CONFLICT(commit_id) DO UPDATE SET
-                        x=excluded.x,
-                        y=excluded.y,
-                        collapsed=excluded.collapsed,
-                        color=excluded.color,
-                        hlc_ts=excluded.hlc_ts,
-                        origin_node_id=excluded.origin_node_id,
-                        origin_seq=excluded.origin_seq",
+                    "UPDATE context_pointers
+                     SET watch_muted=?2, watch_ts=?3, mut_node_id=?4, mut_seq=?5
+                     WHERE id=?1",
                 )?
                 .execute(params![
-                    &layout.commit_id,
-                    layout.x,
-                    layout.y,
-                    i64::from(layout.collapsed),
-                    &layout.color,
-                    &layout.hlc_ts,
-                    &layout.origin_node_id,
-                    layout.origin_seq
+                    ptr.id,
+                    i64::from(ptr.watch_muted),
+                    &ptr.watch_ts,
+                    &ptr.mut_node_id,
+                    ptr.mut_seq
                 ])?;
                 out.changed = true;
+                graph_content_changed = true;
+            }
+        }
+
+        for obs in &delta.commit_observations {
+            id::observe_id(obs.commit_id);
+            let ins = tx
+                .prepare_cached(
+                    "INSERT INTO commit_observations(
+                        commit_id, scope, target_key, seen_hash, comments_hash, meta_json,
+                        origin_node_id, origin_seq
+                     ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+                     ON CONFLICT(commit_id, scope, target_key) DO NOTHING",
+                )?
+                .execute(params![
+                    obs.commit_id,
+                    &obs.scope,
+                    &obs.target_key,
+                    &obs.seen_hash,
+                    &obs.comments_hash,
+                    &obs.meta_json,
+                    &obs.origin_node_id,
+                    obs.origin_seq
+                ])?;
+            if ins > 0 {
+                out.changed = true;
+                graph_content_changed = true;
             }
         }
 
@@ -434,6 +482,12 @@ pub fn apply_graph_delta(
                      SELECT origin_seq FROM commits
                      WHERE origin_node_id=?1 AND origin_seq>?2 AND origin_seq<=?3
                      UNION ALL
+                     SELECT origin_seq FROM context_pointers
+                     WHERE origin_node_id=?1 AND origin_seq>?2 AND origin_seq<=?3
+                     UNION ALL
+                     SELECT origin_seq FROM commit_observations
+                     WHERE origin_node_id=?1 AND origin_seq>?2 AND origin_seq<=?3
+                     UNION ALL
                      SELECT origin_seq FROM turn_settled
                      WHERE origin_node_id=?1 AND origin_seq>?2 AND origin_seq<=?3
                      UNION ALL
@@ -460,7 +514,9 @@ pub fn apply_graph_delta(
 
         if graph_content_changed {
             let active_branches: Vec<BranchId> = tx
-                .prepare_cached("SELECT id FROM branches WHERE deleted=0 AND head_commit_id IS NOT NULL")?
+                .prepare_cached(
+                    "SELECT id FROM branches WHERE deleted=0 AND head_commit_id IS NOT NULL",
+                )?
                 .query_map([], |r| r.get(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for bid in active_branches {
@@ -485,6 +541,8 @@ pub fn apply_graph_delta(
 enum GraphEventKey {
     Item(ItemId),
     Commit(CommitId),
+    Pointer(PointerId),
+    Observation(CommitId, String, String),
     TurnSettled(CommitId),
     InvalidatedWarning(ItemId),
 }
@@ -534,7 +592,7 @@ pub fn read_graph_delta(
     }
     let mut inline_bytes = 0usize;
     let mut referenced_attachments = HashSet::new();
-    let mut emitted_commit_ids: HashSet<CommitId> = HashSet::new();
+    let mut emitted_pointer_ids: HashSet<PointerId> = HashSet::new();
 
     let mut item_meta_stmt = conn.prepare_cached(size_sql!(
         has_octet_length,
@@ -549,6 +607,20 @@ pub fn read_graph_delta(
          FROM commits
          WHERE origin_node_id=?1 AND origin_seq>?2
          ORDER BY origin_seq ASC, id ASC LIMIT (?3+0)"
+    ))?;
+    let mut ptr_meta_stmt = conn.prepare_cached(size_sql!(
+        has_octet_length,
+        "SELECT id, origin_seq, octet_length(snapshot_payload)
+         FROM context_pointers
+         WHERE origin_node_id=?1 AND origin_seq>?2
+         ORDER BY origin_seq ASC, id ASC LIMIT (?3+0)"
+    ))?;
+    let mut obs_meta_stmt = conn.prepare_cached(size_sql!(
+        has_octet_length,
+        "SELECT commit_id, scope, target_key, origin_seq, octet_length(meta_json)
+         FROM commit_observations
+         WHERE origin_node_id=?1 AND origin_seq>?2
+         ORDER BY origin_seq ASC, commit_id ASC LIMIT (?3+0)"
     ))?;
     let mut settled_meta_stmt = conn.prepare_cached(
         "SELECT commit_id, origin_seq
@@ -601,6 +673,20 @@ pub fn read_graph_delta(
                 key: GraphEventKey::Commit(r.get(0)?),
             })
         })?;
+        pull_ev(&mut ptr_meta_stmt, |r| {
+            Ok(GraphEventMeta {
+                origin_seq: r.get(1)?,
+                unpacked_bytes: est_wire_bytes(r.get(2)?, 0, 1, 384),
+                key: GraphEventKey::Pointer(r.get(0)?),
+            })
+        })?;
+        pull_ev(&mut obs_meta_stmt, |r| {
+            Ok(GraphEventMeta {
+                origin_seq: r.get(3)?,
+                unpacked_bytes: est_wire_bytes(r.get(4)?, 0, 1, 256),
+                key: GraphEventKey::Observation(r.get(0)?, r.get(1)?, r.get(2)?),
+            })
+        })?;
         pull_ev(&mut settled_meta_stmt, |r| {
             Ok(GraphEventMeta {
                 origin_seq: r.get(1)?,
@@ -635,10 +721,16 @@ pub fn read_graph_delta(
 
         let mut item_ids = Vec::new();
         let mut commit_ids = Vec::new();
+        let mut ptr_ids = Vec::new();
+        let mut obs_keys = Vec::new();
         for (key, origin_seq) in selected {
             match key {
                 GraphEventKey::Item(id) => item_ids.push(id),
                 GraphEventKey::Commit(id) => commit_ids.push(id),
+                GraphEventKey::Pointer(id) => ptr_ids.push(id),
+                GraphEventKey::Observation(cid, scope, target_key) => {
+                    obs_keys.push((cid, scope, target_key));
+                }
                 GraphEventKey::TurnSettled(commit_id) => {
                     delta.turn_settled.push(TurnSettledWire {
                         commit_id,
@@ -709,11 +801,53 @@ pub fn read_graph_delta(
             commit_wire_from_row,
         )?;
         for n in loaded_commits {
-            if n.kind == "node_snapshot" {
+            if n.kind == "context_snapshot" {
                 collect_attachment_refs_from_item(&n.payload, &mut referenced_attachments);
             }
-            emitted_commit_ids.insert(n.id);
             delta.commits.push(n);
+        }
+        let loaded_ptrs = page_rows(
+            conn,
+            "SELECT p.id, p.commit_id, p.direction, p.target_block_id, p.target_kind, p.target_title,
+                    p.snapshot_payload, p.snapshot_hash, p.comments_hash,
+                    p.watch_muted, p.watch_ts, p.origin_node_id, p.origin_seq, p.mut_node_id, p.mut_seq, j.key
+             FROM json_each(?1) j CROSS JOIN context_pointers p WHERE p.id=j.value",
+            &ptr_ids,
+            context_pointer_wire_from_row,
+        )?;
+        for p in loaded_ptrs {
+            emitted_pointer_ids.insert(p.id);
+            delta.context_pointers.push(p);
+        }
+        if !obs_keys.is_empty() {
+            let mut stmt = conn.prepare_cached(
+                "SELECT commit_id, scope, target_key, seen_hash, comments_hash, meta_json,
+                        origin_node_id, origin_seq
+                 FROM commit_observations
+                 WHERE commit_id=?1 AND scope=?2 AND target_key=?3",
+            )?;
+            for (cid, scope, tkey) in obs_keys {
+                if let Some(row) = stmt
+                    .query_row(params![cid, scope, tkey], |r| {
+                        from_row_fields!(
+                            r,
+                            CommitObservationWire {
+                                commit_id,
+                                scope,
+                                target_key,
+                                seen_hash,
+                                comments_hash,
+                                meta_json,
+                                origin_node_id,
+                                origin_seq
+                            }
+                        )
+                    })
+                    .optional()?
+                {
+                    delta.commit_observations.push(row);
+                }
+            }
         }
 
         if !broke_early && safe_ceiling == i64::MAX {
@@ -733,15 +867,14 @@ pub fn read_graph_delta(
              WHERE origin_node_id=?1 AND origin_seq>?2
              ORDER BY origin_seq ASC, child_id ASC, parent_id ASC LIMIT (?3+0)",
         )?;
-        let mut layout_stmt = conn.prepare_cached(
-            "SELECT commit_id, x, y, collapsed, color, hlc_ts, origin_node_id, origin_seq
-             FROM commit_layout
-             WHERE origin_node_id=?1 AND origin_seq>?2
-             ORDER BY origin_seq ASC, commit_id ASC LIMIT (?3+0)",
+        let mut mut_ptr_stmt = conn.prepare_cached(
+            "SELECT id, commit_id, direction, target_block_id, target_kind, target_title,
+                    snapshot_payload, snapshot_hash, comments_hash,
+                    watch_muted, watch_ts, origin_node_id, origin_seq, mut_node_id, mut_seq
+             FROM context_pointers
+             WHERE mut_node_id=?1 AND mut_seq>?2
+             ORDER BY mut_seq ASC, id ASC LIMIT (?3+0)",
         )?;
-        let mut mut_commit_stmt = conn.prepare_cached(commit_wire_sql!(
-            " FROM commits WHERE mut_node_id=?1 AND mut_seq>?2 ORDER BY mut_seq ASC, id ASC LIMIT (?3+0)"
-        ))?;
 
         for (origin_node_id, local_max) in local_mut_vec {
             let remote_seq = remote_mut_vector.get(&origin_node_id).copied().unwrap_or(0);
@@ -767,28 +900,13 @@ pub fn read_graph_delta(
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let layouts = layout_stmt
-                .query_map(p, |r| {
-                    Ok(CommitLayoutWire {
-                        commit_id: r.get(0)?,
-                        x: r.get(1)?,
-                        y: r.get(2)?,
-                        collapsed: r.get::<_, i64>(3)? != 0,
-                        color: r.get(4)?,
-                        hlc_ts: r.get(5)?,
-                        origin_node_id: r.get(6)?,
-                        origin_seq: r.get(7)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut_commits = mut_commit_stmt
-                .query_map(p, commit_wire_from_row)?
+            let mut_ptrs = mut_ptr_stmt
+                .query_map(p, context_pointer_wire_from_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
 
             enum MutRow {
                 Edge(CommitEdgeWire),
-                Layout(CommitLayoutWire),
-                Commit(CommitWire),
+                Pointer(ContextPointerWire),
             }
             let mut combined: Vec<(i64, usize, MutRow)> = Vec::new();
             collect_bounded_metas(
@@ -801,22 +919,13 @@ pub fn read_graph_delta(
                 &mut safe_ceiling,
             );
             collect_bounded_metas(
-                layouts
+                mut_ptrs
                     .into_iter()
-                    .map(|l| (l.origin_seq, 192, MutRow::Layout(l)))
-                    .collect(),
-                |(seq, ..)| *seq,
-                &mut combined,
-                &mut safe_ceiling,
-            );
-            collect_bounded_metas(
-                mut_commits
-                    .into_iter()
-                    .map(|n| {
+                    .map(|ptr| {
                         (
-                            n.mut_seq,
-                            n.payload.len().saturating_add(384),
-                            MutRow::Commit(n),
+                            ptr.mut_seq,
+                            ptr.snapshot_payload.len().saturating_add(384),
+                            MutRow::Pointer(ptr),
                         )
                     })
                     .collect(),
@@ -839,16 +948,9 @@ pub fn read_graph_delta(
                 last_seq = last_seq.max(seq);
                 match row {
                     MutRow::Edge(e) => delta.commit_edges.push(e),
-                    MutRow::Layout(l) => delta.commit_layout.push(l),
-                    MutRow::Commit(n) => {
-                        if n.kind == "node_snapshot" {
-                            collect_attachment_refs_from_item(
-                                &n.payload,
-                                &mut referenced_attachments,
-                            );
-                        }
-                        if emitted_commit_ids.insert(n.id) {
-                            delta.commits.push(n);
+                    MutRow::Pointer(ptr) => {
+                        if emitted_pointer_ids.insert(ptr.id) {
+                            delta.context_pointers.push(ptr);
                         }
                     }
                 }
@@ -867,14 +969,17 @@ pub fn read_graph_delta(
     let ids: Vec<_> = referenced_attachments.into_iter().collect();
     delta.attachments = page_rows(
         conn,
-        "SELECT a.id,mime_type,content_hash,byte_len,j.key FROM json_each(?1) j CROSS JOIN attachments a WHERE a.id=j.value",
+        "SELECT a.id,mime_type,filename,content_hash,byte_len,vfs_path,j.key
+         FROM json_each(?1) j CROSS JOIN attachments a WHERE a.id=j.value",
         &ids,
         |r| {
             Ok(AttachmentRef {
                 id: r.get(0)?,
                 mime_type: r.get(1)?,
-                content_hash: r.get(2)?,
-                byte_len: r.get(3)?,
+                filename: r.get(2)?,
+                content_hash: r.get(3)?,
+                byte_len: r.get(4)?,
+                vfs_path: r.get(5)?,
             })
         },
     )?;

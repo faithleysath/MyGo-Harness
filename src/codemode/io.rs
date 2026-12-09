@@ -96,7 +96,7 @@ pub async fn execute(
         | "stream.next" | "stream.write" | "stream.finish" | "sleep" => {
             return execute_orchestration(host, op, &args, data).await;
         }
-        _ if op.starts_with("vfs.") || op.starts_with("nodes.") || op.starts_with("skills.") => {
+        _ if op.starts_with("vfs.") || op.starts_with("blocks.") => {
             return super::vfs_ops::execute(host, op, args, data).await;
         }
         _ => {}
@@ -1178,6 +1178,9 @@ async fn command_local(
     let mut mount_ctx: Option<VfsMountCtx> = None;
     if let Some((vfs_path, sync_back)) = vfs_mount {
         let norm = crate::vfs::normalize_path(&vfs_path).map_err(|e| e.to_string())?;
+        crate::vfs::ensure_subtree_blobs(&host.app, &norm)
+            .await
+            .map_err(|e| e.to_string())?;
         let uniq = crate::id::ItemId::new().map_err(|e| e.to_string())?;
         let tmp_dir = std::env::temp_dir().join(format!("mygo-vfsmount-{uniq}"));
         let cleanup = TempDirCleanup(tmp_dir.clone());
@@ -1236,7 +1239,7 @@ async fn command_local(
     {
         if sync_back {
             let sync_dir = cleanup.0.clone();
-            let art_id = crate::vfs::artifact_node_id_for_path(&vfs_path);
+            let art_id = crate::vfs::artifact_block_id_for_path(&vfs_path);
             let vp_evt = vfs_path.clone();
             let report = host
                 .app
@@ -1249,8 +1252,8 @@ async fn command_local(
                                 "vfs.updated",
                                 json!({ "path": &vp_evt, "op": "sync_back", "written": rep.written, "deleted": rep.deleted }),
                             );
-                            if let Some(nid) = art_id {
-                                s.publish_global("node.updated", json!({ "node_id": nid }));
+                            if let Some(bid_art) = art_id {
+                                s.publish_global("block.updated", json!({ "block_id": bid_art }));
                             }
                             if vp_evt.starts_with("/skills") {
                                 s.publish_global("skills.updated", json!({ "path": &vp_evt }));

@@ -20,10 +20,10 @@ import type { MenuSelectOption } from "./ui.tsx";
 
 import type {
   ActiveTask,
+  BlockView,
   BranchDiagnostics,
   BranchInfo,
   CallsSummary,
-  CanvasNodeView,
   ComposerDraft,
   ComposerNodeRef,
   HistoryItem,
@@ -73,9 +73,9 @@ function detectMentionTrigger(text: string, caret: number): MentionTrigger | nul
 
 function nodeRefIcon(kind: string): IconName {
   if (kind === "artifact") return "layout";
-  if (kind === "note") return "fileText";
-  if (kind === "table") return "table";
-  if (kind === "attachment") return "paperclip";
+  if (kind === "doc") return "fileText";
+  if (kind === "file") return "paperclip";
+  if (kind === "canvas") return "network";
   if (kind.includes("pr")) return "gitPr";
   if (kind.includes("issue")) return "circleDot";
   return "box";
@@ -104,7 +104,7 @@ export interface ComposerProps {
   runNode?: string;
   onChangeRunNode?: (bid: string, node: string) => void;
   onChangeText: (bid: string, text: string) => void;
-  onUploadFiles: (bid: string, files: FileList | null) => void;
+  onUploadFiles: (bid: string, files: FileList | null, insertAt?: number) => void;
   onRemoveAttachment: (bid: string, aid: string) => void;
   onAttachNodeRef?: (bid: string, node: ComposerNodeRef) => void;
   onRemoveNodeRef?: (bid: string, nodeId: string) => void;
@@ -116,6 +116,7 @@ export interface ComposerProps {
     patch: Partial<Pick<BranchInfo, "model_id" | "reasoning_effort" | "cache_ttl">>
   ) => void;
   onOpenUsage: (bid: string) => void;
+  onOpenContextXRay?: () => void;
   onOpenModels?: () => void;
 }
 
@@ -153,6 +154,7 @@ export function Composer({
   onKillTask,
   onPatchBranch,
   onOpenUsage,
+  onOpenContextXRay,
   onOpenModels,
 }: ComposerProps) {
   const { locale, t } = useI18n();
@@ -170,7 +172,7 @@ export function Composer({
   });
   const [atCache, setAtCache] = useState<{
     key: string;
-    nodes: CanvasNodeView[];
+    nodes: BlockView[];
     files: VfsEntryInfo[];
   }>({ key: "", nodes: [], files: [] });
   const dragDepthRef = useRef(0);
@@ -213,21 +215,25 @@ export function Composer({
       const nextKey = `${graphRefreshNonce}:${vfsRefreshNonce}`;
       if (atCache.key !== nextKey) {
         Promise.all([
-          apiFetch<CanvasNodeView[] | { nodes?: CanvasNodeView[] }>("/canvas/nodes").catch(() => []),
+          apiFetch<{ blocks?: BlockView[] }>("/blocks?recursive=true").catch(() => ({ blocks: [] as BlockView[] })),
           apiFetch<VfsEntryInfo[] | { entries?: VfsEntryInfo[] }>("/vfs?recursive=true").catch(() => []),
-        ]).then(([nodesRes, filesRes]) => {
+        ]).then(([blocksRes, filesRes]) => {
           if (!alive) return;
-          const nodes = Array.isArray(nodesRes)
-            ? nodesRes
-            : Array.isArray(nodesRes?.nodes)
-              ? nodesRes.nodes
-              : [];
+          const allBlocks = Array.isArray(blocksRes?.blocks) ? blocksRes.blocks : [];
+          const topBlocks = allBlocks.filter(
+            (b) =>
+              b.kind === "doc" ||
+              b.kind === "artifact" ||
+              b.kind === "file" ||
+              b.kind === "canvas" ||
+              b.kind.startsWith("ext:")
+          );
           const files = Array.isArray(filesRes)
             ? filesRes
             : Array.isArray(filesRes?.entries)
               ? filesRes.entries
               : [];
-          const sortedNodes = [...nodes].sort(
+          const sortedNodes = [...topBlocks].sort(
             (a, b) => (b.updated_at || 0) - (a.updated_at || 0)
           );
           const filteredFiles = files.filter(
@@ -602,7 +608,10 @@ export function Composer({
 
   const onPaste = (e: TargetedClipboardEvent<HTMLTextAreaElement>) => {
     const files = e.clipboardData?.files;
-    if (files?.length) onUploadFiles(branch.id, files);
+    if (files?.length) {
+      e.preventDefault();
+      onUploadFiles(branch.id, files, taRef.current?.selectionStart ?? text.length);
+    }
   };
 
   const onDragEnter = (e: TargetedDragEvent<HTMLDivElement>) => {
@@ -623,7 +632,9 @@ export function Composer({
     e.preventDefault();
     dragDepthRef.current = 0;
     setDragging(false);
-    if (e.dataTransfer?.files?.length) onUploadFiles(branch.id, e.dataTransfer.files);
+    if (e.dataTransfer?.files?.length) {
+      onUploadFiles(branch.id, e.dataTransfer.files, taRef.current?.selectionStart ?? text.length);
+    }
   };
 
   const primaryTask = tasks[0];
@@ -772,7 +783,11 @@ export function Composer({
         onDragLeave={onDragLeave}
         onDrop={onDrop}
       >
-        {dragging && <div class="drop-overlay">{t("Drop image, audio, or video to attach")}</div>}
+        {dragging && (
+          <div class="drop-overlay">
+            {locale === "zh" ? "松开以上传并内联插入文件或图片" : "Drop any file or media to upload & embed inline"}
+          </div>
+        )}
 
         {mentionOpen && mentionTrigger && (
           <div
@@ -924,11 +939,10 @@ export function Composer({
             <input
               ref={fileRef}
               type="file"
-              accept="image/*,audio/*,video/*"
               multiple
               hidden
               onChange={(e) => {
-                onUploadFiles(branch.id, e.currentTarget.files);
+                onUploadFiles(branch.id, e.currentTarget.files, taRef.current?.selectionStart ?? text.length);
                 e.currentTarget.value = "";
               }}
             />
@@ -936,21 +950,38 @@ export function Composer({
               type="button"
               class="composer-icon-btn"
               disabled={uploading}
-              title={uploading ? t("Uploading…") : t("Add media")}
-              aria-label={t("Add media")}
+              title={
+                uploading
+                  ? t("Uploading…")
+                  : locale === "zh"
+                    ? "插入图片或任意文件（同步存入 VFS /tmp/uploads）"
+                    : "Upload & embed image or file (saved to VFS /tmp/uploads)"
+              }
+              aria-label={locale === "zh" ? "插入图片或文件" : "Upload file"}
               onClick={() => fileRef.current?.click()}
             >
-              <Icon n="plus" s={15} />
+              <Icon n="paperclip" s={14} />
             </button>
             <button
               type="button"
               class="composer-icon-btn"
-              title={t("Attach canvas node")}
-              aria-label={t("Attach canvas node")}
+              title={locale === "zh" ? "引用块或 VFS 文件 (@)" : "Reference block or VFS file (@)"}
+              aria-label={locale === "zh" ? "引用块或 VFS 文件" : "Reference block or VFS file"}
               onClick={triggerAtMenu}
             >
               <Icon n="atSign" s={14} />
             </button>
+            {onOpenContextXRay && (
+              <button
+                type="button"
+                class="composer-icon-btn"
+                title={locale === "zh" ? "上下文透视 (查看模型实际可见的全部内容)" : "Context X-Ray (inspect 100% of model context)"}
+                aria-label={locale === "zh" ? "上下文透视" : "Context X-Ray"}
+                onClick={onOpenContextXRay}
+              >
+                <Icon n="eye" s={14} />
+              </button>
+            )}
 
             {queuedCount > 0 && (
               <span class="pill pill-queued">
@@ -1234,15 +1265,6 @@ export function Composer({
                     <div class="meta-inline mono xs muted">
                       <span>needs_model:{diag.state_machine.needs_model ? "yes" : "no"}</span>
                       <span>subs:{diag.state_machine.active_subscribers}</span>
-                      {diag.dag.system_blocks_count > 0 && (
-                        <span>sys:{diag.dag.system_blocks_count}</span>
-                      )}
-                      {diag.dag.event_sources.length > 0 && (
-                        <span>src:{diag.dag.event_sources.length}</span>
-                      )}
-                      {diag.dag.reverted_count > 0 && (
-                        <span>rev:{diag.dag.reverted_count}</span>
-                      )}
                       <span>sync_vec:{diag.sync_vectors.length}</span>
                     </div>
 
@@ -1310,6 +1332,18 @@ export function Composer({
                 )}
               </span>
             </button>
+
+            {onOpenContextXRay && (
+              <button
+                type="button"
+                class="telemetry-bar telemetry-diag-btn"
+                title={locale === "zh" ? "上下文透视 (0% 黑箱)" : "Context X-Ray (0% Black-Box)"}
+                onClick={onOpenContextXRay}
+              >
+                <Icon n="eye" s={12} />
+                <span>{locale === "zh" ? "透视" : "X-Ray"}</span>
+              </button>
+            )}
 
             <button
               type="button"

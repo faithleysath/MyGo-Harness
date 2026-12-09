@@ -3,7 +3,8 @@
   "version": "1.0.0",
   "name": "Deterministic Compaction",
   "description": "Deterministic filter/truncate compaction with item_id-anchored recall and branch-safe prune (zero extra LLM calls).",
-  "enabled_default": false,
+  "enabled": false,
+  "auto_attach": true,
   "static_system_prompt": "Compaction: older turns may be folded into a deterministic summary checkpoint where entries start with [user itm_...], [assistant itm_...], * tool itm_..., -> itm_..., (collapsed N tool calls ...), [background], or [event]. Original media appears as [image <fmt> att_...]. Inside codemode, obtain the current node handle `n = cluster.node(target)` and call `await n.ext.compaction.recall({ ids, query, kinds, limit })` to inspect raw history, return `[{ type: 'image', attachment_id: 'att_...' }]` to view an archived image zero-copy, call `await n.ext.compaction.prune({ op: 'list' | 'apply' | 'revert' | 'commit', ... })` to shorten older summary entries by item_id, or call `await n.ext.compaction.compact({ keep_recent_tokens })` manually.",
   "entry": {
     "tools": "tools.js",

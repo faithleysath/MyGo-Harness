@@ -1,4 +1,4 @@
-(({ io, emit, detach, close, decode, log, branchId, taskId }) => {
+(({ io, emit, detach, close, decode, log, branchId, canvasId, taskId }) => {
     const stringify = JSON.stringify;
     const parse = JSON.parse;
     const objectTag = Object.prototype.toString;
@@ -366,32 +366,65 @@
             },
             async copy(from, to) { return call('vfs.copy', { from: String(from), to: String(to) }); },
             async move(from, to) { return call('vfs.move', { from: String(from), to: String(to) }); },
+            async snapshots(path = '/') { return call('vfs.snapshots', { path: String(path) }); },
+            async snapshot(path, label) { return call('vfs.snapshot', { path: String(path), label }); },
+            async restore(snapshotId) { return call('vfs.restore', { snapshotId: String(snapshotId) }); },
         }),
-        skills: Object.freeze({
-            async list() { return call('skills.list', {}); },
-            async read(name, file = 'SKILL.md') { return call('skills.read', { name: String(name), file: String(file) }); },
-        }),
-        nodes: Object.freeze({
-            async kinds() { return call('nodes.kinds', {}); },
+        blocks: Object.freeze({
+            async kinds() { return call('blocks.kinds', {}); },
             async list(opts) {
-                const { kind, query } = expectOpts(opts, 'nodes.list');
-                return call('nodes.list', { kind, query });
+                const { parentId, kind, query, includeSubBlocks } = expectOpts(opts, 'blocks.list');
+                return call('blocks.list', { parentId, kind, query, includeSubBlocks });
             },
-            async get(id) { return call('nodes.get', { id: String(id) }); },
-            async create(spec) { return call('nodes.create', expectOpts(spec, 'nodes.create')); },
-            async update(id, patch) { return call('nodes.update', { ...expectOpts(patch, 'nodes.update'), id: String(id) }); },
-            async remove(id) { return call('nodes.remove', { id: String(id) }); },
-            async snapshot(id, label) { return call('nodes.snapshot', { id: String(id), label }); },
-            async restoreSnapshot(id, snapshotId) { return call('nodes.restoreSnapshot', { id: String(id), snapshotId: String(snapshotId) }); },
-            async fork(id, opts) { return call('nodes.fork', { ...expectOpts(opts, 'nodes.fork'), id: String(id) }); },
+            async get(id) { return call('blocks.get', { id: String(id) }); },
+            async readFile(id, opts) {
+                const normalized = typeof opts === 'string'
+                    ? { encoding: opts }
+                    : expectOpts(opts, 'blocks.readFile');
+                return call('blocks.readFile', { id: String(id), encoding: normalized.encoding });
+            },
+            async create(spec) {
+                const obj = expectOpts(spec, 'blocks.create');
+                if (obj.data instanceof Uint8Array) {
+                    const { data, ...rest } = obj;
+                    return call('blocks.create', rest, data);
+                }
+                return call('blocks.create', obj);
+            },
+            async update(id, patch) {
+                const obj = expectOpts(patch, 'blocks.update');
+                if (obj.data instanceof Uint8Array) {
+                    const { data, ...rest } = obj;
+                    return call('blocks.update', { ...rest, id: String(id) }, data);
+                }
+                return call('blocks.update', { ...obj, id: String(id) });
+            },
+            async move(id, opts) { return call('blocks.move', { ...expectOpts(opts, 'blocks.move'), id: String(id) }); },
+            async remove(id) { return call('blocks.remove', { id: String(id) }); },
+            async fork(id, opts) { return call('blocks.fork', { ...expectOpts(opts, 'blocks.fork'), id: String(id) }); },
+            async appendMarkdown(id, markdown, opts) {
+                const { afterId } = expectOpts(opts, 'blocks.appendMarkdown');
+                return call('blocks.appendMarkdown', { id: String(id), markdown: String(markdown), afterId });
+            },
+            async place(id, opts) {
+                return call('blocks.place', { ...expectOpts(opts, 'blocks.place'), id: String(id) });
+            },
+            async link(fromId, toId, opts) {
+                const { canvasId: cid, label } = expectOpts(opts, 'blocks.link');
+                return call('blocks.link', { fromId: String(fromId), toId: String(toId), canvasId: cid, label });
+            },
+            async unlink(fromId, toId, opts) {
+                const { canvasId: cid } = expectOpts(opts, 'blocks.unlink');
+                return call('blocks.unlink', { fromId: String(fromId), toId: String(toId), canvasId: cid });
+            },
             async comments(id, opts) {
-                const { status } = expectOpts(opts, 'nodes.comments');
-                return call('nodes.comments', { id: String(id), status });
+                const { status } = expectOpts(opts, 'blocks.comments');
+                return call('blocks.comments', { id: String(id), status });
             },
-            async addComment(id, opts) { return call('nodes.addComment', { ...expectOpts(opts, 'nodes.addComment'), id: String(id) }); },
-            async resolveComment(commentId, reply) { return call('nodes.resolveComment', { commentId: String(commentId), reply }); },
-            async refresh(id) { return call('nodes.refresh', { id: String(id) }); },
-            async action(id, action, args) { return call('nodes.action', { id: String(id), action: String(action), args }); },
+            async addComment(id, opts) { return call('blocks.addComment', { ...expectOpts(opts, 'blocks.addComment'), id: String(id) }); },
+            async resolveComment(commentId, reply) { return call('blocks.resolveComment', { commentId: String(commentId), reply }); },
+            async refresh(id) { return call('blocks.refresh', { id: String(id) }); },
+            async action(id, action, args) { return call('blocks.action', { id: String(id), action: String(action), args }); },
         }),
         cluster: Object.freeze({
             async nodes() { return call('cluster.nodes', {}); },
@@ -399,6 +432,7 @@
         }),
         branch: Object.freeze({
             id: branchId,
+            canvasId: canvasId || null,
             async emit(value) { return emit(value); },
         }),
         task: Object.freeze({

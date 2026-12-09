@@ -3,6 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import {
   acquireMediaUrl,
   copyText,
+  downloadAuthPath,
   errorMessage,
   formatAbsTime,
   formatDuration,
@@ -127,6 +128,76 @@ function AuthMedia({
   return null;
 }
 
+function AuthFileCard({ block }: { block: ContentBlock }) {
+  const { locale } = useI18n();
+  const name = block.filename || block.attachment_id || "file";
+  const mime = block.mime_type || "application/octet-stream";
+  const downloadPath = block.attachment_id
+    ? `/attachments/${encodeURIComponent(block.attachment_id)}`
+    : block.blob_hash
+      ? `/blobs/${encodeURIComponent(block.blob_hash)}`
+      : null;
+  return (
+    <div class="md-embed-card">
+      <Icon n="paperclip" s={14} />
+      <div class="md-embed-meta">
+        <div class="md-embed-title">{name}</div>
+        <div class="md-embed-sub mono">
+          {mime}
+          {block.vfs_path ? ` · ${block.vfs_path}` : ""}
+        </div>
+      </div>
+      {downloadPath && (
+        <button
+          type="button"
+          class="btn-ghost btn-xs"
+          onClick={() => void downloadAuthPath(downloadPath, name)}
+        >
+          <Icon n="download" s={12} /> {locale === "zh" ? "下载" : "Download"}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function ContextEnvelopePill({ text }: { text: string }) {
+  const { locale } = useI18n();
+  const [open, setOpen] = useState(false);
+  const trimmed = text.trim();
+  let label = locale === "zh" ? "上下文注入" : "Context Injection";
+  let badge = "CTX";
+  if (trimmed.startsWith("<skills_catalog")) {
+    label = locale === "zh" ? "全局 Skills 目录" : "Global Skills Catalog";
+    badge = "SKILLS";
+  } else if (trimmed.startsWith("<block_pointer")) {
+    const tm = /title="([^"]+)"/.exec(trimmed);
+    label = tm ? `${locale === "zh" ? "关联块快照" : "Block Pointer"}: ${tm[1]}` : (locale === "zh" ? "关联块快照" : "Block Pointer");
+    badge = "POINTER";
+  } else if (trimmed.startsWith("<context_delta")) {
+    label = locale === "zh" ? "实时上下文增量通知" : "Live Context Delta";
+    badge = "DELTA";
+  }
+  return (
+    <div class="ctx-inline-pill">
+      <button type="button" class="ctx-inline-pill-btn" onClick={() => setOpen((v) => !v)}>
+        <Icon n={open ? "chevronDown" : "chevron"} s={12} />
+        <span class="pill xs mono">{badge}</span>
+        <span class="truncate">{label}</span>
+      </button>
+      {open && <pre class="ctx-inline-pill-pre">{trimmed}</pre>}
+    </div>
+  );
+}
+
+function isContextEnvelopeText(text: string): boolean {
+  const t = text.trim();
+  return (
+    (t.startsWith("<skills_catalog") && t.endsWith("</skills_catalog>")) ||
+    (t.startsWith("<block_pointer") && t.endsWith("</block_pointer>")) ||
+    (t.startsWith("<context_delta") && t.endsWith("</context_delta>"))
+  );
+}
+
 export function ContentBlocks({
   blocks,
   markdown = false,
@@ -137,18 +208,32 @@ export function ContentBlocks({
   onPreviewImage?: (attachmentId: string) => void;
 }) {
   if (typeof blocks === "string") {
+    if (isContextEnvelopeText(blocks)) return <ContextEnvelopePill text={blocks} />;
     return markdown ? <Markdown text={blocks} /> : <pre class="plain-pre">{blocks}</pre>;
   }
   if (!Array.isArray(blocks)) return null;
+
+  // Collect vfs:// and blob:// URIs already embedded inline in text blocks so we don't render duplicates.
+  const combinedText = markdown
+    ? blocks
+        .filter((b) => b && (b.type === "text" || b.type === "input_text" || b.type === "output_text"))
+        .map((b) => b.text || "")
+        .join("\n")
+    : "";
+
   return (
     <div class="blocks">
       {blocks.map((b, i) => {
         if (!b || typeof b !== "object") return null;
         if (b.type === "text" || b.type === "input_text" || b.type === "output_text") {
+          const txt = b.text || "";
+          if (isContextEnvelopeText(txt)) {
+            return <ContextEnvelopePill key={i} text={txt} />;
+          }
           return markdown ? (
-            <Markdown key={i} text={b.text || ""} />
+            <Markdown key={i} text={txt} />
           ) : (
-            <div key={i} class="plain-text">{b.text || ""}</div>
+            <div key={i} class="plain-text">{txt}</div>
           );
         }
         if (b.type === "refusal") {
@@ -158,7 +243,16 @@ export function ContentBlocks({
             </div>
           );
         }
+        if (b.type === "file") {
+          if (markdown && b.vfs_path && combinedText.includes(`vfs://${b.vfs_path}`)) {
+            return null;
+          }
+          return <AuthFileCard key={i} block={b} />;
+        }
         if ((b.type === "image" || b.type === "audio" || b.type === "video") && b.attachment_id) {
+          if (markdown && b.vfs_path && combinedText.includes(`vfs://${b.vfs_path}`)) {
+            return null;
+          }
           return (
             <AuthMedia
               key={i}
@@ -1165,7 +1259,7 @@ export function Timeline({
               }}
             >
               <div class="user-bubble">
-                <ContentBlocks blocks={item.payload?.content} onPreviewImage={setLightboxId} />
+                <ContentBlocks blocks={item.payload?.content} markdown onPreviewImage={setLightboxId} />
               </div>
               {(isWithdrawn || isQueued || msgText || canFork || userTime || originLabel) && (
                 <div class="msg-foot">

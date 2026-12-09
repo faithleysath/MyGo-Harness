@@ -153,34 +153,38 @@ export function CommandPalette({
       });
     }
 
-    // 4. Remote Canvas Nodes & Commits
+    // 4. Remote Workspace Blocks & Commits
     const canvasItems = remoteResults
-      .filter((r) => r.type === "node" || r.type === "commit")
+      .filter((r) => r.type === "block" || r.type === "commit")
       .slice(0, q ? 12 : 6);
 
     const kindBadge = (k?: string) =>
-      k === "note"
-        ? t("Note")
+      k === "doc"
+        ? locale === "zh"
+          ? "文档"
+          : "Doc"
         : k === "artifact"
           ? t("Artifact")
-          : k === "table"
-            ? t("Table")
-            : k === "attachment"
-              ? t("Attachment")
+          : k === "file"
+            ? locale === "zh"
+              ? "文件"
+              : "File"
+            : k === "canvas"
+              ? locale === "zh"
+                ? "画布"
+                : "Canvas"
               : k === "turn"
                 ? t("Turn")
                 : k === "checkpoint"
                   ? t("Checkpoint")
-                  : k === "revert"
-                    ? t("Revert")
-                    : k || t("Node");
+                  : k || t("Node");
 
     const kindIcon = (r: GraphSearchResult): IconName => {
       if (r.type === "commit") return "gitBranch";
       if (r.kind === "artifact") return "spark";
-      if (r.kind === "note") return "fileText";
-      if (r.kind === "table") return "table";
-      if (r.kind === "attachment") return "paperclip";
+      if (r.kind === "doc") return "fileText";
+      if (r.kind === "file") return "paperclip";
+      if (r.kind === "canvas") return "network";
       return "box";
     };
 
@@ -194,8 +198,8 @@ export function CommandPalette({
         badge: kindBadge(item.kind),
         onSelect: () => {
           onClose();
-          if (item.type === "node") {
-            onLocateNode(item.node_id || item.id);
+          if (item.type === "block") {
+            onLocateNode(item.block_id || item.id);
           } else {
             onLocateCommit(item.card_id || item.id, item.commit_id);
           }

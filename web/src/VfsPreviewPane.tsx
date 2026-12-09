@@ -13,15 +13,17 @@ import { HighlightedCode } from "./highlight.tsx";
 import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
 import { Markdown } from "./markdown.tsx";
-import type { VfsEntryInfo, VfsReadResp } from "./types.ts";
+import type { VfsEntryInfo, VfsReadResp, VfsSnapshotView } from "./types.ts";
 import { ActionMenu, EmptyState, SkeletonLines, Spinner } from "./ui.tsx";
 import type { ActionMenuItem } from "./ui.tsx";
 import {
   arrayBufferToBase64,
   classifyVfsEntry,
   formatVfsTime,
+  isCsvFile,
   MAX_INLINE_TEXT_BYTES,
   MAX_VFS_FILE_BYTES,
+  parseCsv,
 } from "./vfsUtils.ts";
 
 export interface FolderStats {
@@ -94,6 +96,11 @@ export function VfsPreviewPane({
   const [wrapLines, setWrapLines] = useState(true);
   const [saving, setSaving] = useState(false);
   const [replacing, setReplacing] = useState(false);
+
+  // Manual VFS snapshots for any file or folder
+  const [snapshots, setSnapshots] = useState<VfsSnapshotView[]>([]);
+  const [snapBusy, setSnapBusy] = useState(false);
+  const [snapsOpen, setSnapsOpen] = useState(false);
 
   const replaceInputRef = useRef<HTMLInputElement>(null);
   const editorRef = useRef<HTMLTextAreaElement>(null);
@@ -251,10 +258,65 @@ export function VfsPreviewPane({
     return () => ac.abort();
   }, [
     singleEntry?.path,
-    singleEntry?.rev,
+    singleEntry?.content_hash,
+    singleEntry?.updated_at,
     singleEntry?.entry_type,
     forceLoadLarge,
   ]);
+
+  const loadSnapshots = async (targetPath: string) => {
+    try {
+      const res = await apiFetch<{ snapshots: VfsSnapshotView[] }>(
+        `/vfs/snapshots?path=${encodeURIComponent(targetPath)}`
+      );
+      setSnapshots(res.snapshots || []);
+    } catch {
+      setSnapshots([]);
+    }
+  };
+
+  useEffect(() => {
+    if (!singleEntry) {
+      setSnapshots([]);
+      setSnapsOpen(false);
+      return;
+    }
+    void loadSnapshots(singleEntry.path);
+  }, [singleEntry?.path, singleEntry?.updated_at]);
+
+  const handleCreateVfsSnapshot = async (targetPath: string) => {
+    if (snapBusy) return;
+    setSnapBusy(true);
+    try {
+      const label = `Snapshot #${snapshots.length + 1}`;
+      await apiFetch("/vfs/snapshots", { method: "POST", body: { path: targetPath, label } });
+      await loadSnapshots(targetPath);
+      setSnapsOpen(true);
+      onToast(zh ? `已为 ${targetPath} 创建快照` : `Snapshot saved for ${targetPath}`, "ok");
+    } catch (e) {
+      onToast(errorMessage(e), "danger");
+    } finally {
+      setSnapBusy(false);
+    }
+  };
+
+  const handleRestoreVfsSnapshot = async (snap: VfsSnapshotView, targetPath: string) => {
+    if (snapBusy) return;
+    setSnapBusy(true);
+    try {
+      await apiFetch(`/vfs/snapshots/${encodeURIComponent(snap.id)}/restore`, {
+        method: "POST",
+        body: { path: targetPath },
+      });
+      await loadSnapshots(targetPath);
+      if (singleEntry) onSaved({ ...singleEntry, updated_at: Date.now() });
+      onToast(zh ? `已恢复快照：${snap.label || snap.id}` : `Restored snapshot: ${snap.label || snap.id}`, "ok");
+    } catch (e) {
+      onToast(errorMessage(e), "danger");
+    } finally {
+      setSnapBusy(false);
+    }
+  };
 
   // Live safe SVG image preview from UTF-8 content (never executes scripts inside <img>)
   const svgPreviewUrl = useMemo(() => {
@@ -565,6 +627,35 @@ export function VfsPreviewPane({
             </div>
             <button
               type="button"
+              class="btn-ghost btn-sm"
+              disabled={snapBusy}
+              onClick={() => void handleCreateVfsSnapshot(singleEntry.path)}
+            >
+              <Icon n="history" s={13} />
+              <span>{zh ? `打目录快照 (${snapshots.length})` : `Snapshot folder (${snapshots.length})`}</span>
+            </button>
+            {snapshots.length > 0 && (
+              <div class="vfs-snap-list">
+                {snapshots.slice(0, 6).map((s) => (
+                  <div key={s.id} class="vfs-snap-row">
+                    <div class="truncate" style="min-width:0;flex:1">
+                      <div class="xs truncate">{s.label || s.id.slice(0, 12)}</div>
+                      <div class="xs muted mono">{formatAbsTime(s.created_at)} · {s.files.length} files</div>
+                    </div>
+                    <button
+                      type="button"
+                      class="btn-ghost btn-xs"
+                      disabled={snapBusy}
+                      onClick={() => void handleRestoreVfsSnapshot(s, singleEntry.path)}
+                    >
+                      {zh ? "恢复" : "Restore"}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <button
+              type="button"
               class="btn-danger-muted btn-sm"
               onClick={() => onDeleteEntries([singleEntry])}
             >
@@ -723,6 +814,15 @@ export function VfsPreviewPane({
           )}
           <button
             type="button"
+            class={`btn-icon btn-xs ${snapsOpen ? "is-active-toggle" : ""}`}
+            title={zh ? `快照 (${snapshots.length})` : `Snapshots (${snapshots.length})`}
+            aria-label={zh ? "快照" : "Snapshots"}
+            onClick={() => setSnapsOpen((v) => !v)}
+          >
+            <Icon n="history" s={13} />
+          </button>
+          <button
+            type="button"
             class="btn-icon btn-xs"
             title={t("Download")}
             aria-label={t("Download")}
@@ -802,9 +902,49 @@ export function VfsPreviewPane({
               </button>
             )}
             <span class="xs muted mono tnum">
-              {formatBytesCompact(meta.byte_len)} · rev {meta.rev}
+              {formatBytesCompact(meta.byte_len)}
+              {meta.content_hash ? ` · ${meta.content_hash.slice(0, 8)}` : ""}
             </span>
           </div>
+        </div>
+      )}
+
+      {snapsOpen && (
+        <div class="vfs-snap-drawer">
+          <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:6px">
+            <span class="xs muted">{zh ? `手动快照 (${snapshots.length})` : `Manual Snapshots (${snapshots.length})`}</span>
+            <button
+              type="button"
+              class="btn-primary btn-xs"
+              disabled={snapBusy}
+              onClick={() => void handleCreateVfsSnapshot(meta.path)}
+            >
+              <Icon n="plus" s={11} />
+              <span>{zh ? "打快照" : "Save Snapshot"}</span>
+            </button>
+          </div>
+          {snapshots.length === 0 ? (
+            <div class="xs muted">{zh ? "暂无快照，点击右上角创建不可变快照。" : "No snapshots yet."}</div>
+          ) : (
+            <div class="vfs-snap-list">
+              {snapshots.slice(0, 8).map((s) => (
+                <div key={s.id} class="vfs-snap-row">
+                  <div class="truncate" style="min-width:0;flex:1">
+                    <div class="xs truncate">{s.label || s.id.slice(0, 12)}</div>
+                    <div class="xs muted mono">{formatAbsTime(s.created_at)}</div>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn-ghost btn-xs"
+                    disabled={snapBusy}
+                    onClick={() => void handleRestoreVfsSnapshot(s, meta.path)}
+                  >
+                    {zh ? "恢复" : "Restore"}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -923,10 +1063,6 @@ export function VfsPreviewPane({
                 <span class="muted">{t("Size")}</span>
                 <span class="mono tnum">{formatBytesCompact(meta.byte_len)}</span>
               </div>
-              <div class="vfs-meta-row">
-                <span class="muted">{t("Revision")}</span>
-                <span class="mono tnum">rev {meta.rev}</span>
-              </div>
               {meta.content_hash && (
                 <div class="vfs-meta-row">
                   <span class="muted">BLAKE3</span>
@@ -998,6 +1134,34 @@ export function VfsPreviewPane({
               />
             )}
           </div>
+        ) : isCsvFile(meta.name, meta.mime_type) && content.trim() ? (
+          (() => {
+            const parsed = parseCsv(content);
+            return (
+              <div class="vfs-md-preview">
+                <div class="md-table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        {parsed.headers.map((h, i) => (
+                          <th key={i}>{h}</th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {parsed.rows.slice(0, 200).map((r, ri) => (
+                        <tr key={ri}>
+                          {parsed.headers.map((_, ci) => (
+                            <td key={ci}>{r[ci] ?? ""}</td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            );
+          })()
         ) : (
           <div class="vfs-code-preview">
             {content ? (

@@ -87,22 +87,28 @@ impl Prefix for Commit {
     const LABEL: &'static str = "cmt";
 }
 
-pub enum CanvasNode {}
-impl Prefix for CanvasNode {
-    const PREFIX: &'static [u8; 3] = b"cnd";
-    const LABEL: &'static str = "cnd";
+pub enum Block {}
+impl Prefix for Block {
+    const PREFIX: &'static [u8; 3] = b"blk";
+    const LABEL: &'static str = "blk";
 }
 
-pub enum NodeComment {}
-impl Prefix for NodeComment {
-    const PREFIX: &'static [u8; 3] = b"ncm";
-    const LABEL: &'static str = "ncm";
+pub enum BlockComment {}
+impl Prefix for BlockComment {
+    const PREFIX: &'static [u8; 3] = b"bcm";
+    const LABEL: &'static str = "bcm";
 }
 
-pub enum ArtifactSnapshot {}
-impl Prefix for ArtifactSnapshot {
-    const PREFIX: &'static [u8; 3] = b"asn";
-    const LABEL: &'static str = "asn";
+pub enum VfsSnapshot {}
+impl Prefix for VfsSnapshot {
+    const PREFIX: &'static [u8; 3] = b"vsn";
+    const LABEL: &'static str = "vsn";
+}
+
+pub enum Pointer {}
+impl Prefix for Pointer {
+    const PREFIX: &'static [u8; 3] = b"ptr";
+    const LABEL: &'static str = "ptr";
 }
 
 pub type ProviderId = Id<Provider>;
@@ -113,9 +119,10 @@ pub type CallId = Id<Call>;
 pub type AttachmentId = Id<Attachment>;
 pub type ItemId = Id<Item>;
 pub type CommitId = Id<Commit>;
-pub type CanvasNodeId = Id<CanvasNode>;
-pub type NodeCommentId = Id<NodeComment>;
-pub type ArtifactSnapshotId = Id<ArtifactSnapshot>;
+pub type BlockId = Id<Block>;
+pub type BlockCommentId = Id<BlockComment>;
+pub type VfsSnapshotId = Id<VfsSnapshot>;
+pub type PointerId = Id<Pointer>;
 
 pub struct Id<K: Prefix> {
     bytes: [u8; 30],
@@ -241,7 +248,7 @@ pub(crate) fn observe_id<K: Prefix>(id: Id<K>) {
 
 /// Advances the monotonic UUIDv7 generator past all TypeIDs and cursors already committed in SQLite.
 pub fn seed_from_db(conn: &Connection) -> Result<()> {
-    const QUERIES: [&str; 11] = [
+    const QUERIES: [&str; 12] = [
         "SELECT max(id) FROM llm_providers",
         "SELECT max(id) FROM llm_models",
         "SELECT max(id) FROM mcp_servers",
@@ -250,9 +257,10 @@ pub fn seed_from_db(conn: &Connection) -> Result<()> {
         "SELECT max(id) FROM attachments",
         "SELECT max(id) FROM items",
         "SELECT max(id) FROM commits",
-        "SELECT max(id) FROM canvas_nodes",
-        "SELECT max(id) FROM node_comments",
-        "SELECT max(id) FROM artifact_snapshots",
+        "SELECT max(id) FROM blocks",
+        "SELECT max(id) FROM block_comments",
+        "SELECT max(id) FROM vfs_snapshots",
+        "SELECT max(id) FROM context_pointers",
     ];
     for sql in QUERIES {
         let max_id: Option<String> = conn.query_row(sql, [], |r| r.get(0))?;

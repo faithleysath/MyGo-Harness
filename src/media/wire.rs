@@ -57,6 +57,7 @@ struct MemoKey {
     provider_id: ProviderId,
     model_key: String,
     system_hash: [u8; 32],
+    modalities_hash: [u8; 32],
 }
 
 // Completed pages are immutable. Only the short last page is filled on extension.
@@ -434,19 +435,20 @@ impl Page {
     fn responses_message(
         &mut self,
         conn: &Connection,
+        modalities: &Value,
         kind: &str,
         mut payload: Value,
     ) -> Result<()> {
-        if kind == "node_snapshot" {
+        if kind == "context_snapshot" {
             let parts = payload["content"]
                 .as_array()
-                .ok_or_else(|| Error::bad("missing node_snapshot content"))?;
+                .ok_or_else(|| Error::bad("missing context_snapshot content"))?;
             self.json.extend_from_slice(br#"{"content":["#);
             for (i, part) in parts.iter().enumerate() {
                 if i > 0 {
                     self.json.push(b',');
                 }
-                self.part(conn, Protocol::OpenaiResponses, part)
+                self.part(conn, Protocol::OpenaiResponses, modalities, part)
                     .map_err(|e| at_part(i, e))?;
             }
             self.json.extend_from_slice(br#"],"role":"user"}"#);
@@ -476,7 +478,7 @@ impl Page {
             self.json.push(b'}');
             for (i, part) in parts.iter().enumerate() {
                 self.json.push(b',');
-                self.part(conn, Protocol::OpenaiResponses, part)
+                self.part(conn, Protocol::OpenaiResponses, modalities, part)
                     .map_err(|e| at_part(i + 1, e))?;
             }
             self.json.extend_from_slice(br#"],"role":"user"}"#);
@@ -515,12 +517,12 @@ impl Page {
                 if tool
                     && !matches!(
                         part["type"].as_str(),
-                        Some("text" | "image" | "audio" | "video")
+                        Some("text" | "image" | "audio" | "video" | "file")
                     )
                 {
                     self.value(part)?;
                 } else {
-                    self.part(conn, Protocol::OpenaiResponses, part)
+                    self.part(conn, Protocol::OpenaiResponses, modalities, part)
                         .map_err(|e| at_part(index, e))?;
                 }
             }
@@ -533,6 +535,7 @@ impl Page {
     fn responses(
         &mut self,
         conn: &Connection,
+        modalities: &Value,
         kind: &str,
         row: &Row<'_>,
         provider_id: ProviderId,
@@ -544,11 +547,11 @@ impl Page {
                 | "function_call_output"
                 | "codemode_event"
                 | "external_event"
-                | "node_snapshot"
+                | "context_snapshot"
                 | "checkpoint"
         ) {
             self.json.push(b','); // the Responses prefix already contains the developer message
-            return self.responses_message(conn, kind, row.get(2)?);
+            return self.responses_message(conn, modalities, kind, row.get(2)?);
         }
         let mut payload: Value = row.get(2)?;
         let source_proto = payload.get("protocol").and_then(Value::as_str);
@@ -670,6 +673,7 @@ struct History {
     protocol: Protocol,
     provider_id: ProviderId,
     model_key: String,
+    modalities: Value,
     cache_ttl: Option<String>,
     prev_cache_end: Option<i64>,
     ephemeral_tail: Option<Vec<Value>>,
@@ -856,8 +860,15 @@ impl History {
             page.last_mark_suffix_len = 0;
             let mark = self.protocol == Protocol::AnthropicMessages
                 && self.prev_cache_end == Some(self.after);
-            self.messages
-                .result(page, conn, payload, false, mark, self.cache_ttl.as_deref())?;
+            self.messages.result(
+                page,
+                conn,
+                &self.modalities,
+                payload,
+                false,
+                mark,
+                self.cache_ttl.as_deref(),
+            )?;
             self.hash_row(page, self.after, start, page.blobs.len());
             self.pass = Pass::Items;
             *peek = Lookahead::Empty;
@@ -874,7 +885,14 @@ impl History {
         let start_blobs = page.blobs.len();
         page.last_mark_suffix_len = 0;
         if matches!(self.protocol, Protocol::OpenaiResponses) {
-            page.responses(conn, kind, row, self.provider_id, &self.model_key)?;
+            page.responses(
+                conn,
+                &self.modalities,
+                kind,
+                row,
+                self.provider_id,
+                &self.model_key,
+            )?;
         } else {
             let call: Option<CallId> = row.get(3)?;
             let anthropic = matches!(self.protocol, Protocol::AnthropicMessages);
@@ -898,6 +916,7 @@ impl History {
                     self.messages.item(
                         page,
                         conn,
+                        &self.modalities,
                         kind,
                         &payload,
                         call,
@@ -928,6 +947,7 @@ impl History {
                         self.messages.item(
                             page,
                             conn,
+                            &self.modalities,
                             kind,
                             &row.get(2)?,
                             call,
@@ -949,6 +969,7 @@ impl History {
                         && self.messages.result(
                             page,
                             conn,
+                            &self.modalities,
                             &row.get(2)?,
                             false,
                             mark_cache,
@@ -960,8 +981,15 @@ impl History {
                 }
                 Pass::Media { .. } => {
                     if kind == "function_call_output" {
-                        self.messages
-                            .result(page, conn, &row.get(2)?, true, false, cache_ttl)?;
+                        self.messages.result(
+                            page,
+                            conn,
+                            &self.modalities,
+                            &row.get(2)?,
+                            true,
+                            false,
+                            cache_ttl,
+                        )?;
                     }
                 }
             }
@@ -1219,6 +1247,7 @@ pub(crate) struct WireRequest {
     pub end: i64,
     pub head: Option<CommitId>,
     pub system_hash: [u8; 32],
+    pub modalities: Value,
     pub ephemeral_tail: Option<Vec<Value>>,
     pub prefix: Vec<u8>,
     pub protocol: Protocol,
@@ -1284,12 +1313,14 @@ pub(crate) async fn messages_input(db: Db, mut req: WireRequest) -> Result<Built
         });
     }
     let prev_cache_end = req.prev_cache_end.filter(|&p| p > 0 && p < req.end);
+    let modalities_hash = *blake3::hash(req.modalities.to_string().as_bytes()).as_bytes();
     let memo_key = MemoKey {
         bid: req.bid,
         protocol: req.protocol,
         provider_id: req.provider_id,
         model_key: req.model_key.clone(),
         system_hash: req.system_hash,
+        modalities_hash,
     };
     let candidate = {
         let mut cache = wire_memo().lock().unwrap();
@@ -1310,6 +1341,7 @@ pub(crate) async fn messages_input(db: Db, mut req: WireRequest) -> Result<Built
         protocol: req.protocol,
         provider_id: req.provider_id,
         model_key: req.model_key,
+        modalities: req.modalities,
         cache_ttl: req.cache_ttl.clone(),
         prev_cache_end,
         ephemeral_tail: req.ephemeral_tail,

@@ -1,11 +1,13 @@
+import type { VNode } from "preact";
 import type { RefObject } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { PROXIED_NODE_ID, formatAbsTime, nodeWebuiUrl } from "./api.ts";
-import { dateGroupLabelLoc, formatRelTimeLoc, statusText, useI18n } from "./i18n.ts";
+import { formatRelTimeLoc, statusText, useI18n } from "./i18n.ts";
 import { BrandMark, Icon } from "./Icons.tsx";
 import type { SettingsTabId } from "./Settings.tsx";
 import type {
   BranchInfo,
+  CanvasTreeItem,
   ClusterStatus,
   SseStatus,
   ThemePref,
@@ -35,6 +37,8 @@ export interface SidebarExtMount {
 }
 
 export interface SidebarProps {
+  canvases: CanvasTreeItem[];
+  activeCanvasId: string | null;
   branches: BranchInfo[];
   extMounts?: SidebarExtMount[];
   activeExtKey?: string | null;
@@ -52,6 +56,11 @@ export interface SidebarProps {
   themePref: ThemePref;
   searchInputRef: RefObject<HTMLInputElement | null>;
   onSelectBranch: (id: string) => void;
+  onSelectCanvas: (canvasId: string, openCanvasView?: boolean) => void;
+  onCreateCanvas: (parentId?: string | null) => void;
+  onRenameCanvas: (canvasId: string, title: string) => void;
+  onRequestDeleteCanvas: (canvas: CanvasTreeItem) => void;
+  onCreateBranchInCanvas?: (canvasId: string) => void;
   onNavigateRoute: (route: Exclude<WorkspaceRoute, "branch">) => void;
   onSelectExt?: (mount: SidebarExtMount) => void;
   onCreate: () => void;
@@ -70,6 +79,8 @@ export interface SidebarProps {
 }
 
 export function Sidebar({
+  canvases,
+  activeCanvasId,
   branches,
   extMounts,
   activeExtKey,
@@ -87,6 +98,11 @@ export function Sidebar({
   themePref,
   searchInputRef,
   onSelectBranch,
+  onSelectCanvas,
+  onCreateCanvas,
+  onRenameCanvas,
+  onRequestDeleteCanvas,
+  onCreateBranchInCanvas,
   onNavigateRoute,
   onSelectExt,
   onCreate,
@@ -104,8 +120,11 @@ export function Sidebar({
   onClose,
 }: SidebarProps) {
   const { locale, t } = useI18n();
+  const zh = locale === "zh";
   const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renamingCanvasId, setRenamingCanvasId] = useState<string | null>(null);
   const [renameVal, setRenameVal] = useState("");
+  const [collapsedCanvases, setCollapsedCanvases] = useState<Set<string>>(() => new Set());
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [query, setQuery] = useState("");
   const [resizing, setResizing] = useState(false);
@@ -117,6 +136,7 @@ export function Sidebar({
   const ime = useImeGuard();
 
   const startRename = (b: BranchInfo) => {
+    setRenamingCanvasId(null);
     setRenamingId(b.id);
     setRenameVal(b.title || "");
     requestAnimationFrame(() => {
@@ -131,6 +151,33 @@ export function Sidebar({
     if (next !== b.title) {
       onRenameBranch?.(b.id, next);
     }
+  };
+
+  const startRenameCanvas = (c: CanvasTreeItem) => {
+    setRenamingId(null);
+    setRenamingCanvasId(c.id);
+    setRenameVal(c.title || "");
+    requestAnimationFrame(() => {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    });
+  };
+
+  const commitRenameCanvas = (c: CanvasTreeItem) => {
+    const next = renameVal.trim();
+    setRenamingCanvasId(null);
+    if (next && next !== c.title) {
+      onRenameCanvas(c.id, next);
+    }
+  };
+
+  const toggleCanvasExpand = (cid: string) => {
+    setCollapsedCanvases((prev) => {
+      const next = new Set(prev);
+      if (next.has(cid)) next.delete(cid);
+      else next.add(cid);
+      return next;
+    });
   };
 
   useEffect(() => {
@@ -188,6 +235,32 @@ export function Sidebar({
   ).length;
 
   const q = query.trim().toLowerCase();
+
+  // Build nested Canvas directory tree (root canvases -> child sub-canvases -> conversation branches ONLY)
+  const { rootCanvases, childCanvasesByParent, branchesByCanvas } = useMemo(() => {
+    const validIds = new Set(canvases.map((c) => c.id));
+    const roots: CanvasTreeItem[] = [];
+    const byParent = new Map<string, CanvasTreeItem[]>();
+    for (const c of canvases) {
+      if (c.parent_id && validIds.has(c.parent_id)) {
+        const list = byParent.get(c.parent_id) || [];
+        list.push(c);
+        byParent.set(c.parent_id, list);
+      } else {
+        roots.push(c);
+      }
+    }
+    const defaultRootId = roots[0]?.id || canvases[0]?.id || "";
+    const byCanvas = new Map<string, BranchInfo[]>();
+    for (const b of sorted) {
+      const targetCid = b.canvas_id && validIds.has(b.canvas_id) ? b.canvas_id : defaultRootId;
+      const list = byCanvas.get(targetCid) || [];
+      list.push(b);
+      byCanvas.set(targetCid, list);
+    }
+    return { rootCanvases: roots, childCanvasesByParent: byParent, branchesByCanvas: byCanvas };
+  }, [canvases, sorted]);
+
   const filtered = q
     ? sorted.filter((b) => {
         const title = (b.title || t("Untitled branch")).toLowerCase();
@@ -195,11 +268,51 @@ export function Sidebar({
       })
     : sorted;
 
-  const uniqueGroups = new Set(
-    filtered.map((s) => dateGroupLabelLoc(s.updated_at || s.created_at, locale))
-  );
-  const showGroups = uniqueGroups.size > 1;
-  let lastGroup = "";
+  const buildCanvasContextItems = (c: CanvasTreeItem): ContextMenuItem[] => [
+    {
+      key: "open-canvas",
+      label: zh ? "打开画布视角" : "Open Canvas View",
+      icon: "network",
+      onSelect: () => {
+        onSelectCanvas(c.id, true);
+        onClose();
+      },
+    },
+    {
+      key: "new-chat",
+      label: zh ? "在此画布新建对话" : "New Chat here",
+      icon: "chat",
+      onSelect: () => {
+        if (onCreateBranchInCanvas) onCreateBranchInCanvas(c.id);
+        else {
+          onSelectCanvas(c.id, false);
+          onCreate();
+        }
+        onClose();
+      },
+    },
+    {
+      key: "new-sub",
+      label: zh ? "新建子画布" : "New Sub-Canvas",
+      icon: "folderPlus",
+      onSelect: () => onCreateCanvas(c.id),
+    },
+    {
+      key: "rename",
+      label: t("Rename"),
+      icon: "pencil",
+      onSelect: () => startRenameCanvas(c),
+    },
+    { type: "separator", key: "sep-c-del" },
+    {
+      key: "delete",
+      label: zh ? "删除画布" : "Delete Canvas",
+      icon: "trash",
+      danger: true,
+      disabled: canvases.length <= 1,
+      onSelect: () => onRequestDeleteCanvas(c),
+    },
+  ];
 
   const themeLabel =
     themePref === "system" ? t("System") : themePref === "dark" ? t("Dark") : t("Light");
@@ -535,30 +648,41 @@ export function Sidebar({
 
           <div class="sidebar-section-head">
             <span class="sidebar-section-label row gap-1">
-              <span>{t("Conversations")}</span>
+              <span>{zh ? "画布与对话" : "Canvases & Chats"}</span>
               {runningCount > 0 && (
                 <span class="pill pill-running xs mono">{runningCount}</span>
               )}
             </span>
-            {(branches.length > 3 || searchOpen || query) && (
+            <div class="row gap-1">
               <button
                 type="button"
-                class={`btn-icon btn-xs ${searchOpen || query ? "active-icon" : ""}`}
-                title={t("Filter branches")}
-                aria-label={t("Filter branches")}
-                onClick={() => {
-                  const next = !(searchOpen || Boolean(query));
-                  onSetSearchOpen(next);
-                  if (!next) setQuery("");
-                  else requestAnimationFrame(() => searchInputRef.current?.focus());
-                }}
+                class="btn-icon btn-xs"
+                title={zh ? "新建根画布" : "New root canvas"}
+                aria-label={zh ? "新建根画布" : "New root canvas"}
+                onClick={() => onCreateCanvas(null)}
               >
-                <Icon n="search" s={13} />
+                <Icon n="folderPlus" s={13} />
               </button>
-            )}
+              {(branches.length > 3 || canvases.length > 1 || searchOpen || query) && (
+                <button
+                  type="button"
+                  class={`btn-icon btn-xs ${searchOpen || query ? "active-icon" : ""}`}
+                  title={t("Filter branches")}
+                  aria-label={t("Filter branches")}
+                  onClick={() => {
+                    const next = !(searchOpen || Boolean(query));
+                    onSetSearchOpen(next);
+                    if (!next) setQuery("");
+                    else requestAnimationFrame(() => searchInputRef.current?.focus());
+                  }}
+                >
+                  <Icon n="search" s={13} />
+                </button>
+              )}
+            </div>
           </div>
 
-          {(searchOpen || query) && branches.length > 0 && (
+          {(searchOpen || query) && (branches.length > 0 || canvases.length > 0) && (
             <div class="search-wrap">
               <div class="search-box">
                 <Icon n="search" s={13} />
@@ -566,7 +690,7 @@ export function Sidebar({
                   ref={searchInputRef}
                   type="text"
                   value={query}
-                  placeholder={t("Filter branches…")}
+                  placeholder={zh ? "筛选画布或对话…" : "Filter canvases or chats…"}
                   onInput={(e) => setQuery(e.currentTarget.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Escape") {
@@ -591,37 +715,29 @@ export function Sidebar({
           )}
 
           <div class="session-list no-scrollbar">
-            {sorted.length === 0 && (
-              <div class="empty-hint">{t("No branches yet.")}</div>
-            )}
-            {sorted.length > 0 && filtered.length === 0 && (
-              <div class="empty-hint">{t("No matching branches")}</div>
-            )}
-            {filtered.map((b) => {
-              const active = route === "branch" && !activeExtKey && b.id === activeId;
-              const busy = b.status === "running" || b.status === "pausing";
-              const occupied = busy || Boolean(b.runner_node_id);
-              const runnerName = b.runner_node_id
-                ? nodeNameById?.get(b.runner_node_id) || b.runner_node_id.slice(0, 8)
-                : "";
-              const isRemoteRunner = Boolean(runnerName && b.runner_node_id !== selfId);
-              const dotClass =
-                b.status === "paused" && b.last_error ? "dot-error" : `dot-${b.status}`;
-              const group = dateGroupLabelLoc(b.updated_at || b.created_at, locale);
-              const showGroup = showGroups && group !== lastGroup;
-              lastGroup = group;
-              const baseStatus = runnerName
-                ? `${statusText(b.status, locale)} @${runnerName}`
-                : statusText(b.status, locale);
-              const displayTitle = b.title || t("Untitled branch");
-              const tip = b.last_error ? `${baseStatus}: ${b.last_error}` : displayTitle;
-              const isRenaming = renamingId === b.id;
+            {(() => {
+              const renderBranchRow = (b: BranchInfo, depth: number): VNode => {
+                const active = route === "branch" && !activeExtKey && b.id === activeId;
+                const busy = b.status === "running" || b.status === "pausing";
+                const occupied = busy || Boolean(b.runner_node_id);
+                const runnerName = b.runner_node_id
+                  ? nodeNameById?.get(b.runner_node_id) || b.runner_node_id.slice(0, 8)
+                  : "";
+                const isRemoteRunner = Boolean(runnerName && b.runner_node_id !== selfId);
+                const dotClass =
+                  b.status === "paused" && b.last_error ? "dot-error" : `dot-${b.status}`;
+                const baseStatus = runnerName
+                  ? `${statusText(b.status, locale)} @${runnerName}`
+                  : statusText(b.status, locale);
+                const displayTitle = b.title || t("Untitled branch");
+                const tip = b.last_error ? `${baseStatus}: ${b.last_error}` : displayTitle;
+                const isRenaming = renamingId === b.id;
 
-              return (
-                <div key={b.id}>
-                  {showGroup && <div class="session-group-label">{group}</div>}
+                return (
                   <div
+                    key={b.id}
                     class={`session-item ${active ? "active" : ""}`}
+                    style={`padding-left:${depth * 14}px`}
                     onContextMenu={(e) => {
                       if (shouldAllowNativeContextMenu(e)) return;
                       e.preventDefault();
@@ -707,9 +823,174 @@ export function Sidebar({
                       </>
                     )}
                   </div>
-                </div>
-              );
-            })}
+                );
+              };
+
+              if (q) {
+                const matchedCanvases = canvases.filter((c) =>
+                  (c.title || "").toLowerCase().includes(q)
+                );
+                if (matchedCanvases.length === 0 && filtered.length === 0) {
+                  return <div class="empty-hint">{t("No matching branches")}</div>;
+                }
+                return (
+                  <>
+                    {matchedCanvases.map((c) => (
+                      <div
+                        key={c.id}
+                        class={`canvas-tree-row ${route === "canvas" && activeCanvasId === c.id ? "active" : ""}`}
+                      >
+                        <button
+                          type="button"
+                          class="canvas-tree-btn"
+                          onClick={() => {
+                            onSelectCanvas(c.id, true);
+                            onClose();
+                          }}
+                        >
+                          <Icon n="network" s={13} />
+                          <span class="truncate">{c.title || (zh ? "未命名画布" : "Untitled Canvas")}</span>
+                        </button>
+                      </div>
+                    ))}
+                    {filtered.map((b) => renderBranchRow(b, 0))}
+                  </>
+                );
+              }
+
+              if (rootCanvases.length === 0) {
+                return sorted.length === 0 ? (
+                  <div class="empty-hint">{t("No branches yet.")}</div>
+                ) : (
+                  sorted.map((b) => renderBranchRow(b, 0))
+                );
+              }
+
+              const renderCanvasNode = (c: CanvasTreeItem, depth: number): VNode => {
+                const subCanvases = childCanvasesByParent.get(c.id) || [];
+                const cBranches = branchesByCanvas.get(c.id) || [];
+                const isExpanded = !collapsedCanvases.has(c.id);
+                const isActiveCanvas =
+                  !activeExtKey && activeCanvasId === c.id && route === "canvas";
+                const isRenaming = renamingCanvasId === c.id;
+                const displayTitle = c.title || (zh ? "未命名画布" : "Untitled Canvas");
+                const hasChildren = subCanvases.length > 0 || cBranches.length > 0;
+
+                return (
+                  <div key={c.id} class="canvas-tree-node">
+                    <div
+                      class={`canvas-tree-row ${isActiveCanvas ? "active" : ""} ${activeCanvasId === c.id ? "is-current-scope" : ""}`}
+                      style={`padding-left:${depth * 14 + 4}px`}
+                      onContextMenu={(e) => {
+                        if (shouldAllowNativeContextMenu(e)) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setCtxMenu({
+                          x: e.clientX,
+                          y: e.clientY,
+                          ariaLabel: displayTitle,
+                          items: buildCanvasContextItems(c),
+                        });
+                      }}
+                    >
+                      <button
+                        type="button"
+                        class="canvas-tree-chev"
+                        aria-label={isExpanded ? "Collapse" : "Expand"}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleCanvasExpand(c.id);
+                        }}
+                        style={{ opacity: hasChildren ? 1 : 0.3 }}
+                      >
+                        <Icon n={isExpanded ? "chevronDown" : "chevron"} s={12} />
+                      </button>
+
+                      {isRenaming ? (
+                        <input
+                          ref={renameInputRef}
+                          type="text"
+                          class="session-rename-input"
+                          value={renameVal}
+                          onCompositionStart={ime.onCompositionStart}
+                          onCompositionEnd={ime.onCompositionEnd}
+                          onInput={(e) => setRenameVal(e.currentTarget.value)}
+                          onBlur={() => commitRenameCanvas(c)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && !ime.isImeEnter(e)) {
+                              e.preventDefault();
+                              e.currentTarget.blur();
+                            } else if (e.key === "Escape") {
+                              e.preventDefault();
+                              setRenamingCanvasId(null);
+                            }
+                          }}
+                        />
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            class="canvas-tree-btn"
+                            title={displayTitle}
+                            onClick={() => {
+                              onSelectCanvas(c.id, true);
+                              onClose();
+                            }}
+                          >
+                            <Icon n="network" s={13} />
+                            <span class="truncate">{displayTitle}</span>
+                          </button>
+                          <div class="canvas-tree-actions">
+                            <button
+                              type="button"
+                              class="btn-icon btn-xs"
+                              title={zh ? "在此画布新建对话" : "New chat in canvas"}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (onCreateBranchInCanvas) onCreateBranchInCanvas(c.id);
+                                else {
+                                  onSelectCanvas(c.id, false);
+                                  onCreate();
+                                }
+                                onClose();
+                              }}
+                            >
+                              <Icon n="plus" s={12} />
+                            </button>
+                            <button
+                              type="button"
+                              class="btn-icon btn-xs"
+                              title={t("More actions")}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                setCtxMenu({
+                                  x: Math.round(rect.left),
+                                  y: Math.round(rect.bottom + 4),
+                                  ariaLabel: displayTitle,
+                                  items: buildCanvasContextItems(c),
+                                });
+                              }}
+                            >
+                              <Icon n="more" s={12} />
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+
+                    {isExpanded && (
+                      <div class="canvas-tree-children">
+                        {subCanvases.map((child) => renderCanvasNode(child, depth + 1))}
+                        {cBranches.map((b) => renderBranchRow(b, depth + 1))}
+                      </div>
+                    )}
+                  </div>
+                );
+              };
+
+              return rootCanvases.map((root) => renderCanvasNode(root, 0));
+            })()}
           </div>
 
           {extMounts && extMounts.length > 0 && (

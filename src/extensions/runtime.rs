@@ -1115,10 +1115,6 @@ async fn dispatch_branch_op(ctx: &ExtHostContext, op: &str, args: Value) -> Resu
             ctx.require_perm("branch.write_custom")?;
             let custom_type = req_str(&args, "custom_type", "writeCustom")?.to_owned();
             let data = args.get("data").cloned().unwrap_or_else(|| json!({}));
-            let canvas_visible = args
-                .get("canvas_visible")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
             let explicit_parent = opt_commit_id(&args, "parent_id")?;
             let ext_id = ctx.ext.id.clone();
 
@@ -1135,11 +1131,10 @@ async fn dispatch_branch_op(ctx: &ExtHostContext, op: &str, args: Value) -> Resu
                             "ext_id": ext_id,
                             "custom_type": custom_type,
                             "data": data,
-                            "canvas_visible": canvas_visible,
                         });
                         crate::graph::insert_commit(
                             tx,
-                            "custom",
+                            "meta_marker",
                             &parent_ids,
                             &payload,
                             false,
@@ -1147,15 +1142,7 @@ async fn dispatch_branch_op(ctx: &ExtHostContext, op: &str, args: Value) -> Resu
                             None,
                         )
                     },
-                    move |s, cid| {
-                        if canvas_visible {
-                            s.publish_global(
-                                "graph.changed",
-                                json!({ "branch_id": bid, "commit_id": cid, "kind": "custom" }),
-                            );
-                        }
-                        Ok(cid)
-                    },
+                    |_s, cid| Ok(cid),
                 )
                 .await?;
             Ok(json!({ "id": cid }))
@@ -1556,8 +1543,8 @@ fn read_custom_commits_light(
     };
     let mut out = Vec::new();
     let mut stmt =
-        conn.prepare_cached("SELECT payload FROM commits WHERE id=?1 AND kind='custom'")?;
-    for cid in proj.custom_commits {
+        conn.prepare_cached("SELECT payload FROM commits WHERE id=?1 AND kind='meta_marker'")?;
+    for cid in proj.meta_markers {
         if let Some(raw) = stmt
             .query_row([cid], |r| r.get::<_, String>(0))
             .optional()?

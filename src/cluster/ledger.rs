@@ -30,11 +30,11 @@ macro_rules! model_wire_sql {
 }
 
 macro_rules! branch_wire_sql {
-    ($from:literal) => { concat!("SELECT branches.id,title,title_ts,created_at,updated_at,status,last_error,status_ts,model_id,reasoning_effort,cache_ttl,selection_ts,extensions_json,extensions_ts,head_commit_id,head_ts,deleted,sync_rev", $from) };
+    ($from:literal) => { concat!("SELECT branches.id,canvas_id,canvas_ts,title,title_ts,created_at,updated_at,status,last_error,status_ts,model_id,reasoning_effort,cache_ttl,selection_ts,attached_extensions_json,attached_extensions_ts,head_commit_id,head_ts,deleted,sync_rev", $from) };
 }
 
 macro_rules! commit_wire_sql {
-    ($from:literal) => { concat!("SELECT commits.id,depth,kind,item_id,turn_id,payload,send_to_llm,payload_ts,mut_node_id,mut_seq,origin_node_id,origin_seq", $from) };
+    ($from:literal) => { concat!("SELECT commits.id,depth,kind,item_id,turn_id,payload,send_to_llm,origin_node_id,origin_seq", $from) };
 }
 
 macro_rules! size_sql {

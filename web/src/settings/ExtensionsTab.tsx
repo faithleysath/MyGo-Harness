@@ -516,7 +516,7 @@ export function ExtensionsTab({
           manifest,
           files: { "tools.js": starterJs },
           scope: "local",
-          enabled_default: false,
+          auto_attach: false,
         },
       });
       await onRefresh();
@@ -600,6 +600,11 @@ export function ExtensionsTab({
               <span class={`pill ${ext.enabled ? "pill-running" : ""}`}>
                 {ext.enabled ? t("Enabled") : t("Disabled")}
               </span>
+              {ext.auto_attach && (
+                <span class="pill xs">
+                  {locale === "zh" ? "自动挂载" : "Auto-attach"}
+                </span>
+              )}
               {ext.has_builtin && (
                 <span class="pill">
                   {ext.is_builtin ? t("Built-in") : t("Built-in (modified)")}
@@ -748,6 +753,41 @@ export function ExtensionsTab({
                 </div>
               </div>
             )}
+
+            <div class="ext-pin-row">
+              <span class="xs muted">
+                {locale === "zh" ? "新建分支自动挂载 (auto_attach)" : "Auto-attach to new branches"}
+              </span>
+              <label class="ui-switch">
+                <input
+                  type="checkbox"
+                  switch
+                  role="switch"
+                  checked={ext.auto_attach}
+                  disabled={busy}
+                  onChange={(e) => {
+                    const checked = e.currentTarget.checked;
+                    void runAction(
+                      ext.id,
+                      async () => {
+                        await apiFetch(`/extensions/${encodeURIComponent(ext.id)}`, {
+                          method: "PATCH",
+                          body: { auto_attach: checked },
+                        });
+                      },
+                      checked
+                        ? locale === "zh"
+                          ? "已开启新建分支自动挂载"
+                          : "Auto-attach enabled"
+                        : locale === "zh"
+                          ? "已关闭新建分支自动挂载"
+                          : "Auto-attach disabled"
+                    );
+                  }}
+                />
+                <span class="ui-switch-track" aria-hidden="true" />
+              </label>
+            </div>
 
             {canPinNode && (
               <div class="ext-pin-row">

@@ -214,7 +214,7 @@
         const unsubNode = sdk.subscribeNode((n, nid) => {
           setNode(n || null);
           setNodeId(nid || null);
-          const d = (n && n.data) || {};
+          const d = (n && (n.props || n.data)) || {};
           const curRef = d.ref || (d.owner && d.repo && d.number ? `${d.owner}/${d.repo}#${d.number}` : "");
           if (curRef) setRefInput(curRef);
         });
@@ -228,7 +228,7 @@
       }, []);
 
       const L = STR[locale] || STR.en;
-      const data = (node && node.data) || {};
+      const data = (node && (node.props || node.data)) || {};
       const isPr = node && String(node.kind || "").endsWith(":pr");
       const hasTarget = Boolean(data.owner && data.repo && data.number);
       const state = String(data.state || "").toLowerCase();
@@ -255,7 +255,7 @@
         setBusy(true);
         setErr("");
         try {
-          const res = await sdk.mygo(`/canvas/nodes/${encodeURIComponent(nodeId)}/action`, {
+          const res = await sdk.mygo(`/blocks/${encodeURIComponent(nodeId)}/action`, {
             method: "POST",
             body: { action: "set_ref", args: { ref: refInput.trim(), refresh: true } },
           });
@@ -274,7 +274,7 @@
         setBusy(true);
         setErr("");
         try {
-          await sdk.mygo(`/canvas/nodes/${encodeURIComponent(nodeId)}/refresh`, { method: "POST" });
+          await sdk.mygo(`/blocks/${encodeURIComponent(nodeId)}/refresh`, { method: "POST" });
           sdk.notify(L.syncedToast, "ok");
         } catch (ex) {
           setErr(ex && ex.message ? ex.message : String(ex));

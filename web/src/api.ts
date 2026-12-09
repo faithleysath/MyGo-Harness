@@ -1,4 +1,4 @@
-import type { BranchDiagnostics, RuntimeSnapshot, SseStatus } from "./types.ts";
+import type { BranchDiagnostics, ContextPreviewResp, RuntimeSnapshot, SseStatus, VfsEntryInfo } from "./types.ts";
 
 const TOKEN_KEY = "mygo_token";
 let hashToken: string | undefined;
@@ -250,6 +250,7 @@ export function connectSse(path: string, { onOpen, onEvent, onStatus, signal }: 
 
 interface MediaEntry {
   url: string;
+  mimeType: string;
   refs: number;
   evicted: boolean;
 }
@@ -257,7 +258,7 @@ interface MediaEntry {
 const mediaCache = new Map<string, MediaEntry>();
 const evictedMedia = new Map<string, MediaEntry>();
 const mediaInFlight = new Map<string, Promise<MediaEntry>>();
-const MAX_MEDIA_CACHE = 48;
+const MAX_MEDIA_CACHE = 64;
 
 function evictMediaIfNeeded(): void {
   while (mediaCache.size > MAX_MEDIA_CACHE) {
@@ -275,11 +276,15 @@ function evictMediaIfNeeded(): void {
   }
 }
 
-function retainMediaEntry(id: string, entry: MediaEntry): { url: string; release: () => void } {
+function retainMediaEntry(
+  id: string,
+  entry: MediaEntry
+): { url: string; mimeType: string; release: () => void } {
   entry.refs += 1;
   let released = false;
   return {
     url: entry.url,
+    mimeType: entry.mimeType,
     release: () => {
       if (released) return;
       released = true;
@@ -307,49 +312,133 @@ export function invalidateMediaUrl(id: string, url?: string): void {
   }
 }
 
-export async function acquireMediaUrl(id: string): Promise<{ url: string; release: () => void }> {
-  const cached = mediaCache.get(id);
+export async function acquireAuthObjectUrl(
+  cacheKey: string,
+  apiPath: string
+): Promise<{ url: string; mimeType: string; release: () => void }> {
+  const cached = mediaCache.get(cacheKey);
   if (cached) {
-    mediaCache.delete(id);
-    mediaCache.set(id, cached);
-    return retainMediaEntry(id, cached);
+    mediaCache.delete(cacheKey);
+    mediaCache.set(cacheKey, cached);
+    return retainMediaEntry(cacheKey, cached);
   }
-  const liveEvicted = evictedMedia.get(id);
+  const liveEvicted = evictedMedia.get(cacheKey);
   if (liveEvicted) {
-    evictedMedia.delete(id);
+    evictedMedia.delete(cacheKey);
     liveEvicted.evicted = false;
-    mediaCache.set(id, liveEvicted);
+    mediaCache.set(cacheKey, liveEvicted);
     evictMediaIfNeeded();
-    return retainMediaEntry(id, liveEvicted);
+    return retainMediaEntry(cacheKey, liveEvicted);
   }
-  let pending = mediaInFlight.get(id);
+  let pending = mediaInFlight.get(cacheKey);
   if (!pending) {
     pending = (async () => {
       const headers = new Headers();
       const token = getToken();
       if (token) headers.set("Authorization", `Bearer ${token}`);
-      const res = await fetch(resolveApiPath(`/attachments/${id}`, "view"), { headers });
+      const res = await fetch(resolveApiPath(apiPath, "view"), { headers });
       if (res.status === 401) {
         setToken("");
         onUnauthorized();
       }
       if (!res.ok) throw new ApiError(`HTTP ${res.status}`, res.status);
+      const mimeType = (res.headers.get("Content-Type") || "").split(";")[0].trim();
       const blob = await res.blob();
-      const entry: MediaEntry = { url: URL.createObjectURL(blob), refs: 0, evicted: false };
-      mediaCache.set(id, entry);
+      const entry: MediaEntry = {
+        url: URL.createObjectURL(blob),
+        mimeType: mimeType || blob.type || "application/octet-stream",
+        refs: 0,
+        evicted: false,
+      };
+      mediaCache.set(cacheKey, entry);
       evictMediaIfNeeded();
       return entry;
     })();
-    mediaInFlight.set(id, pending);
+    mediaInFlight.set(cacheKey, pending);
     void pending.finally(() => {
-      if (mediaInFlight.get(id) === pending) mediaInFlight.delete(id);
+      if (mediaInFlight.get(cacheKey) === pending) mediaInFlight.delete(cacheKey);
     });
   }
   const entry = await pending;
-  if (entry.evicted && !evictedMedia.has(id)) {
-    return acquireMediaUrl(id);
+  if (entry.evicted && !evictedMedia.has(cacheKey)) {
+    return acquireAuthObjectUrl(cacheKey, apiPath);
   }
-  return retainMediaEntry(id, entry);
+  return retainMediaEntry(cacheKey, entry);
+}
+
+export async function acquireMediaUrl(id: string): Promise<{ url: string; mimeType: string; release: () => void }> {
+  return acquireAuthObjectUrl(`att:${id}`, `/attachments/${encodeURIComponent(id)}`);
+}
+
+export async function acquireBlobUrl(hash: string): Promise<{ url: string; mimeType: string; release: () => void }> {
+  const clean = hash.replace(/^blake3_/, "");
+  return acquireAuthObjectUrl(`blob:${clean}`, `/blobs/${encodeURIComponent(clean)}`);
+}
+
+export async function acquireVfsUrl(vfsPath: string): Promise<{ url: string; mimeType: string; release: () => void }> {
+  const encoded = encodeVfsRawPath(vfsPath);
+  return acquireAuthObjectUrl(`vfs:${vfsPath}`, `/vfs/raw/${encoded}`);
+}
+
+export async function acquireBlockFileUrl(
+  blockId: string,
+  cacheTag = ""
+): Promise<{ url: string; mimeType: string; release: () => void }> {
+  return acquireAuthObjectUrl(
+    `blkfile:${blockId}:${cacheTag}`,
+    `/blocks/${encodeURIComponent(blockId)}/file`
+  );
+}
+
+export async function acquireNodeFsUrl(
+  node: string,
+  absPath: string
+): Promise<{ url: string; mimeType: string; release: () => void }> {
+  const q = new URLSearchParams({ path: absPath }).toString();
+  return acquireAuthObjectUrl(
+    `nodefs:${node}:${absPath}`,
+    `/nodes/${encodeURIComponent(node)}/fs/raw?${q}`
+  );
+}
+
+export async function importNodeFsToVfs(
+  node: string,
+  sourcePath: string,
+  vfsPath?: string
+): Promise<VfsEntryInfo> {
+  return apiFetch<VfsEntryInfo>("/vfs/import-nodefs", {
+    method: "POST",
+    body: {
+      node,
+      source_path: sourcePath,
+      ...(vfsPath ? { vfs_path: vfsPath } : {}),
+    },
+  });
+}
+
+export async function downloadAuthPath(apiPath: string, fileName: string): Promise<void> {
+  const headers = new Headers();
+  const token = getToken();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  const res = await fetch(resolveApiPath(apiPath, "view"), { headers });
+  if (res.status === 401) {
+    setToken("");
+    onUnauthorized();
+  }
+  if (!res.ok) throw new ApiError(`HTTP ${res.status}`, res.status);
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fileName || "download";
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
 }
 
 export function formatCost(nanoUsd: number | null | undefined): string {
@@ -432,6 +521,10 @@ export function getRuntime(signal?: AbortSignal): Promise<RuntimeSnapshot> {
 
 export function getBranchDiagnostics(bid: string, signal?: AbortSignal): Promise<BranchDiagnostics> {
   return apiFetch<BranchDiagnostics>(`/branches/${encodeURIComponent(bid)}/diagnostics`, { signal });
+}
+
+export function getContextPreview(bid: string, signal?: AbortSignal): Promise<ContextPreviewResp> {
+  return apiFetch<ContextPreviewResp>(`/branches/${encodeURIComponent(bid)}/context-preview`, { signal });
 }
 
 export function formatAbsTime(ms: number | null | undefined): string {

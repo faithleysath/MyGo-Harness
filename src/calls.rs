@@ -147,6 +147,7 @@ pub fn begin(tx: &mut DbTx<'_>, bid: BranchId, end: i64) -> Result<Input> {
         wire_head,
         system_prompt,
         system_hash,
+        modalities,
         ephemeral_tail: None,
     })
 }

@@ -96,9 +96,160 @@ CREATE TABLE mcp_oauth (
     rejected INTEGER NOT NULL DEFAULT 0 CHECK (rejected IN (0,1))
 );
 
--- First-class execution branches (replaces sessions; multiple branches run concurrently over one global commit DAG)
+-- =============================================================================
+-- L0: Unified Content-Addressed Binary Pool (NO WITHOUT ROWID -> supports sqlite3_blob_open)
+-- Shared across attachments, VFS files, VFS snapshots, live blocks, pointers, and extensions.
+-- =============================================================================
+CREATE TABLE blobs (
+    content_hash BLOB PRIMARY KEY CHECK (length(content_hash) = 32),
+    byte_len INTEGER NOT NULL CHECK (byte_len >= 0),
+    data BLOB NOT NULL CHECK (length(data) = byte_len),
+    created_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE attachments (
+    id TEXT PRIMARY KEY,
+    mime_type TEXT NOT NULL,
+    filename TEXT NOT NULL DEFAULT '',
+    content_hash BLOB NOT NULL CHECK (length(content_hash) = 32),
+    byte_len INTEGER NOT NULL CHECK (byte_len > 0),
+    vfs_path TEXT,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    local_present INTEGER NOT NULL DEFAULT 0 CHECK (local_present IN (0, 1))
+);
+CREATE INDEX attachments_by_hash ON attachments(content_hash);
+CREATE INDEX attachments_missing ON attachments(id) WHERE local_present = 0;
+CREATE INDEX attachments_by_created ON attachments(created_at, id);
+
+CREATE TABLE item_attachments (
+    item_id TEXT NOT NULL,
+    attachment_id TEXT NOT NULL,
+    PRIMARY KEY (attachment_id, item_id)
+) WITHOUT ROWID;
+CREATE INDEX item_attachments_by_item ON item_attachments(item_id, attachment_id);
+
+-- =============================================================================
+-- L1: Distributed Virtual Filesystem (HLC LWW + BLAKE3 content_hash, zero local rev)
+-- Houses /tmp/..., /files/..., /artifacts/<blk_id>/..., and /skills/<name>/...
+-- =============================================================================
+CREATE TABLE vfs_entries (
+    path TEXT PRIMARY KEY CHECK (substr(path, 1, 1) = '/'),
+    entry_type TEXT NOT NULL CHECK (entry_type IN ('file','dir')),
+    mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    content_hash BLOB CHECK (content_hash IS NULL OR length(content_hash) = 32),
+    byte_len INTEGER NOT NULL DEFAULT 0 CHECK (byte_len >= 0),
+    local_present INTEGER NOT NULL DEFAULT 1 CHECK (local_present IN (0, 1)),
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
+    hlc_ts TEXT NOT NULL DEFAULT '',
+    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0)
+);
+CREATE INDEX vfs_entries_by_rev ON vfs_entries(sync_rev, path);
+CREATE INDEX vfs_entries_active ON vfs_entries(path) WHERE deleted = 0;
+CREATE INDEX vfs_entries_missing ON vfs_entries(path) WHERE deleted = 0 AND entry_type = 'file' AND local_present = 0;
+
+-- Native manual snapshots for any VFS file or directory (manifest_json references blobs.content_hash)
+CREATE TABLE vfs_snapshots (
+    id TEXT PRIMARY KEY,
+    root_path TEXT NOT NULL CHECK (substr(root_path, 1, 1) = '/'),
+    commit_id TEXT,
+    branch_id TEXT,
+    label TEXT NOT NULL DEFAULT '',
+    manifest_json TEXT NOT NULL CHECK (json_type(manifest_json) = 'array'),
+    created_at INTEGER NOT NULL DEFAULT 0,
+    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0)
+);
+CREATE INDEX vfs_snapshots_by_root ON vfs_snapshots(root_path, created_at DESC, id);
+CREATE INDEX vfs_snapshots_by_commit ON vfs_snapshots(commit_id) WHERE commit_id IS NOT NULL;
+CREATE INDEX vfs_snapshots_by_rev ON vfs_snapshots(sync_rev, id);
+
+-- =============================================================================
+-- L2: Live Workspace — Notion Block Tree + Infinite Canvas Placements + Comments
+-- Built-in top kinds: canvas, doc, artifact, file (including CSV) + doc sub-blocks + ext:*
+-- =============================================================================
+CREATE TABLE blocks (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    parent_id TEXT,
+    parent_ts TEXT NOT NULL DEFAULT '',
+    order_key TEXT NOT NULL DEFAULT '',
+    order_ts TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    title_ts TEXT NOT NULL DEFAULT '',
+    props_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(props_json) = 'object'),
+    props_ts TEXT NOT NULL DEFAULT '',
+    blob_hash BLOB CHECK (blob_hash IS NULL OR length(blob_hash) = 32),
+    vfs_path TEXT,
+    content_hash TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
+    deleted_ts TEXT NOT NULL DEFAULT '',
+    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0)
+);
+CREATE INDEX blocks_by_parent ON blocks(parent_id, order_key, id) WHERE deleted = 0;
+CREATE INDEX blocks_by_kind ON blocks(kind, id) WHERE deleted = 0;
+CREATE INDEX blocks_by_vfs ON blocks(vfs_path) WHERE deleted = 0 AND vfs_path IS NOT NULL;
+CREATE INDEX blocks_by_rev ON blocks(sync_rev, id);
+
+-- Single spatial layout table for all visual objects on any canvas (live blocks, turns, checkpoints)
+CREATE TABLE canvas_placements (
+    canvas_id TEXT NOT NULL,
+    target_kind TEXT NOT NULL CHECK (target_kind IN ('block','turn','commit')),
+    target_id TEXT NOT NULL,
+    x REAL NOT NULL DEFAULT 0,
+    y REAL NOT NULL DEFAULT 0,
+    w REAL NOT NULL DEFAULT 320,
+    h REAL NOT NULL DEFAULT 220,
+    collapsed INTEGER NOT NULL DEFAULT 0 CHECK (collapsed IN (0, 1)),
+    color TEXT NOT NULL DEFAULT '',
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
+    hlc_ts TEXT NOT NULL DEFAULT '',
+    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0),
+    PRIMARY KEY (canvas_id, target_kind, target_id)
+) WITHOUT ROWID;
+CREATE INDEX canvas_placements_by_rev ON canvas_placements(sync_rev, canvas_id, target_kind, target_id);
+CREATE INDEX canvas_placements_by_target ON canvas_placements(target_kind, target_id) WHERE deleted = 0;
+
+-- Anchored comments on any live block (Notion block/quote comments + Figma artifact pins)
+CREATE TABLE block_comments (
+    id TEXT PRIMARY KEY,
+    block_id TEXT NOT NULL,
+    author TEXT NOT NULL DEFAULT 'user',
+    anchor_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(anchor_json) = 'object'),
+    body TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','resolved')),
+    reply TEXT NOT NULL DEFAULT '',
+    resolved_by_commit_id TEXT,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
+    hlc_ts TEXT NOT NULL DEFAULT '',
+    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0)
+);
+CREATE INDEX block_comments_by_block ON block_comments(block_id, status, id) WHERE deleted = 0;
+CREATE INDEX block_comments_by_rev ON block_comments(sync_rev, id);
+
+-- Freeform visual links on a canvas (independent of LLM causal context)
+CREATE TABLE canvas_links (
+    canvas_id TEXT NOT NULL,
+    from_id TEXT NOT NULL,
+    to_id TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
+    hlc_ts TEXT NOT NULL DEFAULT '',
+    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0),
+    PRIMARY KEY (canvas_id, from_id, to_id)
+) WITHOUT ROWID;
+CREATE INDEX canvas_links_by_rev ON canvas_links(sync_rev, canvas_id, from_id, to_id);
+
+-- =============================================================================
+-- L3: Immutable Agent Context — Branches, Items, Commit DAG, One-Shot Pointers
+-- =============================================================================
 CREATE TABLE branches (
     id TEXT PRIMARY KEY,
+    canvas_id TEXT NOT NULL DEFAULT '',
+    canvas_ts TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL DEFAULT '',
     title_ts TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL DEFAULT 0,
@@ -112,14 +263,15 @@ CREATE TABLE branches (
     reasoning_effort TEXT,
     cache_ttl TEXT CHECK (cache_ttl IS NULL OR cache_ttl IN ('5m','1h')),
     selection_ts TEXT NOT NULL DEFAULT '',
-    extensions_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(extensions_json) = 'array'),
-    extensions_ts TEXT NOT NULL DEFAULT '',
+    attached_extensions_json TEXT NOT NULL DEFAULT '[]' CHECK (json_type(attached_extensions_json) = 'array'),
+    attached_extensions_ts TEXT NOT NULL DEFAULT '',
     head_commit_id TEXT,
     head_ts TEXT NOT NULL DEFAULT '',
     deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0,1)),
     sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0)
 );
 CREATE INDEX branches_active ON branches(id) WHERE deleted = 0;
+CREATE INDEX branches_by_canvas ON branches(canvas_id, id) WHERE deleted = 0;
 CREATE INDEX branches_by_rev ON branches(sync_rev, id);
 CREATE INDEX branches_local_active ON branches(id) WHERE local_status IS NOT NULL;
 CREATE INDEX branches_by_head ON branches(head_commit_id) WHERE head_commit_id IS NOT NULL AND deleted = 0;
@@ -163,36 +315,7 @@ CREATE INDEX calls_by_started ON llm_calls(started_at, id);
 CREATE INDEX calls_in_flight ON llm_calls(id) WHERE status = 'in_flight';
 CREATE INDEX calls_by_input_head ON llm_calls(input_head) WHERE input_head IS NOT NULL;
 
-CREATE TABLE attachment_blobs (
-    content_hash BLOB PRIMARY KEY CHECK (length(content_hash) = 32),
-    byte_len INTEGER NOT NULL CHECK (byte_len > 0),
-    data BLOB NOT NULL CHECK (length(data) = byte_len)
-);
-
-CREATE TABLE attachments (
-    id TEXT PRIMARY KEY,
-    mime_type TEXT NOT NULL,
-    content_hash BLOB NOT NULL CHECK (length(content_hash) = 32),
-    byte_len INTEGER NOT NULL CHECK (byte_len > 0),
-    created_at INTEGER NOT NULL DEFAULT 0,
-    local_present INTEGER NOT NULL DEFAULT 0 CHECK (local_present IN (0, 1))
-);
-CREATE INDEX attachments_by_hash ON attachments(content_hash);
-CREATE INDEX attachments_missing ON attachments(id) WHERE local_present = 0;
-CREATE INDEX attachments_by_created ON attachments(created_at, id);
-CREATE TRIGGER attachments_delete_blob AFTER DELETE ON attachments BEGIN
-    DELETE FROM attachment_blobs WHERE content_hash=OLD.content_hash
-        AND NOT EXISTS (SELECT 1 FROM attachments WHERE content_hash=OLD.content_hash);
-END;
-
-CREATE TABLE item_attachments (
-    item_id TEXT NOT NULL,
-    attachment_id TEXT NOT NULL,
-    PRIMARY KEY (attachment_id, item_id)
-) WITHOUT ROWID;
-CREATE INDEX item_attachments_by_item ON item_attachments(item_id, attachment_id);
-
--- Global append-only ledger items (branch_id records originating/mailbox branch; committed items are shared globally across branches)
+-- Global append-only ledger items
 CREATE TABLE items (
     id TEXT PRIMARY KEY,
     branch_id TEXT NOT NULL,
@@ -241,19 +364,16 @@ CREATE INDEX codemode_messages ON items(id)
 CREATE INDEX codemode_warnings ON items(codemode_call_item_id, id)
     WHERE kind='codemode_event' AND json_extract(payload,'$.event')='lease_warning';
 
--- Global immutable Commit DAG (no branch_id ownership; enables arbitrary cross-branch hybridization & reusable blocks)
+-- Global immutable Commit DAG (no revert, no mutable custom blocks)
 CREATE TABLE commits (
     id TEXT PRIMARY KEY,
     depth INTEGER NOT NULL CHECK (depth > 0),
     kind TEXT NOT NULL DEFAULT 'message_item'
-        CHECK (kind IN ('message_item','node_snapshot','revert','checkpoint','custom')),
+        CHECK (kind IN ('message_item','context_snapshot','checkpoint','meta_marker')),
     item_id TEXT,
     turn_id TEXT,
     payload TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(payload)),
     send_to_llm INTEGER NOT NULL DEFAULT 1 CHECK (send_to_llm IN (0, 1)),
-    payload_ts TEXT NOT NULL DEFAULT '',
-    mut_node_id TEXT NOT NULL DEFAULT '',
-    mut_seq INTEGER NOT NULL DEFAULT 0 CHECK (mut_seq >= 0),
     origin_node_id TEXT NOT NULL,
     origin_seq INTEGER NOT NULL CHECK (origin_seq > 0),
     CHECK ((kind = 'message_item' AND item_id IS NOT NULL) OR (kind != 'message_item' AND item_id IS NULL))
@@ -262,7 +382,6 @@ CREATE INDEX commits_by_item ON commits(item_id) WHERE item_id IS NOT NULL;
 CREATE INDEX commits_by_kind ON commits(kind, id);
 CREATE INDEX commits_by_turn ON commits(turn_id, id) WHERE turn_id IS NOT NULL;
 CREATE INDEX commits_by_origin ON commits(origin_node_id, origin_seq, id);
-CREATE INDEX commits_by_mut ON commits(mut_node_id, mut_seq, id) WHERE mut_seq > 0;
 
 -- Global ordered multi-parent DAG edges (ord=0 is primary parent preserving Prompt Cache prefix)
 CREATE TABLE commit_edges (
@@ -279,18 +398,42 @@ CREATE INDEX commit_edges_by_child ON commit_edges(child_id, ord, parent_id) WHE
 CREATE INDEX commit_edges_by_parent ON commit_edges(parent_id) WHERE deleted = 0;
 CREATE INDEX commit_edges_by_origin ON commit_edges(origin_node_id, origin_seq, child_id, parent_id);
 
--- Global canvas layout metadata decoupled from commit ledger so dragging never invalidates Prompt Cache
-CREATE TABLE commit_layout (
-    commit_id TEXT PRIMARY KEY,
-    x REAL NOT NULL DEFAULT 0,
-    y REAL NOT NULL DEFAULT 0,
-    collapsed INTEGER NOT NULL DEFAULT 0 CHECK (collapsed IN (0, 1)),
-    color TEXT NOT NULL DEFAULT '',
-    hlc_ts TEXT NOT NULL DEFAULT '',
+-- One-shot immutable pointers bridging live blocks <-> immutable commits (bidirectional: in | out)
+CREATE TABLE context_pointers (
+    id TEXT PRIMARY KEY,
+    commit_id TEXT NOT NULL,
+    direction TEXT NOT NULL CHECK (direction IN ('in','out')),
+    target_block_id TEXT NOT NULL,
+    target_kind TEXT NOT NULL DEFAULT '',
+    target_title TEXT NOT NULL DEFAULT '',
+    snapshot_payload TEXT NOT NULL CHECK (json_valid(snapshot_payload)),
+    snapshot_hash TEXT NOT NULL DEFAULT '',
+    comments_hash TEXT NOT NULL DEFAULT '',
+    watch_muted INTEGER NOT NULL DEFAULT 0 CHECK (watch_muted IN (0, 1)),
+    watch_ts TEXT NOT NULL DEFAULT '',
     origin_node_id TEXT NOT NULL,
-    origin_seq INTEGER NOT NULL CHECK (origin_seq > 0)
+    origin_seq INTEGER NOT NULL CHECK (origin_seq > 0),
+    mut_node_id TEXT NOT NULL DEFAULT '',
+    mut_seq INTEGER NOT NULL DEFAULT 0 CHECK (mut_seq >= 0)
+);
+CREATE INDEX context_pointers_by_commit ON context_pointers(commit_id, id);
+CREATE INDEX context_pointers_by_target ON context_pointers(target_block_id, id);
+CREATE INDEX context_pointers_by_origin ON context_pointers(origin_node_id, origin_seq, id);
+CREATE INDEX context_pointers_by_mut ON context_pointers(mut_node_id, mut_seq, id) WHERE mut_seq > 0;
+
+-- Immutable causal observation log attached to commits (synced in Graph; deterministically derives branch_observations)
+CREATE TABLE commit_observations (
+    commit_id TEXT NOT NULL,
+    scope TEXT NOT NULL CHECK (scope IN ('skills_catalog','skill_file','block')),
+    target_key TEXT NOT NULL DEFAULT '',
+    seen_hash TEXT NOT NULL DEFAULT '',
+    comments_hash TEXT NOT NULL DEFAULT '',
+    meta_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(meta_json)),
+    origin_node_id TEXT NOT NULL,
+    origin_seq INTEGER NOT NULL CHECK (origin_seq > 0),
+    PRIMARY KEY (commit_id, scope, target_key)
 ) WITHOUT ROWID;
-CREATE INDEX commit_layout_by_origin ON commit_layout(origin_node_id, origin_seq, commit_id);
+CREATE INDEX commit_observations_by_origin ON commit_observations(origin_node_id, origin_seq, commit_id);
 
 -- Global monotonic set of settled turn endpoint commits
 CREATE TABLE turn_settled (
@@ -309,123 +452,29 @@ CREATE TABLE invalidated_warnings (
 ) WITHOUT ROWID;
 CREATE INDEX invalidated_warnings_by_origin ON invalidated_warnings(origin_node_id, origin_seq);
 
--- Per-branch deterministic materialized linear projection for LLM replay
+-- Per-branch deterministic materialized linear projection for LLM replay (local derived cache)
 CREATE TABLE branch_context (
     branch_id TEXT NOT NULL,
     position INTEGER NOT NULL CHECK (position > 0),
     commit_id TEXT NOT NULL,
     item_id TEXT,
-    kind TEXT NOT NULL DEFAULT 'message_item' CHECK (kind IN ('message_item','node_snapshot','checkpoint')),
+    kind TEXT NOT NULL DEFAULT 'message_item' CHECK (kind IN ('message_item','context_snapshot','checkpoint')),
     PRIMARY KEY (branch_id, position)
 ) WITHOUT ROWID;
 CREATE INDEX branch_context_by_item ON branch_context(branch_id, item_id) WHERE item_id IS NOT NULL;
 CREATE INDEX branch_context_by_commit ON branch_context(branch_id, commit_id);
 
--- Per-branch local cache-preserving observation tracker (tracks seen global skills catalog, read skill files, and live node revs)
+-- Per-branch deterministic materialized observation watermarks (local derived cache rebuilt from DAG)
 CREATE TABLE branch_observations (
     branch_id TEXT NOT NULL,
-    scope TEXT NOT NULL CHECK (scope IN ('skills_catalog','skill_file','canvas_node')),
+    scope TEXT NOT NULL CHECK (scope IN ('skills_catalog','skill_file','block')),
     target_key TEXT NOT NULL DEFAULT '',
-    seen_rev INTEGER NOT NULL DEFAULT 0,
     seen_hash TEXT NOT NULL DEFAULT '',
+    comments_hash TEXT NOT NULL DEFAULT '',
     meta_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(meta_json)),
+    muted INTEGER NOT NULL DEFAULT 0 CHECK (muted IN (0, 1)),
     PRIMARY KEY (branch_id, scope, target_key)
 ) WITHOUT ROWID;
-
--- Content-addressed immutable blobs backing the distributed SQLite VFS & Artifact snapshots
-CREATE TABLE vfs_blobs (
-    content_hash BLOB PRIMARY KEY CHECK (length(content_hash) = 32),
-    byte_len INTEGER NOT NULL CHECK (byte_len >= 0),
-    data BLOB NOT NULL CHECK (length(data) = byte_len)
-);
-
--- Cluster-synced LWW CRDT distributed Virtual Filesystem (/skills/..., /artifacts/..., /files/...)
-CREATE TABLE vfs_entries (
-    path TEXT PRIMARY KEY CHECK (substr(path, 1, 1) = '/'),
-    entry_type TEXT NOT NULL CHECK (entry_type IN ('file','dir')),
-    mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
-    content_hash BLOB CHECK (content_hash IS NULL OR length(content_hash) = 32),
-    byte_len INTEGER NOT NULL DEFAULT 0 CHECK (byte_len >= 0),
-    rev INTEGER NOT NULL DEFAULT 1 CHECK (rev >= 1),
-    updated_at INTEGER NOT NULL DEFAULT 0,
-    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
-    hlc_ts TEXT NOT NULL DEFAULT '',
-    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0)
-);
-CREATE INDEX vfs_entries_by_rev ON vfs_entries(sync_rev, path);
-CREATE INDEX vfs_entries_active ON vfs_entries(path) WHERE deleted = 0;
-
--- Live mutable Canvas Entities (works standalone without any AI model; built-in + plugin node kinds)
-CREATE TABLE canvas_nodes (
-    id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    title TEXT NOT NULL DEFAULT '',
-    title_ts TEXT NOT NULL DEFAULT '',
-    data_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(data_json) = 'object'),
-    data_ts TEXT NOT NULL DEFAULT '',
-    rev INTEGER NOT NULL DEFAULT 1 CHECK (rev >= 1),
-    x REAL NOT NULL DEFAULT 0,
-    y REAL NOT NULL DEFAULT 0,
-    w REAL NOT NULL DEFAULT 320,
-    h REAL NOT NULL DEFAULT 220,
-    collapsed INTEGER NOT NULL DEFAULT 0 CHECK (collapsed IN (0, 1)),
-    color TEXT NOT NULL DEFAULT '',
-    layout_ts TEXT NOT NULL DEFAULT '',
-    created_at INTEGER NOT NULL DEFAULT 0,
-    updated_at INTEGER NOT NULL DEFAULT 0,
-    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
-    deleted_ts TEXT NOT NULL DEFAULT '',
-    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0)
-);
-CREATE INDEX canvas_nodes_active ON canvas_nodes(kind, id) WHERE deleted = 0;
-CREATE INDEX canvas_nodes_by_rev ON canvas_nodes(sync_rev, id);
-
--- Anchored collaborative comments on any live Canvas Node (Word / Figma style human-agent collaboration)
-CREATE TABLE node_comments (
-    id TEXT PRIMARY KEY,
-    node_id TEXT NOT NULL,
-    author TEXT NOT NULL DEFAULT 'user',
-    anchor_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(anchor_json) = 'object'),
-    body TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','resolved')),
-    reply TEXT NOT NULL DEFAULT '',
-    resolved_by_commit_id TEXT,
-    created_at INTEGER NOT NULL DEFAULT 0,
-    updated_at INTEGER NOT NULL DEFAULT 0,
-    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
-    hlc_ts TEXT NOT NULL DEFAULT '',
-    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0)
-);
-CREATE INDEX node_comments_by_node ON node_comments(node_id, status, id) WHERE deleted = 0;
-CREATE INDEX node_comments_by_rev ON node_comments(sync_rev, id);
-
--- Immutable version snapshots of Artifact VFS directories (unified with Commit/Branch causal history)
-CREATE TABLE artifact_snapshots (
-    id TEXT PRIMARY KEY,
-    node_id TEXT NOT NULL,
-    version INTEGER NOT NULL CHECK (version >= 1),
-    commit_id TEXT,
-    branch_id TEXT,
-    label TEXT NOT NULL DEFAULT '',
-    manifest_json TEXT NOT NULL CHECK (json_type(manifest_json) = 'array'),
-    created_at INTEGER NOT NULL DEFAULT 0,
-    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0)
-);
-CREATE INDEX artifact_snapshots_by_node ON artifact_snapshots(node_id, version DESC, id);
-CREATE INDEX artifact_snapshots_by_commit ON artifact_snapshots(commit_id) WHERE commit_id IS NOT NULL;
-CREATE INDEX artifact_snapshots_by_rev ON artifact_snapshots(sync_rev, id);
-
--- Freeform spatial links between live canvas nodes (independent of LLM history)
-CREATE TABLE canvas_links (
-    from_id TEXT NOT NULL,
-    to_id TEXT NOT NULL,
-    label TEXT NOT NULL DEFAULT '',
-    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
-    hlc_ts TEXT NOT NULL DEFAULT '',
-    sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0),
-    PRIMARY KEY (from_id, to_id)
-) WITHOUT ROWID;
-CREATE INDEX canvas_links_by_rev ON canvas_links(sync_rev, from_id, to_id);
 
 -- Per-branch mailbox tracking (uncommitted/withdrawn inputs & pending queue)
 CREATE TABLE unattached_items (
@@ -442,13 +491,17 @@ CREATE TABLE pending_inputs (
 ) WITHOUT ROWID;
 CREATE INDEX pending_inputs_by_kind ON pending_inputs(branch_id, kind, item_id);
 
--- Progressive QuickJS Extension Registry (SQLite-backed, Enabled/Disabled only, no draft mode)
+-- =============================================================================
+-- L4: Zero-Trust QuickJS Extension Registry (bytes stored in unified `blobs`)
+-- System-level `enabled` (routes/UI/block kinds/crons/services) decoupled from branch `auto_attach`
+-- =============================================================================
 CREATE TABLE extensions (
     id TEXT PRIMARY KEY,
     scope TEXT NOT NULL DEFAULT 'local' CHECK (scope IN ('local','cluster')),
     content_hash TEXT NOT NULL,
     manifest_json TEXT NOT NULL CHECK (json_type(manifest_json) = 'object'),
-    enabled_default INTEGER NOT NULL DEFAULT 0 CHECK (enabled_default IN (0, 1)),
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    auto_attach INTEGER NOT NULL DEFAULT 0 CHECK (auto_attach IN (0, 1)),
     pin_node_id TEXT NOT NULL DEFAULT '',
     config_json TEXT NOT NULL DEFAULT '{}' CHECK (json_type(config_json) = 'object'),
     deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
@@ -460,7 +513,9 @@ CREATE INDEX extensions_by_rev ON extensions(sync_rev, id) WHERE scope = 'cluste
 CREATE TABLE extension_files (
     ext_id TEXT NOT NULL,
     path TEXT NOT NULL,
-    content BLOB NOT NULL,
+    content_hash BLOB NOT NULL CHECK (length(content_hash) = 32),
+    byte_len INTEGER NOT NULL DEFAULT 0 CHECK (byte_len >= 0),
+    local_present INTEGER NOT NULL DEFAULT 1 CHECK (local_present IN (0, 1)),
     deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
     hlc_ts TEXT NOT NULL DEFAULT '',
     sync_rev INTEGER NOT NULL DEFAULT 0 CHECK (sync_rev >= 0),
@@ -499,6 +554,9 @@ CREATE TABLE ext_kv (
 ) WITHOUT ROWID;
 CREATE INDEX ext_kv_by_rev ON ext_kv(sync_rev, ext_id, key);
 
+-- =============================================================================
+-- Cluster Identity, Governance, Peers & Sync Cursors
+-- =============================================================================
 CREATE TABLE local_node (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     iroh_secret_key BLOB NOT NULL CHECK (length(iroh_secret_key) = 32),
@@ -616,4 +674,4 @@ CREATE TABLE peer_gov_cursors (
     last_remote_gov_rev INTEGER NOT NULL CHECK (last_remote_gov_rev >= 0)
 ) WITHOUT ROWID;
 
-PRAGMA user_version = 7;
+PRAGMA user_version = 8;

@@ -3,7 +3,8 @@
   "version": "1.0.0",
   "name": "Graceful Migration",
   "description": "Coordinates safe workspace handoff from one cluster node to another before seamlessly resuming the branch on the target node.",
-  "enabled_default": false,
+  "enabled": false,
+  "auto_attach": true,
   "entry": {
     "tools": "tools.js",
     "hooks": "hooks.js",

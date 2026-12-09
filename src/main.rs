@@ -2,6 +2,8 @@
 
 mod agent;
 mod api;
+mod blobs;
+mod blocks;
 mod calls;
 mod catalog;
 mod cluster;
@@ -29,7 +31,6 @@ mod macos;
 mod mcp;
 mod media;
 mod model;
-mod nodes;
 mod observability;
 mod pricing;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]

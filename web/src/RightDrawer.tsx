@@ -1,11 +1,11 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { apiFetch, errorMessage } from "./api.ts";
+import { apiFetch, downloadAuthPath, errorMessage, formatBytesCompact } from "./api.ts";
 import { ArtifactPreview } from "./ArtifactPreview.tsx";
 import { formatRelTimeLoc, useI18n } from "./i18n.ts";
 import { Icon, type IconName } from "./Icons.tsx";
 import { Markdown } from "./markdown.tsx";
-import type { BranchInfo, CanvasNodeDetailResp, CanvasNodeView, ComposerNodeRef } from "./types.ts";
+import type { BlockDetailResp, BlockView, BranchInfo, ComposerNodeRef } from "./types.ts";
 import { ContextMenu, EmptyState, SkeletonLines, shouldAllowNativeContextMenu } from "./ui.tsx";
 import type { ContextMenuItem, ContextMenuState } from "./ui.tsx";
 
@@ -19,29 +19,12 @@ export function clampRightDrawerWidth(w: number): number {
 
 function nodeIcon(kind: string): IconName {
   if (kind === "artifact") return "layout";
-  if (kind === "note") return "fileText";
-  if (kind === "table") return "table";
-  if (kind === "attachment") return "paperclip";
+  if (kind === "doc") return "fileText";
+  if (kind === "file") return "paperclip";
+  if (kind === "canvas") return "network";
   if (kind.includes("pr")) return "gitPr";
   if (kind.includes("issue")) return "circleDot";
   return "box";
-}
-
-function extractTablePreview(data: Record<string, unknown>): { columns: string[]; rows: string[][] } | null {
-  const cols = Array.isArray(data.columns)
-    ? data.columns.map((c) => (typeof c === "string" ? c : String((c as { name?: unknown })?.name ?? "")))
-    : [];
-  const rawRows = Array.isArray(data.rows) ? data.rows : [];
-  if (!cols.length && !rawRows.length) return null;
-  const rows: string[][] = rawRows.slice(0, 20).map((r) => {
-    if (Array.isArray(r)) return r.map((v) => String(v ?? ""));
-    if (r && typeof r === "object") {
-      const obj = r as Record<string, unknown>;
-      return cols.map((c) => String(obj[c] ?? ""));
-    }
-    return [];
-  });
-  return { columns: cols, rows };
 }
 
 export interface RightDrawerProps {
@@ -58,7 +41,7 @@ export interface RightDrawerProps {
   onReferenceNode?: (node: ComposerNodeRef) => void;
   onOpenWorkbench?: (nodeId: string) => void;
   onLocateNode?: (nodeId: string) => void;
-  onDeleteNode?: (node: CanvasNodeView) => void;
+  onDeleteNode?: (node: BlockView) => void;
   chatContent?: ComponentChildren;
 }
 
@@ -84,12 +67,12 @@ export function RightDrawer({
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const dragRef = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
 
-  const [nodes, setNodes] = useState<CanvasNodeView[]>([]);
+  const [nodes, setNodes] = useState<BlockView[]>([]);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState("");
-  const [filter, setFilter] = useState<"all" | "artifact" | "note">("all");
+  const [filter, setFilter] = useState<"all" | "artifact" | "doc" | "file">("all");
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [detail, setDetail] = useState<CanvasNodeDetailResp | null>(null);
+  const [detail, setDetail] = useState<BlockDetailResp | null>(null);
 
   useEffect(() => {
     if (!resizing) return;
@@ -114,10 +97,12 @@ export function RightDrawer({
     let alive = true;
     setLoading(true);
     setErr("");
-    apiFetch<CanvasNodeView[] | { nodes?: CanvasNodeView[] }>("/canvas/nodes")
+    apiFetch<{ blocks?: BlockView[] }>("/blocks?recursive=true")
       .then((res) => {
         if (!alive) return;
-        const list = Array.isArray(res) ? res : Array.isArray(res?.nodes) ? res.nodes : [];
+        const list = (Array.isArray(res?.blocks) ? res.blocks : []).filter(
+          (b) => b.kind === "doc" || b.kind === "artifact" || b.kind === "file" || b.kind.startsWith("ext:")
+        );
         const sorted = [...list].sort(
           (a, b) => (b.updated_at || 0) - (a.updated_at || 0)
         );
@@ -144,7 +129,7 @@ export function RightDrawer({
       return;
     }
     let alive = true;
-    apiFetch<CanvasNodeDetailResp>(`/canvas/nodes/${encodeURIComponent(selectedId)}`)
+    apiFetch<BlockDetailResp>(`/blocks/${encodeURIComponent(selectedId)}`)
       .then((resp) => {
         if (alive) setDetail(resp);
       })
@@ -162,7 +147,7 @@ export function RightDrawer({
   }, [nodes, filter]);
 
   const selectedNode = useMemo(
-    () => (selectedId ? nodes.find((n) => n.id === selectedId) || detail?.node || null : null),
+    () => (selectedId ? nodes.find((n) => n.id === selectedId) || detail?.block || null : null),
     [selectedId, nodes, detail]
   );
 
@@ -352,14 +337,24 @@ export function RightDrawer({
           {!selectedNode ? (
             <>
               <div class="right-drawer-filters">
-                {(["all", "artifact", "note"] as const).map((f) => (
+                {(["all", "doc", "artifact", "file"] as const).map((f) => (
                   <button
                     key={f}
                     type="button"
                     class={`right-filter-pill ${filter === f ? "active" : ""}`}
                     onClick={() => setFilter(f)}
                   >
-                    {f === "all" ? t("All") : f === "artifact" ? t("Artifacts") : t("Notes")}
+                    {f === "all"
+                      ? t("All")
+                      : f === "artifact"
+                        ? t("Artifacts")
+                        : f === "doc"
+                          ? locale === "zh"
+                            ? "文档"
+                            : "Docs"
+                          : locale === "zh"
+                            ? "文件"
+                            : "Files"}
                   </button>
                 ))}
               </div>
@@ -487,57 +482,57 @@ export function RightDrawer({
             </>
           ) : (
             <div class="right-drawer-preview no-scrollbar">
-              {selectedNode.kind === "artifact" && typeof selectedNode.data?.vfs_dir === "string" ? (
+              {selectedNode.kind === "artifact" && (selectedNode.vfs_path || typeof selectedNode.props?.vfs_dir === "string") ? (
                 <div class="drawer-artifact-frame">
                   <ArtifactPreview
-                    vfsDir={selectedNode.data.vfs_dir}
-                    artifactType={String(selectedNode.data.artifact_type || "html")}
+                    vfsDir={selectedNode.vfs_path || String(selectedNode.props?.vfs_dir || `/artifacts/${selectedNode.id}`)}
+                    artifactType={String(selectedNode.props?.artifact_type || "html")}
                     entryFile={
-                      typeof selectedNode.data.entry === "string" ? selectedNode.data.entry : undefined
+                      typeof selectedNode.props?.entry === "string" ? selectedNode.props.entry : undefined
                     }
-                    revKey={`${selectedNode.rev}-${refreshNonce}`}
+                    revKey={`${selectedNode.content_hash}-${refreshNonce}`}
                     comments={detail?.comments}
                     theme={theme}
                   />
                 </div>
-              ) : selectedNode.kind === "note" ? (
+              ) : selectedNode.kind === "doc" ? (
                 <div class="drawer-note-body">
-                  {typeof selectedNode.data?.markdown === "string" && selectedNode.data.markdown.trim() ? (
-                    <Markdown text={selectedNode.data.markdown} />
+                  {(detail?.markdown || (typeof selectedNode.props?.markdown === "string" ? selectedNode.props.markdown : "")).trim() ? (
+                    <Markdown
+                      text={
+                        detail?.markdown ||
+                        (typeof selectedNode.props?.markdown === "string" ? selectedNode.props.markdown : "")
+                      }
+                    />
                   ) : (
                     <div class="muted small">{t("No preview available")}</div>
                   )}
                 </div>
-              ) : selectedNode.kind === "table" ? (
-                (() => {
-                  const tbl = extractTablePreview(selectedNode.data || {});
-                  if (!tbl) return <div class="muted small">{t("No preview available")}</div>;
-                  return (
-                    <div class="drawer-table-wrap md-table-wrap">
-                      <table>
-                        <thead>
-                          <tr>
-                            {tbl.columns.map((c, idx) => (
-                              <th key={idx}>{c}</th>
-                            ))}
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {tbl.rows.map((r, ri) => (
-                            <tr key={ri}>
-                              {tbl.columns.map((_, ci) => (
-                                <td key={ci}>{r[ci] ?? ""}</td>
-                              ))}
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  );
-                })()
+              ) : selectedNode.kind === "file" ? (
+                <div class="drawer-note-body">
+                  <Markdown text={`![${selectedNode.title || "file"}](block://${selectedNode.id})`} />
+                  <div class="row gap-2" style="margin-top:10px">
+                    <button
+                      type="button"
+                      class="btn-ghost btn-xs"
+                      onClick={() =>
+                        void downloadAuthPath(
+                          `/blocks/${encodeURIComponent(selectedNode.id)}/file`,
+                          String(selectedNode.props?.filename || selectedNode.title || "file")
+                        )
+                      }
+                    >
+                      <Icon n="download" s={12} />
+                      <span>{t("Download")}</span>
+                    </button>
+                    {typeof selectedNode.props?.byte_len === "number" && (
+                      <span class="xs muted mono">{formatBytesCompact(selectedNode.props.byte_len)}</span>
+                    )}
+                  </div>
+                </div>
               ) : (
                 <div class="drawer-note-body">
-                  <pre class="code-box">{JSON.stringify(selectedNode.data || {}, null, 2)}</pre>
+                  <pre class="code-box">{JSON.stringify(selectedNode.props || {}, null, 2)}</pre>
                 </div>
               )}
             </div>

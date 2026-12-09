@@ -52,7 +52,14 @@ export function buildContentBlocks(draft: ComposerDraft): ContentBlock[] {
   const blocks: ContentBlock[] = [];
   if (draft.text.trim()) blocks.push({ type: "text", text: draft.text });
   for (const a of draft.attachments) {
-    blocks.push({ type: a.kind, attachment_id: a.id });
+    blocks.push({
+      type: a.kind,
+      attachment_id: a.id,
+      ...(a.blob_hash ? { blob_hash: a.blob_hash } : {}),
+      ...(a.mime_type ? { mime_type: a.mime_type } : {}),
+      ...(a.name ? { filename: a.name } : {}),
+      ...(a.vfs_path ? { vfs_path: a.vfs_path } : {}),
+    });
   }
   return blocks;
 }
@@ -195,6 +202,7 @@ export function applyLocalPatch(list: BranchInfo[], updated: BranchInfo): Branch
 function sameBranch(a: BranchInfo, b: BranchInfo): boolean {
   return (
     a.id === b.id &&
+    a.canvas_id === b.canvas_id &&
     a.title === b.title &&
     a.status === b.status &&
     a.model_id === b.model_id &&

@@ -1392,6 +1392,8 @@ const ZH = {
   "User Files": "工作文件",
   "View and file actions": "视图与文件操作",
   "Web preview": "网页预览",
+  "Context snapshot": "上下文快照",
+  "Restored snapshot": "已恢复快照",
 } as const;
 
 export type Msg = keyof typeof ZH;

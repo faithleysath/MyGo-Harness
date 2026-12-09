@@ -38,6 +38,7 @@ import type {
   BranchInfo,
   BranchStatusEvent,
   CallsSummary,
+  CanvasTreeItem,
   ClusterStatus,
   ComposerAttachment,
   ComposerDraft,
@@ -69,6 +70,8 @@ export interface AppState {
   providers: ProviderInfo[];
   models: ModelInfo[];
   extensions: ExtensionSummary[];
+  canvases: CanvasTreeItem[];
+  activeCanvasId: string | null;
   branches: BranchInfo[];
   activeId: string | null;
   clusterStatus: ClusterStatus | null;
@@ -110,6 +113,8 @@ function initialState(): AppState {
     providers: [],
     models: [],
     extensions: [],
+    canvases: [],
+    activeCanvasId: null,
     branches: [],
     activeId: null,
     clusterStatus: null,
@@ -463,6 +468,88 @@ export async function loadCatalog(): Promise<void> {
 
 export function bumpGraphRefresh(): void {
   patchState((cur) => ({ graphRefreshNonce: cur.graphRefreshNonce + 1 }));
+}
+
+export async function refreshCanvases(): Promise<CanvasTreeItem[]> {
+  try {
+    const resp = await apiFetch<{ canvases: CanvasTreeItem[] }>("/blocks/canvases");
+    const list = resp.canvases || [];
+    patchState((cur) => {
+      let nextCid = cur.activeCanvasId;
+      if (nextCid && !list.some((c) => c.id === nextCid)) {
+        nextCid = null;
+      }
+      if (!nextCid && list.length > 0) {
+        let savedCid: string | null = null;
+        try {
+          savedCid = localStorage.getItem(scopedStorageKey("mygo_cid"));
+        } catch {}
+        nextCid = (savedCid && list.find((c) => c.id === savedCid)?.id) || list[0].id;
+      }
+      return { canvases: list, activeCanvasId: nextCid };
+    });
+    return list;
+  } catch {
+    return state.canvases;
+  }
+}
+
+export function selectCanvas(canvasId: string | null): void {
+  if (canvasId) {
+    try {
+      localStorage.setItem(scopedStorageKey("mygo_cid"), canvasId);
+    } catch {}
+  }
+  if (state.activeCanvasId === canvasId) return;
+  patchState((cur) => ({ activeCanvasId: canvasId, graphRefreshNonce: cur.graphRefreshNonce + 1 }));
+}
+
+export async function createCanvas(title: string, parentId?: string | null): Promise<CanvasTreeItem | null> {
+  setBannerErr("");
+  try {
+    const blk = await apiFetch<{ id: string }>("/blocks", {
+      method: "POST",
+      body: {
+        kind: "canvas",
+        title: title.trim() || (currentLocale === "zh" ? "未命名画布" : "Untitled Canvas"),
+        ...(parentId ? { parent_id: parentId } : {}),
+      },
+    });
+    const list = await refreshCanvases();
+    selectCanvas(blk.id);
+    bumpGraphRefresh();
+    return list.find((c) => c.id === blk.id) || null;
+  } catch (e) {
+    setBannerErr(errorMessage(e));
+    return null;
+  }
+}
+
+export async function renameCanvas(canvasId: string, title: string): Promise<void> {
+  const clean = title.trim();
+  if (!clean) return;
+  setBannerErr("");
+  try {
+    await apiFetch(`/blocks/${encodeURIComponent(canvasId)}`, {
+      method: "PATCH",
+      body: { title: clean },
+    });
+    await refreshCanvases();
+    bumpGraphRefresh();
+  } catch (e) {
+    setBannerErr(errorMessage(e));
+  }
+}
+
+export async function deleteCanvas(canvasId: string): Promise<void> {
+  setBannerErr("");
+  try {
+    await apiFetch(`/blocks/${encodeURIComponent(canvasId)}`, { method: "DELETE" });
+    await refreshCanvases();
+    bumpGraphRefresh();
+  } catch (e) {
+    setBannerErr(errorMessage(e));
+  }
 }
 
 export function syncGlobal(): void {
@@ -842,8 +929,15 @@ export function selectBranch(bid: string | null): void {
       localStorage.setItem(scopedStorageKey("mygo_bid"), String(bid));
     } catch {}
   }
-  if (state.activeId === bid) return;
-  patchState({ activeId: bid });
+  const br = bid ? state.branches.find((b) => b.id === bid) : undefined;
+  const nextCanvasId = br?.canvas_id && state.canvases.some((c) => c.id === br.canvas_id) ? br.canvas_id : state.activeCanvasId;
+  if (state.activeId === bid && state.activeCanvasId === nextCanvasId) return;
+  if (nextCanvasId && nextCanvasId !== state.activeCanvasId) {
+    try {
+      localStorage.setItem(scopedStorageKey("mygo_cid"), nextCanvasId);
+    } catch {}
+  }
+  patchState({ activeId: bid, activeCanvasId: nextCanvasId });
   startActiveBranch(bid);
 }
 
@@ -867,6 +961,7 @@ function startGlobal(): void {
   let selectedInitial = false;
 
   loadCatalog().catch((e) => alive && setBannerErr(errorMessage(e)));
+  void refreshCanvases();
   void refreshClusterBadge();
 
   const onFocus = () => {
@@ -947,14 +1042,27 @@ function startGlobal(): void {
     onEvent: (name, data) => {
       if (name === "ready" || name === "resync") {
         void sync.sync();
+        void refreshCanvases();
         void refreshClusterBadge();
       } else if (name === "branch.created" || name === "branch.updated") {
         sync.onEvent(name, data as BranchInfo);
+        void refreshCanvases();
       } else if (name === "branch.status") {
         sync.onEvent(name, data as BranchStatusEvent);
       } else if (name === "branch.deleted") {
         sync.onEvent(name, data as BranchDeletedEvent);
-      } else if (name === "graph.changed" || name === "node.created" || name === "node.updated" || name === "node.deleted") {
+        void refreshCanvases();
+      } else if (
+        name === "graph.changed" ||
+        name === "block.created" ||
+        name === "block.updated" ||
+        name === "block.deleted" ||
+        name === "canvas.placements_updated" ||
+        name === "canvas.links_updated"
+      ) {
+        if (name === "block.created" || name === "block.updated" || name === "block.deleted") {
+          void refreshCanvases();
+        }
         patchState((cur) => ({ graphRefreshNonce: cur.graphRefreshNonce + 1 }));
       } else if (name === "vfs.updated") {
         patchState((cur) => ({
@@ -1099,6 +1207,7 @@ export function onToggleTasksOpen(open: boolean): void {
 
 export interface CreateBranchOpts {
   title?: string;
+  canvas_id?: string | null;
   model_id?: string;
   reasoning_effort?: string | null;
   cache_ttl?: string | null;
@@ -1114,6 +1223,8 @@ export async function createBranch(
   try {
     const body: Record<string, unknown> = {};
     if (opts?.title) body.title = opts.title;
+    const cid = opts?.canvas_id !== undefined ? opts.canvas_id : state.activeCanvasId;
+    if (cid) body.canvas_id = cid;
     if (opts?.head_commit_id) body.head_commit_id = opts.head_commit_id;
     if (opts?.from_branch_id) body.from_branch_id = opts.from_branch_id;
 
@@ -1186,7 +1297,9 @@ export async function deleteBranch(bid: string): Promise<void> {
 
 export async function patchBranch(
   bid: string,
-  patch: Partial<Pick<BranchInfo, "title" | "model_id" | "reasoning_effort" | "cache_ttl" | "head_commit_id">>
+  patch: Partial<
+    Pick<BranchInfo, "title" | "canvas_id" | "model_id" | "reasoning_effort" | "cache_ttl" | "head_commit_id" | "attached_extensions">
+  >
 ): Promise<void> {
   setBannerErr("");
   const baseVersion = globalSync?.getBranchVersion(bid) ?? 0;
@@ -1305,12 +1418,16 @@ export function onRemoveNodeRef(bid: string, nodeId: string): void {
   });
 }
 
-export async function onUploadFiles(targetBid: string, files: FileList | null): Promise<void> {
-  const list = Array.from(files || []).filter((f) => /^(image|audio|video)\//.test(f.type));
+export async function onUploadFiles(
+  targetBid: string,
+  files: FileList | File[] | null,
+  insertAt?: number
+): Promise<void> {
+  const list = Array.from(files || []).filter((f) => f && f.size > 0);
   if (!list.length) {
     updateComposer(targetBid, (c) => ({
       ...c,
-      error: msg("Only image, audio, or video files are supported."),
+      error: currentLocale === "zh" ? "请选择非空文件上传。" : "Please select a non-empty file.",
     }));
     return;
   }
@@ -1318,28 +1435,74 @@ export async function onUploadFiles(targetBid: string, files: FileList | null): 
   patchState((cur) => ({
     uploadingByBid: { ...cur.uploadingByBid, [targetBid]: (cur.uploadingByBid[targetBid] || 0) + 1 },
   }));
+  let cursorPos = insertAt;
   try {
     for (const file of list) {
-      const res = await apiFetch<{ id: string }>("/attachments", {
+      const mime = file.type || "application/octet-stream";
+      const q = new URLSearchParams({
+        filename: file.name || "upload.bin",
+        save_tmp: "true",
+      }).toString();
+      const res = await apiFetch<{
+        id: string;
+        mime_type: string;
+        filename: string;
+        byte_len: number;
+        content_hash: string;
+        vfs_path?: string | null;
+      }>(`/attachments?${q}`, {
         method: "POST",
-        headers: { "Content-Type": file.type },
+        headers: { "Content-Type": mime },
         body: file,
       });
-      const kind = file.type.split("/")[0] as MediaKind;
+      const major = (res.mime_type || mime).split("/")[0];
+      const kind: MediaKind | "file" =
+        major === "image" || major === "audio" || major === "video" ? (major as MediaKind) : "file";
       const preview = kind === "image" ? URL.createObjectURL(file) : null;
       if (!state.branches.some((b) => b.id === targetBid)) {
         if (preview) URL.revokeObjectURL(preview);
         return;
       }
-      updateComposer(targetBid, (c) => ({
-        ...c,
-        version: (c.version ?? 0) + 1,
-        pending: null,
-        attachments: [
-          ...c.attachments,
-          { id: res.id, kind, name: file.name || `${kind}-${res.id}`, preview },
-        ],
-      }));
+      const displayName = res.filename || file.name || `${kind}-${res.id}`;
+      const embedSnippet = res.vfs_path ? `![${displayName.replace(/[\[\]]/g, "")}](vfs://${res.vfs_path})` : "";
+      updateComposer(targetBid, (c) => {
+        let nextText = c.text;
+        let nextTextVersion = c.textVersion ?? 0;
+        if (embedSnippet) {
+          if (cursorPos !== undefined && cursorPos >= 0 && cursorPos <= nextText.length) {
+            const before = nextText.slice(0, cursorPos);
+            const after = nextText.slice(cursorPos);
+            const sepBefore = before.length > 0 && !before.endsWith("\n") && !before.endsWith(" ") ? "\n" : "";
+            const sepAfter = after.length > 0 && !after.startsWith("\n") ? "\n" : "";
+            const inserted = `${sepBefore}${embedSnippet}${sepAfter}`;
+            nextText = `${before}${inserted}${after}`;
+            cursorPos += inserted.length;
+          } else {
+            const sep = nextText.length > 0 && !nextText.endsWith("\n") ? "\n" : "";
+            nextText = `${nextText}${sep}${embedSnippet}\n`;
+          }
+          nextTextVersion += 1;
+        }
+        return {
+          ...c,
+          text: nextText,
+          textVersion: nextTextVersion,
+          version: (c.version ?? 0) + 1,
+          pending: null,
+          attachments: [
+            ...c.attachments,
+            {
+              id: res.id,
+              kind,
+              name: displayName,
+              mime_type: res.mime_type || mime,
+              vfs_path: res.vfs_path ?? null,
+              blob_hash: res.content_hash ?? null,
+              preview,
+            },
+          ],
+        };
+      });
     }
   } catch (e) {
     updateComposer(targetBid, (c) => ({ ...c, error: errorMessage(e) }));
@@ -1384,7 +1547,8 @@ export async function onSubmitComposer(targetBid: string, startRun: boolean): Pr
 
   const branchObj = state.branches.find((b) => b.id === targetBid);
   const isRunning = branchObj?.status === "running" || branchObj?.status === "pausing";
-  const useTurnWithNodes = nodeRefs.length > 0 && !isRunning;
+  const hasInlineBlockLink = /block:\/\/blk_[a-z0-9]+/i.test(cur.text || "");
+  const useTurnWithBlocks = (nodeRefs.length > 0 || hasInlineBlockLink) && !isRunning;
   const content =
     baseContent.length > 0
       ? baseContent
@@ -1393,8 +1557,8 @@ export async function onSubmitComposer(targetBid: string, startRun: boolean): Pr
             type: "text",
             text:
               currentLocale === "zh"
-                ? "请结合关联的画布节点继续。"
-                : "Please review the attached canvas node(s).",
+                ? "请结合关联的块继续。"
+                : "Please review the referenced block(s).",
           },
         ];
 
@@ -1403,13 +1567,13 @@ export async function onSubmitComposer(targetBid: string, startRun: boolean): Pr
       ? [
           {
             type: "text",
-            text: `[Canvas Nodes: ${nodeRefs.map((n) => `${n.title} (${n.id})`).join(", ")}]`,
+            text: `[Referenced Blocks: ${nodeRefs.map((n) => `${n.title} (block://${n.id})`).join(", ")}]`,
           },
           ...content,
         ]
       : content;
 
-  const payloadSig = JSON.stringify({ content: finalContent, nodeIds: nodeRefs.map((n) => n.id) });
+  const payloadSig = JSON.stringify({ content: finalContent, blockIds: nodeRefs.map((n) => n.id) });
   const key = cur.pending?.contentJson === payloadSig ? cur.pending.key : makeIdempotencyKey();
   const submitted: SubmittedComposerSnapshot = {
     key,
@@ -1424,13 +1588,13 @@ export async function onSubmitComposer(targetBid: string, startRun: boolean): Pr
   const targetNode = state.runNodeByBid[targetBid];
   try {
     try {
-      if (useTurnWithNodes) {
+      if (useTurnWithBlocks) {
         await apiFetch(`/branches/${targetBid}/turns`, {
           method: "POST",
           headers: { "Idempotency-Key": key },
           body: {
             content: finalContent,
-            node_ids: nodeRefs.map((n) => n.id),
+            block_ids: nodeRefs.map((n) => n.id),
             auto_run: startRun,
             ...(targetNode ? { node: targetNode } : {}),
           },
@@ -1461,7 +1625,7 @@ export async function onSubmitComposer(targetBid: string, startRun: boolean): Pr
       return next;
     });
 
-    if (startRun && !useTurnWithNodes) {
+    if (startRun && !useTurnWithBlocks) {
       try {
         await apiFetch(`/branches/${targetBid}/run`, {
           method: "PUT",

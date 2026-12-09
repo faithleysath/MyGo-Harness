@@ -6,14 +6,14 @@ import { useI18n } from "./i18n.ts";
 import type { Locale } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
 import type {
-  ArtifactSnapshotDetailResp,
-  ArtifactSnapshotView,
+  BlockCommentAnchor,
+  BlockCommentView,
+  BlockDetailResp,
+  BlockView,
   BranchInfo,
-  CanvasNodeDetailResp,
-  CanvasNodeView,
-  NodeCommentAnchor,
-  NodeCommentView,
   VfsReadResp,
+  VfsSnapshotDetailResp,
+  VfsSnapshotView,
 } from "./types.ts";
 import { ModalDialog, useImeGuard } from "./ui.tsx";
 
@@ -28,7 +28,7 @@ export interface ArtifactWorkbenchProps {
   onCreateBranch: (opts?: { title?: string; select?: boolean }) => Promise<BranchInfo | null>;
   onOpenModels: () => void;
   onRefreshGraph: () => void;
-  onForked?: (forked: CanvasNodeView) => void;
+  onForked?: (forked: BlockView) => void;
   onToast: (text: string, tone?: "default" | "ok" | "danger") => void;
   onClose: () => void;
 }
@@ -36,7 +36,7 @@ export interface ArtifactWorkbenchProps {
 type ViewMode = "preview" | "split" | "code";
 type ViewportPreset = "desktop" | "tablet" | "mobile";
 
-function formatAnchorLabel(anchor: NodeCommentAnchor | undefined, locale: Locale): string {
+function formatAnchorLabel(anchor: BlockCommentAnchor | undefined, locale: Locale): string {
   const zh = locale === "zh";
   if (!anchor || typeof anchor !== "object") return zh ? "全局批注" : "General";
   if (typeof anchor.slide === "number") return zh ? `第 ${anchor.slide} 页` : `Slide ${anchor.slide}`;
@@ -70,7 +70,7 @@ export function ArtifactWorkbench({
   const { locale, t } = useI18n();
   const ime = useImeGuard();
 
-  const [detail, setDetail] = useState<CanvasNodeDetailResp | null>(null);
+  const [detail, setDetail] = useState<BlockDetailResp | null>(null);
   const [titleDraft, setTitleDraft] = useState("");
   const [filesMap, setFilesMap] = useState<Record<string, string>>({});
   const [origFilesMap, setOrigFilesMap] = useState<Record<string, string>>({});
@@ -86,14 +86,14 @@ export function ArtifactWorkbench({
   const [activeCommentId, setActiveCommentId] = useState<string | null>(null);
 
   // Pending comment composer
-  const [pendingAnchor, setPendingAnchor] = useState<NodeCommentAnchor | null>(null);
+  const [pendingAnchor, setPendingAnchor] = useState<BlockCommentAnchor | null>(null);
   const [commentBody, setCommentBody] = useState("");
   const [submittingComment, setSubmittingComment] = useState(false);
   const commentInputRef = useRef<HTMLTextAreaElement>(null);
 
   // Historical snapshot preview
   const [selectedSnapId, setSelectedSnapId] = useState<string>("live");
-  const [snapDetail, setSnapDetail] = useState<ArtifactSnapshotDetailResp | null>(null);
+  const [snapDetail, setSnapDetail] = useState<VfsSnapshotDetailResp | null>(null);
   const [snapLoading, setSnapLoading] = useState(false);
 
   // New file inline input
@@ -106,27 +106,29 @@ export function ArtifactWorkbench({
   const [forking, setForking] = useState(false);
   const [snapshotting, setSnapshotting] = useState(false);
 
-  const node = detail?.node ?? null;
+  const node = detail?.block ?? null;
   const vfsDir =
-    (typeof node?.data?.vfs_dir === "string" && node.data.vfs_dir) ||
+    node?.vfs_path ||
+    (typeof node?.props?.vfs_dir === "string" && node.props.vfs_dir) ||
     (nodeId ? `/artifacts/${nodeId}` : "");
-  const artifactType = (typeof node?.data?.artifact_type === "string" && node.data.artifact_type) || "html";
-  const entryFile = (typeof node?.data?.entry === "string" && node.data.entry) || "index.html";
+  const artifactType = (typeof node?.props?.artifact_type === "string" && node.props.artifact_type) || "html";
+  const entryFile = (typeof node?.props?.entry === "string" && node.props.entry) || "index.html";
 
   const loadAll = useCallback(
     async (signal?: AbortSignal) => {
       if (!nodeId) return;
       setLoading(true);
       try {
-        const res = await apiFetch<CanvasNodeDetailResp>(`/canvas/nodes/${encodeURIComponent(nodeId)}`, {
+        const res = await apiFetch<BlockDetailResp>(`/blocks/${encodeURIComponent(nodeId)}`, {
           signal,
         });
         if (signal?.aborted) return;
         setDetail(res);
-        setTitleDraft(res.node.title || "");
+        setTitleDraft(res.block.title || "");
         const dir =
-          (typeof res.node.data?.vfs_dir === "string" && res.node.data.vfs_dir) ||
-          `/artifacts/${res.node.id}`;
+          res.block.vfs_path ||
+          (typeof res.block.props?.vfs_dir === "string" && res.block.props.vfs_dir) ||
+          `/artifacts/${res.block.id}`;
         const prefix = `${dir.replace(/\/+$/, "")}/`;
         const fileEntries = (res.files || []).filter((f) => f.entry_type === "file");
         const nextFiles: Record<string, string> = {};
@@ -147,7 +149,7 @@ export function ArtifactWorkbench({
         setFilesMap(nextFiles);
         setOrigFilesMap(nextFiles);
         const keys = Object.keys(nextFiles).sort();
-        const ent = typeof res.node.data?.entry === "string" ? res.node.data.entry : "index.html";
+        const ent = typeof res.block.props?.entry === "string" ? res.block.props.entry : "index.html";
         setActiveFile((cur) => (cur && cur in nextFiles ? cur : ent in nextFiles ? ent : keys[0] || ""));
       } catch (e) {
         if (!signal?.aborted) onToast(errorMessage(e), "danger");
@@ -174,7 +176,7 @@ export function ArtifactWorkbench({
     return () => ctrl.abort();
   }, [nodeId, refreshNonce, loadAll]);
 
-  // Fetch snapshot contents when switching version dropdown
+  // Fetch VFS snapshot contents when switching version dropdown
   useEffect(() => {
     if (!nodeId || selectedSnapId === "live") {
       setSnapDetail(null);
@@ -182,8 +184,8 @@ export function ArtifactWorkbench({
     }
     const ctrl = new AbortController();
     setSnapLoading(true);
-    apiFetch<ArtifactSnapshotDetailResp>(
-      `/canvas/nodes/${encodeURIComponent(nodeId)}/snapshots/${encodeURIComponent(selectedSnapId)}`,
+    apiFetch<VfsSnapshotDetailResp>(
+      `/vfs/snapshots/${encodeURIComponent(selectedSnapId)}`,
       { signal: ctrl.signal }
     )
       .then((res) => {
@@ -214,7 +216,7 @@ export function ArtifactWorkbench({
   const openComments = useMemo(() => comments.filter((c) => c.status === "open"), [comments]);
   const resolvedComments = useMemo(() => comments.filter((c) => c.status !== "open"), [comments]);
   const shownComments = commentTab === "open" ? openComments : resolvedComments;
-  const snapshots: ArtifactSnapshotView[] = detail?.snapshots ?? [];
+  const snapshots: VfsSnapshotView[] = detail?.snapshots ?? [];
 
   const handleSaveTitle = async () => {
     if (!node) return;
@@ -224,7 +226,7 @@ export function ArtifactWorkbench({
       return;
     }
     try {
-      await apiFetch(`/canvas/nodes/${encodeURIComponent(node.id)}`, {
+      await apiFetch(`/blocks/${encodeURIComponent(node.id)}`, {
         method: "PATCH",
         body: { title: trimmed },
       });
@@ -265,16 +267,16 @@ export function ArtifactWorkbench({
   };
 
   const handleCreateSnapshot = async () => {
-    if (!node || snapshotting) return;
+    if (!node || !vfsDir || snapshotting) return;
     setSnapshotting(true);
     try {
       if (isCodeDirty) await handleSaveCode();
-      const label = `Manual v${snapshots.length + 1}`;
-      const snap = await apiFetch<ArtifactSnapshotView>(
-        `/canvas/nodes/${encodeURIComponent(node.id)}/snapshots`,
-        { method: "POST", body: { label } }
-      );
-      onToast(`${t("Saved snapshot")} v${snap.version}`, "ok");
+      const label = `Snapshot #${snapshots.length + 1}`;
+      await apiFetch<VfsSnapshotView>("/vfs/snapshots", {
+        method: "POST",
+        body: { path: vfsDir, label, branch_id: activeBranch?.id },
+      });
+      onToast(`${t("Saved snapshot")}: ${label}`, "ok");
       onRefreshGraph();
       await loadAll();
     } catch (e) {
@@ -287,13 +289,13 @@ export function ArtifactWorkbench({
   const handleRestoreSnapshot = async () => {
     if (!node || !snapDetail) return;
     try {
-      const restored = await apiFetch<ArtifactSnapshotView>(
-        `/canvas/nodes/${encodeURIComponent(node.id)}/snapshots/${encodeURIComponent(snapDetail.snapshot.id)}/restore`,
-        { method: "POST" }
+      await apiFetch<VfsSnapshotView>(
+        `/vfs/snapshots/${encodeURIComponent(snapDetail.snapshot.id)}/restore`,
+        { method: "POST", body: { path: vfsDir } }
       );
       setSelectedSnapId("live");
       setSnapDetail(null);
-      onToast(`${t("Restored as")} v${restored.version}`, "ok");
+      onToast(t("Restored snapshot"), "ok");
       onRefreshGraph();
       await loadAll();
     } catch (e) {
@@ -306,15 +308,13 @@ export function ArtifactWorkbench({
     setForking(true);
     try {
       if (isCodeDirty) await handleSaveCode();
-      const forked = await apiFetch<CanvasNodeView>(
-        `/canvas/nodes/${encodeURIComponent(node.id)}/fork`,
+      const forked = await apiFetch<BlockView>(
+        `/blocks/${encodeURIComponent(node.id)}/fork`,
         {
           method: "POST",
           body: {
             title: `${node.title} (B)`,
             copy_comments: true,
-            offset_x: Math.round((node.layout?.w || 420) + 56),
-            offset_y: 0,
           },
         }
       );
@@ -333,7 +333,7 @@ export function ArtifactWorkbench({
             headers: { "Idempotency-Key": makeIdempotencyKey() },
             body: {
               content: [{ type: "text", text: prompt }],
-              node_ids: [forked.id],
+              block_ids: [forked.id],
               auto_run: true,
               ...(runNode ? { node: runNode } : {}),
             },
@@ -358,8 +358,8 @@ export function ArtifactWorkbench({
     if (!node || !commentBody.trim() || submittingComment) return;
     setSubmittingComment(true);
     try {
-      const created = await apiFetch<NodeCommentView>(
-        `/canvas/nodes/${encodeURIComponent(node.id)}/comments`,
+      const created = await apiFetch<BlockCommentView>(
+        `/blocks/${encodeURIComponent(node.id)}/comments`,
         {
           method: "POST",
           body: {
@@ -382,9 +382,9 @@ export function ArtifactWorkbench({
     }
   };
 
-  const handleToggleCommentStatus = async (c: NodeCommentView) => {
+  const handleToggleCommentStatus = async (c: BlockCommentView) => {
     try {
-      await apiFetch(`/canvas/comments/${encodeURIComponent(c.id)}`, {
+      await apiFetch(`/blocks/comments/${encodeURIComponent(c.id)}`, {
         method: "PATCH",
         body: { status: c.status === "open" ? "resolved" : "open" },
       });
@@ -397,7 +397,7 @@ export function ArtifactWorkbench({
 
   const handleDeleteComment = async (cid: string) => {
     try {
-      await apiFetch(`/canvas/comments/${encodeURIComponent(cid)}`, { method: "DELETE" });
+      await apiFetch(`/blocks/comments/${encodeURIComponent(cid)}`, { method: "DELETE" });
       if (activeCommentId === cid) setActiveCommentId(null);
       onRefreshGraph();
       await loadAll();
@@ -407,24 +407,25 @@ export function ArtifactWorkbench({
   };
 
   const buildAgentReviewPrompt = (
-    targetNode: CanvasNodeView,
-    cmts: NodeCommentView[],
+    targetNode: BlockView,
+    cmts: BlockCommentView[],
     extra: string
   ): string => {
+    const dir = targetNode.vfs_path || `/artifacts/${targetNode.id}`;
     const lines: string[] = [];
     if (cmts.length > 0) {
       lines.push(
-        `Please address the ${cmts.length} open anchored comment(s) on Artifact "${targetNode.title}" (${targetNode.id}, VFS dir: ${vfsDir}):`
+        `Please address the ${cmts.length} open anchored comment(s) on Artifact "${targetNode.title}" (block://${targetNode.id}, VFS dir: ${dir}):`
       );
       cmts.forEach((c, i) => {
         lines.push(`${i + 1}. [${formatAnchorLabel(c.anchor, "en")}] (comment_id=${c.id}): ${c.body}`);
       });
       lines.push(
-        `\nUpdate the files under ${vfsDir} via vfs.write, create a new version snapshot via nodes.snapshot("${targetNode.id}", "<short label>"), and resolve each addressed comment with a concise reply via nodes.resolveComment(commentId, reply).`
+        `\nUpdate the files under ${dir} via vfs.write, optionally save a milestone snapshot via vfs.snapshot("${dir}", "<short label>"), and resolve each addressed comment with a concise reply via blocks.resolveComment(commentId, reply).`
       );
     } else {
       lines.push(
-        `Please refine Artifact "${targetNode.title}" (${targetNode.id}, VFS dir: ${vfsDir}). Save changes via vfs.write and record a snapshot via nodes.snapshot("${targetNode.id}", "<short label>").`
+        `Please refine Artifact "${targetNode.title}" (block://${targetNode.id}, VFS dir: ${dir}). Save changes via vfs.write and optionally record a milestone snapshot via vfs.snapshot("${dir}", "<short label>").`
       );
     }
     if (extra.trim()) {
@@ -461,7 +462,7 @@ export function ArtifactWorkbench({
         headers: { "Idempotency-Key": makeIdempotencyKey() },
         body: {
           content: [{ type: "text", text: prompt }],
-          node_ids: [node.id],
+          block_ids: [node.id],
           auto_run: true,
           ...(runNode ? { node: runNode } : {}),
         },
@@ -509,7 +510,16 @@ export function ArtifactWorkbench({
   };
 
   const isViewingHistory = selectedSnapId !== "live" && snapDetail !== null;
-  const previewFiles = isViewingHistory ? snapDetail.contents : filesMap;
+  const previewFiles = useMemo(() => {
+    if (!isViewingHistory || !snapDetail) return filesMap;
+    const prefix = `${vfsDir.replace(/\/+$/, "")}/`;
+    const mapped: Record<string, string> = {};
+    for (const [k, v] of Object.entries(snapDetail.contents || {})) {
+      const rel = k.startsWith(prefix) ? k.slice(prefix.length) : k.replace(/^\/+/, "");
+      mapped[rel] = v;
+    }
+    return mapped;
+  }, [isViewingHistory, snapDetail, filesMap, vfsDir]);
   const artifactTypeLabel =
     artifactType === "slides"
       ? t("Slides")
@@ -617,9 +627,9 @@ export function ArtifactWorkbench({
               <option value="live">
                 {snapshots.length > 0 ? `${t("Live")} (${snapshots.length})` : t("Live")}
               </option>
-              {snapshots.map((s) => (
+              {snapshots.map((s, idx) => (
                 <option key={s.id} value={s.id}>
-                  v{s.version} — {s.label || formatAbsTime(s.created_at)}
+                  #{snapshots.length - idx} — {s.label || formatAbsTime(s.created_at)}
                 </option>
               ))}
             </select>
@@ -683,8 +693,8 @@ export function ArtifactWorkbench({
           <div class="row gap-1">
             <Icon n="history" s={14} />
             <span>
-              {t("Viewing snapshot")} <strong>v{snapDetail.snapshot.version}</strong>
-              {snapDetail.snapshot.label ? ` — ${snapDetail.snapshot.label}` : ""} ({formatAbsTime(snapDetail.snapshot.created_at)})
+              {t("Viewing snapshot")} <strong>{snapDetail.snapshot.label || snapDetail.snapshot.id.slice(0, 12)}</strong>
+              {" "}({formatAbsTime(snapDetail.snapshot.created_at)})
             </span>
           </div>
           <div class="row gap-1">
@@ -722,7 +732,7 @@ export function ArtifactWorkbench({
                       vfsDir={vfsDir}
                       artifactType={artifactType}
                       entryFile={entryFile}
-                      revKey={`${node?.rev ?? 0}:${selectedSnapId}`}
+                      revKey={`${node?.content_hash ?? ""}:${selectedSnapId}`}
                       filesMap={previewFiles}
                       pinMode={pinMode && !isViewingHistory}
                       comments={comments}
@@ -830,7 +840,7 @@ export function ArtifactWorkbench({
                 class="wb-code-textarea mono"
                 readOnly={isViewingHistory}
                 spellcheck={false}
-                value={isViewingHistory ? snapDetail?.contents[activeFile] ?? "" : filesMap[activeFile] ?? ""}
+                value={isViewingHistory ? previewFiles[activeFile] ?? "" : filesMap[activeFile] ?? ""}
                 onInput={(e) => {
                   if (isViewingHistory || !activeFile) return;
                   const val = e.currentTarget.value;

@@ -3,7 +3,8 @@
   "version": "1.0.0",
   "name": "GitHub Nodes",
   "description": "Registers live GitHub PR and Issue canvas nodes with one-click refresh, inline target editing, and custom LLM context snapshots.",
-  "enabled_default": false,
+  "enabled": false,
+  "auto_attach": false,
   "entry": {
     "nodes": "nodes.js",
     "tools": "tools.js",

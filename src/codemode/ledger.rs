@@ -445,20 +445,165 @@ fn materialize_checked(
             let block = match part {
                 Part::Text(text) => json!({"type":"text","text":text}),
                 Part::Attachment { kind, id } => json!({"type":kind,"attachment_id":id}),
+                Part::VfsRef { kind, vfs_path } => {
+                    let norm = crate::vfs::normalize_path(vfs_path)?;
+                    let row: Option<(Vec<u8>, String, i64)> = tx
+                        .prepare_cached(
+                            "SELECT content_hash, mime_type, byte_len FROM vfs_entries
+                             WHERE path=?1 AND kind='file' AND deleted=0 AND content_hash IS NOT NULL",
+                        )?
+                        .query_row([&norm], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .optional()?;
+                    let Some((hash_vec, mime, byte_len)) = row else {
+                        return Err(Error::not_found(format!("VFS file not found: {norm}")));
+                    };
+                    let hash: [u8; 32] = hash_vec
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| Error::internal("corrupt VFS content_hash"))?;
+                    let fname = crate::vfs::base_name(&norm);
+                    let id = media::save_attachment_from_hash(
+                        tx,
+                        &mime,
+                        &fname,
+                        Some(&norm),
+                        &hash,
+                        byte_len,
+                    )?;
+                    json!({
+                        "type": kind,
+                        "attachment_id": id,
+                        "blob_hash": crate::blobs::hex_encode(&hash),
+                        "mime_type": mime,
+                        "filename": fname,
+                        "vfs_path": norm,
+                    })
+                }
+                Part::BlockRef { kind, block_id } => {
+                    let blk = crate::blocks::get_block(tx.conn, *block_id)?;
+                    let (hash, byte_len, mime, fname, vp) = if let Some(ref hex) = blk.blob_hash {
+                        let h = crate::blobs::hex_decode_32(hex)?;
+                        let len = blk
+                            .props
+                            .get("byte_len")
+                            .and_then(Value::as_i64)
+                            .or_else(|| {
+                                crate::blobs::lookup_blob_meta(tx.conn, &h)
+                                    .ok()
+                                    .flatten()
+                                    .map(|(_, l)| l as i64)
+                            })
+                            .unwrap_or(0);
+                        let mime = blk
+                            .props
+                            .get("mime_type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("application/octet-stream")
+                            .to_owned();
+                        let fname = blk
+                            .props
+                            .get("filename")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&blk.title)
+                            .to_owned();
+                        (h, len, mime, fname, blk.vfs_path.clone())
+                    } else if let Some(ref vp) = blk.vfs_path {
+                        let row: Option<(Vec<u8>, String, i64)> = tx
+                            .prepare_cached(
+                                "SELECT content_hash, mime_type, byte_len FROM vfs_entries
+                                 WHERE path=?1 AND kind='file' AND deleted=0 AND content_hash IS NOT NULL",
+                            )?
+                            .query_row([vp], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                            .optional()?;
+                        let Some((hv, mime, len)) = row else {
+                            return Err(Error::not_found(format!(
+                                "block {block_id} has no binary blob or VFS file"
+                            )));
+                        };
+                        let h: [u8; 32] = hv
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| Error::internal("corrupt VFS content_hash"))?;
+                        (h, len, mime, crate::vfs::base_name(vp), Some(vp.clone()))
+                    } else {
+                        return Err(Error::bad(format!(
+                            "block {block_id} does not reference a binary blob or VFS file"
+                        )));
+                    };
+                    let id = media::save_attachment_from_hash(
+                        tx,
+                        &mime,
+                        &fname,
+                        vp.as_deref(),
+                        &hash,
+                        byte_len,
+                    )?;
+                    json!({
+                        "type": kind,
+                        "attachment_id": id,
+                        "blob_hash": crate::blobs::hex_encode(&hash),
+                        "mime_type": mime,
+                        "filename": fname,
+                        "vfs_path": vp,
+                    })
+                }
+                Part::BlobRef {
+                    kind,
+                    blob_hash,
+                    mime,
+                    filename,
+                } => {
+                    let hash = crate::blobs::hex_decode_32(blob_hash)?;
+                    let Some((_, len)) = crate::blobs::lookup_blob_meta(tx.conn, &hash)? else {
+                        return Err(Error::not_found(format!("blob not found: {blob_hash}")));
+                    };
+                    let mime_str = mime.clone().unwrap_or_else(|| match kind.as_str() {
+                        "image" => "image/png".into(),
+                        "audio" => "audio/mpeg".into(),
+                        "video" => "video/mp4".into(),
+                        _ => "application/octet-stream".into(),
+                    });
+                    let fname = filename.clone().unwrap_or_else(|| format!("blob_{}", &blob_hash[..8.min(blob_hash.len())]));
+                    let id = media::save_attachment_from_hash(
+                        tx,
+                        &mime_str,
+                        &fname,
+                        None,
+                        &hash,
+                        len as i64,
+                    )?;
+                    json!({
+                        "type": kind,
+                        "attachment_id": id,
+                        "blob_hash": crate::blobs::hex_encode(&hash),
+                        "mime_type": mime_str,
+                        "filename": fname,
+                    })
+                }
                 Part::Bytes {
                     kind,
                     mime,
                     data,
                     hash,
                 } => {
-                    let mime = media::attachment_mime(mime)?;
-                    if mime.type_().as_str() != kind {
-                        return Err(Error::bad(format!(
-                            "{kind} block cannot contain MIME {mime}"
-                        )));
-                    }
+                    let mime = if kind == "file" {
+                        media::any_concrete_mime(mime)?
+                    } else {
+                        let m = media::attachment_mime(mime)?;
+                        if m.type_().as_str() != kind {
+                            return Err(Error::bad(format!(
+                                "{kind} block cannot contain MIME {m}"
+                            )));
+                        }
+                        m
+                    };
                     let id = media::save_attachment(tx, &mime, data, hash)?;
-                    json!({"type":kind,"attachment_id":id})
+                    json!({
+                        "type": kind,
+                        "attachment_id": id,
+                        "blob_hash": hash.to_hex().to_string(),
+                        "mime_type": mime.essence_str(),
+                    })
                 }
             };
             parts.push(block);

@@ -17,7 +17,7 @@ use axum::{
 };
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use futures_util::{Stream, StreamExt};
-use rusqlite::{Connection, OptionalExtension, blob::ZeroBlob};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use std::{
     collections::VecDeque,
@@ -27,11 +27,13 @@ use tokio::sync::Semaphore;
 
 use crate::{
     App, Error, Json, Query, Result,
+    blobs::{self, MAX_BLOB_BYTES},
     id::{AttachmentId, BranchId, CommitId, ModelId},
+    model::Protocol,
     store::{Db, DbTx},
 };
 
-pub(crate) const MAX_ATTACHMENT_BYTES: usize = 50 * 1024 * 1024;
+pub(crate) const MAX_ATTACHMENT_BYTES: usize = MAX_BLOB_BYTES;
 
 pub fn routes() -> Router<App> {
     Router::new()
@@ -39,10 +41,23 @@ pub fn routes() -> Router<App> {
         .route("/attachments/{id}", get(download).delete(delete_attachment))
 }
 
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct UploadQuery {
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    save_tmp: Option<bool>,
+}
+
 #[derive(serde::Serialize)]
 struct Attachment {
     id: AttachmentId,
     mime_type: String,
+    filename: String,
+    byte_len: i64,
+    content_hash: String,
+    vfs_path: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -51,7 +66,7 @@ pub enum TextKind {
     Text,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MediaKind {
     Image,
@@ -59,19 +74,9 @@ pub enum MediaKind {
     Video,
 }
 
-impl MediaKind {
-    fn as_str(&self) -> &'static str {
-        match self {
-            Self::Image => "image",
-            Self::Audio => "audio",
-            Self::Video => "video",
-        }
-    }
-}
-
-/// 消息内容块。媒体引用通过附件上传接口取得的 ID。
+/// 消息内容块。支持文本、图片/音频/视频、以及任意文件（不支持的模态在发送给模型时自动优雅降级为文本元数据 + VFS 路径）。
 #[derive(serde::Serialize)]
-#[serde(untagged, deny_unknown_fields)]
+#[serde(untagged)]
 pub enum ContentBlock<'a> {
     Text {
         #[serde(rename = "type")]
@@ -81,8 +86,39 @@ pub enum ContentBlock<'a> {
     Media {
         #[serde(rename = "type")]
         kind: MediaKind,
-        attachment_id: AttachmentId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        attachment_id: Option<AttachmentId>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        blob_hash: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        filename: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mime_type: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        vfs_path: Option<&'a str>,
     },
+    File {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        attachment_id: Option<AttachmentId>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        blob_hash: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        filename: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mime_type: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        vfs_path: Option<&'a str>,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PartMediaMeta {
+    pub mime_type: String,
+    pub filename: Option<String>,
+    pub byte_len: Option<i64>,
+    pub vfs_path: Option<String>,
+    pub blob_hash: Option<String>,
+    pub attachment_id: Option<String>,
 }
 
 // Count slow clients before reading their bodies. Byte permits travel with the buffers
@@ -98,12 +134,88 @@ pub(crate) fn upload_pool_stats() -> (usize, usize, usize, usize) {
     (inflight, 8, bytes_used, limit_bytes)
 }
 
-async fn upload(State(app): State<App>, headers: HeaderMap, body: Body) -> Result<Response> {
+fn sanitize_filename(raw: &str, mime: &str) -> String {
+    let base = raw
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\0' && *c != '/' && *c != '\\')
+        .take(120)
+        .collect::<String>();
+    let cleaned = base.trim_matches('.').trim();
+    if !cleaned.is_empty() && cleaned != "." && cleaned != ".." {
+        return cleaned.to_owned();
+    }
+    let ext = match mime.split(';').next().unwrap_or(mime).trim() {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/svg+xml" => "svg",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "application/pdf" => "pdf",
+        "text/csv" => "csv",
+        "text/markdown" => "md",
+        "text/plain" => "txt",
+        "application/json" => "json",
+        "application/zip" => "zip",
+        _ => "bin",
+    };
+    format!("upload.{ext}")
+}
+
+pub fn any_concrete_mime(value: &str) -> Result<mime::Mime> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok("application/octet-stream".parse().unwrap());
+    }
+    trimmed
+        .parse::<mime::Mime>()
+        .ok()
+        .filter(|m| !m.essence_str().contains('*'))
+        .ok_or_else(|| Error::bad("expected a concrete MIME Content-Type"))
+}
+
+pub fn attachment_mime(value: &str) -> Result<mime::Mime> {
+    value
+        .parse::<mime::Mime>()
+        .ok()
+        .filter(|m| {
+            !m.essence_str().contains('*')
+                && matches!(m.type_().as_str(), "image" | "audio" | "video")
+        })
+        .ok_or_else(|| Error::bad("expected a concrete image, audio or video Content-Type"))
+}
+
+async fn upload(
+    State(app): State<App>,
+    Query(q): Query<UploadQuery>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response> {
     let mut types = headers.get_all(header::CONTENT_TYPE).iter();
-    let mime = attachment_mime(types.next().and_then(|v| v.to_str().ok()).unwrap_or(""))?;
+    let raw_ct = types.next().and_then(|v| v.to_str().ok()).unwrap_or("");
     if types.next().is_some() {
         return Err(Error::bad("expected one Content-Type"));
     }
+    let mime = any_concrete_mime(raw_ct)?;
+    let raw_filename = q
+        .filename
+        .or_else(|| {
+            headers
+                .get("x-filename")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let filename = sanitize_filename(&raw_filename, mime.as_ref());
+    let save_tmp = q.save_tmp.unwrap_or(false);
+
     let too_large = || {
         (
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -177,13 +289,15 @@ async fn upload(State(app): State<App>, headers: HeaderMap, body: Body) -> Resul
         return Err(Error::bad("expected a complete, nonempty attachment"));
     }
     let hash = hash.finalize();
+    let hash_hex = hash.to_hex().to_string();
     let saved = app
         .db
         .write(
             move |tx| {
                 let _permits = (slot, budget);
-                let id =
-                    insert_local_attachment(tx, &mime, hash.as_bytes(), bytes as i64, |blob| {
+                let id = AttachmentId::new()?;
+                let filled =
+                    blobs::store_blob_with_hash(tx.conn, hash.as_bytes(), bytes as i64, |blob| {
                         let mut offset = 0;
                         for block in blocks {
                             blob.write_at(&block, offset)?;
@@ -191,9 +305,43 @@ async fn upload(State(app): State<App>, headers: HeaderMap, body: Body) -> Resul
                         }
                         Ok(())
                     })?;
+                tx.staged.attachment_presence_changed |= filled > 0;
+                let now = crate::utc::now_ms();
+                let vfs_path = if save_tmp {
+                    let rfc = crate::utc::format_rfc3339_ms(now);
+                    let date = &rfc[..10.min(rfc.len())];
+                    let tmp_path = format!("/tmp/uploads/{date}/{id}-{filename}");
+                    let entry = crate::vfs::write_file_from_hash(
+                        tx,
+                        &tmp_path,
+                        hash.as_bytes(),
+                        bytes as i64,
+                        Some(mime.as_ref()),
+                    )?;
+                    Some(entry.path)
+                } else {
+                    None
+                };
+                tx.prepare_cached(
+                    "INSERT INTO attachments(id,mime_type,filename,content_hash,byte_len,vfs_path,created_at,local_present)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,1)",
+                )?
+                .execute(params![
+                    id,
+                    mime.as_ref(),
+                    &filename,
+                    hash.as_bytes().as_slice(),
+                    bytes as i64,
+                    vfs_path.as_deref(),
+                    now
+                ])?;
                 Ok(Attachment {
                     id,
                     mime_type: mime.to_string(),
+                    filename,
+                    byte_len: bytes as i64,
+                    content_hash: hash_hex,
+                    vfs_path,
                 })
             },
             |_, saved| Ok(saved),
@@ -202,72 +350,86 @@ async fn upload(State(app): State<App>, headers: HeaderMap, body: Body) -> Resul
     Ok((StatusCode::CREATED, Json(saved)).into_response())
 }
 
-pub(crate) fn attachment_blob_present(
-    conn: &Connection,
-    hash: &[u8; 32],
-    len: i64,
-) -> Result<bool> {
-    // Until bytes arrive, the first alias establishes the expected length for this hash.
-    let known = conn
-        .prepare_cached(
-            "SELECT byte_len, 1 FROM attachment_blobs WHERE content_hash=?1
-         UNION ALL SELECT byte_len, 0 FROM attachments WHERE content_hash=?1 LIMIT 1",
-        )?
-        .query_row([hash], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)))
-        .optional()?;
-    match known {
-        Some((other, _)) if other != len => Err(Error::conflict(
-            "attachment hash has conflicting byte lengths",
-        )),
-        Some((_, present)) => Ok(present),
-        None => Ok(false),
-    }
-}
-
 pub(crate) fn store_attachment_blob(
     conn: &Connection,
     hash: &[u8; 32],
     len: i64,
     write: impl FnOnce(&mut rusqlite::blob::Blob<'_>) -> Result<()>,
 ) -> Result<usize> {
-    if attachment_blob_present(conn, hash, len)? {
-        // A popular blob can have many aliases. The missing index is usually empty.
-        if !has_missing_attachments(conn)? {
-            return Ok(0);
-        }
-    } else {
-        let rowid = conn
-            .prepare_cached(
-                "INSERT INTO attachment_blobs(content_hash,byte_len,data) VALUES(?1,?2,?3)",
-            )?
-            .insert((hash, len, ZeroBlob(len as u64)))?;
-        let mut blob =
-            conn.blob_open(rusqlite::MAIN_DB, "attachment_blobs", "data", rowid, false)?;
-        write(&mut blob)?;
-        blob.close()?;
-    }
-    Ok(conn
-        .prepare_cached(
-            "UPDATE attachments SET local_present=1 WHERE content_hash=?1 AND local_present=0",
-        )?
-        .execute([hash])?)
+    blobs::store_blob_with_hash(conn, hash, len, write)
 }
 
-fn insert_local_attachment(
+pub fn save_attachment(
     tx: &mut DbTx<'_>,
     mime: &mime::Mime,
-    hash: &[u8; 32],
-    len: i64,
-    write: impl FnOnce(&mut rusqlite::blob::Blob<'_>) -> Result<()>,
+    data: &[u8],
+    hash: &blake3::Hash,
 ) -> Result<AttachmentId> {
+    save_attachment_with_meta(tx, mime, "", None, data, hash)
+}
+
+pub fn save_attachment_with_meta(
+    tx: &mut DbTx<'_>,
+    mime: &mime::Mime,
+    filename: &str,
+    vfs_path: Option<&str>,
+    data: &[u8],
+    hash: &blake3::Hash,
+) -> Result<AttachmentId> {
+    if data.is_empty() || data.len() > MAX_ATTACHMENT_BYTES {
+        return Err(Error::bad("expected 1 byte to 50 MiB of attachment data"));
+    }
     let id = AttachmentId::new()?;
-    let filled = store_attachment_blob(tx, hash, len, write)?;
+    let filled = blobs::store_blob_with_hash(tx.conn, hash.as_bytes(), data.len() as i64, |blob| {
+        Ok(blob.write_at(data, 0)?)
+    })?;
     tx.staged.attachment_presence_changed |= filled > 0;
     tx.prepare_cached(
-        "INSERT INTO attachments(id,mime_type,content_hash,byte_len,created_at,local_present)
-         VALUES(?1,?2,?3,?4,?5,1)",
+        "INSERT INTO attachments(id,mime_type,filename,content_hash,byte_len,vfs_path,created_at,local_present)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,1)",
     )?
-    .execute((id, mime.as_ref(), hash, len, crate::utc::now_ms()))?;
+    .execute(params![
+        id,
+        mime.as_ref(),
+        filename,
+        hash.as_bytes().as_slice(),
+        data.len() as i64,
+        vfs_path,
+        crate::utc::now_ms()
+    ])?;
+    Ok(id)
+}
+
+pub fn save_attachment_from_hash(
+    tx: &mut DbTx<'_>,
+    mime: &str,
+    filename: &str,
+    vfs_path: Option<&str>,
+    hash: &[u8; 32],
+    byte_len: i64,
+) -> Result<AttachmentId> {
+    if byte_len <= 0 || byte_len as usize > MAX_ATTACHMENT_BYTES {
+        return Err(Error::bad("expected 1 byte to 50 MiB of attachment data"));
+    }
+    let present = blobs::blob_present(tx.conn, hash, Some(byte_len))?;
+    let id = AttachmentId::new()?;
+    tx.prepare_cached(
+        "INSERT INTO attachments(id,mime_type,filename,content_hash,byte_len,vfs_path,created_at,local_present)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+    )?
+    .execute(params![
+        id,
+        mime,
+        filename,
+        hash.as_slice(),
+        byte_len,
+        vfs_path,
+        crate::utc::now_ms(),
+        i64::from(present)
+    ])?;
+    if !present {
+        tx.staged.attachment_presence_changed = true;
+    }
     Ok(id)
 }
 
@@ -294,11 +456,12 @@ pub fn gc_orphan_attachments(tx: &mut DbTx<'_>, cutoff_ms: i64, limit: usize) ->
              )",
         )?
         .execute(rusqlite::params![cutoff_ms, limit_i64])?;
-    if deleted > 0 {
+    let deleted_blobs = blobs::gc_orphan_blobs(tx, cutoff_ms, limit)?;
+    if deleted > 0 || deleted_blobs > 0 {
         tx.staged.attachment_presence_changed = true;
         tx.clear_validation_cache();
     }
-    Ok(deleted)
+    Ok(deleted + deleted_blobs)
 }
 
 pub async fn reap_orphan_attachments(db: Db, stopping: tokio_util::sync::CancellationToken) {
@@ -328,7 +491,7 @@ pub async fn reap_orphan_attachments(db: Db, stopping: tokio_util::sync::Cancell
                 }
                 Ok(_) => break,
                 Err(err) => {
-                    tracing::warn!(error = %err, "orphan attachment GC sweep failed");
+                    tracing::warn!(error = %err, "orphan attachment/blob GC sweep failed");
                     break;
                 }
             }
@@ -341,31 +504,6 @@ pub async fn reap_orphan_attachments(db: Db, stopping: tokio_util::sync::Cancell
     }
 }
 
-pub fn attachment_mime(value: &str) -> Result<mime::Mime> {
-    value
-        .parse::<mime::Mime>()
-        .ok()
-        .filter(|m| {
-            !m.essence_str().contains('*')
-                && matches!(m.type_().as_str(), "image" | "audio" | "video")
-        })
-        .ok_or_else(|| Error::bad("expected a concrete image, audio or video Content-Type"))
-}
-
-pub fn save_attachment(
-    tx: &mut DbTx<'_>,
-    mime: &mime::Mime,
-    data: &[u8],
-    hash: &blake3::Hash,
-) -> Result<AttachmentId> {
-    if data.is_empty() || data.len() > MAX_ATTACHMENT_BYTES {
-        return Err(Error::bad("expected 1 byte to 50 MiB of attachment data"));
-    }
-    insert_local_attachment(tx, mime, hash.as_bytes(), data.len() as i64, |blob| {
-        Ok(blob.write_at(data, 0)?)
-    })
-}
-
 const MEDIA_FRAME: usize = 192 * 1024; // Interior blocks must be divisible by three.
 const MEDIA_READ: usize = MEDIA_FRAME * 8;
 const ENCODED_PREFIX: usize = 1536 * 1024; // Raw bytes eligible for caching per attachment.
@@ -373,8 +511,9 @@ const ENCODED_BUDGET: usize = 4 * 1024 * 1024;
 
 #[derive(Clone)]
 struct AttachmentBlob {
-    id: AttachmentId,
+    id: Option<AttachmentId>,
     mime: Arc<str>,
+    filename: Arc<str>,
     hash: [u8; 32],
     rowid: i64,
     len: usize,
@@ -432,19 +571,47 @@ impl EncodedBlocks {
 
 impl AttachmentBlob {
     fn lookup(conn: &Connection, id: AttachmentId) -> Result<Self> {
-        let (mime, rowid, hash, len): (String, Option<i64>, [u8; 32], u32) = conn
+        let (mime, filename, rowid, hash, len): (String, String, Option<i64>, [u8; 32], u32) = conn
             .prepare_cached(
-                "SELECT a.mime_type,b.rowid,a.content_hash,a.byte_len FROM attachments a
-                 LEFT JOIN attachment_blobs b ON b.content_hash=a.content_hash AND a.local_present=1
-                   AND b.byte_len=a.byte_len AND length(b.data)=a.byte_len WHERE a.id=?1",
+                "SELECT a.mime_type, a.filename, b.rowid, a.content_hash, a.byte_len
+                 FROM attachments a
+                 LEFT JOIN blobs b ON b.content_hash=a.content_hash
+                   AND b.byte_len=a.byte_len AND length(b.data)=a.byte_len
+                 WHERE a.id=?1",
             )?
-            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            .query_row([id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?;
         let rowid = rowid.ok_or_else(|| {
             Error::conflict(format!("attachment {id} bytes are unavailable locally"))
         })?;
         Ok(Self {
-            id,
+            id: Some(id),
             mime: mime.into(),
+            filename: filename.into(),
+            hash,
+            rowid,
+            len: len as usize,
+        })
+    }
+
+    fn lookup_by_hash(
+        conn: &Connection,
+        hash: [u8; 32],
+        mime: &str,
+        filename: &str,
+    ) -> Result<Self> {
+        let (rowid, len): (i64, u32) = conn
+            .prepare_cached(
+                "SELECT rowid, byte_len FROM blobs WHERE content_hash=?1 AND length(data)=byte_len",
+            )?
+            .query_row([hash.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .ok_or_else(|| Error::conflict("blob bytes are unavailable locally"))?;
+        Ok(Self {
+            id: None,
+            mime: mime.into(),
+            filename: filename.into(),
             hash,
             rowid,
             len: len as usize,
@@ -452,15 +619,18 @@ impl AttachmentBlob {
     }
 
     fn validate(&self, conn: &Connection) -> Result<()> {
-        let current = conn.prepare_cached(
-            "SELECT 1 FROM attachments a JOIN attachment_blobs b ON b.content_hash=a.content_hash
-             WHERE a.id=?1 AND b.rowid=?2 AND a.content_hash=?3 AND a.mime_type=?4 AND a.byte_len=?5
-               AND a.local_present=1 AND b.byte_len=?5 AND length(b.data)=?5",
-        )?.exists((self.id, self.rowid, &self.hash, self.mime.as_ref(), self.len as i64))?;
+        let current = conn
+            .prepare_cached(
+                "SELECT 1 FROM blobs WHERE rowid=?1 AND content_hash=?2 AND byte_len=?3 AND length(data)=?3",
+            )?
+            .exists((self.rowid, &self.hash, self.len as i64))?;
         if !current {
+            let label = self
+                .id
+                .map(|id| format!("attachment {id}"))
+                .unwrap_or_else(|| "blob".into());
             return Err(Error::conflict(format!(
-                "attachment {} bytes are unavailable locally",
-                self.id
+                "{label} bytes are unavailable locally"
             )));
         }
         Ok(())
@@ -468,13 +638,7 @@ impl AttachmentBlob {
 
     fn read(&self, conn: &Connection, offset: usize, n: usize) -> Result<Bytes> {
         self.validate(conn)?;
-        let blob = conn.blob_open(
-            rusqlite::MAIN_DB,
-            "attachment_blobs",
-            "data",
-            self.rowid,
-            true,
-        )?;
+        let blob = conn.blob_open(rusqlite::MAIN_DB, "blobs", "data", self.rowid, true)?;
         let mut bytes = vec![0; n];
         blob.read_at_exact(&mut bytes, offset)?;
         Ok(bytes.into())
@@ -542,8 +706,6 @@ impl AttachmentBlob {
     }
 
     fn chunks(self, db: Db) -> impl Stream<Item = Result<Bytes>> {
-        // Each fresh blob handle walks the overflow chain to its offset. Release
-        // SQLite after each batch, before yielding its individual network frames.
         futures_util::stream::unfold(
             (Some(self), db, 0usize, Bytes::new()),
             |(mut blob_opt, db, mut offset, mut buf)| async move {
@@ -587,16 +749,178 @@ async fn download(State(app): State<App>, Path(id): Path<AttachmentId>) -> Resul
         .db
         .call(move |s| AttachmentBlob::lookup(&s.conn, id))
         .await?;
+    let disp = if blob.filename.is_empty() {
+        "inline".to_owned()
+    } else {
+        let safe = blob.filename.replace('"', "'");
+        format!("inline; filename=\"{safe}\"")
+    };
     Ok((
         [
             (header::CONTENT_TYPE, blob.mime.to_string()),
             (header::CONTENT_LENGTH, blob.len.to_string()),
-            (header::CONTENT_DISPOSITION, "attachment".to_owned()),
+            (header::CONTENT_DISPOSITION, disp),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+            (
+                header::CACHE_CONTROL,
+                "private, max-age=31536000, immutable".to_owned(),
+            ),
         ],
         Body::from_stream(blob.chunks(app.db)),
     )
         .into_response())
+}
+
+// =============================================================================
+// Modality Resolution & Graceful Degradation
+// =============================================================================
+
+pub fn parse_hex_32(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+pub fn resolve_part_media_meta(conn: &Connection, part: &Value) -> PartMediaMeta {
+    let mut meta = PartMediaMeta {
+        mime_type: part
+            .get("mime_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        filename: part
+            .get("filename")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        byte_len: part.get("byte_len").and_then(Value::as_i64),
+        vfs_path: part
+            .get("vfs_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        blob_hash: part
+            .get("blob_hash")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        attachment_id: part
+            .get("attachment_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    };
+
+    if let Some(ref aid_str) = meta.attachment_id
+        && let Ok(aid) = aid_str.parse::<AttachmentId>()
+        && let Ok(Some((mime, fname, hash_hex, blen, vpath))) = conn
+            .prepare_cached(
+                "SELECT mime_type, filename, lower(hex(content_hash)), byte_len, vfs_path
+                 FROM attachments WHERE id=?1",
+            )
+            .and_then(|mut st| {
+                st.query_row([aid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                })
+                .optional()
+            })
+    {
+        if meta.mime_type.is_empty() {
+            meta.mime_type = mime;
+        }
+        if meta.filename.is_none() && !fname.is_empty() {
+            meta.filename = Some(fname);
+        }
+        if meta.blob_hash.is_none() {
+            meta.blob_hash = Some(hash_hex);
+        }
+        if meta.byte_len.is_none() {
+            meta.byte_len = Some(blen);
+        }
+        if meta.vfs_path.is_none() {
+            meta.vfs_path = vpath;
+        }
+    }
+
+    if meta.byte_len.is_none()
+        && let Some(ref h_hex) = meta.blob_hash
+        && let Some(h_bytes) = parse_hex_32(h_hex)
+        && let Ok(Some(blen)) = conn
+            .prepare_cached("SELECT byte_len FROM blobs WHERE content_hash=?1")
+            .and_then(|mut st| {
+                st.query_row([h_bytes.as_slice()], |r| r.get::<_, i64>(0))
+                    .optional()
+            })
+    {
+        meta.byte_len = Some(blen);
+    }
+
+    if meta.mime_type.is_empty() {
+        meta.mime_type = match part.get("type").and_then(Value::as_str) {
+            Some("image") => "image/png".into(),
+            Some("audio") => "audio/mpeg".into(),
+            Some("video") => "video/mp4".into(),
+            _ => meta
+                .filename
+                .as_deref()
+                .map(|f| crate::vfs::guess_mime(f).to_owned())
+                .unwrap_or_else(|| "application/octet-stream".into()),
+        };
+    }
+    meta
+}
+
+pub fn can_send_inline_media(
+    protocol: Protocol,
+    modalities: &Value,
+    part_kind: &str,
+    mime: &str,
+) -> bool {
+    if part_kind == "file" {
+        return false;
+    }
+    let essence = mime.split(';').next().unwrap_or(mime).trim();
+    let family = essence.split_once('/').map_or("", |(f, _)| f);
+    if !matches!(family, "image" | "audio" | "video") {
+        return false;
+    }
+    if require(modalities, family).is_err() {
+        return false;
+    }
+    parts::check_protocol_mime(protocol, essence).is_ok()
+}
+
+pub fn format_degraded_file_placeholder(
+    filename: Option<&str>,
+    mime: &str,
+    byte_len: Option<i64>,
+    live_vfs: Option<&str>,
+) -> String {
+    let name = filename.filter(|s| !s.is_empty()).unwrap_or("attachment");
+    let size = byte_len.map(|n| format!(", {n} bytes")).unwrap_or_default();
+    match live_vfs {
+        Some(path) => format!(
+            "[Attached file: {name} ({mime}{size}) — not sent inline for this model; available in VFS at `{path}` via vfs.read/vfs.readText]"
+        ),
+        None => format!(
+            "[Attached file: {name} ({mime}{size}) — binary content not sent inline for this model and no active VFS copy]"
+        ),
+    }
 }
 
 impl<'a> ContentBlock<'a> {
@@ -604,7 +928,7 @@ impl<'a> ContentBlock<'a> {
         let fields = part
             .as_object()
             .ok_or_else(|| Error::bad("expected a content block"))?;
-        let kind = match part["type"].as_str() {
+        match part["type"].as_str() {
             Some("text") => {
                 if fields.len() != 2 {
                     return Err(Error::bad("text block accepts only type and text"));
@@ -618,61 +942,98 @@ impl<'a> ContentBlock<'a> {
                     text,
                 });
             }
-            Some("image") => MediaKind::Image,
-            Some("audio") => MediaKind::Audio,
-            Some("video") => MediaKind::Video,
+            Some("image" | "audio" | "video" | "file") => {}
             _ => {
                 return Err(Error::bad(
-                    "expected block type text, image, audio or video",
+                    "expected block type text, image, audio, video or file",
                 ));
             }
         };
-        if fields.len() != 2 {
-            return Err(Error::bad(
-                "media block accepts only type and attachment_id",
-            ));
-        }
-        let attachment_id = part["attachment_id"]
-            .as_str()
-            .and_then(|s| s.parse::<AttachmentId>().ok())
-            .ok_or_else(|| Error::bad("media block requires a valid attachment_id"))?;
-        Ok(Self::Media {
-            kind,
-            attachment_id,
-        })
-    }
-
-    fn modality(&self, conn: &Connection, protocol: crate::model::Protocol) -> Result<&str> {
-        match self {
-            Self::Text { .. } => Ok("text"),
-            Self::Media {
-                kind,
-                attachment_id: id,
-            } => {
-                let kind = kind.as_str();
-                let mime: String = conn
-                    .prepare_cached("SELECT mime_type FROM attachments WHERE id=?")?
-                    .query_row([id], |row| row.get(0))
-                    .optional()?
-                    .ok_or_else(|| Error::bad(format!("attachment {id} does not exist")))?;
-                check_mime(kind, *id, &mime)?;
-                parts::check_protocol_mime(protocol, &mime)?;
-                Ok(kind)
+        for key in fields.keys() {
+            if !matches!(
+                key.as_str(),
+                "type" | "attachment_id" | "blob_hash" | "filename" | "mime_type" | "vfs_path" | "byte_len"
+            ) {
+                return Err(Error::bad(format!(
+                    "unexpected field `{key}` in media/file block"
+                )));
             }
         }
+        let attachment_id = match part.get("attachment_id") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_str()
+                    .and_then(|s| s.parse::<AttachmentId>().ok())
+                    .ok_or_else(|| Error::bad("invalid attachment_id"))?,
+            ),
+        };
+        let blob_hash = match part.get("blob_hash") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .filter(|s| parse_hex_32(s).is_some())
+                    .ok_or_else(|| Error::bad("blob_hash must be a 64-char hex BLAKE3 hash"))?;
+                Some(s)
+            }
+        };
+        let vfs_path = part.get("vfs_path").and_then(Value::as_str);
+        if attachment_id.is_none() && blob_hash.is_none() && vfs_path.is_none() {
+            return Err(Error::bad(
+                "media/file block requires attachment_id, blob_hash, or vfs_path",
+            ));
+        }
+        let filename = part.get("filename").and_then(Value::as_str);
+        let mime_type = part.get("mime_type").and_then(Value::as_str);
+        match part["type"].as_str() {
+            Some("image") => Ok(Self::Media {
+                kind: MediaKind::Image,
+                attachment_id,
+                blob_hash,
+                filename,
+                mime_type,
+                vfs_path,
+            }),
+            Some("audio") => Ok(Self::Media {
+                kind: MediaKind::Audio,
+                attachment_id,
+                blob_hash,
+                filename,
+                mime_type,
+                vfs_path,
+            }),
+            Some("video") => Ok(Self::Media {
+                kind: MediaKind::Video,
+                attachment_id,
+                blob_hash,
+                filename,
+                mime_type,
+                vfs_path,
+            }),
+            _ => Ok(Self::File {
+                attachment_id,
+                blob_hash,
+                filename,
+                mime_type,
+                vfs_path,
+            }),
+        }
     }
-}
 
-fn check_mime(kind: &str, id: AttachmentId, mime: &str) -> Result<()> {
-    if mime
-        .split_once('/')
-        .is_some_and(|(family, _)| family == kind)
-    {
+    fn verify_exists(&self, conn: &Connection) -> Result<()> {
+        let aid = match self {
+            Self::Text { .. } => return Ok(()),
+            Self::Media { attachment_id, .. } | Self::File { attachment_id, .. } => *attachment_id,
+        };
+        if let Some(id) = aid {
+            let exists: bool = conn
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM attachments WHERE id=?)")?
+                .query_row([id], |row| row.get(0))?;
+            if !exists {
+                return Err(Error::bad(format!("attachment {id} does not exist")));
+            }
+        }
         Ok(())
-    } else {
-        Err(Error::bad(format!(
-            "{kind} block references attachment {id} with MIME {mime}"
-        )))
     }
 }
 
@@ -694,31 +1055,32 @@ fn at_part(index: usize, error: Error) -> Error {
 pub fn validate_message(
     conn: &Connection,
     content: &Value,
-    protocol: crate::model::Protocol,
+    _protocol: Protocol,
     modalities: &Value,
 ) -> Result<()> {
+    require(modalities, "text")?;
     let parts = content
         .as_array()
         .filter(|parts| !parts.is_empty())
         .ok_or_else(|| Error::bad("content must be a nonempty array"))?;
     for (index, part) in parts.iter().enumerate() {
         ContentBlock::parse(part)
-            .and_then(|block| require(modalities, block.modality(conn, protocol)?))
+            .and_then(|block| block.verify_exists(conn))
             .map_err(|e| at_part(index, e))?;
     }
     Ok(())
 }
 
-// Only inspect actual content slots. A tool name, argument, citation or JSON-looking
-// result string can mention media without carrying any media to the next request.
+// Structural validation only: unsupported media/file modalities degrade gracefully to text at wire time.
 pub fn check_parts(
     conn: &Connection,
     content: &Value,
-    protocol: crate::model::Protocol,
+    _protocol: Protocol,
     modalities: &Value,
 ) -> Result<()> {
+    require(modalities, "text")?;
     if content.is_string() {
-        return require(modalities, "text");
+        return Ok(());
     }
     let parts = content
         .as_array()
@@ -726,10 +1088,9 @@ pub fn check_parts(
     for (index, part) in parts.iter().enumerate() {
         let checked = match part["type"].as_str() {
             Some("input_text" | "output_text" | "refusal" | "reasoning_text" | "summary_text") => {
-                require(modalities, "text")
+                Ok(())
             }
-            _ => ContentBlock::parse(part)
-                .and_then(|block| require(modalities, block.modality(conn, protocol)?)),
+            _ => ContentBlock::parse(part).and_then(|block| block.verify_exists(conn)),
         };
         checked.map_err(|e| at_part(index, e))?;
     }
@@ -739,22 +1100,17 @@ pub fn check_parts(
 pub fn check_event(
     conn: &Connection,
     content: &Value,
-    protocol: crate::model::Protocol,
+    protocol: Protocol,
     modalities: &Value,
 ) -> Result<()> {
-    require(modalities, "text")?; // The host adds a text block identifying the source.
+    require(modalities, "text")?;
     check_parts(conn, content, protocol, modalities)
 }
 
-// In-memory prefix cache for ordered branch_context validation, owned by the single-writer Store.
-// Only ordered context is reusable: queued inputs and unattached tool results are checked on every
-// call. Entries are invalidated on branch_context rewrites, branch deletion, attachment GC, and
-// savepoint rollbacks.
 #[derive(Default)]
 pub struct ValidationCache {
-    // Last contiguous, item-verified materialization on this connection.
     pub(crate) materialized_tip: Option<(BranchId, CommitId)>,
-    entries: std::collections::HashMap<BranchId, (ModelId, crate::model::Protocol, String, i64)>,
+    entries: std::collections::HashMap<BranchId, (ModelId, Protocol, String, i64)>,
 }
 
 impl ValidationCache {
@@ -762,7 +1118,7 @@ impl ValidationCache {
         &self,
         bid: BranchId,
         model: ModelId,
-        protocol: crate::model::Protocol,
+        protocol: Protocol,
         modalities: &str,
         end: i64,
     ) -> i64 {
@@ -780,7 +1136,7 @@ impl ValidationCache {
         &mut self,
         bid: BranchId,
         model: ModelId,
-        protocol: crate::model::Protocol,
+        protocol: Protocol,
         modalities: String,
         end: i64,
     ) {
@@ -816,7 +1172,7 @@ pub fn check_call_input(
     tx: &mut DbTx<'_>,
     bid: BranchId,
     model: ModelId,
-    protocol: crate::model::Protocol,
+    protocol: Protocol,
     modalities: &Value,
     end: i64,
     head: Option<CommitId>,
@@ -834,7 +1190,7 @@ pub fn check_call_input(
 pub fn check_branch(
     conn: &Connection,
     bid: BranchId,
-    protocol: crate::model::Protocol,
+    protocol: Protocol,
     modalities: &Value,
 ) -> Result<()> {
     let head_commit: Option<CommitId> = conn
@@ -848,19 +1204,16 @@ pub fn check_branch(
 fn check_branch_after(
     conn: &Connection,
     bid: BranchId,
-    protocol: crate::model::Protocol,
+    protocol: Protocol,
     modalities: &Value,
     position: i64,
     head_commit: Option<CommitId>,
 ) -> Result<()> {
-    // Match context order first, then the tool results publish_tools will append for the
-    // active branch, and finally the unwithdrawn queue take_pending will append by id.
     let queries = [
         "SELECT i.id,i.kind,i.payload FROM branch_context c JOIN items i ON i.id=c.item_id
          WHERE c.branch_id=?1 AND c.position>?2 AND i.kind IN ('user_message','codemode_event','external_event','assistant_message','reasoning','function_call_output')
          ORDER BY c.position",
         if head_commit.is_some() {
-            // Retries can share an input head. The call that produced the head is eligible too.
             "WITH eligible(id) AS MATERIALIZED (
                  SELECT id FROM llm_calls WHERE input_head=?2
                  UNION
@@ -886,7 +1239,7 @@ fn check_branch_after(
         "SELECT i.id,i.kind,i.payload FROM pending_inputs p JOIN items i ON i.id=p.item_id
          WHERE p.branch_id=?1 ORDER BY p.item_id",
     ];
-    let validator = validation::Validator::new(conn, protocol, modalities);
+    let validator = validation::Validator::new(conn, modalities);
     for (index, query) in queries.into_iter().enumerate() {
         let mut stmt = conn.prepare_cached(query)?;
         let mut rows = match index {
@@ -927,12 +1280,12 @@ fn check_branch_after(
             }
         }
     }
-    // Also validate active node_snapshot commits (which may embed multimodal attachments).
+    // Validate active context_snapshot commits structurally.
     {
         let mut stmt = conn.prepare_cached(
             "SELECT n.id, n.payload FROM branch_context c
              JOIN commits n ON n.id=c.commit_id
-             WHERE c.branch_id=?1 AND c.position>?2 AND c.kind='node_snapshot'
+             WHERE c.branch_id=?1 AND c.position>?2 AND c.kind='context_snapshot'
              ORDER BY c.position",
         )?;
         let mut rows = stmt.query((bid, position))?;
@@ -940,7 +1293,7 @@ fn check_branch_after(
             let cid: CommitId = row.get(0)?;
             let payload: Value = row.get(1)?;
             if let Err(err) = validate_message(conn, &payload["content"], protocol, modalities) {
-                return Err(bad_to_conflict("node_snapshot", cid, err));
+                return Err(bad_to_conflict("context_snapshot", cid, err));
             }
         }
     }
@@ -969,8 +1322,10 @@ struct ListAttachmentsQuery {
 struct ListedAttachment {
     id: AttachmentId,
     mime_type: String,
+    filename: String,
     byte_len: i64,
     content_hash: String,
+    vfs_path: Option<String>,
     created_at: i64,
     referenced: bool,
     local_present: bool,
@@ -988,13 +1343,12 @@ async fn list_attachments(
     let mut page = Vec::with_capacity(limit);
     loop {
         let remaining = limit - page.len();
-        // Yield the store thread between batches even when the filter matches very few rows.
         let (matches, next) = app
             .db
             .call(move |s| {
                 let mut stmt = s.conn.prepare_cached(
-                    "SELECT id,mime_type,byte_len,lower(hex(content_hash)),created_at,local_present
-                 FROM attachments WHERE id>?1 ORDER BY id LIMIT ?2",
+                    "SELECT id,mime_type,filename,byte_len,lower(hex(content_hash)),vfs_path,created_at,local_present
+                     FROM attachments WHERE id>?1 ORDER BY id LIMIT ?2",
                 )?;
                 let mut rows =
                     stmt.query((after.as_ref().map_or("", AttachmentId::as_str), SCAN_BATCH))?;
@@ -1012,11 +1366,13 @@ async fn list_attachments(
                     matches.push(ListedAttachment {
                         id,
                         mime_type: row.get(1)?,
-                        byte_len: row.get(2)?,
-                        content_hash: row.get(3)?,
-                        created_at: row.get(4)?,
+                        filename: row.get(2)?,
+                        byte_len: row.get(3)?,
+                        content_hash: row.get(4)?,
+                        vfs_path: row.get(5)?,
+                        created_at: row.get(6)?,
                         referenced,
-                        local_present: row.get(5)?,
+                        local_present: row.get(7)?,
                     });
                     if matches.len() == remaining {
                         return Ok((matches, None));
@@ -1101,8 +1457,7 @@ async fn delete_attachment(
 }
 
 pub(crate) fn has_missing_attachments(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM attachments WHERE local_present = 0)")?
-        .query_row([], |r| r.get(0))
+    blobs::has_missing_blobs(conn)
 }
 
 pub fn missing_branch_context_attachments(
@@ -1141,16 +1496,19 @@ pub fn collect_content_attachment_meta(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut stmt = conn
-        .prepare_cached("SELECT mime_type, content_hash, byte_len FROM attachments WHERE id=?")?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT mime_type, filename, content_hash, byte_len, vfs_path FROM attachments WHERE id=?",
+    )?;
     let mut refs = Vec::new();
     for id in ids {
-        if let Some((mime_type, hash_blob, byte_len)) = stmt
+        if let Some((mime_type, filename, hash_blob, byte_len, vfs_path)) = stmt
             .query_row([id], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Option<String>>(4)?,
                 ))
             })
             .optional()?
@@ -1161,8 +1519,10 @@ pub fn collect_content_attachment_meta(
             refs.push(crate::cluster::ledger::AttachmentRef {
                 id,
                 mime_type,
+                filename,
                 content_hash,
                 byte_len,
+                vfs_path,
             });
         }
     }

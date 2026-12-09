@@ -224,7 +224,7 @@ fn logical_counts(s: &mut store::Store) -> Result<LogicalCounts> {
                 (SELECT count(*) FROM items),
                 (SELECT count(*) FROM llm_calls),
                 (SELECT count(*) FROM attachments),
-                (SELECT coalesce(sum(byte_len),0) FROM attachment_blobs),
+                (SELECT coalesce(sum(byte_len),0) FROM blobs),
                 (SELECT count(*) FROM attachments WHERE local_present=0),
                 count(*), coalesce(sum(enabled=1),0)
          FROM mcp_servers WHERE deleted=0",
@@ -661,16 +661,11 @@ async fn branch_diagnostics(
                 }
             }
 
-            let live_nodes_count: i64 = s
+            let live_blocks_count: i64 = s
                 .conn
-                .prepare_cached("SELECT count(*) FROM canvas_nodes WHERE deleted=0")?
+                .prepare_cached("SELECT count(*) FROM blocks WHERE deleted=0")?
                 .query_row([], |r| r.get(0))?;
             let skills_count = crate::vfs::list_skills(&s.conn).map_or(0, |v| v.len());
-            let reverted_count = match info.head_commit_id {
-                Some(head) => crate::graph::project_branch(&s.conn, head)?
-                    .map_or(0, |p| p.reverted_commits.len()),
-                None => 0,
-            };
 
             let sync_vectors: Vec<Value> = read_vector(&s.conn, GRAPH_SCOPE)?
                 .into_iter()
@@ -704,9 +699,8 @@ async fn branch_diagnostics(
                     "cache_breaks": Vec::from(cache_breaks),
                 },
                 "dag": {
-                    "live_nodes_count": live_nodes_count,
+                    "live_blocks_count": live_blocks_count,
                     "skills_count": skills_count,
-                    "reverted_count": reverted_count,
                 },
                 "sync_vectors": sync_vectors,
             }))

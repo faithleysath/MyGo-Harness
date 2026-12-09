@@ -1,5 +1,5 @@
-use super::{ContentBlock, MediaKind, require};
-use crate::{id::AttachmentId, model::Protocol};
+use super::{parse_hex_32, require};
+use crate::id::AttachmentId;
 use rusqlite::Connection;
 use serde::{
     Deserialize, Deserializer,
@@ -17,9 +17,15 @@ enum Field {
     Type,
     Text,
     AttachmentId,
+    BlobHash,
+    Filename,
+    MimeType,
+    VfsPath,
+    ByteLen,
     Image,
     Audio,
     Video,
+    File,
     InputText,
     OutputText,
     Refusal,
@@ -31,23 +37,17 @@ enum Field {
 
 pub(super) struct Validator<'a> {
     conn: &'a Connection,
-    protocol: Protocol,
-    modalities: &'a Value,
     text: bool,
 }
 
 impl<'a> Validator<'a> {
-    pub(super) fn new(conn: &'a Connection, protocol: Protocol, modalities: &'a Value) -> Self {
+    pub(super) fn new(conn: &'a Connection, modalities: &'a Value) -> Self {
         Self {
             conn,
-            protocol,
-            modalities,
             text: require(modalities, "text").is_ok(),
         }
     }
 
-    // Only return true for a complete, valid JSON document and supported content.
-    // Unusual shapes or errors go through the original diagnostic path, including SQLite conversion errors.
     pub(super) fn accepts(&self, kind: &str, bytes: &[u8]) -> bool {
         let mut de = serde_json::Deserializer::from_slice(bytes);
         let scan = Scan {
@@ -65,6 +65,7 @@ enum Slot {
     Parts,
     Block,
     Nonblank,
+    ValidHash,
     Skip,
 }
 
@@ -84,43 +85,54 @@ impl Scan<'_> {
         let mut fields = 0;
         let mut tag = Field::Other;
         let mut nonblank = false;
-        let mut id = None;
+        let mut id: Option<AttachmentId> = None;
+        let mut has_hash = false;
+        let mut has_vfs = false;
+        let mut has_unknown = false;
         while let Some(key) = map.next_key::<Field>()? {
             fields += 1;
             match key {
                 Field::Type => tag = map.next_value()?,
                 Field::Text => nonblank = map.next_value_seed(self.at(Slot::Nonblank))?,
-                Field::AttachmentId => id = Some(map.next_value::<AttachmentId>()?),
+                Field::AttachmentId => id = map.next_value::<Option<AttachmentId>>()?,
+                Field::BlobHash => has_hash = map.next_value_seed(self.at(Slot::ValidHash))?,
+                Field::VfsPath => has_vfs = map.next_value_seed(self.at(Slot::Nonblank))?,
+                Field::Filename | Field::MimeType | Field::ByteLen => {
+                    map.next_value_seed(self.at(Slot::Skip))?;
+                }
                 _ => {
+                    has_unknown = true;
                     map.next_value_seed(self.at(Slot::Skip))?;
                 }
             }
         }
-        let kind = match tag {
-            Field::Text => return Ok(fields == 2 && nonblank && self.validator.text),
+        if !self.validator.text {
+            return Ok(false);
+        }
+        match tag {
+            Field::Text => Ok(fields == 2 && nonblank),
             Field::InputText
             | Field::OutputText
             | Field::SummaryText
             | Field::ReasoningText
-            | Field::Refusal => {
-                return Ok(self.kind != "user_message" && self.validator.text);
+            | Field::Refusal => Ok(self.kind != "user_message"),
+            Field::Image | Field::Audio | Field::Video | Field::File => {
+                if has_unknown || (id.is_none() && !has_hash && !has_vfs) {
+                    return Ok(false);
+                }
+                if let Some(aid) = id {
+                    let exists = self
+                        .validator
+                        .conn
+                        .prepare_cached("SELECT EXISTS(SELECT 1 FROM attachments WHERE id=?)")
+                        .and_then(|mut s| s.query_row([aid], |r| r.get::<_, bool>(0)))
+                        .unwrap_or(false);
+                    return Ok(exists);
+                }
+                Ok(true)
             }
-            Field::Image => MediaKind::Image,
-            Field::Audio => MediaKind::Audio,
-            Field::Video => MediaKind::Video,
-            _ => return Ok(false),
-        };
-        let Some(attachment_id) = id.filter(|_| fields == 2) else {
-            return Ok(false);
-        };
-        let media = ContentBlock::Media {
-            kind,
-            attachment_id,
-        };
-        let check = self.validator;
-        Ok(media
-            .modality(check.conn, check.protocol)
-            .is_ok_and(|m| require(check.modalities, m).is_ok()))
+            _ => Ok(false),
+        }
     }
 }
 
@@ -155,6 +167,7 @@ impl<'de> Visitor<'de> for Scan<'_> {
         Ok(match self.slot {
             Slot::Skip => true,
             Slot::Nonblank => !s.trim().is_empty(),
+            Slot::ValidHash => parse_hex_32(s).is_some(),
             Slot::Parts => self.kind != "user_message" && self.validator.text,
             _ => false,
         })

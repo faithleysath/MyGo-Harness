@@ -84,23 +84,23 @@ async function fetchFromGitHub(subKind, data) {
   });
   const prefix = subKind === "pr" ? "PR" : "Issue";
   const title = j.title ? `#${number} ${String(j.title)}` : `${prefix} ${owner}/${repo}#${number}`;
-  return { title, data: nextData };
+  return { title, props: nextData, data: nextData };
 }
 
 async function refresh_node(ctx) {
-  const node = ctx && ctx.node ? ctx.node : {};
+  const node = (ctx && (ctx.block || ctx.node)) || {};
   const subKind = (ctx && ctx.kind) || "pr";
-  return await fetchFromGitHub(subKind, node.data || {});
+  return await fetchFromGitHub(subKind, node.props || node.data || {});
 }
 
 async function handle_action(ctx) {
-  const node = ctx && ctx.node ? ctx.node : {};
+  const node = (ctx && (ctx.block || ctx.node)) || {};
   const subKind = (ctx && ctx.kind) || "pr";
   const action = String((ctx && ctx.action) || "");
   const args = (ctx && ctx.args) || {};
 
   if (action === "set_ref") {
-    let nextData = Object.assign({}, node.data || {});
+    let nextData = Object.assign({}, node.props || node.data || {});
     if (args.ref) {
       const parsed = parseRef(args.ref);
       if (!parsed) throw new Error("Expected owner/repo#123 or GitHub PR/Issue URL");
@@ -145,7 +145,7 @@ async function handle_action(ctx) {
   if (action === "post_comment") {
     const body = String(args.body || "").trim();
     if (!body) throw new Error("Comment body cannot be empty");
-    const { owner, repo, number, apiBase } = resolveTarget(node.data || {});
+    const { owner, repo, number, apiBase } = resolveTarget(node.props || node.data || {});
     if (!owner || !repo || !number) throw new Error("Missing owner/repo/number");
     const url = `${apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}/comments`;
     const resp = await ext.http.request(url, {
@@ -164,9 +164,9 @@ async function handle_action(ctx) {
 }
 
 function format_context(ctx) {
-  const node = ctx && ctx.node ? ctx.node : {};
+  const node = (ctx && (ctx.block || ctx.node)) || {};
   const subKind = (ctx && ctx.kind) || "pr";
-  const d = node.data || {};
+  const d = node.props || node.data || {};
   const label = subKind === "pr" ? "GitHub Pull Request" : "GitHub Issue";
   const repoRef = d.owner && d.repo && d.number ? `${d.owner}/${d.repo}#${d.number}` : d.ref || "(unconfigured)";
   const lines = [`# ${label}: ${node.title || repoRef}`];

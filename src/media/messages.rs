@@ -3,8 +3,9 @@ use serde_json::{Value, value::RawValue};
 use std::borrow::Cow;
 
 use super::{
-    at_part,
+    at_part, can_send_inline_media, format_degraded_file_placeholder,
     parts::{parts, text},
+    resolve_part_media_meta,
     wire::Page,
 };
 use crate::{
@@ -23,8 +24,6 @@ enum Open {
     ChatTools,
 }
 
-// A message can span any number of SQLite pages. Keep only its open JSON field
-// between reads, including when it contains many adjacent messages or parallel tools.
 #[derive(Clone)]
 pub(super) struct Messages {
     protocol: Protocol,
@@ -73,9 +72,6 @@ pub(super) fn checkpoint_text(payload: &Value) -> Result<String> {
     Ok(format!("[Compaction Checkpoint]\n{summary}"))
 }
 
-/// Deterministic cross-protocol call_id normalization for wire replay (never mutates stored items).
-/// Protects strict upstreams (especially Anthropic's `^[a-zA-Z0-9_-]{1,64}$`) when replaying history
-/// produced by third-party gateways with unconventional IDs.
 pub(super) fn wire_call_id<'a>(protocol: Protocol, raw: &'a str) -> Cow<'a, str> {
     let valid = match protocol {
         Protocol::AnthropicMessages => {
@@ -149,6 +145,7 @@ impl Page {
         &mut self,
         conn: &Connection,
         protocol: Protocol,
+        modalities: &Value,
         content: &[Value],
         label: Option<&str>,
     ) -> Result<()> {
@@ -160,7 +157,7 @@ impl Page {
             if i > 0 || label.is_some() {
                 self.json.push(b',');
             }
-            self.part(conn, protocol, part)
+            self.part(conn, protocol, modalities, part)
                 .map_err(|err| at_part(i, err))?;
         }
         self.json.push(b']');
@@ -249,6 +246,7 @@ impl Messages {
         &mut self,
         page: &mut Page,
         conn: &Connection,
+        modalities: &Value,
         content: &[Value],
         label: Option<&str>,
     ) -> Result<()> {
@@ -267,7 +265,7 @@ impl Messages {
                 page.join_text(content, br#"\n"#)?;
                 page.json.push(b'"');
             } else {
-                page.content_array(conn, self.protocol, content, label)?;
+                page.content_array(conn, self.protocol, modalities, content, label)?;
             }
             page.json.push(b'}');
         } else {
@@ -277,7 +275,7 @@ impl Messages {
             }
             for (i, part) in content.iter().enumerate() {
                 self.block(page, Open::UserBlocks);
-                page.part(conn, self.protocol, part)
+                page.part(conn, self.protocol, modalities, part)
                     .map_err(|e| at_part(i, e))?;
             }
         }
@@ -303,12 +301,13 @@ impl Messages {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "message materializer takes page, DB connection, item metadata, and attachment limits explicitly"
+        reason = "message materializer takes page, DB connection, modalities, item metadata, and cache controls explicitly"
     )]
     pub(super) fn item(
         &mut self,
         page: &mut Page,
         conn: &Connection,
+        modalities: &Value,
         kind: &str,
         payload: &Value,
         call: Option<CallId>,
@@ -326,14 +325,20 @@ impl Messages {
                     _ => None,
                 };
                 let before = page.json.len();
-                self.user(page, conn, parts(&payload["content"])?, label.as_deref())?;
+                self.user(
+                    page,
+                    conn,
+                    modalities,
+                    parts(&payload["content"])?,
+                    label.as_deref(),
+                )?;
                 if mark_cache && !chat {
                     mark_ephemeral_cache(page, before, cache_ttl);
                 }
             }
-            "node_snapshot" => {
+            "context_snapshot" => {
                 let before = page.json.len();
-                self.user(page, conn, parts(&payload["content"])?, None)?;
+                self.user(page, conn, modalities, parts(&payload["content"])?, None)?;
                 if mark_cache && !chat {
                     mark_ephemeral_cache(page, before, cache_ttl);
                 }
@@ -342,7 +347,7 @@ impl Messages {
                 let text = checkpoint_text(payload)?;
                 let content = [serde_json::json!({ "type": "text", "text": text })];
                 let before = page.json.len();
-                self.user(page, conn, &content, None)?;
+                self.user(page, conn, modalities, &content, None)?;
                 if mark_cache && !chat {
                     mark_ephemeral_cache(page, before, cache_ttl);
                 }
@@ -400,7 +405,7 @@ impl Messages {
                 }
                 page.json.push(b'}');
             }
-            "reasoning" => (), // Signed/encrypted reasoning belongs to its source protocol.
+            "reasoning" => (),
             "function_call" => {
                 let id = wire_call_id(self.protocol, field(payload, "call_id")?);
                 let name = field(payload, "name")?;
@@ -440,12 +445,15 @@ impl Messages {
         Ok(())
     }
 
-    // Chat tool replies accept text only. Keep tool-produced text in its original
-    // role and send only the media in a labeled user message after every sibling reply.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "tool result encoder requires page, DB connection, modalities, payload, replay mode, and cache controls"
+    )]
     pub(super) fn result(
         &mut self,
         page: &mut Page,
         conn: &Connection,
+        modalities: &Value,
         payload: &Value,
         replay_media: bool,
         mark_cache: bool,
@@ -456,19 +464,26 @@ impl Messages {
         let content = parts(output)?;
         if matches!(self.protocol, Protocol::OpenaiChat) {
             if replay_media {
-                let mut media = content
+                let inline_media: Vec<(usize, &Value)> = content
                     .iter()
                     .enumerate()
-                    .filter(|(_, p)| text(p).is_none())
-                    .peekable();
-                if media.peek().is_some() {
+                    .filter(|(_, p)| {
+                        if text(p).is_some() {
+                            return false;
+                        }
+                        let pkind = p["type"].as_str().unwrap_or("");
+                        let meta = resolve_part_media_meta(conn, p);
+                        can_send_inline_media(self.protocol, modalities, pkind, &meta.mime_type)
+                    })
+                    .collect();
+                if !inline_media.is_empty() {
                     self.close(page);
                     page.json
                         .extend_from_slice(br#",{"role":"user","content":["#);
                     page.text_block(&format!("Media returned by tool call {id}:"))?;
-                    for (i, part) in media {
+                    for (i, part) in inline_media {
                         page.json.push(b',');
-                        page.part(conn, self.protocol, part)
+                        page.part(conn, self.protocol, modalities, part)
                             .map_err(|err| at_part(i, err))?;
                     }
                     page.json.extend_from_slice(b"]}");
@@ -480,18 +495,36 @@ impl Messages {
                 .extend_from_slice(br#",{"role":"tool","tool_call_id":"#);
             page.value(id.as_ref())?;
             page.json.extend_from_slice(br#", "content":""#);
-            let mut media = false;
+            let mut has_inline_media = false;
             for (i, part) in content.iter().enumerate() {
                 if i > 0 {
                     page.json.extend_from_slice(br#"\n"#);
                 }
-                page.fragment(text(part).unwrap_or_else(|| {
-                    media = true;
-                    "[Media in the following message for this tool call.]"
-                }))?;
+                if let Some(s) = text(part) {
+                    page.fragment(s)?;
+                } else {
+                    let pkind = part["type"].as_str().unwrap_or("");
+                    let meta = resolve_part_media_meta(conn, part);
+                    if can_send_inline_media(self.protocol, modalities, pkind, &meta.mime_type) {
+                        has_inline_media = true;
+                        page.fragment("[Media in the following message for this tool call.]")?;
+                    } else {
+                        let live_vfs = meta
+                            .vfs_path
+                            .as_deref()
+                            .filter(|p| crate::vfs::stat(conn, p).ok().flatten().is_some());
+                        let ph = format_degraded_file_placeholder(
+                            meta.filename.as_deref(),
+                            &meta.mime_type,
+                            meta.byte_len,
+                            live_vfs,
+                        );
+                        page.fragment(&ph)?;
+                    }
+                }
             }
             page.json.extend_from_slice(br#""}"#);
-            return Ok(media);
+            return Ok(has_inline_media);
         }
         self.block(page, Open::UserBlocks);
         let before = page.json.len();
@@ -502,7 +535,7 @@ impl Messages {
         if let Some(s) = output.as_str() {
             page.value(s)?;
         } else {
-            page.content_array(conn, self.protocol, content, None)?;
+            page.content_array(conn, self.protocol, modalities, content, None)?;
         }
         page.json.push(b'}');
         if mark_cache {

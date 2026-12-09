@@ -1,5 +1,5 @@
 use super::{Blocks, Host, HostError, Job, Outcome, Reply};
-use crate::id::AttachmentId;
+use crate::id::{AttachmentId, BlockId};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use rquickjs::{
     Array, AsyncContext, AsyncRuntime, Ctx, Error, Exception, Function, Object, Persistent,
@@ -879,6 +879,7 @@ fn install<'js>(ctx: &Ctx<'js>, scope: &Rc<Scope>, resolvers: &Rc<Resolvers>) ->
     bridge.set("decode", decode)?;
     bridge.set("log", log)?;
     bridge.set("branchId", scope.host.bid.as_str())?;
+    bridge.set("canvasId", scope.host.canvas_id.as_str())?;
     bridge.set("taskId", task_id)?;
     init.call((bridge,))
 }
@@ -1397,22 +1398,49 @@ fn try_parse_block<'js>(
             }
             blocks.push_text(text)
         }
-        "image" | "audio" | "video" => {
-            let raw: Value = part.get("attachment_id")?;
-            if !raw.is_undefined() && !raw.is_null() {
-                if !has_exact_keys(part, &["type", "attachment_id"])? {
-                    return reject("expected block fields type, attachment_id");
-                }
-                let Some(att_js) = raw.as_string() else {
+        "image" | "audio" | "video" | "file" => {
+            let att_val: Value = part.get("attachment_id")?;
+            let vfs_val: Value = part.get("vfs_path")?;
+            let blk_val: Value = part.get("block_id")?;
+            let blob_val: Value = part.get("blob_hash")?;
+            if !att_val.is_undefined() && !att_val.is_null() {
+                let Some(att_js) = att_val.as_string() else {
                     return reject("expected a valid attachment_id or media data");
                 };
                 let id = att_js.to_string()?.parse::<AttachmentId>().map_err(|_| {
                     Exception::throw_type(ctx, "expected a valid attachment_id or media data")
                 })?;
                 blocks.push_attachment(kind, id)
+            } else if !vfs_val.is_undefined() && !vfs_val.is_null() {
+                let Some(s) = vfs_val.as_string() else {
+                    return reject("expected string vfs_path");
+                };
+                blocks.push_vfs_ref(kind, s.to_string()?)
+            } else if !blk_val.is_undefined() && !blk_val.is_null() {
+                let Some(s) = blk_val.as_string() else {
+                    return reject("expected string block_id");
+                };
+                let id = s
+                    .to_string()?
+                    .parse::<BlockId>()
+                    .map_err(|_| Exception::throw_type(ctx, "expected a valid blk_ block_id"))?;
+                blocks.push_block_ref(kind, id)
+            } else if !blob_val.is_undefined() && !blob_val.is_null() {
+                let Some(s) = blob_val.as_string() else {
+                    return reject("expected string blob_hash");
+                };
+                let mime_opt = part
+                    .get::<_, Value>("mime_type")?
+                    .as_string()
+                    .and_then(|v| v.to_string().ok());
+                let fname_opt = part
+                    .get::<_, Value>("filename")?
+                    .as_string()
+                    .and_then(|v| v.to_string().ok());
+                blocks.push_blob_ref(kind, s.to_string()?, mime_opt, fname_opt)
             } else {
                 if !has_exact_keys(part, &["type", "mime_type", "data"])? {
-                    return reject("expected block fields type, mime_type, data");
+                    return reject("expected block fields type, mime_type, data (or vfs_path / block_id / blob_hash / attachment_id)");
                 }
                 let mime_val: Value = part.get("mime_type")?;
                 let data_val: Value = part.get("data")?;

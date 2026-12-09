@@ -5,8 +5,9 @@ use serde_json::{Value, json};
 
 use super::{Host, HostError, Reply};
 use crate::{
-    id::{ArtifactSnapshotId, CanvasNodeId, NodeCommentId},
-    nodes::{self, CreateNodeParams, UpdateNodeParams},
+    blocks::{self, CreateBlockParams, PlacementInput, UpdateBlockParams},
+    id::{BlockCommentId, BlockId, BranchId, VfsSnapshotId},
+    store::DbTx,
     vfs,
 };
 
@@ -22,6 +23,55 @@ fn opt_str<'a>(args: &'a Value, field: &str) -> Option<&'a str> {
 
 fn opt_bool(args: &Value, field: &str, default: bool) -> bool {
     args.get(field).and_then(Value::as_bool).unwrap_or(default)
+}
+
+fn opt_block_id(args: &Value, field: &str) -> Result<Option<BlockId>, HostError> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| HostError::coded("EINVAL", format!("'{field}' must be a blk_ id")))?;
+            if s.trim().is_empty() {
+                return Ok(None);
+            }
+            s.parse::<BlockId>()
+                .map(Some)
+                .map_err(|_| HostError::coded("EINVAL", format!("invalid blk_ id for '{field}'")))
+        }
+    }
+}
+
+fn record_observation(
+    tx: &mut DbTx<'_>,
+    bid: BranchId,
+    scope: &str,
+    target_key: &str,
+    seen_hash: &str,
+    comments_hash: &str,
+) -> crate::Result<()> {
+    tx.prepare_cached(
+        "INSERT INTO branch_observations(branch_id, scope, target_key, seen_hash, comments_hash, meta_json)
+         VALUES(?1, ?2, ?3, ?4, ?5, '{}')
+         ON CONFLICT(branch_id, scope, target_key) DO UPDATE SET
+           seen_hash=excluded.seen_hash,
+           comments_hash=excluded.comments_hash",
+    )?
+    .execute(params![bid, scope, target_key, seen_hash, comments_hash])?;
+    if let Ok(br) = crate::store::branch(tx.conn, bid)
+        && let Some(head) = br.head_commit_id
+    {
+        blocks::record_commit_observation(
+            tx,
+            head,
+            scope,
+            target_key,
+            seen_hash,
+            comments_hash,
+            &json!({}),
+        )?;
+    }
+    Ok(())
 }
 
 pub async fn execute(
@@ -41,30 +91,21 @@ pub async fn execute(
             let path = req_str(&args, "path")?.to_owned();
             let encoding = opt_str(&args, "encoding").map(str::to_ascii_lowercase);
             let bid = host.bid;
-            let (info, bytes) = host
-                .app
-                .db
-                .call(move |s| vfs::read_file(&s.conn, &path))
+            let (info, bytes) = vfs::ensure_and_read_file(&host.app, &path)
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
 
-            // Track read skill files on this branch so dynamic edits emit a compact delta notice!
-            if info.path.starts_with("/skills/") {
+            // Track read skill files on this branch so dynamic edits emit a compact <context_delta>!
+            if info.path.starts_with("/skills/")
+                && let Some(ref hash) = info.content_hash
+            {
                 let p_obs = info.path.clone();
-                let rev = info.rev;
+                let h_obs = hash.clone();
                 let _ = host
                     .app
                     .db
                     .write(
-                        move |tx| {
-                            tx.prepare_cached(
-                                "INSERT INTO branch_observations(branch_id, scope, target_key, seen_rev, seen_hash, meta_json)
-                                 VALUES(?1, 'skill_file', ?2, ?3, '', '{}')
-                                 ON CONFLICT(branch_id, scope, target_key) DO UPDATE SET seen_rev=excluded.seen_rev",
-                            )?
-                            .execute(params![bid, &p_obs, rev])?;
-                            Ok(())
-                        },
+                        move |tx| record_observation(tx, bid, "skill_file", &p_obs, &h_obs, ""),
                         |_, ()| Ok(()),
                     )
                     .await;
@@ -93,7 +134,7 @@ pub async fn execute(
                     })?,
             };
             let norm = vfs::normalize_path(&path).map_err(|e| HostError::from(e.to_string()))?;
-            let art_id = vfs::artifact_node_id_for_path(&norm);
+            let art_id = vfs::artifact_block_id_for_path(&norm);
             let info = host
                 .app
                 .db
@@ -102,12 +143,12 @@ pub async fn execute(
                     move |s, info| {
                         s.publish_global(
                             "vfs.updated",
-                            json!({ "path": &info.path, "rev": info.rev, "op": "write" }),
+                            json!({ "path": &info.path, "content_hash": &info.content_hash, "op": "write" }),
                         );
-                        if let Some(nid) = art_id {
+                        if let Some(bid_art) = art_id {
                             s.publish_global(
-                                "node.updated",
-                                json!({ "node_id": nid, "path": &info.path }),
+                                "block.updated",
+                                json!({ "block_id": bid_art, "path": &info.path }),
                             );
                         }
                         if info.path.starts_with("/skills/") {
@@ -187,7 +228,7 @@ pub async fn execute(
             let path = req_str(&args, "path")?.to_owned();
             let recursive = opt_bool(&args, "recursive", false);
             let norm = vfs::normalize_path(&path).map_err(|e| HostError::from(e.to_string()))?;
-            let art_id = vfs::artifact_node_id_for_path(&norm);
+            let art_id = vfs::artifact_block_id_for_path(&norm);
             let norm_evt = norm.clone();
             let removed = host
                 .app
@@ -200,8 +241,8 @@ pub async fn execute(
                                 "vfs.updated",
                                 json!({ "path": &norm_evt, "op": "delete", "removed": removed }),
                             );
-                            if let Some(nid) = art_id {
-                                s.publish_global("node.updated", json!({ "node_id": nid }));
+                            if let Some(bid_art) = art_id {
+                                s.publish_global("block.updated", json!({ "block_id": bid_art }));
                             }
                             if norm_evt.starts_with("/skills/") || norm_evt == "/skills" {
                                 s.publish_global("skills.updated", json!({ "path": &norm_evt }));
@@ -242,157 +283,238 @@ pub async fn execute(
                 .map_err(|e| HostError::from(e.to_string()))?;
             Ok(Reply::value(json!({ "count": count })))
         }
-
-        // =====================================================================
-        // Global Skills (`skills.*`)
-        // =====================================================================
-        "skills.list" => {
+        "vfs.snapshots" => {
+            let path = opt_str(&args, "path").unwrap_or("/").to_owned();
             let list = host
                 .app
                 .db
-                .call(|s| vfs::list_skills(&s.conn))
+                .call(move |s| vfs::list_snapshots(&s.conn, &path))
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
             Ok(Reply::value(
                 serde_json::to_value(&list).unwrap_or(Value::Null),
             ))
         }
-        "skills.read" => {
-            let name = req_str(&args, "name")?.to_owned();
-            let file = opt_str(&args, "file")
-                .unwrap_or("SKILL.md")
-                .trim_start_matches('/')
-                .to_owned();
-            vfs::validate_skill_name(&name).map_err(|e| HostError::from(e.to_string()))?;
-            let full = vfs::normalize_path(&format!("/skills/{name}/{file}"))
-                .map_err(|e| HostError::from(e.to_string()))?;
+        "vfs.snapshot" => {
+            let path = req_str(&args, "path")?.to_owned();
+            let label = opt_str(&args, "label").unwrap_or("Snapshot").to_owned();
             let bid = host.bid;
-            let (info, bytes) = host
-                .app
-                .db
-                .call(move |s| vfs::read_file(&s.conn, &full))
-                .await
-                .map_err(|e| HostError::from(e.to_string()))?;
-            let p_obs = info.path.clone();
-            let rev = info.rev;
-            let _ = host
+            let snap = host
                 .app
                 .db
                 .write(
                     move |tx| {
-                        tx.prepare_cached(
-                            "INSERT INTO branch_observations(branch_id, scope, target_key, seen_rev, seen_hash, meta_json)
-                             VALUES(?1, 'skill_file', ?2, ?3, '', '{}')
-                             ON CONFLICT(branch_id, scope, target_key) DO UPDATE SET seen_rev=excluded.seen_rev",
-                        )?
-                        .execute(params![bid, &p_obs, rev])?;
-                        Ok(())
+                        let head = crate::store::branch(tx.conn, bid)?.head_commit_id;
+                        vfs::create_snapshot(tx, &path, head, Some(bid), &label)
                     },
-                    |_, ()| Ok(()),
+                    |s, snap| {
+                        s.publish_global(
+                            "vfs.updated",
+                            json!({ "path": &snap.root_path, "op": "snapshot", "snapshot_id": snap.id }),
+                        );
+                        if let Some(bid_art) = vfs::artifact_block_id_for_path(&snap.root_path) {
+                            s.publish_global("block.updated", json!({ "block_id": bid_art }));
+                        }
+                        Ok(snap)
+                    },
                 )
-                .await;
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            Ok(Reply::value(json!({
-                "path": info.path,
-                "rev": info.rev,
-                "content": text,
-            })))
+                .await
+                .map_err(|e| HostError::from(e.to_string()))?;
+            Ok(Reply::value(
+                serde_json::to_value(&snap).unwrap_or(Value::Null),
+            ))
+        }
+        "vfs.restore" => {
+            let snap_id: VfsSnapshotId = req_str(&args, "snapshotId")?
+                .parse()
+                .map_err(|_| HostError::coded("EINVAL", "invalid vsn_ snapshot id"))?;
+            let snap = host
+                .app
+                .db
+                .write(
+                    move |tx| vfs::restore_snapshot(tx, None, snap_id),
+                    |s, snap| {
+                        s.publish_global(
+                            "vfs.updated",
+                            json!({ "path": &snap.root_path, "op": "restore", "snapshot_id": snap.id }),
+                        );
+                        if let Some(bid_art) = vfs::artifact_block_id_for_path(&snap.root_path) {
+                            s.publish_global("block.updated", json!({ "block_id": bid_art }));
+                        }
+                        Ok(snap)
+                    },
+                )
+                .await
+                .map_err(|e| HostError::from(e.to_string()))?;
+            Ok(Reply::value(
+                serde_json::to_value(&snap).unwrap_or(Value::Null),
+            ))
         }
 
         // =====================================================================
-        // Live Canvas Nodes & Collaborative Comments (`nodes.*`)
+        // Live Workspace Blocks (`blocks.*`)
         // =====================================================================
-        "nodes.kinds" => {
+        "blocks.kinds" => {
             let kinds = host
                 .app
                 .db
-                .call(|s| nodes::list_node_kinds(&s.conn))
+                .call(|s| blocks::list_block_kinds(&s.conn))
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
             Ok(Reply::value(
                 serde_json::to_value(&kinds).unwrap_or(Value::Null),
             ))
         }
-        "nodes.list" => {
+        "blocks.list" => {
+            let parent_filter = match args.get("parentId") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(v) => {
+                    let s = v.as_str().ok_or_else(|| {
+                        HostError::coded("EINVAL", "parentId must be a blk_ id or null")
+                    })?;
+                    let id = s
+                        .parse::<BlockId>()
+                        .map_err(|_| HostError::coded("EINVAL", "invalid parentId"))?;
+                    Some(Some(id))
+                }
+            };
             let kind = opt_str(&args, "kind").map(str::to_owned);
             let q = opt_str(&args, "query").map(str::to_owned);
+            let include_sub = opt_bool(&args, "includeSubBlocks", false);
             let list = host
                 .app
                 .db
-                .call(move |s| nodes::list_nodes(&s.conn, kind.as_deref(), q.as_deref()))
+                .call(move |s| {
+                    blocks::list_blocks(
+                        &s.conn,
+                        parent_filter,
+                        kind.as_deref(),
+                        q.as_deref(),
+                        include_sub,
+                    )
+                })
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
             Ok(Reply::value(
                 serde_json::to_value(&list).unwrap_or(Value::Null),
             ))
         }
-        "nodes.get" => {
-            let nid: CanvasNodeId = req_str(&args, "id")?
+        "blocks.get" => {
+            let id: BlockId = req_str(&args, "id")?
                 .parse()
-                .map_err(|_| HostError::coded("EINVAL", "invalid canvas node id"))?;
+                .map_err(|_| HostError::coded("EINVAL", "invalid blk_ block id"))?;
             let bid = host.bid;
-            let (node, comments, snapshots, files, chash) = host
-                .app
-                .db
-                .call(move |s| {
-                    let node = nodes::get_node(&s.conn, nid)?;
-                    let comments = nodes::list_comments(&s.conn, nid, None)?;
-                    let open: Vec<_> = comments
-                        .iter()
-                        .filter(|c| c.status == "open")
-                        .cloned()
-                        .collect();
-                    let chash = nodes::comments_fingerprint(&open);
-                    let snapshots = nodes::list_artifact_snapshots(&s.conn, nid)?;
-                    let files = if node.kind == "artifact" {
-                        let dir = node
-                            .data
-                            .get("vfs_dir")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("/artifacts/{nid}"));
-                        vfs::list(&s.conn, &dir, true).unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    Ok((node, comments, snapshots, files, chash))
-                })
-                .await
-                .map_err(|e| HostError::from(e.to_string()))?;
-            let nrev = node.rev;
+            let canvas_id = host.canvas_id.clone();
+            let (block, children, markdown, comments, files, snapshots, placement, live_hash, chash) =
+                host.app
+                    .db
+                    .call(move |s| {
+                        let block = blocks::get_block(&s.conn, id)?;
+                        let children =
+                            blocks::list_blocks(&s.conn, Some(Some(id)), None, None, true)?;
+                        let markdown = if block.kind == "doc" {
+                            Some(blocks::render_doc_markdown(&s.conn, id)?)
+                        } else {
+                            None
+                        };
+                        let comments = blocks::list_comments(&s.conn, id, None)?;
+                        let open: Vec<_> = comments
+                            .iter()
+                            .filter(|c| c.status == "open")
+                            .cloned()
+                            .collect();
+                        let chash = blocks::comments_fingerprint(&open);
+                        let live_hash = blocks::compute_live_block_hash(&s.conn, id)?
+                            .unwrap_or_else(|| block.content_hash.clone());
+                        let (files, snapshots) = if block.kind == "artifact" {
+                            let dir = block
+                                .vfs_path
+                                .clone()
+                                .unwrap_or_else(|| format!("/artifacts/{id}"));
+                            (
+                                vfs::list(&s.conn, &dir, true).unwrap_or_default(),
+                                vfs::list_snapshots(&s.conn, &dir).unwrap_or_default(),
+                            )
+                        } else if let Some(ref vp) = block.vfs_path {
+                            (
+                                Vec::new(),
+                                vfs::list_snapshots(&s.conn, vp).unwrap_or_default(),
+                            )
+                        } else {
+                            (Vec::new(), Vec::new())
+                        };
+                        let placement = if !canvas_id.is_empty() {
+                            blocks::get_block_placement(&s.conn, &canvas_id, id)?
+                        } else {
+                            None
+                        };
+                        Ok((
+                            block, children, markdown, comments, files, snapshots, placement,
+                            live_hash, chash,
+                        ))
+                    })
+                    .await
+                    .map_err(|e| HostError::from(e.to_string()))?;
             let _ = host
                 .app
                 .db
                 .write(
-                    move |tx| {
-                        tx.prepare_cached(
-                            "INSERT INTO branch_observations(branch_id, scope, target_key, seen_rev, seen_hash, meta_json)
-                             VALUES(?1, 'canvas_node', ?2, ?3, ?4, '{}')
-                             ON CONFLICT(branch_id, scope, target_key) DO UPDATE SET
-                                seen_rev=excluded.seen_rev, seen_hash=excluded.seen_hash",
-                        )?
-                        .execute(params![bid, nid.as_str(), nrev, &chash])?;
-                        Ok(())
-                    },
+                    move |tx| record_observation(tx, bid, "block", id.as_str(), &live_hash, &chash),
                     |_, ()| Ok(()),
                 )
                 .await;
             Ok(Reply::value(json!({
-                "node": node,
+                "block": block,
+                "children": children,
+                "markdown": markdown,
                 "comments": comments,
-                "snapshots": snapshots,
                 "files": files,
+                "snapshots": snapshots,
+                "placement": placement,
             })))
         }
-        "nodes.create" => {
+        "blocks.readFile" => {
+            let id: BlockId = req_str(&args, "id")?
+                .parse()
+                .map_err(|_| HostError::coded("EINVAL", "invalid blk_ block id"))?;
+            let encoding = opt_str(&args, "encoding").map(str::to_ascii_lowercase);
+            let (_fname, _mime, bytes) = blocks::ensure_and_read_file_block(&host.app, id)
+                .await
+                .map_err(|e| HostError::from(e.to_string()))?;
+            if matches!(encoding.as_deref(), Some("utf8" | "utf-8")) {
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| HostError::coded("EINVAL", "block file is not valid UTF-8"))?;
+                Ok(Reply::value(Value::String(text)))
+            } else {
+                Ok(Reply {
+                    value: Value::Null,
+                    data: Some(bytes.into()),
+                })
+            }
+        }
+        "blocks.create" => {
             let kind = req_str(&args, "kind")?.to_owned();
             let title = opt_str(&args, "title").unwrap_or("").to_owned();
-            let data = args.get("data").cloned().unwrap_or_else(|| json!({}));
-            let x = args.get("x").and_then(Value::as_f64);
-            let y = args.get("y").and_then(Value::as_f64);
-            let w = args.get("w").and_then(Value::as_f64);
-            let h = args.get("h").and_then(Value::as_f64);
-            let color = opt_str(&args, "color").map(str::to_owned);
+            let has_parent_key = args.get("parentId").is_some();
+            let mut parent_id = opt_block_id(&args, "parentId")?;
+            let after_id = opt_block_id(&args, "afterId")?;
+            let before_id = opt_block_id(&args, "beforeId")?;
+            let props = args
+                .get("props")
+                .or_else(|| args.get("data"))
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let markdown = opt_str(&args, "markdown").map(str::to_owned);
+            let blob_hash = opt_str(&args, "blobHash").map(str::to_owned);
+            let filename = opt_str(&args, "filename").map(str::to_owned);
+            let mime_type = opt_str(&args, "mimeType").map(str::to_owned);
+            let vfs_path = opt_str(&args, "vfsPath").map(str::to_owned);
+            let file_bytes = match data {
+                Some(b) => Some(b),
+                None => opt_str(&args, "text").map(|s| s.as_bytes().to_vec()),
+            };
             let mut files = BTreeMap::new();
             if let Some(fobj) = args.get("files").and_then(Value::as_object) {
                 for (k, v) in fobj {
@@ -401,109 +523,234 @@ pub async fn execute(
                     }
                 }
             }
+            let x = args.get("x").and_then(Value::as_f64);
+            let y = args.get("y").and_then(Value::as_f64);
+            let w = args.get("w").and_then(Value::as_f64);
+            let h = args.get("h").and_then(Value::as_f64);
+            let color = opt_str(&args, "color").map(str::to_owned);
+            let explicit_canvas = opt_str(&args, "canvasId")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<BlockId>().ok());
+            let is_top_kind = blocks::TOP_BLOCK_KINDS.contains(&kind.as_str())
+                || blocks::parse_plugin_kind(&kind).is_some();
+            if parent_id.is_none() && !has_parent_key && is_top_kind {
+                parent_id = explicit_canvas.or_else(|| host.canvas_id.parse::<BlockId>().ok());
+            } else if let Some(cid) = explicit_canvas
+                && parent_id.is_none()
+            {
+                parent_id = Some(cid);
+            }
+            let layout = if x.is_some()
+                || y.is_some()
+                || w.is_some()
+                || h.is_some()
+                || color.is_some()
+            {
+                Some(PlacementInput {
+                    x,
+                    y,
+                    w,
+                    h,
+                    collapsed: None,
+                    color,
+                })
+            } else {
+                None
+            };
             let bid = host.bid;
-            let node = host
+            let block = host
                 .app
                 .db
                 .write(
                     move |tx| {
-                        let node = nodes::create_node(
+                        let b = blocks::create_block(
                             tx,
-                            CreateNodeParams {
+                            CreateBlockParams {
                                 kind,
                                 title,
-                                data,
-                                x,
-                                y,
-                                w,
-                                h,
-                                color,
+                                parent_id,
+                                after_id,
+                                before_id,
+                                props,
+                                markdown,
+                                children: Vec::new(),
+                                file_bytes,
+                                blob_hash,
+                                filename,
+                                mime_type,
+                                vfs_path,
                                 files,
+                                layout,
                                 branch_id: Some(bid),
                             },
                         )?;
-                        let chash = nodes::comments_fingerprint(&[]);
-                        tx.prepare_cached(
-                            "INSERT INTO branch_observations(branch_id, scope, target_key, seen_rev, seen_hash, meta_json)
-                             VALUES(?1, 'canvas_node', ?2, ?3, ?4, '{}')
-                             ON CONFLICT(branch_id, scope, target_key) DO UPDATE SET
-                                seen_rev=excluded.seen_rev, seen_hash=excluded.seen_hash",
-                        )?
-                        .execute(params![bid, node.id.as_str(), node.rev, &chash])?;
-                        Ok(node)
+                        let live_hash = blocks::compute_live_block_hash(tx.conn, b.id)?
+                            .unwrap_or_else(|| b.content_hash.clone());
+                        let chash = blocks::comments_fingerprint(&[]);
+                        record_observation(tx, bid, "block", b.id.as_str(), &live_hash, &chash)?;
+                        Ok(b)
                     },
-                    |s, node| {
+                    |s, b| {
                         s.publish_global(
-                            "node.created",
-                            json!({ "node_id": node.id, "kind": &node.kind }),
+                            "block.created",
+                            json!({ "block_id": b.id, "kind": &b.kind }),
                         );
-                        Ok(node)
+                        Ok(b)
                     },
                 )
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
             Ok(Reply::value(
-                serde_json::to_value(&node).unwrap_or(Value::Null),
+                serde_json::to_value(&block).unwrap_or(Value::Null),
             ))
         }
-        "nodes.update" => {
-            let nid: CanvasNodeId = req_str(&args, "id")?
+        "blocks.update" => {
+            let id: BlockId = req_str(&args, "id")?
                 .parse()
-                .map_err(|_| HostError::coded("EINVAL", "invalid canvas node id"))?;
+                .map_err(|_| HostError::coded("EINVAL", "invalid blk_ block id"))?;
             let title = opt_str(&args, "title").map(str::to_owned);
-            let data = args.get("data").cloned();
+            let props = args
+                .get("props")
+                .or_else(|| args.get("data"))
+                .filter(|v| v.is_object())
+                .cloned();
+            let markdown = opt_str(&args, "markdown").map(str::to_owned);
+            let blob_hash = opt_str(&args, "blobHash").map(str::to_owned);
+            let mime_type = opt_str(&args, "mimeType").map(str::to_owned);
+            let vfs_path = args
+                .get("vfsPath")
+                .map(|v| v.as_str().map(str::to_owned));
+            let file_bytes = match data {
+                Some(b) => Some(b),
+                None => opt_str(&args, "text").map(|s| s.as_bytes().to_vec()),
+            };
             let x = args.get("x").and_then(Value::as_f64);
             let y = args.get("y").and_then(Value::as_f64);
             let w = args.get("w").and_then(Value::as_f64);
             let h = args.get("h").and_then(Value::as_f64);
             let collapsed = args.get("collapsed").and_then(Value::as_bool);
             let color = opt_str(&args, "color").map(str::to_owned);
-            let node = host
+            let canvas_id = opt_str(&args, "canvasId")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| host.canvas_id.clone());
+            let has_layout = x.is_some()
+                || y.is_some()
+                || w.is_some()
+                || h.is_some()
+                || collapsed.is_some()
+                || color.is_some();
+            let bid = host.bid;
+
+            let block = host
                 .app
                 .db
                 .write(
                     move |tx| {
-                        nodes::update_node(
+                        let b = blocks::update_block(
                             tx,
-                            nid,
-                            UpdateNodeParams {
+                            id,
+                            UpdateBlockParams {
                                 title,
-                                data,
-                                x,
-                                y,
+                                props,
+                                markdown,
+                                file_bytes,
+                                blob_hash,
+                                mime_type,
+                                vfs_path,
+                            },
+                        )?;
+                        if has_layout && !canvas_id.is_empty() {
+                            let existing = blocks::get_block_placement(tx.conn, &canvas_id, id)?;
+                            let px = x
+                                .or_else(|| existing.as_ref().map(|p| p.x))
+                                .unwrap_or(160.0);
+                            let py = y
+                                .or_else(|| existing.as_ref().map(|p| p.y))
+                                .unwrap_or(120.0);
+                            blocks::upsert_placement(
+                                tx,
+                                &canvas_id,
+                                "block",
+                                id.as_str(),
+                                px,
+                                py,
                                 w,
                                 h,
                                 collapsed,
-                                color,
-                            },
-                        )
+                                color.as_deref(),
+                            )?;
+                        }
+                        let live_hash = blocks::compute_live_block_hash(tx.conn, b.id)?
+                            .unwrap_or_else(|| b.content_hash.clone());
+                        let open = blocks::list_comments(tx.conn, b.id, Some("open"))?;
+                        let chash = blocks::comments_fingerprint(&open);
+                        record_observation(tx, bid, "block", b.id.as_str(), &live_hash, &chash)?;
+                        Ok(b)
                     },
-                    |s, node| {
+                    |s, b| {
                         s.publish_global(
-                            "node.updated",
-                            json!({ "node_id": node.id, "rev": node.rev }),
+                            "block.updated",
+                            json!({ "block_id": b.id, "content_hash": &b.content_hash }),
                         );
-                        Ok(node)
+                        Ok(b)
                     },
                 )
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
             Ok(Reply::value(
-                serde_json::to_value(&node).unwrap_or(Value::Null),
+                serde_json::to_value(&block).unwrap_or(Value::Null),
             ))
         }
-        "nodes.remove" => {
-            let nid: CanvasNodeId = req_str(&args, "id")?
+        "blocks.move" => {
+            let id: BlockId = req_str(&args, "id")?
                 .parse()
-                .map_err(|_| HostError::coded("EINVAL", "invalid canvas node id"))?;
+                .map_err(|_| HostError::coded("EINVAL", "invalid blk_ block id"))?;
+            let new_parent = match args.get("parentId") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(v) => {
+                    let s = v.as_str().ok_or_else(|| {
+                        HostError::coded("EINVAL", "parentId must be a blk_ id or null")
+                    })?;
+                    let pid = s
+                        .parse::<BlockId>()
+                        .map_err(|_| HostError::coded("EINVAL", "invalid parentId"))?;
+                    Some(Some(pid))
+                }
+            };
+            let after_id = opt_block_id(&args, "afterId")?;
+            let before_id = opt_block_id(&args, "beforeId")?;
+            let block = host
+                .app
+                .db
+                .write(
+                    move |tx| blocks::move_block(tx, id, new_parent, after_id, before_id),
+                    |s, b| {
+                        s.publish_global("block.updated", json!({ "block_id": b.id }));
+                        Ok(b)
+                    },
+                )
+                .await
+                .map_err(|e| HostError::from(e.to_string()))?;
+            Ok(Reply::value(
+                serde_json::to_value(&block).unwrap_or(Value::Null),
+            ))
+        }
+        "blocks.remove" => {
+            let id: BlockId = req_str(&args, "id")?
+                .parse()
+                .map_err(|_| HostError::coded("EINVAL", "invalid blk_ block id"))?;
             let deleted = host
                 .app
                 .db
                 .write(
-                    move |tx| nodes::delete_node(tx, nid),
+                    move |tx| blocks::delete_block(tx, id),
                     move |s, deleted| {
                         if deleted {
-                            s.publish_global("node.deleted", json!({ "node_id": nid }));
+                            s.publish_global("block.deleted", json!({ "block_id": id }));
                         }
                         Ok(deleted)
                     },
@@ -512,67 +759,12 @@ pub async fn execute(
                 .map_err(|e| HostError::from(e.to_string()))?;
             Ok(Reply::value(json!({ "deleted": deleted })))
         }
-        "nodes.snapshot" => {
-            let nid: CanvasNodeId = req_str(&args, "id")?
+        "blocks.fork" => {
+            let id: BlockId = req_str(&args, "id")?
                 .parse()
-                .map_err(|_| HostError::coded("EINVAL", "invalid canvas node id"))?;
-            let label = opt_str(&args, "label")
-                .unwrap_or("Agent revision")
-                .to_owned();
-            let bid = host.bid;
-            let snap = host
-                .app
-                .db
-                .write(
-                    move |tx| {
-                        let head = crate::store::branch(tx, bid)?.head_commit_id;
-                        nodes::create_artifact_snapshot(tx, nid, head, Some(bid), &label)
-                    },
-                    |s, snap| {
-                        s.publish_global(
-                            "node.updated",
-                            json!({ "node_id": snap.node_id, "snapshot_version": snap.version }),
-                        );
-                        Ok(snap)
-                    },
-                )
-                .await
-                .map_err(|e| HostError::from(e.to_string()))?;
-            Ok(Reply::value(
-                serde_json::to_value(&snap).unwrap_or(Value::Null),
-            ))
-        }
-        "nodes.restoreSnapshot" => {
-            let nid: CanvasNodeId = req_str(&args, "id")?
-                .parse()
-                .map_err(|_| HostError::coded("EINVAL", "invalid canvas node id"))?;
-            let snap_id: ArtifactSnapshotId = req_str(&args, "snapshotId")?
-                .parse()
-                .map_err(|_| HostError::coded("EINVAL", "invalid snapshot id"))?;
-            let snap = host
-                .app
-                .db
-                .write(
-                    move |tx| nodes::restore_artifact_snapshot(tx, nid, snap_id),
-                    |s, snap| {
-                        s.publish_global(
-                            "node.updated",
-                            json!({ "node_id": snap.node_id, "restored_version": snap.version }),
-                        );
-                        Ok(snap)
-                    },
-                )
-                .await
-                .map_err(|e| HostError::from(e.to_string()))?;
-            Ok(Reply::value(
-                serde_json::to_value(&snap).unwrap_or(Value::Null),
-            ))
-        }
-        "nodes.fork" => {
-            let nid: CanvasNodeId = req_str(&args, "id")?
-                .parse()
-                .map_err(|_| HostError::coded("EINVAL", "invalid canvas node id"))?;
+                .map_err(|_| HostError::coded("EINVAL", "invalid blk_ block id"))?;
             let title = opt_str(&args, "title").map(str::to_owned);
+            let parent_id = opt_block_id(&args, "parentId")?;
             let copy_comments = opt_bool(&args, "copyComments", true);
             let bid = host.bid;
             let forked = host
@@ -580,22 +772,14 @@ pub async fn execute(
                 .db
                 .write(
                     move |tx| {
-                        nodes::fork_artifact_node(
-                            tx,
-                            nid,
-                            title,
-                            Some(bid),
-                            copy_comments,
-                            None,
-                            None,
-                        )
+                        blocks::fork_block(tx, id, title, parent_id, Some(bid), copy_comments)
                     },
-                    |s, node| {
+                    |s, b| {
                         s.publish_global(
-                            "node.created",
-                            json!({ "node_id": node.id, "kind": &node.kind }),
+                            "block.created",
+                            json!({ "block_id": b.id, "kind": &b.kind }),
                         );
-                        Ok(node)
+                        Ok(b)
                     },
                 )
                 .await
@@ -604,25 +788,160 @@ pub async fn execute(
                 serde_json::to_value(&forked).unwrap_or(Value::Null),
             ))
         }
-        "nodes.comments" => {
-            let nid: CanvasNodeId = req_str(&args, "id")?
+        "blocks.appendMarkdown" => {
+            let id: BlockId = req_str(&args, "id")?
                 .parse()
-                .map_err(|_| HostError::coded("EINVAL", "invalid canvas node id"))?;
+                .map_err(|_| HostError::coded("EINVAL", "invalid blk_ block id"))?;
+            let markdown = req_str(&args, "markdown")?.to_owned();
+            let after_id = opt_block_id(&args, "afterId")?;
+            let created = host
+                .app
+                .db
+                .write(
+                    move |tx| blocks::append_markdown_to_doc(tx, id, &markdown, after_id),
+                    move |s, list| {
+                        s.publish_global("block.updated", json!({ "block_id": id }));
+                        Ok(list)
+                    },
+                )
+                .await
+                .map_err(|e| HostError::from(e.to_string()))?;
+            Ok(Reply::value(
+                serde_json::to_value(&created).unwrap_or(Value::Null),
+            ))
+        }
+        "blocks.place" => {
+            let id: BlockId = req_str(&args, "id")?
+                .parse()
+                .map_err(|_| HostError::coded("EINVAL", "invalid blk_ block id"))?;
+            let canvas_id = opt_str(&args, "canvasId")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| host.canvas_id.clone());
+            if canvas_id.is_empty() {
+                return Err(HostError::coded(
+                    "EINVAL",
+                    "canvasId is required when branch has no default canvas",
+                ));
+            }
+            let x = args
+                .get("x")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| HostError::coded("EINVAL", "missing numeric 'x'"))?;
+            let y = args
+                .get("y")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| HostError::coded("EINVAL", "missing numeric 'y'"))?;
+            let w = args.get("w").and_then(Value::as_f64);
+            let h = args.get("h").and_then(Value::as_f64);
+            let collapsed = args.get("collapsed").and_then(Value::as_bool);
+            let color = opt_str(&args, "color").map(str::to_owned);
+            let cid_evt = canvas_id.clone();
+            let p = host
+                .app
+                .db
+                .write(
+                    move |tx| {
+                        blocks::upsert_placement(
+                            tx,
+                            &canvas_id,
+                            "block",
+                            id.as_str(),
+                            x,
+                            y,
+                            w,
+                            h,
+                            collapsed,
+                            color.as_deref(),
+                        )?;
+                        blocks::get_block_placement(tx.conn, &canvas_id, id)
+                    },
+                    move |s, p| {
+                        s.publish_global(
+                            "canvas.updated",
+                            json!({ "canvas_id": &cid_evt, "target_id": id }),
+                        );
+                        Ok(p)
+                    },
+                )
+                .await
+                .map_err(|e| HostError::from(e.to_string()))?;
+            Ok(Reply::value(serde_json::to_value(&p).unwrap_or(Value::Null)))
+        }
+        "blocks.link" => {
+            let from_id = req_str(&args, "fromId")?.to_owned();
+            let to_id = req_str(&args, "toId")?.to_owned();
+            let label = opt_str(&args, "label").unwrap_or("").to_owned();
+            let canvas_id = opt_str(&args, "canvasId")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| host.canvas_id.clone());
+            if canvas_id.is_empty() {
+                return Err(HostError::coded("EINVAL", "canvasId is required"));
+            }
+            let cid_evt = canvas_id.clone();
+            host.app
+                .db
+                .write(
+                    move |tx| blocks::put_canvas_link(tx, &canvas_id, &from_id, &to_id, &label),
+                    move |s, ()| {
+                        s.publish_global("canvas.updated", json!({ "canvas_id": &cid_evt }));
+                        Ok(())
+                    },
+                )
+                .await
+                .map_err(|e| HostError::from(e.to_string()))?;
+            Ok(Reply::value(json!({ "ok": true })))
+        }
+        "blocks.unlink" => {
+            let from_id = req_str(&args, "fromId")?.to_owned();
+            let to_id = req_str(&args, "toId")?.to_owned();
+            let canvas_id = opt_str(&args, "canvasId")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| host.canvas_id.clone());
+            if canvas_id.is_empty() {
+                return Err(HostError::coded("EINVAL", "canvasId is required"));
+            }
+            let cid_evt = canvas_id.clone();
+            let deleted = host
+                .app
+                .db
+                .write(
+                    move |tx| blocks::delete_canvas_link(tx, &canvas_id, &from_id, &to_id),
+                    move |s, deleted| {
+                        if deleted {
+                            s.publish_global("canvas.updated", json!({ "canvas_id": &cid_evt }));
+                        }
+                        Ok(deleted)
+                    },
+                )
+                .await
+                .map_err(|e| HostError::from(e.to_string()))?;
+            Ok(Reply::value(json!({ "deleted": deleted })))
+        }
+        "blocks.comments" => {
+            let id: BlockId = req_str(&args, "id")?
+                .parse()
+                .map_err(|_| HostError::coded("EINVAL", "invalid blk_ block id"))?;
             let status = opt_str(&args, "status").map(str::to_owned);
             let list = host
                 .app
                 .db
-                .call(move |s| nodes::list_comments(&s.conn, nid, status.as_deref()))
+                .call(move |s| blocks::list_comments(&s.conn, id, status.as_deref()))
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
             Ok(Reply::value(
                 serde_json::to_value(&list).unwrap_or(Value::Null),
             ))
         }
-        "nodes.addComment" => {
-            let nid: CanvasNodeId = req_str(&args, "id")?
+        "blocks.addComment" => {
+            let id: BlockId = req_str(&args, "id")?
                 .parse()
-                .map_err(|_| HostError::coded("EINVAL", "invalid canvas node id"))?;
+                .map_err(|_| HostError::coded("EINVAL", "invalid blk_ block id"))?;
             let body = req_str(&args, "body")?.to_owned();
             let anchor = args.get("anchor").cloned().unwrap_or_else(|| json!({}));
             let author = opt_str(&args, "author").unwrap_or("agent").to_owned();
@@ -630,11 +949,11 @@ pub async fn execute(
                 .app
                 .db
                 .write(
-                    move |tx| nodes::add_comment(tx, nid, &author, anchor, &body),
+                    move |tx| blocks::add_comment(tx, id, &author, anchor, &body),
                     |s, c| {
                         s.publish_global(
-                            "node.updated",
-                            json!({ "node_id": c.node_id, "comment_id": c.id }),
+                            "block.updated",
+                            json!({ "block_id": c.block_id, "comment_id": c.id }),
                         );
                         Ok(c)
                     },
@@ -645,10 +964,10 @@ pub async fn execute(
                 serde_json::to_value(&c).unwrap_or(Value::Null),
             ))
         }
-        "nodes.resolveComment" => {
-            let cid: NodeCommentId = req_str(&args, "commentId")?
+        "blocks.resolveComment" => {
+            let cid: BlockCommentId = req_str(&args, "commentId")?
                 .parse()
-                .map_err(|_| HostError::coded("EINVAL", "invalid comment id"))?;
+                .map_err(|_| HostError::coded("EINVAL", "invalid bcm_ comment id"))?;
             let reply = opt_str(&args, "reply").map(str::to_owned);
             let bid = host.bid;
             let c = host
@@ -656,13 +975,13 @@ pub async fn execute(
                 .db
                 .write(
                     move |tx| {
-                        let head = crate::store::branch(tx, bid)?.head_commit_id;
-                        nodes::patch_comment(tx, cid, None, Some("resolved".into()), reply, head)
+                        let head = crate::store::branch(tx.conn, bid)?.head_commit_id;
+                        blocks::patch_comment(tx, cid, None, Some("resolved".into()), reply, head)
                     },
                     |s, c| {
                         s.publish_global(
-                            "node.updated",
-                            json!({ "node_id": c.node_id, "comment_id": c.id }),
+                            "block.updated",
+                            json!({ "block_id": c.block_id, "comment_id": c.id }),
                         );
                         Ok(c)
                     },
@@ -673,28 +992,28 @@ pub async fn execute(
                 serde_json::to_value(&c).unwrap_or(Value::Null),
             ))
         }
-        "nodes.refresh" | "nodes.action" => {
-            let nid: CanvasNodeId = req_str(&args, "id")?
+        "blocks.refresh" | "blocks.action" => {
+            let id: BlockId = req_str(&args, "id")?
                 .parse()
-                .map_err(|_| HostError::coded("EINVAL", "invalid canvas node id"))?;
-            let node = host
+                .map_err(|_| HostError::coded("EINVAL", "invalid blk_ block id"))?;
+            let block = host
                 .app
                 .db
-                .call(move |s| nodes::get_node(&s.conn, nid))
+                .call(move |s| blocks::get_block(&s.conn, id))
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
-            let Some((ext_id, sub_kind)) = nodes::parse_plugin_kind(&node.kind) else {
+            let Some((ext_id, sub_kind)) = blocks::parse_plugin_kind(&block.kind) else {
                 return Err(HostError::coded(
                     "EINVAL",
-                    "refresh/action only supported on plugin node kinds",
+                    "refresh/action only supported on plugin block kinds",
                 ));
             };
-            let export_name = if op == "nodes.refresh" {
+            let export_name = if op == "blocks.refresh" {
                 "refresh_node"
             } else {
                 "handle_action"
             };
-            let action = if op == "nodes.action" {
+            let action = if op == "blocks.action" {
                 Some(req_str(&args, "action")?)
             } else {
                 None
@@ -703,18 +1022,18 @@ pub async fn execute(
             let res = host
                 .app
                 .extensions
-                .run_node_handler(
+                .run_block_handler(
                     &host.app,
                     ext_id,
                     export_name,
                     sub_kind,
-                    &node,
+                    &block,
                     action,
                     action_args,
                 )
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
-            let patch_src = if op == "nodes.refresh" {
+            let patch_src = if op == "blocks.refresh" {
                 Some(&res)
             } else {
                 res.get("patch")
@@ -724,39 +1043,38 @@ pub async fn execute(
                     .get("title")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                let data_upd = patch.get("data").filter(|v| v.is_object()).cloned();
-                if title_upd.is_some() || data_upd.is_some() {
+                let props_upd = patch
+                    .get("props")
+                    .or_else(|| patch.get("data"))
+                    .filter(|v| v.is_object())
+                    .cloned();
+                if title_upd.is_some() || props_upd.is_some() {
                     let updated = host
                         .app
                         .db
                         .write(
                             move |tx| {
-                                nodes::update_node(
+                                blocks::update_block(
                                     tx,
-                                    nid,
-                                    UpdateNodeParams {
+                                    id,
+                                    UpdateBlockParams {
                                         title: title_upd,
-                                        data: data_upd,
-                                        x: None,
-                                        y: None,
-                                        w: None,
-                                        h: None,
-                                        collapsed: None,
-                                        color: None,
+                                        props: props_upd,
+                                        ..Default::default()
                                     },
                                 )
                             },
-                            |s, n| {
+                            |s, b| {
                                 s.publish_global(
-                                    "node.updated",
-                                    json!({ "node_id": n.id, "rev": n.rev }),
+                                    "block.updated",
+                                    json!({ "block_id": b.id, "content_hash": &b.content_hash }),
                                 );
-                                Ok(n)
+                                Ok(b)
                             },
                         )
                         .await
                         .map_err(|e| HostError::from(e.to_string()))?;
-                    if op == "nodes.refresh" {
+                    if op == "blocks.refresh" {
                         return Ok(Reply::value(
                             serde_json::to_value(&updated).unwrap_or(Value::Null),
                         ));
@@ -767,7 +1085,7 @@ pub async fn execute(
         }
         _ => Err(HostError::coded(
             "EINVAL",
-            format!("unknown vfs/nodes op: {op}"),
+            format!("unknown vfs/blocks op: {op}"),
         )),
     }
 }

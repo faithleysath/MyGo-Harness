@@ -379,7 +379,7 @@ impl Db {
         presence.set_local_node_identity(local_node_id.clone(), local.name.clone());
         let peer_count = crate::cluster::identity::count_peers(&tx)?;
         presence.set_known_peer_count(peer_count);
-        presence.set_has_null_attachments(crate::media::has_missing_attachments(&tx)?);
+        presence.set_has_null_attachments(crate::blobs::has_missing_blobs(&tx)?);
         let mut startup_staged = StagedSignals::default();
         let mut validation_cache = ValidationCache::default();
         {
@@ -833,7 +833,7 @@ impl Store {
     pub fn notify_staged(&self, staged: StagedSignals) {
         if staged.attachment_presence_changed {
             self.presence.set_has_null_attachments(
-                crate::media::has_missing_attachments(&self.conn).unwrap_or(true),
+                crate::blobs::has_missing_blobs(&self.conn).unwrap_or(true),
             );
         }
         if staged.peers_changed
@@ -1273,9 +1273,9 @@ fn history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryItem> {
 }
 
 macro_rules! branch_sql {
-    ($($suffix:literal),+) => { concat!("SELECT id,title,created_at,updated_at,coalesce(local_status,status),reasoning_effort,
+    ($($suffix:literal),+) => { concat!("SELECT id,canvas_id,title,created_at,updated_at,coalesce(local_status,status),reasoning_effort,
                 CASE WHEN local_status IS NOT NULL THEN local_error ELSE last_error END,
-                model_id,head_commit_id,cache_ttl,extensions_json FROM branches ", $($suffix),+) };
+                model_id,head_commit_id,cache_ttl,attached_extensions_json FROM branches ", $($suffix),+) };
 }
 
 pub fn branch(conn: &Connection, bid: BranchId) -> Result<Branch> {
@@ -1312,6 +1312,8 @@ impl Store {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Branch {
     pub id: BranchId,
+    #[serde(default)]
+    pub canvas_id: String,
     pub title: String,
     pub created_at: i64,
     pub updated_at: i64,
@@ -1360,20 +1362,21 @@ impl rusqlite::types::FromSql for BranchStatus {
 }
 
 pub fn branch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Branch> {
-    let ext_raw: String = row.get(10)?;
+    let ext_raw: String = row.get(11)?;
     let extensions: Vec<Value> = serde_json::from_str(&ext_raw).unwrap_or_default();
     Ok(Branch {
         id: row.get(0)?,
-        title: row.get(1)?,
-        created_at: row.get(2)?,
-        updated_at: row.get(3)?,
-        status: row.get(4)?,
-        reasoning_effort: row.get(5)?,
-        cache_ttl: row.get(9)?,
-        last_error: row.get(6)?,
-        model_id: row.get(7)?,
+        canvas_id: row.get(1)?,
+        title: row.get(2)?,
+        created_at: row.get(3)?,
+        updated_at: row.get(4)?,
+        status: row.get(5)?,
+        reasoning_effort: row.get(6)?,
+        cache_ttl: row.get(10)?,
+        last_error: row.get(7)?,
+        model_id: row.get(8)?,
         extensions,
-        head_commit_id: row.get(8)?,
+        head_commit_id: row.get(9)?,
         runner_node_id: None,
     })
 }
@@ -1683,8 +1686,8 @@ pub fn publish_tools(
 }
 
 const BATCH_BYTES: usize = 64 * 1024;
-const MIN_SUPPORTED_SCHEMA_VERSION: i64 = 7;
-const SCHEMA_VERSION: i64 = 7;
+const MIN_SUPPORTED_SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 8;
 
 fn validate_schema_version(version: i64) -> Result<()> {
     if version > SCHEMA_VERSION {
@@ -1694,7 +1697,7 @@ fn validate_schema_version(version: i64) -> Result<()> {
     }
     if version < MIN_SUPPORTED_SCHEMA_VERSION {
         return Err(Error::internal(format!(
-            "incompatible database schema version {version} (expected {MIN_SUPPORTED_SCHEMA_VERSION}..={SCHEMA_VERSION}); remove the old database to initialize the v7 VFS + live nodes schema"
+            "incompatible database schema version {version} (expected {MIN_SUPPORTED_SCHEMA_VERSION}..={SCHEMA_VERSION}); remove the old database to initialize the v8 unified blobs + Notion blocks schema"
         )));
     }
     Ok(())

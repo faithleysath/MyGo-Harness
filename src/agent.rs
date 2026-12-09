@@ -272,18 +272,28 @@ impl App {
     }
 }
 
-fn inject_dynamic_observations(tx: &mut store::DbTx<'_>, bid: BranchId) -> Result<()> {
-    use rusqlite::{OptionalExtension, params};
-    use serde_json::Value;
+struct PendingObservation {
+    category: String,
+    label: String,
+    text: String,
+    scope: String,
+    target_key: String,
+    seen_hash: String,
+    comments_hash: String,
+    meta: serde_json::Value,
+}
+
+fn collect_pending_observations(
+    conn: &rusqlite::Connection,
+    bid: BranchId,
+) -> Result<Vec<PendingObservation>> {
+    use rusqlite::OptionalExtension;
     use std::collections::BTreeMap;
 
-    let Some(head) = branch(tx, bid)?.head_commit_id else {
-        return Ok(());
-    };
-    let mut notes: Vec<String> = Vec::new();
+    let mut pending = Vec::new();
 
     // 1. Global Skills catalog (`/skills/`) initial snapshot or incremental diff
-    let skills = crate::vfs::list_skills(tx.conn)?;
+    let skills = crate::vfs::list_skills(conn)?;
     let cur_fp = crate::vfs::skills_catalog_fingerprint(&skills);
     let cur_map: BTreeMap<String, (String, String)> = skills
         .iter()
@@ -294,9 +304,9 @@ fn inject_dynamic_observations(tx: &mut store::DbTx<'_>, bid: BranchId) -> Resul
             )
         })
         .collect();
-    let cur_meta_json = serde_json::to_string(&cur_map).unwrap_or_else(|_| "{}".into());
+    let cur_meta_val = serde_json::to_value(&cur_map).unwrap_or_else(|_| json!({}));
 
-    let seen_cat: Option<(String, String)> = tx
+    let seen_cat: Option<(String, String)> = conn
         .prepare_cached(
             "SELECT seen_hash, meta_json FROM branch_observations
              WHERE branch_id=?1 AND scope='skills_catalog' AND target_key=''",
@@ -306,11 +316,6 @@ fn inject_dynamic_observations(tx: &mut store::DbTx<'_>, bid: BranchId) -> Resul
 
     match seen_cat {
         None => {
-            tx.prepare_cached(
-                "INSERT INTO branch_observations(branch_id, scope, target_key, seen_rev, seen_hash, meta_json)
-                 VALUES(?1, 'skills_catalog', '', 1, ?2, ?3)",
-            )?
-            .execute(params![bid, &cur_fp, &cur_meta_json])?;
             if !skills.is_empty() {
                 let mut block = String::from(
                     "<skills_catalog>\nAvailable global skills in distributed VFS (`/skills/`):\n",
@@ -319,144 +324,306 @@ fn inject_dynamic_observations(tx: &mut store::DbTx<'_>, bid: BranchId) -> Resul
                     block.push_str(&format!("- {} ({}): {}\n", s.name, s.path, s.description));
                 }
                 block.push_str("</skills_catalog>");
-                notes.push(block);
+                pending.push(PendingObservation {
+                    category: "skills".into(),
+                    label: "Global Skills Catalog".into(),
+                    text: block,
+                    scope: "skills_catalog".into(),
+                    target_key: String::new(),
+                    seen_hash: cur_fp,
+                    comments_hash: String::new(),
+                    meta: cur_meta_val,
+                });
             }
         }
         Some((prev_fp, prev_meta)) if prev_fp != cur_fp => {
             let prev_map: BTreeMap<String, (String, String)> =
                 serde_json::from_str(&prev_meta).unwrap_or_default();
-            let mut parts = Vec::new();
-            for (name, (desc, hash)) in &cur_map {
-                match prev_map.get(name) {
-                    None => parts.push(format!("+ {name} ({desc})")),
-                    Some((_, old_hash)) if old_hash != hash => {
-                        parts.push(format!("~ {name} ({desc})"));
+            if prev_map.is_empty() && !skills.is_empty() {
+                let mut block = String::from(
+                    "<skills_catalog>\nAvailable global skills in distributed VFS (`/skills/`):\n",
+                );
+                for s in &skills {
+                    block.push_str(&format!("- {} ({}): {}\n", s.name, s.path, s.description));
+                }
+                block.push_str("</skills_catalog>");
+                pending.push(PendingObservation {
+                    category: "skills".into(),
+                    label: "Global Skills Catalog".into(),
+                    text: block,
+                    scope: "skills_catalog".into(),
+                    target_key: String::new(),
+                    seen_hash: cur_fp,
+                    comments_hash: String::new(),
+                    meta: cur_meta_val,
+                });
+            } else {
+                let mut parts = Vec::new();
+                for (name, (desc, hash)) in &cur_map {
+                    match prev_map.get(name) {
+                        None => parts.push(format!("+ {name} ({desc})")),
+                        Some((_, old_hash)) if old_hash != hash => {
+                            parts.push(format!("~ {name} ({desc})"));
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
-            }
-            for name in prev_map.keys() {
-                if !cur_map.contains_key(name) {
-                    parts.push(format!("- {name}"));
+                for name in prev_map.keys() {
+                    if !cur_map.contains_key(name) {
+                        parts.push(format!("- {name}"));
+                    }
                 }
-            }
-            tx.prepare_cached(
-                "UPDATE branch_observations SET seen_rev=seen_rev+1, seen_hash=?2, meta_json=?3
-                 WHERE branch_id=?1 AND scope='skills_catalog' AND target_key=''",
-            )?
-            .execute(params![bid, &cur_fp, &cur_meta_json])?;
-            if !parts.is_empty() {
-                notes.push(format!(
-                    "<skills_delta>\nGlobal skills changed: {}\nUse skills.read(name) or vfs.readText('/skills/<name>/SKILL.md') for latest.\n</skills_delta>",
-                    parts.join("; ")
-                ));
+                if !parts.is_empty() {
+                    pending.push(PendingObservation {
+                        category: "delta".into(),
+                        label: "Skills Catalog Delta".into(),
+                        text: format!(
+                            "<skills_delta>\nGlobal skills changed: {}\nCall vfs.readText('/skills/<name>/SKILL.md') for latest.\n</skills_delta>",
+                            parts.join("; ")
+                        ),
+                        scope: "skills_catalog".into(),
+                        target_key: String::new(),
+                        seen_hash: cur_fp,
+                        comments_hash: String::new(),
+                        meta: cur_meta_val,
+                    });
+                }
             }
         }
         _ => {}
     }
 
-    // 2. Previously read skill files that changed rev in VFS
-    let skill_files: Vec<(String, i64)> = {
-        let mut stmt = tx.prepare_cached(
-            "SELECT target_key, seen_rev FROM branch_observations
-             WHERE branch_id=?1 AND scope='skill_file' ORDER BY target_key ASC",
+    // 2. Previously read skill files that changed content_hash or were removed in VFS
+    let skill_files: Vec<(String, String)> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT target_key, seen_hash FROM branch_observations
+             WHERE branch_id=?1 AND scope='skill_file' AND muted=0 ORDER BY target_key ASC",
         )?;
         stmt.query_map([bid], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for (path, seen_rev) in skill_files {
-        match crate::vfs::stat(tx.conn, &path)? {
-            Some(info) if info.rev > seen_rev => {
-                notes.push(format!(
-                    "[Skill file updated: {path} rev {seen_rev} -> {} — call vfs.readText(\"{path}\") if needed]",
-                    info.rev
-                ));
-                tx.prepare_cached(
-                    "UPDATE branch_observations SET seen_rev=?3 WHERE branch_id=?1 AND scope='skill_file' AND target_key=?2",
-                )?
-                .execute(params![bid, &path, info.rev])?;
+    for (path, seen_hash) in skill_files {
+        if seen_hash == "__deleted__" {
+            continue;
+        }
+        match crate::vfs::stat(conn, &path)? {
+            Some(info) => {
+                let cur_h = info.content_hash.unwrap_or_default();
+                if !cur_h.is_empty() && cur_h != seen_hash {
+                    pending.push(PendingObservation {
+                        category: "delta".into(),
+                        label: format!("Skill Updated · {path}"),
+                        text: format!(
+                            "<context_delta scope=\"skill_file\" path=\"{path}\">\nSkill file updated in VFS. Call vfs.readText(\"{path}\") if needed.\n</context_delta>"
+                        ),
+                        scope: "skill_file".into(),
+                        target_key: path,
+                        seen_hash: cur_h,
+                        comments_hash: String::new(),
+                        meta: json!({}),
+                    });
+                }
             }
             None => {
-                notes.push(format!("[Skill file removed: {path}]"));
-                tx.prepare_cached(
-                    "DELETE FROM branch_observations WHERE branch_id=?1 AND scope='skill_file' AND target_key=?2",
-                )?
-                .execute(params![bid, &path])?;
+                pending.push(PendingObservation {
+                    category: "delta".into(),
+                    label: format!("Skill Removed · {path}"),
+                    text: format!(
+                        "<context_delta scope=\"skill_file\" path=\"{path}\" status=\"deleted\">\nSkill file removed from VFS.\n</context_delta>"
+                    ),
+                    scope: "skill_file".into(),
+                    target_key: path,
+                    seen_hash: "__deleted__".into(),
+                    comments_hash: String::new(),
+                    meta: json!({}),
+                });
             }
-            _ => {}
         }
     }
 
-    // 3. Previously referenced Live Canvas Nodes that changed rev or open comments
-    let obs_nodes: Vec<(String, i64, String)> = {
-        let mut stmt = tx.prepare_cached(
-            "SELECT target_key, seen_rev, seen_hash FROM branch_observations
-             WHERE branch_id=?1 AND scope='canvas_node' ORDER BY target_key ASC",
+    // 3. Previously referenced/observed Live Blocks that changed content_hash or open comments
+    let obs_blocks: Vec<(String, String, String)> = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT target_key, seen_hash, comments_hash FROM branch_observations
+             WHERE branch_id=?1 AND scope='block' AND muted=0 ORDER BY target_key ASC",
         )?;
         stmt.query_map([bid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for (nid_str, seen_rev, seen_hash) in obs_nodes {
-        let Ok(nid) = nid_str.parse::<crate::id::CanvasNodeId>() else {
+    for (bid_str, seen_hash, seen_chash) in obs_blocks {
+        if seen_hash == "__deleted__" {
+            continue;
+        }
+        let Ok(blk_id) = bid_str.parse::<crate::id::BlockId>() else {
             continue;
         };
-        match crate::nodes::get_node(tx.conn, nid) {
-            Ok(live) => {
-                let open_comments = crate::nodes::list_comments(tx.conn, nid, Some("open"))?;
-                let chash = crate::nodes::comments_fingerprint(&open_comments);
-                if live.rev > seen_rev || chash != seen_hash {
+        match crate::blocks::compute_live_block_hash(conn, blk_id)? {
+            Some(live_hash) => {
+                let Ok(live) = crate::blocks::get_block(conn, blk_id) else {
+                    continue;
+                };
+                let open_comments = crate::blocks::list_comments(conn, blk_id, Some("open"))?;
+                let chash = crate::blocks::comments_fingerprint(&open_comments);
+                if live_hash != seen_hash || chash != seen_chash {
                     let vfs_hint = live
-                        .data
-                        .get("vfs_dir")
-                        .and_then(Value::as_str)
-                        .map(|d| format!(" vfs_dir={d}"))
+                        .vfs_path
+                        .as_deref()
+                        .filter(|p| !p.is_empty())
+                        .map(|p| format!(" vfs_path=\"{p}\""))
                         .unwrap_or_default();
-                    let comment_block = if chash != seen_hash && !open_comments.is_empty() {
-                        crate::nodes::format_comments_block(&open_comments)
+                    let comment_block = if chash != seen_chash && !open_comments.is_empty() {
+                        crate::blocks::format_comments_block(&open_comments)
                     } else {
                         String::new()
                     };
-                    notes.push(format!(
-                        "<live_node_delta node_id=\"{nid}\" kind=\"{}\" title=\"{}\" rev=\"{}->{}\"{}>\nLive canvas node updated ({} open comments). Call nodes.get(\"{nid}\") or vfs.readText(...) for full latest content.{}\n</live_node_delta>",
-                        live.kind,
-                        live.title.replace('"', "'"),
-                        seen_rev,
-                        live.rev,
-                        vfs_hint,
-                        open_comments.len(),
-                        comment_block
-                    ));
-                    tx.prepare_cached(
-                        "UPDATE branch_observations SET seen_rev=?3, seen_hash=?4
-                         WHERE branch_id=?1 AND scope='canvas_node' AND target_key=?2",
-                    )?
-                    .execute(params![bid, &nid_str, live.rev, &chash])?;
+                    let title_safe = live.title.replace('"', "'");
+                    pending.push(PendingObservation {
+                        category: "delta".into(),
+                        label: format!("Block Updated · {}", if live.title.is_empty() { blk_id.to_string() } else { live.title.clone() }),
+                        text: format!(
+                            "<context_delta block_id=\"{blk_id}\" kind=\"{}\" title=\"{title_safe}\"{vfs_hint}>\nLive workspace block updated ({} open comments). Call blocks.get(\"{blk_id}\") for latest content.{comment_block}\n</context_delta>",
+                            live.kind,
+                            open_comments.len(),
+                        ),
+                        scope: "block".into(),
+                        target_key: bid_str,
+                        seen_hash: live_hash,
+                        comments_hash: chash,
+                        meta: json!({ "kind": live.kind, "title": live.title }),
+                    });
                 }
             }
-            Err(_) => {
-                notes.push(format!("[Live canvas node deleted: {nid_str}]"));
-                tx.prepare_cached(
-                    "DELETE FROM branch_observations WHERE branch_id=?1 AND scope='canvas_node' AND target_key=?2",
-                )?
-                .execute(params![bid, &nid_str])?;
+            None => {
+                pending.push(PendingObservation {
+                    category: "delta".into(),
+                    label: format!("Block Deleted · {bid_str}"),
+                    text: format!(
+                        "<context_delta block_id=\"{bid_str}\" status=\"deleted\">\nReferenced live block was deleted (earlier pointer snapshot remains in history).\n</context_delta>"
+                    ),
+                    scope: "block".into(),
+                    target_key: bid_str,
+                    seen_hash: "__deleted__".into(),
+                    comments_hash: String::new(),
+                    meta: json!({ "deleted": true }),
+                });
             }
         }
     }
 
-    if !notes.is_empty() {
-        let payload = json!({
-            "snapshot_type": "observation_delta",
-            "content": [{ "type": "text", "text": notes.join("\n\n") }],
-        });
-        crate::graph::insert_commit(
+    Ok(pending)
+}
+
+pub fn preview_dynamic_observations(
+    conn: &rusqlite::Connection,
+    bid: BranchId,
+) -> Result<Vec<(String, String, String)>> {
+    Ok(collect_pending_observations(conn, bid)?
+        .into_iter()
+        .map(|p| (p.category, p.label, p.text))
+        .collect())
+}
+
+fn inject_dynamic_observations(tx: &mut store::DbTx<'_>, bid: BranchId) -> Result<()> {
+    let Some(head) = branch(tx, bid)?.head_commit_id else {
+        return Ok(());
+    };
+    let pending = collect_pending_observations(tx.conn, bid)?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let only_skills = pending.len() == 1 && pending[0].category == "skills";
+    let snapshot_type = if only_skills {
+        "skills_catalog"
+    } else {
+        "observation_delta"
+    };
+    let combined = pending
+        .iter()
+        .map(|p| p.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let payload = json!({
+        "snapshot_type": snapshot_type,
+        "content": [{ "type": "text", "text": combined }],
+    });
+    let cid = crate::graph::insert_commit(
+        tx,
+        "context_snapshot",
+        &[head],
+        &payload,
+        true,
+        Some(bid),
+        None,
+    )?;
+    for obs in pending {
+        crate::blocks::record_commit_observation(
             tx,
-            "node_snapshot",
-            &[head],
-            &payload,
-            true,
-            Some(bid),
-            None,
+            cid,
+            &obs.scope,
+            &obs.target_key,
+            &obs.seen_hash,
+            &obs.comments_hash,
+            &obs.meta,
         )?;
+    }
+    crate::graph::rematerialize_branch_observations(tx.conn, bid, cid)?;
+    Ok(())
+}
+
+/// Scans an assistant message for `block://blk_...` links and automatically binds one-shot
+/// output `context_pointers` (`direction = "out"`) on `commit_id` so subsequent edits or comments
+/// on those blocks trigger `<context_delta>` notifications on the next turn.
+pub(crate) fn bind_output_block_pointers(
+    tx: &mut store::DbTx<'_>,
+    bid: BranchId,
+    commit_id: crate::id::CommitId,
+    item: &serde_json::Value,
+) -> Result<()> {
+    let mut text = String::new();
+    if let Some(arr) = item.get("content").and_then(serde_json::Value::as_array) {
+        for part in arr {
+            if let Some(t) = part.get("text").and_then(serde_json::Value::as_str) {
+                text.push_str(t);
+                text.push('\n');
+            }
+        }
+    } else if let Some(s) = item.get("content").and_then(serde_json::Value::as_str) {
+        text.push_str(s);
+    }
+    if !text.contains("block://") {
+        return Ok(());
+    }
+    let blk_ids = crate::blocks::extract_markdown_block_ids(&text);
+    if blk_ids.is_empty() {
+        return Ok(());
+    }
+    let mut created = 0usize;
+    for blk_id in blk_ids {
+        let Ok(block) = crate::blocks::get_block(tx.conn, blk_id) else {
+            continue;
+        };
+        let ptr_id = crate::id::PointerId::new()?;
+        let Ok((snap_payload, live_hash, comments_hash)) =
+            crate::blocks::build_block_snapshot_payload(tx.conn, blk_id, ptr_id, None)
+        else {
+            continue;
+        };
+        crate::blocks::insert_context_pointer(
+            tx,
+            ptr_id,
+            commit_id,
+            "out",
+            blk_id,
+            &block.kind,
+            &block.title,
+            &snap_payload,
+            &live_hash,
+            &comments_hash,
+        )?;
+        created += 1;
+    }
+    if created > 0 {
+        crate::graph::rematerialize_branch_observations(tx.conn, bid, commit_id)?;
     }
     Ok(())
 }
@@ -1042,7 +1209,7 @@ impl App {
                                             }),
                                         )
                                     })
-                                && matches!(kind.as_str(), "custom" | "checkpoint")
+                                && matches!(kind.as_str(), "meta_marker" | "checkpoint")
                             {
                                 step_head = Some(cur_h);
                             }
@@ -1067,6 +1234,9 @@ impl App {
                                 call_id,
                                 Some(step_head),
                             )?;
+                            if let Some(cid) = next_head {
+                                bind_output_block_pointers(conn, bid, cid, &item)?;
+                            }
                             step_head = next_head;
                             Some(id)
                         } else {

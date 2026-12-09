@@ -5,7 +5,8 @@ async function createExtension(opts = {}) {
       manifest: opts.manifest,
       files: opts.files || {},
       scope: opts.scope || "local",
-      enabled_default: false,
+      enabled: false,
+      auto_attach: Boolean(opts.auto_attach),
       config: opts.config || {},
     },
   });

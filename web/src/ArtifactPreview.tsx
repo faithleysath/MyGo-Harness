@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { apiFetch } from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import { Markdown } from "./markdown.tsx";
-import type { NodeCommentAnchor, NodeCommentView, VfsEntryInfo, VfsReadResp } from "./types.ts";
+import type { BlockCommentAnchor, BlockCommentView, VfsEntryInfo, VfsReadResp } from "./types.ts";
 
 export interface ArtifactPreviewProps {
   vfsDir: string;
@@ -15,9 +15,9 @@ export interface ArtifactPreviewProps {
   compact?: boolean;
   /** Enables Pin Comment overlay & clicking inside HTML/SVG/Slides/Markdown. */
   pinMode?: boolean;
-  comments?: NodeCommentView[];
+  comments?: BlockCommentView[];
   activeCommentId?: string | null;
-  onPickAnchor?: (anchor: NodeCommentAnchor) => void;
+  onPickAnchor?: (anchor: BlockCommentAnchor) => void;
   onClickPin?: (commentId: string) => void;
   theme?: "light" | "dark";
 }
@@ -464,7 +464,7 @@ export function ArtifactPreview({
           "*"
         );
       } else if (m.type === "mygo:artifact-pick" && m.anchor && typeof m.anchor === "object") {
-        cur.onPickAnchor?.(m.anchor as NodeCommentAnchor);
+        cur.onPickAnchor?.(m.anchor as BlockCommentAnchor);
       } else if (m.type === "mygo:artifact-pin-click" && typeof m.commentId === "string") {
         cur.onClickPin?.(m.commentId);
       }

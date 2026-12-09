@@ -2346,3 +2346,59 @@ pub(crate) async fn proxy_remote_http(
         body: axum::body::Body::from_stream(body_stream),
     })
 }
+
+/// Reads bounded raw bytes of a file from a remote cluster peer's host filesystem using
+/// `CapReq::FsReadStream`, enforcing remote `CapPrimitive::Fs` ACL and `LocalCapCeiling`.
+/// Never persists host bytes into SQLite.
+pub(crate) async fn read_remote_fs_bytes(
+    app: &App,
+    peer: &PeerInfo,
+    path: &str,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, HostError> {
+    let req = CapReq::FsReadStream {
+        path: path.to_owned(),
+    };
+    let (_conn, peer_cancel, send, recv) =
+        open_and_send_cap(&app.cluster.net, peer, &app.stopping, &req, None).await?;
+    let mut guard = CapStreamGuard::new(Some(send), recv);
+    let budget = client_byte_budget();
+    read_opened(
+        guard.recv.as_mut().unwrap(),
+        &app.stopping,
+        &peer_cancel,
+        &peer.name,
+        &budget,
+    )
+    .await?;
+
+    let mut out = Vec::new();
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = app.stopping.cancelled() => return Err("cancelled".into()),
+            _ = peer_cancel.cancelled() => {
+                return Err(HostError::coded(
+                    "ENODEUNREACH",
+                    format!("node {} disconnected during file read", peer.name),
+                ));
+            }
+            res = next_stream_frame(&mut guard, &budget) => res?,
+        };
+        match next {
+            None => break,
+            Some((CapServerMsg::Chunk, data)) => {
+                let slice = data.as_ref();
+                if out.len().saturating_add(slice.len()) > max_bytes {
+                    return Err(HostError::coded(
+                        "EFBIG",
+                        format!("remote file exceeds {max_bytes} byte limit"),
+                    ));
+                }
+                out.extend_from_slice(slice);
+            }
+            Some(_) => return Err("unexpected remote fs stream frame".into()),
+        }
+    }
+    Ok(out)
+}

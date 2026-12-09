@@ -15,7 +15,9 @@ import {
   EMPTY_ITEMS,
   bumpGraphRefresh,
   createBranch as storeCreateBranch,
+  createCanvas as storeCreateCanvas,
   deleteBranch,
+  deleteCanvas as storeDeleteCanvas,
   dismissRestartOverlay,
   initAuth,
   killTask,
@@ -32,8 +34,10 @@ import {
   patchBranch,
   pauseBranch,
   refreshClusterBadge,
+  renameCanvas as storeRenameCanvas,
   resumeBranch,
   selectBranch,
+  selectCanvas as storeSelectCanvas,
   setAuthed,
   setBannerErr,
   setStoreLocale,
@@ -51,6 +55,7 @@ import { CommandPalette } from "./CommandPalette.tsx";
 import type { CommandPaletteAction } from "./CommandPalette.tsx";
 import { Composer } from "./Composer.tsx";
 import type { ClusterNodeOption } from "./Composer.tsx";
+import { ContextXRayModal } from "./ContextXRay.tsx";
 import { ExtFrame, SAFE_MODE, safeModeUrl } from "./ExtHost.tsx";
 import {
   I18nContext,
@@ -64,6 +69,7 @@ import {
 import type { LocalePref } from "./i18n.ts";
 import { BrandMark, Icon } from "./Icons.tsx";
 import { LibraryView } from "./LibraryView.tsx";
+import { MarkdownActionsContext } from "./markdown.tsx";
 import { RIGHT_DRAWER_DEFAULT_WIDTH, RightDrawer, clampRightDrawerWidth } from "./RightDrawer.tsx";
 import { Settings } from "./Settings.tsx";
 import type { SettingsTabId } from "./Settings.tsx";
@@ -72,8 +78,10 @@ import type { SidebarExtMount } from "./Sidebar.tsx";
 import { emptyComposer } from "./state.ts";
 import { Timeline } from "./Timeline.tsx";
 import type {
+  BlockDetailResp,
+  BlockView,
   BranchInfo,
-  CanvasNodeView,
+  CanvasTreeItem,
   ClusterStatus,
   ComposerNodeRef,
   ContextItem,
@@ -84,6 +92,7 @@ import type {
 import {
   ActionMenu,
   ConfirmDialog,
+  Lightbox,
   ModalDialog,
   Spinner,
   ToastHost,
@@ -273,6 +282,7 @@ function TokenGate({
 function TopBar({
   route,
   branch,
+  canvasChain,
   runningBranchCount,
   runnerNodeName,
   sseStatus,
@@ -284,7 +294,9 @@ function TopBar({
   hasHiddenError,
   onReopenError,
   onSelectLibraryTab,
-  onJumpToActiveBranch,
+  onSelectCanvas,
+  onSwitchWorkspaceView,
+  onOpenContextXRay,
   onOpenBranchAction,
   onOpenSidebar,
   onToggleRightDrawer,
@@ -298,6 +310,7 @@ function TopBar({
 }: {
   route: WorkspaceRoute;
   branch: BranchInfo | null;
+  canvasChain: CanvasTreeItem[];
   runningBranchCount: number;
   runnerNodeName: string | null;
   sseStatus: SseStatus;
@@ -309,7 +322,9 @@ function TopBar({
   hasHiddenError: boolean;
   onReopenError: () => void;
   onSelectLibraryTab: (tab: "skills" | "vfs") => void;
-  onJumpToActiveBranch: () => void;
+  onSelectCanvas: (canvasId: string) => void;
+  onSwitchWorkspaceView: (view: "branch" | "canvas") => void;
+  onOpenContextXRay: () => void;
   onOpenBranchAction?: (mount: SidebarExtMount) => void;
   onOpenSidebar: () => void;
   onToggleRightDrawer: () => void;
@@ -327,6 +342,7 @@ function TopBar({
   onRequestDeleteBranch: (branch: BranchInfo) => void;
 }) {
   const { locale, t } = useI18n();
+  const zh = locale === "zh";
   const [title, setTitle] = useState(branch?.title || "");
   const [editingTitle, setEditingTitle] = useState(false);
   const titleInputRef = useRef<HTMLInputElement>(null);
@@ -508,24 +524,25 @@ function TopBar({
             </>
           ) : route === "canvas" ? (
             <>
-              <div class="topbar-page-title">
-                <Icon n="network" s={15} cls="muted" />
-                <span>{t("Spatial Canvas")}</span>
-              </div>
-              {branch && (
-                <button
-                  type="button"
-                  class="topbar-context-pill hide-mobile"
-                  title={t("Open conversation")}
-                  onClick={onJumpToActiveBranch}
-                >
-                  <span
-                    class={`status-dot ${branch.status === "running" || branch.status === "pausing" ? "dot-running" : "dot-idle"}`}
-                    aria-hidden="true"
-                  />
-                  <span class="truncate">{branch.title || t("Untitled branch")}</span>
-                </button>
-              )}
+              <nav class="canvas-breadcrumb" aria-label="Canvas path">
+                <Icon n="network" s={14} cls="muted" />
+                {canvasChain.length > 0 ? (
+                  canvasChain.map((c, idx) => (
+                    <span key={c.id} class="row gap-1" style="min-width:0">
+                      {idx > 0 && <span class="muted">/</span>}
+                      <button
+                        type="button"
+                        class={`canvas-crumb-btn truncate ${idx === canvasChain.length - 1 ? "is-current" : ""}`}
+                        onClick={() => onSelectCanvas(c.id)}
+                      >
+                        {c.title || (zh ? "未命名画布" : "Untitled Canvas")}
+                      </button>
+                    </span>
+                  ))
+                ) : (
+                  <span class="topbar-page-title">{t("Spatial Canvas")}</span>
+                )}
+              </nav>
             </>
           ) : route === "library" ? (
             <>
@@ -564,6 +581,43 @@ function TopBar({
         </div>
 
         <div class="topbar-right">
+          {(route === "branch" || route === "canvas") && (
+            <div class="segmented topbar-view-toggle" role="tablist" aria-label={zh ? "视角切换" : "Workspace View"}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={route === "branch"}
+                class={`seg-btn ${route === "branch" ? "active" : ""}`}
+                onClick={() => onSwitchWorkspaceView("branch")}
+              >
+                <Icon n="chat" s={12} />
+                <span>{zh ? "对话" : "Chat"}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={route === "canvas"}
+                class={`seg-btn ${route === "canvas" ? "active" : ""}`}
+                onClick={() => onSwitchWorkspaceView("canvas")}
+              >
+                <Icon n="network" s={12} />
+                <span>{zh ? "画布" : "Canvas"}</span>
+              </button>
+            </div>
+          )}
+
+          {route === "branch" && branch && (
+            <button
+              type="button"
+              class="btn-icon"
+              title={zh ? "上下文透视 (查看模型实际可见的全部内容)" : "Context X-Ray (0% Black-Box)"}
+              aria-label={zh ? "上下文透视" : "Context X-Ray"}
+              onClick={onOpenContextXRay}
+            >
+              <Icon n="eye" s={15} />
+            </button>
+          )}
+
           {sidebarCollapsed && (
             <button
               type="button"
@@ -638,6 +692,8 @@ function App() {
   const [rightDrawerOpen, setRightDrawerOpen] = useState<boolean>(readRightDrawerOpen);
   const [rightDrawerWidth, setRightDrawerWidth] = useState<number>(readRightDrawerWidth);
   const [drawerWorkbenchNodeId, setDrawerWorkbenchNodeId] = useState<string | null>(null);
+  const [contextXRayOpen, setContextXRayOpen] = useState(false);
+  const [embedLightbox, setEmbedLightbox] = useState<{ url: string; alt?: string } | null>(null);
   const [canvasFocusTarget, setCanvasFocusTarget] = useState<{
     id: string;
     kind: "node" | "branch" | "card";
@@ -906,13 +962,14 @@ function App() {
 
   const handlePinToCanvas = useCallback(
     (msgText: string) => {
-      const title = extractPinTitle(msgText, t("Note"));
-      void apiFetch("/canvas/nodes", {
+      const title = extractPinTitle(msgText, locale === "zh" ? "文档" : "Doc");
+      void apiFetch("/blocks", {
         method: "POST",
         body: {
-          kind: "note",
+          kind: "doc",
           title,
-          data: { markdown: msgText },
+          ...(store.activeCanvasId ? { parent_id: store.activeCanvasId } : {}),
+          markdown: msgText,
         },
       })
         .then(() => {
@@ -921,8 +978,107 @@ function App() {
         })
         .catch((e) => showToast(errorMessage(e), "danger"));
     },
-    [t]
+    [store.activeCanvasId, locale, t]
   );
+
+  const handleSelectCanvas = useCallback(
+    (canvasId: string, openCanvasView = true) => {
+      storeSelectCanvas(canvasId);
+      if (openCanvasView) {
+        navigateRoute("canvas");
+      }
+    },
+    [navigateRoute]
+  );
+
+  const handleCreateCanvas = useCallback(
+    (parentId?: string | null) => {
+      const defaultTitle = locale === "zh" ? "新建画布" : "New Canvas";
+      void storeCreateCanvas(defaultTitle, parentId).then((created) => {
+        if (created) {
+          navigateRoute("canvas");
+          showToast(locale === "zh" ? "已创建画布" : "Canvas created", "ok");
+        }
+      });
+    },
+    [locale, navigateRoute]
+  );
+
+  const handleRequestDeleteCanvas = useCallback(
+    (c: CanvasTreeItem) => {
+      const label = c.title || (locale === "zh" ? "未命名画布" : "Untitled Canvas");
+      setConfirmState({
+        title: `${locale === "zh" ? "删除画布" : "Delete canvas"} "${label}"?`,
+        description:
+          locale === "zh"
+            ? "这会删除该画布及其包含的文档和子块。此操作不可撤销。"
+            : "This permanently deletes this canvas and its nested blocks.",
+        confirmLabel: t("Delete permanently"),
+        danger: true,
+        onConfirm: async () => {
+          await storeDeleteCanvas(c.id);
+          setConfirmState(null);
+        },
+      });
+    },
+    [locale, t]
+  );
+
+  const handleCreateBranchInCanvas = useCallback(
+    (canvasId: string) => {
+      guardNavigation(() => {
+        storeSelectCanvas(canvasId);
+        void handleCreateBranch({ canvas_id: canvasId });
+      });
+    },
+    [guardNavigation, handleCreateBranch]
+  );
+
+  const handleOpenBlockFromMarkdown = useCallback(
+    (blockId: string) => {
+      void apiFetch<BlockDetailResp>(`/blocks/${encodeURIComponent(blockId)}`)
+        .then((res) => {
+          const blk = res.block;
+          if (blk.kind === "artifact") {
+            setDrawerWorkbenchNodeId(blk.id);
+          } else if (blk.kind === "canvas") {
+            handleSelectCanvas(blk.id, true);
+          } else {
+            if (blk.parent_id && store.canvases.some((c) => c.id === blk.parent_id)) {
+              storeSelectCanvas(blk.parent_id);
+            }
+            navigateRoute("canvas", () => {
+              setCanvasFocusTarget({ id: blk.id, kind: "node", nonce: Date.now() });
+            });
+          }
+        })
+        .catch((e) => showToast(errorMessage(e), "danger"));
+    },
+    [store.canvases, handleSelectCanvas, navigateRoute]
+  );
+
+  const markdownActions = useMemo(
+    () => ({
+      onOpenBlock: handleOpenBlockFromMarkdown,
+      onOpenCanvas: (cid: string) => handleSelectCanvas(cid, true),
+      onLightbox: (url: string, alt?: string) => setEmbedLightbox({ url, alt }),
+    }),
+    [handleOpenBlockFromMarkdown, handleSelectCanvas]
+  );
+
+  const canvasChain = useMemo<CanvasTreeItem[]>(() => {
+    if (!store.activeCanvasId) return [];
+    const byId = new Map(store.canvases.map((c) => [c.id, c]));
+    const chain: CanvasTreeItem[] = [];
+    const seen = new Set<string>();
+    let cur = byId.get(store.activeCanvasId);
+    while (cur && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      chain.unshift(cur);
+      cur = cur.parent_id ? byId.get(cur.parent_id) : undefined;
+    }
+    return chain;
+  }, [store.canvases, store.activeCanvasId]);
 
   const handleReferenceNode = useCallback(
     (node: ComposerNodeRef) => {
@@ -986,7 +1142,7 @@ function App() {
   );
 
   const handleRequestDeleteNodeFromDrawer = useCallback(
-    (node: CanvasNodeView) => {
+    (node: BlockView) => {
       setConfirmState({
         title: `${t("Delete")} "${node.title || node.kind}"?`,
         description: t(
@@ -996,7 +1152,7 @@ function App() {
         danger: true,
         onConfirm: async () => {
           try {
-            await apiFetch(`/canvas/nodes/${encodeURIComponent(node.id)}`, { method: "DELETE" });
+            await apiFetch(`/blocks/${encodeURIComponent(node.id)}`, { method: "DELETE" });
             bumpGraphRefresh();
             showToast(t("Node deleted"), "ok");
           } catch (e) {
@@ -1018,11 +1174,11 @@ function App() {
       })
         .then(() => {
           bumpGraphRefresh();
-          showToast(t("Checkpoint created (revert it anytime to restore history)"), "ok");
+          showToast(locale === "zh" ? "已创建压缩检查点" : "Compaction checkpoint created", "ok");
         })
         .catch((e) => showToast(errorMessage(e), "danger"));
     },
-    [t]
+    [locale]
   );
 
   const handleClusterChanged = useCallback(() => {
@@ -1369,6 +1525,7 @@ function App() {
           onKillTask={(tid) => killTask(activeBranch.id, tid)}
           onPatchBranch={patchBranch}
           onOpenUsage={openUsageForBranch}
+          onOpenContextXRay={() => setContextXRayOpen(true)}
           onOpenModels={openModelsSettings}
         />
       </div>
@@ -1377,6 +1534,7 @@ function App() {
 
   return (
     <I18nContext.Provider value={locale}>
+      <MarkdownActionsContext.Provider value={markdownActions}>
       {store.authed === null ? (
         <div class="gate-wrap">
           <div class="boot-card">
@@ -1453,6 +1611,8 @@ function App() {
           )}
           <div class="layout">
             <Sidebar
+              canvases={store.canvases}
+              activeCanvasId={store.activeCanvasId}
               branches={store.branches}
               extMounts={sidebarExtMounts}
               activeExtKey={activeExtMount?.key ?? null}
@@ -1470,6 +1630,11 @@ function App() {
               themePref={themePref}
               searchInputRef={searchInputRef}
               onSelectBranch={handleOpenBranch}
+              onSelectCanvas={handleSelectCanvas}
+              onCreateCanvas={handleCreateCanvas}
+              onRenameCanvas={(cid, nextTitle) => void storeRenameCanvas(cid, nextTitle)}
+              onRequestDeleteCanvas={handleRequestDeleteCanvas}
+              onCreateBranchInCanvas={handleCreateBranchInCanvas}
               onNavigateRoute={(next) => navigateRoute(next)}
               onSelectExt={(m) => guardNavigation(() => setActiveExtMount(m))}
               onCreate={() => guardNavigation(() => void handleCreateBranch())}
@@ -1528,6 +1693,7 @@ function App() {
                   <TopBar
                     route={route}
                     branch={activeBranch}
+                    canvasChain={canvasChain}
                     runningBranchCount={runningBranchCount}
                     runnerNodeName={
                       activeBranch?.runner_node_id
@@ -1549,9 +1715,19 @@ function App() {
                       if (nextTab === libraryTab) return;
                       guardNavigation(() => setLibraryTab(nextTab));
                     }}
-                    onJumpToActiveBranch={() => {
-                      if (activeBranch) handleOpenBranch(activeBranch.id);
+                    onSelectCanvas={(cid) => handleSelectCanvas(cid, true)}
+                    onSwitchWorkspaceView={(view) => {
+                      if (view === "canvas") {
+                        navigateRoute("canvas");
+                      } else if (activeBranch) {
+                        handleOpenBranch(activeBranch.id);
+                      } else {
+                        const inCanvas = store.branches.find((b) => b.canvas_id === store.activeCanvasId) || store.branches[0];
+                        if (inCanvas) handleOpenBranch(inCanvas.id);
+                        else void handleCreateBranch({ canvas_id: store.activeCanvasId });
+                      }
                     }}
+                    onOpenContextXRay={() => setContextXRayOpen(true)}
                     onOpenBranchAction={(m) => setActionModalMount(m)}
                     onOpenSidebar={openSidebar}
                     onToggleRightDrawer={toggleRightDrawer}
@@ -1631,6 +1807,7 @@ function App() {
                     <div class="workspace-main">
                       {route === "canvas" && (
                         <CanvasView
+                          canvasId={store.activeCanvasId}
                           activeBranch={activeBranch}
                           hasModels={availableModelsCount > 0}
                           theme={resolvedTheme}
@@ -1649,6 +1826,7 @@ function App() {
                           nodeNameById={nodeNameById}
                           multiNode={clusterNodes.length > 1}
                           onSelectBranch={selectBranch}
+                          onEnterCanvas={(cid) => handleSelectCanvas(cid, true)}
                           onOpenBranchChat={handleOpenBranch}
                           onCreateBranch={handleCreateBranch}
                           onOpenModels={openModelsSettings}
@@ -1980,10 +2158,22 @@ function App() {
               onConfirm={() => confirmState?.onConfirm()}
               onCancel={() => setConfirmState(null)}
             />
+            {contextXRayOpen && activeBranch && (
+              <ContextXRayModal
+                branchId={activeBranch.id}
+                onOpenBlock={(bid) => {
+                  setContextXRayOpen(false);
+                  handleOpenBlockFromMarkdown(bid);
+                }}
+                onClose={() => setContextXRayOpen(false)}
+              />
+            )}
+            <Lightbox directSrc={embedLightbox} onClose={() => setEmbedLightbox(null)} />
             <ToastHost toasts={store.toasts} />
           </div>
         </div>
       )}
+      </MarkdownActionsContext.Provider>
     </I18nContext.Provider>
   );
 }
