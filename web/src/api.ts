@@ -452,13 +452,45 @@ export async function copyText(text: string): Promise<boolean> {
   }
 }
 
-export async function fetchVfsBlobUrl(vfsPath: string): Promise<string> {
-  const clean = vfsPath.replace(/^\/+/, "");
+export function encodeVfsRawPath(vfsPath: string): string {
+  return vfsPath
+    .replace(/^\/+/, "")
+    .split("/")
+    .filter(Boolean)
+    .map(encodeURIComponent)
+    .join("/");
+}
+
+export async function fetchVfsBlob(vfsPath: string, signal?: AbortSignal): Promise<Blob> {
+  const encoded = encodeVfsRawPath(vfsPath);
   const headers = new Headers();
   const token = getToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
-  const res = await fetch(resolveApiPath(`/vfs/raw/${clean}`, "view"), { headers });
+  const res = await fetch(resolveApiPath(`/vfs/raw/${encoded}`, "view"), { headers, signal });
+  if (res.status === 401) {
+    setToken("");
+    onUnauthorized();
+  }
   if (!res.ok) throw new ApiError(`HTTP ${res.status}`, res.status);
-  const blob = await res.blob();
+  return res.blob();
+}
+
+export async function fetchVfsBlobUrl(vfsPath: string, signal?: AbortSignal): Promise<string> {
+  const blob = await fetchVfsBlob(vfsPath, signal);
   return URL.createObjectURL(blob);
+}
+
+export async function downloadVfsFile(vfsPath: string, fileName?: string): Promise<void> {
+  const url = await fetchVfsBlobUrl(vfsPath);
+  try {
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fileName || vfsPath.split("/").filter(Boolean).pop() || "download";
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
 }

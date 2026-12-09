@@ -7,7 +7,7 @@ use std::{
 use axum::{
     Router,
     body::Body,
-    extract::{Path as AxumPath, State},
+    extract::{DefaultBodyLimit, Path as AxumPath, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -944,12 +944,17 @@ pub fn skills_catalog_fingerprint(skills: &[SkillSummary]) -> String {
 // =============================================================================
 
 pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/vfs", get(api_vfs_list))
+    // Allow base64-encoded JSON payloads up to MAX_VFS_FILE_BYTES (16 MiB -> ~21.3 MiB base64 + framing).
+    const MAX_VFS_WRITE_BODY_BYTES: usize = 24 * 1024 * 1024;
+    let file_route = Router::new()
         .route(
             "/vfs/file",
             get(api_vfs_read).put(api_vfs_write).delete(api_vfs_delete),
         )
+        .layer(DefaultBodyLimit::max(MAX_VFS_WRITE_BODY_BYTES));
+    Router::new()
+        .route("/vfs", get(api_vfs_list))
+        .merge(file_route)
         .route("/vfs/mkdir", post(api_vfs_mkdir))
         .route("/vfs/copy", post(api_vfs_copy))
         .route("/vfs/move", post(api_vfs_move))
@@ -1131,6 +1136,7 @@ async fn api_vfs_copy(
     Json(req): Json<VfsTransferReq>,
 ) -> Result<Json<Value>> {
     let to_evt = normalize_path(&req.to)?;
+    let to_artifact = artifact_node_id_for_path(&to_evt);
     let copied = app
         .db
         .write(
@@ -1140,6 +1146,15 @@ async fn api_vfs_copy(
                     "vfs.updated",
                     json!({ "path": &to_evt, "op": "copy", "count": copied }),
                 );
+                if let Some(nid) = to_artifact {
+                    s.publish_global(
+                        "node.updated",
+                        json!({ "node_id": nid, "path": &to_evt }),
+                    );
+                }
+                if to_evt == "/skills" || to_evt.starts_with("/skills/") {
+                    s.publish_global("skills.updated", json!({ "path": &to_evt }));
+                }
                 Ok(copied)
             },
         )
@@ -1151,7 +1166,10 @@ async fn api_vfs_move(
     State(app): State<App>,
     Json(req): Json<VfsTransferReq>,
 ) -> Result<Json<Value>> {
+    let from_evt = normalize_path(&req.from)?;
     let to_evt = normalize_path(&req.to)?;
+    let from_artifact = artifact_node_id_for_path(&from_evt);
+    let to_artifact = artifact_node_id_for_path(&to_evt);
     let moved = app
         .db
         .write(
@@ -1159,8 +1177,26 @@ async fn api_vfs_move(
             move |s, moved| {
                 s.publish_global(
                     "vfs.updated",
-                    json!({ "path": &to_evt, "op": "move", "count": moved }),
+                    json!({ "from": &from_evt, "path": &to_evt, "op": "move", "count": moved }),
                 );
+                if let Some(nid) = from_artifact {
+                    s.publish_global("node.updated", json!({ "node_id": nid }));
+                }
+                if let Some(nid) = to_artifact
+                    && Some(nid) != from_artifact
+                {
+                    s.publish_global(
+                        "node.updated",
+                        json!({ "node_id": nid, "path": &to_evt }),
+                    );
+                }
+                if from_evt == "/skills"
+                    || from_evt.starts_with("/skills/")
+                    || to_evt == "/skills"
+                    || to_evt.starts_with("/skills/")
+                {
+                    s.publish_global("skills.updated", json!({ "path": &to_evt }));
+                }
                 Ok(moved)
             },
         )

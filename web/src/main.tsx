@@ -610,8 +610,21 @@ function App() {
   const t = getTranslator(locale);
 
   const [route, setRouteState] = useState<WorkspaceRoute>(readInitialRoute);
-  const [libraryTab, setLibraryTab] = useState<"skills" | "vfs">("skills");
+  const [libraryTab, setLibraryTabState] = useState<"skills" | "vfs">(() => {
+    try {
+      return localStorage.getItem("mygo_library_tab") === "vfs" ? "vfs" : "skills";
+    } catch {
+      return "skills";
+    }
+  });
+  const setLibraryTab = useCallback((next: "skills" | "vfs") => {
+    setLibraryTabState(next);
+    try {
+      localStorage.setItem("mygo_library_tab", next);
+    } catch {}
+  }, []);
   const [librarySkillHint, setLibrarySkillHint] = useState<string | null>(null);
+  const [libraryVfsJumpPath, setLibraryVfsJumpPath] = useState<string | null>(null);
   const [skillsCount, setSkillsCount] = useState<number | null>(null);
   const [libraryDirty, setLibraryDirty] = useState(false);
   const [usageBranchFilter, setUsageBranchFilter] = useState("");
@@ -1648,9 +1661,17 @@ function App() {
                         <LibraryView
                           tab={libraryTab}
                           selectedSkillHint={librarySkillHint}
+                          vfsJumpPath={libraryVfsJumpPath}
                           skillsRefreshNonce={store.skillsRefreshNonce}
                           vfsRefreshNonce={store.vfsRefreshNonce}
                           onSkillsCountChange={setSkillsCount}
+                          onOpenVfsPath={(p) => {
+                            guardNavigation(() => {
+                              setLibraryVfsJumpPath(p);
+                              setLibraryTab("vfs");
+                            });
+                          }}
+                          onVfsJumpHandled={() => setLibraryVfsJumpPath(null)}
                           onDirtyChange={setLibraryDirty}
                           onToast={showToast}
                         />

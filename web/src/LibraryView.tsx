@@ -1,10 +1,10 @@
 import type { TargetedKeyboardEvent } from "preact";
 import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
-import { apiFetch, copyText, errorMessage, formatBytesCompact } from "./api.ts";
+import { apiFetch, copyText, errorMessage } from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import type { Msg } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
-import type { SkillDetailResp, SkillSummary, VfsEntryInfo, VfsReadResp } from "./types.ts";
+import type { SkillDetailResp, SkillSummary } from "./types.ts";
 import {
   ConfirmDialog,
   ContextMenu,
@@ -12,15 +12,20 @@ import {
   SkeletonLines,
   Spinner,
   shouldAllowNativeContextMenu,
+  useImeGuard,
 } from "./ui.tsx";
-import type { ContextMenuItem, ContextMenuState } from "./ui.tsx";
+import type { ContextMenuState } from "./ui.tsx";
+import { VfsExplorer } from "./VfsExplorer.tsx";
 
 export interface LibraryViewProps {
   tab: "skills" | "vfs";
   selectedSkillHint?: string | null;
+  vfsJumpPath?: string | null;
   skillsRefreshNonce: number;
   vfsRefreshNonce: number;
   onSkillsCountChange?: (count: number) => void;
+  onOpenVfsPath?: (path: string) => void;
+  onVfsJumpHandled?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
   onToast: (text: string, tone?: "default" | "ok" | "danger") => void;
 }
@@ -99,13 +104,17 @@ interface PendingConfirm {
 export function LibraryView({
   tab,
   selectedSkillHint = null,
+  vfsJumpPath = null,
   skillsRefreshNonce,
   vfsRefreshNonce,
   onSkillsCountChange,
+  onOpenVfsPath,
+  onVfsJumpHandled,
   onDirtyChange,
   onToast,
 }: LibraryViewProps) {
   const { t } = useI18n();
+  const ime = useImeGuard();
 
   // Skills state
   const [skills, setSkills] = useState<SkillSummary[]>([]);
@@ -122,19 +131,7 @@ export function LibraryView({
   const [addingSkillFile, setAddingSkillFile] = useState(false);
   const [newSkillFileName, setNewSkillFileName] = useState("");
 
-  // VFS state
-  const [vfsDir, setVfsDir] = useState("/");
-  const [vfsEntries, setVfsEntries] = useState<VfsEntryInfo[]>([]);
-  const [vfsLoading, setVfsLoading] = useState(false);
-  const [selectedVfsPath, setSelectedVfsPath] = useState<string | null>(null);
-  const [vfsFileContent, setVfsFileContent] = useState("");
-  const [origVfsContent, setOrigVfsContent] = useState("");
-  const [vfsFileMeta, setVfsFileMeta] = useState<VfsEntryInfo | null>(null);
-  const [vfsIsBinary, setVfsIsBinary] = useState(false);
-  const [savingVfs, setSavingVfs] = useState(false);
-  const [newVfsModal, setNewVfsModal] = useState<"file" | "dir" | null>(null);
-  const [newVfsName, setNewVfsName] = useState("");
-
+  const [vfsDirty, setVfsDirty] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [confirmState, setConfirmState] = useState<PendingConfirm | null>(null);
 
@@ -195,32 +192,6 @@ export function LibraryView({
     void loadSkillDetail(selectedSkill);
   }, [selectedSkill, skillsRefreshNonce, loadSkillDetail]);
 
-  const loadVfsDir = useCallback(
-    async (dir: string) => {
-      setVfsLoading(true);
-      try {
-        const res = await apiFetch<{ entries: VfsEntryInfo[] }>(
-          `/vfs?path=${encodeURIComponent(dir)}&recursive=false`
-        );
-        const sorted = (res.entries || []).toSorted((a, b) => {
-          if (a.entry_type !== b.entry_type) return a.entry_type === "dir" ? -1 : 1;
-          return a.name.localeCompare(b.name);
-        });
-        setVfsEntries(sorted);
-      } catch (e) {
-        onToast(errorMessage(e), "danger");
-      } finally {
-        setVfsLoading(false);
-      }
-    },
-    [onToast]
-  );
-
-  useEffect(() => {
-    if (tab !== "vfs") return;
-    void loadVfsDir(vfsDir);
-  }, [tab, vfsDir, vfsRefreshNonce, loadVfsDir]);
-
   const skillFileNames = useMemo(
     () =>
       Object.keys(skillFiles).sort((a, b) =>
@@ -236,12 +207,10 @@ export function LibraryView({
     return a.some((k, i) => k !== b[i] || skillFiles[k] !== origSkillFiles[k]);
   }, [skillFiles, origSkillFiles]);
 
-  const isVfsDirty = Boolean(selectedVfsPath && !vfsIsBinary && vfsFileContent !== origVfsContent);
-
   useEffect(() => {
-    onDirtyChange?.(isSkillDirty || isVfsDirty);
+    onDirtyChange?.(tab === "skills" ? isSkillDirty : vfsDirty);
     return () => onDirtyChange?.(false);
-  }, [isSkillDirty, isVfsDirty, onDirtyChange]);
+  }, [tab, isSkillDirty, vfsDirty, onDirtyChange]);
 
   const guardUnsaved = (dirty: boolean, action: () => void) => {
     if (!dirty) {
@@ -258,33 +227,6 @@ export function LibraryView({
         action();
       },
     });
-  };
-
-  const openVfsFileDirect = async (entry: VfsEntryInfo) => {
-    if (entry.entry_type === "dir") {
-      setVfsDir(entry.path);
-      setSelectedVfsPath(null);
-      setVfsFileMeta(null);
-      setVfsFileContent("");
-      setOrigVfsContent("");
-      return;
-    }
-    try {
-      const res = await apiFetch<VfsReadResp>(`/vfs/file?path=${encodeURIComponent(entry.path)}`);
-      setSelectedVfsPath(entry.path);
-      setVfsFileMeta(res.entry);
-      setVfsIsBinary(Boolean(res.is_binary));
-      const txt = res.content ?? "";
-      setVfsFileContent(txt);
-      setOrigVfsContent(txt);
-    } catch (e) {
-      onToast(errorMessage(e), "danger");
-    }
-  };
-
-  const openVfsFile = (entry: VfsEntryInfo) => {
-    if (entry.path === selectedVfsPath) return;
-    guardUnsaved(isVfsDirty, () => void openVfsFileDirect(entry));
   };
 
   const handleCreateSkill = async () => {
@@ -371,92 +313,6 @@ export function LibraryView({
     });
   };
 
-  const handleSaveVfsFile = async () => {
-    if (!selectedVfsPath || savingVfs || vfsIsBinary || vfsFileContent === origVfsContent) return;
-    setSavingVfs(true);
-    try {
-      const info = await apiFetch<VfsEntryInfo>("/vfs/file", {
-        method: "PUT",
-        body: { path: selectedVfsPath, content: vfsFileContent },
-      });
-      setVfsFileMeta(info);
-      setOrigVfsContent(vfsFileContent);
-      await loadVfsDir(vfsDir);
-      onToast(t("VFS file saved"), "ok");
-    } catch (e) {
-      onToast(errorMessage(e), "danger");
-    } finally {
-      setSavingVfs(false);
-    }
-  };
-
-  const handleCreateVfsItem = async () => {
-    const clean = newVfsName.trim().replace(/^\/+/, "");
-    if (!clean || clean.includes("..")) {
-      onToast(t("Invalid path name"), "danger");
-      return;
-    }
-    const fullPath = vfsDir === "/" ? `/${clean}` : `${vfsDir}/${clean}`;
-    const creatingKind = newVfsModal;
-    try {
-      if (creatingKind === "dir") {
-        await apiFetch("/vfs/mkdir", { method: "POST", body: { path: fullPath } });
-      } else {
-        await apiFetch("/vfs/file", { method: "PUT", body: { path: fullPath, content: "" } });
-      }
-      setNewVfsModal(null);
-      setNewVfsName("");
-      await loadVfsDir(vfsDir);
-      if (creatingKind === "file") {
-        const entry: VfsEntryInfo = {
-          path: fullPath,
-          parent_dir: vfsDir,
-          name: clean,
-          entry_type: "file",
-          mime_type: "text/plain",
-          byte_len: 0,
-          rev: 1,
-          updated_at: Date.now(),
-        };
-        void openVfsFileDirect(entry);
-      }
-    } catch (e) {
-      onToast(errorMessage(e), "danger");
-    }
-  };
-
-  const requestDeleteVfsEntry = (entry: VfsEntryInfo) => {
-    const isDir = entry.entry_type === "dir";
-    setConfirmState({
-      title: `${t("Delete")} "${entry.name}"?`,
-      description: isDir
-        ? t("This permanently deletes this folder and all files inside it.")
-        : t("This permanently removes the file from workspace storage."),
-      confirmLabel: t("Delete permanently"),
-      danger: true,
-      onConfirm: async () => {
-        try {
-          await apiFetch(
-            `/vfs/file?path=${encodeURIComponent(entry.path)}&recursive=${isDir ? "true" : "false"}`,
-            { method: "DELETE" }
-          );
-          if (selectedVfsPath === entry.path) {
-            setSelectedVfsPath(null);
-            setVfsFileMeta(null);
-            setVfsFileContent("");
-            setOrigVfsContent("");
-          }
-          setConfirmState(null);
-          await loadVfsDir(vfsDir);
-          onToast(t("Deleted from VFS"), "ok");
-        } catch (e) {
-          setConfirmState(null);
-          onToast(errorMessage(e), "danger");
-        }
-      },
-    });
-  };
-
   const filteredSkills = useMemo(() => {
     const q = skillQuery.trim().toLowerCase();
     if (!q) return skills;
@@ -465,19 +321,6 @@ export function LibraryView({
     );
   }, [skills, skillQuery]);
 
-  const breadcrumbs = useMemo(() => {
-    const rootLabel = t("Root");
-    if (vfsDir === "/") return [{ label: rootLabel, path: "/" }];
-    const parts = vfsDir.split("/").filter(Boolean);
-    const out = [{ label: rootLabel, path: "/" }];
-    let acc = "";
-    for (const p of parts) {
-      acc += `/${p}`;
-      out.push({ label: p, path: acc });
-    }
-    return out;
-  }, [vfsDir, t]);
-
   return (
     <div class="library-page">
       {tab === "skills" ? (
@@ -485,7 +328,7 @@ export function LibraryView({
           <div class="sv-sidebar">
             <div class="sv-sidebar-head">
               <span class="sv-sidebar-title">
-                {t("All skills")} <span class="mono muted">({skills.length})</span>
+                {t("All skills")} <span class="mono muted tnum">({skills.length})</span>
               </span>
               <button
                 type="button"
@@ -529,9 +372,11 @@ export function LibraryView({
                   placeholder="landing-page"
                   value={newSkillName}
                   autoFocus
+                  onCompositionStart={ime.onCompositionStart}
+                  onCompositionEnd={ime.onCompositionEnd}
                   onInput={(e) => setNewSkillName(e.currentTarget.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") void handleCreateSkill();
+                    if (e.key === "Enter" && !ime.isImeEnter(e)) void handleCreateSkill();
                     else if (e.key === "Escape") setCreatingSkill(false);
                   }}
                 />
@@ -615,6 +460,16 @@ export function LibraryView({
                               });
                             },
                           },
+                          ...(onOpenVfsPath
+                            ? [
+                                {
+                                  key: "open-vfs",
+                                  label: t("Open in Files"),
+                                  icon: "folderOpen" as const,
+                                  onSelect: () => onOpenVfsPath(`/skills/${sk.name}`),
+                                },
+                              ]
+                            : []),
                           { type: "separator", key: "sep-del" },
                           {
                             key: "del-skill",
@@ -662,9 +517,11 @@ export function LibraryView({
                           placeholder="helper.py"
                           value={newSkillFileName}
                           autoFocus
+                          onCompositionStart={ime.onCompositionStart}
+                          onCompositionEnd={ime.onCompositionEnd}
                           onInput={(e) => setNewSkillFileName(e.currentTarget.value)}
                           onKeyDown={(e) => {
-                            if (e.key === "Enter") {
+                            if (e.key === "Enter" && !ime.isImeEnter(e)) {
                               const clean = newSkillFileName.trim().replace(/^\/+/, "");
                               if (clean && !clean.includes("..")) {
                                 setSkillFiles((prev) => ({ ...prev, [clean]: prev[clean] ?? "" }));
@@ -692,6 +549,17 @@ export function LibraryView({
                     )}
                   </div>
                   <div class="row gap-1">
+                    {onOpenVfsPath && (
+                      <button
+                        type="button"
+                        class="btn-ghost btn-xs"
+                        title={t("Open in Files")}
+                        onClick={() => onOpenVfsPath(`/skills/${selectedSkill}`)}
+                      >
+                        <Icon n="folderOpen" s={12} />
+                        <span>{t("Open in Files")}</span>
+                      </button>
+                    )}
                     {activeSkillFile !== "SKILL.md" && (
                       <button
                         type="button"
@@ -737,7 +605,7 @@ export function LibraryView({
                   }}
                 />
                 <div class="wb-code-foot xs muted">
-                  <span class="mono">/{selectedSkill}/{activeSkillFile}</span>
+                  <span class="mono">/skills/{selectedSkill}/{activeSkillFile}</span>
                   <span>{isSkillDirty ? t("Unsaved") : t("Saved")}</span>
                 </div>
               </>
@@ -757,276 +625,13 @@ export function LibraryView({
           </div>
         </div>
       ) : (
-        <div class="sv-body">
-          <div class="sv-sidebar">
-            <div class="sv-sidebar-head">
-              <div class="sv-crumbs no-scrollbar">
-                {breadcrumbs.map((bc, idx) => (
-                  <button
-                    key={bc.path}
-                    type="button"
-                    class="sv-crumb mono xs"
-                    onClick={() => {
-                      if (bc.path === vfsDir) return;
-                      guardUnsaved(isVfsDirty, () => {
-                        setVfsDir(bc.path);
-                        setSelectedVfsPath(null);
-                        setVfsFileMeta(null);
-                        setVfsFileContent("");
-                        setOrigVfsContent("");
-                      });
-                    }}
-                  >
-                    {idx > 0 ? `/ ${bc.label}` : bc.label}
-                  </button>
-                ))}
-              </div>
-              <div class="row gap-1">
-                <button
-                  type="button"
-                  class="btn-ghost btn-xs"
-                  title={t("New folder")}
-                  aria-label={t("New folder")}
-                  onClick={() => {
-                    setNewVfsModal("dir");
-                    setNewVfsName("");
-                  }}
-                >
-                  <Icon n="folder" s={12} />
-                </button>
-                <button
-                  type="button"
-                  class="btn-primary btn-xs"
-                  title={t("New file")}
-                  aria-label={t("New file")}
-                  onClick={() => {
-                    setNewVfsModal("file");
-                    setNewVfsName("");
-                  }}
-                >
-                  <Icon n="plus" s={12} />
-                </button>
-              </div>
-            </div>
-
-            {newVfsModal && (
-              <div class="sv-new-card">
-                <input
-                  type="text"
-                  class="canvas-inline-input mono"
-                  placeholder={newVfsModal === "dir" ? "folder-name" : "notes.md"}
-                  value={newVfsName}
-                  autoFocus
-                  onInput={(e) => setNewVfsName(e.currentTarget.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") void handleCreateVfsItem();
-                    else if (e.key === "Escape") setNewVfsModal(null);
-                  }}
-                />
-                <div class="row gap-1" style="justify-content:flex-end">
-                  <button type="button" class="btn-ghost btn-xs" onClick={() => setNewVfsModal(null)}>
-                    {t("Cancel")}
-                  </button>
-                  <button type="button" class="btn-primary btn-xs" onClick={() => void handleCreateVfsItem()}>
-                    {t("Create")}
-                  </button>
-                </div>
-              </div>
-            )}
-
-            <div class="sv-list no-scrollbar">
-              {vfsDir !== "/" && (
-                <button
-                  type="button"
-                  class="sv-vfs-row sv-vfs-row-btn"
-                  onClick={() => {
-                    const parent = vfsDir.slice(0, vfsDir.lastIndexOf("/")) || "/";
-                    guardUnsaved(isVfsDirty, () => {
-                      setVfsDir(parent);
-                      setSelectedVfsPath(null);
-                      setVfsFileMeta(null);
-                      setVfsFileContent("");
-                      setOrigVfsContent("");
-                    });
-                  }}
-                >
-                  <Icon n="folder" s={13} />
-                  <span class="mono">..</span>
-                </button>
-              )}
-              {vfsLoading && vfsEntries.length === 0 ? (
-                <div style="padding:8px">
-                  <SkeletonLines rows={4} compact />
-                </div>
-              ) : vfsEntries.length === 0 ? (
-                <EmptyState
-                  compact
-                  icon="folder"
-                  title={t("Empty directory")}
-                  actions={
-                    <button
-                      type="button"
-                      class="btn-primary btn-xs"
-                      onClick={() => {
-                        setNewVfsModal("file");
-                        setNewVfsName("");
-                      }}
-                    >
-                      <Icon n="plus" s={12} />
-                      <span>{t("New file")}</span>
-                    </button>
-                  }
-                />
-              ) : (
-                vfsEntries.map((ent) => (
-                  <div
-                    key={ent.path}
-                    class={`sv-vfs-row ${selectedVfsPath === ent.path ? "active" : ""}`}
-                    onContextMenu={(e) => {
-                      if (shouldAllowNativeContextMenu(e)) return;
-                      e.preventDefault();
-                      e.stopPropagation();
-                      const menuItems: ContextMenuItem[] = [
-                        {
-                          key: "copy-path",
-                          label: t("Copy path"),
-                          icon: "copy",
-                          onSelect: () => {
-                            void copyText(ent.path).then((ok) => {
-                              if (ok) onToast(t("Copied to clipboard"), "ok");
-                            });
-                          },
-                        },
-                      ];
-                      if (ent.entry_type === "dir") {
-                        menuItems.push({
-                          key: "new-file-in",
-                          label: t("New file"),
-                          icon: "plus",
-                          onSelect: () => {
-                            guardUnsaved(isVfsDirty, () => {
-                              setVfsDir(ent.path);
-                              setSelectedVfsPath(null);
-                              setNewVfsModal("file");
-                              setNewVfsName("");
-                            });
-                          },
-                        });
-                      }
-                      menuItems.push({ type: "separator", key: "sep-del" });
-                      menuItems.push({
-                        key: "del-vfs",
-                        label: t("Delete"),
-                        icon: "trash",
-                        danger: true,
-                        onSelect: () => requestDeleteVfsEntry(ent),
-                      });
-                      setCtxMenu({ x: e.clientX, y: e.clientY, ariaLabel: ent.name, items: menuItems });
-                    }}
-                  >
-                    <button
-                      type="button"
-                      class="sv-vfs-row-btn"
-                      onClick={() => openVfsFile(ent)}
-                    >
-                      <Icon n={ent.entry_type === "dir" ? "folder" : "fileText"} s={13} />
-                      <span class="mono truncate">{ent.name}</span>
-                      {ent.entry_type === "file" && (
-                        <span class="xs muted mono" style="margin-left:auto">
-                          {formatBytesCompact(ent.byte_len)}
-                        </span>
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      class="btn-icon btn-xs sv-vfs-del"
-                      title={t("Delete")}
-                      aria-label={t("Delete")}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        requestDeleteVfsEntry(ent);
-                      }}
-                    >
-                      <Icon n="trash" s={12} />
-                    </button>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-
-          <div class="sv-main">
-            {selectedVfsPath ? (
-              <>
-                <div class="wb-code-bar">
-                  <div class="row gap-2 truncate" style="min-width:0">
-                    <span class="mono small truncate">{selectedVfsPath}</span>
-                    {vfsFileMeta && (
-                      <span class="meta-inline xs muted mono">
-                        <span>rev {vfsFileMeta.rev}</span>
-                        <span class="meta-div" aria-hidden="true" />
-                        <span>{formatBytesCompact(vfsFileMeta.byte_len)}</span>
-                      </span>
-                    )}
-                    {isVfsDirty && <span class="ext-dirty-dot" />}
-                  </div>
-                  <div class="row gap-1">
-                    {!vfsIsBinary && (
-                      <button
-                        type="button"
-                        class="btn-primary btn-xs"
-                        disabled={!isVfsDirty || savingVfs}
-                        onClick={() => void handleSaveVfsFile()}
-                      >
-                        {savingVfs && <Spinner size={12} />}
-                        <span>{savingVfs ? t("Saving…") : `${t("Save")} (⌘S)`}</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-                {vfsIsBinary ? (
-                  <EmptyState
-                    icon="fileText"
-                    title={t("Binary file")}
-                    description={vfsFileMeta?.mime_type || "application/octet-stream"}
-                  />
-                ) : (
-                  <textarea
-                    class="wb-code-textarea mono"
-                    spellcheck={false}
-                    value={vfsFileContent}
-                    onInput={(e) => setVfsFileContent(e.currentTarget.value)}
-                    onKeyDown={(e: TargetedKeyboardEvent<HTMLTextAreaElement>) => {
-                      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
-                        e.preventDefault();
-                        if (isVfsDirty) void handleSaveVfsFile();
-                      }
-                    }}
-                  />
-                )}
-              </>
-            ) : (
-              <EmptyState
-                icon="folder"
-                title={t("Select a workspace file")}
-                description={t("Browse virtual files synced across branches and nodes, or create a new file.")}
-                actions={
-                  <button
-                    type="button"
-                    class="btn-primary btn-sm"
-                    onClick={() => {
-                      setNewVfsModal("file");
-                      setNewVfsName("");
-                    }}
-                  >
-                    <Icon n="plus" s={13} />
-                    <span>{t("New file")}</span>
-                  </button>
-                }
-              />
-            )}
-          </div>
-        </div>
+        <VfsExplorer
+          refreshNonce={vfsRefreshNonce}
+          jumpPath={vfsJumpPath}
+          onJumpHandled={onVfsJumpHandled}
+          onDirtyChange={setVfsDirty}
+          onToast={onToast}
+        />
       )}
 
       <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />
