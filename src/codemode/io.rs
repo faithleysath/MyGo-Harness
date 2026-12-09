@@ -1141,17 +1141,21 @@ impl Drop for TempDirCleanup {
     }
 }
 
-async fn command_local(
-    host: &Host,
-    node_name: &str,
-    args: &Value,
-    stdin: Option<Vec<u8>>,
-) -> Result<Value, String> {
-    let (program, argv, mut cwd) = validate_command(&host.app, args)?;
-    let mut effective_args = args.clone();
+pub(crate) struct VfsMountGuard {
+    vfs_path: String,
+    sync_back: bool,
+    cleanup: TempDirCleanup,
+    baseline: std::collections::BTreeMap<String, [u8; 32]>,
+}
 
-    // Optional `vfsMount`: checkout a distributed VFS subtree to a temp directory,
-    // run the process there, and sync diffs back into SQLite VFS automatically (zero FUSE!).
+/// Optional `vfsMount`: checks out a distributed VFS subtree to a temp directory, sets `MYGO_VFS_MOUNT`,
+/// and defaults `cwd` to that directory when omitted. Shared by both local and remote `proc.exec`.
+pub(crate) async fn prepare_vfs_mount(
+    app: &crate::App,
+    args: &Value,
+    cwd: &mut PathBuf,
+    effective_args: &mut Value,
+) -> Result<Option<VfsMountGuard>, String> {
     let vfs_mount = match args.get("vfsMount") {
         Some(Value::String(p)) if !p.trim().is_empty() => Some((p.trim().to_owned(), true)),
         Some(Value::Object(obj)) => {
@@ -1168,54 +1172,108 @@ async fn command_local(
         Some(Value::Null) | None => None,
         Some(_) => return Err("vfsMount must be a string path or { vfsPath, syncBack? }".into()),
     };
+    let Some((vfs_path, sync_back)) = vfs_mount else {
+        return Ok(None);
+    };
+    let norm = crate::vfs::normalize_path(&vfs_path).map_err(|e| e.to_string())?;
+    crate::vfs::ensure_subtree_blobs(app, &norm)
+        .await
+        .map_err(|e| e.to_string())?;
+    let uniq = crate::id::ItemId::new().map_err(|e| e.to_string())?;
+    let tmp_dir = std::env::temp_dir().join(format!("mygo-vfsmount-{uniq}"));
+    let cleanup = TempDirCleanup(tmp_dir.clone());
+    let export_path = norm.clone();
+    let export_dir = tmp_dir.clone();
+    let baseline = app
+        .db
+        .call(move |s| crate::vfs::export_tree_to_dir(&s.conn, &export_path, &export_dir))
+        .await
+        .map_err(|e| e.to_string())?;
+    if args
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        *cwd = tmp_dir.clone();
+    }
+    if let Some(obj) = effective_args.as_object_mut() {
+        if !obj.get("env").is_some_and(Value::is_object) {
+            obj.insert("env".into(), Value::Object(Map::new()));
+        }
+        if let Some(em) = obj.get_mut("env").and_then(Value::as_object_mut) {
+            em.insert("MYGO_VFS_MOUNT".into(), json!(tmp_dir.to_string_lossy()));
+        }
+    }
+    Ok(Some(VfsMountGuard {
+        vfs_path: norm,
+        sync_back,
+        cleanup,
+        baseline,
+    }))
+}
 
-    struct VfsMountCtx {
-        vfs_path: String,
-        sync_back: bool,
-        cleanup: TempDirCleanup,
-        baseline: std::collections::BTreeMap<String, [u8; 32]>,
-    }
-    let mut mount_ctx: Option<VfsMountCtx> = None;
-    if let Some((vfs_path, sync_back)) = vfs_mount {
-        let norm = crate::vfs::normalize_path(&vfs_path).map_err(|e| e.to_string())?;
-        crate::vfs::ensure_subtree_blobs(&host.app, &norm)
-            .await
-            .map_err(|e| e.to_string())?;
-        let uniq = crate::id::ItemId::new().map_err(|e| e.to_string())?;
-        let tmp_dir = std::env::temp_dir().join(format!("mygo-vfsmount-{uniq}"));
-        let cleanup = TempDirCleanup(tmp_dir.clone());
-        let export_path = norm.clone();
-        let export_dir = tmp_dir.clone();
-        let baseline = host
-            .app
+pub(crate) async fn finalize_vfs_mount(
+    app: &crate::App,
+    mount_ctx: Option<VfsMountGuard>,
+    out: &mut Value,
+) -> Result<(), String> {
+    let Some(VfsMountGuard {
+        vfs_path,
+        sync_back,
+        cleanup,
+        baseline,
+    }) = mount_ctx
+    else {
+        return Ok(());
+    };
+    if sync_back {
+        let sync_dir = cleanup.0.clone();
+        let art_id = crate::vfs::artifact_block_id_for_path(&vfs_path);
+        let vp_evt = vfs_path.clone();
+        let report = app
             .db
-            .call(move |s| crate::vfs::export_tree_to_dir(&s.conn, &export_path, &export_dir))
+            .write(
+                move |tx| crate::vfs::sync_dir_back_to_vfs(tx, &vfs_path, &sync_dir, &baseline),
+                move |s, rep| {
+                    if rep.written > 0 || rep.deleted > 0 {
+                        s.publish_global(
+                            "vfs.updated",
+                            json!({ "path": &vp_evt, "op": "sync_back", "written": rep.written, "deleted": rep.deleted }),
+                        );
+                        if let Some(bid_art) = art_id {
+                            s.publish_global("block.updated", json!({ "block_id": bid_art }));
+                        }
+                        if vp_evt.starts_with("/skills") {
+                            s.publish_global("skills.updated", json!({ "path": &vp_evt }));
+                        }
+                    }
+                    Ok(rep)
+                },
+            )
             .await
             .map_err(|e| e.to_string())?;
-        if args
-            .get("cwd")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_none()
-        {
-            cwd = tmp_dir.clone();
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "vfs_sync".into(),
+                serde_json::to_value(&report).unwrap_or(Value::Null),
+            );
         }
-        if let Some(obj) = effective_args.as_object_mut() {
-            if !obj.get("env").is_some_and(Value::is_object) {
-                obj.insert("env".into(), Value::Object(Map::new()));
-            }
-            if let Some(em) = obj.get_mut("env").and_then(Value::as_object_mut) {
-                em.insert("MYGO_VFS_MOUNT".into(), json!(tmp_dir.to_string_lossy()));
-            }
-        }
-        mount_ctx = Some(VfsMountCtx {
-            vfs_path: norm,
-            sync_back,
-            cleanup,
-            baseline,
-        });
     }
+    drop(cleanup);
+    Ok(())
+}
+
+async fn command_local(
+    host: &Host,
+    node_name: &str,
+    args: &Value,
+    stdin: Option<Vec<u8>>,
+) -> Result<Value, String> {
+    let (program, argv, mut cwd) = validate_command(&host.app, args)?;
+    let mut effective_args = args.clone();
+    let mount_ctx = prepare_vfs_mount(&host.app, args, &mut cwd, &mut effective_args).await?;
 
     let guard = CommandGuard::start(&host.live, node_name, &program, cwd.to_str());
     let preview = CommandPreview::Local(&guard);
@@ -1230,49 +1288,7 @@ async fn command_local(
     )
     .await?;
 
-    if let Some(VfsMountCtx {
-        vfs_path,
-        sync_back,
-        cleanup,
-        baseline,
-    }) = mount_ctx
-    {
-        if sync_back {
-            let sync_dir = cleanup.0.clone();
-            let art_id = crate::vfs::artifact_block_id_for_path(&vfs_path);
-            let vp_evt = vfs_path.clone();
-            let report = host
-                .app
-                .db
-                .write(
-                    move |tx| crate::vfs::sync_dir_back_to_vfs(tx, &vfs_path, &sync_dir, &baseline),
-                    move |s, rep| {
-                        if rep.written > 0 || rep.deleted > 0 {
-                            s.publish_global(
-                                "vfs.updated",
-                                json!({ "path": &vp_evt, "op": "sync_back", "written": rep.written, "deleted": rep.deleted }),
-                            );
-                            if let Some(bid_art) = art_id {
-                                s.publish_global("block.updated", json!({ "block_id": bid_art }));
-                            }
-                            if vp_evt.starts_with("/skills") {
-                                s.publish_global("skills.updated", json!({ "path": &vp_evt }));
-                            }
-                        }
-                        Ok(rep)
-                    },
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            if let Some(obj) = out.as_object_mut() {
-                obj.insert(
-                    "vfs_sync".into(),
-                    serde_json::to_value(&report).unwrap_or(Value::Null),
-                );
-            }
-        }
-        drop(cleanup);
-    }
+    finalize_vfs_mount(&host.app, mount_ctx, &mut out).await?;
     Ok(out)
 }
 

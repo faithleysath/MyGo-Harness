@@ -2,6 +2,7 @@ import { useEffect, useState } from "preact/hooks";
 import { apiFetch, errorMessage, formatAbsTime } from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
+import { Markdown } from "./markdown.tsx";
 import { Timeline } from "./Timeline.tsx";
 import type {
   BlockCommentView,
@@ -195,13 +196,17 @@ export function NodeCommentsModal({
   onToast: (text: string, tone?: "default" | "ok" | "danger") => void;
   onClose: () => void;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const zh = locale === "zh";
   const ime = useImeGuard();
   const [comments, setComments] = useState<BlockCommentView[]>([]);
   const [loading, setLoading] = useState(false);
   const [body, setBody] = useState("");
   const [posting, setPosting] = useState(false);
   const [pendingDelId, setPendingDelId] = useState<string | null>(null);
+  const [replyingId, setReplyingId] = useState<string | null>(null);
+  const [replyDraft, setReplyDraft] = useState("");
+  const [savingReply, setSavingReply] = useState(false);
 
   const load = async (bid: string) => {
     setLoading(true);
@@ -289,48 +294,158 @@ export function NodeCommentsModal({
           ) : comments.length === 0 ? (
             <EmptyState compact icon="message" title={t("No comments yet.")} />
           ) : (
-            <div class="wb-comments-list" style="max-height:300px;overflow-y:auto">
-              {comments.map((c) => (
-                <div key={c.id} class={`wb-comment-card ${c.status !== "open" ? "is-resolved" : ""}`}>
-                  <div class="wb-comment-top">
-                    <div class="meta-inline xs muted">
-                      <span>{c.author === "agent" ? t("AI") : t("You")}</span>
-                      <span>{formatAbsTime(c.created_at)}</span>
+            <div class="wb-comments-list" style="max-height:320px;overflow-y:auto">
+              {comments.map((c) => {
+                const anchorQuote = typeof c.anchor?.quote === "string" ? c.anchor.quote.trim() : "";
+                const anchorLabel = anchorQuote
+                  ? `“${anchorQuote.slice(0, 72)}”`
+                  : typeof c.anchor?.selector === "string" && c.anchor.selector
+                    ? c.anchor.selector
+                    : typeof c.anchor?.block_index === "number"
+                      ? zh ? `第 ${c.anchor.block_index + 1} 块` : `Block #${c.anchor.block_index + 1}`
+                      : typeof c.anchor?.slide === "number"
+                        ? `Slide ${c.anchor.slide}`
+                        : "";
+                const isReplying = replyingId === c.id;
+                return (
+                  <div key={c.id} class={`wb-comment-card ${c.status !== "open" ? "is-resolved" : ""}`}>
+                    <div class="wb-comment-top">
+                      <div class="meta-inline xs muted">
+                        <span>{c.author === "agent" ? t("AI") : t("You")}</span>
+                        <span>{formatAbsTime(c.created_at)}</span>
+                      </div>
+                      <div class="row gap-1">
+                        <button
+                          type="button"
+                          class="btn-ghost btn-xs"
+                          onClick={() => {
+                            if (isReplying) {
+                              setReplyingId(null);
+                              setReplyDraft("");
+                            } else {
+                              setReplyingId(c.id);
+                              setReplyDraft(c.reply || "");
+                            }
+                          }}
+                        >
+                          {c.reply ? (zh ? "改回复" : "Edit reply") : (zh ? "回复" : "Reply")}
+                        </button>
+                        <button
+                          type="button"
+                          class="btn-ghost btn-xs"
+                          onClick={async () => {
+                            await apiFetch(`/blocks/comments/${encodeURIComponent(c.id)}`, {
+                              method: "PATCH",
+                              body: { status: c.status === "open" ? "resolved" : "open" },
+                            });
+                            onChanged();
+                            if (node) await load(node.id);
+                          }}
+                        >
+                          {c.status === "open" ? t("Resolve") : t("Reopen")}
+                        </button>
+                        <button
+                          type="button"
+                          class="btn-icon btn-xs"
+                          aria-label={t("Delete")}
+                          title={t("Delete")}
+                          onClick={() => setPendingDelId(c.id)}
+                        >
+                          <Icon n="trash" s={12} />
+                        </button>
+                      </div>
                     </div>
-                    <div class="row gap-1">
-                      <button
-                        type="button"
-                        class="btn-ghost btn-xs"
-                        onClick={async () => {
-                          await apiFetch(`/blocks/comments/${encodeURIComponent(c.id)}`, {
-                            method: "PATCH",
-                            body: { status: c.status === "open" ? "resolved" : "open" },
-                          });
-                          onChanged();
-                          if (node) await load(node.id);
-                        }}
-                      >
-                        {c.status === "open" ? t("Resolve") : t("Reopen")}
-                      </button>
-                      <button
-                        type="button"
-                        class="btn-icon btn-xs"
-                        aria-label={t("Delete")}
-                        title={t("Delete")}
-                        onClick={() => setPendingDelId(c.id)}
-                      >
-                        <Icon n="trash" s={12} />
-                      </button>
-                    </div>
+                    {anchorLabel && (
+                      <div class="doc-comment-anchor xs">
+                        <Icon n="quote" s={10} />
+                        <span class="truncate">{anchorLabel}</span>
+                      </div>
+                    )}
+                    <p class="wb-comment-body">{c.body}</p>
+                    {c.reply && (
+                      <div class="wb-comment-reply">
+                        <span class="xs" style="font-weight:600;color:var(--accent)">{zh ? "回复" : "Reply"}:</span> {c.reply}
+                      </div>
+                    )}
+                    {c.resolved_by_commit_id && (
+                      <div class="xs muted mono" style="margin-top:4px">
+                        ✓ {zh ? "由提交解决" : "Resolved by"} {c.resolved_by_commit_id}
+                      </div>
+                    )}
+                    {isReplying && (
+                      <div class="doc-comment-reply-box">
+                        <input
+                          type="text"
+                          class="canvas-inline-input"
+                          autoFocus
+                          value={replyDraft}
+                          placeholder={zh ? "输入回复内容…" : "Write a reply…"}
+                          onInput={(e) => setReplyDraft(e.currentTarget.value)}
+                          onKeyDown={async (e) => {
+                            if (e.key === "Enter" && !ime.isImeEnter(e) && replyDraft.trim() && !savingReply) {
+                              e.preventDefault();
+                              setSavingReply(true);
+                              try {
+                                await apiFetch(`/blocks/comments/${encodeURIComponent(c.id)}`, {
+                                  method: "PATCH",
+                                  body: { reply: replyDraft.trim() },
+                                });
+                                setReplyingId(null);
+                                setReplyDraft("");
+                                onChanged();
+                                if (node) await load(node.id);
+                              } catch (err) {
+                                onToast(errorMessage(err), "danger");
+                              } finally {
+                                setSavingReply(false);
+                              }
+                            } else if (e.key === "Escape") {
+                              setReplyingId(null);
+                              setReplyDraft("");
+                            }
+                          }}
+                        />
+                        <div class="row gap-1" style="justify-content:flex-end">
+                          <button
+                            type="button"
+                            class="btn-ghost btn-xs"
+                            onClick={() => {
+                              setReplyingId(null);
+                              setReplyDraft("");
+                            }}
+                          >
+                            {zh ? "取消" : "Cancel"}
+                          </button>
+                          <button
+                            type="button"
+                            class="btn-primary btn-xs"
+                            disabled={savingReply || !replyDraft.trim()}
+                            onClick={async () => {
+                              setSavingReply(true);
+                              try {
+                                await apiFetch(`/blocks/comments/${encodeURIComponent(c.id)}`, {
+                                  method: "PATCH",
+                                  body: { reply: replyDraft.trim() },
+                                });
+                                setReplyingId(null);
+                                setReplyDraft("");
+                                onChanged();
+                                if (node) await load(node.id);
+                              } catch (err) {
+                                onToast(errorMessage(err), "danger");
+                              } finally {
+                                setSavingReply(false);
+                              }
+                            }}
+                          >
+                            {zh ? "保存回复" : "Save"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  <p class="wb-comment-body">{c.body}</p>
-                  {c.reply && (
-                    <div class="wb-comment-reply">
-                      <span class="xs" style="font-weight:600;color:var(--accent)">{t("AI")}:</span> {c.reply}
-                    </div>
-                  )}
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -378,6 +493,7 @@ export function PointerInspectorModal({
   const [ptr, setPtr] = useState<PointerView | null>(null);
   const [loading, setLoading] = useState(false);
   const [mutating, setMutating] = useState(false);
+  const [showRaw, setShowRaw] = useState(false);
 
   useEffect(() => {
     if (!pointerId) {
@@ -501,12 +617,64 @@ export function PointerInspectorModal({
               )}
             </div>
 
-            <div class="xs muted">
-              {zh ? "冻结时刻的快照内容：" : "Frozen snapshot at link time:"}
+            <div class="row" style="justify-content:space-between;align-items:center">
+              <div class="xs muted">
+                {zh ? "冻结时刻的快照内容：" : "Frozen snapshot at link time:"}
+              </div>
+              <button
+                type="button"
+                class="btn-ghost btn-xs"
+                onClick={() => setShowRaw((v) => !v)}
+              >
+                {showRaw ? "Markdown" : "Raw JSON"}
+              </button>
             </div>
-            <pre class="canvas-detail-pre" style="max-height:320px">
-              {JSON.stringify(ptr.snapshot_payload || {}, null, 2)}
-            </pre>
+            {showRaw ? (
+              <pre class="canvas-detail-pre" style="max-height:320px">
+                {JSON.stringify(ptr.snapshot_payload || {}, null, 2)}
+              </pre>
+            ) : (
+              <div class="pointer-snapshot-md no-scrollbar">
+                {(() => {
+                  const sp = (ptr.snapshot_payload || {}) as Record<string, unknown>;
+                  const contentText = Array.isArray(sp.content)
+                    ? (sp.content as Array<{ type?: string; text?: string }>)
+                        .filter((p) => p && p.type === "text" && typeof p.text === "string" && p.text.trim())
+                        .map((p) => p.text || "")
+                        .join("\n\n")
+                        .replace(/^<block_pointer[^>]*>\s*/i, "")
+                        .replace(/\s*<\/block_pointer>$/i, "")
+                        .trim()
+                    : "";
+                  const md =
+                    contentText ||
+                    (typeof sp.markdown === "string" && sp.markdown.trim()
+                      ? sp.markdown
+                      : typeof sp.body === "string" && sp.body.trim()
+                        ? sp.body
+                        : typeof sp.preview === "string" && sp.preview.trim()
+                          ? sp.preview
+                          : typeof sp.text === "string" && sp.text.trim()
+                            ? sp.text
+                            : "");
+                  if (md) return <Markdown text={md} />;
+                  const lines: string[] = [];
+                  if (typeof sp.title === "string" && sp.title) lines.push(`### ${sp.title}`);
+                  if (typeof sp.vfs_path === "string" && sp.vfs_path) lines.push(`- **VFS**: \`${sp.vfs_path}\``);
+                  if (typeof sp.mime_type === "string" && sp.mime_type) lines.push(`- **MIME**: \`${sp.mime_type}\``);
+                  if (typeof sp.entry === "string" && sp.entry) lines.push(`- **Entry**: \`${sp.entry}\``);
+                  if (Array.isArray(sp.files) && sp.files.length > 0) {
+                    lines.push(`- **Files**: ${sp.files.slice(0, 12).map((f) => `\`${String(f)}\``).join(", ")}`);
+                  }
+                  if (lines.length > 0) return <Markdown text={lines.join("\n")} />;
+                  return (
+                    <pre class="canvas-detail-pre" style="max-height:260px">
+                      {JSON.stringify(sp, null, 2)}
+                    </pre>
+                  );
+                })()}
+              </div>
+            )}
           </div>
         ) : null}
       </div>

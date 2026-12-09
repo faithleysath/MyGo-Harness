@@ -622,8 +622,12 @@ pub fn resolve_turn_id(
 /// Builds the branch's static system prompt:
 ///   hardcoded host INSTRUCTIONS + branch-attached trusted extensions' static prompts.
 /// Dynamic skills and live block updates NEVER mutate this prefix (preserving Prompt Cache).
-pub fn effective_system_prompt(conn: &Connection, bid: BranchId) -> Result<(String, [u8; 32])> {
-    let (segments, full) = system_prompt_segments(conn, bid)?;
+pub fn effective_system_prompt(
+    conn: &Connection,
+    bid: BranchId,
+    ceiling: &crate::cluster::gov::LocalCapCeiling,
+) -> Result<(String, [u8; 32])> {
+    let (segments, full) = system_prompt_segments(conn, bid, ceiling)?;
     let _ = segments;
     let hash = *blake3::hash(full.as_bytes()).as_bytes();
     Ok((full, hash))
@@ -640,6 +644,7 @@ pub struct SystemPromptSegment {
 pub fn system_prompt_segments(
     conn: &Connection,
     bid: BranchId,
+    ceiling: &crate::cluster::gov::LocalCapCeiling,
 ) -> Result<(Vec<SystemPromptSegment>, String)> {
     let mut segments = vec![SystemPromptSegment {
         source: "builtin".into(),
@@ -649,11 +654,7 @@ pub fn system_prompt_segments(
     }];
     let mut out = String::from(crate::model::INSTRUCTIONS);
 
-    let exts = crate::extensions::registry::resolve_branch_extensions(
-        conn,
-        bid,
-        &crate::cluster::gov::LocalCapCeiling::default(),
-    )?;
+    let exts = crate::extensions::registry::resolve_branch_extensions(conn, bid, ceiling)?;
     for ext in exts {
         if let Some(prompt) = ext.manifest.static_system_prompt.as_deref() {
             let trimmed = prompt.trim();
@@ -1051,6 +1052,7 @@ struct ContextPreviewSegment {
 pub fn build_context_preview(
     conn: &Connection,
     bid: BranchId,
+    ceiling: &crate::cluster::gov::LocalCapCeiling,
     ephemeral_tail: Option<Vec<Value>>,
 ) -> Result<Value> {
     let br = branch(conn, bid)?;
@@ -1062,7 +1064,7 @@ pub fn build_context_preview(
         .prepare_cached("SELECT provider_id FROM llm_models WHERE id=?1")?
         .query_row([br.model_id], |r| r.get(0))?;
 
-    let (system_segments, full_system) = system_prompt_segments(conn, bid)?;
+    let (system_segments, full_system) = system_prompt_segments(conn, bid, ceiling)?;
     let system_tokens = full_system.len().div_ceil(4);
 
     let tool_defs = crate::tools::definitions();
@@ -1096,7 +1098,12 @@ pub fn build_context_preview(
     let mut segments: Vec<ContextPreviewSegment> = Vec::new();
     let mut history_tokens = 0usize;
     let mut pointers_deltas_tokens = 0usize;
-    let mut cached_prefix_tokens = system_tokens + tools_tokens;
+    // Only count system + tools in cached prefix if there was a prior succeeded call
+    let mut cached_prefix_tokens = if cached_end_pos > 0 {
+        system_tokens + tools_tokens
+    } else {
+        0
+    };
     let mut cache_breakpoint_index: Option<usize> = None;
 
     let mut stmt = conn.prepare_cached(
@@ -1415,6 +1422,47 @@ pub fn build_context_preview(
                 cached: false,
                 content_preview: txt.to_owned(),
                 media_items: Vec::new(),
+            });
+        }
+    }
+
+    // Include queued pending_inputs so Context X-Ray reflects messages waiting in inbox
+    {
+        let mut p_stmt = conn.prepare_cached(
+            "SELECT p.item_id, i.payload
+             FROM pending_inputs p
+             JOIN items i ON i.id = p.item_id
+             WHERE p.branch_id = ?1
+             ORDER BY p.item_id ASC",
+        )?;
+        let mut prows = p_stmt.query([bid])?;
+        while let Some(r) = prows.next()? {
+            let pid: ItemId = r.get(0)?;
+            let raw: String = r.get(1)?;
+            let val: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+            let (preview, media_items) = summarize_content_for_xray(
+                conn,
+                val.get("content").unwrap_or(&Value::Null),
+                protocol,
+                &modalities,
+            );
+            let est = preview.len().div_ceil(4) + media_items.iter().filter(|m| !m.degraded).count() * 256;
+            history_tokens += est;
+            let idx = segments.len();
+            segments.push(ContextPreviewSegment {
+                index: idx,
+                role: "user".into(),
+                category: "user".into(),
+                source_label: "Queued User Message (pending)".into(),
+                commit_id: None,
+                item_id: Some(pid),
+                block_id: None,
+                pointer_id: None,
+                turn_id: None,
+                est_tokens: est,
+                cached: false,
+                content_preview: preview,
+                media_items,
             });
         }
     }
@@ -1772,9 +1820,10 @@ async fn get_graph(
         .db
         .write(blocks::ensure_default_canvas, |_, id| Ok(id))
         .await?;
+    let ceiling = app.cluster.net.local_cap_ceiling().clone();
     let view = app
         .db
-        .call(move |s| build_global_graph_view(s, q.canvas_id, q.branch_id))
+        .call(move |s| build_global_graph_view(s, q.canvas_id, q.branch_id, &ceiling))
         .await?;
     Ok(Json(view))
 }
@@ -1783,6 +1832,7 @@ fn build_global_graph_view(
     store: &store::Store,
     requested_canvas_id: Option<BlockId>,
     requested_branch_id: Option<BranchId>,
+    ceiling: &crate::cluster::gov::LocalCapCeiling,
 ) -> Result<GlobalGraphView> {
     let conn = &store.conn;
     let graph = LoadedGraph::load(conn)?;
@@ -2133,7 +2183,7 @@ fn build_global_graph_view(
         conn,
         (!canvas_id_str.is_empty()).then_some(canvas_id_str.as_str()),
     )?;
-    let block_kinds = blocks::list_block_kinds(conn)?;
+    let block_kinds = blocks::list_block_kinds(conn, ceiling)?;
 
     // Build card-to-card DAG edges bridging over `context_snapshot` & `meta_marker` commits
     let mut edges: Vec<GraphEdgeView> = Vec::new();
@@ -2763,9 +2813,10 @@ async fn get_context_preview(
         .await
         .ok()
         .flatten();
+    let ceiling = app.cluster.net.local_cap_ceiling().clone();
     let preview = app
         .db
-        .call(move |s| build_context_preview(&s.conn, bid, ephemeral_tail))
+        .call(move |s| build_context_preview(&s.conn, bid, &ceiling, ephemeral_tail))
         .await?;
     Ok(Json(preview))
 }

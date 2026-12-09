@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::{
     Router,
-    body::Body,
     extract::{Path, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -693,9 +692,61 @@ pub fn render_sub_block_markdown(b: &BlockView) -> String {
     }
 }
 
+pub fn render_sub_block_markdown_checked(conn: &Connection, b: &BlockView) -> String {
+    if b.kind == "embed" {
+        let cap = b
+            .props
+            .get("caption")
+            .and_then(Value::as_str)
+            .unwrap_or(&b.title);
+        let raw_uri = b.props.get("uri").and_then(Value::as_str).unwrap_or("");
+        // If embed references a vfs:// file that was deleted, gracefully fall back to blob://{blob_hash}
+        if let Some(vp) = raw_uri
+            .strip_prefix("vfs://")
+            .map(|s| s.split(['?', '#']).next().unwrap_or(s))
+            .or(b.vfs_path.as_deref())
+        {
+            let vfs_alive = vfs::stat(conn, vp)
+                .ok()
+                .flatten()
+                .is_some_and(|e| e.entry_type == "file");
+            if !vfs_alive
+                && let Some(bh) = b.blob_hash.as_deref()
+            {
+                return format!("![{cap}](blob://{bh})");
+            }
+        }
+        return format!("![{cap}]({raw_uri})");
+    }
+    if b.kind == "file" {
+        let fname = b
+            .props
+            .get("filename")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&b.title);
+        if let Some(vp) = b.vfs_path.as_deref()
+            && vfs::stat(conn, vp)
+                .ok()
+                .flatten()
+                .is_some_and(|e| e.entry_type == "file")
+        {
+            return format!("![{fname}](vfs://{vp})");
+        }
+        if let Some(bh) = b.blob_hash.as_deref() {
+            return format!("![{fname}](blob://{bh})");
+        }
+        return format!("[file: {fname}]");
+    }
+    render_sub_block_markdown(b)
+}
+
 pub fn render_doc_markdown(conn: &Connection, doc_id: BlockId) -> Result<String> {
     let children = list_blocks(conn, Some(Some(doc_id)), None, None, false)?;
-    let parts: Vec<String> = children.iter().map(render_sub_block_markdown).collect();
+    let parts: Vec<String> = children
+        .iter()
+        .map(|b| render_sub_block_markdown_checked(conn, b))
+        .collect();
     Ok(parts.join("\n\n"))
 }
 
@@ -1421,6 +1472,14 @@ pub fn update_block(
                 vfs::write_file_from_hash(tx, vp, &h, len as i64, mime)?;
             }
         }
+    } else if vfs_changed
+        && let Some(ref vp) = next_vfs_path
+        && let Some(h) = next_blob_hash
+        && let Some((_, len)) = blobs::lookup_blob_meta(tx.conn, &h)?
+    {
+        // Linking an existing blob-backed block to a VFS path writes its bytes into VFS (zero-copy via hash).
+        let mime = merged_props.get("mime_type").and_then(Value::as_str);
+        vfs::write_file_from_hash(tx, vp, &h, len as i64, mime)?;
     }
 
     if props_dirty || blob_changed || vfs_changed {
@@ -1459,11 +1518,68 @@ pub fn update_block(
         None
     };
     if let Some(specs) = next_children {
+        // In-place diff update so existing doc sub-block IDs stay stable across edits (preserving paragraph comment anchors).
         let old_children = list_blocks(tx.conn, Some(Some(id)), None, None, false)?;
-        for child in old_children {
-            delete_block(tx, child.id)?;
+        let shared_len = old_children.len().min(specs.len());
+        let mut prev_order: Option<String> = None;
+
+        for idx in 0..shared_len {
+            let old = &old_children[idx];
+            let spec = &specs[idx];
+            validate_block_kind(&spec.kind)?;
+            let next_order = if prev_order
+                .as_deref()
+                .is_none_or(|p| p < old.order_key.as_str())
+            {
+                old.order_key.clone()
+            } else {
+                order_between(prev_order.as_deref(), None)
+            };
+            prev_order = Some(next_order.clone());
+
+            let encoded_props = serde_json::to_string(&spec.props)
+                .map_err(|e| Error::bad(e.to_string()))?;
+            let blob_bytes = match spec.blob_hash.as_deref() {
+                Some(h) if !h.trim().is_empty() => Some(blobs::hex_decode_32(h)?),
+                _ => None,
+            };
+            let vfs_opt = match spec.vfs_path.as_deref() {
+                Some(vp) if !vp.trim().is_empty() => Some(vfs::normalize_path(vp)?),
+                _ => None,
+            };
+            let need_update = old.kind != spec.kind
+                || old.title != spec.title
+                || old.props != spec.props
+                || old.blob_hash != spec.blob_hash
+                || old.vfs_path != vfs_opt
+                || old.order_key != next_order;
+            if need_update {
+                let ts = tx.tick_hlc()?;
+                let srev = next_catalog_rev(tx.conn)?;
+                tx.prepare_cached(
+                    "UPDATE blocks
+                     SET kind=?2, title=?3, title_ts=?4, props_json=?5, props_ts=?4,
+                         blob_hash=?6, vfs_path=?7, order_key=?8, order_ts=?4,
+                         updated_at=?9, sync_rev=?10
+                     WHERE id=?1 AND deleted=0",
+                )?
+                .execute(params![
+                    old.id,
+                    &spec.kind,
+                    spec.title.trim(),
+                    &ts,
+                    &encoded_props,
+                    blob_bytes.as_ref().map(|b| b.as_slice()),
+                    vfs_opt.as_deref(),
+                    &next_order,
+                    now,
+                    srev
+                ])?;
+                recompute_and_store_block_hash(tx, old.id)?;
+            }
         }
-        for spec in specs {
+        // Append extra new sub-blocks if specs grew
+        for spec in specs.into_iter().skip(shared_len) {
             create_block(
                 tx,
                 CreateBlockParams {
@@ -1485,6 +1601,10 @@ pub fn update_block(
                     branch_id: None,
                 },
             )?;
+        }
+        // Soft-delete surplus old sub-blocks if specs shrank
+        for old in old_children.into_iter().skip(shared_len) {
+            delete_block(tx, old.id)?;
         }
         changed = true;
     }
@@ -1597,40 +1717,92 @@ pub fn append_markdown_to_doc(
 
 pub fn delete_block(tx: &mut DbTx<'_>, id: BlockId) -> Result<bool> {
     let cur = get_block(tx.conn, id).ok();
-    let Some(b) = cur else {
+    let Some(root_blk) = cur else {
         return Ok(false);
     };
+
+    // Recursively collect the full descendant subtree (sub-canvases, docs, files, doc sub-blocks).
+    let mut subtree: Vec<(BlockId, String, Option<String>)> =
+        vec![(root_blk.id, root_blk.kind.clone(), root_blk.vfs_path.clone())];
+    let mut cursor = 0usize;
+    while cursor < subtree.len() {
+        let parent_id = subtree[cursor].0;
+        cursor += 1;
+        let mut stmt = tx.prepare_cached(
+            "SELECT id, kind, vfs_path FROM blocks WHERE parent_id=?1 AND deleted=0",
+        )?;
+        let mut rows = stmt.query([parent_id])?;
+        while let Some(r) = rows.next()? {
+            let cid: BlockId = r.get(0)?;
+            let ckind: String = r.get(1)?;
+            let cvfs: Option<String> = r.get(2)?;
+            if !subtree.iter().any(|(x, _, _)| *x == cid) {
+                subtree.push((cid, ckind, cvfs));
+            }
+        }
+    }
+
     let now = crate::utc::now_ms();
-    let ts = tx.tick_hlc()?;
-    let srev = next_catalog_rev(tx.conn)?;
-    let n = tx
-        .prepare_cached(
-            "UPDATE blocks SET deleted=1, deleted_ts=?2, updated_at=?3, sync_rev=?4
-             WHERE id=?1 AND deleted=0",
-        )?
-        .execute(params![id, &ts, now, srev])?;
-    if n > 0 {
-        // Soft-delete placements and canvas links referencing this block
+    let mut any_deleted = false;
+    for (bid, kind, vfs_path) in &subtree {
+        let ts = tx.tick_hlc()?;
+        let srev = next_catalog_rev(tx.conn)?;
+        let n = tx
+            .prepare_cached(
+                "UPDATE blocks SET deleted=1, deleted_ts=?2, updated_at=?3, sync_rev=?4
+                 WHERE id=?1 AND deleted=0",
+            )?
+            .execute(params![bid, &ts, now, srev])?;
+        if n == 0 {
+            continue;
+        }
+        any_deleted = true;
+
+        // Soft-delete placements referencing this block (or hosted inside this canvas)
         let pts = tx.tick_hlc()?;
         let prev = next_catalog_rev(tx.conn)?;
         tx.prepare_cached(
             "UPDATE canvas_placements SET deleted=1, hlc_ts=?2, sync_rev=?3
-             WHERE target_kind='block' AND target_id=?1 AND deleted=0",
+             WHERE ((target_kind='block' AND target_id=?1) OR canvas_id=?1) AND deleted=0",
         )?
-        .execute(params![id.as_str(), &pts, prev])?;
+        .execute(params![bid.as_str(), &pts, prev])?;
+
+        // Soft-delete freeform canvas links touching this block or canvas
         let lts = tx.tick_hlc()?;
         let lrev = next_catalog_rev(tx.conn)?;
         tx.prepare_cached(
             "UPDATE canvas_links SET deleted=1, hlc_ts=?2, sync_rev=?3
-             WHERE (from_id=?1 OR to_id=?1) AND deleted=0",
+             WHERE (from_id=?1 OR to_id=?1 OR canvas_id=?1) AND deleted=0",
         )?
-        .execute(params![id.as_str(), &lts, lrev])?;
-        if let Some(pid) = b.parent_id {
+        .execute(params![bid.as_str(), &lts, lrev])?;
+
+        // Soft-delete comments attached to this block
+        let cts = tx.tick_hlc()?;
+        let crev = next_catalog_rev(tx.conn)?;
+        tx.prepare_cached(
+            "UPDATE block_comments SET deleted=1, updated_at=?2, hlc_ts=?3, sync_rev=?4
+             WHERE block_id=?1 AND deleted=0",
+        )?
+        .execute(params![bid, now, &cts, crev])?;
+
+        // Clean up artifact VFS directory if this was an artifact block
+        if kind == "artifact" {
+            let art_dir = vfs_path
+                .clone()
+                .unwrap_or_else(|| format!("/artifacts/{bid}"));
+            if art_dir.starts_with("/artifacts/") {
+                let _ = vfs::remove(tx, &art_dir, true);
+            }
+        }
+    }
+
+    if any_deleted {
+        if let Some(pid) = root_blk.parent_id {
             let _ = recompute_and_store_block_hash(tx, pid);
         }
         tx.stage_catalog();
     }
-    Ok(n > 0)
+    Ok(any_deleted)
 }
 
 pub fn fork_block(
@@ -1651,6 +1823,34 @@ pub fn fork_block(
     let mut new_props = src.props.as_object().cloned().unwrap_or_default();
     new_props.insert("forked_from".into(), json!(src_id));
     let src_vfs_dir = src.vfs_path.clone();
+
+    // Place forked variant side-by-side next to the source card on the canvas when a source placement exists.
+    let side_layout: Option<PlacementInput> = target_parent.and_then(|cid| {
+        tx.conn
+            .prepare_cached(
+                "SELECT x, y, w, h, color FROM canvas_placements
+                 WHERE canvas_id=?1 AND target_kind='block' AND target_id=?2 AND deleted=0",
+            )
+            .ok()?
+            .query_row(params![cid.as_str(), src_id.as_str()], |r| {
+                let x: f64 = r.get(0)?;
+                let y: f64 = r.get(1)?;
+                let w: f64 = r.get(2)?;
+                let h: f64 = r.get(3)?;
+                let color: String = r.get(4)?;
+                Ok(PlacementInput {
+                    x: Some(x + w + 36.0),
+                    y: Some(y),
+                    w: Some(w),
+                    h: Some(h),
+                    collapsed: Some(false),
+                    color: if color.is_empty() { None } else { Some(color) },
+                })
+            })
+            .optional()
+            .ok()
+            .flatten()
+    });
 
     let new_block = create_block(
         tx,
@@ -1673,7 +1873,7 @@ pub fn fork_block(
                 src.vfs_path.clone()
             },
             files: BTreeMap::new(),
-            layout: None,
+            layout: side_layout,
             branch_id,
         },
     )?;
@@ -2462,6 +2662,73 @@ pub fn build_block_snapshot_payload(
         }
     }
 
+    // Also extract embedded image/audio/video sub-blocks inside `doc` blocks (capped at 6) so vision models see doc images.
+    if block.kind == "doc" {
+        let children = list_blocks(conn, Some(Some(block.id)), None, None, false)?;
+        let mut added = 0usize;
+        for ch in children {
+            if added >= 6 {
+                break;
+            }
+            if ch.kind != "embed" && ch.kind != "file" {
+                continue;
+            }
+            let raw_uri = ch.props.get("uri").and_then(Value::as_str).unwrap_or("");
+            let vp_opt = ch.vfs_path.clone().or_else(|| {
+                raw_uri
+                    .strip_prefix("vfs://")
+                    .map(|s| s.split(['?', '#']).next().unwrap_or(s).to_owned())
+            });
+            let (resolved_hash, resolved_mime, resolved_fname) = if let Some(ref vp) = vp_opt
+                && let Ok(Some(info)) = vfs::stat(conn, vp)
+                && info.entry_type == "file"
+                && info.content_hash.is_some()
+            {
+                (info.content_hash, info.mime_type, info.name)
+            } else if let Some(ref bh) = ch.blob_hash {
+                let fname = ch
+                    .props
+                    .get("caption")
+                    .or_else(|| ch.props.get("filename"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&ch.title)
+                    .to_owned();
+                let mime = ch
+                    .props
+                    .get("mime_type")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| vfs::guess_mime(&fname).to_owned());
+                (Some(bh.clone()), mime, fname)
+            } else {
+                (None, String::new(), String::new())
+            };
+            let Some(bhash) = resolved_hash else {
+                continue;
+            };
+            let media_kind = if resolved_mime.starts_with("image/") {
+                Some("image")
+            } else if resolved_mime.starts_with("audio/") {
+                Some("audio")
+            } else if resolved_mime.starts_with("video/") {
+                Some("video")
+            } else {
+                None
+            };
+            if let Some(mk) = media_kind {
+                content_blocks.push(json!({
+                    "type": mk,
+                    "blob_hash": bhash,
+                    "mime_type": resolved_mime,
+                    "filename": resolved_fname,
+                    "vfs_path": vp_opt,
+                }));
+                added += 1;
+            }
+        }
+    }
+
     let payload = json!({
         "snapshot_type": "block_pointer",
         "pointer_id": ptr_id,
@@ -2540,12 +2807,16 @@ pub fn record_commit_observation(
     comments_hash: &str,
     meta: &Value,
 ) -> Result<()> {
-    let exists: bool = tx
+    let existing: Option<(String, String)> = tx
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM commit_observations WHERE commit_id=?1 AND scope=?2 AND target_key=?3)",
+            "SELECT seen_hash, comments_hash FROM commit_observations
+             WHERE commit_id=?1 AND scope=?2 AND target_key=?3",
         )?
-        .query_row(params![commit_id, scope, target_key], |r| r.get(0))?;
-    if exists {
+        .query_row(params![commit_id, scope, target_key], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    if existing.as_ref().is_some_and(|(sh, ch)| sh == seen_hash && ch == comments_hash) {
         return Ok(());
     }
     let seq = next_origin_seq(tx, GRAPH_SCOPE, tx.node_id)?;
@@ -2554,7 +2825,12 @@ pub fn record_commit_observation(
         "INSERT INTO commit_observations(
             commit_id, scope, target_key, seen_hash, comments_hash, meta_json, origin_node_id, origin_seq
          ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
-         ON CONFLICT(commit_id, scope, target_key) DO NOTHING",
+         ON CONFLICT(commit_id, scope, target_key) DO UPDATE SET
+            seen_hash=excluded.seen_hash,
+            comments_hash=excluded.comments_hash,
+            meta_json=excluded.meta_json,
+            origin_node_id=excluded.origin_node_id,
+            origin_seq=excluded.origin_seq",
     )?
     .execute(params![
         commit_id,
@@ -2583,8 +2859,43 @@ pub fn set_pointer_muted(tx: &mut DbTx<'_>, ptr_id: PointerId, muted: bool) -> R
     if changed == 0 {
         return Err(Error::not_found(format!("pointer not found: {ptr_id}")));
     }
+    // Immediately re-materialize branch_observations for active branches so mute takes effect without waiting for head advance.
+    let branch_heads: Vec<(BranchId, CommitId)> = {
+        let mut st = tx.prepare_cached(
+            "SELECT id, head_commit_id FROM branches WHERE deleted=0 AND head_commit_id IS NOT NULL",
+        )?;
+        let mut rows = st.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push((r.get(0)?, r.get(1)?));
+        }
+        out
+    };
+    for (bid, head) in branch_heads {
+        let _ = crate::graph::rematerialize_branch_observations(tx.conn, bid, head);
+    }
     tx.stage_graph();
     get_pointer(tx.conn, ptr_id, true)
+}
+
+/// Looks up the latest frozen pointer snapshot for a block (used when old chat messages render a deleted `block://`).
+pub fn get_latest_pointer_for_block(
+    conn: &Connection,
+    block_id: BlockId,
+) -> Result<Option<PointerView>> {
+    let ptr_id: Option<PointerId> = conn
+        .prepare_cached(
+            "SELECT id FROM context_pointers
+             WHERE target_block_id=?1
+             ORDER BY id DESC
+             LIMIT 1",
+        )?
+        .query_row([block_id], |r| r.get(0))
+        .optional()?;
+    match ptr_id {
+        Some(pid) => Ok(Some(get_pointer(conn, pid, true)?)),
+        None => Ok(None),
+    }
 }
 
 pub fn get_pointer(
@@ -2696,7 +3007,10 @@ pub fn extract_markdown_block_ids(text: &str) -> Vec<BlockId> {
 }
 
 /// Lists built-in (4 orthogonal kinds) + enabled trusted plugin Block Kinds.
-pub fn list_block_kinds(conn: &Connection) -> Result<Vec<BlockKindDescriptor>> {
+pub fn list_block_kinds(
+    conn: &Connection,
+    ceiling: &crate::cluster::gov::LocalCapCeiling,
+) -> Result<Vec<BlockKindDescriptor>> {
     let mut kinds = vec![
         BlockKindDescriptor {
             kind: "canvas".into(),
@@ -2740,7 +3054,7 @@ pub fn list_block_kinds(conn: &Connection) -> Result<Vec<BlockKindDescriptor>> {
         },
         BlockKindDescriptor {
             kind: "file".into(),
-            label: "File / CSV / Media".into(),
+            label: "File / CSV / TSV / Media".into(),
             icon: "paperclip".into(),
             color: "#10b981".into(),
             builtin: true,
@@ -2752,10 +3066,7 @@ pub fn list_block_kinds(conn: &Connection) -> Result<Vec<BlockKindDescriptor>> {
         },
     ];
 
-    if let Ok(exts) = crate::extensions::registry::list_extensions(
-        conn,
-        &crate::cluster::gov::LocalCapCeiling::default(),
-    ) {
+    if let Ok(exts) = crate::extensions::registry::list_extensions(conn, ceiling) {
         for ext in exts {
             if !ext.enabled || !ext.is_trusted() || !ext.has_perm("nodes.kind") {
                 continue;
@@ -2823,6 +3134,10 @@ pub fn routes() -> Router<App> {
                 .delete(api_delete_link),
         )
         .route(
+            "/pointers/by-block/{block_id}",
+            get(api_get_latest_pointer_by_block),
+        )
+        .route(
             "/pointers/{ptr_id}",
             get(api_get_pointer).patch(api_patch_pointer),
         )
@@ -2868,7 +3183,8 @@ async fn api_list_blocks(
 }
 
 async fn api_list_block_kinds(State(app): State<App>) -> Result<Json<Value>> {
-    let kinds = app.db.call(|s| list_block_kinds(&s.conn)).await?;
+    let ceiling = app.cluster.net.local_cap_ceiling().clone();
+    let kinds = app.db.call(move |s| list_block_kinds(&s.conn, &ceiling)).await?;
     Ok(Json(json!({ "kinds": kinds })))
 }
 
@@ -3248,15 +3564,64 @@ async fn api_get_block_file(
     State(app): State<App>,
     Path(id): Path<BlockId>,
 ) -> Result<Response> {
-    let (fname, mime, bytes) = ensure_and_read_file_block(&app, id).await?;
-    let mut res = Response::new(Body::from(bytes));
-    *res.status_mut() = StatusCode::OK;
-    if let Ok(v) = HeaderValue::from_str(&mime) {
-        res.headers_mut().insert(header::CONTENT_TYPE, v);
-    }
-    res.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
+    let meta = app.db.call(move |s| get_block(&s.conn, id)).await?;
+    let fallback_fname = meta
+        .props
+        .get("filename")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&meta.title)
+        .to_owned();
+    let fallback_mime = meta
+        .props
+        .get("mime_type")
+        .and_then(Value::as_str)
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+
+    // Prefer live VFS file hash if present, else fall back to retained block blob_hash — then stream via blob_open!
+    let resolved = app
+        .db
+        .call({
+            let vfs_path = meta.vfs_path.clone();
+            let blob_hash = meta.blob_hash.clone();
+            let byte_len = meta.props.get("byte_len").and_then(Value::as_i64);
+            let fallback_fname = fallback_fname.clone();
+            let fallback_mime = fallback_mime.clone();
+            move |s| {
+                if let Some(ref vp) = vfs_path
+                    && let Ok(Some(info)) = vfs::stat(&s.conn, vp)
+                    && info.entry_type == "file"
+                    && let Some(hex) = info.content_hash.as_deref()
+                {
+                    let h = blobs::hex_decode_32(hex)?;
+                    return Ok((info.name, info.mime_type, h, Some(info.byte_len)));
+                }
+                if let Some(ref hex) = blob_hash {
+                    let h = blobs::hex_decode_32(hex)?;
+                    return Ok((fallback_fname, fallback_mime, h, byte_len));
+                }
+                Err(Error::not_found(format!("file block {id} has no content")))
+            }
+        })
+        .await?;
+    let (fname, mime, hash, hint_len) = resolved;
+    app.cluster.ensure_blob_data(hash, hint_len).await?;
+    let total_len = app
+        .db
+        .call(move |s| {
+            blobs::lookup_blob_meta(&s.conn, &hash)?
+                .map(|(_, len)| len)
+                .ok_or_else(|| Error::not_found("file block blob not found"))
+        })
+        .await?;
+    let mut res = blobs::stream_blob_http_response(
+        app.db,
+        hash,
+        total_len,
+        &mime,
+        "no-cache",
+        None,
     );
     let safe_name = fname.replace(['"', '\r', '\n', '\\'], "_");
     if let Ok(v) = HeaderValue::from_str(&format!("inline; filename=\"{safe_name}\"")) {
@@ -3619,6 +3984,20 @@ async fn api_delete_link(
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_get_latest_pointer_by_block(
+    State(app): State<App>,
+    Path(block_id): Path<BlockId>,
+) -> Result<Json<PointerView>> {
+    let view = app
+        .db
+        .call(move |s| {
+            get_latest_pointer_for_block(&s.conn, block_id)?
+                .ok_or_else(|| Error::not_found(format!("no frozen pointer snapshot for {block_id}")))
+        })
+        .await?;
+    Ok(Json(view))
 }
 
 async fn api_get_pointer(

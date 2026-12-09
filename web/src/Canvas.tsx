@@ -37,11 +37,12 @@ type PaletteKind = "doc" | "artifact" | "csv" | "tsv" | "file" | "canvas" | "dra
 
 interface LocalDraftNode {
   id: string;
+  canvasId?: string;
   kind: "draft_turn";
   x: number;
   y: number;
   parentIds: string[]; // commit_ids
-  nodeIds: string[]; // live canvas_node ids (cnd_*)
+  nodeIds: string[]; // live block ids (blk_*)
   title: string;
   text: string;
   runMode?: "continue" | "new" | null;
@@ -963,28 +964,36 @@ export function CanvasView({
   useEffect(() => {
     if (!focusTarget || !graph || focusTarget.nonce === lastFocusNonceRef.current) return;
     lastFocusNonceRef.current = focusTarget.nonce;
-    if (focusTarget.kind === "node") {
-      flyToAny(focusTarget.id);
-      setSelectedCardId(focusTarget.id);
-      return;
-    }
-    if (focusTarget.kind === "card") {
-      const target = cardById.get(focusTarget.id) || cardByCommitId.get(focusTarget.id);
-      const cid = target?.card_id || focusTarget.id;
-      flyToAny(cid);
-      setSelectedCardId(cid);
-      return;
-    }
-    const ptr = graphBranches.find((b) => b.id === focusTarget.id);
-    const targetCardId =
-      ptr?.head_card_id || (ptr?.head_commit_id ? cardByCommitId.get(ptr.head_commit_id)?.card_id : null);
-    if (targetCardId) {
-      flyToAny(targetCardId);
-      setSelectedCardId(targetCardId);
+    const runFocus = () => {
+      if (focusTarget.kind === "node") {
+        flyToAny(focusTarget.id);
+        setSelectedCardId(focusTarget.id);
+        return;
+      }
+      if (focusTarget.kind === "card") {
+        const target = cardById.get(focusTarget.id) || cardByCommitId.get(focusTarget.id);
+        const cid = target?.card_id || focusTarget.id;
+        flyToAny(cid);
+        setSelectedCardId(cid);
+        return;
+      }
+      const ptr = graphBranches.find((b) => b.id === focusTarget.id);
+      const targetCardId =
+        ptr?.head_card_id || (ptr?.head_commit_id ? cardByCommitId.get(ptr.head_commit_id)?.card_id : null);
+      if (targetCardId) {
+        flyToAny(targetCardId);
+        setSelectedCardId(targetCardId);
+      } else {
+        fitView();
+      }
+    };
+    if (canvasSubMode === "outline") {
+      switchCanvasSubMode("board");
+      requestAnimationFrame(() => requestAnimationFrame(runFocus));
     } else {
-      fitView();
+      runFocus();
     }
-  }, [focusTarget, graph, graphBranches, cardById, cardByCommitId, flyToAny, fitView]);
+  }, [focusTarget, graph, graphBranches, cardById, cardByCommitId, flyToAny, fitView, canvasSubMode, switchCanvasSubMode]);
 
   const handleAutoLayout = useCallback(async () => {
     if (!graph) return;
@@ -1055,6 +1064,7 @@ export function CanvasView({
       const firstLine = initialPrompt.trim().split("\n")[0] || "";
       const next: LocalDraftNode = {
         id,
+        canvasId: effectiveCanvasId || undefined,
         kind: "draft_turn",
         x: pos.x,
         y: pos.y,
@@ -1069,7 +1079,7 @@ export function CanvasView({
       focusCardField(id, '[data-field="prompt"]');
       return id;
     },
-    [findFreePos, focusCardField, t]
+    [effectiveCanvasId, findFreePos, focusCardField, t]
   );
 
   // Create a live workspace block immediately via POST /blocks
@@ -2016,13 +2026,18 @@ export function CanvasView({
     });
   }, [liveNodes, draggingId, getLivePos, getLiveSize, getHeight, visBounds]);
 
+  const canvasDrafts = useMemo(
+    () => drafts.filter((d) => !d.canvasId || !effectiveCanvasId || d.canvasId === effectiveCanvasId),
+    [drafts, effectiveCanvasId]
+  );
+
   const visibleDrafts = useMemo(() => {
-    return drafts.filter((d) => {
+    return canvasDrafts.filter((d) => {
       if (draggingId === d.id) return true;
       const h = getHeight(d.id, estDraftHeight(d));
       return d.x + DRAFT_CARD_W >= visBounds.minX && d.x <= visBounds.maxX && d.y + h >= visBounds.minY && d.y <= visBounds.maxY;
     });
-  }, [drafts, draggingId, getHeight, visBounds]);
+  }, [canvasDrafts, draggingId, getHeight, visBounds]);
 
   const visibleServerIdSet = useMemo(() => new Set(visibleServerCards.map((c) => c.card_id)), [visibleServerCards]);
   const visibleLiveIdSet = useMemo(() => new Set(visibleLiveNodes.map((n) => n.id)), [visibleLiveNodes]);
@@ -2090,14 +2105,27 @@ export function CanvasView({
     }
   }, [selectedEdge, effectiveCanvasId, onRefreshGraph, onToast, t]);
 
+  const frozenPointersByCardId = useMemo(() => {
+    const map = new Map<string, typeof pointerEdges>();
+    for (const pe of pointerEdges) {
+      if (pe.target_deleted || !liveNodeById.has(pe.from_block_id)) {
+        const list = map.get(pe.to_card_id) || [];
+        list.push(pe);
+        map.set(pe.to_card_id, list);
+      }
+    }
+    return map;
+  }, [pointerEdges, liveNodeById]);
+
   const gridSize = Math.max(12, Math.round(24 * cam.scale));
   const bgPos = `${Math.round(cam.tx)}px ${Math.round(cam.ty)}px`;
-  const totalCount = cards.length + liveNodes.length + drafts.length;
+  const totalCount = cards.length + liveNodes.length + canvasDrafts.length;
 
   const builtinPalette: Array<{ kind: PaletteKind; label: string; tip: string; icon: IconName; accent?: boolean }> = [
     { kind: "doc", label: locale === "zh" ? "文档" : "Doc", tip: t("Drag or click to add a live Markdown note"), icon: "fileText" },
     { kind: "artifact", label: t("Artifact"), tip: t("Drag or click to add a live HTML, Slides, Markdown, or SVG Artifact"), icon: "spark" },
     { kind: "csv", label: "CSV", tip: t("Drag or click to add an inline data table"), icon: "table" },
+    { kind: "tsv", label: "TSV", tip: locale === "zh" ? "拖放或点击添加 TSV 制表符表格" : "Drag or click to add an inline TSV table", icon: "table" },
     { kind: "file", label: locale === "zh" ? "文件" : "File", tip: t("Drag or click to attach images or files"), icon: "paperclip" },
     { kind: "canvas", label: locale === "zh" ? "子画布" : "Sub-Canvas", tip: locale === "zh" ? "创建嵌套子画布入口" : "Add a nested sub-canvas portal", icon: "network" },
     { kind: "draft_turn", label: t("Ask AI"), tip: t("Drag onto canvas to ask AI (wires to notes, artifacts, or prior turns)"), icon: "chat", accent: true },
@@ -2179,8 +2207,11 @@ export function CanvasView({
           onLocateOnBoard={(blkId) => {
             switchCanvasSubMode("board");
             setSelectedCardId(blkId);
-            setFlashCardId(blkId);
-            window.setTimeout(() => setFlashCardId((cur) => (cur === blkId ? null : cur)), 1400);
+            requestAnimationFrame(() => {
+              requestAnimationFrame(() => {
+                flyToAny(blkId);
+              });
+            });
           }}
           onReferenceBlock={(blk) => {
             if (onReferenceBlock) {
@@ -2278,6 +2309,26 @@ export function CanvasView({
                 pe.direction === "out"
                   ? bezierEdgePath(cp, CARD_W, ch, bp, bs.w, bh)
                   : bezierEdgePath(bp, bs.w, bh, cp, CARD_W, ch);
+              const mx =
+                pe.direction === "out"
+                  ? (cp.x + CARD_W / 2 + bp.x + bs.w / 2) / 2
+                  : (bp.x + bs.w / 2 + cp.x + CARD_W / 2) / 2;
+              const my =
+                pe.direction === "out"
+                  ? (cp.y + ch + bp.y) / 2
+                  : (bp.y + bh + cp.y) / 2;
+              const badgeText = pe.target_deleted
+                ? locale === "zh" ? "已冻结" : "Frozen"
+                : pe.stale
+                  ? locale === "zh" ? "有更新" : "Updated"
+                  : pe.watch_muted
+                    ? locale === "zh" ? "已静音" : "Muted"
+                    : "";
+              const badgeCls = pe.target_deleted
+                ? "is-frozen"
+                : pe.stale
+                  ? "is-stale"
+                  : "is-muted";
               return (
                 <g key={`ptr:${pe.pointer_id}`}>
                   <path
@@ -2297,6 +2348,22 @@ export function CanvasView({
                       {`${pe.direction === "out" ? "OUT" : "IN"} · ${pe.target_title}${pe.target_deleted ? " (deleted)" : pe.stale ? " (stale)" : ""} — Click to inspect snapshot`}
                     </title>
                   </path>
+                  {badgeText && (
+                    <g
+                      class={`canvas-ptr-badge ${badgeCls}`}
+                      transform={`translate(${Math.round(mx)}, ${Math.round(my)})`}
+                      style="cursor:pointer"
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        setInspectPointerId(pe.pointer_id);
+                      }}
+                    >
+                      <rect x={-26} y={-10} width={52} height={20} rx={10} />
+                      <text text-anchor="middle" dy="0.35em" font-size="10">
+                        {badgeText}
+                      </text>
+                    </g>
+                  )}
                 </g>
               );
             })}
@@ -2368,7 +2435,7 @@ export function CanvasView({
             })}
 
             {/* Draft QA incoming wires (from commits AND from live nodes) */}
-            {drafts.map((d) => {
+            {canvasDrafts.map((d) => {
               const th = getHeight(d.id, estDraftHeight(d));
               const els: ComponentChildren[] = [];
               d.parentIds.forEach((pid, ord) => {
@@ -2841,6 +2908,28 @@ export function CanvasView({
                         </p>
                       )}
                     </div>
+
+                    {(frozenPointersByCardId.get(card.card_id)?.length ?? 0) > 0 && (
+                      <div class="canvas-frozen-ptrs">
+                        {frozenPointersByCardId.get(card.card_id)!.map((fp) => (
+                          <button
+                            key={fp.pointer_id}
+                            type="button"
+                            class="canvas-frozen-ptr-chip"
+                            title={locale === "zh" ? "原块已删除或位于其他画布 — 点击查看冻结快照" : "Block deleted or on another canvas — click to inspect frozen snapshot"}
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setInspectPointerId(fp.pointer_id);
+                            }}
+                          >
+                            <Icon n="archive" s={11} />
+                            <span class="truncate">{fp.target_title || fp.from_block_id}</span>
+                            <span class="xs muted">{fp.target_deleted ? (locale === "zh" ? "已冻结" : "Frozen") : (locale === "zh" ? "快照" : "Snap")}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
 
                     <div class="canvas-card-foot">
                       <div class="canvas-card-meta mono">
@@ -3325,6 +3414,18 @@ export function CanvasView({
               >
                 <Icon n="table" s={14} />
                 <span>{locale === "zh" ? "新建 CSV" : "New CSV"}</span>
+              </button>
+              <button
+                type="button"
+                class="btn-ghost btn-sm"
+                onClick={() => {
+                  const rect = viewportRef.current?.getBoundingClientRect();
+                  const w = rect ? screenToWorld(rect.left + rect.width / 2, rect.top + rect.height / 2) : { x: 160, y: 120 };
+                  void createLiveNodeAt("tsv", { x: w.x - 190, y: w.y - 110 });
+                }}
+              >
+                <Icon n="table" s={14} />
+                <span>{locale === "zh" ? "新建 TSV" : "New TSV"}</span>
               </button>
             </div>
             {err && <div class="err-inline small">{err}</div>}

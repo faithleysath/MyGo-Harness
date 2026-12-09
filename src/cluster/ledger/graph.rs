@@ -25,7 +25,15 @@ pub fn merge_attachment_refs(conn: &Connection, refs: &[AttachmentRef]) -> Resul
         if r.byte_len <= 0 || r.byte_len > crate::media::MAX_ATTACHMENT_BYTES as i64 {
             return Err(Error::bad("invalid attachment metadata byte_len"));
         }
-        let present = blobs::blob_present(conn, &r.content_hash, Some(r.byte_len))?;
+        let mut present = blobs::blob_present(conn, &r.content_hash, Some(r.byte_len))?;
+        if !present
+            && let Some(ref data) = r.blob_data
+            && data.len() as i64 == r.byte_len
+            && *blake3::hash(data).as_bytes() == r.content_hash
+        {
+            blobs::store_bytes(conn, data)?;
+            present = true;
+        }
         let inserted = conn
             .prepare_cached(
                 "INSERT INTO attachments(id, mime_type, filename, content_hash, byte_len, vfs_path, created_at, local_present)
@@ -969,8 +977,12 @@ pub fn read_graph_delta(
     let ids: Vec<_> = referenced_attachments.into_iter().collect();
     delta.attachments = page_rows(
         conn,
-        "SELECT a.id,mime_type,filename,content_hash,byte_len,vfs_path,j.key
-         FROM json_each(?1) j CROSS JOIN attachments a WHERE a.id=j.value",
+        "SELECT a.id,a.mime_type,a.filename,a.content_hash,a.byte_len,a.vfs_path,
+                CASE WHEN a.byte_len <= 65536 THEN b.data ELSE NULL END,
+                j.key
+         FROM json_each(?1) j
+         CROSS JOIN attachments a ON a.id=j.value
+         LEFT JOIN blobs b ON b.content_hash=a.content_hash",
         &ids,
         |r| {
             Ok(AttachmentRef {
@@ -980,6 +992,7 @@ pub fn read_graph_delta(
                 content_hash: r.get(3)?,
                 byte_len: r.get(4)?,
                 vfs_path: r.get(5)?,
+                blob_data: r.get(6)?,
             })
         },
     )?;

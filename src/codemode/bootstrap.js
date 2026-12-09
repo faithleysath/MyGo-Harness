@@ -369,6 +369,9 @@
             async snapshots(path = '/') { return call('vfs.snapshots', { path: String(path) }); },
             async snapshot(path, label) { return call('vfs.snapshot', { path: String(path), label }); },
             async restore(snapshotId) { return call('vfs.restore', { snapshotId: String(snapshotId) }); },
+            async fork(snapshotId, destPath) {
+                return call('vfs.fork', { snapshotId: String(snapshotId), destPath: String(destPath) });
+            },
         }),
         blocks: Object.freeze({
             async kinds() { return call('blocks.kinds', {}); },

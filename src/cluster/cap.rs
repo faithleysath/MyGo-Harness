@@ -789,13 +789,22 @@ impl CapServer {
         call_cancel: CancellationToken,
     ) {
         let (stdin_vec, _stdin_permit) = unzip_permitted(stdin);
-        let (program, argv, cwd) = match cm_io::validate_command(&self.app, &args) {
+        let (program, argv, mut cwd) = match cm_io::validate_command(&self.app, &args) {
             Ok(validated) => validated,
             Err(e) => {
                 Self::send_err(&mut send, HostError::from(e)).await;
                 return;
             }
         };
+        let mut effective_args = args.clone();
+        let mount_ctx =
+            match cm_io::prepare_vfs_mount(&self.app, &args, &mut cwd, &mut effective_args).await {
+                Ok(m) => m,
+                Err(e) => {
+                    Self::send_err(&mut send, HostError::from(e)).await;
+                    return;
+                }
+            };
         let cwd_str = cwd.to_string_lossy().into_owned();
         if write_cap_frame(
             &mut send,
@@ -830,7 +839,13 @@ impl CapServer {
         let mut cmd_handle = self.app.workers.spawn(async move {
             let preview = CommandPreview::Remote(&cmd_progress);
             cm_io::execute_command_validated(
-                &program, &argv, &cwd, &args, stdin_vec, cmd_cancel, &preview,
+                &program,
+                &argv,
+                &cwd,
+                &effective_args,
+                stdin_vec,
+                cmd_cancel,
+                &preview,
             )
             .await
         });
@@ -875,11 +890,18 @@ impl CapServer {
             }
         };
 
-        let result = match cmd_res {
+        let mut result = match cmd_res {
             Ok(Ok(val)) => Ok(val),
             Ok(Err(e)) => Err(HostError::from(e)),
             Err(e) => Err(HostError::from(format!("proc.exec worker panicked: {e}"))),
         };
+        if let Ok(ref mut val) = result {
+            if let Err(e) = cm_io::finalize_vfs_mount(&self.app, mount_ctx, val).await {
+                result = Err(HostError::from(e));
+            }
+        } else {
+            drop(mount_ctx);
+        }
         match result {
             Ok(val) => {
                 let stdout_bytes = val

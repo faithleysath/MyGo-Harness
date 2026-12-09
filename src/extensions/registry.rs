@@ -359,6 +359,13 @@ fn apply_local_ceiling(perms: &mut HashSet<String>, ceiling: &LocalCapCeiling) {
     if !ceiling.allowed_provide.mygo_api {
         perms.remove("mygo.api");
     }
+    if !ceiling.allowed_provide.http {
+        perms.remove("http.outbound");
+        perms.remove("http.routes");
+    }
+    if !ceiling.allowed_provide.ext {
+        perms.remove("codemode.module");
+    }
 }
 
 pub(super) fn encode_file_value(bytes: &[u8]) -> Value {

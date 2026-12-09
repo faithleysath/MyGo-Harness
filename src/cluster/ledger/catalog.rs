@@ -1394,10 +1394,16 @@ pub fn apply_catalog_delta(
                 mark_cat(merge_model_wire(tx, m)?.0);
             }
             for e in &delta.extensions {
-                mark_cat(merge_extension_wire(tx, e)?);
+                if merge_extension_wire(tx, e)? {
+                    mark_cat(true);
+                    out.extensions_changed = true;
+                }
             }
             for f in &delta.extension_files {
-                mark_cat(merge_extension_file_wire(tx, f)?);
+                if merge_extension_file_wire(tx, f)? {
+                    mark_cat(true);
+                    out.extensions_changed = true;
+                }
             }
             for kv in &delta.ext_kv {
                 mark_cat(merge_ext_kv_wire(tx, kv)?);
@@ -1441,36 +1447,45 @@ pub fn apply_catalog_delta(
                 if merge_vfs_entry_wire(tx, ve)? {
                     out.changed = true;
                     out.notify_catalog = true;
+                    out.vfs_changed = true;
+                    if ve.path.starts_with("/skills/") || ve.path == "/skills" {
+                        out.skills_changed = true;
+                    }
                 }
             }
             for snap in &delta.vfs_snapshots {
                 if merge_vfs_snapshot_wire(tx, snap)? {
                     out.changed = true;
                     out.notify_catalog = true;
+                    out.vfs_changed = true;
                 }
             }
             for blk in &delta.blocks {
                 if merge_block_wire(tx, blk)? {
                     out.changed = true;
                     out.notify_catalog = true;
+                    out.blocks_changed = true;
                 }
             }
             for pl in &delta.canvas_placements {
                 if merge_canvas_placement_wire(tx, pl)? {
                     out.changed = true;
                     out.notify_catalog = true;
+                    out.blocks_changed = true;
                 }
             }
             for bc in &delta.block_comments {
                 if merge_block_comment_wire(tx, bc)? {
                     out.changed = true;
                     out.notify_catalog = true;
+                    out.blocks_changed = true;
                 }
             }
             for lnk in &delta.canvas_links {
                 if merge_canvas_link_wire(tx, lnk)? {
                     out.changed = true;
                     out.notify_catalog = true;
+                    out.blocks_changed = true;
                 }
             }
             let mut origin_ok_cache: HashMap<String, bool> = HashMap::new();
@@ -1832,8 +1847,11 @@ pub fn read_catalog_delta(
         push_cat(
             size_sql!(
                 has_octet_length,
-                "SELECT ext_id, key, sync_rev, octet_length(value_json) + 256
-                 FROM ext_kv WHERE sync_rev > ?1 ORDER BY sync_rev ASC, ext_id ASC, key ASC LIMIT (?2+0)"
+                "SELECT k.ext_id, k.key, k.sync_rev, octet_length(k.value_json) + 256
+                 FROM ext_kv k
+                 JOIN extensions e ON e.id = k.ext_id
+                 WHERE e.scope = 'cluster' AND k.sync_rev > ?1
+                 ORDER BY k.sync_rev ASC, k.ext_id ASC, k.key ASC LIMIT (?2+0)"
             ),
             |r| Ok(CatalogMeta { sync_rev: r.get(2)?, est_bytes: est_wire_bytes(r.get(3)?, 256, 2, 192), key: CatalogKey::ExtKv(r.get(0)?, r.get(1)?) }),
         )?;
@@ -1883,8 +1901,12 @@ pub fn read_catalog_delta(
         push_cat(
             size_sql!(
                 has_octet_length,
-                "SELECT id, sync_rev, octet_length(title) + octet_length(props_json) + 384
-                 FROM blocks WHERE sync_rev > ?1 ORDER BY sync_rev ASC, id ASC LIMIT (?2+0)"
+                "SELECT b.id, b.sync_rev,
+                        octet_length(b.title) + octet_length(b.props_json)
+                        + CASE WHEN bl.byte_len IS NOT NULL AND bl.byte_len <= 65536 THEN bl.byte_len ELSE 0 END + 384
+                 FROM blocks b
+                 LEFT JOIN blobs bl ON bl.content_hash = b.blob_hash
+                 WHERE b.sync_rev > ?1 ORDER BY b.sync_rev ASC, b.id ASC LIMIT (?2+0)"
             ),
             |r| {
                 Ok(CatalogMeta {

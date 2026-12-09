@@ -1,6 +1,6 @@
 import type { Node as PMNode } from "prosemirror-model";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { acquireBlockFileUrl, apiFetch, downloadAuthPath, errorMessage, formatBytesCompact } from "./api.ts";
+import { acquireBlockFileUrl, apiFetch, downloadAuthPath, errorMessage, formatBytesCompact, saveBlockToVfs } from "./api.ts";
 import { ArtifactPreview } from "./ArtifactPreview.tsx";
 import { formatRelTimeLoc, statusText, useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
@@ -637,7 +637,9 @@ export function CanvasOutlineView({
                 const artifactType =
                   typeof blk.props?.artifact_type === "string" ? blk.props.artifact_type : "html";
                 const entryFile =
-                  typeof blk.props?.entry_file === "string" ? blk.props.entry_file : "index.html";
+                  (typeof blk.props?.entry === "string" && blk.props.entry) ||
+                  (typeof blk.props?.entry_file === "string" && blk.props.entry_file) ||
+                  "index.html";
 
                 return (
                   <article key={blk.id} id={`outline-blk-${blk.id}`} class="outline-doc-flow">
@@ -666,6 +668,27 @@ export function CanvasOutlineView({
                         )}
                       </div>
                       <div class="outline-doc-tools">
+                        {blk.kind === "file" && blk.blob_hash && !blk.vfs_path && (
+                          <button
+                            type="button"
+                            class="doc-bar-btn is-compact"
+                            title={zh ? "保存到 VFS（自动集群同步）" : "Save to VFS (cluster-synced)"}
+                            onClick={async () => {
+                              const cleanName = (fileName || blk.title || `file-${blk.id.slice(-6)}`).replace(/[/\\]/g, "_");
+                              const dest = `/files/${cleanName}`;
+                              try {
+                                await saveBlockToVfs(blk.id, dest);
+                                onRefreshGraph();
+                                onToast(zh ? `已保存到 VFS: ${dest}` : `Saved to VFS: ${dest}`, "ok");
+                              } catch (err) {
+                                onToast(errorMessage(err), "danger");
+                              }
+                            }}
+                          >
+                            <Icon n="folderPlus" s={11} />
+                            <span>{zh ? "存到 VFS" : "Save to VFS"}</span>
+                          </button>
+                        )}
                         {blk.kind === "artifact" && (
                           <button
                             type="button"

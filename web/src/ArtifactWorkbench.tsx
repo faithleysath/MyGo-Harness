@@ -105,6 +105,9 @@ export function ArtifactWorkbench({
   const [sendingAgent, setSendingAgent] = useState(false);
   const [forking, setForking] = useState(false);
   const [snapshotting, setSnapshotting] = useState(false);
+  const [replyingId, setReplyingId] = useState<string | null>(null);
+  const [replyDraft, setReplyDraft] = useState("");
+  const [savingReply, setSavingReply] = useState(false);
 
   const node = detail?.block ?? null;
   const vfsDir =
@@ -967,6 +970,24 @@ export function ArtifactWorkbench({
                           <button
                             type="button"
                             class="btn-icon btn-xs"
+                            title={locale === "zh" ? "回复批注" : "Reply"}
+                            aria-label={locale === "zh" ? "回复批注" : "Reply"}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (replyingId === c.id) {
+                                setReplyingId(null);
+                                setReplyDraft("");
+                              } else {
+                                setReplyingId(c.id);
+                                setReplyDraft(c.reply || "");
+                              }
+                            }}
+                          >
+                            <Icon n="message" s={12} />
+                          </button>
+                          <button
+                            type="button"
+                            class="btn-icon btn-xs"
                             title={c.status === "open" ? t("Resolve") : t("Reopen")}
                             aria-label={c.status === "open" ? t("Resolve") : t("Reopen")}
                             onClick={(e) => {
@@ -993,8 +1014,86 @@ export function ArtifactWorkbench({
                       <p class="wb-comment-body">{c.body}</p>
                       {c.reply && (
                         <div class="wb-comment-reply">
-                          <span class="xs" style="font-weight:600;color:var(--accent)">{t("AI")}:</span>{" "}
+                          <span class="xs" style="font-weight:600;color:var(--accent)">
+                            {locale === "zh" ? "回复" : "Reply"}:
+                          </span>{" "}
                           <span>{c.reply}</span>
+                        </div>
+                      )}
+                      {c.resolved_by_commit_id && (
+                        <div class="xs muted mono" style="margin-top:4px">
+                          ✓ {locale === "zh" ? "由提交解决" : "Resolved by"} {c.resolved_by_commit_id}
+                        </div>
+                      )}
+                      {replyingId === c.id && (
+                        <div class="doc-comment-reply-box" onClick={(e) => e.stopPropagation()}>
+                          <input
+                            type="text"
+                            class="canvas-inline-input"
+                            autoFocus
+                            value={replyDraft}
+                            placeholder={locale === "zh" ? "输入回复内容…" : "Write a reply…"}
+                            onInput={(e) => setReplyDraft(e.currentTarget.value)}
+                            onKeyDown={async (e) => {
+                              if (e.key === "Enter" && !ime.isImeEnter(e) && replyDraft.trim() && !savingReply) {
+                                e.preventDefault();
+                                setSavingReply(true);
+                                try {
+                                  await apiFetch(`/blocks/comments/${encodeURIComponent(c.id)}`, {
+                                    method: "PATCH",
+                                    body: { reply: replyDraft.trim() },
+                                  });
+                                  setReplyingId(null);
+                                  setReplyDraft("");
+                                  onRefreshGraph();
+                                  await loadAll();
+                                } catch (err) {
+                                  onToast(errorMessage(err), "danger");
+                                } finally {
+                                  setSavingReply(false);
+                                }
+                              } else if (e.key === "Escape") {
+                                setReplyingId(null);
+                                setReplyDraft("");
+                              }
+                            }}
+                          />
+                          <div class="row gap-1" style="justify-content:flex-end">
+                            <button
+                              type="button"
+                              class="btn-ghost btn-xs"
+                              onClick={() => {
+                                setReplyingId(null);
+                                setReplyDraft("");
+                              }}
+                            >
+                              {locale === "zh" ? "取消" : "Cancel"}
+                            </button>
+                            <button
+                              type="button"
+                              class="btn-primary btn-xs"
+                              disabled={savingReply || !replyDraft.trim()}
+                              onClick={async () => {
+                                setSavingReply(true);
+                                try {
+                                  await apiFetch(`/blocks/comments/${encodeURIComponent(c.id)}`, {
+                                    method: "PATCH",
+                                    body: { reply: replyDraft.trim() },
+                                  });
+                                  setReplyingId(null);
+                                  setReplyDraft("");
+                                  onRefreshGraph();
+                                  await loadAll();
+                                } catch (err) {
+                                  onToast(errorMessage(err), "danger");
+                                } finally {
+                                  setSavingReply(false);
+                                }
+                              }}
+                            >
+                              {locale === "zh" ? "保存回复" : "Save"}
+                            </button>
+                          </div>
                         </div>
                       )}
                       <div class="wb-comment-meta xs muted">

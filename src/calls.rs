@@ -16,7 +16,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 // Called inside the transaction which pins the branch's input prefix.
-pub fn begin(tx: &mut DbTx<'_>, bid: BranchId, end: i64) -> Result<Input> {
+pub fn begin(
+    tx: &mut DbTx<'_>,
+    bid: BranchId,
+    end: i64,
+    ceiling: &crate::cluster::gov::LocalCapCeiling,
+) -> Result<Input> {
     let (
         model_id,
         provider_id,
@@ -71,7 +76,7 @@ pub fn begin(tx: &mut DbTx<'_>, bid: BranchId, end: i64) -> Result<Input> {
     } else {
         None
     };
-    let (system_prompt, system_hash) = crate::graph::effective_system_prompt(tx, bid)?;
+    let (system_prompt, system_hash) = crate::graph::effective_system_prompt(tx, bid, ceiling)?;
     let (available, modalities, efforts, ttls) = capabilities?;
     crate::catalog::check_capabilities(
         model_id,

@@ -2,6 +2,7 @@ import { useEffect, useState } from "preact/hooks";
 import { errorMessage, formatTokens, getContextPreview } from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
+import { Markdown } from "./markdown.tsx";
 import type { ContextPreviewResp, ContextPreviewSegment } from "./types.ts";
 import { ModalDialog } from "./ui.tsx";
 
@@ -9,6 +10,8 @@ export interface ContextXRayModalProps {
   branchId: string;
   onClose: () => void;
   onOpenBlock?: (blockId: string) => void;
+  onJumpToItem?: (itemId: string) => void;
+  onLocateTurn?: (turnId: string) => void;
 }
 
 function categoryMeta(cat: string, zh: boolean): { label: string; color: string } {
@@ -32,13 +35,26 @@ function categoryMeta(cat: string, zh: boolean): { label: string; color: string 
   }
 }
 
-export function ContextXRayModal({ branchId, onClose, onOpenBlock }: ContextXRayModalProps) {
+function pctLabel(tok: number, total: number): string {
+  if (total <= 0 || tok <= 0) return "0%";
+  const p = (tok / total) * 100;
+  return p < 0.1 ? "<0.1%" : `${p.toFixed(1)}%`;
+}
+
+export function ContextXRayModal({
+  branchId,
+  onClose,
+  onOpenBlock,
+  onJumpToItem,
+  onLocateTurn,
+}: ContextXRayModalProps) {
   const { locale } = useI18n();
   const zh = locale === "zh";
   const [data, setData] = useState<ContextPreviewResp | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(["sys-0"]));
+  const [rawKeys, setRawKeys] = useState<Set<string>>(() => new Set());
   const [filterCat, setFilterCat] = useState<string>("all");
 
   const load = () => {
@@ -56,6 +72,15 @@ export function ContextXRayModal({ branchId, onClose, onOpenBlock }: ContextXRay
 
   const toggle = (key: string) => {
     setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const toggleRaw = (key: string) => {
+    setRawKeys((prev) => {
       const next = new Set(prev);
       if (next.has(key)) next.delete(key);
       else next.add(key);
@@ -152,28 +177,28 @@ export function ContextXRayModal({ branchId, onClose, onOpenBlock }: ContextXRay
                         width: `${Math.max(1.5, (seg.val / denom) * 100)}%`,
                         background: seg.color,
                       }}
-                      title={`${seg.label}: ~${formatTokens(seg.val)} tokens`}
+                      title={`${seg.label}: ~${formatTokens(seg.val)} tokens (${pctLabel(seg.val, denom)})`}
                     />
                   ))}
               </div>
               <div class="xray-budget-legend">
                 <span>
-                  <i style={{ background: "#3b82f6" }} /> {zh ? "系统" : "System"} {formatTokens(budget.system_tokens)}
+                  <i style={{ background: "#3b82f6" }} /> {zh ? "系统" : "System"} {formatTokens(budget.system_tokens)} ({pctLabel(budget.system_tokens, denom)})
                 </span>
                 <span>
-                  <i style={{ background: "#6366f1" }} /> {zh ? "工具" : "Tools"} {formatTokens(budget.tools_tokens)}
+                  <i style={{ background: "#6366f1" }} /> {zh ? "工具" : "Tools"} {formatTokens(budget.tools_tokens)} ({pctLabel(budget.tools_tokens, denom)})
                 </span>
                 <span>
                   <i style={{ background: "#8b5cf6" }} /> {zh ? "指针/增量" : "Pointers/Deltas"}{" "}
-                  {formatTokens(budget.pointers_and_deltas_tokens)}
+                  {formatTokens(budget.pointers_and_deltas_tokens)} ({pctLabel(budget.pointers_and_deltas_tokens, denom)})
                 </span>
                 <span>
-                  <i style={{ background: "#10b981" }} /> {zh ? "历史" : "History"} {formatTokens(budget.history_tokens)}
+                  <i style={{ background: "#10b981" }} /> {zh ? "历史" : "History"} {formatTokens(budget.history_tokens)} ({pctLabel(budget.history_tokens, denom)})
                 </span>
                 {budget.ephemeral_tokens > 0 && (
                   <span>
                     <i style={{ background: "#ec4899" }} /> {zh ? "临时" : "Ephemeral"}{" "}
-                    {formatTokens(budget.ephemeral_tokens)}
+                    {formatTokens(budget.ephemeral_tokens)} ({pctLabel(budget.ephemeral_tokens, denom)})
                   </span>
                 )}
                 <span class="xray-cache-pill">
@@ -198,6 +223,7 @@ export function ContextXRayModal({ branchId, onClose, onOpenBlock }: ContextXRay
               {data.system_segments.map((ss, idx) => {
                 const key = `sys-${idx}`;
                 const open = expanded.has(key);
+                const isRaw = rawKeys.has(key);
                 return (
                   <div key={key} class="xray-seg-card cached">
                     <div class="xray-seg-head" onClick={() => toggle(key)}>
@@ -209,9 +235,32 @@ export function ContextXRayModal({ branchId, onClose, onOpenBlock }: ContextXRay
                         <strong>{ss.label}</strong>
                         <span class="muted text-xs mono">{ss.source}</span>
                       </div>
-                      <span class="mono text-xs muted">~{formatTokens(ss.est_tokens)} tok</span>
+                      <div class="row gap-2">
+                        {open && (
+                          <button
+                            type="button"
+                            class="btn-ghost btn-xs"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleRaw(key);
+                            }}
+                          >
+                            {isRaw ? "Markdown" : "Raw"}
+                          </button>
+                        )}
+                        <span class="mono text-xs muted">
+                          ~{formatTokens(ss.est_tokens)} tok · {pctLabel(ss.est_tokens, denom)}
+                        </span>
+                      </div>
                     </div>
-                    {open && <pre class="xray-seg-pre">{ss.text}</pre>}
+                    {open &&
+                      (isRaw ? (
+                        <pre class="xray-seg-pre">{ss.text}</pre>
+                      ) : (
+                        <div class="xray-seg-md">
+                          <Markdown text={ss.text} />
+                        </div>
+                      ))}
                   </div>
                 );
               })}
@@ -225,7 +274,9 @@ export function ContextXRayModal({ branchId, onClose, onOpenBlock }: ContextXRay
                     </span>
                     <strong>{data.tools_summary.map((t) => t.name).join(", ")}</strong>
                   </div>
-                  <span class="mono text-xs muted">~{formatTokens(budget.tools_tokens)} tok</span>
+                  <span class="mono text-xs muted">
+                    ~{formatTokens(budget.tools_tokens)} tok · {pctLabel(budget.tools_tokens, denom)}
+                  </span>
                 </div>
                 {expanded.has("tools") && (
                   <div class="xray-tools-list">
@@ -233,7 +284,9 @@ export function ContextXRayModal({ branchId, onClose, onOpenBlock }: ContextXRay
                       <div key={tool.name} class="xray-tool-item">
                         <div class="row justify-between">
                           <code class="mono">{tool.name}</code>
-                          <span class="mono text-xs muted">~{formatTokens(tool.est_tokens)} tok</span>
+                          <span class="mono text-xs muted">
+                            ~{formatTokens(tool.est_tokens)} tok · {pctLabel(tool.est_tokens, denom)}
+                          </span>
                         </div>
                         <div class="muted text-xs" style={{ marginTop: 4, whiteSpace: "pre-wrap" }}>
                           {tool.description}
@@ -279,6 +332,7 @@ export function ContextXRayModal({ branchId, onClose, onOpenBlock }: ContextXRay
                 filteredSegments.map((seg) => {
                   const key = `seg-${seg.index}`;
                   const open = expanded.has(key);
+                  const isRaw = rawKeys.has(key);
                   const meta = categoryMeta(seg.category, zh);
                   const showCacheLineAfter =
                     filterCat === "all" && cacheBreakIdx !== null && seg.index === cacheBreakIdx;
@@ -286,7 +340,7 @@ export function ContextXRayModal({ branchId, onClose, onOpenBlock }: ContextXRay
                     <div key={key}>
                       <div class={`xray-seg-card ${seg.cached ? "cached" : "uncached"}`}>
                         <div class="xray-seg-head" onClick={() => toggle(key)}>
-                          <div class="row gap-2" style={{ minWidth: 0 }}>
+                          <div class="row gap-2" style={{ minWidth: 0, flexWrap: "wrap" }}>
                             <Icon n={open ? "chevronDown" : "chevron"} s={13} />
                             <span class="mono text-xs muted">#{seg.index + 1}</span>
                             <span
@@ -300,23 +354,67 @@ export function ContextXRayModal({ branchId, onClose, onOpenBlock }: ContextXRay
                             {seg.block_id && onOpenBlock && (
                               <button
                                 type="button"
-                                class="btn-ghost btn-xs"
+                                class="btn-ghost btn-xs mono"
+                                title={zh ? "打开关联 Block" : "Open linked block"}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   onOpenBlock(seg.block_id!);
                                 }}
                               >
-                                {seg.block_id}
+                                <Icon n="box" s={11} /> {seg.block_id}
+                              </button>
+                            )}
+                            {seg.pointer_id && !seg.block_id && (
+                              <span class="pill xs mono">{seg.pointer_id}</span>
+                            )}
+                            {seg.item_id && onJumpToItem && (
+                              <button
+                                type="button"
+                                class="btn-ghost btn-xs"
+                                title={zh ? "跳转到对话中的该消息" : "Jump to message in chat"}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onJumpToItem(seg.item_id!);
+                                }}
+                              >
+                                <Icon n="message" s={11} /> {zh ? "定位消息" : "Message"}
+                              </button>
+                            )}
+                            {seg.turn_id && onLocateTurn && (
+                              <button
+                                type="button"
+                                class="btn-ghost btn-xs"
+                                title={zh ? "在画布上定位此轮卡片" : "Locate turn card on canvas"}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onLocateTurn(seg.turn_id!);
+                                }}
+                              >
+                                <Icon n="network" s={11} /> {zh ? "画布卡片" : "Turn"}
                               </button>
                             )}
                           </div>
                           <div class="row gap-2">
+                            {open && (
+                              <button
+                                type="button"
+                                class="btn-ghost btn-xs"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleRaw(key);
+                                }}
+                              >
+                                {isRaw ? "Markdown" : "Raw"}
+                              </button>
+                            )}
                             {seg.cached && (
                               <span class="text-xs" style={{ color: "#10b981" }} title="Prompt cache hit">
                                 ⚡
                               </span>
                             )}
-                            <span class="mono text-xs muted">~{formatTokens(seg.est_tokens)} tok</span>
+                            <span class="mono text-xs muted">
+                              ~{formatTokens(seg.est_tokens)} tok · {pctLabel(seg.est_tokens, denom)}
+                            </span>
                           </div>
                         </div>
 
@@ -325,7 +423,7 @@ export function ContextXRayModal({ branchId, onClose, onOpenBlock }: ContextXRay
                             {seg.media_items.map((m, mi) => (
                               <div
                                 key={mi}
-                                class={`xray-media-badge ${m.degraded ? "degraded" : "inline"}`}
+                                class={`xray-media-badge ${m.degraded ? "is-degraded" : "is-inline"}`}
                                 title={m.note || ""}
                               >
                                 <Icon n={m.degraded ? "fileText" : "image"} s={11} />
@@ -346,11 +444,16 @@ export function ContextXRayModal({ branchId, onClose, onOpenBlock }: ContextXRay
                           </div>
                         )}
 
-                        {open && (
-                          <pre class="xray-seg-pre">
-                            {seg.content_preview || (zh ? "(空内容)" : "(empty)")}
-                          </pre>
-                        )}
+                        {open &&
+                          (isRaw ? (
+                            <pre class="xray-seg-pre">
+                              {seg.content_preview || (zh ? "(空内容)" : "(empty)")}
+                            </pre>
+                          ) : (
+                            <div class="xray-seg-md">
+                              <Markdown text={seg.content_preview || (zh ? "(空内容)" : "(empty)")} />
+                            </div>
+                          ))}
                       </div>
 
                       {showCacheLineAfter && (

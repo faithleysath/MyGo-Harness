@@ -5,7 +5,7 @@ use axum::{
     body::{Body, Bytes},
     extract::{Path, State},
     http::{HeaderValue, StatusCode, header},
-    response::{IntoResponse, Response},
+    response::Response,
     routing::get,
 };
 use futures_util::Stream;
@@ -220,9 +220,15 @@ pub fn gc_orphan_blobs(tx: &mut DbTx<'_>, cutoff_ms: i64, limit: usize) -> Resul
         }
     }
 
-    // Include any blob hashes embedded in frozen context_pointers snapshots or block props
-    {
-        let mut stmt = tx.prepare_cached("SELECT snapshot_payload FROM context_pointers")?;
+    // Include any blob hashes embedded in frozen context_pointers snapshots, block props,
+    // or direct blob_hash references in items/commits payloads.
+    for sql in [
+        "SELECT snapshot_payload FROM context_pointers",
+        "SELECT props_json FROM blocks WHERE deleted=0 AND props_json LIKE '%\"%'",
+        "SELECT payload FROM items WHERE payload LIKE '%blob_hash%' OR payload LIKE '%blob://%'",
+        "SELECT payload FROM commits WHERE payload IS NOT NULL AND (payload LIKE '%blob_hash%' OR payload LIKE '%blob://%')",
+    ] {
+        let mut stmt = tx.prepare_cached(sql)?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let raw: String = r.get(0)?;
@@ -230,11 +236,12 @@ pub fn gc_orphan_blobs(tx: &mut DbTx<'_>, cutoff_ms: i64, limit: usize) -> Resul
         }
     }
 
+    // Stream candidate rows without an arbitrary pre-filter LIMIT so live blobs never starve GC.
     let candidates: Vec<[u8; 32]> = {
         let mut stmt = tx.prepare_cached(
-            "SELECT content_hash FROM blobs WHERE created_at <= ?1 ORDER BY created_at ASC LIMIT ?2",
+            "SELECT content_hash FROM blobs WHERE created_at <= ?1 ORDER BY created_at ASC",
         )?;
-        let mut rows = stmt.query(params![cutoff_ms, (limit * 4).max(64) as i64])?;
+        let mut rows = stmt.query(params![cutoff_ms])?;
         let mut list = Vec::new();
         while let Some(r) = rows.next()? {
             let v: Vec<u8> = r.get(0)?;
@@ -322,6 +329,42 @@ struct BlobQuery {
     download: bool,
 }
 
+pub fn stream_blob_http_response(
+    db: crate::store::Db,
+    hash: [u8; 32],
+    total_len: usize,
+    mime_str: &str,
+    cache_control: &'static str,
+    download_filename: Option<&str>,
+) -> Response {
+    let mut res = Response::new(Body::from_stream(stream_blob_chunks(hash, total_len, db)));
+    *res.status_mut() = StatusCode::OK;
+    if let Ok(v) = HeaderValue::from_str(mime_str) {
+        res.headers_mut().insert(header::CONTENT_TYPE, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&total_len.to_string()) {
+        res.headers_mut().insert(header::CONTENT_LENGTH, v);
+    }
+    res.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    if let Some(name) = download_filename {
+        let disp = if !name.trim().is_empty() {
+            let safe = name.replace(['"', '\r', '\n', '\\'], "_");
+            format!("attachment; filename=\"{safe}\"")
+        } else {
+            "attachment".to_owned()
+        };
+        if let Ok(v) = HeaderValue::from_str(&disp) {
+            res.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+        }
+    }
+    res
+}
+
 async fn http_get_blob(
     State(app): State<App>,
     Path(raw_hash): Path<String>,
@@ -354,33 +397,17 @@ async fn http_get_blob(
         .filter(|s| !s.trim().is_empty())
         .or(fallback_mime.as_deref())
         .unwrap_or("application/octet-stream");
-    let mut res = Response::new(Body::from_stream(stream_blob_chunks(hash, total_len, app.db)));
-    *res.status_mut() = StatusCode::OK;
-    if let Ok(v) = HeaderValue::from_str(mime_str) {
-        res.headers_mut().insert(header::CONTENT_TYPE, v);
-    }
-    if let Ok(v) = HeaderValue::from_str(&total_len.to_string()) {
-        res.headers_mut().insert(header::CONTENT_LENGTH, v);
-    }
-    res.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    res.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=31536000, immutable"),
-    );
-    if q.download {
-        let disp = match q.filename.as_deref().filter(|s| !s.trim().is_empty()) {
-            Some(name) => {
-                let safe = name.replace(['"', '\r', '\n', '\\'], "_");
-                format!("attachment; filename=\"{safe}\"")
-            }
-            None => "attachment".to_owned(),
-        };
-        if let Ok(v) = HeaderValue::from_str(&disp) {
-            res.headers_mut().insert(header::CONTENT_DISPOSITION, v);
-        }
-    }
-    Ok(res.into_response())
+    let dl = if q.download {
+        Some(q.filename.as_deref().unwrap_or(""))
+    } else {
+        None
+    };
+    Ok(stream_blob_http_response(
+        app.db,
+        hash,
+        total_len,
+        mime_str,
+        "private, max-age=31536000, immutable",
+        dl,
+    ))
 }

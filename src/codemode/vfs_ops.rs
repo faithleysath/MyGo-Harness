@@ -328,6 +328,21 @@ pub async fn execute(
             let snap_id: VfsSnapshotId = req_str(&args, "snapshotId")?
                 .parse()
                 .map_err(|_| HostError::coded("EINVAL", "invalid vsn_ snapshot id"))?;
+            let snap_meta = host
+                .app
+                .db
+                .call(move |s| vfs::get_snapshot(&s.conn, snap_id))
+                .await
+                .map_err(|e| HostError::from(e.to_string()))?;
+            for f in &snap_meta.files {
+                if let Ok(h) = crate::blobs::hex_decode_32(&f.content_hash) {
+                    host.app
+                        .cluster
+                        .ensure_blob_data(h, Some(f.byte_len))
+                        .await
+                        .map_err(|e| HostError::from(e.to_string()))?;
+                }
+            }
             let snap = host
                 .app
                 .db
@@ -350,15 +365,54 @@ pub async fn execute(
                 serde_json::to_value(&snap).unwrap_or(Value::Null),
             ))
         }
+        "vfs.fork" => {
+            let snap_id: VfsSnapshotId = req_str(&args, "snapshotId")?
+                .parse()
+                .map_err(|_| HostError::coded("EINVAL", "invalid vsn_ snapshot id"))?;
+            let dest_path = req_str(&args, "destPath")?.to_owned();
+            let snap_meta = host
+                .app
+                .db
+                .call(move |s| vfs::get_snapshot(&s.conn, snap_id))
+                .await
+                .map_err(|e| HostError::from(e.to_string()))?;
+            for f in &snap_meta.files {
+                if let Ok(h) = crate::blobs::hex_decode_32(&f.content_hash) {
+                    host.app
+                        .cluster
+                        .ensure_blob_data(h, Some(f.byte_len))
+                        .await
+                        .map_err(|e| HostError::from(e.to_string()))?;
+                }
+            }
+            let dest_c = dest_path.clone();
+            let count = host
+                .app
+                .db
+                .write(
+                    move |tx| vfs::fork_snapshot(tx, snap_id, &dest_c),
+                    move |s, n| {
+                        s.publish_global(
+                            "vfs.updated",
+                            json!({ "path": &dest_path, "op": "fork", "snapshot_id": snap_id }),
+                        );
+                        Ok(n)
+                    },
+                )
+                .await
+                .map_err(|e| HostError::from(e.to_string()))?;
+            Ok(Reply::value(json!({ "snapshot_id": snap_id, "count": count })))
+        }
 
         // =====================================================================
         // Live Workspace Blocks (`blocks.*`)
         // =====================================================================
         "blocks.kinds" => {
+            let ceiling = host.app.cluster.net.local_cap_ceiling().clone();
             let kinds = host
                 .app
                 .db
-                .call(|s| blocks::list_block_kinds(&s.conn))
+                .call(move |s| blocks::list_block_kinds(&s.conn, &ceiling))
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
             Ok(Reply::value(

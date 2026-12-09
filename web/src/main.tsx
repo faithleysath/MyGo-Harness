@@ -7,6 +7,7 @@ import {
   consumeHashToken,
   copyText,
   errorMessage,
+  getContextPreview,
   nodeWebuiUrl,
   scopedStorageKey,
   setToken,
@@ -81,11 +82,14 @@ import { Timeline } from "./Timeline.tsx";
 import type {
   BlockDetailResp,
   BlockView,
+  BranchExtensionEntry,
   BranchInfo,
   CanvasTreeItem,
   ClusterStatus,
   ComposerNodeRef,
   ContextItem,
+  ContextPreviewResp,
+  ExtensionSummary,
   SseStatus,
   ThemePref,
   WorkspaceRoute,
@@ -280,6 +284,173 @@ function TokenGate({
   );
 }
 
+function resolveBranchExtState(
+  ext: ExtensionSummary,
+  branchEntries: BranchExtensionEntry[] | undefined
+): { mounted: boolean; mode: "default" | "pinned_on" | "pinned_off"; config?: Record<string, unknown> } {
+  for (const item of branchEntries || []) {
+    if (typeof item === "string") {
+      if (item === ext.id) return { mounted: true, mode: "pinned_on" };
+    } else if (item && typeof item === "object" && item.id === ext.id) {
+      const en = item.enabled !== false;
+      return { mounted: en, mode: en ? "pinned_on" : "pinned_off", config: item.config };
+    }
+  }
+  return { mounted: Boolean(ext.auto_attach), mode: "default" };
+}
+
+function BranchExtensionsPopover({
+  branch,
+  extensions,
+  onPatchBranch,
+  onOpenSettings,
+}: {
+  branch: BranchInfo;
+  extensions: ExtensionSummary[];
+  onPatchBranch: (
+    bid: string,
+    patch: Partial<Pick<BranchInfo, "extensions">>
+  ) => void;
+  onOpenSettings: () => void;
+}) {
+  const { locale } = useI18n();
+  const zh = locale === "zh";
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const eligible = useMemo(
+    () =>
+      extensions.filter(
+        (e) =>
+          e.enabled &&
+          (e.trust_status === "builtin" ||
+            e.trust_status === "trusted_gov" ||
+            e.trust_status === "trusted_local")
+      ),
+    [extensions]
+  );
+
+  const currentEntries = branch.extensions || branch.attached_extensions || [];
+  const mountedCount = useMemo(
+    () => eligible.filter((e) => resolveBranchExtState(e, currentEntries).mounted).length,
+    [eligible, currentEntries]
+  );
+
+  const toggleExt = (ext: ExtensionSummary) => {
+    const cur = resolveBranchExtState(ext, currentEntries);
+    const nextMounted = !cur.mounted;
+    const filtered = currentEntries.filter((item) =>
+      typeof item === "string" ? item !== ext.id : item.id !== ext.id
+    );
+    if (nextMounted !== Boolean(ext.auto_attach) || (cur.config && Object.keys(cur.config).length > 0)) {
+      filtered.push({
+        id: ext.id,
+        enabled: nextMounted,
+        ...(cur.config ? { config: cur.config } : {}),
+      });
+    }
+    onPatchBranch(branch.id, { extensions: filtered });
+  };
+
+  return (
+    <div class="branch-ext-pop-wrap" ref={wrapRef}>
+      <button
+        type="button"
+        class={`btn-icon branch-ext-trigger ${open ? "is-active-toggle" : ""}`}
+        title={zh ? "当前分支挂载的扩展" : "Extensions mounted on this branch"}
+        aria-label={zh ? "分支扩展挂载" : "Branch Extensions"}
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <Icon n="plug" s={15} />
+        {mountedCount > 0 && <span class="branch-ext-count mono">{mountedCount}</span>}
+      </button>
+      {open && (
+        <div class="branch-ext-popover" role="dialog" aria-label={zh ? "分支扩展挂载" : "Branch Extensions"}>
+          <div class="branch-ext-pop-head">
+            <strong>{zh ? "分支扩展挂载" : "Branch Extensions"}</strong>
+            <button
+              type="button"
+              class="btn-ghost btn-xs"
+              onClick={() => {
+                setOpen(false);
+                onOpenSettings();
+              }}
+            >
+              {zh ? "全局管理" : "Manage"}
+            </button>
+          </div>
+          <div class="muted xs" style="margin-bottom:8px">
+            {zh
+              ? "按分支独立控制启用中的扩展（默认继承全局自动挂载配置）。"
+              : "Toggle enabled extensions for this branch independently of global auto-attach."}
+          </div>
+          {eligible.length === 0 ? (
+            <div class="muted small" style="padding:10px 0;text-align:center">
+              {zh ? "暂无已启用且受信任的扩展。" : "No enabled trusted extensions yet."}
+            </div>
+          ) : (
+            <div class="branch-ext-list">
+              {eligible.map((ext) => {
+                const st = resolveBranchExtState(ext, currentEntries);
+                return (
+                  <label key={ext.id} class={`branch-ext-row ${st.mounted ? "is-on" : ""}`}>
+                    <input
+                      type="checkbox"
+                      checked={st.mounted}
+                      onChange={() => toggleExt(ext)}
+                    />
+                    <div class="branch-ext-meta">
+                      <div class="row gap-1">
+                        <strong class="truncate">{ext.name || ext.id}</strong>
+                        <span class="pill xs mono">{ext.scope}</span>
+                        {st.mode === "default" ? (
+                          <span class="muted xs">
+                            {ext.auto_attach
+                              ? zh ? "默认自动" : "auto"
+                              : zh ? "默认未挂" : "opt-in"}
+                          </span>
+                        ) : (
+                          <span class="pill xs">
+                            {st.mode === "pinned_on"
+                              ? zh ? "已挂载" : "mounted"
+                              : zh ? "已关闭" : "muted"}
+                          </span>
+                        )}
+                      </div>
+                      {ext.description && (
+                        <div class="muted xs truncate">{ext.description}</div>
+                      )}
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function TopBar({
   route,
   branch,
@@ -291,6 +462,7 @@ function TopBar({
   rightDrawerOpen,
   libraryTab,
   skillsCount,
+  extensions,
   branchActions,
   hasHiddenError,
   onReopenError,
@@ -298,6 +470,7 @@ function TopBar({
   onSelectCanvas,
   onSwitchWorkspaceView,
   onOpenContextXRay,
+  onOpenExtensionsSettings,
   onOpenBranchAction,
   onOpenSidebar,
   onToggleRightDrawer,
@@ -319,6 +492,7 @@ function TopBar({
   rightDrawerOpen: boolean;
   libraryTab: "skills" | "vfs";
   skillsCount: number | null;
+  extensions: ExtensionSummary[];
   branchActions?: SidebarExtMount[];
   hasHiddenError: boolean;
   onReopenError: () => void;
@@ -326,6 +500,7 @@ function TopBar({
   onSelectCanvas: (canvasId: string) => void;
   onSwitchWorkspaceView: (view: "branch" | "canvas") => void;
   onOpenContextXRay: () => void;
+  onOpenExtensionsSettings: () => void;
   onOpenBranchAction?: (mount: SidebarExtMount) => void;
   onOpenSidebar: () => void;
   onToggleRightDrawer: () => void;
@@ -333,7 +508,7 @@ function TopBar({
   onPatchBranch: (
     bid: string,
     patch: Partial<
-      Pick<BranchInfo, "title" | "model_id" | "reasoning_effort" | "cache_ttl" | "head_commit_id">
+      Pick<BranchInfo, "title" | "model_id" | "reasoning_effort" | "cache_ttl" | "head_commit_id" | "extensions">
     >
   ) => void;
   onLocateBranch: (bid: string) => void;
@@ -614,15 +789,23 @@ function TopBar({
           )}
 
           {route === "branch" && branch && (
-            <button
-              type="button"
-              class="btn-icon"
-              title={zh ? "上下文透视 (查看模型实际可见的全部内容)" : "Context X-Ray (0% Black-Box)"}
-              aria-label={zh ? "上下文透视" : "Context X-Ray"}
-              onClick={onOpenContextXRay}
-            >
-              <Icon n="eye" s={15} />
-            </button>
+            <>
+              <BranchExtensionsPopover
+                branch={branch}
+                extensions={extensions}
+                onPatchBranch={onPatchBranch}
+                onOpenSettings={onOpenExtensionsSettings}
+              />
+              <button
+                type="button"
+                class="btn-icon"
+                title={zh ? "上下文透视 (查看模型实际可见的全部内容)" : "Context X-Ray (0% Black-Box)"}
+                aria-label={zh ? "上下文透视" : "Context X-Ray"}
+                onClick={onOpenContextXRay}
+              >
+                <Icon n="eye" s={15} />
+              </button>
+            </>
           )}
 
           {sidebarCollapsed && (
@@ -701,6 +884,8 @@ function App() {
   const [drawerWorkbenchNodeId, setDrawerWorkbenchNodeId] = useState<string | null>(null);
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
   const [contextXRayOpen, setContextXRayOpen] = useState(false);
+  const [contextPreview, setContextPreview] = useState<ContextPreviewResp | null>(null);
+  const [highlightItem, setHighlightItem] = useState<{ id: string; nonce: number } | null>(null);
   const [embedLightbox, setEmbedLightbox] = useState<{ url: string; alt?: string } | null>(null);
   const [canvasFocusTarget, setCanvasFocusTarget] = useState<{
     id: string;
@@ -1141,11 +1326,25 @@ function App() {
 
   const handleLocateNodeOnCanvas = useCallback(
     (nodeId: string) => {
-      navigateRoute("canvas", () => {
-        setCanvasFocusTarget({ id: nodeId, kind: "node", nonce: Date.now() });
-      });
+      void apiFetch<BlockDetailResp>(`/blocks/${encodeURIComponent(nodeId)}`)
+        .then((res) => {
+          const blk = res.block;
+          if (blk.kind === "canvas") {
+            storeSelectCanvas(blk.id);
+          } else if (blk.parent_id && store.canvases.some((c) => c.id === blk.parent_id)) {
+            storeSelectCanvas(blk.parent_id);
+          }
+          navigateRoute("canvas", () => {
+            setCanvasFocusTarget({ id: nodeId, kind: "node", nonce: Date.now() });
+          });
+        })
+        .catch(() => {
+          navigateRoute("canvas", () => {
+            setCanvasFocusTarget({ id: nodeId, kind: "node", nonce: Date.now() });
+          });
+        });
     },
-    [navigateRoute]
+    [store.canvases, navigateRoute]
   );
 
   const handleLocateCommitOnCanvas = useCallback(
@@ -1307,6 +1506,41 @@ function App() {
     () => store.branches.find((b) => b.id === store.activeId) || null,
     [store.branches, store.activeId]
   );
+
+  const activeBranchExtSig = useMemo(
+    () => JSON.stringify(activeBranch?.extensions || activeBranch?.attached_extensions || []),
+    [activeBranch?.extensions, activeBranch?.attached_extensions]
+  );
+
+  useEffect(() => {
+    if (!store.authed || !activeBranch?.id) {
+      setContextPreview(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => {
+      getContextPreview(activeBranch.id, ctrl.signal)
+        .then((res) => {
+          if (!ctrl.signal.aborted) setContextPreview(res);
+        })
+        .catch(() => {});
+    }, 120);
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [
+    store.authed,
+    activeBranch?.id,
+    activeBranch?.model_id,
+    activeBranch?.head_commit_id,
+    activeBranch?.status,
+    activeBranchExtSig,
+    items.length,
+    store.contextRefreshNonce,
+    store.graphRefreshNonce,
+    store.skillsRefreshNonce,
+  ]);
 
   const runningBranchCount = useMemo(
     () => store.branches.filter((b) => b.status === "running" || b.status === "pausing").length,
@@ -1497,6 +1731,8 @@ function App() {
           queuedIds={store.queuedIds}
           retryNotice={store.retryNotice}
           callsById={store.callsById}
+          contextPreview={contextPreview}
+          highlightItem={highlightItem}
           activeModel={activeModel}
           effortLabel={activeBranch.reasoning_effort}
           runNodeName={activeRunNodeName}
@@ -1505,6 +1741,8 @@ function App() {
           onLoadMore={loadMore}
           onWithdraw={withdrawActiveMsg}
           onOpenSettings={openModelsSettings}
+          onOpenContextXRay={() => setContextXRayOpen(true)}
+          onOpenBlock={handleOpenBlockFromMarkdown}
           onForkFromItem={handleForkFromItem}
           onPinToCanvas={handlePinToCanvas}
           onToast={showToast}
@@ -1722,6 +1960,7 @@ function App() {
                     rightDrawerOpen={rightDrawerOpen}
                     libraryTab={libraryTab}
                     skillsCount={skillsCount}
+                    extensions={store.extensions}
                     branchActions={branchActionMounts}
                     hasHiddenError={Boolean(
                       branchErrKey && !branchErrVisible && !store.bannerErr
@@ -1744,6 +1983,7 @@ function App() {
                       }
                     }}
                     onOpenContextXRay={() => setContextXRayOpen(true)}
+                    onOpenExtensionsSettings={() => openSettings("extensions")}
                     onOpenBranchAction={(m) => setActionModalMount(m)}
                     onOpenSidebar={openSidebar}
                     onToggleRightDrawer={toggleRightDrawer}
@@ -2215,6 +2455,16 @@ function App() {
                 onOpenBlock={(bid) => {
                   setContextXRayOpen(false);
                   handleOpenBlockFromMarkdown(bid);
+                }}
+                onJumpToItem={(itemId) => {
+                  setContextXRayOpen(false);
+                  navigateRoute("branch", () => {
+                    setHighlightItem({ id: itemId, nonce: Date.now() });
+                  });
+                }}
+                onLocateTurn={(turnId) => {
+                  setContextXRayOpen(false);
+                  handleLocateCommitOnCanvas(turnId);
                 }}
                 onClose={() => setContextXRayOpen(false)}
               />

@@ -6,6 +6,7 @@ import {
   downloadAuthPath,
   errorMessage,
   formatBytesCompact,
+  saveBlockToVfs,
 } from "./api.ts";
 import { ArtifactPreview } from "./ArtifactPreview.tsx";
 import { ExtFrame, SAFE_MODE } from "./ExtHost.tsx";
@@ -243,6 +244,7 @@ function FileBlockBody({
   const { locale, t } = useI18n();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
+  const [savingVfs, setSavingVfs] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [mediaUrl, setMediaUrl] = useState<string | null>(null);
 
@@ -385,17 +387,46 @@ function FileBlockBody({
               </button>
             </div>
           )}
-          <button
-            type="button"
-            class="btn-ghost btn-xs live-att-replace"
-            disabled={uploading}
-            onClick={(e) => {
-              e.stopPropagation();
-              fileInputRef.current?.click();
-            }}
-          >
-            {uploading ? t("Uploading…") : t("Replace")}
-          </button>
+          <div class="row gap-1" style="margin-top:4px;flex-wrap:wrap">
+            <button
+              type="button"
+              class="btn-ghost btn-xs live-att-replace"
+              disabled={uploading}
+              onClick={(e) => {
+                e.stopPropagation();
+                fileInputRef.current?.click();
+              }}
+            >
+              {uploading ? t("Uploading…") : t("Replace")}
+            </button>
+            {node.blob_hash && !node.vfs_path && (
+              <button
+                type="button"
+                class="btn-ghost btn-xs"
+                disabled={savingVfs}
+                title={locale === "zh" ? "将此文件落盘到 VFS 工作区目录（自动集群同步）" : "Save a zero-copy VFS file entry (cluster-synced)"}
+                onClick={async (e) => {
+                  e.stopPropagation();
+                  if (savingVfs) return;
+                  const cleanName = (filename || node.title || `file-${node.id.slice(-6)}`).replace(/[/\\]/g, "_");
+                  const dest = `/files/${cleanName}`;
+                  setSavingVfs(true);
+                  try {
+                    await saveBlockToVfs(node.id, dest);
+                    onUploaded();
+                    onToast(locale === "zh" ? `已保存到 VFS: ${dest}` : `Saved to VFS: ${dest}`, "ok");
+                  } catch (err) {
+                    onToast(errorMessage(err), "danger");
+                  } finally {
+                    setSavingVfs(false);
+                  }
+                }}
+              >
+                <Icon n="folderPlus" s={12} />
+                <span>{savingVfs ? (locale === "zh" ? "保存中…" : "Saving…") : (locale === "zh" ? "存到 VFS" : "Save to VFS")}</span>
+              </button>
+            )}
+          </div>
         </div>
       ) : (
         <button

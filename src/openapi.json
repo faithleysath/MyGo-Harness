@@ -81,7 +81,7 @@
           "附件"
         ],
         "summary": "上传附件",
-        "description": "直接发送非空的原始文件字节，指定具体的 image、audio 或 video MIME 类型，最大 50 MiB。进程同时接收最多 8 个上传，共享 100 MiB 缓冲额度。\n\n```sh\ncurl -H \"Authorization: Bearer $TOKEN\" -H 'Content-Type: image/png' --data-binary @photo.png \"$BASE/attachments\"\n```",
+        "description": "直接发送非空的原始文件字节，指定任意具体 MIME 类型，最大 50 MiB；默认在 VFS `/tmp/uploads/...` 留一份零拷贝副本（可通过 `?save_tmp=false` 关闭）。进程同时接收最多 8 个上传，共享 100 MiB 缓冲额度。\n\n```sh\ncurl -H \"Authorization: Bearer $TOKEN\" -H 'Content-Type: image/png' --data-binary @photo.png \"$BASE/attachments?filename=photo.png\"\n```",
         "operationId": "upload",
         "requestBody": {
           "content": {
@@ -2549,7 +2549,7 @@
         "tags": [
           "Graph"
         ],
-        "summary": "Create an immutable DAG commit (node_snapshot, revert, checkpoint, custom)",
+        "summary": "Create an immutable DAG commit (context_snapshot, checkpoint, meta_marker)",
         "requestBody": {
           "required": true,
           "content": {
@@ -2616,69 +2616,11 @@
           }
         }
       ],
-      "patch": {
-        "tags": [
-          "Graph"
-        ],
-        "summary": "Edit a detached (unattached) resource commit in place",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CommitPatchRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Updated commit",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Bad request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Conflict",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          }
-        }
-      },
       "delete": {
         "tags": [
           "Graph"
         ],
-        "summary": "Delete a detached (unattached) resource commit",
+        "summary": "Delete a detached (unattached) commit",
         "responses": {
           "204": {
             "description": "Deleted"
@@ -6290,6 +6232,29 @@
         }
       }
     },
+    "/vfs/snapshots/{snap_id}/fork": {
+      "post": {
+        "tags": [
+          "vfs"
+        ],
+        "summary": "Zero-copy CoW fork of a historical VFS snapshot into a new VFS destination path",
+        "parameters": [
+          {
+            "name": "snap_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Forked snapshot count and destination path"
+          }
+        }
+      }
+    },
     "/vfs/import-nodefs": {
       "post": {
         "tags": [
@@ -6716,6 +6681,29 @@
         "responses": {
           "204": {
             "description": "Updated"
+          }
+        }
+      }
+    },
+    "/pointers/by-block/{block_id}": {
+      "get": {
+        "tags": [
+          "blocks"
+        ],
+        "summary": "Fetch the latest frozen one-shot pointer snapshot for a block (fallback for deleted blocks)",
+        "parameters": [
+          {
+            "name": "block_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Latest pointer snapshot for the block"
           }
         }
       }
@@ -8811,10 +8799,9 @@
             "type": "string",
             "enum": [
               "message_item",
-              "node_snapshot",
-              "revert",
+              "context_snapshot",
               "checkpoint",
-              "custom"
+              "meta_marker"
             ]
           },
           "parent_ids": {
@@ -9005,12 +8992,12 @@
           "node": {
             "type": "string"
           },
-          "node_ids": {
+          "block_ids": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "Live canvas node IDs (cnd_*) to freeze as immutable node_snapshot parents for this turn"
+            "description": "Live workspace block IDs (blk_*) to freeze as one-shot input context_pointers for this turn"
           }
         }
       },
@@ -9556,7 +9543,7 @@
           },
           "local_present": {
             "type": "boolean",
-            "description": "本节点 attachment_blobs 是否已持有该附件的物理字节。"
+            "description": "本节点统一字节池 blobs 是否已持有该附件的物理字节。"
           }
         }
       },

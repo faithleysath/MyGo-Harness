@@ -48,10 +48,38 @@ export function reconcileSubmittedComposer(
   };
 }
 
+function inferMediaFromFilename(name: string): { kind: "image" | "audio" | "video" | "file"; mime?: string } {
+  const lower = name.toLowerCase();
+  const ext = lower.includes(".") ? lower.slice(lower.lastIndexOf(".") + 1) : "";
+  switch (ext) {
+    case "png": return { kind: "image", mime: "image/png" };
+    case "jpg":
+    case "jpeg": return { kind: "image", mime: "image/jpeg" };
+    case "webp": return { kind: "image", mime: "image/webp" };
+    case "gif": return { kind: "image", mime: "image/gif" };
+    case "avif": return { kind: "image", mime: "image/avif" };
+    case "bmp": return { kind: "image", mime: "image/bmp" };
+    case "svg": return { kind: "image", mime: "image/svg+xml" };
+    case "mp3": return { kind: "audio", mime: "audio/mpeg" };
+    case "wav": return { kind: "audio", mime: "audio/wav" };
+    case "ogg": return { kind: "audio", mime: "audio/ogg" };
+    case "m4a": return { kind: "audio", mime: "audio/mp4" };
+    case "flac": return { kind: "audio", mime: "audio/flac" };
+    case "mp4": return { kind: "video", mime: "video/mp4" };
+    case "webm": return { kind: "video", mime: "video/webm" };
+    case "mov": return { kind: "video", mime: "video/quicktime" };
+    default: return { kind: "file" };
+  }
+}
+
 export function buildContentBlocks(draft: ComposerDraft): ContentBlock[] {
   const blocks: ContentBlock[] = [];
   if (draft.text.trim()) blocks.push({ type: "text", text: draft.text });
+  const seenVfs = new Set<string>();
+  const seenBlob = new Set<string>();
   for (const a of draft.attachments) {
+    if (a.vfs_path) seenVfs.add(a.vfs_path.startsWith("/") ? a.vfs_path : `/${a.vfs_path}`);
+    if (a.blob_hash) seenBlob.add(a.blob_hash.replace(/^blake3_/, "").toLowerCase());
     blocks.push({
       type: a.kind,
       attachment_id: a.id,
@@ -60,6 +88,45 @@ export function buildContentBlocks(draft: ComposerDraft): ContentBlock[] {
       ...(a.name ? { filename: a.name } : {}),
       ...(a.vfs_path ? { vfs_path: a.vfs_path } : {}),
     });
+  }
+  // Extract inline Markdown ![](vfs://...) and ![](blob://...) embeds (inserted via / or @) so vision models see them.
+  const embedRe = /!\[([^\]]*)\]\(((?:vfs|blob):\/\/[^)\s]+)\)/g;
+  let m: RegExpExecArray | null;
+  while ((m = embedRe.exec(draft.text)) !== null) {
+    const caption = (m[1] || "").trim();
+    const uri = m[2];
+    if (uri.startsWith("vfs://")) {
+      const rest = uri.slice("vfs://".length);
+      const hashIdx = rest.indexOf("#blob=");
+      const rawPath = hashIdx >= 0 ? rest.slice(0, hashIdx) : rest;
+      const hashFrag = hashIdx >= 0 ? rest.slice(hashIdx + "#blob=".length).replace(/^blake3_/, "").toLowerCase() : "";
+      const normPath = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
+      if (seenVfs.has(normPath) || (hashFrag && seenBlob.has(hashFrag))) continue;
+      seenVfs.add(normPath);
+      if (hashFrag) seenBlob.add(hashFrag);
+      const fname = caption || normPath.split("/").pop() || "file";
+      const guessed = inferMediaFromFilename(normPath || fname);
+      const validHash = /^[0-9a-f]{64}$/.test(hashFrag) ? hashFrag : undefined;
+      blocks.push({
+        type: guessed.kind,
+        vfs_path: normPath,
+        ...(validHash ? { blob_hash: validHash } : {}),
+        ...(guessed.mime ? { mime_type: guessed.mime } : {}),
+        filename: fname,
+      });
+    } else if (uri.startsWith("blob://")) {
+      const cleanHash = uri.slice("blob://".length).replace(/^blake3_/, "").toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(cleanHash) || seenBlob.has(cleanHash)) continue;
+      seenBlob.add(cleanHash);
+      const fname = caption || `blob-${cleanHash.slice(0, 8)}`;
+      const guessed = inferMediaFromFilename(fname);
+      blocks.push({
+        type: guessed.kind,
+        blob_hash: cleanHash,
+        ...(guessed.mime ? { mime_type: guessed.mime } : {}),
+        filename: fname,
+      });
+    }
   }
   return blocks;
 }
@@ -211,7 +278,8 @@ function sameBranch(a: BranchInfo, b: BranchInfo): boolean {
     a.last_error === b.last_error &&
     a.updated_at === b.updated_at &&
     a.head_commit_id === b.head_commit_id &&
-    a.runner_node_id === b.runner_node_id
+    a.runner_node_id === b.runner_node_id &&
+    JSON.stringify(a.extensions || []) === JSON.stringify(b.extensions || [])
   );
 }
 

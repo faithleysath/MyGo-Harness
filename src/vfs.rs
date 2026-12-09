@@ -6,9 +6,8 @@ use std::{
 
 use axum::{
     Router,
-    body::Body,
     extract::{DefaultBodyLimit, Path as AxumPath, State},
-    http::{HeaderValue, StatusCode, header},
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
@@ -62,9 +61,13 @@ pub struct VfsSnapshotView {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SkillSummary {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub description: String,
     pub path: String,
     pub content_hash: String,
+    #[serde(default)]
+    pub skill_md_hash: String,
     pub updated_at: i64,
     pub files: Vec<String>,
 }
@@ -924,6 +927,38 @@ pub fn restore_snapshot(
     )
 }
 
+/// Zero-copy CoW fork of a historical VFS snapshot into a new destination path.
+pub fn fork_snapshot(
+    tx: &mut DbTx<'_>,
+    snap_id: VfsSnapshotId,
+    raw_dest: &str,
+) -> Result<usize> {
+    let snap = get_snapshot(tx.conn, snap_id)?;
+    let dest = normalize_path(raw_dest)?;
+    if dest == "/" {
+        return Err(Error::bad("cannot fork snapshot directly onto '/'"));
+    }
+    let single_file = snap.files.len() == 1
+        && snap.files[0].path == base_name(&snap.root_path)
+        && !dest.ends_with('/');
+    let mut count = 0usize;
+    if single_file {
+        let f = &snap.files[0];
+        let hash = blobs::hex_decode_32(&f.content_hash)?;
+        write_file_from_hash(tx, &dest, &hash, f.byte_len, Some(&f.mime_type))?;
+        count = 1;
+    } else {
+        mkdir(tx, &dest)?;
+        for f in &snap.files {
+            let full = normalize_path(&format!("{dest}/{}", f.path.trim_start_matches('/')))?;
+            let hash = blobs::hex_decode_32(&f.content_hash)?;
+            write_file_from_hash(tx, &full, &hash, f.byte_len, Some(&f.mime_type))?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 // =============================================================================
 // Host `proc.exec(..., { vfsMount })` Checkout & Diff Sync-Back
 // =============================================================================
@@ -1160,6 +1195,7 @@ pub fn list_skills(conn: &Connection) -> Result<Vec<SkillSummary>> {
         let mut hasher = blake3::Hasher::new();
         let mut rel_paths = Vec::with_capacity(files.len());
         let mut skill_md_text = String::new();
+        let mut skill_md_hash = String::new();
         let prefix = format!("/skills/{dir_name}/");
 
         for f in &files {
@@ -1172,19 +1208,29 @@ pub fn list_skills(conn: &Connection) -> Result<Vec<SkillSummary>> {
                 hasher.update(h.as_bytes());
             }
             hasher.update(b"\0");
-            if rel.eq_ignore_ascii_case("SKILL.md")
-                && let Ok((_, bytes)) = read_file(conn, &f.path)
-            {
-                skill_md_text = String::from_utf8_lossy(&bytes).into_owned();
+            if rel.eq_ignore_ascii_case("SKILL.md") {
+                if let Some(h) = f.content_hash.as_deref() {
+                    skill_md_hash = h.to_owned();
+                }
+                if let Ok((_, bytes)) = read_file(conn, &f.path) {
+                    skill_md_text = String::from_utf8_lossy(&bytes).into_owned();
+                }
             }
         }
 
-        let (_display_name, description) = parse_skill_md_meta(&skill_md_text, &dir_name);
+        let (parsed_name, description) = parse_skill_md_meta(&skill_md_text, &dir_name);
+        let display_name = if parsed_name != dir_name {
+            Some(parsed_name)
+        } else {
+            None
+        };
         skills.push(SkillSummary {
             name: dir_name.clone(),
+            display_name,
             description,
             path: format!("/skills/{dir_name}"),
             content_hash: hasher.finalize().to_hex().to_string(),
+            skill_md_hash,
             updated_at: max_updated,
             files: rel_paths,
         });
@@ -1192,15 +1238,47 @@ pub fn list_skills(conn: &Connection) -> Result<Vec<SkillSummary>> {
     Ok(skills)
 }
 
+/// Pulls any missing synced `SKILL.md` blobs (>64 KiB) before building the L1 catalog.
+pub async fn ensure_skills_md_blobs(app: &App) {
+    let missing: Vec<([u8; 32], i64)> = app
+        .db
+        .call(|s| {
+            let entries = list(&s.conn, "/skills", true)?;
+            let mut out = Vec::new();
+            for e in entries {
+                if e.entry_type == "file"
+                    && !e.local_present
+                    && e.name.eq_ignore_ascii_case("SKILL.md")
+                    && let Some(hex) = e.content_hash.as_deref()
+                    && let Ok(h) = blobs::hex_decode_32(hex)
+                {
+                    out.push((h, e.byte_len));
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .unwrap_or_default();
+    for (h, len) in missing {
+        let _ = app.cluster.ensure_blob_data(h, Some(len)).await;
+    }
+}
+
+/// L1 catalog fingerprint: hashes only L1 metadata (`name`, `display_name`, `description`, `SKILL.md` hash)
+/// so L3 helper script edits do not spuriously trigger L1 catalog deltas.
 pub fn skills_catalog_fingerprint(skills: &[SkillSummary]) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"mygo-skills-v1\0");
+    h.update(b"mygo-skills-v2\0");
     for s in skills {
         h.update(s.name.as_bytes());
         h.update(b"\0");
+        if let Some(dn) = s.display_name.as_deref() {
+            h.update(dn.as_bytes());
+        }
+        h.update(b"\0");
         h.update(s.description.as_bytes());
         h.update(b"\0");
-        h.update(s.content_hash.as_bytes());
+        h.update(s.skill_md_hash.as_bytes());
         h.update(b"\0");
     }
     h.finalize().to_hex().to_string()
@@ -1233,6 +1311,10 @@ pub fn routes() -> Router<App> {
         .route(
             "/vfs/snapshots/{snap_id}/restore",
             post(api_vfs_restore_snapshot),
+        )
+        .route(
+            "/vfs/snapshots/{snap_id}/fork",
+            post(api_vfs_fork_snapshot),
         )
         .route("/vfs/import-nodefs", post(api_vfs_import_nodefs))
         .route("/skills", get(api_list_skills).post(api_create_skill))
@@ -1453,19 +1535,40 @@ async fn api_vfs_raw(
     AxumPath(raw_path): AxumPath<String>,
 ) -> Result<Response> {
     let path = normalize_path(&format!("/{raw_path}"))?;
-    let (info, bytes) = ensure_and_read_file(&app, &path).await?;
-    let mut res = Response::new(Body::from(bytes));
-    *res.status_mut() = StatusCode::OK;
-    if let Ok(val) = HeaderValue::from_str(&info.mime_type) {
-        res.headers_mut().insert(header::CONTENT_TYPE, val);
-    }
-    res.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    res.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    Ok(res)
+    let info = app
+        .db
+        .call({
+            let p = path.clone();
+            move |s| {
+                stat(&s.conn, &p)?
+                    .filter(|e| e.entry_type == "file")
+                    .ok_or_else(|| Error::not_found(format!("VFS file not found: {p}")))
+            }
+        })
+        .await?;
+    let Some(hex) = info.content_hash.as_deref() else {
+        return Err(Error::not_found(format!("VFS file has no blob: {path}")));
+    };
+    let hash = blobs::hex_decode_32(hex)?;
+    app.cluster
+        .ensure_blob_data(hash, Some(info.byte_len))
+        .await?;
+    let total_len = app
+        .db
+        .call(move |s| {
+            blobs::lookup_blob_meta(&s.conn, &hash)?
+                .map(|(_, len)| len)
+                .ok_or_else(|| Error::not_found("VFS blob not found"))
+        })
+        .await?;
+    Ok(blobs::stream_blob_http_response(
+        app.db,
+        hash,
+        total_len,
+        &info.mime_type,
+        "no-cache",
+        None,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1592,6 +1695,46 @@ async fn api_vfs_restore_snapshot(
         )
         .await?;
     Ok(Json(restored))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForkSnapReq {
+    dest_path: String,
+}
+
+async fn api_vfs_fork_snapshot(
+    State(app): State<App>,
+    AxumPath(snap_id): AxumPath<VfsSnapshotId>,
+    Json(req): Json<ForkSnapReq>,
+) -> Result<(StatusCode, Json<Value>)> {
+    let snap_meta = app
+        .db
+        .call(move |s| get_snapshot(&s.conn, snap_id))
+        .await?;
+    for f in &snap_meta.files {
+        let h = blobs::hex_decode_32(&f.content_hash)?;
+        app.cluster.ensure_blob_data(h, Some(f.byte_len)).await?;
+    }
+    let dest = normalize_path(&req.dest_path)?;
+    let dest_c = dest.clone();
+    let count = app
+        .db
+        .write(
+            move |tx| fork_snapshot(tx, snap_id, &dest_c),
+            move |s, n| {
+                s.publish_global(
+                    "vfs.updated",
+                    json!({ "path": &dest, "op": "fork", "snapshot_id": snap_id }),
+                );
+                Ok(n)
+            },
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "snapshot_id": snap_id, "dest_path": req.dest_path, "count": count })),
+    ))
 }
 
 #[derive(Deserialize)]

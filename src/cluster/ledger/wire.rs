@@ -40,6 +40,8 @@ pub struct AttachmentRef {
     pub content_hash: [u8; 32],
     pub byte_len: i64,
     pub vfs_path: Option<String>,
+    #[serde(default)]
+    pub blob_data: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -432,6 +434,10 @@ pub struct CatalogMergeOutcome {
     pub changed: bool,
     pub catalog_changed: bool,
     pub notify_catalog: bool,
+    pub vfs_changed: bool,
+    pub skills_changed: bool,
+    pub blocks_changed: bool,
+    pub extensions_changed: bool,
     pub mcp_changes: Vec<McpChange>,
     pub changed_branches: BTreeSet<BranchId>,
     pub resync_graph: bool,

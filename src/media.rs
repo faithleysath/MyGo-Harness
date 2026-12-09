@@ -215,7 +215,7 @@ async fn upload(
         })
         .unwrap_or_default();
     let filename = sanitize_filename(&raw_filename, mime.as_ref());
-    let save_tmp = q.save_tmp.unwrap_or(false);
+    let save_tmp = q.save_tmp.unwrap_or(true);
 
     let too_large = || {
         (
@@ -855,6 +855,42 @@ pub fn resolve_part_media_meta(conn: &Connection, part: &Value) -> PartMediaMeta
         }
         if meta.vfs_path.is_none() {
             meta.vfs_path = vpath;
+        }
+    }
+
+    // Resolve vfs_path-only media references against vfs_entries so vision models see VFS images directly.
+    if meta.blob_hash.is_none()
+        && let Some(ref vp_raw) = meta.vfs_path
+        && let Ok(vp) = crate::vfs::normalize_path(vp_raw)
+        && let Ok(Some((hash_hex, mime, blen))) = conn
+            .prepare_cached(
+                "SELECT lower(hex(content_hash)), mime_type, byte_len
+                 FROM vfs_entries
+                 WHERE path=?1 AND entry_type='file' AND deleted=0 AND content_hash IS NOT NULL",
+            )
+            .and_then(|mut st| {
+                st.query_row([&vp], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
+                .optional()
+            })
+    {
+        meta.blob_hash = Some(hash_hex);
+        if meta.mime_type.is_empty() && !mime.is_empty() {
+            meta.mime_type = mime;
+        }
+        if meta.byte_len.is_none() {
+            meta.byte_len = Some(blen);
+        }
+        if meta.filename.is_none() {
+            let bn = crate::vfs::base_name(&vp);
+            if !bn.is_empty() {
+                meta.filename = Some(bn);
+            }
         }
     }
 
@@ -1517,6 +1553,11 @@ pub fn collect_content_attachment_meta(
             let content_hash: [u8; 32] = hash_blob
                 .try_into()
                 .map_err(|_| Error::internal("invalid stored attachment hash length"))?;
+            let blob_data = if byte_len <= 65536 {
+                crate::blobs::read_bytes(conn, &content_hash).ok().flatten()
+            } else {
+                None
+            };
             refs.push(crate::cluster::ledger::AttachmentRef {
                 id,
                 mime_type,
@@ -1524,6 +1565,7 @@ pub fn collect_content_attachment_meta(
                 content_hash,
                 byte_len,
                 vfs_path,
+                blob_data,
             });
         }
     }

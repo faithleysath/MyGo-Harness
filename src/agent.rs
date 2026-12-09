@@ -378,7 +378,7 @@ fn collect_pending_observations(
                         category: "delta".into(),
                         label: "Skills Catalog Delta".into(),
                         text: format!(
-                            "<skills_delta>\nGlobal skills changed: {}\nCall vfs.readText('/skills/<name>/SKILL.md') for latest.\n</skills_delta>",
+                            "<context_delta scope=\"skills_catalog\">\nGlobal skills changed: {}\nCall vfs.readText('/skills/<name>/SKILL.md') for latest.\n</context_delta>",
                             parts.join("; ")
                         ),
                         scope: "skills_catalog".into(),
@@ -524,9 +524,86 @@ pub fn preview_dynamic_observations(
 }
 
 fn inject_dynamic_observations(tx: &mut store::DbTx<'_>, bid: BranchId) -> Result<()> {
-    let Some(head) = branch(tx, bid)?.head_commit_id else {
+    use rusqlite::OptionalExtension as _;
+    use serde_json::Value;
+
+    let Some(mut head) = branch(tx, bid)?.head_commit_id else {
         return Ok(());
     };
+    // Bind input `context_pointers` for any steered user message commit referencing `block://blk_...`
+    // that arrived via `pending_inputs` while the branch was running.
+    if let Ok(Some((ckind, Some(item_id)))) = tx
+        .prepare_cached("SELECT kind, item_id FROM commits WHERE id=?1")
+        .and_then(|mut st| {
+            st.query_row([head], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<crate::id::ItemId>>(1)?))
+            })
+            .optional()
+        })
+        && ckind == "message_item"
+        && let Ok(Some((ikind, payload_str))) = tx
+            .prepare_cached("SELECT kind, payload FROM items WHERE id=?1")
+            .and_then(|mut st| {
+                st.query_row([item_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .optional()
+            })
+        && ikind == "user_message"
+        && let Ok(val) = serde_json::from_str::<Value>(&payload_str)
+    {
+        let mut referenced = Vec::new();
+        if let Some(arr) = val.get("content").and_then(Value::as_array) {
+            for part in arr {
+                if let Some(txt) = part.get("text").and_then(Value::as_str) {
+                    for blk_id in crate::blocks::extract_markdown_block_ids(txt) {
+                        if !referenced.contains(&blk_id) {
+                            referenced.push(blk_id);
+                        }
+                    }
+                }
+            }
+        }
+        for blk_id in referenced {
+            let already_tracked: bool = tx
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM branch_observations WHERE branch_id=?1 AND scope='block' AND target_key=?2)",
+                )?
+                .query_row(rusqlite::params![bid, blk_id.as_str()], |r| r.get(0))
+                .unwrap_or(false);
+            if !already_tracked
+                && let Ok(blk) = crate::blocks::get_block(tx.conn, blk_id)
+                && let Ok(ptr_id) = crate::id::PointerId::new()
+                && let Ok((snap_payload, snap_hash, chash)) =
+                    crate::blocks::build_block_snapshot_payload(tx.conn, blk.id, ptr_id, None)
+            {
+                let snap_cid = crate::graph::insert_commit(
+                    tx,
+                    "context_snapshot",
+                    &[head],
+                    &snap_payload,
+                    true,
+                    Some(bid),
+                    None,
+                )?;
+                crate::blocks::insert_context_pointer(
+                    tx,
+                    ptr_id,
+                    snap_cid,
+                    "in",
+                    blk.id,
+                    &blk.kind,
+                    &blk.title,
+                    &snap_payload,
+                    &snap_hash,
+                    &chash,
+                )?;
+                crate::graph::rematerialize_branch_observations(tx.conn, bid, snap_cid)?;
+                head = snap_cid;
+            }
+        }
+    }
+
     let pending = collect_pending_observations(tx.conn, bid)?;
     if pending.is_empty() {
         return Ok(());
@@ -537,11 +614,23 @@ fn inject_dynamic_observations(tx: &mut store::DbTx<'_>, bid: BranchId) -> Resul
     } else {
         "observation_delta"
     };
-    let combined = pending
-        .iter()
-        .map(|p| p.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let combined = if pending.len() > 1 && pending.iter().all(|p| p.category == "delta") {
+        let inner = pending
+            .iter()
+            .map(|p| p.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "<context_delta merged=\"{}\">\n{inner}\n</context_delta>",
+            pending.len()
+        )
+    } else {
+        pending
+            .iter()
+            .map(|p| p.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
     let payload = json!({
         "snapshot_type": snapshot_type,
         "content": [{ "type": "text", "text": combined }],
@@ -930,6 +1019,8 @@ impl App {
                 Idle(i64),
             }
             let soft = control.soft.clone();
+            crate::vfs::ensure_skills_md_blobs(self).await;
+            let ceiling = self.cluster.net.local_cap_ceiling().clone();
             let input = self
                 .db
                 .write_for_run(
@@ -949,10 +1040,10 @@ impl App {
                         }
                         // Zero-cache-busting dynamic observations: inject initial global skills catalog
                         // once per branch, plus compact delta notices whenever `/skills/` or referenced
-                        // live `canvas_nodes` changed since last seen by this branch.
+                        // live blocks changed since last seen by this branch.
                         inject_dynamic_observations(conn, bid)?;
                         let end = store::max_context_position(conn, bid)?;
-                        let input = calls::begin(conn, bid, end)?;
+                        let input = calls::begin(conn, bid, end, &ceiling)?;
                         Ok(BeginOutcome::Input(Box::new(input)))
                     },
                     move |s, outcome| match outcome {

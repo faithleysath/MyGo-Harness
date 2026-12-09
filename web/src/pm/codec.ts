@@ -47,7 +47,7 @@ export function parseInlineMarkdown(raw: string): PMNode[] {
     } else if (m[7]) {
       const label = m[8] || "";
       const href = m[9] || "";
-      if (/^(https?:|mailto:|\/|#|block:\/\/|vfs:\/\/)/i.test(href)) {
+      if (/^(https?:|mailto:|\/|#|block:\/\/|vfs:\/\/|nodefs:\/\/)/i.test(href)) {
         pushText(label, [S.marks.link.create({ href })]);
       } else {
         pushText(m[7]);

@@ -341,7 +341,20 @@ export async function acquireAuthObjectUrl(
         setToken("");
         onUnauthorized();
       }
-      if (!res.ok) throw new ApiError(`HTTP ${res.status}`, res.status);
+      if (!res.ok) {
+        let detail = `HTTP ${res.status}`;
+        try {
+          const ct = res.headers.get("Content-Type") || "";
+          if (ct.includes("application/json")) {
+            const j = (await res.json()) as { error?: string; message?: string };
+            if (j?.error || j?.message) detail = j.error || j.message || detail;
+          } else {
+            const txt = (await res.text()).trim();
+            if (txt && txt.length < 240) detail = txt;
+          }
+        } catch {}
+        throw new ApiError(detail, res.status);
+      }
       const mimeType = (res.headers.get("Content-Type") || "").split(";")[0].trim();
       const blob = await res.blob();
       const entry: MediaEntry = {
@@ -414,6 +427,46 @@ export async function importNodeFsToVfs(
       ...(vfsPath ? { vfs_path: vfsPath } : {}),
     },
   });
+}
+
+/** Save a live non-VFS `file` block into `/files/<filename>` (zero-copy via backend blob_hash). */
+export async function saveBlockToVfs(blockId: string, filename: string): Promise<string> {
+  const safe = (filename || blockId).replace(/[/\\]+/g, "_").trim() || `${blockId}.bin`;
+  const target = `/files/${safe}`;
+  await apiFetch(`/blocks/${encodeURIComponent(blockId)}`, {
+    method: "PATCH",
+    body: { vfs_path: target },
+  });
+  return target;
+}
+
+/** Save an embedded `blob://` hash into VFS `/files/<filename>` (or restore to an explicit VFS path). */
+export async function saveBlobToVfs(
+  hash: string,
+  filename: string,
+  targetVfsPath?: string
+): Promise<string> {
+  const clean = hash.replace(/^blake3_/, "").trim();
+  const safe = (filename || `blob_${clean.slice(0, 8)}.bin`).replace(/[/\\]+/g, "_").trim();
+  const dest = targetVfsPath || `/files/${safe}`;
+  const { url, mimeType, release } = await acquireBlobUrl(clean);
+  try {
+    const resp = await fetch(url);
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    let bin = "";
+    const CHUNK = 0x8000;
+    for (let i = 0; i < buf.length; i += CHUNK) {
+      bin += String.fromCharCode(...buf.subarray(i, i + CHUNK));
+    }
+    const b64 = btoa(bin);
+    await apiFetch(`/vfs/file?path=${encodeURIComponent(dest)}`, {
+      method: "PUT",
+      body: { content_base64: b64, mime_type: mimeType || "application/octet-stream" },
+    });
+    return dest;
+  } finally {
+    release();
+  }
 }
 
 export async function downloadAuthPath(apiPath: string, fileName: string): Promise<void> {

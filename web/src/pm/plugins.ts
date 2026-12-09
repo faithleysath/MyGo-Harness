@@ -717,8 +717,17 @@ export function buildNodeViews(ctx: NodeViewContext) {
       dom.contentEditable = "false";
 
       const mountPreact = () => {
-        const uri = String(curNode.attrs.uri || "");
+        const rawUri = String(curNode.attrs.uri || "");
         const caption = String(curNode.attrs.caption || "");
+        const blobHash =
+          typeof curNode.attrs.blobHash === "string" && curNode.attrs.blobHash.length === 64
+            ? curNode.attrs.blobHash
+            : null;
+        // Carry blobHash fallback fragment on vfs:// embeds so deleting the VFS copy never breaks doc preview
+        const uri =
+          rawUri.startsWith("vfs://") && blobHash && !rawUri.includes("#blob=")
+            ? `${rawUri}#blob=${blobHash}`
+            : rawUri;
         const locale = ctx.getLocale();
         const zh = locale === "zh";
         const mdText = uri ? `![${caption.replace(/[\[\]]/g, "")}](${uri})` : "";
@@ -966,7 +975,7 @@ export function toggleLinkMark(view: EditorView, href: string): boolean {
   if (!clean) {
     return toggleMark(S.marks.link)(state, dispatch);
   }
-  const url = /^(https?:|mailto:|\/|#|block:\/\/|vfs:\/\/)/i.test(clean)
+  const url = /^(https?:|mailto:|\/|#|block:\/\/|vfs:\/\/|nodefs:\/\/)/i.test(clean)
     ? clean
     : `https://${clean}`;
   return toggleMark(S.marks.link, { href: url })(state, dispatch);

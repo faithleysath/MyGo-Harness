@@ -1,6 +1,7 @@
 import { createContext, type ComponentChildren } from "preact";
 import { useContext, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
+  ApiError,
   acquireBlobUrl,
   acquireBlockFileUrl,
   acquireMediaUrl,
@@ -12,12 +13,14 @@ import {
   errorMessage,
   formatBytesCompact,
   importNodeFsToVfs,
+  saveBlobToVfs,
+  saveBlockToVfs,
 } from "./api.ts";
 import { showToast } from "./appStore.ts";
 import { HighlightedCode } from "./highlight.tsx";
 import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
-import type { BlockDetailResp } from "./types.ts";
+import type { BlockDetailResp, PointerView } from "./types.ts";
 import { isTabularFile, parseCsv, tabularFormatMeta } from "./vfsUtils.ts";
 
 export interface MarkdownActions {
@@ -71,7 +74,7 @@ function safeUrl(raw: string): string | null {
 
 function parseEmbedUri(rawUri: string):
   | { kind: "block"; blockId: string }
-  | { kind: "vfs"; path: string }
+  | { kind: "vfs"; path: string; fallbackBlobHash?: string }
   | { kind: "nodefs"; node: string; path: string }
   | { kind: "blob"; hash: string }
   | { kind: "attachment"; id: string }
@@ -83,9 +86,13 @@ function parseEmbedUri(rawUri: string):
     return blockId ? { kind: "block", blockId } : null;
   }
   if (uri.startsWith("vfs://")) {
-    let p = uri.slice("vfs://".length).split(/[?#]/)[0].trim();
+    const afterScheme = uri.slice("vfs://".length);
+    const hashIdx = afterScheme.indexOf("#");
+    const frag = hashIdx >= 0 ? afterScheme.slice(hashIdx + 1) : "";
+    const fbMatch = /(?:^|&)blob=([0-9a-f]{64})/i.exec(frag);
+    let p = (hashIdx >= 0 ? afterScheme.slice(0, hashIdx) : afterScheme).split("?")[0].trim();
     if (!p.startsWith("/")) p = `/${p}`;
-    return { kind: "vfs", path: p };
+    return { kind: "vfs", path: p, fallbackBlobHash: fbMatch?.[1] };
   }
   if (uri.startsWith("nodefs://")) {
     const rest = uri.slice("nodefs://".length).split(/[?#]/)[0];
@@ -168,18 +175,53 @@ function CsvMiniTable({
   );
 }
 
+function describeResourceError(e: unknown, locale: string, isNodeFs = false): string {
+  const zh = locale === "zh";
+  if (e instanceof ApiError) {
+    if (e.status === 503 || e.status === 502 || e.status === 504) {
+      return zh
+        ? "宿主机节点离线或暂不可达 (HTTP 503)"
+        : "Host node offline or unreachable (HTTP 503)";
+    }
+    if (e.status === 404) {
+      return isNodeFs
+        ? zh
+          ? "原宿主机文件不存在或已被删除 (HTTP 404)"
+          : "Source host file not found or deleted (HTTP 404)"
+        : zh
+          ? "文件不存在或已被删除 (HTTP 404)"
+          : "File not found or deleted (HTTP 404)";
+    }
+    if (e.status === 403) {
+      return zh
+        ? "访问被集群 ACL 或能力上限拒绝 (HTTP 403)"
+        : "Access denied by cluster ACL / cap ceiling (HTTP 403)";
+    }
+    return e.message || `HTTP ${e.status}`;
+  }
+  return errorMessage(e);
+}
+
 function InlineAuthResource({
   source,
+  fallbackSource,
+  fallbackNotice,
   label,
   subtitle,
   downloadPath,
   extraAction,
+  hideExtraOnError = false,
+  isNodeFs = false,
 }: {
   source: () => Promise<{ url: string; mimeType: string; release: () => void }>;
+  fallbackSource?: () => Promise<{ url: string; mimeType: string; release: () => void }>;
+  fallbackNotice?: string;
   label: string;
   subtitle?: string;
   downloadPath?: string;
   extraAction?: ComponentChildren;
+  hideExtraOnError?: boolean;
+  isNodeFs?: boolean;
 }) {
   const { locale } = useI18n();
   const actions = useContext(MarkdownActionsContext);
@@ -187,40 +229,59 @@ function InlineAuthResource({
   const [mime, setMime] = useState<string>("");
   const [csvText, setCsvText] = useState<string | null>(null);
   const [err, setErr] = useState<string>("");
+  const [usedFallback, setUsedFallback] = useState(false);
 
   useEffect(() => {
     let alive = true;
     let releaseFn: (() => void) | null = null;
     setErr("");
     setCsvText(null);
+    setUsedFallback(false);
+
+    const handleLoaded = (res: { url: string; mimeType: string; release: () => void }, fb: boolean) => {
+      if (!alive) {
+        res.release();
+        return;
+      }
+      releaseFn = res.release;
+      setUrl(res.url);
+      setMime(res.mimeType);
+      setUsedFallback(fb);
+      if (inferKindFromNameOrMime(label, res.mimeType) === "csv") {
+        void fetch(res.url)
+          .then((r) => r.text())
+          .then((txt) => alive && setCsvText(txt))
+          .catch(() => {});
+      }
+    };
+
     source()
-      .then((res) => {
-        if (!alive) {
-          res.release();
-          return;
-        }
-        releaseFn = res.release;
-        setUrl(res.url);
-        setMime(res.mimeType);
-        if (inferKindFromNameOrMime(label, res.mimeType) === "csv") {
-          void fetch(res.url)
-            .then((r) => r.text())
-            .then((txt) => alive && setCsvText(txt))
-            .catch(() => {});
-        }
-      })
+      .then((res) => handleLoaded(res, false))
       .catch((e) => {
-        if (alive) setErr(errorMessage(e));
+        if (!alive) return;
+        if (fallbackSource) {
+          fallbackSource()
+            .then((fbRes) => handleLoaded(fbRes, true))
+            .catch(() => {
+              if (alive) setErr(describeResourceError(e, locale, isNodeFs));
+            });
+        } else {
+          setErr(describeResourceError(e, locale, isNodeFs));
+        }
       });
     return () => {
       alive = false;
       releaseFn?.();
     };
-  }, [source, label]);
+  }, [source, fallbackSource, label, locale, isNodeFs]);
+
+  const effectiveSubtitle = usedFallback && fallbackNotice
+    ? `${fallbackNotice}${subtitle ? ` · ${subtitle}` : ""}`
+    : subtitle;
 
   const kind = inferKindFromNameOrMime(label, mime);
   const onDownload = () => {
-    if (downloadPath) {
+    if (downloadPath && !usedFallback) {
       void downloadAuthPath(downloadPath, label).catch((e) => showToast(errorMessage(e), "danger"));
     } else if (url) {
       const a = document.createElement("a");
@@ -240,7 +301,7 @@ function InlineAuthResource({
           <div class="md-embed-title">{label}</div>
           <div class="md-embed-sub mono">{subtitle ? `${subtitle} · ` : ""}{err}</div>
         </div>
-        {extraAction}
+        {!hideExtraOnError && extraAction}
       </div>
     );
   }
@@ -261,7 +322,7 @@ function InlineAuthResource({
         )}
         <figcaption class="md-embed-caption">
           <span class="truncate">{label}</span>
-          {subtitle && <span class="mono muted truncate">{subtitle}</span>}
+          {effectiveSubtitle && <span class="mono muted truncate">{effectiveSubtitle}</span>}
           <span class="row gap-1">
             {extraAction}
             {url && (
@@ -285,7 +346,7 @@ function InlineAuthResource({
         )}
         <figcaption class="md-embed-caption">
           <span class="truncate">{label}</span>
-          {subtitle && <span class="mono muted truncate">{subtitle}</span>}
+          {effectiveSubtitle && <span class="mono muted truncate">{effectiveSubtitle}</span>}
           <span class="row gap-1">
             {extraAction}
             {url && (
@@ -305,7 +366,7 @@ function InlineAuthResource({
         <Icon n="music" s={16} />
         <div class="md-embed-meta" style={{ flex: 1 }}>
           <div class="md-embed-title">{label}</div>
-          {subtitle && <div class="md-embed-sub mono">{subtitle}</div>}
+          {effectiveSubtitle && <div class="md-embed-sub mono">{effectiveSubtitle}</div>}
           {url && <audio class="md-embed-audio" controls preload="metadata" src={url} />}
         </div>
         <div class="row gap-1">
@@ -349,7 +410,7 @@ function InlineAuthResource({
         <div class="md-embed-title">{label}</div>
         <div class="md-embed-sub mono">
           {mime || "application/octet-stream"}
-          {subtitle ? ` · ${subtitle}` : ""}
+          {effectiveSubtitle ? ` · ${effectiveSubtitle}` : ""}
         </div>
       </div>
       <div class="row gap-1">
@@ -362,10 +423,81 @@ function InlineAuthResource({
   );
 }
 
-function InlineVfsEmbed({ path, alt }: { path: string; alt: string }) {
+function InlineVfsEmbed({
+  path,
+  alt,
+  fallbackBlobHash,
+}: {
+  path: string;
+  alt: string;
+  fallbackBlobHash?: string;
+}) {
+  const { locale } = useI18n();
   const name = alt || path.split("/").filter(Boolean).pop() || path;
   const loader = useMemo(() => () => acquireVfsUrl(path), [path]);
-  return <InlineAuthResource source={loader} label={name} subtitle={path} />;
+  const fbLoader = useMemo(
+    () => (fallbackBlobHash ? () => acquireBlobUrl(fallbackBlobHash) : undefined),
+    [fallbackBlobHash]
+  );
+  return (
+    <InlineAuthResource
+      source={loader}
+      fallbackSource={fbLoader}
+      fallbackNotice={locale === "zh" ? "原 VFS 已删 · 底片保底" : "VFS deleted · blob fallback"}
+      label={name}
+      subtitle={path}
+    />
+  );
+}
+
+function InlineBlobEmbed({ hash, alt }: { hash: string; alt: string }) {
+  const { locale } = useI18n();
+  const [saving, setSaving] = useState(false);
+  const [savedPath, setSavedPath] = useState<string | null>(null);
+  const label = alt || `blob_${hash.slice(0, 8)}`;
+  const loader = useMemo(() => () => acquireBlobUrl(hash), [hash]);
+
+  const onSave = async () => {
+    setSaving(true);
+    try {
+      const dest = await saveBlobToVfs(hash, label);
+      setSavedPath(dest);
+      showToast(locale === "zh" ? `已保存到 VFS：${dest}` : `Saved to VFS: ${dest}`, "ok");
+    } catch (e) {
+      showToast(errorMessage(e), "danger");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <InlineAuthResource
+      source={loader}
+      label={label}
+      subtitle={savedPath || `blob://${hash.slice(0, 12)}`}
+      downloadPath={`/blobs/${encodeURIComponent(hash)}`}
+      extraAction={
+        <button
+          type="button"
+          class="btn-ghost btn-xs"
+          disabled={saving || Boolean(savedPath)}
+          onClick={onSave}
+          title={locale === "zh" ? "将内嵌底片另存到分布式 VFS /files/" : "Save embedded blob to VFS /files/"}
+        >
+          <Icon n={savedPath ? "check" : "upload"} s={11} />{" "}
+          {savedPath
+            ? locale === "zh"
+              ? "已存 VFS"
+              : "In VFS"
+            : saving
+              ? "…"
+              : locale === "zh"
+                ? "存到 VFS"
+                : "Save to VFS"}
+        </button>
+      }
+    />
+  );
 }
 
 function InlineNodeFsEmbed({ node, path, alt }: { node: string; path: string; alt: string }) {
@@ -396,6 +528,8 @@ function InlineNodeFsEmbed({ node, path, alt }: { node: string; path: string; al
       source={loader}
       label={name}
       subtitle={`nodefs://${node}${path}`}
+      hideExtraOnError
+      isNodeFs
       extraAction={
         <button
           type="button"
@@ -426,24 +560,70 @@ function InlineNodeFsEmbed({ node, path, alt }: { node: string; path: string; al
 
 function InlineBlockEmbed({ blockId, alt }: { blockId: string; alt: string }) {
   const { locale } = useI18n();
+  const zh = locale === "zh";
   const actions = useContext(MarkdownActionsContext);
   const [detail, setDetail] = useState<BlockDetailResp | null>(null);
+  const [frozenPtr, setFrozenPtr] = useState<PointerView | null>(null);
   const [err, setErr] = useState<string>("");
   const [expanded, setExpanded] = useState(false);
+  const [savingVfs, setSavingVfs] = useState(false);
+  const [savedVfsPath, setSavedVfsPath] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
+    setErr("");
+    setFrozenPtr(null);
     apiFetch<BlockDetailResp>(`/blocks/${encodeURIComponent(blockId)}`)
       .then((res) => {
         if (alive) setDetail(res);
       })
       .catch((e) => {
-        if (alive) setErr(errorMessage(e));
+        if (!alive) return;
+        // If live block was deleted, gracefully fall back to its frozen one-shot pointer snapshot!
+        apiFetch<PointerView>(`/pointers/by-block/${encodeURIComponent(blockId)}`)
+          .then((ptr) => {
+            if (alive) setFrozenPtr(ptr);
+          })
+          .catch(() => {
+            if (alive) setErr(errorMessage(e));
+          });
       });
     return () => {
       alive = false;
     };
   }, [blockId]);
+
+  if (frozenPtr) {
+    const snapContent = Array.isArray((frozenPtr.snapshot_payload as Record<string, unknown> | undefined)?.content)
+      ? ((frozenPtr.snapshot_payload as { content: Array<{ type?: string; text?: string }> }).content)
+          .filter((p) => p.type === "text" && p.text)
+          .map((p) => p.text || "")
+          .join("\n\n")
+          .replace(/^<block_pointer[^>]*>\s*/i, "")
+          .replace(/\s*<\/block_pointer>$/i, "")
+      : "";
+    return (
+      <div class="md-embed-block-card is-frozen-snap">
+        <div class="md-embed-block-head">
+          <span class="row gap-1 truncate">
+            <Icon n="layers" s={13} />
+            <strong class="truncate">{frozenPtr.target_title || alt || blockId}</strong>
+            <span class="pill xs">{zh ? "已冻结快照" : "Frozen Snapshot"}</span>
+          </span>
+          {snapContent && (
+            <button type="button" class="btn-ghost btn-xs" onClick={() => setExpanded((v) => !v)}>
+              {expanded ? (zh ? "收起" : "Collapse") : (zh ? "展开快照" : "Expand")}
+            </button>
+          )}
+        </div>
+        {snapContent && (
+          <div class={`md-embed-block-body ${expanded ? "expanded" : "clamped"}`}>
+            <Markdown text={snapContent} />
+          </div>
+        )}
+      </div>
+    );
+  }
 
   if (err) {
     return (
@@ -558,11 +738,34 @@ function InlineBlockEmbed({ blockId, alt }: { blockId: string; alt: string }) {
             subtitle={[
               fileMime || null,
               fileBytes !== null ? formatBytesCompact(fileBytes) : null,
-              blk.vfs_path || null,
+              savedVfsPath || blk.vfs_path || null,
             ]
               .filter(Boolean)
               .join(" · ")}
             downloadPath={`/blocks/${encodeURIComponent(blk.id)}/file`}
+            extraAction={
+              !blk.vfs_path && !savedVfsPath && blk.blob_hash ? (
+                <button
+                  type="button"
+                  class="btn-ghost btn-xs"
+                  disabled={savingVfs}
+                  onClick={async () => {
+                    setSavingVfs(true);
+                    try {
+                      const dest = await saveBlockToVfs(blk.id, fileName);
+                      setSavedVfsPath(dest);
+                      showToast(zh ? `已保存到 VFS：${dest}` : `Saved to VFS: ${dest}`, "ok");
+                    } catch (e) {
+                      showToast(errorMessage(e), "danger");
+                    } finally {
+                      setSavingVfs(false);
+                    }
+                  }}
+                >
+                  <Icon n="upload" s={11} /> {savingVfs ? "…" : zh ? "存到 VFS" : "Save to VFS"}
+                </button>
+              ) : null
+            }
           />
         </div>
       )}
@@ -586,21 +789,20 @@ function renderEmbed(alt: string, rawUri: string, key: string, inline = false): 
     return <InlineBlockEmbed key={key} blockId={parsed.blockId} alt={alt} />;
   }
   if (parsed.kind === "vfs") {
-    return <InlineVfsEmbed key={key} path={parsed.path} alt={alt} />;
+    return (
+      <InlineVfsEmbed
+        key={key}
+        path={parsed.path}
+        alt={alt}
+        fallbackBlobHash={parsed.fallbackBlobHash}
+      />
+    );
   }
   if (parsed.kind === "nodefs") {
     return <InlineNodeFsEmbed key={key} node={parsed.node} path={parsed.path} alt={alt} />;
   }
   if (parsed.kind === "blob") {
-    return (
-      <InlineAuthResource
-        key={key}
-        source={() => acquireBlobUrl(parsed.hash)}
-        label={alt || `blob_${parsed.hash.slice(0, 8)}`}
-        subtitle={`blob://${parsed.hash.slice(0, 12)}`}
-        downloadPath={`/blobs/${encodeURIComponent(parsed.hash)}`}
-      />
-    );
+    return <InlineBlobEmbed key={key} hash={parsed.hash} alt={alt} />;
   }
   if (parsed.kind === "attachment") {
     return (
@@ -659,6 +861,45 @@ function BlockRefLink({ blockId, label }: { blockId: string; label: string }) {
   );
 }
 
+function VfsOrNodeFsChip({
+  uri,
+  label,
+  kind,
+}: {
+  uri: string;
+  label: string;
+  kind: "vfs" | "nodefs";
+}) {
+  const { locale } = useI18n();
+  const onClick = () => {
+    const parsed = parseEmbedUri(uri);
+    if (!parsed) return;
+    if (parsed.kind === "vfs") {
+      const encoded = parsed.path
+        .split("/")
+        .filter(Boolean)
+        .map(encodeURIComponent)
+        .join("/");
+      const fname = parsed.path.split("/").filter(Boolean).pop() || label || "file";
+      void downloadAuthPath(`/vfs/raw/${encoded}`, fname).catch((e) =>
+        showToast(describeResourceError(e, locale, false), "danger")
+      );
+    } else if (parsed.kind === "nodefs") {
+      const q = new URLSearchParams({ path: parsed.path }).toString();
+      const fname = parsed.path.split("/").filter(Boolean).pop() || label || "file";
+      void downloadAuthPath(`/nodes/${encodeURIComponent(parsed.node)}/fs/raw?${q}`, fname).catch(
+        (e) => showToast(describeResourceError(e, locale, true), "danger")
+      );
+    }
+  };
+  return (
+    <button type="button" class="md-block-chip" onClick={onClick} title={uri}>
+      <Icon n={kind === "vfs" ? "folder" : "hardDrive"} s={11} />
+      <span>{label || uri}</span>
+    </button>
+  );
+}
+
 function renderInline(text: string, keyPrefix: string): ComponentChildren[] {
   const nodes: ComponentChildren[] = [];
   const pattern =
@@ -703,6 +944,10 @@ function renderInline(text: string, keyPrefix: string): ComponentChildren[] {
         if (rawHref.startsWith("block://")) {
           const bid = rawHref.slice("block://".length).split(/[?#]/)[0].trim();
           nodes.push(<BlockRefLink key={k} blockId={bid} label={label} />);
+        } else if (rawHref.startsWith("vfs://")) {
+          nodes.push(<VfsOrNodeFsChip key={k} uri={rawHref} label={label} kind="vfs" />);
+        } else if (rawHref.startsWith("nodefs://")) {
+          nodes.push(<VfsOrNodeFsChip key={k} uri={rawHref} label={label} kind="nodefs" />);
         } else {
           const href = safeUrl(rawHref);
           if (href) {

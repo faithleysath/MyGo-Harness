@@ -54,12 +54,12 @@ description: Design and build high-craft interactive HTML/CSS/JS artifacts
 
 # Interactive Web Guide
 
-When creating or updating an HTML Artifact under \`/artifacts/<cnd_id>/\`:
+When creating or updating an HTML Artifact under \`/artifacts/<blk_id>/\`:
 
 1. Keep styling self-contained in \`index.html\` or local \`style.css\` / \`app.js\` (no broken CDN assumptions).
 2. Use generous whitespace, high-contrast typography, responsive grid layout, and subtle motion.
 3. Prefer interactive controls (tabs, filters, charts, live state) over static walls of text.
-4. After writing files with \`vfs.write\`, call \`nodes.snapshot(nodeId, "<short summary>")\` and resolve handled comments via \`nodes.resolveComment(commentId, reply)\`.
+4. After writing files with \`vfs.write\`, call \`vfs.snapshot("/artifacts/<blk_id>", "<short summary>")\` and resolve handled comments via \`blocks.resolveComment(commentId, reply)\`.
 `,
   },
   "slides-deck": {
@@ -72,7 +72,7 @@ description: Author clean 16:9 presentation decks stored as deck.json artifacts
 
 # Slide Deck Guide
 
-Write \`deck.json\` inside \`/artifacts/<cnd_id>/deck.json\` with this schema:
+Write \`deck.json\` inside \`/artifacts/<blk_id>/deck.json\` with this schema:
 
 \`\`\`json
 {

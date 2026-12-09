@@ -11,7 +11,7 @@ import {
   type SubBlockPayload,
 } from "./pm/codec.ts";
 import { NotionEditor, type NotionEditorHandle } from "./pm/NotionEditor.tsx";
-import type { BlockCommentView, BlockDetailResp, BlockView } from "./types.ts";
+import type { BlockCommentAnchor, BlockCommentView, BlockDetailResp, BlockView } from "./types.ts";
 import { Spinner, useImeGuard } from "./ui.tsx";
 
 export interface DocPageViewProps {
@@ -50,7 +50,12 @@ export function DocPageView({
   const [commentsOpen, setCommentsOpen] = useState(false);
   const [comments, setComments] = useState<BlockCommentView[]>([]);
   const [commentDraft, setCommentDraft] = useState("");
+  const [pendingAnchor, setPendingAnchor] = useState<BlockCommentAnchor | null>(null);
   const [postingComment, setPostingComment] = useState(false);
+  const [replyingId, setReplyingId] = useState<string | null>(null);
+  const [replyDraft, setReplyDraft] = useState("");
+  const [savingReply, setSavingReply] = useState(false);
+  const commentInputRef = useRef<HTMLTextAreaElement>(null);
 
   // Sync & race-free autosave refs (never cause self-echo cursor jump or keystroke re-renders)
   const saveTimerRef = useRef<number | null>(null);
@@ -277,16 +282,40 @@ export function DocPageView({
         `/blocks/${encodeURIComponent(docId)}/comments`,
         {
           method: "POST",
-          body: { body: commentDraft.trim(), author: "user" },
+          body: {
+            body: commentDraft.trim(),
+            author: "user",
+            ...(pendingAnchor ? { anchor: pendingAnchor } : {}),
+          },
         }
       );
       setComments((prev) => [...prev, created]);
       setCommentDraft("");
+      setPendingAnchor(null);
       onRefreshGraph();
     } catch (e) {
       onToast(errorMessage(e), "danger");
     } finally {
       setPostingComment(false);
+    }
+  };
+
+  const handleSaveReply = async (cid: string) => {
+    if (!replyDraft.trim() || savingReply) return;
+    setSavingReply(true);
+    try {
+      const updated = await apiFetch<BlockCommentView>(
+        `/blocks/comments/${encodeURIComponent(cid)}`,
+        { method: "PATCH", body: { reply: replyDraft.trim() } }
+      );
+      setComments((prev) => prev.map((x) => (x.id === cid ? updated : x)));
+      setReplyingId(null);
+      setReplyDraft("");
+      onRefreshGraph();
+    } catch (e) {
+      onToast(errorMessage(e), "danger");
+    } finally {
+      setSavingReply(false);
     }
   };
 
@@ -493,6 +522,11 @@ export function DocPageView({
                     latestRef.current.subBlocks = pmDocToSubBlocks(pmDoc);
                     scheduleSave();
                   }}
+                  onCommentAnchor={(anchor) => {
+                    setPendingAnchor(anchor);
+                    setCommentsOpen(true);
+                    requestAnimationFrame(() => commentInputRef.current?.focus());
+                  }}
                   onToast={onToast}
                 />
               ) : (
@@ -527,52 +561,167 @@ export function DocPageView({
                     : "No comments yet. Open comments are included when AI reads this doc."}
                 </div>
               ) : (
-                comments.map((c) => (
-                  <div
-                    key={c.id}
-                    class={`wb-comment-card ${c.status === "resolved" ? "is-resolved" : ""}`}
-                  >
-                    <div class="wb-comment-top">
-                      <span class="xs" style="font-weight:500">{c.author}</span>
-                      <span class="xs muted">{formatRelTimeLoc(c.created_at, locale)}</span>
-                    </div>
-                    <div class="wb-comment-body">{c.body}</div>
-                    <div class="row gap-1" style="margin-top:6px">
-                      <button
-                        type="button"
-                        class="doc-bar-btn is-compact"
-                        onClick={() => void handleToggleCommentStatus(c)}
-                      >
-                        <Icon n="check" s={11} />
-                        <span>
-                          {c.status === "open"
-                            ? zh
-                              ? "已解决"
-                              : "Resolve"
-                            : zh
-                              ? "重开"
-                              : "Reopen"}
+                comments.map((c) => {
+                  const anchorQuote = typeof c.anchor?.quote === "string" ? c.anchor.quote.trim() : "";
+                  const anchorBlkIdx = typeof c.anchor?.block_index === "number" ? c.anchor.block_index : null;
+                  const anchorLabel = anchorQuote
+                    ? `“${anchorQuote.length > 64 ? `${anchorQuote.slice(0, 64)}…` : anchorQuote}”`
+                    : anchorBlkIdx != null
+                      ? zh ? `第 ${anchorBlkIdx + 1} 块` : `Block #${anchorBlkIdx + 1}`
+                      : typeof c.anchor?.selector === "string" && c.anchor.selector
+                        ? c.anchor.selector
+                        : "";
+                  const isReplying = replyingId === c.id;
+                  return (
+                    <div
+                      key={c.id}
+                      class={`wb-comment-card ${c.status === "resolved" ? "is-resolved" : ""}`}
+                    >
+                      <div class="wb-comment-top">
+                        <span class="xs" style="font-weight:500">
+                          {c.author === "agent" ? t("AI") : c.author === "user" ? (zh ? "你" : "You") : c.author}
                         </span>
-                      </button>
-                      <button
-                        type="button"
-                        class="doc-bar-btn is-icon is-compact"
-                        title={t("Delete")}
-                        onClick={() => void handleDeleteComment(c.id)}
-                      >
-                        <Icon n="trash" s={11} />
-                      </button>
+                        <span class="xs muted">{formatRelTimeLoc(c.created_at, locale)}</span>
+                      </div>
+                      {anchorLabel && (
+                        <div class="doc-comment-anchor xs" title={anchorQuote || anchorLabel}>
+                          <Icon n="quote" s={10} />
+                          <span class="truncate">{anchorLabel}</span>
+                        </div>
+                      )}
+                      <div class="wb-comment-body">{c.body}</div>
+                      {c.reply && (
+                        <div class="wb-comment-reply">
+                          <span class="xs" style="font-weight:600;color:var(--accent)">
+                            {zh ? "回复" : "Reply"}:
+                          </span>{" "}
+                          <span>{c.reply}</span>
+                        </div>
+                      )}
+                      {c.resolved_by_commit_id && (
+                        <div class="xs muted mono" style="margin-top:4px">
+                          ✓ {zh ? "由提交解决" : "Resolved by"} {c.resolved_by_commit_id}
+                        </div>
+                      )}
+                      {isReplying && (
+                        <div class="doc-comment-reply-box">
+                          <input
+                            type="text"
+                            class="canvas-inline-input"
+                            autoFocus
+                            value={replyDraft}
+                            placeholder={zh ? "输入回复内容…" : "Write a reply…"}
+                            onInput={(e) => setReplyDraft(e.currentTarget.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !ime.isImeEnter(e)) {
+                                e.preventDefault();
+                                void handleSaveReply(c.id);
+                              } else if (e.key === "Escape") {
+                                setReplyingId(null);
+                                setReplyDraft("");
+                              }
+                            }}
+                          />
+                          <div class="row gap-1" style="justify-content:flex-end">
+                            <button
+                              type="button"
+                              class="doc-bar-btn is-compact"
+                              onClick={() => {
+                                setReplyingId(null);
+                                setReplyDraft("");
+                              }}
+                            >
+                              {zh ? "取消" : "Cancel"}
+                            </button>
+                            <button
+                              type="button"
+                              class="btn-primary btn-xs"
+                              disabled={savingReply || !replyDraft.trim()}
+                              onClick={() => void handleSaveReply(c.id)}
+                            >
+                              {zh ? "保存回复" : "Save"}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      <div class="row gap-1" style="margin-top:6px">
+                        <button
+                          type="button"
+                          class="doc-bar-btn is-compact"
+                          onClick={() => {
+                            if (isReplying) {
+                              setReplyingId(null);
+                              setReplyDraft("");
+                            } else {
+                              setReplyingId(c.id);
+                              setReplyDraft(c.reply || "");
+                            }
+                          }}
+                        >
+                          <Icon n="message" s={11} />
+                          <span>{c.reply ? (zh ? "改回复" : "Edit reply") : (zh ? "回复" : "Reply")}</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="doc-bar-btn is-compact"
+                          onClick={() => void handleToggleCommentStatus(c)}
+                        >
+                          <Icon n="check" s={11} />
+                          <span>
+                            {c.status === "open"
+                              ? zh
+                                ? "已解决"
+                                : "Resolve"
+                              : zh
+                                ? "重开"
+                                : "Reopen"}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          class="doc-bar-btn is-icon is-compact"
+                          title={t("Delete")}
+                          onClick={() => void handleDeleteComment(c.id)}
+                        >
+                          <Icon n="trash" s={11} />
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
             <div class="doc-wb-comments-compose">
+              {pendingAnchor && (
+                <div class="doc-comment-anchor-draft xs">
+                  <Icon n="quote" s={11} />
+                  <span class="truncate">
+                    {typeof pendingAnchor.quote === "string" && pendingAnchor.quote
+                      ? `“${pendingAnchor.quote}”`
+                      : typeof pendingAnchor.block_index === "number"
+                        ? zh ? `锚定到第 ${pendingAnchor.block_index + 1} 块` : `Anchored to block #${pendingAnchor.block_index + 1}`
+                        : zh ? "已锚定" : "Anchored"}
+                  </span>
+                  <button
+                    type="button"
+                    class="btn-icon btn-xs"
+                    aria-label={zh ? "清除锚点" : "Clear anchor"}
+                    onClick={() => setPendingAnchor(null)}
+                  >
+                    <Icon n="x" s={11} />
+                  </button>
+                </div>
+              )}
               <textarea
+                ref={commentInputRef}
                 rows={2}
                 class="canvas-inline-textarea"
                 value={commentDraft}
-                placeholder={zh ? "添加批注（Enter 提交）…" : "Add a comment…"}
+                placeholder={
+                  pendingAnchor
+                    ? zh ? "针对该锚点添加批注（Enter 提交）…" : "Comment on this anchor…"
+                    : zh ? "添加批注（选中文本可锚定批注，Enter 提交）…" : "Add a comment (select text to anchor)…"
+                }
                 onCompositionStart={ime.onCompositionStart}
                 onCompositionEnd={ime.onCompositionEnd}
                 onInput={(e) => setCommentDraft(e.currentTarget.value)}

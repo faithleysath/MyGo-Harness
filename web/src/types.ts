@@ -480,6 +480,10 @@ export interface TurnDetailResp {
   commits: TurnDetailCommitRow[];
 }
 
+export type BranchExtensionEntry =
+  | string
+  | { id: string; enabled?: boolean; config?: Record<string, unknown> };
+
 export interface BranchInfo {
   id: string;
   canvas_id: string;
@@ -491,8 +495,8 @@ export interface BranchInfo {
   cache_ttl?: string | null;
   last_error: string;
   model_id: string;
-  attached_extensions?: string[];
-  extensions?: unknown[];
+  attached_extensions?: BranchExtensionEntry[];
+  extensions?: BranchExtensionEntry[];
   head_commit_id: string | null;
   runner_node_id: string | null;
 }

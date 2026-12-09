@@ -84,6 +84,11 @@ export interface NotionEditorProps {
   onMentionChange?: (sig: PmMentionSignal | null) => void;
   mentionOpen?: boolean;
   onMentionKeyDown?: (e: KeyboardEvent) => boolean;
+  onCommentAnchor?: (anchor: {
+    type: "text" | "block";
+    quote?: string;
+    block_index?: number;
+  }) => void;
   editorRef?: { current: NotionEditorHandle | null };
   onToast?: (text: string, tone?: "default" | "ok" | "danger") => void;
 }
@@ -311,6 +316,7 @@ export function NotionEditor({
   onMentionChange,
   mentionOpen = false,
   onMentionKeyDown,
+  onCommentAnchor,
   editorRef,
   onToast,
 }: NotionEditorProps) {
@@ -1416,6 +1422,30 @@ export function NotionEditor({
               >
                 <Icon n="link" s={12} />
               </button>
+              {onCommentAnchor && (
+                <>
+                  <span class="pm-bubble-sep" />
+                  <button
+                    type="button"
+                    class="pm-bubble-btn"
+                    title={zh ? "批注选中内容" : "Comment on selection"}
+                    onClick={() => {
+                      const v = viewRef.current;
+                      if (!v) return;
+                      const { from, to, $from } = v.state.selection;
+                      const quote = v.state.doc.textBetween(from, to, " ").trim().slice(0, 180);
+                      const blockIndex = $from.depth >= 1 ? $from.index(0) : 0;
+                      onCommentAnchor({
+                        type: "text",
+                        quote: quote || undefined,
+                        block_index: blockIndex,
+                      });
+                    }}
+                  >
+                    <Icon n="message" s={12} />
+                  </button>
+                </>
+              )}
             </>
           )}
         </div>
@@ -1486,6 +1516,29 @@ export function NotionEditor({
             <Icon n="plus" s={12} />
             <span>{zh ? "在下方插入块…" : "Insert below…"}</span>
           </button>
+          {onCommentAnchor && (
+            <button
+              type="button"
+              class="nbf-menu-item"
+              onClick={() => {
+                const v = viewRef.current;
+                const idx = blockMenu.idx;
+                let quote = "";
+                if (v && idx >= 0 && idx < v.state.doc.childCount) {
+                  quote = v.state.doc.child(idx).textContent.trim().slice(0, 180);
+                }
+                setBlockMenu(null);
+                onCommentAnchor({
+                  type: "block",
+                  quote: quote || undefined,
+                  block_index: idx,
+                });
+              }}
+            >
+              <Icon n="message" s={12} />
+              <span>{zh ? "批注此块" : "Comment on block"}</span>
+            </button>
+          )}
           <div class="nbf-menu-sep" />
           <button
             type="button"

@@ -914,9 +914,7 @@ async fn http_patch(
     Json(req): Json<PatchExtReq>,
 ) -> Result<Json<ExtensionSummary>> {
     validate_ext_id(&id)?;
-    if req.enabled == Some(true) {
-        reject_if_sandbox(&headers)?;
-    }
+    reject_if_sandbox(&headers)?;
     if let Some(ref c) = req.config
         && !c.is_object()
     {
@@ -1212,10 +1210,12 @@ struct DeleteExtQuery {
 
 async fn http_delete(
     State(app): State<App>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<DeleteExtQuery>,
 ) -> Result<StatusCode> {
     validate_ext_id(&id)?;
+    reject_if_sandbox(&headers)?;
     let eid = id.clone();
     let eid_ev = id.clone();
     app.db

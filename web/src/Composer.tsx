@@ -423,7 +423,12 @@ export function Composer({
         return;
       }
       if (opt.kind === "file") {
-        pmEditorRef.current?.replaceRange(pmMention.from, pmMention.to, `@${opt.path} `);
+        pmEditorRef.current?.replaceRange(pmMention.from, pmMention.to, "");
+        pmEditorRef.current?.insertEmbed({
+          uri: `vfs://${opt.path}`,
+          caption: opt.name || opt.path.split("/").pop() || "file",
+          vfsPath: opt.path,
+        });
         setPmMention(null);
         setDismissedSig("");
         return;
@@ -451,7 +456,8 @@ export function Composer({
       return;
     }
     if (opt.kind === "file") {
-      const inserted = `@${opt.path} `;
+      const label = opt.name || opt.path.split("/").pop() || "file";
+      const inserted = `![${label}](vfs://${opt.path}) `;
       const next = `${before}${inserted}${after}`;
       const nextCaret = before.length + inserted.length;
       onChangeText(branch.id, next);

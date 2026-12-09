@@ -1298,7 +1298,17 @@ export async function deleteBranch(bid: string): Promise<void> {
 export async function patchBranch(
   bid: string,
   patch: Partial<
-    Pick<BranchInfo, "title" | "canvas_id" | "model_id" | "reasoning_effort" | "cache_ttl" | "head_commit_id" | "attached_extensions">
+    Pick<
+      BranchInfo,
+      | "title"
+      | "canvas_id"
+      | "model_id"
+      | "reasoning_effort"
+      | "cache_ttl"
+      | "head_commit_id"
+      | "extensions"
+      | "attached_extensions"
+    >
   >
 ): Promise<void> {
   setBannerErr("");

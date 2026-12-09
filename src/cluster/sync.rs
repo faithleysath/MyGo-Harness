@@ -904,6 +904,15 @@ impl SyncEngine {
                 Ok(())
             }
         };
+        let require_blob_read = || {
+            let can_sessions = peer_gov.acl.data.sessions_read && self_acl.data.sessions_read;
+            let can_catalog = peer_gov.acl.data.catalog_read && self_acl.data.catalog_read;
+            if !can_sessions && !can_catalog {
+                Err(Error::forbidden("peer lacks blob read permission"))
+            } else {
+                Ok(())
+            }
+        };
 
         match req {
             RpcReq::GovSync {
@@ -1092,7 +1101,7 @@ impl SyncEngine {
                 Ok((RpcResp::ItemPayloadChunk, Some(chunk)))
             }
             RpcReq::HasAttachments { mut hashes } => {
-                require_sessions_read()?;
+                require_blob_read()?;
                 hashes.truncate(ATTACHMENT_HASH_BATCH);
                 let available = self
                     .db
@@ -1116,7 +1125,7 @@ impl SyncEngine {
                 Ok((RpcResp::AttachmentsAvailable { hashes: available }, None))
             }
             RpcReq::GetBlobMeta { content_hash } => {
-                require_sessions_read()?;
+                require_blob_read()?;
                 let byte_len = self
                     .db
                     .call(move |s| {
@@ -1132,7 +1141,7 @@ impl SyncEngine {
                 offset,
                 len,
             } => {
-                require_sessions_read()?;
+                require_blob_read()?;
                 let req_len = usize::try_from(len).unwrap_or(0);
                 if req_len == 0 || req_len > RPC_BODY_MAX {
                     return Err(Error::bad("invalid attachment chunk length"));
@@ -1716,6 +1725,12 @@ impl SyncEngine {
                 + delta.extensions.len()
                 + delta.extension_files.len()
                 + delta.ext_kv.len()
+                + delta.vfs_entries.len()
+                + delta.vfs_snapshots.len()
+                + delta.blocks.len()
+                + delta.canvas_placements.len()
+                + delta.block_comments.len()
+                + delta.canvas_links.len()
                 + delta.branches.len()
                 + delta.calls.len();
             let same_cursor = row_count == 0 && cur_epoch == stored_epoch && next_rev == since_rev;
@@ -1771,6 +1786,34 @@ impl SyncEngine {
                     );
                 } else {
                     need_graph = true;
+                }
+            }
+            if outcome.extensions_changed {
+                // Proactively pull any missing >64 KiB synced extension files so non-HTTP loaders never hit HashMismatch.
+                let missing_ext_blobs: Vec<([u8; 32], i64)> = self
+                    .db
+                    .call(|s| {
+                        let mut st = s.conn.prepare_cached(
+                            "SELECT DISTINCT content_hash, byte_len FROM extension_files
+                             WHERE deleted = 0 AND local_present = 0",
+                        )?;
+                        let rows = st.query_map([], |r| {
+                            let hv: Vec<u8> = r.get(0)?;
+                            let bl: i64 = r.get(1)?;
+                            Ok((hv, bl))
+                        })?;
+                        let mut out = Vec::new();
+                        for row in rows.flatten() {
+                            if let Ok(h) = <[u8; 32]>::try_from(row.0) {
+                                out.push((h, row.1));
+                            }
+                        }
+                        Ok(out)
+                    })
+                    .await
+                    .unwrap_or_default();
+                for (h, bl) in missing_ext_blobs {
+                    let _ = self.ensure_blob_data(h, Some(bl)).await;
                 }
             }
             if outcome.changed {
@@ -2828,8 +2871,21 @@ fn publish_catalog_merge(s: &mut Store, outcome: &ledger::CatalogMergeOutcome) -
     if outcome.catalog_changed {
         s.publish_global("catalog.updated", json!({}));
     }
-    let graph_touched =
-        !outcome.deleted_branches.is_empty() || !outcome.changed_branches.is_empty();
+    if outcome.extensions_changed {
+        s.publish_global("extension.updated", json!({}));
+    }
+    if outcome.vfs_changed {
+        s.publish_global("vfs.updated", json!({ "op": "sync" }));
+    }
+    if outcome.skills_changed {
+        s.publish_global("skills.updated", json!({ "op": "sync" }));
+    }
+    if outcome.blocks_changed {
+        s.publish_global("block.updated", json!({ "op": "sync" }));
+    }
+    let graph_touched = !outcome.deleted_branches.is_empty()
+        || !outcome.changed_branches.is_empty()
+        || outcome.blocks_changed;
     for &bid in &outcome.deleted_branches {
         s.pending_stream_sync.remove(&bid);
         cleanup_deleted_branch(s, bid);

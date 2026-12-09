@@ -450,7 +450,7 @@ fn materialize_checked(
                     let row: Option<(Vec<u8>, String, i64)> = tx
                         .prepare_cached(
                             "SELECT content_hash, mime_type, byte_len FROM vfs_entries
-                             WHERE path=?1 AND kind='file' AND deleted=0 AND content_hash IS NOT NULL",
+                             WHERE path=?1 AND entry_type='file' AND deleted=0 AND content_hash IS NOT NULL",
                         )?
                         .query_row([&norm], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                         .optional()?;
@@ -511,7 +511,7 @@ fn materialize_checked(
                         let row: Option<(Vec<u8>, String, i64)> = tx
                             .prepare_cached(
                                 "SELECT content_hash, mime_type, byte_len FROM vfs_entries
-                                 WHERE path=?1 AND kind='file' AND deleted=0 AND content_hash IS NOT NULL",
+                                 WHERE path=?1 AND entry_type='file' AND deleted=0 AND content_hash IS NOT NULL",
                             )?
                             .query_row([vp], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                             .optional()?;
