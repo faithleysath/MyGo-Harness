@@ -15,7 +15,7 @@ import type { IconName } from "./Icons.tsx";
 import { Markdown } from "./markdown.tsx";
 import type { BlockKindDescriptor, BlockView } from "./types.ts";
 import { shouldAllowNativeContextMenu, useImeGuard } from "./ui.tsx";
-import { isCsvFile, parseCsv, serializeCsv } from "./vfsUtils.ts";
+import { isTabularFile, parseCsv, serializeCsv, tabularFormatMeta } from "./vfsUtils.ts";
 
 export interface LiveNodeCardProps {
   node: BlockView;
@@ -37,6 +37,7 @@ export interface LiveNodeCardProps {
   onStartWire: (e: PointerEvent) => void;
   onAskAi: (node: BlockView) => void;
   onOpenWorkbench: (nodeId: string) => void;
+  onOpenDoc?: (nodeId: string) => void;
   onOpenComments: (node: BlockView) => void;
   onEnterCanvas?: (canvasId: string) => void;
   onForkArtifact: (node: BlockView) => void;
@@ -65,6 +66,9 @@ function CsvFileBody({
   onToast: (text: string, tone?: "default" | "ok" | "danger") => void;
 }) {
   const { locale, t } = useI18n();
+  const fileName = typeof node.props?.filename === "string" ? node.props.filename : node.title;
+  const fileMime = typeof node.props?.mime_type === "string" ? node.props.mime_type : "";
+  const fmt = tabularFormatMeta(fileName, fileMime);
   const [cols, setCols] = useState<string[]>(locale === "zh" ? ["列 1", "列 2"] : ["Column 1", "Column 2"]);
   const [rows, setRows] = useState<string[][]>([["", ""]]);
   const [dirty, setDirty] = useState(false);
@@ -84,7 +88,7 @@ function CsvFileBody({
         releaseFn = release;
         const text = await fetch(url).then((r) => r.text());
         if (!alive) return;
-        const parsed = parseCsv(text);
+        const parsed = parseCsv(text, fmt.delimiter);
         setCols(parsed.headers);
         setRows(parsed.rows.length > 0 ? parsed.rows : [parsed.headers.map(() => "")]);
         setDirty(false);
@@ -97,14 +101,14 @@ function CsvFileBody({
       alive = false;
       releaseFn?.();
     };
-  }, [node.id, node.content_hash]);
+  }, [node.id, node.content_hash, fmt.delimiter]);
 
   const saveCsv = async (nextCols: string[], nextRows: string[][]) => {
     try {
-      const csv = serializeCsv(nextCols, nextRows);
+      const serialized = serializeCsv(nextCols, nextRows, fmt.delimiter);
       await apiFetch(`/blocks/${encodeURIComponent(node.id)}`, {
         method: "PATCH",
-        body: { content: csv, mime_type: "text/csv" },
+        body: { content: serialized, mime_type: fmt.mimeType },
       });
       setDirty(false);
       onSaved();
@@ -431,6 +435,7 @@ export function LiveNodeCard({
   onStartWire,
   onAskAi,
   onOpenWorkbench,
+  onOpenDoc,
   onOpenComments,
   onEnterCanvas,
   onForkArtifact,
@@ -516,7 +521,8 @@ export function LiveNodeCard({
   const isPlugin = node.kind.startsWith("ext:");
   const fileName = typeof node.props?.filename === "string" ? node.props.filename : node.title;
   const fileMime = typeof node.props?.mime_type === "string" ? node.props.mime_type : "";
-  const isCsv = node.kind === "file" && isCsvFile(fileName, fileMime);
+  const isCsv = node.kind === "file" && isTabularFile(fileName, fileMime);
+  const tabularLabel = isCsv ? tabularFormatMeta(fileName, fileMime).label : null;
 
   const kindLabel =
     descriptor?.label ||
@@ -531,11 +537,7 @@ export function LiveNodeCard({
         : node.kind === "artifact"
           ? t("Artifact")
           : node.kind === "file"
-            ? isCsv
-              ? "CSV"
-              : zh
-                ? "文件"
-                : "File"
+            ? tabularLabel || (zh ? "文件" : "File")
             : node.kind);
 
   const vfsDir =
@@ -593,14 +595,26 @@ export function LiveNodeCard({
             </button>
           )}
           {node.kind === "doc" && (
-            <button
-              type="button"
-              class="canvas-sel-btn is-primary"
-              onClick={() => setEditingDoc((v) => !v)}
-            >
-              <Icon n="pencil" s={12} />
-              <span>{t("Edit")}</span>
-            </button>
+            <>
+              {onOpenDoc && (
+                <button
+                  type="button"
+                  class="canvas-sel-btn is-primary"
+                  onClick={() => onOpenDoc(node.id)}
+                >
+                  <Icon n="expand" s={12} />
+                  <span>{zh ? "全页编辑" : "Open Page"}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                class={`canvas-sel-btn ${onOpenDoc ? "" : "is-primary"}`}
+                onClick={() => setEditingDoc((v) => !v)}
+              >
+                <Icon n="pencil" s={12} />
+                <span>{zh ? "快捷编辑" : t("Edit")}</span>
+              </button>
+            </>
           )}
           {node.kind === "artifact" && (
             <>
@@ -709,7 +723,7 @@ export function LiveNodeCard({
         </div>
         <div class="canvas-card-head-actions">
           {node.kind === "artifact" && <span class="live-kind-badge">{artifactTypeLabel}</span>}
-          {isCsv && <span class="live-kind-badge">CSV</span>}
+          {tabularLabel && <span class="live-kind-badge">{tabularLabel}</span>}
           {node.kind === "canvas" && (
             <span class="live-kind-badge">{node.child_count} {zh ? "项" : "items"}</span>
           )}
@@ -846,13 +860,16 @@ export function LiveNodeCard({
                   class="live-note-rendered"
                   onDblClick={(e) => {
                     e.stopPropagation();
-                    setEditingDoc(true);
+                    if (onOpenDoc) onOpenDoc(node.id);
+                    else setEditingDoc(true);
                   }}
                 >
                   {docMarkdown.trim() ? (
                     <Markdown text={docMarkdown} />
                   ) : (
-                    <span class="live-note-placeholder">{t("Double-click to write Markdown…")}</span>
+                    <span class="live-note-placeholder">
+                      {zh ? "双击打开文档块流编辑器…" : "Double-click to open doc editor…"}
+                    </span>
                   )}
                 </div>
               )}

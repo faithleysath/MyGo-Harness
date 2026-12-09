@@ -1176,9 +1176,17 @@ pub fn create_block(tx: &mut DbTx<'_>, params_in: CreateBlockParams) -> Result<B
             props_obj.insert("byte_len".into(), json!(info.byte_len));
             props_obj.insert("mime_type".into(), json!(info.mime_type));
         } else {
-            // Starter CSV if mime is text/csv and no data provided
+            // Starter CSV / TSV if mime is tabular and no data provided
             if mime.starts_with("text/csv") {
                 let starter = b"Item,Status,Notes\n,,\n";
+                let h = blobs::store_bytes(tx.conn, starter)?;
+                blob_hash_bytes = Some(h);
+                props_obj.insert("byte_len".into(), json!(starter.len()));
+                if let Some(ref vp) = vfs_path_opt {
+                    vfs::write_file_from_hash(tx, vp, &h, starter.len() as i64, Some(&mime))?;
+                }
+            } else if mime.starts_with("text/tab-separated-values") || mime.starts_with("text/tsv") {
+                let starter = b"Item\tStatus\tNotes\n\t\t\n";
                 let h = blobs::store_bytes(tx.conn, starter)?;
                 blob_hash_bytes = Some(h);
                 props_obj.insert("byte_len".into(), json!(starter.len()));
@@ -1331,6 +1339,7 @@ pub struct UpdateBlockParams {
     pub title: Option<String>,
     pub props: Option<Value>,
     pub markdown: Option<String>,
+    pub children: Option<Vec<SubBlockSpec>>,
     pub file_bytes: Option<Vec<u8>>,
     pub blob_hash: Option<String>,
     pub mime_type: Option<String>,
@@ -1436,15 +1445,25 @@ pub fn update_block(
         changed = true;
     }
 
-    // Convenience: if updating a doc with full `markdown`, replace its child sub-blocks cleanly
-    if let Some(md) = patch_in.markdown
-        && cur.kind == "doc"
-    {
+    // Replace child sub-blocks cleanly when updating a doc via structured `children` or `markdown`
+    let next_children: Option<Vec<SubBlockSpec>> = if cur.kind == "doc" {
+        if let Some(specs) = patch_in.children {
+            Some(specs)
+        } else {
+            patch_in
+                .markdown
+                .as_deref()
+                .map(parse_markdown_to_sub_blocks)
+        }
+    } else {
+        None
+    };
+    if let Some(specs) = next_children {
         let old_children = list_blocks(tx.conn, Some(Some(id)), None, None, false)?;
         for child in old_children {
             delete_block(tx, child.id)?;
         }
-        for spec in parse_markdown_to_sub_blocks(&md) {
+        for spec in specs {
             create_block(
                 tx,
                 CreateBlockParams {
@@ -3039,6 +3058,8 @@ struct PatchBlockReq {
     #[serde(default)]
     markdown: Option<String>,
     #[serde(default)]
+    children: Option<Vec<SubBlockSpec>>,
+    #[serde(default)]
     content: Option<String>,
     #[serde(default)]
     content_base64: Option<String>,
@@ -3075,6 +3096,7 @@ async fn api_patch_block(
                         title: req.title,
                         props: req.props,
                         markdown: req.markdown,
+                        children: req.children,
                         file_bytes,
                         blob_hash: req.blob_hash,
                         mime_type: req.mime_type,

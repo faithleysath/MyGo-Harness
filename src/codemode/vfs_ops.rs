@@ -656,6 +656,7 @@ pub async fn execute(
                                 title,
                                 props,
                                 markdown,
+                                children: None,
                                 file_bytes,
                                 blob_hash,
                                 mime_type,

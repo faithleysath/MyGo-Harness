@@ -551,11 +551,34 @@ export async function acquireVfsThumbUrl(
   return retainThumb(key, entry);
 }
 
+export function isTsvFile(name?: string | null, mime?: string | null): boolean {
+  const m = (mime || "").toLowerCase().split(";")[0].trim();
+  if (m === "text/tab-separated-values" || m === "text/tsv" || m === "application/tsv") return true;
+  return getExtension(name || "") === "tsv";
+}
+
 export function isCsvFile(name?: string | null, mime?: string | null): boolean {
   const m = (mime || "").toLowerCase().split(";")[0].trim();
   if (m === "text/csv" || m === "application/csv") return true;
-  const ext = getExtension(name || "");
-  return ext === "csv";
+  return getExtension(name || "") === "csv";
+}
+
+export function isTabularFile(name?: string | null, mime?: string | null): boolean {
+  return isCsvFile(name, mime) || isTsvFile(name, mime);
+}
+
+export function detectTableDelimiter(name?: string | null, mime?: string | null): "," | "\t" {
+  return isTsvFile(name, mime) ? "\t" : ",";
+}
+
+export function tabularFormatMeta(
+  name?: string | null,
+  mime?: string | null
+): { label: "CSV" | "TSV"; delimiter: "," | "\t"; mimeType: string } {
+  if (isTsvFile(name, mime)) {
+    return { label: "TSV", delimiter: "\t", mimeType: "text/tab-separated-values" };
+  }
+  return { label: "CSV", delimiter: ",", mimeType: "text/csv" };
 }
 
 export interface ParsedCsv {
@@ -563,7 +586,7 @@ export interface ParsedCsv {
   rows: string[][];
 }
 
-export function parseCsv(text: string): ParsedCsv {
+export function parseCsv(text: string, delimiter: "," | "\t" = ","): ParsedCsv {
   const rawRows: string[][] = [];
   let row: string[] = [];
   let cell = "";
@@ -582,9 +605,9 @@ export function parseCsv(text: string): ParsedCsv {
       } else {
         cell += ch;
       }
-    } else if (ch === '"') {
+    } else if (ch === '"' && cell.length === 0) {
       inQuotes = true;
-    } else if (ch === ",") {
+    } else if (ch === delimiter) {
       row.push(cell);
       cell = "";
     } else if (ch === "\r") {
@@ -621,16 +644,20 @@ export function parseCsv(text: string): ParsedCsv {
   return { headers, rows };
 }
 
-function escapeCsvCell(val: string): string {
+function escapeDelimitedCell(val: string, delimiter: "," | "\t"): string {
   const s = String(val ?? "");
+  if (delimiter === "\t") {
+    if (/[\t"\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+    return s;
+  }
   if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
   return s;
 }
 
-export function serializeCsv(headers: string[], rows: string[][]): string {
-  const lines = [headers.map(escapeCsvCell).join(",")];
+export function serializeCsv(headers: string[], rows: string[][], delimiter: "," | "\t" = ","): string {
+  const lines = [headers.map((h) => escapeDelimitedCell(h, delimiter)).join(delimiter)];
   for (const r of rows) {
-    lines.push(headers.map((_, idx) => escapeCsvCell(r[idx] ?? "")).join(","));
+    lines.push(headers.map((_, idx) => escapeDelimitedCell(r[idx] ?? "", delimiter)).join(delimiter));
   }
   return lines.join("\n") + "\n";
 }

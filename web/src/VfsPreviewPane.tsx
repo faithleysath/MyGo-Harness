@@ -20,10 +20,11 @@ import {
   arrayBufferToBase64,
   classifyVfsEntry,
   formatVfsTime,
-  isCsvFile,
+  isTabularFile,
   MAX_INLINE_TEXT_BYTES,
   MAX_VFS_FILE_BYTES,
   parseCsv,
+  tabularFormatMeta,
 } from "./vfsUtils.ts";
 
 export interface FolderStats {
@@ -1134,9 +1135,10 @@ export function VfsPreviewPane({
               />
             )}
           </div>
-        ) : isCsvFile(meta.name, meta.mime_type) && content.trim() ? (
+        ) : isTabularFile(meta.name, meta.mime_type) && content.trim() ? (
           (() => {
-            const parsed = parseCsv(content);
+            const fmt = tabularFormatMeta(meta.name, meta.mime_type);
+            const parsed = parseCsv(content, fmt.delimiter);
             return (
               <div class="vfs-md-preview">
                 <div class="md-table-wrap">

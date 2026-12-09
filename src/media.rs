@@ -160,6 +160,7 @@ fn sanitize_filename(raw: &str, mime: &str) -> String {
         "video/webm" => "webm",
         "application/pdf" => "pdf",
         "text/csv" => "csv",
+        "text/tab-separated-values" | "text/tsv" => "tsv",
         "text/markdown" => "md",
         "text/plain" => "txt",
         "application/json" => "json",

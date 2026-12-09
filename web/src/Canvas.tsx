@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { apiFetch, errorMessage, formatCost, makeIdempotencyKey, scopedStorageKey } from "./api.ts";
 import { ArtifactWorkbench } from "./ArtifactWorkbench.tsx";
 import { CanvasTurnDetailModal, NodeCommentsModal, PointerInspectorModal } from "./CanvasModals.tsx";
+import { CanvasOutlineView } from "./CanvasOutlineView.tsx";
 import { useI18n } from "./i18n.ts";
 import type { Locale } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
@@ -32,7 +33,7 @@ const MAX_SCALE = 2.2;
 const LOD_ZOOM = 0.36;
 const CULL_MARGIN = 400;
 
-type PaletteKind = "doc" | "artifact" | "csv" | "file" | "canvas" | "draft_turn" | string;
+type PaletteKind = "doc" | "artifact" | "csv" | "tsv" | "file" | "canvas" | "draft_turn" | string;
 
 interface LocalDraftNode {
   id: string;
@@ -426,6 +427,7 @@ function nextDraftId(): string {
 export interface CanvasViewProps {
   canvasId: string | null;
   activeBranch: BranchInfo | null;
+  branches?: BranchInfo[];
   hasModels: boolean;
   theme: "light" | "dark";
   refreshNonce: number;
@@ -439,6 +441,8 @@ export interface CanvasViewProps {
   onSelectBranch: (bid: string) => void;
   onEnterCanvas?: (canvasId: string) => void;
   onOpenBranchChat?: (bid: string) => void;
+  onOpenDoc?: (docId: string) => void;
+  onReferenceBlock?: (block: BlockView) => void;
   onCreateBranch: (opts?: { title?: string; canvas_id?: string | null; from_branch_id?: string; head_commit_id?: string; select?: boolean }) => Promise<BranchInfo | null>;
   onOpenModels: () => void;
   onRefreshGraph: () => void;
@@ -448,6 +452,7 @@ export interface CanvasViewProps {
 export function CanvasView({
   canvasId,
   activeBranch,
+  branches: allBranches = [],
   hasModels,
   theme,
   refreshNonce,
@@ -461,6 +466,8 @@ export function CanvasView({
   onSelectBranch,
   onEnterCanvas,
   onOpenBranchChat,
+  onOpenDoc,
+  onReferenceBlock,
   onCreateBranch,
   onOpenModels,
   onRefreshGraph,
@@ -495,6 +502,19 @@ export function CanvasView({
   }, [drafts]);
 
   const [runningDraftIds, setRunningDraftIds] = useState<Record<string, boolean>>({});
+  const [canvasSubMode, setCanvasSubMode] = useState<"board" | "outline">(() => {
+    try {
+      return localStorage.getItem("mygo_canvas_submode") === "outline" ? "outline" : "board";
+    } catch {
+      return "board";
+    }
+  });
+  const switchCanvasSubMode = useCallback((next: "board" | "outline") => {
+    setCanvasSubMode(next);
+    try {
+      localStorage.setItem("mygo_canvas_submode", next);
+    } catch {}
+  }, []);
   const [workbenchNodeId, setWorkbenchNodeId] = useState<string | null>(null);
   const [commentsNode, setCommentsNode] = useState<BlockView | null>(null);
   const [inspectPointerId, setInspectPointerId] = useState<string | null>(null);
@@ -1069,7 +1089,7 @@ export function CanvasView({
       }
     ) => {
       const pos = findFreePos(worldPos.x, worldPos.y);
-      const actualKind = paletteKind === "csv" ? "file" : paletteKind;
+      const actualKind = paletteKind === "csv" || paletteKind === "tsv" ? "file" : paletteKind;
       const desc = descriptorByKind.get(actualKind);
       let title = opts?.title;
       const props: Record<string, unknown> = opts?.props ? { ...opts.props } : {};
@@ -1090,6 +1110,14 @@ export function CanvasView({
             locale === "zh"
               ? "事项,状态,负责人\n需求梳理,进行中,我\n方案评审,已完成,AI\n"
               : "Item,Status,Owner\nProduct Spec,In Progress,Me\nDesign Review,Done,AI\n";
+        } else if (paletteKind === "tsv") {
+          title = locale === "zh" ? "TSV 表格" : "TSV Table";
+          filename = "table.tsv";
+          mimeType = "text/tab-separated-values";
+          content =
+            locale === "zh"
+              ? "事项\t状态\t负责人\n需求梳理\t进行中\t我\n方案评审\t已完成\tAI\n"
+              : "Item\tStatus\tOwner\nProduct Spec\tIn Progress\tMe\nDesign Review\tDone\tAI\n";
         } else if (paletteKind === "file") {
           title = locale === "zh" ? "文件" : "File";
         } else if (paletteKind === "canvas") {
@@ -1572,6 +1600,12 @@ export function CanvasView({
           label: locale === "zh" ? "新建 CSV 表格" : "New CSV Table",
           icon: "table",
           onSelect: () => void createLiveNodeAt("csv", { x: wx - 180, y: wy - 90 }),
+        },
+        {
+          key: "new-tsv",
+          label: locale === "zh" ? "新建 TSV 表格" : "New TSV Table",
+          icon: "table",
+          onSelect: () => void createLiveNodeAt("tsv", { x: wx - 180, y: wy - 90 }),
         },
         {
           key: "add-file",
@@ -2091,8 +2125,88 @@ export function CanvasView({
         : t("Release on blank space to spawn an editable QA card")
     : "";
 
+  const currentCanvasMeta = useMemo(
+    () => (graph?.canvases || []).find((c) => c.id === effectiveCanvasId) || null,
+    [graph?.canvases, effectiveCanvasId]
+  );
+  const childCanvases = useMemo(
+    () => (graph?.canvases || []).filter((c) => c.parent_id === effectiveCanvasId),
+    [graph?.canvases, effectiveCanvasId]
+  );
+  const canvasBranches = useMemo(
+    () => allBranches.filter((b) => (b.canvas_id || effectiveCanvasId) === effectiveCanvasId),
+    [allBranches, effectiveCanvasId]
+  );
+
   return (
     <div class="canvas-shell">
+      <div class="canvas-submode-bar" role="tablist" aria-label={locale === "zh" ? "画布视角" : "Canvas View"}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={canvasSubMode === "board"}
+          class={`canvas-submode-btn ${canvasSubMode === "board" ? "active" : ""}`}
+          onClick={() => switchCanvasSubMode("board")}
+        >
+          <Icon n="network" s={12} />
+          <span>{locale === "zh" ? "无限画布" : "Board"}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={canvasSubMode === "outline"}
+          class={`canvas-submode-btn ${canvasSubMode === "outline" ? "active" : ""}`}
+          onClick={() => switchCanvasSubMode("outline")}
+        >
+          <Icon n="bookOpen" s={12} />
+          <span>{locale === "zh" ? "文档流" : "Outline"}</span>
+        </button>
+      </div>
+
+      {canvasSubMode === "outline" ? (
+        <CanvasOutlineView
+          canvas={currentCanvasMeta}
+          childCanvases={childCanvases}
+          blocks={liveNodes}
+          placements={placements}
+          branches={canvasBranches}
+          pointers={pointerEdges}
+          theme={theme}
+          onEnterCanvas={(cid) => onEnterCanvas?.(cid)}
+          onOpenDoc={(docId) => onOpenDoc?.(docId)}
+          onOpenWorkbench={(artId) => setWorkbenchNodeId(artId)}
+          onOpenBranchChat={(bid) => onOpenBranchChat?.(bid)}
+          onLocateOnBoard={(blkId) => {
+            switchCanvasSubMode("board");
+            setSelectedCardId(blkId);
+            setFlashCardId(blkId);
+            window.setTimeout(() => setFlashCardId((cur) => (cur === blkId ? null : cur)), 1400);
+          }}
+          onReferenceBlock={(blk) => {
+            if (onReferenceBlock) {
+              onReferenceBlock(blk);
+            } else {
+              switchCanvasSubMode("board");
+              handleAskAiFromNode(blk);
+            }
+          }}
+          onCreateBlock={(kind) => {
+            if (kind === "artifact") {
+              setPendingArtifactDrop({ x: 160, y: 120 });
+              return;
+            }
+            void createLiveNodeAt(kind, { x: 160, y: 120 }).then((created) => {
+              if (created && kind === "doc" && onOpenDoc) {
+                onOpenDoc(created.id);
+              }
+            });
+          }}
+          onCreateBranch={() => void onCreateBranch({ canvas_id: effectiveCanvasId })}
+          onDeleteBlock={(blk) => setPendingDelete({ kind: "live_node", node: blk })}
+          onRefreshGraph={onRefreshGraph}
+          onToast={onToast}
+        />
+      ) : (
       <div
         ref={viewportRef}
         class={`canvas-viewport ${panning ? "is-panning" : ""} ${spaceHeld ? "is-space-pan" : ""} ${altHeld ? "is-alt-held" : ""} ${wireDrag ? "is-wiring" : ""}`}
@@ -2421,6 +2535,14 @@ export function CanvasView({
                 }}
                 onContextMenu={(e) => {
                   const items: ContextMenuItem[] = [];
+                  if (n.kind === "doc" && onOpenDoc) {
+                    items.push({
+                      key: "open-doc",
+                      label: locale === "zh" ? "全页编辑文档" : "Open Doc Editor",
+                      icon: "expand",
+                      onSelect: () => onOpenDoc(n.id),
+                    });
+                  }
                   if (n.kind === "artifact") {
                     items.push({
                       key: "wb",
@@ -2466,6 +2588,7 @@ export function CanvasView({
                 onStartWire={(e) => startWireFromLiveNode(e, n)}
                 onAskAi={handleAskAiFromNode}
                 onOpenWorkbench={(id) => setWorkbenchNodeId(id)}
+                onOpenDoc={onOpenDoc}
                 onOpenComments={(node) => setCommentsNode(node)}
                 onEnterCanvas={onEnterCanvas}
                 onForkArtifact={(node) => void handleForkArtifactNode(node)}
@@ -3208,6 +3331,7 @@ export function CanvasView({
           </div>
         )}
       </div>
+      )}
 
       {/* Unified Top-Layer Right-Click Context Menu */}
       <ContextMenu menu={ctxMenu} onClose={() => setCtxMenu(null)} />

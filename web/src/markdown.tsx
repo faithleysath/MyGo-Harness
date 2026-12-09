@@ -19,7 +19,7 @@ import { HighlightedCode } from "./highlight.tsx";
 import { useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
 import type { BlockDetailResp } from "./types.ts";
-import { isCsvFile, parseCsv } from "./vfsUtils.ts";
+import { isTabularFile, parseCsv, tabularFormatMeta } from "./vfsUtils.ts";
 
 export interface MarkdownActions {
   onOpenBlock?: (blockId: string) => void;
@@ -125,12 +125,20 @@ function inferKindFromNameOrMime(name: string, mime?: string): "image" | "video"
   if (m.startsWith("audio/") || ["mp3", "wav", "ogg", "m4a", "flac", "aac"].includes(ext)) {
     return "audio";
   }
-  if (isCsvFile(name, m)) return "csv";
+  if (isTabularFile(name, m)) return "csv";
   return "file";
 }
 
-function CsvMiniTable({ text, maxRows = 12 }: { text: string; maxRows?: number }) {
-  const parsed = useMemo(() => parseCsv(text), [text]);
+function CsvMiniTable({
+  text,
+  delimiter = ",",
+  maxRows = 12,
+}: {
+  text: string;
+  delimiter?: "," | "\t";
+  maxRows?: number;
+}) {
+  const parsed = useMemo(() => parseCsv(text, delimiter), [text, delimiter]);
   const visible = parsed.rows.slice(0, maxRows);
   return (
     <div class="md-table-wrap md-csv-mini">
@@ -314,13 +322,14 @@ function InlineAuthResource({
   }
 
   if (kind === "csv" && csvText !== null) {
+    const fmt = tabularFormatMeta(label, mime);
     return (
       <div class="md-embed-block-card">
         <div class="md-embed-block-head">
           <span class="row gap-1">
             <Icon n="table" s={13} />
             <strong>{label}</strong>
-            <span class="pill xs">CSV</span>
+            <span class="pill xs">{fmt.label}</span>
           </span>
           <span class="row gap-1">
             {extraAction}
@@ -329,7 +338,7 @@ function InlineAuthResource({
             </button>
           </span>
         </div>
-        <CsvMiniTable text={csvText} />
+        <CsvMiniTable text={csvText} delimiter={fmt.delimiter} />
       </div>
     );
   }

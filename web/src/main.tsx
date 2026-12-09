@@ -56,6 +56,7 @@ import type { CommandPaletteAction } from "./CommandPalette.tsx";
 import { Composer } from "./Composer.tsx";
 import type { ClusterNodeOption } from "./Composer.tsx";
 import { ContextXRayModal } from "./ContextXRay.tsx";
+import { DocWorkbench } from "./DocWorkbench.tsx";
 import { ExtFrame, SAFE_MODE, safeModeUrl } from "./ExtHost.tsx";
 import {
   I18nContext,
@@ -692,6 +693,7 @@ function App() {
   const [rightDrawerOpen, setRightDrawerOpen] = useState<boolean>(readRightDrawerOpen);
   const [rightDrawerWidth, setRightDrawerWidth] = useState<number>(readRightDrawerWidth);
   const [drawerWorkbenchNodeId, setDrawerWorkbenchNodeId] = useState<string | null>(null);
+  const [activeDocId, setActiveDocId] = useState<string | null>(null);
   const [contextXRayOpen, setContextXRayOpen] = useState(false);
   const [embedLightbox, setEmbedLightbox] = useState<{ url: string; alt?: string } | null>(null);
   const [canvasFocusTarget, setCanvasFocusTarget] = useState<{
@@ -1041,6 +1043,8 @@ function App() {
           const blk = res.block;
           if (blk.kind === "artifact") {
             setDrawerWorkbenchNodeId(blk.id);
+          } else if (blk.kind === "doc") {
+            setActiveDocId(blk.id);
           } else if (blk.kind === "canvas") {
             handleSelectCanvas(blk.id, true);
           } else {
@@ -1809,6 +1813,7 @@ function App() {
                         <CanvasView
                           canvasId={store.activeCanvasId}
                           activeBranch={activeBranch}
+                          branches={store.branches}
                           hasModels={availableModelsCount > 0}
                           theme={resolvedTheme}
                           refreshNonce={
@@ -1828,6 +1833,15 @@ function App() {
                           onSelectBranch={selectBranch}
                           onEnterCanvas={(cid) => handleSelectCanvas(cid, true)}
                           onOpenBranchChat={handleOpenBranch}
+                          onOpenDoc={(docId) => setActiveDocId(docId)}
+                          onReferenceBlock={(blk) => {
+                            handleReferenceNode({
+                              id: blk.id,
+                              title: blk.title || blk.kind,
+                              kind: blk.kind,
+                            });
+                            if (activeBranch) handleOpenBranch(activeBranch.id);
+                          }}
                           onCreateBranch={handleCreateBranch}
                           onOpenModels={openModelsSettings}
                           onRefreshGraph={bumpGraphRefresh}
@@ -1890,6 +1904,7 @@ function App() {
                         onCreateBranch={() => void handleCreateBranch()}
                         onReferenceNode={handleReferenceNode}
                         onOpenWorkbench={(nid) => setDrawerWorkbenchNodeId(nid)}
+                        onOpenDoc={(did) => setActiveDocId(did)}
                         onLocateNode={handleLocateNodeOnCanvas}
                         onDeleteNode={handleRequestDeleteNodeFromDrawer}
                         chatContent={
@@ -2028,6 +2043,21 @@ function App() {
               onRefreshGraph={bumpGraphRefresh}
               onToast={showToast}
               onClose={() => setDrawerWorkbenchNodeId(null)}
+            />
+            <DocWorkbench
+              docId={activeDocId}
+              refreshNonce={store.graphRefreshNonce + store.vfsRefreshNonce}
+              onReferenceBlock={(blk) => {
+                handleReferenceNode({
+                  id: blk.id,
+                  title: blk.title || blk.kind,
+                  kind: blk.kind,
+                });
+                if (activeBranch) handleOpenBranch(activeBranch.id);
+              }}
+              onRefreshGraph={bumpGraphRefresh}
+              onToast={showToast}
+              onClose={() => setActiveDocId(null)}
             />
             <ModalDialog
               open={Boolean(actionModalMount) && !SAFE_MODE}

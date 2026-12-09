@@ -40,6 +40,7 @@ export interface RightDrawerProps {
   onCreateBranch: () => void;
   onReferenceNode?: (node: ComposerNodeRef) => void;
   onOpenWorkbench?: (nodeId: string) => void;
+  onOpenDoc?: (docId: string) => void;
   onLocateNode?: (nodeId: string) => void;
   onDeleteNode?: (node: BlockView) => void;
   chatContent?: ComponentChildren;
@@ -58,6 +59,7 @@ export function RightDrawer({
   onCreateBranch,
   onReferenceNode,
   onOpenWorkbench,
+  onOpenDoc,
   onLocateNode,
   onDeleteNode,
   chatContent,
@@ -298,6 +300,17 @@ export function RightDrawer({
                 >
                   <Icon n="atSign" s={12} />
                   <span>{t("Reference in chat")}</span>
+                </button>
+              )}
+              {selectedNode && selectedNode.kind === "doc" && onOpenDoc && (
+                <button
+                  type="button"
+                  class="btn-primary btn-xs"
+                  title={locale === "zh" ? "全页编辑文档" : "Open Doc Editor"}
+                  onClick={() => onOpenDoc(selectedNode.id)}
+                >
+                  <Icon n="expand" s={12} />
+                  <span>{locale === "zh" ? "编辑" : "Edit"}</span>
                 </button>
               )}
               {selectedNode && selectedNode.kind === "artifact" && onOpenWorkbench && (

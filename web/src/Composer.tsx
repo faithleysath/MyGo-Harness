@@ -15,6 +15,14 @@ import {
 } from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import { Icon, type IconName } from "./Icons.tsx";
+import {
+  NotionBlockFlow,
+  flowBlocksToMarkdown,
+  markdownToFlowBlocks,
+  newFlowBlock,
+  type ComposerMentionSignal,
+  type FlowBlock,
+} from "./NotionBlockFlow.tsx";
 import { CopyBtn, MenuSelect, Spinner, useImeGuard } from "./ui.tsx";
 import type { MenuSelectOption } from "./ui.tsx";
 
@@ -104,7 +112,7 @@ export interface ComposerProps {
   runNode?: string;
   onChangeRunNode?: (bid: string, node: string) => void;
   onChangeText: (bid: string, text: string) => void;
-  onUploadFiles: (bid: string, files: FileList | null, insertAt?: number) => void;
+  onUploadFiles: (bid: string, files: FileList | File[] | null, insertAt?: number) => void;
   onRemoveAttachment: (bid: string, aid: string) => void;
   onAttachNodeRef?: (bid: string, node: ComposerNodeRef) => void;
   onRemoveNodeRef?: (bid: string, nodeId: string) => void;
@@ -164,6 +172,20 @@ export function Composer({
   const [diagLoading, setDiagLoading] = useState(false);
   const [diagErr, setDiagErr] = useState("");
   const [caretPos, setCaretPos] = useState(0);
+  const [composerMode, setComposerMode] = useState<"blocks" | "markdown">(() => {
+    try {
+      return localStorage.getItem("mygo_composer_mode") === "markdown" ? "markdown" : "blocks";
+    } catch {
+      return "blocks";
+    }
+  });
+  const [flowBlocks, setFlowBlocks] = useState<FlowBlock[]>(() =>
+    markdownToFlowBlocks(draft.text || "")
+  );
+  const lastEmittedMdRef = useRef<string>(draft.text || "");
+  const [blockMention, setBlockMention] = useState<ComposerMentionSignal | null>(null);
+  const flowFocusRef = useRef<((idx: number, pos?: "start" | "end" | number) => void) | null>(null);
+  const flowInsertMenuRef = useRef<((idx?: number) => void) | null>(null);
   const [dismissedSig, setDismissedSig] = useState("");
   const [mentionIdx, setMentionIdx] = useState(0);
   const [skillsCache, setSkillsCache] = useState<{ nonce: number; list: SkillSummary[] }>({
@@ -191,9 +213,70 @@ export function Composer({
   const hasPayload = Boolean(text.trim() || attachments.length > 0 || nodeRefs.length > 0);
   const busy = uploading || sending;
 
-  const mentionTrigger = useMemo(() => detectMentionTrigger(text, caretPos), [text, caretPos]);
+  // Keep flowBlocks hydrated when draft.text changes externally (clear after send, file upload embed, branch switch)
+  useEffect(() => {
+    if (text !== lastEmittedMdRef.current) {
+      lastEmittedMdRef.current = text;
+      setFlowBlocks(markdownToFlowBlocks(text));
+    }
+  }, [branch.id, text]);
+
+  const toggleComposerMode = () => {
+    setComposerMode((prev) => {
+      const next = prev === "blocks" ? "markdown" : "blocks";
+      try {
+        localStorage.setItem("mygo_composer_mode", next);
+      } catch {}
+      if (next === "blocks") {
+        lastEmittedMdRef.current = text;
+        setFlowBlocks(markdownToFlowBlocks(text));
+      }
+      setBlockMention(null);
+      return next;
+    });
+  };
+
+  const handleFlowChange = (nextBlocks: FlowBlock[]) => {
+    setFlowBlocks(nextBlocks);
+    const md = flowBlocksToMarkdown(nextBlocks);
+    lastEmittedMdRef.current = md;
+    onChangeText(branch.id, md);
+  };
+
+  const inlineVfsPaths = useMemo(() => {
+    const s = new Set<string>();
+    if (composerMode !== "blocks") return s;
+    for (const b of flowBlocks) {
+      if (b.kind === "embed" && b.vfs_path) s.add(b.vfs_path);
+      if (b.kind === "embed" && b.uri?.startsWith("vfs://")) {
+        s.add(b.uri.slice("vfs://".length).split(/[?#]/)[0]);
+      }
+    }
+    return s;
+  }, [composerMode, flowBlocks]);
+
+  const visibleAttachments = useMemo(
+    () =>
+      composerMode === "blocks"
+        ? attachments.filter((a) => !a.vfs_path || !inlineVfsPaths.has(a.vfs_path))
+        : attachments,
+    [composerMode, attachments, inlineVfsPaths]
+  );
+
+  const mentionTrigger = useMemo<MentionTrigger | null>(() => {
+    if (composerMode === "blocks") {
+      if (!blockMention) return null;
+      return {
+        kind: blockMention.kind,
+        start: blockMention.start,
+        end: blockMention.end,
+        query: blockMention.query,
+      };
+    }
+    return detectMentionTrigger(text, caretPos);
+  }, [composerMode, blockMention, text, caretPos]);
   const triggerSig = mentionTrigger
-    ? `${mentionTrigger.kind}:${mentionTrigger.start}:${mentionTrigger.query}`
+    ? `${composerMode}:${blockMention?.blockIdx ?? 0}:${mentionTrigger.kind}:${mentionTrigger.start}:${mentionTrigger.query}`
     : "";
   const mentionOpen = Boolean(mentionTrigger && triggerSig !== dismissedSig);
 
@@ -318,6 +401,44 @@ export function Composer({
 
   const applyMentionOption = (opt: MentionOption) => {
     if (!mentionTrigger) return;
+    if (composerMode === "blocks" && blockMention) {
+      const bIdx = Math.max(0, Math.min(blockMention.blockIdx, flowBlocks.length - 1));
+      const blk = flowBlocks[bIdx];
+      if (!blk) return;
+      const before = blk.text.slice(0, blockMention.start);
+      const after = blk.text.slice(blockMention.end);
+      if (opt.kind === "skill") {
+        const inserted = `/${opt.name} `;
+        const nextText = `${before}${inserted}${after}`;
+        const nextBlocks = flowBlocks.map((b, i) => (i === bIdx ? { ...b, text: nextText } : b));
+        handleFlowChange(nextBlocks);
+        setBlockMention(null);
+        setDismissedSig("");
+        flowFocusRef.current?.(bIdx, before.length + inserted.length);
+        return;
+      }
+      if (opt.kind === "file") {
+        const inserted = `@${opt.path} `;
+        const nextText = `${before}${inserted}${after}`;
+        const nextBlocks = flowBlocks.map((b, i) => (i === bIdx ? { ...b, text: nextText } : b));
+        handleFlowChange(nextBlocks);
+        setBlockMention(null);
+        setDismissedSig("");
+        flowFocusRef.current?.(bIdx, before.length + inserted.length);
+        return;
+      }
+      onAttachNodeRef?.(branch.id, opt.node);
+      const trimmedAfter = after.startsWith(" ") ? after.slice(1) : after;
+      const nextBlocks = flowBlocks.map((b, i) =>
+        i === bIdx ? { ...b, text: `${before}${trimmedAfter}` } : b
+      );
+      handleFlowChange(nextBlocks);
+      setBlockMention(null);
+      setDismissedSig("");
+      flowFocusRef.current?.(bIdx, before.length);
+      return;
+    }
+
     const before = text.slice(0, mentionTrigger.start);
     const after = text.slice(mentionTrigger.end);
     if (opt.kind === "skill") {
@@ -361,6 +482,28 @@ export function Composer({
   };
 
   const triggerAtMenu = () => {
+    if (composerMode === "blocks") {
+      const idx = Math.max(0, flowBlocks.length - 1);
+      const blk = flowBlocks[idx];
+      if (!blk || blk.kind === "embed" || blk.kind === "divider") {
+        const added = newFlowBlock("paragraph", { text: "@" });
+        const nextBlocks = [...flowBlocks, added];
+        handleFlowChange(nextBlocks);
+        setBlockMention({ blockIdx: nextBlocks.length - 1, kind: "@", start: 0, end: 1, query: "" });
+        setDismissedSig("");
+        flowFocusRef.current?.(nextBlocks.length - 1, 1);
+        return;
+      }
+      const prefix = blk.text.length > 0 && !/[\s\n]$/.test(blk.text) ? " @" : "@";
+      const start = blk.text.length + (prefix.startsWith(" ") ? 1 : 0);
+      const nextText = `${blk.text}${prefix}`;
+      const nextBlocks = flowBlocks.map((b, i) => (i === idx ? { ...b, text: nextText } : b));
+      handleFlowChange(nextBlocks);
+      setBlockMention({ blockIdx: idx, kind: "@", start, end: nextText.length, query: "" });
+      setDismissedSig("");
+      flowFocusRef.current?.(idx, nextText.length);
+      return;
+    }
     const el = taRef.current;
     const pos = el ? el.selectionStart ?? text.length : text.length;
     const prefix = pos > 0 && !/[\s\n]$/.test(text.slice(0, pos)) ? " @" : "@";
@@ -876,7 +1019,7 @@ export function Composer({
           </div>
         )}
 
-        {(attachments.length > 0 || nodeRefs.length > 0) && (
+        {(visibleAttachments.length > 0 || nodeRefs.length > 0) && (
           <div class="attach-strip">
             {nodeRefs.map((nr) => (
               <div key={nr.id} class="attach-chip is-node-ref" title={nr.title}>
@@ -891,7 +1034,7 @@ export function Composer({
                 </button>
               </div>
             ))}
-            {attachments.map((a) => (
+            {visibleAttachments.map((a) => (
               <div key={a.id} class="attach-chip">
                 {a.preview ? (
                   <img src={a.preview} alt={a.name} />
@@ -911,28 +1054,93 @@ export function Composer({
           </div>
         )}
 
-        <textarea
-          ref={taRef}
-          class="no-scrollbar"
-          rows={1}
-          value={text}
-          placeholder={
-            running
-              ? t("Steer running chat…")
-              : t("Type / for skills, @ for nodes or files")
-          }
-          onCompositionStart={ime.onCompositionStart}
-          onCompositionEnd={ime.onCompositionEnd}
-          onInput={(e) => {
-            onChangeText(branch.id, e.currentTarget.value);
-            setCaretPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
-            setDismissedSig("");
-          }}
-          onSelect={(e) => setCaretPos(e.currentTarget.selectionStart ?? 0)}
-          onClick={(e) => setCaretPos(e.currentTarget.selectionStart ?? 0)}
-          onKeyDown={onKeyDown}
-          onPaste={onPaste}
-        />
+        {composerMode === "blocks" ? (
+          <div class="composer-block-flow no-scrollbar">
+            <NotionBlockFlow
+              blocks={flowBlocks}
+              mode="composer"
+              disabled={sending}
+              placeholder={
+                running
+                  ? t("Steer running chat…")
+                  : locale === "zh"
+                    ? "输入消息…（粘贴/拖入图片或文件即图文混排，/ 技能，@ 引用，Shift+Enter 新建块）"
+                    : "Message… (paste/drop media inline, / skills, @ refs, Shift+Enter new block)"
+              }
+              onChange={handleFlowChange}
+              onSubmit={() => {
+                if (hasPayload && !busy) onSubmit(branch.id, !running);
+              }}
+              onUploadFiles={(files, afterIdx) => {
+                const prefixMd = flowBlocksToMarkdown(flowBlocks.slice(0, afterIdx + 1));
+                onUploadFiles(branch.id, files, prefixMd.length);
+              }}
+              onRemoveEmbed={(blk) => {
+                const vp =
+                  blk.vfs_path ||
+                  (blk.uri?.startsWith("vfs://") ? blk.uri.slice("vfs://".length).split(/[?#]/)[0] : null);
+                if (vp) {
+                  const matched = attachments.find((a) => a.vfs_path === vp);
+                  if (matched) onRemoveAttachment(branch.id, matched.id);
+                }
+              }}
+              onMentionChange={(sig) => {
+                setBlockMention(sig);
+                if (!sig) setDismissedSig("");
+              }}
+              mentionOpen={mentionOpen}
+              onMentionKeyDown={(e) => {
+                if (!mentionOpen) return false;
+                if (e.key === "ArrowDown" && mentionOptions.length > 0) {
+                  e.preventDefault();
+                  setMentionIdx((i) => (i + 1) % mentionOptions.length);
+                  return true;
+                }
+                if (e.key === "ArrowUp" && mentionOptions.length > 0) {
+                  e.preventDefault();
+                  setMentionIdx((i) => (i - 1 + mentionOptions.length) % mentionOptions.length);
+                  return true;
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setDismissedSig(triggerSig);
+                  return true;
+                }
+                if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey && mentionOptions[mentionIdx]) {
+                  e.preventDefault();
+                  applyMentionOption(mentionOptions[mentionIdx]);
+                  return true;
+                }
+                return false;
+              }}
+              focusApiRef={flowFocusRef}
+              openInsertMenuRef={flowInsertMenuRef}
+            />
+          </div>
+        ) : (
+          <textarea
+            ref={taRef}
+            class="no-scrollbar"
+            rows={1}
+            value={text}
+            placeholder={
+              running
+                ? t("Steer running chat…")
+                : t("Type / for skills, @ for nodes or files")
+            }
+            onCompositionStart={ime.onCompositionStart}
+            onCompositionEnd={ime.onCompositionEnd}
+            onInput={(e) => {
+              onChangeText(branch.id, e.currentTarget.value);
+              setCaretPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
+              setDismissedSig("");
+            }}
+            onSelect={(e) => setCaretPos(e.currentTarget.selectionStart ?? 0)}
+            onClick={(e) => setCaretPos(e.currentTarget.selectionStart ?? 0)}
+            onKeyDown={onKeyDown}
+            onPaste={onPaste}
+          />
+        )}
 
         <div class="composer-actions">
           <div class="row gap-1 composer-left">
@@ -942,10 +1150,25 @@ export function Composer({
               multiple
               hidden
               onChange={(e) => {
-                onUploadFiles(branch.id, e.currentTarget.files, taRef.current?.selectionStart ?? text.length);
+                onUploadFiles(
+                  branch.id,
+                  e.currentTarget.files,
+                  composerMode === "blocks" ? text.length : taRef.current?.selectionStart ?? text.length
+                );
                 e.currentTarget.value = "";
               }}
             />
+            {composerMode === "blocks" && (
+              <button
+                type="button"
+                class="composer-icon-btn"
+                title={locale === "zh" ? "插入块（标题 / 待办 / 代码 / 图片 / 文件 / Block）" : "Insert block (heading, todo, code, media, block)"}
+                aria-label={locale === "zh" ? "插入块" : "Insert block"}
+                onClick={() => flowInsertMenuRef.current?.()}
+              >
+                <Icon n="plus" s={14} />
+              </button>
+            )}
             <button
               type="button"
               class="composer-icon-btn"
@@ -970,6 +1193,23 @@ export function Composer({
               onClick={triggerAtMenu}
             >
               <Icon n="atSign" s={14} />
+            </button>
+            <button
+              type="button"
+              class={`composer-icon-btn ${composerMode === "blocks" ? "is-active-toggle" : ""}`}
+              title={
+                composerMode === "blocks"
+                  ? locale === "zh"
+                    ? "当前：所见即所得块流（点击切换为 Markdown 源码）"
+                    : "Mode: Rich Blocks (click for Markdown source)"
+                  : locale === "zh"
+                    ? "当前：Markdown 源码（点击切换为所见即所得块流）"
+                    : "Mode: Markdown Source (click for Rich Blocks)"
+              }
+              aria-label={locale === "zh" ? "切换块流/源码模式" : "Toggle block flow / markdown mode"}
+              onClick={toggleComposerMode}
+            >
+              <Icon n={composerMode === "blocks" ? "layers" : "code"} s={14} />
             </button>
             {onOpenContextXRay && (
               <button

@@ -6413,7 +6413,7 @@
         "tags": [
           "blocks"
         ],
-        "summary": "Update block title, props, doc markdown, blob_hash, or optional vfs_path in place",
+        "summary": "Update block title, props, doc markdown or structured children sub-blocks, blob_hash, or optional vfs_path in place",
         "parameters": [
           {
             "name": "id",
