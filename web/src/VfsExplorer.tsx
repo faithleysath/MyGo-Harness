@@ -2097,76 +2097,6 @@ export function VfsExplorer({
             </div>
           </div>
 
-          {/* Selection Bulk Action Bar */}
-          {selectedEntries.length > 0 && (
-            <div class="vfs-bulk-bar" role="region" aria-label={t("Selected actions")}>
-              <div class="row gap-2">
-                <span class="vfs-bulk-count tnum">
-                  {zh ? `已选 ${selectedEntries.length} 项` : `${selectedEntries.length} selected`}
-                </span>
-                <button
-                  type="button"
-                  class="btn-ghost btn-xs"
-                  onClick={() =>
-                    setTransferModal({
-                      mode: "move",
-                      entries: selectedEntries,
-                      targetDir: currentDir,
-                      addingFolder: false,
-                      newFolderDraft: "",
-                      busy: false,
-                    })
-                  }
-                >
-                  <Icon n="folderInput" s={12} />
-                  <span>{t("Move to…")}</span>
-                </button>
-                <button
-                  type="button"
-                  class="btn-ghost btn-xs"
-                  onClick={() => {
-                    const paths = selectedEntries.map((x) => x.path);
-                    setClipboard({ mode: "copy", paths });
-                    onToast(zh ? `已复制 ${paths.length} 项` : `Copied ${paths.length} item(s)`, "ok");
-                  }}
-                >
-                  <Icon n="copy" s={12} />
-                  <span>{t("Copy")}</span>
-                </button>
-                {selectedEntries.some((x) => x.entry_type === "file") && (
-                  <button
-                    type="button"
-                    class="btn-ghost btn-xs"
-                    onClick={() => {
-                      const files = selectedEntries.filter((x) => x.entry_type === "file");
-                      void Promise.all(files.map((f) => downloadVfsFile(f.path, f.name)));
-                    }}
-                  >
-                    <Icon n="download" s={12} />
-                    <span>{t("Download")}</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  class="btn-danger-muted btn-xs"
-                  onClick={() => requestDeleteEntries(selectedEntries)}
-                >
-                  <Icon n="trash" s={12} />
-                  <span>{t("Delete")}</span>
-                </button>
-              </div>
-              <button
-                type="button"
-                class="btn-icon btn-xs"
-                title={`${t("Clear selection")} (Esc)`}
-                aria-label={t("Clear selection")}
-                onClick={() => setSelectedPaths(new Set())}
-              >
-                <Icon n="x" s={13} />
-              </button>
-            </div>
-          )}
-
           {/* Main Scrollable File Area */}
           <div
             class="vfs-content"
@@ -2645,6 +2575,80 @@ export function VfsExplorer({
                     );
                   })}
                 </div>
+              </div>
+            )}
+
+            {/* Floating Bulk Action Dock (zero layout shift on selection / double-click) */}
+            {selectedEntries.length > 0 && !uploadProgress && (
+              <div
+                class="vfs-bulk-dock"
+                role="region"
+                aria-label={t("Selected actions")}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <span class="vfs-bulk-count tnum">
+                  {zh ? `已选 ${selectedEntries.length} 项` : `${selectedEntries.length} selected`}
+                </span>
+                <span class="vfs-tb-sep" role="separator" aria-orientation="vertical" />
+                <button
+                  type="button"
+                  class="btn-ghost btn-xs"
+                  onClick={() =>
+                    setTransferModal({
+                      mode: "move",
+                      entries: selectedEntries,
+                      targetDir: currentDir,
+                      addingFolder: false,
+                      newFolderDraft: "",
+                      busy: false,
+                    })
+                  }
+                >
+                  <Icon n="folderInput" s={12} />
+                  <span>{t("Move to…")}</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn-ghost btn-xs"
+                  onClick={() => {
+                    const paths = selectedEntries.map((x) => x.path);
+                    setClipboard({ mode: "copy", paths });
+                    onToast(zh ? `已复制 ${paths.length} 项` : `Copied ${paths.length} item(s)`, "ok");
+                  }}
+                >
+                  <Icon n="copy" s={12} />
+                  <span>{t("Copy")}</span>
+                </button>
+                {selectedEntries.some((x) => x.entry_type === "file") && (
+                  <button
+                    type="button"
+                    class="btn-ghost btn-xs"
+                    onClick={() => {
+                      const files = selectedEntries.filter((x) => x.entry_type === "file");
+                      void Promise.all(files.map((f) => downloadVfsFile(f.path, f.name)));
+                    }}
+                  >
+                    <Icon n="download" s={12} />
+                    <span>{t("Download")}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  class="btn-danger-muted btn-xs"
+                  onClick={() => requestDeleteEntries(selectedEntries)}
+                >
+                  <Icon n="trash" s={12} />
+                  <span>{t("Delete")}</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn-icon btn-xs"
+                  title={`${t("Clear selection")} (Esc)`}
+                  aria-label={t("Clear selection")}
+                  onClick={() => setSelectedPaths(new Set())}
+                >
+                  <Icon n="x" s={13} />
+                </button>
               </div>
             )}
 

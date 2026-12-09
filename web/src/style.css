@@ -6027,22 +6027,35 @@ textarea.wb-code-textarea:focus {
   flex-shrink: 0;
 }
 
-/* Bulk Action Bar */
-.vfs-bulk-bar {
-  display: flex;
+/* Floating Bulk Action Dock (zero layout shift) */
+.vfs-bulk-dock {
+  position: absolute;
+  bottom: var(--sp-4);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 10;
+  max-width: calc(100% - 32px);
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-2);
-  padding: 6px var(--sp-3);
-  border-bottom: var(--hairline) solid var(--border);
-  background: var(--accent-soft);
-  flex-shrink: 0;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+  padding: 6px var(--sp-2) 6px var(--sp-3);
+  border-radius: var(--r-md);
+  border: var(--hairline) solid var(--border-strong);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-float);
+  animation: vfsDockIn 0.14s ease-out 0.08s both;
+}
+@keyframes vfsDockIn {
+  from { opacity: 0; transform: translate(-50%, 6px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
 }
 .vfs-bulk-count {
   font-size: var(--text-xs);
   font-weight: 600;
   color: var(--accent);
-  padding-right: var(--sp-1);
+  white-space: nowrap;
+  padding-right: 2px;
 }
 
 /* Main Content Area */
@@ -6060,6 +6073,7 @@ textarea.wb-code-textarea:focus {
   flex: 1;
   min-height: 0;
   overflow: auto;
+  padding-bottom: 68px;
   outline: none;
 }
 .vfs-table {
@@ -6246,7 +6260,7 @@ th[aria-sort] .vfs-th-btn { color: var(--ink); }
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: var(--sp-4);
+  padding: var(--sp-4) var(--sp-4) 68px;
 }
 .vfs-grid {
   display: grid;
