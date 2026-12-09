@@ -63,7 +63,6 @@ import {
 } from "./i18n.ts";
 import type { LocalePref } from "./i18n.ts";
 import { BrandMark, Icon } from "./Icons.tsx";
-import { ContextView, TraceView } from "./Inspector.tsx";
 import { LibraryView } from "./LibraryView.tsx";
 import { RIGHT_DRAWER_DEFAULT_WIDTH, RightDrawer, clampRightDrawerWidth } from "./RightDrawer.tsx";
 import { Settings } from "./Settings.tsx";
@@ -74,7 +73,6 @@ import { emptyComposer } from "./state.ts";
 import { Timeline } from "./Timeline.tsx";
 import type {
   BranchInfo,
-  BranchTab,
   CanvasNodeView,
   ClusterStatus,
   ComposerNodeRef,
@@ -143,14 +141,6 @@ function readInitialRoute(): WorkspaceRoute {
     if (v === "branch" || v === "canvas" || v === "library" || v === "usage") return v;
   } catch {}
   return "branch";
-}
-
-function readInitialBranchTab(): BranchTab {
-  try {
-    const v = localStorage.getItem(scopedStorageKey("mygo_branch_tab"));
-    if (v === "chat" || v === "trace" || v === "context") return v;
-  } catch {}
-  return "chat";
 }
 
 function resolveTheme(pref: ThemePref): "light" | "dark" {
@@ -280,8 +270,6 @@ function TokenGate({
   );
 }
 
-const BRANCH_TABS: BranchTab[] = ["chat", "trace", "context"];
-
 function TopBar({
   route,
   branch,
@@ -290,14 +278,11 @@ function TopBar({
   sseStatus,
   sidebarCollapsed,
   rightDrawerOpen,
-  branchTab,
   libraryTab,
   skillsCount,
-  itemCount,
   branchActions,
   hasHiddenError,
   onReopenError,
-  onSelectBranchTab,
   onSelectLibraryTab,
   onJumpToActiveBranch,
   onOpenBranchAction,
@@ -318,14 +303,11 @@ function TopBar({
   sseStatus: SseStatus;
   sidebarCollapsed: boolean;
   rightDrawerOpen: boolean;
-  branchTab: BranchTab;
   libraryTab: "skills" | "vfs";
   skillsCount: number | null;
-  itemCount: number;
   branchActions?: SidebarExtMount[];
   hasHiddenError: boolean;
   onReopenError: () => void;
-  onSelectBranchTab: (tab: BranchTab) => void;
   onSelectLibraryTab: (tab: "skills" | "vfs") => void;
   onJumpToActiveBranch: () => void;
   onOpenBranchAction?: (mount: SidebarExtMount) => void;
@@ -383,24 +365,6 @@ function TopBar({
   const cancelTitle = () => {
     setEditingTitle(false);
     setTitle(branch?.title || "");
-  };
-
-  const onTabKeyDown = (e: KeyboardEvent) => {
-    const idx = BRANCH_TABS.indexOf(branchTab);
-    if (idx === -1) return;
-    if (e.key === "ArrowRight") {
-      e.preventDefault();
-      onSelectBranchTab(BRANCH_TABS[(idx + 1) % BRANCH_TABS.length]);
-    } else if (e.key === "ArrowLeft") {
-      e.preventDefault();
-      onSelectBranchTab(BRANCH_TABS[(idx - 1 + BRANCH_TABS.length) % BRANCH_TABS.length]);
-    } else if (e.key === "Home") {
-      e.preventDefault();
-      onSelectBranchTab(BRANCH_TABS[0]);
-    } else if (e.key === "End") {
-      e.preventDefault();
-      onSelectBranchTab(BRANCH_TABS[BRANCH_TABS.length - 1]);
-    }
   };
 
   const overflowItems: ActionMenuItem[] = useMemo(() => {
@@ -600,47 +564,6 @@ function TopBar({
         </div>
 
         <div class="topbar-right">
-          {route === "branch" && branch && (
-            <div
-              class="segmented topbar-seg"
-              role="tablist"
-              aria-label={t("View mode")}
-              onKeyDown={onTabKeyDown}
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={branchTab === "chat"}
-                tabIndex={branchTab === "chat" ? 0 : -1}
-                class={`seg-btn ${branchTab === "chat" ? "active" : ""}`}
-                onClick={() => onSelectBranchTab("chat")}
-              >
-                <span>{t("Chat")}</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={branchTab === "trace"}
-                tabIndex={branchTab === "trace" ? 0 : -1}
-                class={`seg-btn ${branchTab === "trace" ? "active" : ""}`}
-                onClick={() => onSelectBranchTab("trace")}
-              >
-                <span>{t("Trace")}</span>
-                {itemCount > 0 && <span class="tab-count mono hide-mobile">{itemCount}</span>}
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={branchTab === "context"}
-                tabIndex={branchTab === "context" ? 0 : -1}
-                class={`seg-btn ${branchTab === "context" ? "active" : ""}`}
-                onClick={() => onSelectBranchTab("context")}
-              >
-                <span>{t("Context")}</span>
-              </button>
-            </div>
-          )}
-
           {sidebarCollapsed && (
             <button
               type="button"
@@ -687,7 +610,6 @@ function App() {
   const t = getTranslator(locale);
 
   const [route, setRouteState] = useState<WorkspaceRoute>(readInitialRoute);
-  const [branchTab, setBranchTabState] = useState<BranchTab>(readInitialBranchTab);
   const [libraryTab, setLibraryTab] = useState<"skills" | "vfs">("skills");
   const [librarySkillHint, setLibrarySkillHint] = useState<string | null>(null);
   const [skillsCount, setSkillsCount] = useState<number | null>(null);
@@ -729,13 +651,6 @@ function App() {
     setRouteState(next);
     try {
       localStorage.setItem(scopedStorageKey("mygo_route"), next);
-    } catch {}
-  }, []);
-
-  const setBranchTab = useCallback((tab: BranchTab) => {
-    setBranchTabState(tab);
-    try {
-      localStorage.setItem(scopedStorageKey("mygo_branch_tab"), tab);
     } catch {}
   }, []);
 
@@ -914,13 +829,12 @@ function App() {
   );
 
   const handleOpenBranch = useCallback(
-    (bid: string, tab: BranchTab = "chat") => {
+    (bid: string) => {
       navigateRoute("branch", () => {
         selectBranch(bid);
-        setBranchTab(tab);
       });
     },
-    [navigateRoute, setBranchTab]
+    [navigateRoute]
   );
 
   const handleCreateBranch = useCallback(
@@ -934,13 +848,12 @@ function App() {
         if (opts?.select !== false) {
           setActiveExtMount(null);
           setRouteDirect("branch");
-          setBranchTab("chat");
         }
         return res.branch;
       }
       return null;
     },
-    [openSettings, setRouteDirect, setBranchTab]
+    [openSettings, setRouteDirect]
   );
 
   const handleForkBranch = useCallback(
@@ -1443,11 +1356,6 @@ function App() {
           onKillTask={(tid) => killTask(activeBranch.id, tid)}
           onPatchBranch={patchBranch}
           onOpenUsage={openUsageForBranch}
-          onOpenContext={() => {
-            setActiveExtMount(null);
-            setRouteDirect("branch");
-            setBranchTab("context");
-          }}
           onOpenModels={openModelsSettings}
         />
       </div>
@@ -1548,7 +1456,7 @@ function App() {
               nodeNameById={nodeNameById}
               themePref={themePref}
               searchInputRef={searchInputRef}
-              onSelectBranch={(id) => handleOpenBranch(id, "chat")}
+              onSelectBranch={handleOpenBranch}
               onNavigateRoute={(next) => navigateRoute(next)}
               onSelectExt={(m) => guardNavigation(() => setActiveExtMount(m))}
               onCreate={() => guardNavigation(() => void handleCreateBranch())}
@@ -1617,22 +1525,19 @@ function App() {
                     sseStatus={store.sseStatus}
                     sidebarCollapsed={sidebarCollapsed}
                     rightDrawerOpen={rightDrawerOpen}
-                    branchTab={branchTab}
                     libraryTab={libraryTab}
                     skillsCount={skillsCount}
-                    itemCount={items.length}
                     branchActions={branchActionMounts}
                     hasHiddenError={Boolean(
                       branchErrKey && !branchErrVisible && !store.bannerErr
                     )}
                     onReopenError={() => setDismissedErrKey("")}
-                    onSelectBranchTab={setBranchTab}
                     onSelectLibraryTab={(nextTab) => {
                       if (nextTab === libraryTab) return;
                       guardNavigation(() => setLibraryTab(nextTab));
                     }}
                     onJumpToActiveBranch={() => {
-                      if (activeBranch) handleOpenBranch(activeBranch.id, "chat");
+                      if (activeBranch) handleOpenBranch(activeBranch.id);
                     }}
                     onOpenBranchAction={(m) => setActionModalMount(m)}
                     onOpenSidebar={openSidebar}
@@ -1731,7 +1636,7 @@ function App() {
                           nodeNameById={nodeNameById}
                           multiNode={clusterNodes.length > 1}
                           onSelectBranch={selectBranch}
-                          onOpenBranchChat={(bid) => handleOpenBranch(bid, "chat")}
+                          onOpenBranchChat={handleOpenBranch}
                           onCreateBranch={handleCreateBranch}
                           onOpenModels={openModelsSettings}
                           onRefreshGraph={bumpGraphRefresh}
@@ -1758,38 +1663,11 @@ function App() {
                           nodeNameById={nodeNameById}
                           branchFilter={usageBranchFilter}
                           onChangeBranchFilter={setUsageBranchFilter}
-                          onOpenBranch={(bid) => handleOpenBranch(bid, "chat")}
+                          onOpenBranch={handleOpenBranch}
                         />
                       )}
 
-                      {route === "branch" && activeBranch && branchTab === "chat" && renderChatStage(false)}
-
-                      {route === "branch" && activeBranch && branchTab === "trace" && (
-                        <TraceView
-                          key={activeBranch.id}
-                          items={items}
-                          hasMore={store.hasMore}
-                          loadingMore={store.loadingMore}
-                          queuedIds={store.queuedIds}
-                          nodeNameById={nodeNameById}
-                          multiNode={clusterNodes.length > 1}
-                          onLoadMore={loadMore}
-                          onWithdraw={withdrawActiveMsg}
-                        />
-                      )}
-
-                      {route === "branch" && activeBranch && branchTab === "context" && (
-                        <ContextView
-                          key={activeBranch.id}
-                          branch={activeBranch}
-                          items={items}
-                          summary={store.summary}
-                          ctxLimit={activeModel?.context_window_tokens}
-                          refreshNonce={store.contextRefreshNonce}
-                          nodeNameById={nodeNameById}
-                          multiNode={clusterNodes.length > 1}
-                        />
-                      )}
+                      {route === "branch" && activeBranch && renderChatStage(false)}
                     </div>
 
                     {rightDrawerOpen && (
@@ -1808,7 +1686,7 @@ function App() {
                         }}
                         onOpenCanvas={() => navigateRoute("canvas")}
                         onOpenChat={() => {
-                          if (activeBranch) handleOpenBranch(activeBranch.id, "chat");
+                          if (activeBranch) handleOpenBranch(activeBranch.id);
                         }}
                         onCreateBranch={() => void handleCreateBranch()}
                         onReferenceNode={handleReferenceNode}
@@ -1902,7 +1780,7 @@ function App() {
               branches={store.branches}
               activeBranchId={store.activeId}
               actions={paletteActions}
-              onSelectBranch={(bid) => handleOpenBranch(bid, "chat")}
+              onSelectBranch={handleOpenBranch}
               onLocateNode={handleLocateNodeOnCanvas}
               onLocateCommit={(cardId) => handleLocateCommitOnCanvas(cardId)}
               onOpenSkill={(name) => openLibrary("skills", name)}

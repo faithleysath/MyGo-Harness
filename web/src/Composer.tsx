@@ -116,7 +116,6 @@ export interface ComposerProps {
     patch: Partial<Pick<BranchInfo, "model_id" | "reasoning_effort" | "cache_ttl">>
   ) => void;
   onOpenUsage: (bid: string) => void;
-  onOpenContext?: () => void;
   onOpenModels?: () => void;
 }
 
@@ -154,7 +153,6 @@ export function Composer({
   onKillTask,
   onPatchBranch,
   onOpenUsage,
-  onOpenContext,
   onOpenModels,
 }: ComposerProps) {
   const { locale, t } = useI18n();
@@ -1132,19 +1130,6 @@ export function Composer({
                   {diag && <span class="pill mono">{diag.protocol}</span>}
                 </div>
                 <div class="row gap-1">
-                  {onOpenContext && (
-                    <button
-                      type="button"
-                      class="btn-ghost btn-xs"
-                      onClick={() => {
-                        setDiagOpen(false);
-                        onOpenContext();
-                      }}
-                    >
-                      <Icon n="layers" s={12} />
-                      <span>{t("View full context")}</span>
-                    </button>
-                  )}
                   {diag && <CopyBtn text={JSON.stringify(diag, null, 2)} label={t("Copy JSON")} />}
                   <button type="button" class="btn-icon btn-xs" aria-label={t("Close")} onClick={() => setDiagOpen(false)}>
                     <Icon n="x" s={12} />
