@@ -43,7 +43,7 @@ declare module "preact" {
     switch?: boolean;
   }
 }
-export type WorkspaceRoute = "branch" | "canvas" | "library" | "usage";
+export type WorkspaceRoute = "branch" | "canvas" | "doc" | "library" | "usage";
 export type SseStatus = "open" | "reconnecting";
 export type BranchStatus = "idle" | "running" | "pausing" | "paused";
 

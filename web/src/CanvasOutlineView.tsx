@@ -1,17 +1,21 @@
-import { useEffect, useMemo, useState } from "preact/hooks";
+import type { Node as PMNode } from "prosemirror-model";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { acquireBlockFileUrl, apiFetch, downloadAuthPath, errorMessage, formatBytesCompact } from "./api.ts";
 import { ArtifactPreview } from "./ArtifactPreview.tsx";
 import { formatRelTimeLoc, statusText, useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
 import { Markdown } from "./markdown.tsx";
+import { childrenToPmDoc } from "./pm/codec.ts";
+import { NotionEditor, type NotionEditorHandle } from "./pm/NotionEditor.tsx";
 import type {
+  BlockDetailResp,
   BlockView,
   BranchInfo,
   CanvasTreeItem,
   GraphPointerEdgeView,
   PlacementView,
 } from "./types.ts";
-import { useImeGuard } from "./ui.tsx";
+import { Spinner, useImeGuard } from "./ui.tsx";
 import { isTabularFile, parseCsv, tabularFormatMeta } from "./vfsUtils.ts";
 
 export interface CanvasOutlineViewProps {
@@ -33,6 +37,201 @@ export interface CanvasOutlineViewProps {
   onDeleteBlock: (block: BlockView) => void;
   onRefreshGraph: () => void;
   onToast: (text: string, tone?: "default" | "ok" | "danger") => void;
+}
+
+/** Seamless inline-editable ProseMirror doc section inside the Canvas Outline Flow. */
+function InlineDocSection({
+  block,
+  ptrCount,
+  onOpenDoc,
+  onReferenceBlock,
+  onLocateOnBoard,
+  onDeleteBlock,
+  onRefreshGraph,
+  onToast,
+}: {
+  block: BlockView;
+  ptrCount: number;
+  onOpenDoc: (id: string) => void;
+  onReferenceBlock: (b: BlockView) => void;
+  onLocateOnBoard: (id: string) => void;
+  onDeleteBlock: (b: BlockView) => void;
+  onRefreshGraph: () => void;
+  onToast: (text: string, tone?: "default" | "ok" | "danger") => void;
+}) {
+  const { locale, t } = useI18n();
+  const zh = locale === "zh";
+  const ime = useImeGuard();
+  const editorRef = useRef<NotionEditorHandle | null>(null);
+
+  const [title, setTitle] = useState(block.title || "");
+  const [pmDoc, setPmDoc] = useState<PMNode | null>(null);
+  const [loadedKey, setLoadedKey] = useState("");
+  const [saving, setSaving] = useState(false);
+  const dirtyRef = useRef(false);
+  const timerRef = useRef<number | null>(null);
+  const titleRef = useRef(title);
+  titleRef.current = title;
+
+  useEffect(() => {
+    if (!dirtyRef.current) setTitle(block.title || "");
+  }, [block.title]);
+
+  useEffect(() => {
+    let alive = true;
+    apiFetch<BlockDetailResp>(`/blocks/${encodeURIComponent(block.id)}`)
+      .then((res) => {
+        if (!alive || dirtyRef.current) return;
+        const doc = childrenToPmDoc(res.children || [], res.markdown || "");
+        setPmDoc(doc);
+        setLoadedKey(`${block.id}:${res.block.content_hash}`);
+      })
+      .catch(() => {
+        if (!alive) return;
+        const fallbackMd = typeof block.props?.markdown === "string" ? block.props.markdown : "";
+        setPmDoc(childrenToPmDoc([], fallbackMd));
+        setLoadedKey(`${block.id}:fallback`);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [block.id]);
+
+  const flushSave = useCallback(async () => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    if (!dirtyRef.current) return;
+    setSaving(true);
+    try {
+      const subBlocks = editorRef.current ? editorRef.current.getSubBlocks() : [];
+      await apiFetch(`/blocks/${encodeURIComponent(block.id)}`, {
+        method: "PATCH",
+        body: {
+          title: titleRef.current.trim() || (zh ? "未命名文档" : "Untitled Doc"),
+          children: subBlocks,
+        },
+      });
+      dirtyRef.current = false;
+      onRefreshGraph();
+    } catch (e) {
+      onToast(errorMessage(e), "danger");
+    } finally {
+      setSaving(false);
+    }
+  }, [block.id, zh, onRefreshGraph, onToast]);
+
+  const scheduleSave = useCallback(() => {
+    dirtyRef.current = true;
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      void flushSave();
+    }, 900);
+  }, [flushSave]);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  return (
+    <article id={`outline-blk-${block.id}`} class="outline-doc-flow">
+      <header class="outline-doc-head">
+        <input
+          type="text"
+          class="outline-doc-title-input"
+          value={title}
+          placeholder={zh ? "未命名文档" : "Untitled Doc"}
+          onCompositionStart={ime.onCompositionStart}
+          onCompositionEnd={ime.onCompositionEnd}
+          onInput={(e) => {
+            setTitle(e.currentTarget.value);
+            scheduleSave();
+          }}
+          onBlur={() => void flushSave()}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !ime.isImeEnter(e)) {
+              e.preventDefault();
+              editorRef.current?.focus();
+            }
+          }}
+        />
+        <div class="outline-doc-tools">
+          {saving && <Spinner size={11} />}
+          {block.open_comment_count > 0 && (
+            <span class="pill pill-paused xs">
+              <Icon n="message" s={10} /> {block.open_comment_count}
+            </span>
+          )}
+          {ptrCount > 0 && (
+            <span class="pill xs mono" title={zh ? "已被对话指针引用" : "Referenced in chats"}>
+              <Icon n="link" s={10} /> {ptrCount}
+            </span>
+          )}
+          <button
+            type="button"
+            class="btn-ghost btn-xs"
+            onClick={async () => {
+              if (dirtyRef.current) await flushSave();
+              onOpenDoc(block.id);
+            }}
+          >
+            <Icon n="expand" s={11} />
+            <span>{zh ? "整页" : "Full page"}</span>
+          </button>
+          <button
+            type="button"
+            class="btn-ghost btn-xs"
+            onClick={async () => {
+              if (dirtyRef.current) await flushSave();
+              onReferenceBlock(block);
+            }}
+          >
+            <Icon n="chat" s={11} />
+            <span>{zh ? "引用" : "Ask AI"}</span>
+          </button>
+          <button
+            type="button"
+            class="btn-icon btn-xs"
+            title={zh ? "在画布定位" : "Locate on Board"}
+            onClick={() => onLocateOnBoard(block.id)}
+          >
+            <Icon n="crosshair" s={12} />
+          </button>
+          <button
+            type="button"
+            class="btn-icon btn-xs"
+            title={t("Delete")}
+            onClick={() => onDeleteBlock(block)}
+          >
+            <Icon n="trash" s={12} />
+          </button>
+        </div>
+      </header>
+
+      <div class="outline-doc-editor">
+        {pmDoc ? (
+          <NotionEditor
+            key={loadedKey}
+            mode="doc"
+            initialDoc={pmDoc}
+            showGutter
+            placeholder={zh ? "点击此处直接撰写，输入 / 插入块或图片…" : "Click to write, or type '/' for blocks…"}
+            editorRef={editorRef}
+            onChange={() => scheduleSave()}
+            onToast={onToast}
+          />
+        ) : (
+          <div class="xs muted" style="padding:8px 0">
+            {t("Loading…")}
+          </div>
+        )}
+      </div>
+    </article>
+  );
 }
 
 function InlineTabularSection({
@@ -105,7 +304,7 @@ function InlineTabularSection({
       <div class="row justify-between" style="margin-top:6px">
         <span class="xs muted mono">
           {fmt.label} {parsed.headers.length} × {parsed.rows.length}
-          {parsed.rows.length > 20 ? (zh ? `（仅预览前 20 行）` : " (first 20 rows)") : ""}
+          {parsed.rows.length > 20 ? (zh ? "（仅预览前 20 行）" : " (first 20 rows)") : ""}
         </span>
         <div class="row gap-1">
           <button
@@ -172,7 +371,6 @@ export function CanvasOutlineView({
     return m;
   }, [placements]);
 
-  // Reading order: band by 120px vertical rows, then left-to-right, then created_at
   const orderedBlocks = useMemo(() => {
     const list = blocks.filter((b) => b.kind !== "canvas");
     return [...list].sort((a, b) => {
@@ -233,7 +431,6 @@ export function CanvasOutlineView({
     <div class="outline-shell">
       <div class="outline-scroll no-scrollbar">
         <div class="outline-page">
-          {/* Canvas Page Header */}
           <div class="outline-header">
             <input
               type="text"
@@ -252,31 +449,31 @@ export function CanvasOutlineView({
             <div class="outline-create-bar">
               <button type="button" class="btn-ghost btn-xs" onClick={() => onCreateBlock("doc")}>
                 <Icon n="fileText" s={12} />
-                <span>{zh ? "+ 文档" : "+ Doc"}</span>
+                <span>{zh ? "新建文档" : "New Doc"}</span>
               </button>
               <button type="button" class="btn-ghost btn-xs" onClick={() => onCreateBlock("csv")}>
                 <Icon n="table" s={12} />
-                <span>+ CSV</span>
+                <span>CSV</span>
               </button>
               <button type="button" class="btn-ghost btn-xs" onClick={() => onCreateBlock("tsv")}>
                 <Icon n="table" s={12} />
-                <span>+ TSV</span>
+                <span>TSV</span>
               </button>
               <button type="button" class="btn-ghost btn-xs" onClick={() => onCreateBlock("file")}>
                 <Icon n="paperclip" s={12} />
-                <span>{zh ? "+ 文件" : "+ File"}</span>
+                <span>{zh ? "文件" : "File"}</span>
               </button>
               <button type="button" class="btn-ghost btn-xs" onClick={() => onCreateBlock("artifact")}>
                 <Icon n="spark" s={12} />
-                <span>{zh ? "+ 产物" : "+ Artifact"}</span>
+                <span>{zh ? "产物" : "Artifact"}</span>
               </button>
               <button type="button" class="btn-ghost btn-xs" onClick={() => onCreateBlock("canvas")}>
                 <Icon n="network" s={12} />
-                <span>{zh ? "+ 子画布" : "+ Sub-Canvas"}</span>
+                <span>{zh ? "子画布" : "Sub-Canvas"}</span>
               </button>
               <button type="button" class="btn-primary btn-xs" onClick={onCreateBranch}>
                 <Icon n="chat" s={12} />
-                <span>{zh ? "+ 新对话" : "+ Chat"}</span>
+                <span>{zh ? "新对话" : "New Chat"}</span>
               </button>
             </div>
 
@@ -285,7 +482,7 @@ export function CanvasOutlineView({
                 [
                   { id: "all", label: zh ? "全部" : "All", count: orderedBlocks.length + childCanvases.length + branches.length },
                   { id: "doc", label: zh ? "文档" : "Docs", count: orderedBlocks.filter((b) => b.kind === "doc").length },
-                  { id: "file", label: zh ? "表格与文件" : "Files & Tables", count: orderedBlocks.filter((b) => b.kind === "file").length },
+                  { id: "file", label: zh ? "表格与文件" : "Files", count: orderedBlocks.filter((b) => b.kind === "file").length },
                   { id: "artifact", label: zh ? "产物" : "Artifacts", count: orderedBlocks.filter((b) => b.kind === "artifact").length },
                   { id: "canvas", label: zh ? "子画布" : "Sub-Canvases", count: childCanvases.length },
                   { id: "branches", label: zh ? "对话" : "Chats", count: branches.length },
@@ -306,30 +503,24 @@ export function CanvasOutlineView({
             </div>
           </div>
 
-          {/* Nested Sub-Canvases (like Notion sub-pages) */}
+          {/* Notion-style Borderless Sub-Page Links */}
           {showSubCanvases && childCanvases.length > 0 && (
             <section class="outline-group">
-              <h2 class="outline-group-heading">{zh ? "子画布页面" : "Sub-Canvases"}</h2>
-              <div class="outline-subpages">
+              <div class="outline-page-links">
                 {childCanvases.map((sub) => (
                   <button
                     key={sub.id}
                     type="button"
-                    class="outline-subpage-row"
+                    class="outline-page-link"
                     onClick={() => onEnterCanvas(sub.id)}
                   >
                     <Icon n="network" s={14} cls="muted" />
-                    <span class="outline-subpage-title truncate">
+                    <span class="outline-page-link-title truncate">
                       {sub.title || (zh ? "未命名子画布" : "Untitled Canvas")}
                     </span>
                     <span class="xs muted mono">
                       {sub.branch_count} {zh ? "对话" : "chats"}
                     </span>
-                    {sub.child_canvas_count > 0 && (
-                      <span class="xs muted mono">
-                        {sub.child_canvas_count} {zh ? "子页" : "sub"}
-                      </span>
-                    )}
                     <Icon n="chevron" s={13} cls="muted" />
                   </button>
                 ))}
@@ -337,16 +528,31 @@ export function CanvasOutlineView({
             </section>
           )}
 
-          {/* Ordered Block Flow Sections */}
+          {/* Clean Borderless Notion Document Stream */}
           {visibleBlocks.length > 0 && (
-            <section class="outline-group">
+            <section class="outline-stream">
               {visibleBlocks.map((blk) => {
+                const ptrCnt = pointerCountByBlock.get(blk.id) || 0;
+                if (blk.kind === "doc") {
+                  return (
+                    <InlineDocSection
+                      key={blk.id}
+                      block={blk}
+                      ptrCount={ptrCnt}
+                      onOpenDoc={onOpenDoc}
+                      onReferenceBlock={onReferenceBlock}
+                      onLocateOnBoard={onLocateOnBoard}
+                      onDeleteBlock={onDeleteBlock}
+                      onRefreshGraph={onRefreshGraph}
+                      onToast={onToast}
+                    />
+                  );
+                }
+
                 const fileName = typeof blk.props?.filename === "string" ? blk.props.filename : blk.title;
                 const fileMime = typeof blk.props?.mime_type === "string" ? blk.props.mime_type : "";
                 const fileBytes = typeof blk.props?.byte_len === "number" ? blk.props.byte_len : null;
                 const isTab = blk.kind === "file" && isTabularFile(fileName, fileMime);
-                const docMd = typeof blk.props?.markdown === "string" ? blk.props.markdown : "";
-                const ptrCnt = pointerCountByBlock.get(blk.id) || 0;
                 const vfsDir =
                   blk.vfs_path ||
                   (typeof blk.props?.vfs_dir === "string" ? blk.props.vfs_dir : `/artifacts/${blk.id}`);
@@ -356,54 +562,36 @@ export function CanvasOutlineView({
                   typeof blk.props?.entry_file === "string" ? blk.props.entry_file : "index.html";
 
                 return (
-                  <article key={blk.id} id={`outline-blk-${blk.id}`} class="outline-block-section">
-                    <header class="outline-block-head">
+                  <article key={blk.id} id={`outline-blk-${blk.id}`} class="outline-doc-flow">
+                    <header class="outline-doc-head">
                       <div class="row gap-2 truncate" style="min-width:0">
                         <Icon
                           n={
-                            blk.kind === "doc"
-                              ? "fileText"
-                              : blk.kind === "artifact"
-                                ? "spark"
-                                : blk.kind === "file"
-                                  ? isTab
-                                    ? "table"
-                                    : "paperclip"
-                                  : "box"
+                            blk.kind === "artifact"
+                              ? "spark"
+                              : blk.kind === "file"
+                                ? isTab
+                                  ? "table"
+                                  : "paperclip"
+                                : "box"
                           }
-                          s={14}
+                          s={15}
                           cls="muted"
                         />
-                        <h3 class="outline-block-title truncate">
+                        <h3 class="outline-section-h truncate">
                           {blk.title || (zh ? "未命名块" : "Untitled Block")}
                         </h3>
-                        {blk.open_comment_count > 0 && (
-                          <span class="pill pill-paused xs">
-                            <Icon n="message" s={10} /> {blk.open_comment_count}
-                          </span>
-                        )}
                         {ptrCnt > 0 && (
-                          <span class="pill xs mono" title={zh ? "已被对话指针引用次数" : "Referenced by conversation pointers"}>
+                          <span class="pill xs mono">
                             <Icon n="link" s={10} /> {ptrCnt}
                           </span>
                         )}
                       </div>
-
-                      <div class="outline-block-actions">
-                        {blk.kind === "doc" && (
-                          <button
-                            type="button"
-                            class="btn-primary btn-xs"
-                            onClick={() => onOpenDoc(blk.id)}
-                          >
-                            <Icon n="expand" s={11} />
-                            <span>{zh ? "全页编辑" : "Edit Page"}</span>
-                          </button>
-                        )}
+                      <div class="outline-doc-tools">
                         {blk.kind === "artifact" && (
                           <button
                             type="button"
-                            class="btn-primary btn-xs"
+                            class="btn-ghost btn-xs"
                             onClick={() => onOpenWorkbench(blk.id)}
                           >
                             <Icon n="expand" s={11} />
@@ -421,7 +609,7 @@ export function CanvasOutlineView({
                         <button
                           type="button"
                           class="btn-icon btn-xs"
-                          title={zh ? "在画布视图定位" : "Locate on spatial board"}
+                          title={zh ? "在画布定位" : "Locate on Board"}
                           onClick={() => onLocateOnBoard(blk.id)}
                         >
                           <Icon n="crosshair" s={12} />
@@ -437,21 +625,7 @@ export function CanvasOutlineView({
                       </div>
                     </header>
 
-                    <div class="outline-block-body">
-                      {blk.kind === "doc" && (
-                        docMd.trim() ? (
-                          <Markdown text={docMd} />
-                        ) : (
-                          <button
-                            type="button"
-                            class="outline-empty-doc-btn"
-                            onClick={() => onOpenDoc(blk.id)}
-                          >
-                            {zh ? "空文档，点击打开全页块流编辑器开始撰写…" : "Empty doc — click to open the block editor…"}
-                          </button>
-                        )
-                      )}
-
+                    <div class="outline-item-body">
                       {blk.kind === "file" &&
                         (isTab ? (
                           <InlineTabularSection
@@ -462,7 +636,7 @@ export function CanvasOutlineView({
                           <Markdown text={`![${(fileName || blk.title).replace(/[\[\]]/g, "")}](block://${blk.id})`} />
                         ) : (
                           <div class="xs muted">
-                            {zh ? "空文件块，切换回画布可拖入文件上传。" : "Empty file block — switch to Board to upload a file."}
+                            {zh ? "空文件块" : "Empty file block"}
                             {fileBytes != null ? ` (${formatBytesCompact(fileBytes)})` : ""}
                           </div>
                         ))}
@@ -502,20 +676,20 @@ export function CanvasOutlineView({
 
           {/* Conversations on This Canvas */}
           {showBranches && branches.length > 0 && (
-            <section class="outline-group">
-              <h2 class="outline-group-heading">{zh ? "画布内的对话线程" : "Conversations"}</h2>
-              <div class="outline-subpages">
+            <section class="outline-group" style="padding-top:12px;border-top:var(--hairline) solid var(--border)">
+              <h2 class="outline-group-heading">{zh ? "画布对话" : "Conversations"}</h2>
+              <div class="outline-page-links">
                 {branches.map((br) => (
                   <button
                     key={br.id}
                     type="button"
-                    class="outline-subpage-row"
+                    class="outline-page-link"
                     onClick={() => onOpenBranchChat(br.id)}
                   >
                     <span
                       class={`status-dot ${br.status === "running" || br.status === "pausing" ? "dot-running" : br.status === "paused" ? "dot-paused" : "dot-idle"}`}
                     />
-                    <span class="outline-subpage-title truncate">
+                    <span class="outline-page-link-title truncate">
                       {br.title || t("Untitled branch")}
                     </span>
                     <span class="xs muted">{statusText(br.status, locale)}</span>
@@ -550,7 +724,6 @@ export function CanvasOutlineView({
         </div>
       </div>
 
-      {/* Sticky Document Table of Contents on Wide Screens */}
       {orderedBlocks.length > 1 && (
         <aside class="outline-toc no-scrollbar" aria-label={zh ? "目录大纲" : "Table of Contents"}>
           <div class="outline-toc-title">{zh ? "大纲" : "Outline"}</div>

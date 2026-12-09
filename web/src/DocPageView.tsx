@@ -1,46 +1,41 @@
-import type { TargetedDragEvent } from "preact";
+import type { Node as PMNode } from "prosemirror-model";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { apiFetch, copyText, errorMessage } from "./api.ts";
 import { formatRelTimeLoc, useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
-import {
-  NotionBlockFlow,
-  childrenToFlowBlocks,
-  flowBlocksToMarkdown,
-  flowBlocksToSubBlocks,
-  markdownToFlowBlocks,
-  newFlowBlock,
-  type FlowBlock,
-} from "./NotionBlockFlow.tsx";
+import { childrenToPmDoc, pmDocToMarkdown, pmDocToSubBlocks } from "./pm/codec.ts";
+import { NotionEditor, type NotionEditorHandle } from "./pm/NotionEditor.tsx";
 import type { BlockCommentView, BlockDetailResp, BlockView } from "./types.ts";
-import { ModalDialog, Spinner, useImeGuard } from "./ui.tsx";
+import { Spinner, useImeGuard } from "./ui.tsx";
 
-export interface DocWorkbenchProps {
-  docId: string | null;
+export interface DocPageViewProps {
+  docId: string;
   refreshNonce: number;
-  onReferenceBlock?: (block: BlockView) => void;
+  onBackToCanvas: () => void;
+  onReferenceBlock: (block: BlockView) => void;
   onRefreshGraph: () => void;
   onToast: (text: string, tone?: "default" | "ok" | "danger") => void;
-  onClose: () => void;
 }
 
-export function DocWorkbench({
+export function DocPageView({
   docId,
   refreshNonce,
+  onBackToCanvas,
   onReferenceBlock,
   onRefreshGraph,
   onToast,
-  onClose,
-}: DocWorkbenchProps) {
+}: DocPageViewProps) {
   const { locale, t } = useI18n();
   const zh = locale === "zh";
   const ime = useImeGuard();
 
-  const [loading, setLoading] = useState(false);
+  const editorRef = useRef<NotionEditorHandle | null>(null);
+  const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
   const [block, setBlock] = useState<BlockView | null>(null);
+  const [initialPmDoc, setInitialPmDoc] = useState<PMNode | null>(null);
+  const [docInstanceKey, setDocInstanceKey] = useState("");
   const [title, setTitle] = useState("");
-  const [blocks, setBlocks] = useState<FlowBlock[]>([newFlowBlock("paragraph")]);
   const [mdDraft, setMdDraft] = useState("");
   const [editorTab, setEditorTab] = useState<"blocks" | "markdown">("blocks");
   const [dirty, setDirty] = useState(false);
@@ -52,11 +47,10 @@ export function DocWorkbench({
   const [comments, setComments] = useState<BlockCommentView[]>([]);
   const [commentDraft, setCommentDraft] = useState("");
   const [postingComment, setPostingComment] = useState(false);
-  const [dropActive, setDropActive] = useState(false);
 
   const saveTimerRef = useRef<number | null>(null);
-  const latestRef = useRef({ title, blocks, mdDraft, editorTab, dirty });
-  latestRef.current = { title, blocks, mdDraft, editorTab, dirty };
+  const latestRef = useRef({ title, mdDraft, editorTab, dirty });
+  latestRef.current = { title, mdDraft, editorTab, dirty };
 
   const loadDoc = useCallback(
     async (id: string, quiet = false) => {
@@ -68,14 +62,16 @@ export function DocWorkbench({
         const res = await apiFetch<BlockDetailResp>(`/blocks/${encodeURIComponent(id)}`);
         setBlock(res.block);
         setTitle(res.block.title || "");
-        const hydrated =
-          res.children && res.children.length > 0
-            ? childrenToFlowBlocks(res.children)
-            : markdownToFlowBlocks(res.markdown || "");
-        setBlocks(hydrated);
-        setMdDraft(res.markdown || flowBlocksToMarkdown(hydrated));
+        const pmDoc = childrenToPmDoc(res.children || [], res.markdown || "");
+        setInitialPmDoc(pmDoc);
+        setMdDraft(res.markdown || pmDocToMarkdown(pmDoc));
         setComments(res.comments || []);
         setDirty(false);
+        if (!quiet) {
+          setDocInstanceKey(`${id}:${Date.now()}`);
+        } else {
+          editorRef.current?.setChildren(res.children || [], res.markdown || "");
+        }
       } catch (e) {
         setErr(errorMessage(e));
       } finally {
@@ -86,22 +82,17 @@ export function DocWorkbench({
   );
 
   useEffect(() => {
-    if (!docId) return;
     setEditorTab("blocks");
-    setCommentsOpen(false);
     setSavedAt(null);
     void loadDoc(docId, false);
   }, [docId, loadDoc]);
 
   useEffect(() => {
-    if (!docId || dirty || saving) return;
-    if (refreshNonce > 0) {
-      void loadDoc(docId, true);
-    }
+    if (dirty || saving || refreshNonce <= 0) return;
+    void loadDoc(docId, true);
   }, [docId, refreshNonce, dirty, saving, loadDoc]);
 
   const flushSave = useCallback(async () => {
-    if (!docId) return;
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
@@ -110,12 +101,15 @@ export function DocWorkbench({
     if (!cur.dirty) return;
     setSaving(true);
     try {
+      const safeTitle = cur.title.trim() || (zh ? "未命名文档" : "Untitled Doc");
       const body =
         cur.editorTab === "markdown"
-          ? { title: cur.title.trim() || (zh ? "未命名文档" : "Untitled Doc"), markdown: cur.mdDraft }
+          ? { title: safeTitle, markdown: cur.mdDraft }
           : {
-              title: cur.title.trim() || (zh ? "未命名文档" : "Untitled Doc"),
-              children: flowBlocksToSubBlocks(cur.blocks),
+              title: safeTitle,
+              children: editorRef.current
+                ? editorRef.current.getSubBlocks()
+                : pmDocToSubBlocks(initialPmDoc || childrenToPmDoc([], cur.mdDraft)),
             };
       const updated = await apiFetch<BlockView>(`/blocks/${encodeURIComponent(docId)}`, {
         method: "PATCH",
@@ -130,11 +124,11 @@ export function DocWorkbench({
     } finally {
       setSaving(false);
     }
-  }, [docId, zh, onRefreshGraph, onToast]);
+  }, [docId, zh, initialPmDoc, onRefreshGraph, onToast]);
 
-  // Debounced auto-save when editing
+  // Debounced auto-save
   useEffect(() => {
-    if (!docId || !dirty) return;
+    if (!dirty) return;
     if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(() => {
       saveTimerRef.current = null;
@@ -146,11 +140,10 @@ export function DocWorkbench({
         saveTimerRef.current = null;
       }
     };
-  }, [docId, dirty, title, blocks, mdDraft, editorTab, flushSave]);
+  }, [dirty, title, mdDraft, editorTab, flushSave]);
 
-  // Cmd/Ctrl+S immediate save
+  // Cmd/Ctrl+S instant save
   useEffect(() => {
-    if (!docId) return;
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
@@ -159,73 +152,20 @@ export function DocWorkbench({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [docId, flushSave]);
+  }, [flushSave]);
 
-  const handleClose = async () => {
-    if (latestRef.current.dirty) {
-      await flushSave();
-    }
-    onClose();
-  };
-
-  const handleSwitchTab = (nextTab: "blocks" | "markdown") => {
-    if (nextTab === editorTab) return;
-    if (nextTab === "markdown") {
-      setMdDraft(flowBlocksToMarkdown(blocks));
+  const handleSwitchTab = (next: "blocks" | "markdown") => {
+    if (next === editorTab) return;
+    if (next === "markdown") {
+      if (editorRef.current) setMdDraft(editorRef.current.getMarkdown());
     } else {
-      setBlocks(markdownToFlowBlocks(mdDraft));
+      editorRef.current?.setMarkdown(mdDraft);
     }
-    setEditorTab(nextTab);
-  };
-
-  const handleDropFiles = async (e: TargetedDragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer?.files?.length) return;
-    e.preventDefault();
-    setDropActive(false);
-    const list = Array.from(e.dataTransfer.files).filter((f) => f && f.size > 0);
-    if (!list.length) return;
-    try {
-      const added: FlowBlock[] = [];
-      for (const file of list) {
-        const mime = file.type || "application/octet-stream";
-        const q = new URLSearchParams({
-          filename: file.name || "upload.bin",
-          save_tmp: "true",
-        }).toString();
-        const res = await apiFetch<{
-          filename: string;
-          content_hash: string;
-          vfs_path?: string | null;
-        }>(`/attachments?${q}`, {
-          method: "POST",
-          headers: { "Content-Type": mime },
-          body: file,
-        });
-        const uri = res.vfs_path ? `vfs://${res.vfs_path}` : `blob://${res.content_hash}`;
-        added.push(
-          newFlowBlock("embed", {
-            caption: res.filename || file.name,
-            uri,
-            vfs_path: res.vfs_path ?? null,
-            blob_hash: res.content_hash ?? null,
-          })
-        );
-      }
-      if (added.length > 0) {
-        const nextBlocks = [...blocks, ...added, newFlowBlock("paragraph")];
-        setBlocks(nextBlocks);
-        if (editorTab === "markdown") {
-          setMdDraft(flowBlocksToMarkdown(nextBlocks));
-        }
-        setDirty(true);
-      }
-    } catch (ex) {
-      onToast(errorMessage(ex), "danger");
-    }
+    setEditorTab(next);
   };
 
   const handlePostComment = async () => {
-    if (!docId || !commentDraft.trim() || postingComment) return;
+    if (!commentDraft.trim() || postingComment) return;
     setPostingComment(true);
     try {
       const created = await apiFetch<BlockCommentView>(
@@ -272,35 +212,39 @@ export function DocWorkbench({
   const openCommentsCount = comments.filter((c) => c.status === "open").length;
 
   return (
-    <ModalDialog
-      open={Boolean(docId)}
-      onClose={() => void handleClose()}
-      ariaLabel={title || (zh ? "文档编辑器" : "Document Editor")}
-      className="modal doc-wb-modal"
-    >
-      <div class="doc-wb-head">
+    <div class="doc-page-shell">
+      <div class="doc-page-toolbar">
         <div class="row gap-2 truncate" style="min-width:0">
-          <Icon n="fileText" s={15} cls="muted" />
-          <span class="modal-title truncate">{title || (zh ? "未命名文档" : "Untitled Doc")}</span>
+          <button
+            type="button"
+            class="btn-ghost btn-xs"
+            onClick={async () => {
+              if (latestRef.current.dirty) await flushSave();
+              onBackToCanvas();
+            }}
+          >
+            <Icon n="arrowLeft" s={12} />
+            <span>{zh ? "返回画布" : "Back to Canvas"}</span>
+          </button>
+          <span class="meta-div" aria-hidden="true" />
+          <span class="small truncate" style="font-weight:500">
+            {title || (zh ? "未命名文档" : "Untitled Doc")}
+          </span>
           {saving ? (
-            <span class="pill xs">
+            <span class="xs muted row gap-1">
               <Spinner size={10} /> {zh ? "保存中" : "Saving"}
             </span>
           ) : dirty ? (
-            <button
-              type="button"
-              class="btn-primary btn-xs"
-              onClick={() => void flushSave()}
-            >
+            <button type="button" class="btn-primary btn-xs" onClick={() => void flushSave()}>
               {zh ? "保存" : "Save"}
             </button>
           ) : savedAt ? (
-            <span class="xs muted">{zh ? "已保存" : "Saved"}</span>
+            <span class="xs muted">{zh ? "已自动保存" : "Saved"}</span>
           ) : null}
         </div>
 
         <div class="row gap-1" style="flex-shrink:0">
-          <div class="segmented" role="tablist" aria-label={zh ? "编辑模式" : "Editor Mode"}>
+          <div class="segmented" role="tablist" aria-label={zh ? "编辑视图" : "Editor view"}>
             <button
               type="button"
               role="tab"
@@ -308,7 +252,7 @@ export function DocWorkbench({
               class={`seg-btn ${editorTab === "blocks" ? "active" : ""}`}
               onClick={() => handleSwitchTab("blocks")}
             >
-              {zh ? "块流" : "Blocks"}
+              {zh ? "所见即所得" : "Rich"}
             </button>
             <button
               type="button"
@@ -321,7 +265,7 @@ export function DocWorkbench({
             </button>
           </div>
 
-          {block && onReferenceBlock && (
+          {block && (
             <button
               type="button"
               class="btn-ghost btn-xs"
@@ -329,7 +273,6 @@ export function DocWorkbench({
               onClick={async () => {
                 if (latestRef.current.dirty) await flushSave();
                 onReferenceBlock(block);
-                onClose();
               }}
             >
               <Icon n="chat" s={12} />
@@ -343,35 +286,16 @@ export function DocWorkbench({
             onClick={() => setCommentsOpen((v) => !v)}
           >
             <Icon n="message" s={12} />
-            <span>{zh ? "批注" : "Comments"}</span>
+            <span class="hide-mobile">{zh ? "批注" : "Comments"}</span>
             {openCommentsCount > 0 && <span class="tab-count mono">{openCommentsCount}</span>}
-          </button>
-
-          <button
-            type="button"
-            class="btn-icon btn-xs"
-            aria-label={t("Close")}
-            onClick={() => void handleClose()}
-          >
-            <Icon n="x" s={15} />
           </button>
         </div>
       </div>
 
       <div class="doc-wb-layout">
-        <div
-          class={`doc-wb-stage no-scrollbar ${dropActive ? "is-drop" : ""}`}
-          onDragOver={(e) => {
-            if (e.dataTransfer?.types?.includes("Files")) {
-              e.preventDefault();
-              setDropActive(true);
-            }
-          }}
-          onDragLeave={() => setDropActive(false)}
-          onDrop={(e) => void handleDropFiles(e)}
-        >
+        <div class="doc-wb-stage no-scrollbar">
           {loading ? (
-            <div class="doc-wb-center muted small" style="padding-top:48px">
+            <div class="doc-wb-center muted small" style="padding-top:64px">
               <Spinner size={14} /> {t("Loading…")}
             </div>
           ) : err ? (
@@ -384,12 +308,18 @@ export function DocWorkbench({
                 type="text"
                 class="doc-wb-title-input"
                 value={title}
-                placeholder={zh ? "输入文档标题…" : "Untitled Document"}
+                placeholder={zh ? "无标题" : "Untitled"}
                 onCompositionStart={ime.onCompositionStart}
                 onCompositionEnd={ime.onCompositionEnd}
                 onInput={(e) => {
                   setTitle(e.currentTarget.value);
                   setDirty(true);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !ime.isImeEnter(e)) {
+                    e.preventDefault();
+                    editorRef.current?.focus();
+                  }
                 }}
               />
 
@@ -398,7 +328,7 @@ export function DocWorkbench({
                   <button
                     type="button"
                     class="pill xs mono"
-                    title={zh ? "复制 block:// 引用地址" : "Copy block:// URI"}
+                    title={zh ? "复制 block:// 引用" : "Copy block:// URI"}
                     onClick={() => {
                       void copyText(`block://${block.id}`).then((ok) => {
                         if (ok) onToast(zh ? "已复制 block:// 引用" : "Copied block:// URI", "ok");
@@ -407,12 +337,9 @@ export function DocWorkbench({
                   >
                     {block.id}
                   </button>
-                  <span class="xs muted">
-                    {blocks.length} {zh ? "个块" : "blocks"}
-                  </span>
                   {block.updated_at > 0 && (
                     <span class="xs muted">
-                      {zh ? "更新于 " : "Updated "}
+                      {zh ? "编辑于 " : "Edited "}
                       {formatRelTimeLoc(block.updated_at, locale)}
                     </span>
                   )}
@@ -420,11 +347,19 @@ export function DocWorkbench({
               )}
 
               {editorTab === "blocks" ? (
-                <NotionBlockFlow
-                  blocks={blocks}
+                <NotionEditor
+                  key={docInstanceKey}
                   mode="doc"
-                  onChange={(next) => {
-                    setBlocks(next);
+                  initialDoc={initialPmDoc ?? undefined}
+                  showGutter
+                  placeholder={
+                    zh
+                      ? "输入内容，或输入 / 插入标题、待办、代码、图片与文件…"
+                      : "Start writing, or type '/' for commands & embeds…"
+                  }
+                  editorRef={editorRef}
+                  onChange={(_pmDoc, md) => {
+                    setMdDraft(md);
                     setDirty(true);
                   }}
                   onToast={onToast}
@@ -434,7 +369,7 @@ export function DocWorkbench({
                   class="doc-wb-md-editor mono"
                   value={mdDraft}
                   spellcheck={false}
-                  placeholder={zh ? "编写 Markdown，支持 ![说明](vfs:///...) 与 ![说明](block://blk_...)" : "Write Markdown…"}
+                  placeholder={zh ? "编辑 Markdown 源码…" : "Edit Markdown source…"}
                   onInput={(e) => {
                     setMdDraft(e.currentTarget.value);
                     setDirty(true);
@@ -449,16 +384,21 @@ export function DocWorkbench({
           <aside class="doc-wb-comments no-scrollbar" aria-label={zh ? "文档批注" : "Comments"}>
             <div class="doc-wb-comments-head">
               <strong>{zh ? "文档批注" : "Comments"}</strong>
-              <span class="xs muted">{comments.length}</span>
+              <span class="xs muted mono">{comments.length}</span>
             </div>
             <div class="doc-wb-comments-list">
               {comments.length === 0 ? (
                 <div class="xs muted" style="padding:12px 0">
-                  {zh ? "暂无批注。未解决的批注会在模型读取该文档时一并注入。" : "No comments yet. Open comments are included when AI reads this doc."}
+                  {zh
+                    ? "暂无批注。未解决的批注会在 AI 引用本文档时一并注入。"
+                    : "No comments yet. Open comments are included when AI reads this doc."}
                 </div>
               ) : (
                 comments.map((c) => (
-                  <div key={c.id} class={`wb-comment-card ${c.status === "resolved" ? "is-resolved" : ""}`}>
+                  <div
+                    key={c.id}
+                    class={`wb-comment-card ${c.status === "resolved" ? "is-resolved" : ""}`}
+                  >
                     <div class="wb-comment-top">
                       <span class="xs" style="font-weight:500">{c.author}</span>
                       <span class="xs muted">{formatRelTimeLoc(c.created_at, locale)}</span>
@@ -471,7 +411,15 @@ export function DocWorkbench({
                         onClick={() => void handleToggleCommentStatus(c)}
                       >
                         <Icon n="check" s={11} />
-                        <span>{c.status === "open" ? (zh ? "标为已解决" : "Resolve") : (zh ? "重新打开" : "Reopen")}</span>
+                        <span>
+                          {c.status === "open"
+                            ? zh
+                              ? "标为已解决"
+                              : "Resolve"
+                            : zh
+                              ? "重新打开"
+                              : "Reopen"}
+                        </span>
                       </button>
                       <button
                         type="button"
@@ -514,6 +462,6 @@ export function DocWorkbench({
           </aside>
         )}
       </div>
-    </ModalDialog>
+    </div>
   );
 }

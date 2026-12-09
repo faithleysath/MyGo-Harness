@@ -9,7 +9,6 @@ import {
   apiFetch,
   copyText,
   downloadAuthPath,
-  downloadVfsFile,
   errorMessage,
   formatBytesCompact,
   importNodeFsToVfs,
@@ -366,23 +365,7 @@ function InlineAuthResource({
 function InlineVfsEmbed({ path, alt }: { path: string; alt: string }) {
   const name = alt || path.split("/").filter(Boolean).pop() || path;
   const loader = useMemo(() => () => acquireVfsUrl(path), [path]);
-  return (
-    <InlineAuthResource
-      source={loader}
-      label={name}
-      subtitle={path}
-      extraAction={
-        <button
-          type="button"
-          class="btn-icon btn-xs"
-          title="Download from VFS"
-          onClick={() => void downloadVfsFile(path, name).catch((e) => showToast(errorMessage(e), "danger"))}
-        >
-          <Icon n="download" s={12} />
-        </button>
-      }
-    />
-  );
+  return <InlineAuthResource source={loader} label={name} subtitle={path} />;
 }
 
 function InlineNodeFsEmbed({ node, path, alt }: { node: string; path: string; alt: string }) {

@@ -56,7 +56,7 @@ import type { CommandPaletteAction } from "./CommandPalette.tsx";
 import { Composer } from "./Composer.tsx";
 import type { ClusterNodeOption } from "./Composer.tsx";
 import { ContextXRayModal } from "./ContextXRay.tsx";
-import { DocWorkbench } from "./DocWorkbench.tsx";
+import { DocPageView } from "./DocPageView.tsx";
 import { ExtFrame, SAFE_MODE, safeModeUrl } from "./ExtHost.tsx";
 import {
   I18nContext,
@@ -523,7 +523,7 @@ function TopBar({
                 )}
               </div>
             </>
-          ) : route === "canvas" ? (
+          ) : route === "canvas" || route === "doc" ? (
             <>
               <nav class="canvas-breadcrumb" aria-label="Canvas path">
                 <Icon n="network" s={14} cls="muted" />
@@ -533,7 +533,7 @@ function TopBar({
                       {idx > 0 && <span class="muted">/</span>}
                       <button
                         type="button"
-                        class={`canvas-crumb-btn truncate ${idx === canvasChain.length - 1 ? "is-current" : ""}`}
+                        class={`canvas-crumb-btn truncate ${route === "canvas" && idx === canvasChain.length - 1 ? "is-current" : ""}`}
                         onClick={() => onSelectCanvas(c.id)}
                       >
                         {c.title || (zh ? "未命名画布" : "Untitled Canvas")}
@@ -542,6 +542,12 @@ function TopBar({
                   ))
                 ) : (
                   <span class="topbar-page-title">{t("Spatial Canvas")}</span>
+                )}
+                {route === "doc" && (
+                  <span class="row gap-1" style="min-width:0">
+                    <span class="muted">/</span>
+                    <span class="canvas-crumb-btn is-current">{zh ? "文档" : "Doc"}</span>
+                  </span>
                 )}
               </nav>
             </>
@@ -582,7 +588,7 @@ function TopBar({
         </div>
 
         <div class="topbar-right">
-          {(route === "branch" || route === "canvas") && (
+          {(route === "branch" || route === "canvas" || route === "doc") && (
             <div class="segmented topbar-view-toggle" role="tablist" aria-label={zh ? "视角切换" : "Workspace View"}>
               <button
                 type="button"
@@ -597,8 +603,8 @@ function TopBar({
               <button
                 type="button"
                 role="tab"
-                aria-selected={route === "canvas"}
-                class={`seg-btn ${route === "canvas" ? "active" : ""}`}
+                aria-selected={route === "canvas" || route === "doc"}
+                class={`seg-btn ${route === "canvas" || route === "doc" ? "active" : ""}`}
                 onClick={() => onSwitchWorkspaceView("canvas")}
               >
                 <Icon n="network" s={12} />
@@ -720,9 +726,11 @@ function App() {
 
   const setRouteDirect = useCallback((next: WorkspaceRoute) => {
     setRouteState(next);
-    try {
-      localStorage.setItem(scopedStorageKey("mygo_route"), next);
-    } catch {}
+    if (next !== "doc") {
+      try {
+        localStorage.setItem(scopedStorageKey("mygo_route"), next);
+      } catch {}
+    }
   }, []);
 
   const guardNavigation = useCallback(
@@ -1044,7 +1052,11 @@ function App() {
           if (blk.kind === "artifact") {
             setDrawerWorkbenchNodeId(blk.id);
           } else if (blk.kind === "doc") {
+            if (blk.parent_id && store.canvases.some((c) => c.id === blk.parent_id)) {
+              storeSelectCanvas(blk.parent_id);
+            }
             setActiveDocId(blk.id);
+            navigateRoute("doc");
           } else if (blk.kind === "canvas") {
             handleSelectCanvas(blk.id, true);
           } else {
@@ -1833,7 +1845,10 @@ function App() {
                           onSelectBranch={selectBranch}
                           onEnterCanvas={(cid) => handleSelectCanvas(cid, true)}
                           onOpenBranchChat={handleOpenBranch}
-                          onOpenDoc={(docId) => setActiveDocId(docId)}
+                          onOpenDoc={(docId) => {
+                            setActiveDocId(docId);
+                            navigateRoute("doc");
+                          }}
                           onReferenceBlock={(blk) => {
                             handleReferenceNode({
                               id: blk.id,
@@ -1844,6 +1859,24 @@ function App() {
                           }}
                           onCreateBranch={handleCreateBranch}
                           onOpenModels={openModelsSettings}
+                          onRefreshGraph={bumpGraphRefresh}
+                          onToast={showToast}
+                        />
+                      )}
+
+                      {route === "doc" && activeDocId && (
+                        <DocPageView
+                          docId={activeDocId}
+                          refreshNonce={store.graphRefreshNonce + store.vfsRefreshNonce}
+                          onBackToCanvas={() => navigateRoute("canvas")}
+                          onReferenceBlock={(blk) => {
+                            handleReferenceNode({
+                              id: blk.id,
+                              title: blk.title || blk.kind,
+                              kind: blk.kind,
+                            });
+                            if (activeBranch) handleOpenBranch(activeBranch.id);
+                          }}
                           onRefreshGraph={bumpGraphRefresh}
                           onToast={showToast}
                         />
@@ -1904,7 +1937,10 @@ function App() {
                         onCreateBranch={() => void handleCreateBranch()}
                         onReferenceNode={handleReferenceNode}
                         onOpenWorkbench={(nid) => setDrawerWorkbenchNodeId(nid)}
-                        onOpenDoc={(did) => setActiveDocId(did)}
+                        onOpenDoc={(did) => {
+                          setActiveDocId(did);
+                          navigateRoute("doc");
+                        }}
                         onLocateNode={handleLocateNodeOnCanvas}
                         onDeleteNode={handleRequestDeleteNodeFromDrawer}
                         chatContent={
@@ -2043,21 +2079,6 @@ function App() {
               onRefreshGraph={bumpGraphRefresh}
               onToast={showToast}
               onClose={() => setDrawerWorkbenchNodeId(null)}
-            />
-            <DocWorkbench
-              docId={activeDocId}
-              refreshNonce={store.graphRefreshNonce + store.vfsRefreshNonce}
-              onReferenceBlock={(blk) => {
-                handleReferenceNode({
-                  id: blk.id,
-                  title: blk.title || blk.kind,
-                  kind: blk.kind,
-                });
-                if (activeBranch) handleOpenBranch(activeBranch.id);
-              }}
-              onRefreshGraph={bumpGraphRefresh}
-              onToast={showToast}
-              onClose={() => setActiveDocId(null)}
             />
             <ModalDialog
               open={Boolean(actionModalMount) && !SAFE_MODE}

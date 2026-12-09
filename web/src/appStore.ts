@@ -1421,21 +1421,23 @@ export function onRemoveNodeRef(bid: string, nodeId: string): void {
 export async function onUploadFiles(
   targetBid: string,
   files: FileList | File[] | null,
-  insertAt?: number
-): Promise<void> {
+  insertAt?: number,
+  skipTextInsert = false
+): Promise<ComposerAttachment[]> {
   const list = Array.from(files || []).filter((f) => f && f.size > 0);
   if (!list.length) {
     updateComposer(targetBid, (c) => ({
       ...c,
       error: currentLocale === "zh" ? "请选择非空文件上传。" : "Please select a non-empty file.",
     }));
-    return;
+    return [];
   }
   updateComposer(targetBid, (c) => ({ ...c, error: "" }));
   patchState((cur) => ({
     uploadingByBid: { ...cur.uploadingByBid, [targetBid]: (cur.uploadingByBid[targetBid] || 0) + 1 },
   }));
   let cursorPos = insertAt;
+  const uploadedList: ComposerAttachment[] = [];
   try {
     for (const file of list) {
       const mime = file.type || "application/octet-stream";
@@ -1461,10 +1463,23 @@ export async function onUploadFiles(
       const preview = kind === "image" ? URL.createObjectURL(file) : null;
       if (!state.branches.some((b) => b.id === targetBid)) {
         if (preview) URL.revokeObjectURL(preview);
-        return;
+        return uploadedList;
       }
       const displayName = res.filename || file.name || `${kind}-${res.id}`;
-      const embedSnippet = res.vfs_path ? `![${displayName.replace(/[\[\]]/g, "")}](vfs://${res.vfs_path})` : "";
+      const attItem: ComposerAttachment = {
+        id: res.id,
+        kind,
+        name: displayName,
+        mime_type: res.mime_type || mime,
+        vfs_path: res.vfs_path ?? null,
+        blob_hash: res.content_hash ?? null,
+        preview,
+      };
+      uploadedList.push(attItem);
+      const embedSnippet =
+        !skipTextInsert && res.vfs_path
+          ? `![${displayName.replace(/[\[\]]/g, "")}](vfs://${res.vfs_path})`
+          : "";
       updateComposer(targetBid, (c) => {
         let nextText = c.text;
         let nextTextVersion = c.textVersion ?? 0;
@@ -1489,23 +1504,14 @@ export async function onUploadFiles(
           textVersion: nextTextVersion,
           version: (c.version ?? 0) + 1,
           pending: null,
-          attachments: [
-            ...c.attachments,
-            {
-              id: res.id,
-              kind,
-              name: displayName,
-              mime_type: res.mime_type || mime,
-              vfs_path: res.vfs_path ?? null,
-              blob_hash: res.content_hash ?? null,
-              preview,
-            },
-          ],
+          attachments: [...c.attachments, attItem],
         };
       });
     }
+    return uploadedList;
   } catch (e) {
     updateComposer(targetBid, (c) => ({ ...c, error: errorMessage(e) }));
+    return uploadedList;
   } finally {
     patchState((cur) => {
       const nextCount = (cur.uploadingByBid[targetBid] || 1) - 1;
