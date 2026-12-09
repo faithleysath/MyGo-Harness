@@ -7,6 +7,7 @@ import { ExtensionsTab } from "./settings/ExtensionsTab.tsx";
 import { GeneralTab } from "./settings/GeneralTab.tsx";
 import { McpTab } from "./settings/McpTab.tsx";
 import { ModelsTab } from "./settings/ModelsTab.tsx";
+import { PermissionsTab } from "./settings/PermissionsTab.tsx";
 import { SystemTab } from "./settings/SystemTab.tsx";
 import type {
   ClusterStatus,
@@ -22,7 +23,7 @@ import type { ToastItem } from "./ui.tsx";
 
 type ToastFn = (text: string, tone?: ToastItem["tone"]) => void;
 
-export type SettingsTabId = "models" | "mcp" | "extensions" | "cluster" | "general" | "system";
+export type SettingsTabId = "models" | "mcp" | "extensions" | "cluster" | "general" | "permissions" | "system";
 
 export interface SettingsProps {
   open: boolean;
@@ -93,7 +94,14 @@ export function Settings({
     setEditingForm(editing);
   }, []);
 
+  const isMac = systemInfo?.os === "macos";
   const hasUpdate = Boolean(updateCheck?.update_available);
+
+  useEffect(() => {
+    if (!isMac && tab === "permissions") {
+      setTab("system");
+    }
+  }, [isMac, tab]);
 
   const navGroups: NavGroup[] = [
     {
@@ -112,6 +120,9 @@ export function Settings({
       labelKey: "Preferences & System",
       items: [
         { id: "general", labelKey: "General", icon: "settings" },
+        ...(isMac
+          ? [{ id: "permissions" as const, labelKey: "macOS permissions" as Msg, icon: "shield" as IconName }]
+          : []),
         { id: "system", labelKey: "System & Updates", icon: "activity", dot: hasUpdate },
       ],
     },
@@ -208,6 +219,9 @@ export function Settings({
               onToast={onToast}
               onSignOut={onSignOut}
             />
+          )}
+          {tab === "permissions" && isMac && (
+            <PermissionsTab systemInfo={systemInfo} onToast={onToast} />
           )}
           {tab === "system" && (
             <SystemTab
