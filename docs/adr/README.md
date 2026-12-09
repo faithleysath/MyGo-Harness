@@ -1,58 +1,141 @@
-# Architecture Decision Records (ADR)
+# Architecture Decisions (Foundation)
 
-本目录记录 MyGo Harness **底层基座层**反直觉、跨模块、有硬取舍的核心架构决策，回答“**为什么选 A 没选 B，什么条件下才该推翻**”。
+本页浓缩记录 MyGo Harness **底层基座**的核心架构取舍——只回答“**为什么选 A 没选 B、踩过什么坑、什么条件下才该推翻**”。
 
-> 当前处于早期快速演进期，**本目录仅保留并维护底层基座 ADR，暂停新增底层基座之外的任何 ADR**（上层上下文模型、画布交互、扩展形态等仍在高频演进，待收敛后再酌情沉淀）。
+> 为避免文档腐烂，本页刻意**不记录易变的版本号、体积/行数快照、具体表名、RPC 名或文件路径**（具体实现一律以源码为准）。
+> 日常开发红线见 [AGENTS.md](../../AGENTS.md)；任何推翻以下底座边界的改动，均须先获用户明确同意。
 
-- 想知道日常开发**必须守哪些红线**，读 [AGENTS.md](../../AGENTS.md)；
-- 准备改动底层核心设计、依赖、存储语义或协议前，**先扫一眼下表**，避免重复踩坑或把既有底座取舍“好心改坏”。
+---
 
-## 决策索引（共 16 篇，均为底层基座）
+## A · 运行时与存储底座
 
-### A · 运行时与存储底座
+### A1. 单线程 Tokio + 独占 SQLite 记账员 + 顺手拼车
+- **决策**：固定采用单线程 Tokio 事件循环（`current_thread`）+ 一条专用 `sqlite` OS 线程，独占全进程唯一的 `PRAGMA locking_mode=EXCLUSIVE` 连接，外部经有界 `mpsc` 通道串行读写。
+  - **绝不跨网络 I/O 持锁**：大模型流、子进程与 QUIC I/O 全在锁外，记账线程只做亚毫秒级 SQL 读写与有界流式切片；
+  - **顺手拼车与显式 `DbTx`**：排队兼容写单自动合批进同一外层事务，每笔套独立 `savepoint` 防连坐；业务写操作一律通过 `DbTx` 暂存副作用，事务真正 `COMMIT` 后才发 SSE 与集群脏标记；
+  - **重 CPU 隔离出主循环**：QuickJS 跑在独立工人线程池，大块编解码与外部目录拉取卸到阻塞池或短命线程。
+- **放弃与教训**：放弃早期 Go 原型（GC 内存底噪与 C FFI/体积劣势）；放弃多线程连接池（DB 提交与内存运行态天然竞态，被迫加全局锁与 `SQLITE_BUSY` 重试，且失去拼车合批）。
+- **推翻条件**：转型为单实例承载数千并发重查询的多租户中心服务器，且只读 SQL CPU 成为不可消除瓶颈时。
 
-| 编号 | 决策 | 状态 | 一句话取舍 |
-| :--- | :--- | :--- | :--- |
-| [0001](0001-single-thread-tokio-exclusive-sqlite.md) | 单线程 Tokio + 独占 SQLite 记账员 + 顺手拼车 | Accepted | 放弃多线程连接池，换来库与内存态单线原子一致、零锁撕裂与 ~10.5 MiB 常驻内存 |
-| [0002](0002-sqlite-wal-synchronous-normal.md) | SQLite 采用 `WAL + synchronous=NORMAL`（放弃 `fullfsync`） | Accepted | 放弃每步硬件 `F_FULLFSYNC`（4.032 ms → 0.017 ms），换写入热路径 3–4× 提速；配 `wal_mark` 哨兵防静默回滚 |
-| [0004](0004-semilattice-crdt-triggerless-schema-and-typeids.md) | 半格律 CRDT、无外键/无触发器 Schema 与带前缀 UUIDv7 TypeID | Accepted | 推翻线性哈希链并放弃跨表外键与校验触发器，换乱序到达无损收敛与无中心协调类型安全主键 |
-| [0005](0005-content-addressed-attachment-blobs.md) | 附件按 BLAKE3 哈希物理去重（`attachment_blobs` + `blob_open`） | Accepted | 留库内并刻意不加 `WITHOUT ROWID` 保流式 `blob_open`，兼得单文件原子性、零重复拷贝与峰值 RSS 降 45% |
+### A2. SQLite 采用 `WAL + synchronous=NORMAL`（配 `wal_mark` 回滚哨兵）
+- **决策**：保留 `locking_mode=EXCLUSIVE` 与 `journal_mode=WAL`，采用 `synchronous=NORMAL` 并关闭 `fullfsync`；配伴生 `.mark` 文件与库内单调 `wal_mark` 哨兵（严格遵循“先 `COMMIT`、再原子写 `.mark`”，仅在启动、有写入的定时心跳及优雅退出推进），启动若发现同 `db_epoch` 发生静默回滚则先抢救原始 `-wal` 并拒启，除非显式传 `--allow-db-rollback`。
+- **放弃与教训**：`synchronous=FULL + fullfsync=ON` 在 Apple Silicon SSD 上单次硬件落盘屏障约 4 ms，把整步 Agent 循环吞吐钉死在硬件地板上（实测切 `NORMAL` 后热路径整体提速 3–4×）；`synchronous=OFF` 会在断电时写坏数据库页，越过底线。
+- **推翻条件**：用于金融级强账务或明确要求“整机瞬间断电最后几毫秒零回滚”的场景时，改回 `FULL` 或暴露为运维开关。
 
-### B · 多协议大模型、提示词缓存与安全边界
+### A3. 半格律 CRDT、无外键/无校验触发器 Schema 与带前缀 UUIDv7 TypeID
+- **决策**：
+  - **半格律 CRDT**：全群同步满足交换律、结合律、幂等律——目录与可变字段按定宽持久化水位 HLC 逐字段 LWW（强关联字段捆同一时间戳原子取新），正文与账单按 `(origin_node_id, origin_seq)` 因果向量只增补齐，删除与状态收敛为不可逆单调墓碑；
+  - **无跨表外键与校验触发器**：Schema 只留列级 `CHECK` 与附件物理回收触发器，允许同步乱序暂存，跨表不变量统一收口到 Rust `DbTx` 与定点 `ON CONFLICT(...) DO NOTHING`（禁用吞异常的 `INSERT OR IGNORE`）；
+  - **带前缀 UUIDv7 TypeID（`Id<K>`）**：定长栈上 `Copy` + `PhantomData` 编译期防混传；**严禁跨节点拿 TypeID 做 `<=` 大小比较过滤事件或替代因果序**（时钟偏差会吞实时流）。
+- **放弃与教训**：早期实现的线性哈希链在双机离线写入时立刻分叉卡死，迁至半格律 CRDT 后直接净删近 5,000 行代码；跨表外键与 `BEFORE INSERT` 触发器在 CRDT 乱序分批到达时会误拒合法同步包；自增整数主键多节点必撞号。
+- **推翻条件**：彻底放弃多节点去中心化同步、改为单中心库独占写入时，才重新考虑数据库级外键。
 
-| 编号 | 决策 | 状态 | 一句话取舍 |
-| :--- | :--- | :--- | :--- |
-| [0006](0006-stateless-replay-prompt-cache-and-integer-utc-billing.md) | 无状态多协议全量重放、提示词缓存优先与纯整数 UTC 计费 | Accepted | 强制 `store: false` 拒绑厂商线程态、禁全局默认模型与历史改写，换三协议自由切换、高缓存命中与零浮点计费 |
-| [0007](0007-dual-surface-local-trust-boundary.md) | 双面本地信任边界（无 Token Socket + 纯内存 Bearer + 进程内自省） | Accepted | TCP 强守纯内存临时 Token 防本机越权，本机 CLI 走 OS 隔离 IPC 免配置，沙箱直调路由不碰 HTTP 凭据 |
+### A4. 内容寻址大块去重（BLAKE3 + 保留 `rowid` 支撑流式 `blob_open`）
+- **决策**：附件元数据与按 32 字节 BLAKE3 哈希去重的物理块表分离，同步先传元数据、按需按 2 MiB 并发分块拉取；**物理块表严禁添加 `WITHOUT ROWID`**，确保下载、模型增量 Base64 编码与跨节点分块直走 `sqlite3_blob_open` 按偏移流式读取，不把大块整片拷入堆内存；孤儿物理块经引用判据与宽限期后由触发器在最后一个别名删除时回收。
+- **放弃与教训**：把大 `BLOB` 留在别名表里会导致重复上传/Fork/跨节点引用成倍膨胀且峰值 RSS 飙升（去重 + 流式直读让 16 MiB 传输峰值 RSS 降幅达 45%）；拆出 SQLite 存散文件会破坏单文件备份与事务原子性；加 `WITHOUT ROWID` 会直接废掉 SQLite `blob_open`。
+- **推翻条件**：单附件上限突破数百 MiB/GiB、超出 SQLite 页面管理舒适区时，再评估外部 CAS 存储。
 
-### C · Codemode 沙箱与执行隔离
+---
 
-| 编号 | 决策 | 状态 | 一句话取舍 |
-| :--- | :--- | :--- | :--- |
-| [0008](0008-minimal-complete-primitives-two-outer-tools.md) | 最小完备原语：外层仅保留 `codemode` 与 `codemode_wait` | Accepted | 从 6 把坍缩为 2 把外层工具，把宿主机与内部原语全收进沙箱，防工具表膨胀与缓存击穿 |
-| [0009](0009-per-job-isolated-quickjs-runtime.md) | 每次调用独立创建 QuickJS 沙盒（拒绝上下文池化复用） | Accepted | 以亚毫秒级重建开销（端到端 0.66 ms）换 100% 物理隔离，杜绝原型链与全局状态串味 |
-| [0010](0010-codemode-handoff-wakeup-chord-and-process-lifeline.md) | 90 秒前后台分流、零轮询唤醒弦与受管进程笼（含崩溃生命线） | Accepted | 慢活打欠条、等信零轮询零 Token 浪费、前台超限显式报错；进程组 + `O_CLOEXEC` 管道生命线连 `SIGKILL` 都不漏孤儿 |
+## B · 多协议大模型、提示词缓存与安全边界
 
-### D · 实时流与私有集群底座
+### B1. 无状态多协议全量重放、提示词缓存优先与纯整数 UTC 计费
+- **决策**：
+  - **无状态重放**：拒绝绑定厂商服务端会话线程（OpenAI Responses 强制 `store: false`），每轮从本地投影上下文全量重放，并移除全局默认模型（每条执行分支显式绑定模型），确保任意时刻跨三协议、跨分支、跨节点无缝切换；
+  - **提示词缓存优先**：静态指南置顶且绝不塞动态时间戳；**绝不回头改写已落盘历史**（连防死循环提醒与自动暂停也严格从历史现场倒推、只附在新建输出上）；思考密文按 `(protocol, provider_id, model_key)` 隔离防换模型报错；支持多断点缓存、增量序列化、重试请求体复用与失配归因；工具参数半途截断封装为合法报错让模型自恢复；
+  - **纯整数 UTC 计费**：价目表强制 UTC，开单当场冻结快照，收尾用纯 `u128` 整数精确结算至纳美元（`10^-9 USD`），零浮点漂移且历史账单不受调价/归档影响。
+- **放弃与教训**：厂商服务端会话把状态锁死在单厂商单线程；在系统提示词塞动态状态或内存计数器会打爆 Prompt Cache 或重启丢状态；`f64` 算钱必漂移，`chrono-tz`/`bigdecimal` 带来重依赖膨胀。
+- **推翻条件**：某上游模型彻底取消无状态全量输入接口、仅提供有状态线程 API 时，再为该协议单开适配层。
 
-| 编号 | 决策 | 状态 | 一句话取舍 |
-| :--- | :--- | :--- | :--- |
-| [0011](0011-unified-single-channel-sse-hub-and-shared-relay.md) | 统一单通道预组帧 SSE 广播中心（放弃双通道合并）与共享远端中继 | Accepted | 删掉易错的双通道归并，以单一有序共享 `Bytes` 通道 + 无 `.await` 掉队恢复保取消安全，N 个窗口共享 1 条远端流 |
-| [0012](0012-one-hop-presence-and-offline-dag-branching.md) | 1-hop 直连占有 + 离线孤岛自由分叉（放弃 Paxos 与多跳 Gossip） | Accepted | 两次亲手删掉 3,600+ 行 Paxos 与 6 跳 Gossip 代码，以 1-hop 白板敲门 + DAG 自由分叉换 100% 离线可用 |
-| [0014](0014-on-demand-quic-four-alpn-planes-and-split-wire-encoding.md) | 按需绑定 QUIC、四平面 ALPN 与分平面线编码（`postcard` vs JSON） | Accepted | 单机零 UDP 绑定；数据面与 PQ 握手切 `postcard` + 原始体直传 + 2 MiB 分块，动态控制面留 JSON，前导线版本号守门，含零依赖端口映射、集群私有双端口见证与 `MYGONAT4` 主动打洞 |
-| [0018](0018-pq-root-admin-governance-and-acl-cluster.md) | 后量子双层主权密钥、签名治理日志与细粒度非平权集群 ACL | Accepted | 废除平权 `cluster_secret`；`SLH-DSA` 24 词 Root 主印 + 多独立口令锁盒 `ML-DSA-65` Admin 副章 + 只增签名治理日志 + 四平面原语 ACL 隔离零数据泄露 Worker |
+### B2. 双面本地信任边界（无 Token 本机 IPC + 纯内存 TCP Bearer + 进程内自省）
+- **决策**：按信任边界把访问入口拆成三面：
+  - **TCP 监听面**：默认仅绑回环地址，未显式配置时每次启动生成纯内存随机 Bearer Token，**严禁落盘、严禁入日志**，所有业务路由恒定时间比对单一 `Authorization: Bearer` 头；`/docs` 与 `/openapi.json` 仅回环放行，非回环 `404`；
+  - **本机 IPC 面**：Unix 走属主严格校验的 `0700` 目录 + `0600` Unix Socket（独占暴露 `no-store` 的 `/_runtime`），Windows 走仅限当前用户 ACL 的命名管道，让本机 CLI 零配置免明文落盘鉴权；
+  - **沙箱自省面**：沙箱内调用节点自身 HTTP API 直接进程内 `oneshot` 派发内部路由（远端经已鉴权 QUIC 能力面），**绝不把 HTTP Bearer Token 暴露给 JS 沙箱或环境变量**。
+- **放弃与教训**：回环免鉴权会被任意网页/DNS Rebinding 提权执行本机命令；Token 写文件或日志违背安全底线；把 Token 放进环境变量极易被模型打印进上下文泄露给上游。
+- **推翻条件**：引入多用户 RBAC 或公网多租户网关时，在本机边界之外另建外部身份体系，绝不放宽本机默认边界。
 
-### E · 零膨胀依赖、内存卫生与瘦身发版
+---
 
-| 编号 | 决策 | 状态 | 一句话取舍 |
-| :--- | :--- | :--- | :--- |
-| [0015](0015-lean-dependencies-hand-rolled-protocols-and-static-contracts.md) | 克制依赖哲学：手写轻量协议、链接平台 SQLite、静态契约与零膨胀内存/前端 | Accepted | 连砍 `utoipa`/`rmcp`/`oauth2`/`clap`/`bigdecimal`/`chrono`/`tracing-subscriber`/`async-stream`/`axum json+query` 等重依赖，零依赖编译期 LZ4 压缩内嵌资产、类型擦除与去冷路径 serde 视图、自研 `heap.rs` 与单依赖 Preact WebUI |
-| [0016](0016-slim-release-toolchain-and-compiler-optimization-boundaries.md) | 瘦身发版与编译边界：单后量子 TLS、零依赖手写端口映射、局部 `-O3` 与 Nightly `build-std` | Accepted | 统一 `rustls + aws-lc-rs`（`X25519MLKEM768`）、继续关闭 427 KiB 的 `iroh` `portmapper` 改用零依赖手写 `portmap.rs`、仅 8 纯 CPU/密码热点 crate 开 `-O3`、发版用 Nightly `build-std` + 压缩包分发，拒绝 UPX/PGO/Order-File |
-| [0017](0017-macos-app-bundle-local-signing-and-permissions.md) | macOS 最小 `MyGo Harness.app` 壳、本机自签持久化与守护进程代理 TCC | Accepted | 云端发版与本机装壳/重签解耦，`MyGo Harness.app` + 本机自签保权限跨升级不失效，`dlopen` 在 daemon 内代理 TCC 并自动恢复「退出并重新打开」 |
+## C · Codemode 沙箱与执行隔离
 
-## 编写与维护约定
+### C1. 最小完备原语：外层永远只暴露 `codemode` 与 `codemode_wait`
+- **决策**：无论接入多少节点、MCP 或扩展，模型可见的外层工具恒定只有两把正交原语——执行受管异步 JS 的 `codemode` 与零轮询等动静的 `codemode_wait`。宿主机能力统一收归节点句柄命名空间（含 `fs`/`http`/`proc`/`mcp`/`mygo`/`ext`），任务/分支管控与集群共享空间（VFS、Skills、Live Nodes）全部下沉沙箱内，`bash`/`ssh`/`git`/`curl`/`python` 等经 `proc.exec` 组合调用；同时保留前台应急配额防后台塞满锁死清理能力。
+- **放弃与教训**：按场景平铺几十上百个外层工具会让 Schema 暴涨、击穿 Prompt Cache、抬高选错率并迫使每步循环都折返大模型；早期保留的外层 `codemode_task_*` 遥控工具收进沙箱后反倒更强（单脚本就能“起服务→探活→detach”）；把 `codemode_wait` 并进 `codemode` 会让脚本空占线程轮询。
+- **推翻条件**：仅当出现现有原语无法可靠组合、或组合无法满足正确性/安全/性能硬需求的明确缺口时，走前置审批扩充。
 
-1. **仅维护底层基座**：当前处于早期快速演进期，仅保留和更新底层基座决策；**暂停新增底层基座之外的 ADR**，避免频繁推翻造成维护负担。
-2. **一屏写完**：使用 [0000-template.md](0000-template.md)，控制在约 25–45 行，说清背景、决策、放弃的方案与推翻条件。
-3. **随清理直接精简**：早期开发阶段不保留已废止的上层历史 ADR，过时即删。
-4. **遵循文档审批**：新建、修改或删除 ADR 同样遵守 [AGENTS.md](../../AGENTS.md) 规则 1 与规则 4，须先获用户明确同意。
+### C2. 每次调用独立创建 QuickJS 沙盒（拒绝热池复用）
+- **决策**：每次执行都新建独立 `AsyncRuntime` + `AsyncContext`（配严格内存、栈深、微任务轮转上限与连续同步 CPU 看门狗），装载进程内一次惰性编译、只读共享的预编译字节码，跑完立即整块销毁。
+- **放弃与教训**：热池复用清理 JS 状态极易漏网（原型链、`Promise` 钩子、全局 `Symbol`、闭包），一旦漏清就是跨会话数据泄露与污染；预编译字节码已把单次短脚本端到端开销压到亚毫秒级，池化收益远不及安全风险。
+- **推翻条件**：出现每秒数千次极短调用且 QuickJS 上游原生提供经验证无泄漏的只读快照克隆时。
+
+### C3. 90 秒前后台分流、零轮询唤醒弦与受管进程笼（含崩溃生命线）
+- **决策**：
+  - **90 秒分流与欠条**：前台起步，超时或脚本主动 `task.detach` 时签发后台收据不阻塞当前步，后续事件经有界令牌桶背压只增入账，空闲时克制自动唤醒（绝不越权解开 `paused`）；前台超限输出刻意返回 `output_too_large` + 头尾预览（不标 `failed` 防重跑副作用，倒逼脚本内过滤）；
+  - **零轮询唤醒弦**：`codemode_wait` 不新增额外状态，纯等时零占用 JS 工人线程、事件到 0 毫秒唤醒；可选一次性无副作用 `trigger_code` 探针赛跑（门外进信高优抢占并丢弃探针输出）；任务透视带指纹去重且刻意不录命令行参数防泄密；
+  - **跨平台进程笼 + 崩溃生命线**：所有受管子进程（含 `stdio` MCP）关入 Windows `JobObject`（`KILL_ON_JOB_CLOSE`）或 Unix 独立进程组（加非交互环境净化），并在 Unix 用全进程共享 `O_CLOEXEC` 管道 + 极简 `/bin/sh` 组长哨兵，确保宿主即使遭 `SIGKILL`/OOM 瞬间击毙也会触发 EOF 连根清场（无 `/bin/sh` 时优雅降级）。
+- **放弃与教训**：拉长同步超时会卡死插话；靠脚本 `sleep` 轮询空烧 Token 与工位；前台静默截断会误导模型；仅靠 `Drop` 杀进程组扛不住 `SIGKILL`/OOM。
+- **推翻条件**：Linux 与 macOS 同时提供一致、无需哨兵进程的内核级“父死杀进程组”原语时，替换 Unix 哨兵实现。
+
+---
+
+## D · 实时流与私有集群底座
+
+### D1. 统一单通道预组帧 SSE 广播中心与共享远端中继
+- **决策**：每条活跃分支在 `Hub` 内只维护**一条**有界有序广播通道，将落盘成品与合批草稿同锁按序入队；零订阅者短路零序列化，有订阅者时预编完整 SSE 帧为共享 `Bytes` 零拷贝扇出。掉队恢复在锁内同步推进视图版本并排干旧帧、**绝不跨越 `.await` 或回查 SQLite**，严格保证 `tokio::select!` 取消安全。本地多个页面看同一远端执行分支时复用**同一条** QUIC 上游中继流，出口配有界去重窗口防中继与同步双推。
+- **放弃与教训**：早期把持久事件和临时草稿拆两条通道归并，连续三轮暴露快照错乱、乱序漏帧与取消丢 `resync` 顽疾，合并为单通道后彻底根除；绝不把流式 delta 写入 SQLite，也不为每个标签页各开一条跨节点流。
+- **推翻条件**：需要面向断网数分钟的弱网移动客户端提供服务端精确帧级续传（而非 `resync` + 历史分页补课）时。
+
+### D2. 1-hop 直连占有 + 离线孤岛自由分叉（放弃 Paxos 与多跳 Gossip）
+- **决策**：全群节点无主从/选民/边缘之分，数据收敛与运行互斥彻底解耦：
+  - **数据纯 AP**：断网孤岛照常读写开跑，网络分区下的并发分支重连后全部无损保留在全局 DAG 中，按需切换、合流或撤回；
+  - **执行 1-hop 轻量互斥**：直连同伴交换内存占有白板；本机热路径发信 0-RTT 信任白板秒上屏；开跑或删除前仅向直连在线可执行同伴并发一次 1-hop 占有探测，配合短内存声明破冰并在后台异步释放，无在线可执行同伴时直接放行。
+- **放弃与教训**：我们曾亲手实现并两次推翻更重的协调层——先砍掉 **2,500+ 行** Single-Decree Paxos 法定人数租约（2–3 台个人设备合盖 1 台就全群罢工），再砍掉 **1,100+ 行** 6 跳 BGP Gossip（`iroh` 已趋向直连全网，多跳反而引入大量边界 Bug）。
+- **推翻条件**：转型为数据中心强事务共享写平台、且要求“分区宁可拒绝服务也绝不产生双分支”时。
+
+### D3. 按需绑定 QUIC、四平面 ALPN、分平面线编码与零依赖 NAT 穿透
+- **决策**：
+  - **单机零端口、组网定端口**：默认单机态延迟到首次建群/入群才绑定 QUIC，无同伴时写库原子快路径零开销跳过集群逻辑；开网默认优先双栈固定端口（被占顺延），保证防火墙规则与地址缓存跨重启有效；
+  - **零外置基础设施自给自足**：结合公网网卡/QAD/按需 STUN/Peer-STUN 四层地址自愈、可选 DDNS SRV+`A/AAAA`、零依赖手写路由器端口映射（PCP → NAT-PMP → UPnP IGD + IPv6 开孔，严格锁 LAN 网关防 SSRF）、1 跳同伴信令与 `JoinProxy`/私有中继、集群私有双端口 STUN 见证，以及纯 Rust UDP NAT4/CGNAT 主动打洞注入自定义 `iroh` Transport，路径优先顺序固定为 **原生直连 > NAT4 直连 > 官方 Relay > 同伴转发**；
+  - **四平面 ALPN + 分平面编码**：隔离集群数据/治理（`cluster`）、跨机能力（`cap`）、执行协调与中继（`exec`）及准入（`join`）四条 ALPN；前导线版本号严格守门；高吞吐数据面与握手走紧凑 `postcard`（禁 `skip_serializing_if` 与 tagged enum，严拒尾字节）+ 原始 UTF-8 正文直传 + 2 MiB 分块，携带动态 JSON 的 `cap`/`exec` 平面刻意保留 JSON 避免二次编解码。
+- **放弃与教训**：启动即绑端口浪费单机资源；全用随机端口破坏防火墙与地址缓存；内嵌完整 HTTPS Relay 过重且逼用户开 443；TCP 同时打开叠 QUIC 易引发双层拥塞雪崩且跨平台碎片化；把 `cap`/`exec` 强切 `postcard` 反而增加中间 JSON 分配。
+- **推翻条件**：`v1.0` 正式发版后需多版本滚动升级时，按 SemVer 递增 ALPN 版本并行兼容。
+
+### D4. 后量子双层主权密钥、签名治理日志与细粒度非平权 ACL
+- **决策**：
+  - **全栈抗量子**：传输层统一启用 `X25519MLKEM768` 混合后量子 TLS 1.3；节点身份用独立持久化的纯后量子 `ML-DSA-65` 密钥对，与传输层密钥解耦并在双向挑战握手中密码学绑定；
+  - **钱包式双层主权**：24 词 BIP-39 离线助记词派生纯哈希 `SLH-DSA` Root 主印（永不落盘、仅建群返回一次），负责创世、授/撤 Admin 与应急覆盖；任意数量独立 Admin 各持本机口令锁盒（`Argon2id + ChaCha20-Poly1305`）封装的 `ML-DSA-65` 副章，常态内存零明文、用完即 `zeroize`，且同级 Admin 互不可反杀；支持一次性入群券与离线工牌；
+  - **只增签名治理日志 + 两阶段确定性重放**：高优先级同步不可篡改签名治理事件（涵盖节点准入/改权/硬吊销、Admin 授撤及集群扩展审批），Pass 1 先按 Root 序号确立最高权威（阻断坏 Admin 伪造未来 HLC 压过 Root），Pass 2 收敛有效 Admin/Ticket 事件；
+  - **四平面非平权 ACL + 本机硬天花板**：拆分数据、执行、双向能力原语与中继权限，叠加节点本机 `--cap-deny`/`--worker-mode` 硬上限；零信任受限 `Worker` 不收任何会话与密钥、禁止反打、掉线不阻塞主节点，被吊销节点立即断连且握手永久拒入。
+- **放弃与教训**：早期共享对称 `cluster_secret` 全员平权，单机失陷即全网泄露且无法单点硬吊销；单一密钥家族同时做 Root 与日常运维抗风险不足；首版做路径/命令级微规则引擎易生虚假安全感，原语级 ACL + OS 隔离边界清晰可验证。
+- **推翻条件**：未来以多租户团队细粒度目录沙箱或硬件密钥（YubiKey / Secure Enclave）锁盒为核心场景时，在现有 ACL 与锁盒结构上向前扩展。
+
+---
+
+## E · 零膨胀依赖、瘦身发版与平台集成
+
+### E1. 克制依赖哲学：手写轻量协议、链接平台 SQLite、静态契约与零膨胀内存/前端
+- **决策**：
+  - **手写可控轻量协议**：拒绝引入 `rmcp`、`oauth2`、`clap`、`utoipa`、`bigdecimal`、`chrono`/`chrono-tz`、`tracing-subscriber`、`async-stream`、`jemalloc` 等重型框架，以少量清晰代码实现 MCP/OAuth 2.1、CLI、UTC 日历、精简路由提取器、惰性流与整数计费；
+  - **链接平台 SQLite**：放弃 `rusqlite/bundled`，直接链接系统 SQLite（macOS/Linux `libsqlite3`，Windows `winsqlite3`）；
+  - **编译期零依赖 LZ4 内嵌 + CDN-SRI 文档**：只读大文本资产（OpenAPI、Schema、Changelog、助记词词表、沙箱引导脚本、内置扩展包）全部在 `build.rs` 中以零依赖 LZ4 压缩内嵌、运行期惰性解压；`/docs` 通过 SRI 从 CDN 加载 Scalar，不把文档前端焊进二进制；
+  - **控单态化与零依赖 RSS/前端**：数据库提交队列类型擦除、热路径提取器非泛型隔离、冷路径管理视图直写 JSON 控机器码体积；macOS 用零依赖 `Direct` 分配器将大分配直走 `mmap`/`munmap` 绕过 Apple medium zone 滞留，Linux glibc 辅以 `malloc_trim(0)`；WebUI 运行时**仅依赖 `preact`**，预 gzip 内嵌且不把构建产物纳入 Git。
+- **放弃与教训**：`utoipa` 宏生成的建表机器码与运行时堆占用双输；引三方压缩库会吞掉体积收益；引入重型 React/状态库或第三方协议 SDK 会推高体积、编译时间与供应链风险。
+- **推翻条件**：仅当某复杂标准件（加密原语、QUIC、JS 引擎等）自研成本远超收益且存在轻量无膨胀实现时才引入第三方 crate。
+
+### E2. 瘦身发版与编译边界：单后量子 TLS、局部 `-O3`、Nightly `build-std`（拒 UPX/PGO/Order-File）
+- **决策**：
+  - **单一后量子 TLS + 去重依赖端口映射**：全栈统一 `rustls + aws-lc-rs` 彻底剔除 `ring`/`native-tls`/OpenSSL；保持关闭 `iroh` 重体积 `portmapper` 特性，改用零依赖手写 `portmap.rs`；
+  - **全局 `-Oz` + 极少数纯密码/CPU 热点 crate 局部 `-O3`**：全局 `opt-level = "z"` + fat LTO + 单 CGU + `panic = "abort"` + strip，仅对体积小、纯计算密集的密码/编解码基础 crate 开 `-O3`，绝不对大状态机/泛型解析器盲目开 `-O3` 防 `.text` 膨胀；
+  - **CI 守稳定版、发版锁 Nightly `build-std` + 传输压缩包**：日常开发与 CI 守稳定版；发版启用 `-Z build-std=std,panic_abort`、`immediate-abort`、去 panic 位置串、去 unwind 表及 Windows 静态 CRT（`+crt-static` + PE 导入表门禁），以原生未加壳二进制打确定性压缩包（`.dmg`/`.tar.gz`/`.zip`）分发；
+  - **明确拒绝 UPX、PGO 与 Order-File**。
+- **放弃与教训**：全平台移除 UPX 的核心原因——UPX 运行期会把整份代码解压进私有匿名脏页，彻底破坏 OS 按需懒加载与代码页共享，直接令空闲 RSS 暴涨 30–50%、CLI 冷启动变慢并引发杀软误报，而传输层压缩包能在同等下载体积下做到零运行期损耗；PGO 在 6 目标矩阵下维护极重且热路径由 I/O 主导；Order-File 强绑链接器且对长驻守护进程收益近零。
+- **推翻条件**：`build-std` 在稳定版转正后立即切回稳定版发版；若线上出现无法复现的崩溃需要 panic 栈，去掉 `immediate-abort`；出现持续纯单核计算瓶颈时再重评 PGO。
+
+### E3. macOS 最小 `.app` 壳、本机自签持久化与守护进程代理 TCC
+- **决策**：
+  - **云端发版与本机装壳解耦**：CI 保持分发极简未签名裸二进制 `.dmg`，不引入付费云端证书密钥；macOS 本机安装/更新校验哈希后，将二进制装入隐藏 Dock 图标（`LSUIElement`）的极简 `MyGo Harness.app`（固定 `CFBundleIdentifier` + 隐私说明 + 图标），保留 `~/.local/bin/mygo` 软链，经 APFS `RENAME_SWAP` 原子换壳，`launchd` 绑定 `AssociatedBundleIdentifiers`；
+  - **本机免费自签持久化**：自动在登录钥匙串创建/复用本机 Code Signing 证书实现跨升级权限不掉；已证书签名的应用在 `update` 时严守“签不过即中止、绝不静默降级 `ad-hoc`”底线；
+  - **守护进程内 `dlopen` 代理 TCC + 双击自拉起**：CLI 与 WebUI 统一委托后台 `daemon` 通过按需 `dlopen`（零新增 crate/链接库开销）执行权限探测与授权，确保 TCC 归属给 `MyGo Harness.app` 而非终端；双击应用或系统设置「退出并重新打开」时自动确保用户级 `launchd` 服务运行并打开已登录 WebUI。
+- **放弃与教训**：裸二进制 + `ad-hoc` 每次升级 `CDHash` 变化即丢全部权限，且新版本 macOS 本地网络与拖拽授权受阻；终端进程直调 TCC 会误把权限批给 Terminal/iTerm2；静态链接 `objc2`/图形框架会推高体积与常驻内存。
+- **推翻条件**：未来配备长期 Apple Developer ID 与公证流水线时，CI 直接对 `.app` 签名公证，本机自动沿用官方签名即可。
