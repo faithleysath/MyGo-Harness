@@ -3,7 +3,6 @@ import {
   chainCommands,
   exitCode,
   lift,
-  selectParentNode,
   setBlockType,
   toggleMark,
   wrapIn,
@@ -25,7 +24,7 @@ import {
   splitListItem,
   wrapInList,
 } from "prosemirror-schema-list";
-import { NodeSelection, Plugin, PluginKey, TextSelection, type Command, type EditorState } from "prosemirror-state";
+import { NodeSelection, Plugin, PluginKey, Selection, TextSelection, type Command, type EditorState } from "prosemirror-state";
 import { Decoration, DecorationSet, type EditorView, type NodeView } from "prosemirror-view";
 import { h, render } from "preact";
 import { copyText } from "../api.ts";
@@ -127,7 +126,7 @@ export function buildInputRulesPlugin(): Plugin {
   });
 }
 
-/** Backspace at offset 0 of a heading/code_block turns it cleanly back into a paragraph. */
+/** Backspace at offset 0 of a heading/code_block/list/task/quote/callout turns it cleanly back into a paragraph. */
 const resetEmptyOrLeadingBlock: Command = (state, dispatch) => {
   const { $from, empty } = state.selection;
   if (!empty || $from.parentOffset !== 0) return false;
@@ -137,9 +136,14 @@ const resetEmptyOrLeadingBlock: Command = (state, dispatch) => {
   if ($from.parent.type === S.nodes.code_block && $from.parent.textContent.length === 0) {
     return setBlockType(S.nodes.paragraph)(state, dispatch);
   }
-  // If inside blockquote or callout at very start of first child, lift out cleanly
   if ($from.depth >= 2) {
     const parent = $from.node($from.depth - 1);
+    if (parent.type === S.nodes.task_item && $from.index($from.depth - 1) === 0) {
+      return liftListItem(S.nodes.task_item)(state, dispatch);
+    }
+    if (parent.type === S.nodes.list_item && $from.index($from.depth - 1) === 0) {
+      return liftListItem(S.nodes.list_item)(state, dispatch);
+    }
     if (
       (parent.type === S.nodes.blockquote || parent.type === S.nodes.callout) &&
       $from.index($from.depth - 1) === 0
@@ -189,6 +193,35 @@ const enterOnCodeFence: Command = (state, dispatch) => {
   return true;
 };
 
+/** Exit code_block cleanly on double Enter at an empty trailing line (classic Notion ergonomics). */
+const exitCodeBlockOnTrailingBlankEnter: Command = (state, dispatch) => {
+  const { $from, empty } = state.selection;
+  if (!empty || $from.parent.type !== S.nodes.code_block) return false;
+  const text = $from.parent.textContent;
+  if ($from.parentOffset !== text.length || !text.endsWith("\n")) return false;
+  if (dispatch) {
+    const tr = state.tr.delete($from.pos - 1, $from.pos);
+    const afterCode = tr.mapping.map($from.after());
+    tr.insert(afterCode, S.nodes.paragraph.create());
+    tr.setSelection(TextSelection.create(tr.doc, afterCode + 1));
+    dispatch(tr.scrollIntoView());
+  }
+  return true;
+};
+
+/** Mod-A inside code_block selects just the code block first; pressing Mod-A again selects the full doc. */
+const selectCodeBlockFirst: Command = (state, dispatch) => {
+  const { $from, $to } = state.selection;
+  if ($from.parent.type !== S.nodes.code_block || $from.parent !== $to.parent) return false;
+  const start = $from.start();
+  const end = $from.end();
+  if (state.selection.from === start && state.selection.to === end) return false;
+  if (dispatch) {
+    dispatch(state.tr.setSelection(TextSelection.create(state.doc, start, end)));
+  }
+  return true;
+};
+
 /** Exit code_block cleanly into a paragraph below on Mod-Enter or ArrowDown at very end of doc. */
 const exitCodeBlockBelow: Command = (state, dispatch) => {
   const { $from } = state.selection;
@@ -229,7 +262,7 @@ const ensureTrailingParagraphOnDown: Command = (state, dispatch) => {
   return false;
 };
 
-/** Turn current block into target kind (used by Bubble toolbar, Slash menu, and Block Actions). */
+/** Turn current block into target kind atomically (single Undo step, works from ANY source block type). */
 export function convertBlockTo(
   view: EditorView,
   target:
@@ -244,101 +277,82 @@ export function convertBlockTo(
     | "callout"
     | "code"
 ): boolean {
-  const { state, dispatch } = view;
-  // First lift out of list/quote/callout if converting to a different top-level block
-  const runLiftIfNested = (st: EditorState): EditorState => {
-    let cur = st;
-    for (let guard = 0; guard < 4; guard++) {
-      const $f = cur.selection.$from;
-      if ($f.depth <= 1) break;
-      const parent = $f.node($f.depth - 1);
-      let applied = false;
-      if (parent.type === S.nodes.list_item) {
-        applied = liftListItem(S.nodes.list_item)(cur, (tr) => {
-          cur = cur.apply(tr);
-        });
-      } else if (parent.type === S.nodes.task_item) {
-        applied = liftListItem(S.nodes.task_item)(cur, (tr) => {
-          cur = cur.apply(tr);
-        });
-      } else if (parent.type === S.nodes.blockquote || parent.type === S.nodes.callout) {
-        applied = lift(cur, (tr) => {
-          cur = cur.apply(tr);
-        });
+  const masterTr = view.state.tr;
+  let cur = view.state;
+
+  const applyCmd = (cmd: Command): boolean => {
+    let ran = false;
+    cmd(cur, (subTr) => {
+      for (const step of subTr.steps) {
+        masterTr.step(step);
       }
-      if (!applied) break;
-    }
-    return cur;
+      cur = cur.apply(subTr);
+      ran = true;
+    });
+    return ran;
   };
 
-  if (target === "paragraph") {
-    // Lift out of containers and set paragraph
-    const $f = state.selection.$from;
-    if ($f.depth > 1) {
-      liftListItem(S.nodes.list_item)(state, dispatch) ||
-        liftListItem(S.nodes.task_item)(state, dispatch) ||
-        lift(state, dispatch);
-      setBlockType(S.nodes.paragraph)(view.state, view.dispatch);
-      return true;
+  // Step 1: Normalize by lifting out of any enclosing list / task / blockquote / callout
+  for (let guard = 0; guard < 6; guard++) {
+    const $f = cur.selection.$from;
+    if ($f.depth <= 1) break;
+    const parent = $f.node($f.depth - 1);
+    let lifted = false;
+    if (parent.type === S.nodes.task_item) {
+      lifted = applyCmd(liftListItem(S.nodes.task_item));
+    } else if (parent.type === S.nodes.list_item) {
+      lifted = applyCmd(liftListItem(S.nodes.list_item));
+    } else if (parent.type === S.nodes.blockquote || parent.type === S.nodes.callout) {
+      lifted = applyCmd(lift);
     }
-    return setBlockType(S.nodes.paragraph)(state, dispatch);
+    if (!lifted) break;
   }
+
+  // Step 2: Normalize heading or code_block to paragraph before applying a different target
+  const curParentType = cur.selection.$from.parent.type;
+  if (curParentType !== S.nodes.paragraph) {
+    applyCmd(setBlockType(S.nodes.paragraph));
+  }
+
+  // Step 3: Apply target block type cleanly on the normalized top-level paragraph(s)
   if (target === "h1" || target === "h2" || target === "h3") {
     const level = target === "h1" ? 1 : target === "h2" ? 2 : 3;
-    const $f = state.selection.$from;
-    if ($f.depth > 1) {
-      liftListItem(S.nodes.list_item)(state, dispatch) ||
-        liftListItem(S.nodes.task_item)(state, dispatch) ||
-        lift(state, dispatch);
-    }
-    return setBlockType(S.nodes.heading, { level })(view.state, view.dispatch);
+    applyCmd(setBlockType(S.nodes.heading, { level }));
+  } else if (target === "code") {
+    applyCmd(setBlockType(S.nodes.code_block, { language: "" }));
+  } else if (target === "bullet") {
+    applyCmd(wrapInList(S.nodes.bullet_list));
+  } else if (target === "ordered") {
+    applyCmd(wrapInList(S.nodes.ordered_list, { order: 1 }));
+  } else if (target === "task") {
+    applyCmd((st, disp) => {
+      const range = st.selection.$from.blockRange(st.selection.$to);
+      if (!range) return false;
+      try {
+        const tr = st.tr.wrap(range, [
+          { type: S.nodes.task_list },
+          { type: S.nodes.task_item, attrs: { checked: false } },
+        ]);
+        if (disp) disp(tr);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+  } else if (target === "blockquote") {
+    applyCmd(wrapIn(S.nodes.blockquote));
+  } else if (target === "callout") {
+    applyCmd(wrapIn(S.nodes.callout, { icon: "💡" }));
   }
-  if (target === "code") {
-    return setBlockType(S.nodes.code_block, { language: "" })(state, dispatch);
+
+  if (masterTr.steps.length === 0) return false;
+  try {
+    masterTr.setSelection(Selection.fromJSON(masterTr.doc, cur.selection.toJSON()));
+  } catch {
+    // fallback: keep mapped selection
   }
-  if (target === "bullet") {
-    if (wrapInList(S.nodes.bullet_list)(state, dispatch)) return true;
-    // Try lifting first
-    const lifted = runLiftIfNested(state);
-    if (lifted !== state) {
-      let ok = false;
-      wrapInList(S.nodes.bullet_list)(lifted, (tr) => {
-        dispatch(state.tr.replaceWith(0, state.doc.content.size, lifted.apply(tr).doc.content));
-        ok = true;
-      });
-      return ok;
-    }
-    return false;
-  }
-  if (target === "ordered") {
-    return wrapInList(S.nodes.ordered_list)(state, dispatch);
-  }
-  if (target === "task") {
-    const $f = state.selection.$from;
-    if ($f.parent.type !== S.nodes.paragraph) {
-      setBlockType(S.nodes.paragraph)(view.state, view.dispatch);
-    }
-    const st = view.state;
-    const range = st.selection.$from.blockRange(st.selection.$to);
-    if (!range) return false;
-    try {
-      const tr = st.tr.wrap(range, [
-        { type: S.nodes.task_list },
-        { type: S.nodes.task_item, attrs: { checked: false } },
-      ]);
-      view.dispatch(tr);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-  if (target === "blockquote") {
-    return wrapIn(S.nodes.blockquote)(state, dispatch);
-  }
-  if (target === "callout") {
-    return wrapIn(S.nodes.callout, { icon: "💡" })(state, dispatch);
-  }
-  return false;
+  view.dispatch(masterTr.scrollIntoView());
+  return true;
 }
 
 export function buildKeymaps(opts: {
@@ -384,6 +398,7 @@ export function buildKeymaps(opts: {
   const docEnter: Command = chainCommands(
     (_s, _d, view) => Boolean(opts.isPopupOpenRef.current || view?.composing),
     enterOnCodeFence,
+    exitCodeBlockOnTrailingBlankEnter,
     splitListItem(S.nodes.task_item),
     splitListItem(S.nodes.list_item),
     exitContainerOnEmptyEnter
@@ -398,6 +413,7 @@ export function buildKeymaps(opts: {
   };
 
   const customKeys: Record<string, Command> = {
+    "Mod-a": selectCodeBlockFirst,
     "Mod-z": undo,
     "Shift-Mod-z": redo,
     "Mod-y": redo,
@@ -427,7 +443,6 @@ export function buildKeymaps(opts: {
       liftListItem(S.nodes.list_item)
     ),
     ArrowDown: ensureTrailingParagraphOnDown,
-    Escape: selectParentNode,
   };
 
   return [
@@ -442,7 +457,10 @@ export function buildKeymaps(opts: {
 
 const placeholderKey = new PluginKey("pm-placeholder");
 
-export function buildPlaceholderPlugin(getPlaceholder: () => string): Plugin {
+export function buildPlaceholderPlugin(
+  getPlaceholder: () => string,
+  getEmptyLineHint?: () => string
+): Plugin {
   return new Plugin({
     key: placeholderKey,
     props: {
@@ -462,10 +480,46 @@ export function buildPlaceholderPlugin(getPlaceholder: () => string): Plugin {
             }),
           ]);
         }
+        // Subtle Notion empty-line slash hint on the currently selected empty top-level paragraph
+        if (getEmptyLineHint && state.selection.empty) {
+          const { $from } = state.selection;
+          if (
+            $from.depth === 1 &&
+            $from.parent.type === S.nodes.paragraph &&
+            $from.parent.content.size === 0
+          ) {
+            const hint = getEmptyLineHint();
+            if (hint) {
+              return DecorationSet.create(doc, [
+                Decoration.node($from.before(1), $from.after(1), {
+                  class: "is-empty-line-hint",
+                  "data-placeholder": hint,
+                }),
+              ]);
+            }
+          }
+        }
         return DecorationSet.empty;
       },
     },
   });
+}
+
+/** Focus at the end of the document, appending a fresh paragraph if the last block is non-text or a container. */
+export function focusEndEnsureParagraph(view: EditorView): void {
+  const { state } = view;
+  const last = state.doc.lastChild;
+  if (last && last.type === S.nodes.paragraph) {
+    const endPos = Math.max(1, state.doc.content.size - 1);
+    view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, endPos)).scrollIntoView());
+    view.focus();
+    return;
+  }
+  const endPos = state.doc.content.size;
+  const tr = state.tr.insert(endPos, S.nodes.paragraph.create());
+  tr.setSelection(TextSelection.create(tr.doc, endPos + 1));
+  view.dispatch(tr.scrollIntoView());
+  view.focus();
 }
 
 export interface NodeViewContext {
@@ -483,25 +537,28 @@ export function buildNodeViews(ctx: NodeViewContext) {
       dom.setAttribute("data-type", "taskItem");
       dom.className = `pm-task-item${node.attrs.checked ? " is-checked" : ""}`;
 
-      const boxWrap = document.createElement("label");
-      boxWrap.className = "pm-task-box";
+      const boxWrap = document.createElement("button");
+      boxWrap.type = "button";
+      boxWrap.setAttribute("role", "checkbox");
+      boxWrap.setAttribute("aria-checked", node.attrs.checked ? "true" : "false");
+      boxWrap.className = `pm-task-box${node.attrs.checked ? " is-checked" : ""}`;
       boxWrap.contentEditable = "false";
-
-      const checkbox = document.createElement("input");
-      checkbox.type = "checkbox";
-      checkbox.checked = Boolean(node.attrs.checked);
-      checkbox.addEventListener("mousedown", (e) => e.preventDefault());
-      checkbox.addEventListener("change", () => {
+      boxWrap.innerHTML =
+        '<svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 6.2 4.9 8.9 9.8 3.2"/></svg>';
+      boxWrap.addEventListener("mousedown", (e) => e.preventDefault());
+      boxWrap.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
         const pos = getPos();
         if (pos === undefined) return;
+        const nextChecked = !curNode.attrs.checked;
         view.dispatch(
           view.state.tr.setNodeMarkup(pos, undefined, {
             ...curNode.attrs,
-            checked: checkbox.checked,
+            checked: nextChecked,
           })
         );
       });
-      boxWrap.appendChild(checkbox);
 
       const contentDOM = document.createElement("div");
       contentDOM.className = "pm-task-content";
@@ -515,9 +572,17 @@ export function buildNodeViews(ctx: NodeViewContext) {
         update(updated) {
           if (updated.type !== S.nodes.task_item) return false;
           curNode = updated;
-          checkbox.checked = Boolean(updated.attrs.checked);
-          dom.className = `pm-task-item${updated.attrs.checked ? " is-checked" : ""}`;
+          const checked = Boolean(updated.attrs.checked);
+          boxWrap.setAttribute("aria-checked", checked ? "true" : "false");
+          boxWrap.className = `pm-task-box${checked ? " is-checked" : ""}`;
+          dom.className = `pm-task-item${checked ? " is-checked" : ""}`;
           return true;
+        },
+        stopEvent(e) {
+          return boxWrap.contains(e.target as Node);
+        },
+        ignoreMutation(m) {
+          return boxWrap.contains(m.target);
         },
       };
     },

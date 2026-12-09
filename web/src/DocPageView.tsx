@@ -3,7 +3,13 @@ import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { apiFetch, copyText, errorMessage } from "./api.ts";
 import { formatRelTimeLoc, useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
-import { childrenToPmDoc, pmDocToMarkdown, pmDocToSubBlocks } from "./pm/codec.ts";
+import {
+  childrenToPmDoc,
+  markdownToPmDoc,
+  pmDocToMarkdown,
+  pmDocToSubBlocks,
+  type SubBlockPayload,
+} from "./pm/codec.ts";
 import { NotionEditor, type NotionEditorHandle } from "./pm/NotionEditor.tsx";
 import type { BlockCommentView, BlockDetailResp, BlockView } from "./types.ts";
 import { Spinner, useImeGuard } from "./ui.tsx";
@@ -38,9 +44,7 @@ export function DocPageView({
   const [title, setTitle] = useState("");
   const [mdDraft, setMdDraft] = useState("");
   const [editorTab, setEditorTab] = useState<"blocks" | "markdown">("blocks");
-  const [dirty, setDirty] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [savedAt, setSavedAt] = useState<number | null>(null);
+  const [saveState, setSaveState] = useState<"idle" | "dirty" | "saving" | "saved">("idle");
 
   // Comments side drawer
   const [commentsOpen, setCommentsOpen] = useState(false);
@@ -48,99 +52,192 @@ export function DocPageView({
   const [commentDraft, setCommentDraft] = useState("");
   const [postingComment, setPostingComment] = useState(false);
 
+  // Sync & race-free autosave refs (never cause self-echo cursor jump or keystroke re-renders)
   const saveTimerRef = useRef<number | null>(null);
-  const latestRef = useRef({ title, mdDraft, editorTab, dirty });
-  latestRef.current = { title, mdDraft, editorTab, dirty };
+  const editSeqRef = useRef(0);
+  const savedSeqRef = useRef(0);
+  const savingRef = useRef(false);
+  const lastSyncedHashRef = useRef("");
+  const latestRef = useRef<{
+    docId: string;
+    zh: boolean;
+    title: string;
+    editorTab: "blocks" | "markdown";
+    mdDraft: string;
+    subBlocks: SubBlockPayload[] | null;
+  }>({
+    docId,
+    zh,
+    title: "",
+    editorTab: "blocks",
+    mdDraft: "",
+    subBlocks: null,
+  });
+  latestRef.current.docId = docId;
+  latestRef.current.zh = zh;
+  latestRef.current.editorTab = editorTab;
 
-  const loadDoc = useCallback(
-    async (id: string, quiet = false) => {
-      if (!quiet) {
-        setLoading(true);
-        setErr("");
-      }
-      try {
-        const res = await apiFetch<BlockDetailResp>(`/blocks/${encodeURIComponent(id)}`);
-        setBlock(res.block);
-        setTitle(res.block.title || "");
-        const pmDoc = childrenToPmDoc(res.children || [], res.markdown || "");
-        setInitialPmDoc(pmDoc);
-        setMdDraft(res.markdown || pmDocToMarkdown(pmDoc));
-        setComments(res.comments || []);
-        setDirty(false);
-        if (!quiet) {
-          setDocInstanceKey(`${id}:${Date.now()}`);
-        } else {
-          editorRef.current?.setChildren(res.children || [], res.markdown || "");
-        }
-      } catch (e) {
-        setErr(errorMessage(e));
-      } finally {
-        if (!quiet) setLoading(false);
-      }
-    },
-    []
-  );
+  const buildSaveBody = () => {
+    const cur = latestRef.current;
+    const safeTitle = cur.title.trim() || (cur.zh ? "未命名文档" : "Untitled Doc");
+    if (cur.editorTab === "markdown") {
+      return { title: safeTitle, markdown: cur.mdDraft };
+    }
+    const subBlocks = editorRef.current
+      ? editorRef.current.getSubBlocks()
+      : cur.subBlocks ?? [];
+    return { title: safeTitle, children: subBlocks };
+  };
 
-  useEffect(() => {
-    setEditorTab("blocks");
-    setSavedAt(null);
-    void loadDoc(docId, false);
-  }, [docId, loadDoc]);
-
-  useEffect(() => {
-    if (dirty || saving || refreshNonce <= 0) return;
-    void loadDoc(docId, true);
-  }, [docId, refreshNonce, dirty, saving, loadDoc]);
+  const scheduleSaveRef = useRef<() => void>(() => {});
 
   const flushSave = useCallback(async () => {
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
-    const cur = latestRef.current;
-    if (!cur.dirty) return;
-    setSaving(true);
+    if (savingRef.current) return;
+    if (editSeqRef.current <= savedSeqRef.current) return;
+
+    const seqAtStart = editSeqRef.current;
+    const targetDocId = latestRef.current.docId;
+    const body = buildSaveBody();
+
+    savingRef.current = true;
+    setSaveState("saving");
     try {
-      const safeTitle = cur.title.trim() || (zh ? "未命名文档" : "Untitled Doc");
-      const body =
-        cur.editorTab === "markdown"
-          ? { title: safeTitle, markdown: cur.mdDraft }
-          : {
-              title: safeTitle,
-              children: editorRef.current
-                ? editorRef.current.getSubBlocks()
-                : pmDocToSubBlocks(initialPmDoc || childrenToPmDoc([], cur.mdDraft)),
-            };
-      const updated = await apiFetch<BlockView>(`/blocks/${encodeURIComponent(docId)}`, {
+      const updated = await apiFetch<BlockView>(`/blocks/${encodeURIComponent(targetDocId)}`, {
         method: "PATCH",
         body,
       });
+      // Ignore result if docId switched mid-flight
+      if (latestRef.current.docId !== targetDocId) return;
+      lastSyncedHashRef.current = updated.content_hash;
       setBlock(updated);
-      setDirty(false);
-      setSavedAt(Date.now());
+      savedSeqRef.current = seqAtStart;
+
+      if (editSeqRef.current === seqAtStart) {
+        setSaveState("saved");
+      } else {
+        // More edits arrived while PATCH was in flight -> schedule another save right away
+        setSaveState("dirty");
+        scheduleSaveRef.current();
+      }
       onRefreshGraph();
     } catch (e) {
-      onToast(errorMessage(e), "danger");
+      if (latestRef.current.docId === targetDocId) {
+        setSaveState("dirty");
+        onToast(errorMessage(e), "danger");
+      }
     } finally {
-      setSaving(false);
+      savingRef.current = false;
+      if (editSeqRef.current > savedSeqRef.current && latestRef.current.docId === targetDocId) {
+        scheduleSaveRef.current();
+      }
     }
-  }, [docId, zh, initialPmDoc, onRefreshGraph, onToast]);
+  }, [onRefreshGraph, onToast]);
 
-  // Debounced auto-save
-  useEffect(() => {
-    if (!dirty) return;
+  const scheduleSave = useCallback(() => {
+    editSeqRef.current += 1;
+    setSaveState((prev) => (prev === "dirty" ? prev : "dirty"));
     if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(() => {
       saveTimerRef.current = null;
       void flushSave();
-    }, 800);
+    }, 850);
+  }, [flushSave]);
+  scheduleSaveRef.current = scheduleSave;
+
+  // Initial load when docId changes
+  useEffect(() => {
+    let alive = true;
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    editSeqRef.current = 0;
+    savedSeqRef.current = 0;
+    savingRef.current = false;
+    lastSyncedHashRef.current = "";
+
+    setEditorTab("blocks");
+    setSaveState("idle");
+    setLoading(true);
+    setErr("");
+
+    apiFetch<BlockDetailResp>(`/blocks/${encodeURIComponent(docId)}`)
+      .then((res) => {
+        if (!alive) return;
+        const pmDoc = childrenToPmDoc(res.children || [], res.markdown || "");
+        const md = res.markdown || pmDocToMarkdown(pmDoc);
+        lastSyncedHashRef.current = res.block.content_hash;
+        latestRef.current.title = res.block.title || "";
+        latestRef.current.mdDraft = md;
+        latestRef.current.subBlocks = pmDocToSubBlocks(pmDoc);
+        setBlock(res.block);
+        setTitle(res.block.title || "");
+        setInitialPmDoc(pmDoc);
+        setMdDraft(md);
+        setComments(res.comments || []);
+        setDocInstanceKey(`${docId}:${Date.now()}`);
+      })
+      .catch((e) => {
+        if (alive) setErr(errorMessage(e));
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+
     return () => {
+      alive = false;
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
+      // Fire-and-forget flush if user navigates away with unsaved edits
+      if (editSeqRef.current > savedSeqRef.current) {
+        const body = buildSaveBody();
+        void apiFetch(`/blocks/${encodeURIComponent(docId)}`, {
+          method: "PATCH",
+          body,
+        }).catch(() => {});
+      }
     };
-  }, [dirty, title, mdDraft, editorTab, flushSave]);
+  }, [docId]);
+
+  // External sync (e.g., AI updated this doc, or another peer synced it) — NEVER echoes our own save!
+  useEffect(() => {
+    if (refreshNonce <= 0) return;
+    if (savingRef.current || editSeqRef.current > savedSeqRef.current) return;
+
+    let alive = true;
+    apiFetch<BlockDetailResp>(`/blocks/${encodeURIComponent(docId)}`)
+      .then((res) => {
+        if (!alive) return;
+        setComments(res.comments || []);
+        // Self-echo guard: if hash matches what we already have, DO NOT touch ProseMirror or cursor!
+        if (res.block.content_hash === lastSyncedHashRef.current) return;
+        // Double-check user didn't start typing while GET was in flight
+        if (savingRef.current || editSeqRef.current > savedSeqRef.current) return;
+
+        lastSyncedHashRef.current = res.block.content_hash;
+        const pmDoc = childrenToPmDoc(res.children || [], res.markdown || "");
+        const md = res.markdown || pmDocToMarkdown(pmDoc);
+        latestRef.current.title = res.block.title || "";
+        latestRef.current.mdDraft = md;
+        latestRef.current.subBlocks = pmDocToSubBlocks(pmDoc);
+        setBlock(res.block);
+        setTitle(res.block.title || "");
+        setMdDraft(md);
+        setInitialPmDoc(pmDoc);
+        editorRef.current?.setChildren(res.children || [], res.markdown || "");
+      })
+      .catch(() => {});
+
+    return () => {
+      alive = false;
+    };
+  }, [docId, refreshNonce]);
 
   // Cmd/Ctrl+S instant save
   useEffect(() => {
@@ -157,11 +254,19 @@ export function DocPageView({
   const handleSwitchTab = (next: "blocks" | "markdown") => {
     if (next === editorTab) return;
     if (next === "markdown") {
-      if (editorRef.current) setMdDraft(editorRef.current.getMarkdown());
+      const liveMd = editorRef.current
+        ? editorRef.current.getMarkdown()
+        : latestRef.current.mdDraft;
+      latestRef.current.mdDraft = liveMd;
+      setMdDraft(liveMd);
+      setEditorTab("markdown");
     } else {
-      editorRef.current?.setMarkdown(mdDraft);
+      const nextDoc = markdownToPmDoc(latestRef.current.mdDraft);
+      latestRef.current.subBlocks = pmDocToSubBlocks(nextDoc);
+      setInitialPmDoc(nextDoc);
+      setDocInstanceKey(`${docId}:tab:${Date.now()}`);
+      setEditorTab("blocks");
     }
-    setEditorTab(next);
   };
 
   const handlePostComment = async () => {
@@ -217,48 +322,57 @@ export function DocPageView({
         <div class="row gap-2 truncate" style="min-width:0">
           <button
             type="button"
-            class="btn-ghost btn-xs"
+            class="doc-bar-btn"
             onClick={async () => {
-              if (latestRef.current.dirty) await flushSave();
+              if (editSeqRef.current > savedSeqRef.current) await flushSave();
               onBackToCanvas();
             }}
           >
-            <Icon n="arrowLeft" s={12} />
-            <span>{zh ? "返回画布" : "Back to Canvas"}</span>
+            <Icon n="arrowLeft" s={13} />
+            <span>{zh ? "返回画布" : "Back"}</span>
           </button>
-          <span class="meta-div" aria-hidden="true" />
-          <span class="small truncate" style="font-weight:500">
+          <span class="doc-bar-sep" aria-hidden="true" />
+          <span class="doc-bar-title truncate">
             {title || (zh ? "未命名文档" : "Untitled Doc")}
           </span>
-          {saving ? (
-            <span class="xs muted row gap-1">
-              <Spinner size={10} /> {zh ? "保存中" : "Saving"}
-            </span>
-          ) : dirty ? (
-            <button type="button" class="btn-primary btn-xs" onClick={() => void flushSave()}>
-              {zh ? "保存" : "Save"}
-            </button>
-          ) : savedAt ? (
-            <span class="xs muted">{zh ? "已自动保存" : "Saved"}</span>
-          ) : null}
+          <span class={`doc-save-pill is-${saveState}`}>
+            {saveState === "saving" ? (
+              <>
+                <Spinner size={10} />
+                <span>{zh ? "保存中…" : "Saving…"}</span>
+              </>
+            ) : saveState === "dirty" ? (
+              <button
+                type="button"
+                class="doc-save-trigger"
+                title={zh ? "立即保存 (⌘S)" : "Save now (⌘S)"}
+                onClick={() => void flushSave()}
+              >
+                <span class="doc-save-dot" aria-hidden="true" />
+                <span>{zh ? "待保存" : "Unsaved"}</span>
+              </button>
+            ) : saveState === "saved" ? (
+              <span>{zh ? "已保存" : "Saved"}</span>
+            ) : null}
+          </span>
         </div>
 
         <div class="row gap-1" style="flex-shrink:0">
-          <div class="segmented" role="tablist" aria-label={zh ? "编辑视图" : "Editor view"}>
+          <div class="doc-mode-seg" role="tablist" aria-label={zh ? "编辑视图" : "Editor view"}>
             <button
               type="button"
               role="tab"
               aria-selected={editorTab === "blocks"}
-              class={`seg-btn ${editorTab === "blocks" ? "active" : ""}`}
+              class={`doc-mode-btn ${editorTab === "blocks" ? "is-active" : ""}`}
               onClick={() => handleSwitchTab("blocks")}
             >
-              {zh ? "所见即所得" : "Rich"}
+              {zh ? "文档" : "Rich"}
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={editorTab === "markdown"}
-              class={`seg-btn ${editorTab === "markdown" ? "active" : ""}`}
+              class={`doc-mode-btn ${editorTab === "markdown" ? "is-active" : ""}`}
               onClick={() => handleSwitchTab("markdown")}
             >
               Markdown
@@ -266,34 +380,62 @@ export function DocPageView({
           </div>
 
           {block && (
-            <button
-              type="button"
-              class="btn-ghost btn-xs"
-              title={zh ? "把这篇文档作为指针引用到当前对话" : "Reference this doc in chat"}
-              onClick={async () => {
-                if (latestRef.current.dirty) await flushSave();
-                onReferenceBlock(block);
-              }}
-            >
-              <Icon n="chat" s={12} />
-              <span class="hide-mobile">{zh ? "引用到对话" : "Ask AI"}</span>
-            </button>
+            <>
+              <button
+                type="button"
+                class="doc-bar-btn is-icon"
+                title={zh ? `复制引用 (${block.id})` : `Copy block:// URI (${block.id})`}
+                aria-label={zh ? "复制 block:// 引用" : "Copy block:// URI"}
+                onClick={() => {
+                  void copyText(`block://${block.id}`).then((ok) => {
+                    if (ok) onToast(zh ? "已复制 block:// 引用" : "Copied block:// URI", "ok");
+                  });
+                }}
+              >
+                <Icon n="link" s={13} />
+              </button>
+              <button
+                type="button"
+                class="doc-bar-btn"
+                title={zh ? "把这篇文档作为指针引用到当前对话" : "Reference this doc in chat"}
+                onClick={async () => {
+                  if (editSeqRef.current > savedSeqRef.current) await flushSave();
+                  onReferenceBlock(block);
+                }}
+              >
+                <Icon n="chat" s={13} />
+                <span class="hide-mobile">{zh ? "引用到对话" : "Ask AI"}</span>
+              </button>
+            </>
           )}
 
           <button
             type="button"
-            class={`btn-ghost btn-xs ${commentsOpen ? "is-active-toggle" : ""}`}
+            class={`doc-bar-btn ${commentsOpen ? "is-active" : ""}`}
             onClick={() => setCommentsOpen((v) => !v)}
           >
-            <Icon n="message" s={12} />
+            <Icon n="message" s={13} />
             <span class="hide-mobile">{zh ? "批注" : "Comments"}</span>
-            {openCommentsCount > 0 && <span class="tab-count mono">{openCommentsCount}</span>}
+            {openCommentsCount > 0 && <span class="doc-bar-badge mono">{openCommentsCount}</span>}
           </button>
         </div>
       </div>
 
       <div class="doc-wb-layout">
-        <div class="doc-wb-stage no-scrollbar">
+        <div
+          class="doc-wb-stage no-scrollbar"
+          onMouseDown={(e) => {
+            // Clicking empty whitespace below or outside the editor focuses the end of the document
+            if (editorTab !== "blocks" || loading || err) return;
+            const target = e.target as HTMLElement | null;
+            if (!target) return;
+            if (target.closest(".doc-wb-title-input, .pm-editor-shell, .doc-wb-meta-quiet, button, input, textarea")) {
+              return;
+            }
+            e.preventDefault();
+            editorRef.current?.focusEnd();
+          }}
+        >
           {loading ? (
             <div class="doc-wb-center muted small" style="padding-top:64px">
               <Spinner size={14} /> {t("Loading…")}
@@ -304,47 +446,36 @@ export function DocPageView({
             </div>
           ) : (
             <div class="doc-wb-page">
-              <input
-                type="text"
-                class="doc-wb-title-input"
-                value={title}
-                placeholder={zh ? "无标题" : "Untitled"}
-                onCompositionStart={ime.onCompositionStart}
-                onCompositionEnd={ime.onCompositionEnd}
-                onInput={(e) => {
-                  setTitle(e.currentTarget.value);
-                  setDirty(true);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !ime.isImeEnter(e)) {
-                    e.preventDefault();
-                    editorRef.current?.focus();
-                  }
-                }}
-              />
-
-              {block && (
-                <div class="doc-wb-meta-bar">
-                  <button
-                    type="button"
-                    class="pill xs mono"
-                    title={zh ? "复制 block:// 引用" : "Copy block:// URI"}
-                    onClick={() => {
-                      void copyText(`block://${block.id}`).then((ok) => {
-                        if (ok) onToast(zh ? "已复制 block:// 引用" : "Copied block:// URI", "ok");
-                      });
-                    }}
-                  >
-                    {block.id}
-                  </button>
-                  {block.updated_at > 0 && (
-                    <span class="xs muted">
-                      {zh ? "编辑于 " : "Edited "}
+              <div class="doc-wb-title-wrap">
+                <input
+                  type="text"
+                  class="doc-wb-title-input"
+                  value={title}
+                  placeholder={zh ? "无标题" : "Untitled"}
+                  onCompositionStart={ime.onCompositionStart}
+                  onCompositionEnd={ime.onCompositionEnd}
+                  onInput={(e) => {
+                    const next = e.currentTarget.value;
+                    latestRef.current.title = next;
+                    setTitle(next);
+                    scheduleSave();
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !ime.isImeEnter(e)) {
+                      e.preventDefault();
+                      editorRef.current?.focus();
+                    }
+                  }}
+                />
+                {block && block.updated_at > 0 && (
+                  <div class="doc-wb-meta-quiet">
+                    <span>
+                      {zh ? "更新于 " : "Edited "}
                       {formatRelTimeLoc(block.updated_at, locale)}
                     </span>
-                  )}
-                </div>
-              )}
+                  </div>
+                )}
+              </div>
 
               {editorTab === "blocks" ? (
                 <NotionEditor
@@ -354,13 +485,13 @@ export function DocPageView({
                   showGutter
                   placeholder={
                     zh
-                      ? "输入内容，或输入 / 插入标题、待办、代码、图片与文件…"
-                      : "Start writing, or type '/' for commands & embeds…"
+                      ? "直接开始撰写，输入 / 插入标题、待办、代码、图片与文件…"
+                      : "Start writing, or type '/' for blocks & embeds…"
                   }
                   editorRef={editorRef}
-                  onChange={(_pmDoc, md) => {
-                    setMdDraft(md);
-                    setDirty(true);
+                  onChange={(pmDoc) => {
+                    latestRef.current.subBlocks = pmDocToSubBlocks(pmDoc);
+                    scheduleSave();
                   }}
                   onToast={onToast}
                 />
@@ -371,8 +502,10 @@ export function DocPageView({
                   spellcheck={false}
                   placeholder={zh ? "编辑 Markdown 源码…" : "Edit Markdown source…"}
                   onInput={(e) => {
-                    setMdDraft(e.currentTarget.value);
-                    setDirty(true);
+                    const next = e.currentTarget.value;
+                    latestRef.current.mdDraft = next;
+                    setMdDraft(next);
+                    scheduleSave();
                   }}
                 />
               )}
@@ -388,9 +521,9 @@ export function DocPageView({
             </div>
             <div class="doc-wb-comments-list">
               {comments.length === 0 ? (
-                <div class="xs muted" style="padding:12px 0">
+                <div class="xs muted" style="padding:12px 0;line-height:1.6">
                   {zh
-                    ? "暂无批注。未解决的批注会在 AI 引用本文档时一并注入。"
+                    ? "暂无批注。未解决的批注会在 AI 引用本文档时一并注入上下文。"
                     : "No comments yet. Open comments are included when AI reads this doc."}
                 </div>
               ) : (
@@ -407,23 +540,23 @@ export function DocPageView({
                     <div class="row gap-1" style="margin-top:6px">
                       <button
                         type="button"
-                        class="btn-ghost btn-xs"
+                        class="doc-bar-btn is-compact"
                         onClick={() => void handleToggleCommentStatus(c)}
                       >
                         <Icon n="check" s={11} />
                         <span>
                           {c.status === "open"
                             ? zh
-                              ? "标为已解决"
+                              ? "已解决"
                               : "Resolve"
                             : zh
-                              ? "重新打开"
+                              ? "重开"
                               : "Reopen"}
                         </span>
                       </button>
                       <button
                         type="button"
-                        class="btn-icon btn-xs"
+                        class="doc-bar-btn is-icon is-compact"
                         title={t("Delete")}
                         onClick={() => void handleDeleteComment(c.id)}
                       >

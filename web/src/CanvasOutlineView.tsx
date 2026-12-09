@@ -5,7 +5,7 @@ import { ArtifactPreview } from "./ArtifactPreview.tsx";
 import { formatRelTimeLoc, statusText, useI18n } from "./i18n.ts";
 import { Icon } from "./Icons.tsx";
 import { Markdown } from "./markdown.tsx";
-import { childrenToPmDoc } from "./pm/codec.ts";
+import { childrenToPmDoc, pmDocToSubBlocks, type SubBlockPayload } from "./pm/codec.ts";
 import { NotionEditor, type NotionEditorHandle } from "./pm/NotionEditor.tsx";
 import type {
   BlockDetailResp,
@@ -66,80 +66,153 @@ function InlineDocSection({
 
   const [title, setTitle] = useState(block.title || "");
   const [pmDoc, setPmDoc] = useState<PMNode | null>(null);
-  const [loadedKey, setLoadedKey] = useState("");
   const [saving, setSaving] = useState(false);
-  const dirtyRef = useRef(false);
+
+  const editSeqRef = useRef(0);
+  const savedSeqRef = useRef(0);
+  const savingRef = useRef(false);
+  const lastSyncedHashRef = useRef("");
   const timerRef = useRef<number | null>(null);
-  const titleRef = useRef(title);
-  titleRef.current = title;
+  const latestRef = useRef<{
+    id: string;
+    zh: boolean;
+    title: string;
+    subBlocks: SubBlockPayload[] | null;
+  }>({
+    id: block.id,
+    zh,
+    title: block.title || "",
+    subBlocks: null,
+  });
+  latestRef.current.id = block.id;
+  latestRef.current.zh = zh;
 
   useEffect(() => {
-    if (!dirtyRef.current) setTitle(block.title || "");
+    if (editSeqRef.current === savedSeqRef.current && !savingRef.current) {
+      latestRef.current.title = block.title || "";
+      setTitle(block.title || "");
+    }
   }, [block.title]);
 
+  // Initial load on mount / block.id change
   useEffect(() => {
     let alive = true;
+    editSeqRef.current = 0;
+    savedSeqRef.current = 0;
+    savingRef.current = false;
+    lastSyncedHashRef.current = "";
+
     apiFetch<BlockDetailResp>(`/blocks/${encodeURIComponent(block.id)}`)
       .then((res) => {
-        if (!alive || dirtyRef.current) return;
+        if (!alive) return;
         const doc = childrenToPmDoc(res.children || [], res.markdown || "");
+        lastSyncedHashRef.current = res.block.content_hash;
+        latestRef.current.title = res.block.title || "";
+        latestRef.current.subBlocks = pmDocToSubBlocks(doc);
+        setTitle(res.block.title || "");
         setPmDoc(doc);
-        setLoadedKey(`${block.id}:${res.block.content_hash}`);
       })
       .catch(() => {
         if (!alive) return;
         const fallbackMd = typeof block.props?.markdown === "string" ? block.props.markdown : "";
-        setPmDoc(childrenToPmDoc([], fallbackMd));
-        setLoadedKey(`${block.id}:fallback`);
+        const doc = childrenToPmDoc([], fallbackMd);
+        latestRef.current.subBlocks = pmDocToSubBlocks(doc);
+        setPmDoc(doc);
       });
     return () => {
       alive = false;
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      if (editSeqRef.current > savedSeqRef.current && latestRef.current.subBlocks) {
+        void apiFetch(`/blocks/${encodeURIComponent(block.id)}`, {
+          method: "PATCH",
+          body: {
+            title: latestRef.current.title.trim() || (latestRef.current.zh ? "未命名文档" : "Untitled Doc"),
+            children: latestRef.current.subBlocks,
+          },
+        }).catch(() => {});
+      }
     };
   }, [block.id]);
+
+  // Sync external updates (e.g., AI edited this doc) — NEVER echoes our own save!
+  useEffect(() => {
+    if (!lastSyncedHashRef.current || block.content_hash === lastSyncedHashRef.current) return;
+    if (savingRef.current || editSeqRef.current > savedSeqRef.current) return;
+    let alive = true;
+    apiFetch<BlockDetailResp>(`/blocks/${encodeURIComponent(block.id)}`)
+      .then((res) => {
+        if (!alive) return;
+        if (savingRef.current || editSeqRef.current > savedSeqRef.current) return;
+        if (res.block.content_hash === lastSyncedHashRef.current) return;
+        lastSyncedHashRef.current = res.block.content_hash;
+        const doc = childrenToPmDoc(res.children || [], res.markdown || "");
+        latestRef.current.title = res.block.title || "";
+        latestRef.current.subBlocks = pmDocToSubBlocks(doc);
+        setTitle(res.block.title || "");
+        editorRef.current?.setChildren(res.children || [], res.markdown || "");
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [block.id, block.content_hash]);
+
+  const scheduleSaveRef = useRef<() => void>(() => {});
 
   const flushSave = useCallback(async () => {
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current);
       timerRef.current = null;
     }
-    if (!dirtyRef.current) return;
+    if (savingRef.current || editSeqRef.current <= savedSeqRef.current) return;
+
+    const seqAtStart = editSeqRef.current;
+    const subBlocks = editorRef.current
+      ? editorRef.current.getSubBlocks()
+      : latestRef.current.subBlocks ?? [];
+    savingRef.current = true;
     setSaving(true);
     try {
-      const subBlocks = editorRef.current ? editorRef.current.getSubBlocks() : [];
-      await apiFetch(`/blocks/${encodeURIComponent(block.id)}`, {
+      const updated = await apiFetch<BlockView>(`/blocks/${encodeURIComponent(block.id)}`, {
         method: "PATCH",
         body: {
-          title: titleRef.current.trim() || (zh ? "未命名文档" : "Untitled Doc"),
+          title: latestRef.current.title.trim() || (zh ? "未命名文档" : "Untitled Doc"),
           children: subBlocks,
         },
       });
-      dirtyRef.current = false;
+      lastSyncedHashRef.current = updated.content_hash;
+      savedSeqRef.current = seqAtStart;
       onRefreshGraph();
     } catch (e) {
       onToast(errorMessage(e), "danger");
     } finally {
+      savingRef.current = false;
       setSaving(false);
+      if (editSeqRef.current > savedSeqRef.current) {
+        scheduleSaveRef.current();
+      }
     }
   }, [block.id, zh, onRefreshGraph, onToast]);
 
   const scheduleSave = useCallback(() => {
-    dirtyRef.current = true;
+    editSeqRef.current += 1;
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
       void flushSave();
     }, 900);
   }, [flushSave]);
-
-  useEffect(() => {
-    return () => {
-      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-    };
-  }, []);
+  scheduleSaveRef.current = scheduleSave;
 
   return (
     <article id={`outline-blk-${block.id}`} class="outline-doc-flow">
       <header class="outline-doc-head">
+        <span class="outline-doc-icon" aria-hidden="true">
+          <Icon n="fileText" s={15} />
+        </span>
         <input
           type="text"
           class="outline-doc-title-input"
@@ -148,7 +221,9 @@ function InlineDocSection({
           onCompositionStart={ime.onCompositionStart}
           onCompositionEnd={ime.onCompositionEnd}
           onInput={(e) => {
-            setTitle(e.currentTarget.value);
+            const next = e.currentTarget.value;
+            latestRef.current.title = next;
+            setTitle(next);
             scheduleSave();
           }}
           onBlur={() => void flushSave()}
@@ -173,9 +248,9 @@ function InlineDocSection({
           )}
           <button
             type="button"
-            class="btn-ghost btn-xs"
+            class="doc-bar-btn is-compact"
             onClick={async () => {
-              if (dirtyRef.current) await flushSave();
+              if (editSeqRef.current > savedSeqRef.current) await flushSave();
               onOpenDoc(block.id);
             }}
           >
@@ -184,9 +259,9 @@ function InlineDocSection({
           </button>
           <button
             type="button"
-            class="btn-ghost btn-xs"
+            class="doc-bar-btn is-compact"
             onClick={async () => {
-              if (dirtyRef.current) await flushSave();
+              if (editSeqRef.current > savedSeqRef.current) await flushSave();
               onReferenceBlock(block);
             }}
           >
@@ -195,7 +270,7 @@ function InlineDocSection({
           </button>
           <button
             type="button"
-            class="btn-icon btn-xs"
+            class="doc-bar-btn is-icon is-compact"
             title={zh ? "在画布定位" : "Locate on Board"}
             onClick={() => onLocateOnBoard(block.id)}
           >
@@ -203,7 +278,7 @@ function InlineDocSection({
           </button>
           <button
             type="button"
-            class="btn-icon btn-xs"
+            class="doc-bar-btn is-icon is-compact is-danger"
             title={t("Delete")}
             onClick={() => onDeleteBlock(block)}
           >
@@ -215,13 +290,16 @@ function InlineDocSection({
       <div class="outline-doc-editor">
         {pmDoc ? (
           <NotionEditor
-            key={loadedKey}
+            key={block.id}
             mode="doc"
             initialDoc={pmDoc}
             showGutter
             placeholder={zh ? "点击此处直接撰写，输入 / 插入块或图片…" : "Click to write, or type '/' for blocks…"}
             editorRef={editorRef}
-            onChange={() => scheduleSave()}
+            onChange={(nextDoc) => {
+              latestRef.current.subBlocks = pmDocToSubBlocks(nextDoc);
+              scheduleSave();
+            }}
             onToast={onToast}
           />
         ) : (
@@ -447,31 +525,31 @@ export function CanvasOutlineView({
             />
 
             <div class="outline-create-bar">
-              <button type="button" class="btn-ghost btn-xs" onClick={() => onCreateBlock("doc")}>
-                <Icon n="fileText" s={12} />
+              <button type="button" class="outline-create-btn is-primary" onClick={() => onCreateBlock("doc")}>
+                <Icon n="plus" s={12} />
                 <span>{zh ? "新建文档" : "New Doc"}</span>
               </button>
-              <button type="button" class="btn-ghost btn-xs" onClick={() => onCreateBlock("csv")}>
+              <button type="button" class="outline-create-btn" onClick={() => onCreateBlock("csv")}>
                 <Icon n="table" s={12} />
                 <span>CSV</span>
               </button>
-              <button type="button" class="btn-ghost btn-xs" onClick={() => onCreateBlock("tsv")}>
+              <button type="button" class="outline-create-btn" onClick={() => onCreateBlock("tsv")}>
                 <Icon n="table" s={12} />
                 <span>TSV</span>
               </button>
-              <button type="button" class="btn-ghost btn-xs" onClick={() => onCreateBlock("file")}>
+              <button type="button" class="outline-create-btn" onClick={() => onCreateBlock("file")}>
                 <Icon n="paperclip" s={12} />
                 <span>{zh ? "文件" : "File"}</span>
               </button>
-              <button type="button" class="btn-ghost btn-xs" onClick={() => onCreateBlock("artifact")}>
+              <button type="button" class="outline-create-btn" onClick={() => onCreateBlock("artifact")}>
                 <Icon n="spark" s={12} />
                 <span>{zh ? "产物" : "Artifact"}</span>
               </button>
-              <button type="button" class="btn-ghost btn-xs" onClick={() => onCreateBlock("canvas")}>
+              <button type="button" class="outline-create-btn" onClick={() => onCreateBlock("canvas")}>
                 <Icon n="network" s={12} />
                 <span>{zh ? "子画布" : "Sub-Canvas"}</span>
               </button>
-              <button type="button" class="btn-primary btn-xs" onClick={onCreateBranch}>
+              <button type="button" class="outline-create-btn is-accent" onClick={onCreateBranch}>
                 <Icon n="chat" s={12} />
                 <span>{zh ? "新对话" : "New Chat"}</span>
               </button>
@@ -591,7 +669,7 @@ export function CanvasOutlineView({
                         {blk.kind === "artifact" && (
                           <button
                             type="button"
-                            class="btn-ghost btn-xs"
+                            class="doc-bar-btn is-compact"
                             onClick={() => onOpenWorkbench(blk.id)}
                           >
                             <Icon n="expand" s={11} />
@@ -600,7 +678,7 @@ export function CanvasOutlineView({
                         )}
                         <button
                           type="button"
-                          class="btn-ghost btn-xs"
+                          class="doc-bar-btn is-compact"
                           onClick={() => onReferenceBlock(blk)}
                         >
                           <Icon n="chat" s={11} />
@@ -608,7 +686,7 @@ export function CanvasOutlineView({
                         </button>
                         <button
                           type="button"
-                          class="btn-icon btn-xs"
+                          class="doc-bar-btn is-icon is-compact"
                           title={zh ? "在画布定位" : "Locate on Board"}
                           onClick={() => onLocateOnBoard(blk.id)}
                         >
@@ -616,7 +694,7 @@ export function CanvasOutlineView({
                         </button>
                         <button
                           type="button"
-                          class="btn-icon btn-xs"
+                          class="doc-bar-btn is-icon is-compact is-danger"
                           title={t("Delete")}
                           onClick={() => onDeleteBlock(blk)}
                         >

@@ -24,6 +24,7 @@ import {
   deleteTopLevelBlock,
   detectSlashOrMentionAtCaret,
   duplicateTopLevelBlock,
+  focusEndEnsureParagraph,
   insertBlockAfterIndex,
   isMarkActive,
   moveTopLevelBlock,
@@ -41,6 +42,7 @@ export interface PmMentionSignal {
 
 export interface NotionEditorHandle {
   focus: () => void;
+  focusEnd: () => void;
   getDoc: () => PMNode | null;
   getMarkdown: () => string;
   getSubBlocks: () => SubBlockPayload[];
@@ -88,11 +90,13 @@ export interface NotionEditorProps {
 
 interface SlashCmd {
   id: string;
+  group: "basic" | "media";
   labelZh: string;
   labelEn: string;
   hintZh: string;
   hintEn: string;
   icon: IconName;
+  badge?: string;
   keywords: string;
   convert?:
     | "paragraph"
@@ -111,76 +115,89 @@ interface SlashCmd {
 const SLASH_CMDS: SlashCmd[] = [
   {
     id: "paragraph",
+    group: "basic",
     labelZh: "正文",
-    labelEn: "Paragraph",
+    labelEn: "Text",
     hintZh: "普通段落",
-    hintEn: "Plain text",
+    hintEn: "Start writing plain text",
     icon: "fileText",
+    badge: "T",
     keywords: "p text paragraph 正文 段落",
     convert: "paragraph",
   },
   {
     id: "h1",
+    group: "basic",
     labelZh: "一级标题",
     labelEn: "Heading 1",
-    hintZh: "# 大标题",
+    hintZh: "# 大章节标题",
     hintEn: "# Big section heading",
     icon: "fileText",
+    badge: "H1",
     keywords: "h1 title heading 标题 一级",
     convert: "h1",
   },
   {
     id: "h2",
+    group: "basic",
     labelZh: "二级标题",
     labelEn: "Heading 2",
     hintZh: "## 中标题",
     hintEn: "## Medium heading",
     icon: "fileText",
+    badge: "H2",
     keywords: "h2 heading 标题 二级",
     convert: "h2",
   },
   {
     id: "h3",
+    group: "basic",
     labelZh: "三级标题",
     labelEn: "Heading 3",
     hintZh: "### 小标题",
     hintEn: "### Small heading",
     icon: "fileText",
+    badge: "H3",
     keywords: "h3 heading 标题 三级",
     convert: "h3",
   },
   {
     id: "task",
+    group: "basic",
     labelZh: "待办列表",
     labelEn: "To-do list",
     hintZh: "[] 可勾选任务",
-    hintEn: "Checkable tasks",
+    hintEn: "Track tasks with checkboxes",
     icon: "checkSquare",
     keywords: "todo task checkbox 待办 任务 勾选",
     convert: "task",
   },
   {
     id: "bullet",
+    group: "basic",
     labelZh: "无序列表",
     labelEn: "Bullet list",
     hintZh: "- 项目符号列表",
-    hintEn: "Bulleted list",
+    hintEn: "Simple bulleted list",
     icon: "listView",
     keywords: "ul bullet list 无序 列表",
     convert: "bullet",
   },
   {
     id: "ordered",
+    group: "basic",
     labelZh: "有序列表",
     labelEn: "Numbered list",
     hintZh: "1. 编号列表",
-    hintEn: "Numbered list",
+    hintEn: "List with numbering",
     icon: "listView",
+    badge: "1.",
     keywords: "ol number ordered list 有序 编号 列表",
     convert: "ordered",
   },
   {
     id: "blockquote",
+    group: "basic",
     labelZh: "引用",
     labelEn: "Quote",
     hintZh: "> 引用一段文字",
@@ -191,6 +208,7 @@ const SLASH_CMDS: SlashCmd[] = [
   },
   {
     id: "callout",
+    group: "basic",
     labelZh: "提示框",
     labelEn: "Callout",
     hintZh: "带图标的重点说明",
@@ -201,9 +219,10 @@ const SLASH_CMDS: SlashCmd[] = [
   },
   {
     id: "code",
+    group: "basic",
     labelZh: "代码块",
-    labelEn: "Code block",
-    hintZh: "``` 等宽代码",
+    labelEn: "Code",
+    hintZh: "``` 等宽代码片段",
     hintEn: "Capture a code snippet",
     icon: "code",
     keywords: "code snippet fence 代码",
@@ -211,9 +230,10 @@ const SLASH_CMDS: SlashCmd[] = [
   },
   {
     id: "hr",
+    group: "basic",
     labelZh: "分割线",
     labelEn: "Divider",
-    hintZh: "--- 水平分隔线",
+    hintZh: "--- 视觉分隔线",
     hintEn: "Visually divide blocks",
     icon: "minus",
     keywords: "divider hr rule line 分割线",
@@ -221,8 +241,9 @@ const SLASH_CMDS: SlashCmd[] = [
   },
   {
     id: "upload",
+    group: "media",
     labelZh: "上传图片 / 文件",
-    labelEn: "Upload image or file",
+    labelEn: "Image or file",
     hintZh: "图片、CSV/TSV、PDF、音视频…",
     hintEn: "Image, CSV/TSV, PDF, media…",
     icon: "upload",
@@ -231,8 +252,9 @@ const SLASH_CMDS: SlashCmd[] = [
   },
   {
     id: "pick_block",
+    group: "media",
     labelZh: "嵌入工作区 Block",
-    labelEn: "Embed workspace block",
+    labelEn: "Embed block",
     hintZh: "引用已有文档 / 产物 / 表格",
     hintEn: "Embed doc, artifact, or file block",
     icon: "layers",
@@ -241,6 +263,7 @@ const SLASH_CMDS: SlashCmd[] = [
   },
   {
     id: "pick_vfs",
+    group: "media",
     labelZh: "嵌入 VFS 文件",
     labelEn: "Embed VFS file",
     hintZh: "从工作区文件库插入实时预览",
@@ -337,6 +360,11 @@ export function NotionEditor({
   const [linkPromptOpen, setLinkPromptOpen] = useState(false);
   const [linkDraft, setLinkDraft] = useState("");
   const [turnMenuOpen, setTurnMenuOpen] = useState(false);
+  const linkPromptOpenRef = useRef(false);
+  linkPromptOpenRef.current = linkPromptOpen;
+  const turnMenuOpenRef = useRef(false);
+  turnMenuOpenRef.current = turnMenuOpen;
+  const slashPopRef = useRef<HTMLDivElement>(null);
 
   // Floating Slash / Insert Menu state (position: fixed)
   const [slash, setSlash] = useState<{
@@ -396,6 +424,13 @@ export function NotionEditor({
   useEffect(() => {
     setSlashIdx(0);
   }, [slash?.query, slash?.from]);
+
+  // Keep keyboard-selected slash item scrolled into view
+  useEffect(() => {
+    if (!slash || slash.subPicker) return;
+    const active = slashPopRef.current?.querySelector(".nbf-slash-item.is-active") as HTMLElement | null;
+    active?.scrollIntoView({ block: "nearest" });
+  }, [slashIdx, slash]);
 
   const slashStateRef = useRef(slash);
   slashStateRef.current = slash;
@@ -624,7 +659,7 @@ export function NotionEditor({
       } catch {
         setBubble(null);
       }
-    } else if (!linkPromptOpen && !turnMenuOpen) {
+    } else if (!linkPromptOpenRef.current && !turnMenuOpenRef.current) {
       setBubble(null);
     }
 
@@ -669,7 +704,10 @@ export function NotionEditor({
         }
       }
     }
-  }, [mode, readOnly, linkPromptOpen, turnMenuOpen]);
+  }, [mode, readOnly]);
+
+  const syncOverlaysRef = useRef(syncOverlays);
+  syncOverlaysRef.current = syncOverlays;
 
   // Mount ProseMirror EditorView ONCE
   useEffect(() => {
@@ -715,7 +753,12 @@ export function NotionEditor({
           onModSlash: openSlashAtCaret,
           isPopupOpenRef,
         }),
-        buildPlaceholderPlugin(() => placeholderRef.current),
+        buildPlaceholderPlugin(
+          () => placeholderRef.current,
+          mode === "doc"
+            ? () => (localeRef.current === "zh" ? "输入 '/' 插入块…" : "Type '/' for commands…")
+            : undefined
+        ),
       ],
     });
 
@@ -734,7 +777,7 @@ export function NotionEditor({
         if (tr.docChanged) {
           onChangeRef.current?.(nextState.doc, pmDocToMarkdown(nextState.doc));
         }
-        syncOverlays(view);
+        syncOverlaysRef.current(view);
       },
       handleDOMEvents: {
         keydown(_view, e) {
@@ -771,15 +814,23 @@ export function NotionEditor({
               return true;
             }
           }
+          if (e.key === "Escape") {
+            if (linkPromptOpenRef.current || turnMenuOpenRef.current) {
+              e.preventDefault();
+              setLinkPromptOpen(false);
+              setTurnMenuOpen(false);
+              return true;
+            }
+          }
           return false;
         },
         blur() {
           window.setTimeout(() => {
             const active = document.activeElement as HTMLElement | null;
-            if (active?.closest(".pm-bubble, .pm-slash-pop, .pm-block-menu")) return;
-            setBubble(null);
-            setTurnMenuOpen(false);
-            setLinkPromptOpen(false);
+            if (active?.closest(".pm-bubble, .pm-slash-pop, .pm-block-menu, .pm-gutter")) return;
+            if (!linkPromptOpenRef.current && !turnMenuOpenRef.current) {
+              setBubble(null);
+            }
           }, 120);
           return false;
         },
@@ -805,13 +856,28 @@ export function NotionEditor({
         ) {
           e.preventDefault();
           const parsed = markdownToPmDoc(plain);
-          const tr = v.state.tr.replaceSelectionWith(parsed.firstChild || S.nodes.paragraph.create());
-          let insertPos = tr.selection.to;
-          for (let i = 1; i < parsed.childCount; i++) {
-            const child = parsed.child(i);
-            const pos = Math.min(insertPos, tr.doc.content.size);
-            tr.insert(pos, child);
-            insertPos = pos + child.nodeSize;
+          const { $from } = v.state.selection;
+          const isSingleEmptyPara =
+            v.state.selection.empty &&
+            $from.depth === 1 &&
+            $from.parent.type === S.nodes.paragraph &&
+            $from.parent.content.size === 0;
+          const tr = v.state.tr;
+          if (isSingleEmptyPara) {
+            const from = $from.before(1);
+            const to = $from.after(1);
+            tr.replaceWith(from, to, parsed.content);
+            const endPos = Math.min(from + parsed.content.size - 1, tr.doc.content.size);
+            if (endPos >= 1) tr.setSelection(TextSelection.near(tr.doc.resolve(endPos), -1));
+          } else {
+            tr.replaceSelectionWith(parsed.firstChild || S.nodes.paragraph.create());
+            let insertPos = tr.selection.to;
+            for (let i = 1; i < parsed.childCount; i++) {
+              const child = parsed.child(i);
+              const pos = Math.min(insertPos, tr.doc.content.size);
+              tr.insert(pos, child);
+              insertPos = pos + child.nodeSize;
+            }
           }
           v.dispatch(tr.scrollIntoView());
           return true;
@@ -842,6 +908,9 @@ export function NotionEditor({
     if (!editorRef) return;
     editorRef.current = {
       focus: () => viewRef.current?.focus(),
+      focusEnd: () => {
+        if (viewRef.current) focusEndEnsureParagraph(viewRef.current);
+      },
       getDoc: () => viewRef.current?.state.doc ?? null,
       getMarkdown: () => (viewRef.current ? pmDocToMarkdown(viewRef.current.state.doc) : ""),
       getSubBlocks: () => (viewRef.current ? pmDocToSubBlocks(viewRef.current.state.doc) : []),
@@ -934,7 +1003,7 @@ export function NotionEditor({
     return () => document.removeEventListener("mousedown", onDown);
   }, [slash, blockMenu, turnMenuOpen, linkPromptOpen]);
 
-  // Track hovered top-level block for floating left-margin Notion gutter
+  // Track hovered top-level block for floating left-margin Notion gutter (dead-zone free & optically aligned)
   const handleHostMouseMove = useCallback(
     (e: MouseEvent) => {
       if (!showGutter || readOnly || dragRef.current) return;
@@ -945,17 +1014,43 @@ export function NotionEditor({
       if (children.length === 0) return;
       const hostRect = host.getBoundingClientRect();
       const y = e.clientY;
+
+      // Pick exact block under pointer or nearest block (no flicker in vertical margins between headings/blocks)
+      let bestIdx = -1;
+      let bestDist = Infinity;
       for (let i = 0; i < children.length; i++) {
         const r = children[i].getBoundingClientRect();
-        if (y >= r.top - 4 && y <= r.bottom + 4) {
-          setHoveredBlock((prev) =>
-            prev && prev.idx === i && Math.abs(prev.top - (r.top - hostRect.top)) < 2
-              ? prev
-              : { idx: i, top: r.top - hostRect.top + 2, left: 0 }
-          );
-          return;
+        if (y >= r.top && y <= r.bottom) {
+          bestIdx = i;
+          bestDist = 0;
+          break;
+        }
+        const d = y < r.top ? r.top - y : y - r.bottom;
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
         }
       }
+      if (bestIdx < 0 || bestDist > 42) return;
+
+      const el = children[bestIdx];
+      const r = el.getBoundingClientRect();
+      const tag = el.tagName;
+      let opticalOffset = 2;
+      if (tag === "H1") opticalOffset = 6;
+      else if (tag === "H2") opticalOffset = 4;
+      else if (tag === "H3") opticalOffset = 2;
+      else if (el.classList.contains("pm-callout")) opticalOffset = 13;
+      else if (el.classList.contains("pm-code-wrap")) opticalOffset = 6;
+      else if (tag === "HR") opticalOffset = Math.max(0, Math.round(r.height / 2) - 11);
+      else if (el.classList.contains("pm-embed-block")) opticalOffset = 6;
+
+      const nextTop = Math.round(r.top - hostRect.top + opticalOffset);
+      setHoveredBlock((prev) =>
+        prev && prev.idx === bestIdx && Math.abs(prev.top - nextTop) < 2
+          ? prev
+          : { idx: bestIdx, top: nextTop, left: 0 }
+      );
     },
     [showGutter, readOnly]
   );
@@ -1409,6 +1504,7 @@ export function NotionEditor({
       {/* Top-Layer Fixed Slash Command & Embed Picker Menu (NEVER clipped by parent overflow!) */}
       {slash && !readOnly && (
         <div
+          ref={slashPopRef}
           class="pm-slash-pop no-scrollbar"
           style={`left:${slash.left}px;top:${slash.top}px`}
           role="listbox"
@@ -1547,25 +1643,41 @@ export function NotionEditor({
                   {zh ? "无匹配块类型" : "No matching block"}
                 </div>
               ) : (
-                filteredSlash.map((cmd, idx) => (
-                  <button
-                    key={cmd.id}
-                    type="button"
-                    role="option"
-                    aria-selected={idx === slashIdx}
-                    class={`nbf-slash-item ${idx === slashIdx ? "is-active" : ""}`}
-                    onMouseEnter={() => setSlashIdx(idx)}
-                    onClick={() => executeSlashCmd(cmd)}
-                  >
-                    <span class="nbf-slash-ic">
-                      <Icon n={cmd.icon} s={13} />
-                    </span>
-                    <span class="nbf-slash-meta">
-                      <span class="nbf-slash-title">{zh ? cmd.labelZh : cmd.labelEn}</span>
-                      <span class="nbf-slash-hint">{zh ? cmd.hintZh : cmd.hintEn}</span>
-                    </span>
-                  </button>
-                ))
+                filteredSlash.map((cmd, idx) => {
+                  const prevGroup = idx > 0 ? filteredSlash[idx - 1].group : null;
+                  const showGroupTitle = !slash.query.trim() && cmd.group !== prevGroup;
+                  return (
+                    <div key={cmd.id}>
+                      {showGroupTitle && (
+                        <div class={`pm-slash-group-label ${idx > 0 ? "has-top" : ""}`}>
+                          {cmd.group === "basic"
+                            ? zh
+                              ? "基础块"
+                              : "Basic blocks"
+                            : zh
+                              ? "媒体与工作区嵌入"
+                              : "Media & embeds"}
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={idx === slashIdx}
+                        class={`nbf-slash-item ${idx === slashIdx ? "is-active" : ""}`}
+                        onMouseEnter={() => setSlashIdx(idx)}
+                        onClick={() => executeSlashCmd(cmd)}
+                      >
+                        <span class={`nbf-slash-ic ${cmd.badge ? "is-typo" : ""}`}>
+                          {cmd.badge ? cmd.badge : <Icon n={cmd.icon} s={13} />}
+                        </span>
+                        <span class="nbf-slash-meta">
+                          <span class="nbf-slash-title">{zh ? cmd.labelZh : cmd.labelEn}</span>
+                          <span class="nbf-slash-hint">{zh ? cmd.hintZh : cmd.hintEn}</span>
+                        </span>
+                      </button>
+                    </div>
+                  );
+                })
               )}
             </>
           )}

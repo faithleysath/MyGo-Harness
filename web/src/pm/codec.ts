@@ -497,7 +497,8 @@ export function pmDocToSubBlocks(doc: PMNode): SubBlockPayload[] {
       }
       case S.nodes.paragraph: {
         const text = serializeInlineMarkdown(node);
-        if (text.length > 0) {
+        // Preserve empty paragraphs inside multi-block docs so intentional blank lines survive save/reload
+        if (text.length > 0 || doc.childCount > 1) {
           out.push({ kind: "paragraph", title: "", props: { text } });
         }
         break;

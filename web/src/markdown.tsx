@@ -838,11 +838,28 @@ function parseMarkdownBlocks(text: string, keyPrefix = "b"): ComponentChildren[]
         q.push(lines[i].replace(/^>\s?/, ""));
         i += 1;
       }
-      blocks.push(
-        <blockquote key={key}>
-          <Markdown text={q.join("\n")} />
-        </blockquote>
-      );
+      const CALLOUT_PREFIXES = ["💡", "📌", "⚠️", "ℹ️", "✅", "🔥", "📝"];
+      const firstLine = q[0] || "";
+      const matchedCallout = CALLOUT_PREFIXES.find((ic) => firstLine.startsWith(`${ic} `));
+      if (matchedCallout) {
+        const restLines = [firstLine.slice(matchedCallout.length + 1), ...q.slice(1)];
+        blocks.push(
+          <div key={key} class="md-callout">
+            <span class="md-callout-icon" aria-hidden="true">
+              {matchedCallout}
+            </span>
+            <div class="md-callout-body">
+              <Markdown text={restLines.join("\n")} />
+            </div>
+          </div>
+        );
+      } else {
+        blocks.push(
+          <blockquote key={key}>
+            <Markdown text={q.join("\n")} />
+          </blockquote>
+        );
+      }
       continue;
     }
 
