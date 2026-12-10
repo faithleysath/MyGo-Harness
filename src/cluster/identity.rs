@@ -1337,12 +1337,12 @@ pub fn list_cluster_nodes(
             "role": self_preset.as_str(),
             "exec_run": self_acl.exec.run,
             "capabilities": {
-                "fs": true,
-                "http": true,
-                "proc": true,
-                "mcp": true,
-                "mygo_api": true,
-                "ext": true,
+                "fs": ceiling.allowed_provide.fs,
+                "http": ceiling.allowed_provide.http,
+                "proc": ceiling.allowed_provide.proc,
+                "mcp": ceiling.allowed_provide.mcp,
+                "mygo_api": ceiling.allowed_provide.mygo_api,
+                "ext": ceiling.allowed_provide.ext,
             },
         }),
     ));

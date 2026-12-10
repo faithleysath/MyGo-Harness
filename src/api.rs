@@ -59,6 +59,38 @@ pub async fn authorize_tcp(
     }
 }
 
+async fn sandbox_guard(request: Request, next: axum::middleware::Next) -> Response {
+    if request
+        .headers()
+        .contains_key(crate::extensions::runtime::SANDBOX_HEADER)
+    {
+        let path = request.uri().path();
+        let is_read = matches!(*request.method(), axum::http::Method::GET | axum::http::Method::HEAD);
+        let forbidden = path.starts_with("/nodes/")
+            || path == "/vfs/import-nodefs"
+            || (!is_read
+                && (path == "/system"
+                    || path.starts_with("/system/")
+                    || path == "/settings"
+                    || path.starts_with("/settings/")
+                    || path == "/cluster"
+                    || path.starts_with("/cluster/")))
+            || (!is_read
+                && path.starts_with("/extensions/")
+                && (path.contains("/services/") || path.ends_with("/events")));
+        if forbidden {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ErrorBody {
+                    error: format!("route {} {} is not permitted from sandbox", request.method(), path),
+                }),
+            )
+                .into_response();
+        }
+    }
+    next.run(request).await
+}
+
 pub fn routes(app: App) -> Router {
     let system = crate::system::routes(app.clone());
     Router::new()
@@ -105,6 +137,7 @@ pub fn routes(app: App) -> Router {
         .merge(crate::observability::routes())
         .with_state(app)
         .merge(system)
+        .layer(axum::middleware::from_fn(sandbox_guard))
 }
 
 // The service owns this router until shutdown. Handler state only points back weakly.
@@ -699,6 +732,104 @@ fn collect_content_block_ids(content: &Value, out: &mut Vec<BlockId>, seen: &mut
     }
 }
 
+async fn resolve_custom_block_texts(
+    app: &App,
+    block_ids: &[BlockId],
+) -> Result<HashMap<BlockId, String>> {
+    let mut custom_block_texts: HashMap<BlockId, String> = HashMap::new();
+    if block_ids.is_empty() {
+        return Ok(custom_block_texts);
+    }
+    let bids = block_ids.to_vec();
+    let loaded = app
+        .db
+        .call(move |s| {
+            let mut out = Vec::new();
+            for id in bids {
+                if let Ok(b) = crate::blocks::get_block(&s.conn, id) {
+                    out.push(b);
+                }
+            }
+            Ok(out)
+        })
+        .await?;
+    for b in loaded {
+        if let Some((ext_id, sub_kind)) = crate::blocks::parse_plugin_kind(&b.kind)
+            && let Ok(val) = app
+                .extensions
+                .run_block_handler(
+                    app,
+                    ext_id,
+                    "format_context",
+                    sub_kind,
+                    &b,
+                    None,
+                    Value::Null,
+                )
+                .await
+            && let Some(text) = val
+                .as_str()
+                .or_else(|| val.get("text").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            custom_block_texts.insert(b.id, text.to_owned());
+        }
+    }
+    Ok(custom_block_texts)
+}
+
+fn materialize_input_block_pointers(
+    tx: &mut crate::store::DbTx<'_>,
+    block_ids: Vec<BlockId>,
+    custom_block_texts: &mut HashMap<BlockId, String>,
+    parents: &mut Vec<CommitId>,
+) -> Result<()> {
+    for blk_id in block_ids {
+        let custom_txt = custom_block_texts.remove(&blk_id);
+        let ptr_id = PointerId::new()?;
+        let Ok((snap_payload, snap_hash, c_hash)) =
+            crate::blocks::build_block_snapshot_payload(tx.conn, blk_id, ptr_id, custom_txt)
+        else {
+            continue;
+        };
+        let target_kind = snap_payload
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("doc")
+            .to_owned();
+        let target_title = snap_payload
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let snap_cid = crate::graph::insert_commit(
+            tx,
+            "context_snapshot",
+            &[],
+            &snap_payload,
+            true,
+            None,
+            None,
+        )?;
+        crate::blocks::insert_context_pointer(
+            tx,
+            ptr_id,
+            snap_cid,
+            "in",
+            blk_id,
+            &target_kind,
+            &target_title,
+            &snap_payload,
+            &snap_hash,
+            &c_hash,
+            false,
+        )?;
+        parents.push(snap_cid);
+    }
+    Ok(())
+}
+
 async fn create_turn(
     State(app): State<App>,
     Path(bid): Path<BranchId>,
@@ -725,55 +856,29 @@ async fn create_turn(
     collect_content_block_ids(&req.content, &mut block_ids, &mut seen_blocks);
 
     // Resolve optional plugin `format_context` hooks outside the DB write lock (fail-open).
-    let mut custom_block_texts: HashMap<BlockId, String> = HashMap::new();
-    if !block_ids.is_empty() {
-        let bids = block_ids.clone();
-        let loaded = app
-            .db
-            .call(move |s| {
-                let mut out = Vec::new();
-                for id in bids {
-                    if let Ok(b) = crate::blocks::get_block(&s.conn, id) {
-                        out.push(b);
-                    }
-                }
-                Ok(out)
-            })
-            .await?;
-        for b in loaded {
-            if let Some((ext_id, sub_kind)) = crate::blocks::parse_plugin_kind(&b.kind)
-                && let Ok(val) = app
-                    .extensions
-                    .run_block_handler(
-                        &app,
-                        ext_id,
-                        "format_context",
-                        sub_kind,
-                        &b,
-                        None,
-                        Value::Null,
-                    )
-                    .await
-                && let Some(text) = val
-                    .as_str()
-                    .or_else(|| val.get("text").and_then(Value::as_str))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                custom_block_texts.insert(b.id, text.to_owned());
-            }
-        }
-    }
+    let mut custom_block_texts = resolve_custom_block_texts(&app, &block_ids).await?;
 
     let layout = req.layout.map(|l| (l.x, l.y));
-    let content = req.content;
+    let mut content = req.content;
     let explicit_parents = req.parent_ids;
     let extra_parents = req.extra_parent_ids;
 
-    let (item_id, commit_id, mut updated_branch) = app
+    let (item_id, commit_id, created, mut updated_branch) = app
         .db
         .write(
             move |tx| {
+                crate::media::pin_vfs_media_parts(tx, &mut content);
+                if let Some(ref k) = key
+                    && let Some((existing_item, existing_cid)) =
+                        crate::graph::lookup_idempotent_turn(tx.conn, bid, k, &content)?
+                {
+                    let Some(cid) = existing_cid else {
+                        return Err(Error::conflict(
+                            "idempotency key already belongs to a queued message",
+                        ));
+                    };
+                    return Ok((existing_item, cid, false, branch(tx, bid)?));
+                }
                 let cur = branch(tx, bid)?;
                 let mut parents: Vec<CommitId> = match explicit_parents {
                     Some(p) => p,
@@ -784,58 +889,21 @@ async fn create_turn(
                     }
                 };
                 // Materialize each referenced live Block into an immutable `context_snapshot` + one-shot `in` pointer!
-                for blk_id in block_ids {
-                    let custom_txt = custom_block_texts.remove(&blk_id);
-                    let ptr_id = PointerId::new()?;
-                    let Ok((snap_payload, snap_hash, c_hash)) =
-                        crate::blocks::build_block_snapshot_payload(
-                            tx.conn,
-                            blk_id,
-                            ptr_id,
-                            custom_txt,
-                        )
-                    else {
-                        continue;
-                    };
-                    let target_kind = snap_payload
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .unwrap_or("doc")
-                        .to_owned();
-                    let target_title = snap_payload
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let snap_cid = crate::graph::insert_commit(
-                        tx,
-                        "context_snapshot",
-                        &[],
-                        &snap_payload,
-                        true,
-                        None,
-                        None,
-                    )?;
-                    crate::blocks::insert_context_pointer(
-                        tx,
-                        ptr_id,
-                        snap_cid,
-                        "in",
-                        blk_id,
-                        &target_kind,
-                        &target_title,
-                        &snap_payload,
-                        &snap_hash,
-                        &c_hash,
-                    )?;
-                    parents.push(snap_cid);
-                }
+                materialize_input_block_pointers(
+                    tx,
+                    block_ids,
+                    &mut custom_block_texts,
+                    &mut parents,
+                )?;
                 let (item_id, commit_id) = crate::graph::enqueue_turn_with_parents(
                     tx, bid, content, &parents, key, layout,
                 )?;
-                Ok((item_id, commit_id, branch(tx, bid)?))
+                Ok((item_id, commit_id, true, branch(tx, bid)?))
             },
-            move |s, (item_id, commit_id, updated)| {
+            move |s, (item_id, commit_id, created, updated)| {
+                if !created {
+                    return Ok((item_id, commit_id, false, s.branch_view(updated)));
+                }
                 let view = s.bump_view_rev(bid);
                 let _ = s.item_saved(bid, item_id);
                 s.streams
@@ -845,17 +913,21 @@ async fn create_turn(
                     json!({ "branch_id": bid, "commit_id": commit_id }),
                 );
                 let br_view = s.publish_branch_updated(bid, updated);
-                Ok((item_id, commit_id, br_view))
+                Ok((item_id, commit_id, true, br_view))
             },
         )
         .await?;
 
-    if req.auto_run {
+    if created && req.auto_run {
         updated_branch = crate::agent::start_branch(&app, bid, req.node).await?;
     }
 
     Ok((
-        StatusCode::CREATED,
+        if created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
         Json(CreateTurnResponse {
             item_id,
             commit_id,
@@ -870,6 +942,8 @@ struct Message {
     content: Value,
     #[serde(default)]
     parent_ids: Option<Vec<CommitId>>,
+    #[serde(default)]
+    block_ids: Vec<BlockId>,
     #[serde(default)]
     layout: Option<LayoutPos>,
 }
@@ -891,7 +965,7 @@ async fn enqueue(
     State(app): State<App>,
     Path(bid): Path<BranchId>,
     headers: HeaderMap,
-    Json(message): Json<Message>,
+    Json(mut message): Json<Message>,
 ) -> Result<(StatusCode, Json<MessageId>)> {
     let key = parse_idempotency_key(&headers)?;
     if let Some(parent_ids) = message.parent_ids {
@@ -902,23 +976,55 @@ async fn enqueue(
                 "branch is actively running on another node; pause before multi-parent turn creation",
             ));
         }
-        let content = message.content;
+        let mut block_ids = Vec::new();
+        let mut seen_blocks = HashSet::new();
+        for b in message.block_ids {
+            if seen_blocks.insert(b) {
+                block_ids.push(b);
+            }
+        }
+        collect_content_block_ids(&message.content, &mut block_ids, &mut seen_blocks);
+        let mut custom_block_texts = resolve_custom_block_texts(&app, &block_ids).await?;
+
+        let mut content = message.content;
         let layout = message.layout.map(|l| (l.x, l.y));
-        let (id, cid) = app
+        let (id, cid, created) = app
             .db
             .write(
                 move |tx| {
+                    crate::media::pin_vfs_media_parts(tx, &mut content);
+                    if let Some(ref k) = key
+                        && let Some((existing_item, existing_cid)) =
+                            crate::graph::lookup_idempotent_turn(tx.conn, bid, k, &content)?
+                    {
+                        let Some(cid) = existing_cid else {
+                            return Err(Error::conflict(
+                                "idempotency key already belongs to a queued message",
+                            ));
+                        };
+                        return Ok((existing_item, cid, false, branch(tx, bid)?));
+                    }
+                    let mut parents = parent_ids;
+                    materialize_input_block_pointers(
+                        tx,
+                        block_ids,
+                        &mut custom_block_texts,
+                        &mut parents,
+                    )?;
                     let (id, cid) = crate::graph::enqueue_turn_with_parents(
                         tx,
                         bid,
                         content,
-                        &parent_ids,
+                        &parents,
                         key,
                         layout,
                     )?;
-                    Ok((id, cid, branch(tx, bid)?))
+                    Ok((id, cid, true, branch(tx, bid)?))
                 },
-                move |s, (id, cid, updated)| {
+                move |s, (id, cid, created, updated)| {
+                    if !created {
+                        return Ok((id, cid, false));
+                    }
                     crate::codemode::stop_branch(s, bid);
                     let view = s.bump_view_rev(bid);
                     s.bump_reset_gen(bid);
@@ -929,17 +1035,52 @@ async fn enqueue(
                         json!({ "branch_id": bid, "commit_id": cid }),
                     );
                     s.publish_branch_updated(bid, updated);
-                    Ok((id, cid))
+                    Ok((id, cid, true))
                 },
             )
             .await?;
         return Ok((
-            StatusCode::CREATED,
+            if created {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            },
             Json(MessageId {
                 id,
                 commit_id: Some(cid),
             }),
         ));
+    }
+    // Preserve explicit `block_ids` on queued/steered messages so `take_pending` materializes them.
+    if !message.block_ids.is_empty() {
+        let mut already_in_content = Vec::new();
+        let mut seen = HashSet::new();
+        collect_content_block_ids(&message.content, &mut already_in_content, &mut seen);
+        let extra: Vec<BlockId> = message
+            .block_ids
+            .into_iter()
+            .filter(|id| seen.insert(*id))
+            .collect();
+        if !extra.is_empty() {
+            let refs = extra
+                .iter()
+                .map(|id| format!("(block://{id})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let line = format!("[Referenced Blocks: {refs}]");
+            match &mut message.content {
+                Value::String(s) => {
+                    if !s.is_empty() {
+                        s.push_str("\n\n");
+                    }
+                    s.push_str(&line);
+                }
+                Value::Array(arr) => {
+                    arr.push(json!({ "type": "text", "text": line }));
+                }
+                _ => {}
+            }
+        }
     }
     let (created, id) = if app.exec.presence().known_peer_count() > 0
         && let WriterTarget::Remote(peer_id) = app.exec.resolve_branch_writer(bid, false).await?

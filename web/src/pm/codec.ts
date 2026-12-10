@@ -3,6 +3,7 @@ import type { BlockView } from "../types.ts";
 import { notionSchema as S } from "./schema.ts";
 
 export interface SubBlockPayload {
+  id?: string | null;
   kind: string;
   title: string;
   props: Record<string, unknown>;
@@ -92,9 +93,9 @@ export function serializeInlineMarkdown(parent: PMNode): string {
   return out;
 }
 
-function makeParagraph(text: string): PMNode {
+function makeParagraph(text: string, blockId?: string | null): PMNode {
   const inline = parseInlineMarkdown(text);
-  return S.nodes.paragraph.create(null, inline);
+  return S.nodes.paragraph.create(blockId ? { blockId } : null, inline);
 }
 
 /** Hydrate a ProseMirror `doc` directly from SQLite `blocks` children rows. */
@@ -113,7 +114,7 @@ export function childrenToPmDoc(children: BlockView[], fallbackMd?: string | nul
     if (b.kind === "heading") {
       const rawLvl = typeof p.level === "number" ? p.level : 2;
       const level = Math.min(3, Math.max(1, rawLvl));
-      blocks.push(S.nodes.heading.create({ level }, parseInlineMarkdown(text)));
+      blocks.push(S.nodes.heading.create({ level, blockId: b.id }, parseInlineMarkdown(text)));
       i += 1;
       continue;
     }
@@ -121,9 +122,12 @@ export function childrenToPmDoc(children: BlockView[], fallbackMd?: string | nul
     if (b.kind === "todo") {
       const items: PMNode[] = [];
       while (i < children.length && children[i].kind === "todo") {
-        const tp = children[i].props || {};
+        const tb = children[i];
+        const tp = tb.props || {};
         const tText = typeof tp.text === "string" ? tp.text : "";
-        items.push(S.nodes.task_item.create({ checked: Boolean(tp.checked) }, [makeParagraph(tText)]));
+        items.push(
+          S.nodes.task_item.create({ checked: Boolean(tp.checked), blockId: tb.id }, [makeParagraph(tText)])
+        );
         i += 1;
       }
       blocks.push(S.nodes.task_list.create(null, items));
@@ -138,9 +142,10 @@ export function childrenToPmDoc(children: BlockView[], fallbackMd?: string | nul
         children[i].kind === "list_item" &&
         (children[i].props?.style === "numbered" ? "numbered" : "bullet") === style
       ) {
-        const lp = children[i].props || {};
+        const lb = children[i];
+        const lp = lb.props || {};
         const lText = typeof lp.text === "string" ? lp.text : "";
-        items.push(S.nodes.list_item.create(null, [makeParagraph(lText)]));
+        items.push(S.nodes.list_item.create({ blockId: lb.id }, [makeParagraph(lText)]));
         i += 1;
       }
       blocks.push(
@@ -153,7 +158,9 @@ export function childrenToPmDoc(children: BlockView[], fallbackMd?: string | nul
 
     if (b.kind === "quote") {
       const paras = text.split("\n\n").map((seg) => makeParagraph(seg));
-      blocks.push(S.nodes.blockquote.create(null, paras.length ? paras : [makeParagraph("")]));
+      blocks.push(
+        S.nodes.blockquote.create({ blockId: b.id }, paras.length ? paras : [makeParagraph("")])
+      );
       i += 1;
       continue;
     }
@@ -161,20 +168,24 @@ export function childrenToPmDoc(children: BlockView[], fallbackMd?: string | nul
     if (b.kind === "callout") {
       const icon = typeof p.icon === "string" && p.icon ? p.icon : "💡";
       const paras = text.split("\n\n").map((seg) => makeParagraph(seg));
-      blocks.push(S.nodes.callout.create({ icon }, paras.length ? paras : [makeParagraph("")]));
+      blocks.push(
+        S.nodes.callout.create({ icon, blockId: b.id }, paras.length ? paras : [makeParagraph("")])
+      );
       i += 1;
       continue;
     }
 
     if (b.kind === "code") {
       const language = typeof p.language === "string" ? p.language : "";
-      blocks.push(S.nodes.code_block.create({ language }, text ? [S.text(text)] : []));
+      blocks.push(
+        S.nodes.code_block.create({ language, blockId: b.id }, text ? [S.text(text)] : [])
+      );
       i += 1;
       continue;
     }
 
     if (b.kind === "divider") {
-      blocks.push(S.nodes.horizontal_rule.create());
+      blocks.push(S.nodes.horizontal_rule.create({ blockId: b.id }));
       i += 1;
       continue;
     }
@@ -200,13 +211,14 @@ export function childrenToPmDoc(children: BlockView[], fallbackMd?: string | nul
           caption,
           vfsPath: b.vfs_path ?? null,
           blobHash: b.blob_hash ?? null,
+          blockId: b.id,
         })
       );
       i += 1;
       continue;
     }
 
-    blocks.push(makeParagraph(text));
+    blocks.push(makeParagraph(text, b.id));
     i += 1;
   }
 
@@ -380,6 +392,13 @@ function flattenBlockText(container: PMNode): string {
 /** Serialize ProseMirror `doc` back to backend `SubBlockSpec[]` for lossless `PATCH /blocks/{id}`. */
 export function pmDocToSubBlocks(doc: PMNode): SubBlockPayload[] {
   const out: SubBlockPayload[] = [];
+  const usedIds = new Set<string>();
+  const claimId = (raw: unknown): string | undefined => {
+    if (typeof raw !== "string" || !raw.startsWith("blk_")) return undefined;
+    if (usedIds.has(raw)) return undefined;
+    usedIds.add(raw);
+    return raw;
+  };
   const pushListItems = (listNode: PMNode, style: "bullet" | "numbered", depth = 0) => {
     const indent = "  ".repeat(depth);
     listNode.forEach((item) => {
@@ -399,7 +418,9 @@ export function pmDocToSubBlocks(doc: PMNode): SubBlockPayload[] {
           if (extra) mainText = mainText ? `${mainText}\n${extra}` : extra;
         }
       });
+      const id = claimId(item.attrs.blockId);
       out.push({
+        ...(id ? { id } : {}),
         kind: "list_item",
         title: "",
         props: { style, text: `${indent}${mainText}` },
@@ -423,7 +444,9 @@ export function pmDocToSubBlocks(doc: PMNode): SubBlockPayload[] {
           nested.push(child);
         }
       });
+      const id = claimId(item.attrs.blockId);
       out.push({
+        ...(id ? { id } : {}),
         kind: "todo",
         title: "",
         props: { checked: Boolean(item.attrs.checked), text: `${indent}${mainText}` },
@@ -433,9 +456,11 @@ export function pmDocToSubBlocks(doc: PMNode): SubBlockPayload[] {
   };
 
   doc.forEach((node) => {
+    const id = claimId(node.attrs?.blockId);
     switch (node.type) {
       case S.nodes.heading:
         out.push({
+          ...(id ? { id } : {}),
           kind: "heading",
           title: "",
           props: { level: node.attrs.level || 2, text: serializeInlineMarkdown(node) },
@@ -452,6 +477,7 @@ export function pmDocToSubBlocks(doc: PMNode): SubBlockPayload[] {
         break;
       case S.nodes.blockquote:
         out.push({
+          ...(id ? { id } : {}),
           kind: "quote",
           title: "",
           props: { text: flattenBlockText(node) },
@@ -459,6 +485,7 @@ export function pmDocToSubBlocks(doc: PMNode): SubBlockPayload[] {
         break;
       case S.nodes.callout:
         out.push({
+          ...(id ? { id } : {}),
           kind: "callout",
           title: "",
           props: { icon: node.attrs.icon || "💡", text: flattenBlockText(node) },
@@ -466,13 +493,14 @@ export function pmDocToSubBlocks(doc: PMNode): SubBlockPayload[] {
         break;
       case S.nodes.code_block:
         out.push({
+          ...(id ? { id } : {}),
           kind: "code",
           title: "",
           props: { language: node.attrs.language || "", text: node.textContent },
         });
         break;
       case S.nodes.horizontal_rule:
-        out.push({ kind: "divider", title: "", props: {} });
+        out.push({ ...(id ? { id } : {}), kind: "divider", title: "", props: {} });
         break;
       case S.nodes.embed: {
         const uri = String(node.attrs.uri || "").trim();
@@ -487,6 +515,7 @@ export function pmDocToSubBlocks(doc: PMNode): SubBlockPayload[] {
             ? uri.slice("blob://".length).split(/[?#]/)[0].replace(/^blake3_/, "")
             : null);
         out.push({
+          ...(id ? { id } : {}),
           kind: "embed",
           title: caption,
           props: { caption, uri },
@@ -499,7 +528,7 @@ export function pmDocToSubBlocks(doc: PMNode): SubBlockPayload[] {
         const text = serializeInlineMarkdown(node);
         // Preserve empty paragraphs inside multi-block docs so intentional blank lines survive save/reload
         if (text.length > 0 || doc.childCount > 1) {
-          out.push({ kind: "paragraph", title: "", props: { text } });
+          out.push({ ...(id ? { id } : {}), kind: "paragraph", title: "", props: { text } });
         }
         break;
       }
@@ -607,18 +636,47 @@ export function pmDocToMarkdown(doc: PMNode): string {
   return parts.join("\n\n");
 }
 
-/** Collect all `vfs://` paths currently embedded inside a ProseMirror `doc`. */
-export function collectEmbeddedVfsPaths(doc: PMNode): Set<string> {
-  const paths = new Set<string>();
+export function normalizeVfsKey(raw: string | null | undefined): string {
+  if (!raw) return "";
+  const cleaned = raw.trim().replace(/^vfs:\/\//i, "").split(/[?#]/)[0];
+  if (!cleaned) return "";
+  return cleaned.startsWith("/") ? cleaned : `/${cleaned}`;
+}
+
+export function normalizeBlobKey(raw: string | null | undefined): string {
+  if (!raw) return "";
+  return raw.trim().replace(/^blob:\/\//i, "").split(/[?#]/)[0].replace(/^blake3_/i, "").toLowerCase();
+}
+
+/** Collect all normalized `vfs://` paths and `blob://` hashes currently embedded inside a ProseMirror `doc`. */
+export function collectEmbeddedRefs(doc: PMNode): { vfsPaths: Set<string>; blobHashes: Set<string> } {
+  const vfsPaths = new Set<string>();
+  const blobHashes = new Set<string>();
   doc.descendants((node) => {
     if (node.type === S.nodes.embed) {
-      const vp = node.attrs.vfsPath;
-      if (typeof vp === "string" && vp) paths.add(vp);
+      const vp = normalizeVfsKey(node.attrs.vfsPath);
+      if (vp) vfsPaths.add(vp);
+      const bh = normalizeBlobKey(node.attrs.blobHash);
+      if (bh) blobHashes.add(bh);
       const uri = String(node.attrs.uri || "");
       if (uri.startsWith("vfs://")) {
-        paths.add(uri.slice("vfs://".length).split(/[?#]/)[0]);
+        const uvp = normalizeVfsKey(uri);
+        if (uvp) vfsPaths.add(uvp);
+      } else if (uri.startsWith("blob://")) {
+        const ubh = normalizeBlobKey(uri);
+        if (ubh) blobHashes.add(ubh);
+      }
+      const frag = /#blob=([^&?\s]+)/i.exec(uri);
+      if (frag) {
+        const fbh = normalizeBlobKey(frag[1]);
+        if (fbh) blobHashes.add(fbh);
       }
     }
   });
-  return paths;
+  return { vfsPaths, blobHashes };
+}
+
+/** Collect all `vfs://` paths currently embedded inside a ProseMirror `doc`. */
+export function collectEmbeddedVfsPaths(doc: PMNode): Set<string> {
+  return collectEmbeddedRefs(doc).vfsPaths;
 }

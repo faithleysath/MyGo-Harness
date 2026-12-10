@@ -348,16 +348,24 @@ function BranchExtensionsPopover({
     [extensions]
   );
 
-  const currentEntries = branch.extensions || branch.attached_extensions || [];
+  const [localEntries, setLocalEntries] = useState<BranchExtensionEntry[] | null>(null);
+  const branchExtSig = JSON.stringify(branch.extensions || []);
+
+  useEffect(() => {
+    setLocalEntries(null);
+  }, [branch.id, branchExtSig]);
+
+  const currentEntries = localEntries ?? branch.extensions ?? [];
   const mountedCount = useMemo(
     () => eligible.filter((e) => resolveBranchExtState(e, currentEntries).mounted).length,
     [eligible, currentEntries]
   );
 
   const toggleExt = (ext: ExtensionSummary) => {
-    const cur = resolveBranchExtState(ext, currentEntries);
+    const base = localEntries ?? branch.extensions ?? [];
+    const cur = resolveBranchExtState(ext, base);
     const nextMounted = !cur.mounted;
-    const filtered = currentEntries.filter((item) =>
+    const filtered = base.filter((item) =>
       typeof item === "string" ? item !== ext.id : item.id !== ext.id
     );
     if (nextMounted !== Boolean(ext.auto_attach) || (cur.config && Object.keys(cur.config).length > 0)) {
@@ -367,6 +375,7 @@ function BranchExtensionsPopover({
         ...(cur.config ? { config: cur.config } : {}),
       });
     }
+    setLocalEntries(filtered);
     onPatchBranch(branch.id, { extensions: filtered });
   };
 
@@ -1348,12 +1357,17 @@ function App() {
   );
 
   const handleLocateCommitOnCanvas = useCallback(
-    (cardId: string) => {
+    (cardId: string, canvasId?: string | null) => {
+      const curBranchCanvas = store.branches.find((b) => b.id === store.activeId)?.canvas_id || null;
+      const targetCanvas = canvasId || curBranchCanvas;
+      if (targetCanvas && store.canvases.some((c) => c.id === targetCanvas)) {
+        storeSelectCanvas(targetCanvas);
+      }
       navigateRoute("canvas", () => {
         setCanvasFocusTarget({ id: cardId, kind: "card", nonce: Date.now() });
       });
     },
-    [navigateRoute]
+    [navigateRoute, store.canvases, store.branches, store.activeId]
   );
 
   const handleRequestDeleteNodeFromDrawer = useCallback(
@@ -1489,7 +1503,7 @@ function App() {
     const out: SidebarExtMount[] = [];
     for (const ext of trustedExtensions) {
       for (const m of ext.ui_mounts || []) {
-        if (m.slot === "branch_action" || m.slot === "session_action") {
+        if (m.slot === "branch_action") {
           out.push({
             key: `${ext.id}:${m.path}`,
             extId: ext.id,
@@ -1508,8 +1522,8 @@ function App() {
   );
 
   const activeBranchExtSig = useMemo(
-    () => JSON.stringify(activeBranch?.extensions || activeBranch?.attached_extensions || []),
-    [activeBranch?.extensions, activeBranch?.attached_extensions]
+    () => JSON.stringify(activeBranch?.extensions || []),
+    [activeBranch?.extensions]
   );
 
   useEffect(() => {
@@ -2089,6 +2103,7 @@ function App() {
                             setActiveDocId(docId);
                             navigateRoute("doc");
                           }}
+                          onLocateNode={handleLocateNodeOnCanvas}
                           onReferenceBlock={(blk) => {
                             handleReferenceNode({
                               id: blk.id,
@@ -2272,7 +2287,7 @@ function App() {
               actions={paletteActions}
               onSelectBranch={handleOpenBranch}
               onLocateNode={handleLocateNodeOnCanvas}
-              onLocateCommit={(cardId) => handleLocateCommitOnCanvas(cardId)}
+              onLocateCommit={(cardId, _cid, canvasId) => handleLocateCommitOnCanvas(cardId, canvasId)}
               onOpenSkill={(name) => openLibrary("skills", name)}
               onClose={() => setPaletteOpen(false)}
             />
@@ -2464,7 +2479,7 @@ function App() {
                 }}
                 onLocateTurn={(turnId) => {
                   setContextXRayOpen(false);
-                  handleLocateCommitOnCanvas(turnId);
+                  handleLocateCommitOnCanvas(turnId, activeBranch.canvas_id);
                 }}
                 onClose={() => setContextXRayOpen(false)}
               />

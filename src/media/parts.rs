@@ -167,7 +167,9 @@ impl Page {
                     let blob = match blob_res {
                         Ok(b) => b,
                         Err(_) => {
-                            // Graceful fallback if local blob bytes are missing or evicted
+                            // Graceful fallback if local blob bytes are missing or evicted; mark
+                            // transient degradation so wire_memo does not cache the placeholder.
+                            self.degraded_missing_blob = true;
                             let placeholder = format_degraded_file_placeholder(
                                 meta.filename.as_deref(),
                                 essence,

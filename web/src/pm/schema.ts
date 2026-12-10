@@ -6,16 +6,17 @@ const nodes: Record<string, NodeSpec> = {
   },
 
   paragraph: {
+    attrs: { blockId: { default: null } },
     content: "inline*",
     group: "block",
     parseDOM: [{ tag: "p" }],
-    toDOM() {
-      return ["p", 0];
+    toDOM(node) {
+      return node.attrs.blockId ? ["p", { "data-block-id": node.attrs.blockId }, 0] : ["p", 0];
     },
   },
 
   heading: {
-    attrs: { level: { default: 2 } },
+    attrs: { level: { default: 2 }, blockId: { default: null } },
     content: "inline*",
     group: "block",
     defining: true,
@@ -27,7 +28,9 @@ const nodes: Record<string, NodeSpec> = {
     ],
     toDOM(node) {
       const lvl = Math.min(3, Math.max(1, Number(node.attrs.level) || 2));
-      return [`h${lvl}`, 0];
+      return node.attrs.blockId
+        ? [`h${lvl}`, { "data-block-id": node.attrs.blockId }, 0]
+        : [`h${lvl}`, 0];
     },
   },
 
@@ -59,11 +62,12 @@ const nodes: Record<string, NodeSpec> = {
   },
 
   list_item: {
+    attrs: { blockId: { default: null } },
     content: "paragraph block*",
     defining: true,
     parseDOM: [{ tag: "li:not([data-type='taskItem'])" }],
-    toDOM() {
-      return ["li", 0];
+    toDOM(node) {
+      return node.attrs.blockId ? ["li", { "data-block-id": node.attrs.blockId }, 0] : ["li", 0];
     },
   },
 
@@ -77,7 +81,7 @@ const nodes: Record<string, NodeSpec> = {
   },
 
   task_item: {
-    attrs: { checked: { default: false } },
+    attrs: { checked: { default: false }, blockId: { default: null } },
     content: "paragraph block*",
     defining: true,
     parseDOM: [
@@ -94,6 +98,7 @@ const nodes: Record<string, NodeSpec> = {
         {
           "data-type": "taskItem",
           "data-checked": node.attrs.checked ? "true" : "false",
+          ...(node.attrs.blockId ? { "data-block-id": node.attrs.blockId } : {}),
           class: `pm-task-item${node.attrs.checked ? " is-checked" : ""}`,
         },
         0,
@@ -102,17 +107,20 @@ const nodes: Record<string, NodeSpec> = {
   },
 
   blockquote: {
+    attrs: { blockId: { default: null } },
     content: "block+",
     group: "block",
     defining: true,
     parseDOM: [{ tag: "blockquote:not([data-type='callout'])" }],
-    toDOM() {
-      return ["blockquote", 0];
+    toDOM(node) {
+      return node.attrs.blockId
+        ? ["blockquote", { "data-block-id": node.attrs.blockId }, 0]
+        : ["blockquote", 0];
     },
   },
 
   callout: {
-    attrs: { icon: { default: "💡" } },
+    attrs: { icon: { default: "💡" }, blockId: { default: null } },
     content: "block+",
     group: "block",
     defining: true,
@@ -127,14 +135,19 @@ const nodes: Record<string, NodeSpec> = {
     toDOM(node) {
       return [
         "div",
-        { "data-type": "callout", "data-icon": node.attrs.icon || "💡", class: "pm-callout" },
+        {
+          "data-type": "callout",
+          "data-icon": node.attrs.icon || "💡",
+          ...(node.attrs.blockId ? { "data-block-id": node.attrs.blockId } : {}),
+          class: "pm-callout",
+        },
         0,
       ];
     },
   },
 
   code_block: {
-    attrs: { language: { default: "" } },
+    attrs: { language: { default: "" }, blockId: { default: null } },
     content: "text*",
     marks: "",
     group: "block",
@@ -156,19 +169,30 @@ const nodes: Record<string, NodeSpec> = {
     toDOM(node) {
       return [
         "pre",
-        { "data-language": node.attrs.language || "", class: "pm-code-block" },
+        {
+          "data-language": node.attrs.language || "",
+          ...(node.attrs.blockId ? { "data-block-id": node.attrs.blockId } : {}),
+          class: "pm-code-block",
+        },
         ["code", 0],
       ];
     },
   },
 
   horizontal_rule: {
+    attrs: { blockId: { default: null } },
     group: "block",
     atom: true,
     selectable: true,
     parseDOM: [{ tag: "hr" }],
-    toDOM() {
-      return ["hr", { class: "pm-hr" }];
+    toDOM(node) {
+      return [
+        "hr",
+        {
+          ...(node.attrs.blockId ? { "data-block-id": node.attrs.blockId } : {}),
+          class: "pm-hr",
+        },
+      ];
     },
   },
 
@@ -178,6 +202,7 @@ const nodes: Record<string, NodeSpec> = {
       caption: { default: "" },
       vfsPath: { default: null },
       blobHash: { default: null },
+      blockId: { default: null },
     },
     group: "block",
     atom: true,
@@ -206,6 +231,7 @@ const nodes: Record<string, NodeSpec> = {
           "data-caption": node.attrs.caption || "",
           ...(node.attrs.vfsPath ? { "data-vfs-path": node.attrs.vfsPath } : {}),
           ...(node.attrs.blobHash ? { "data-blob-hash": node.attrs.blobHash } : {}),
+          ...(node.attrs.blockId ? { "data-block-id": node.attrs.blockId } : {}),
           class: "pm-embed-block",
         },
       ];

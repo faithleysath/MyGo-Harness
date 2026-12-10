@@ -361,9 +361,19 @@ pub fn compute_live_block_hash(conn: &Connection, id: BlockId) -> Result<Option<
 }
 
 pub fn recompute_and_store_block_hash(tx: &mut DbTx<'_>, id: BlockId) -> Result<String> {
+    let prev: Option<String> = tx
+        .prepare_cached("SELECT content_hash FROM blocks WHERE id=?1 AND deleted=0")?
+        .query_row([id], |r| r.get(0))
+        .optional()?;
     let hash = compute_live_block_hash(tx.conn, id)?.unwrap_or_default();
-    tx.prepare_cached("UPDATE blocks SET content_hash=?2 WHERE id=?1")?
-        .execute(params![id, &hash])?;
+    if prev.as_deref() != Some(hash.as_str()) {
+        let now = crate::utc::now_ms();
+        let srev = next_catalog_rev(tx.conn)?;
+        tx.prepare_cached(
+            "UPDATE blocks SET content_hash=?2, updated_at=max(updated_at,?3), sync_rev=?4 WHERE id=?1",
+        )?
+        .execute(params![id, &hash, now, srev])?;
+    }
     Ok(hash)
 }
 
@@ -409,6 +419,8 @@ pub fn ensure_default_canvas(tx: &mut DbTx<'_>) -> Result<BlockId> {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SubBlockSpec {
+    #[serde(default)]
+    pub id: Option<BlockId>,
     pub kind: String,
     #[serde(default)]
     pub title: String,
@@ -444,6 +456,7 @@ pub fn parse_markdown_to_sub_blocks(md: &str) -> Vec<SubBlockSpec> {
                 i += 1;
             }
             out.push(SubBlockSpec {
+                id: None,
                 kind: "code".into(),
                 title: String::new(),
                 props: json!({ "language": lang, "text": body.join("\n") }),
@@ -455,6 +468,7 @@ pub fn parse_markdown_to_sub_blocks(md: &str) -> Vec<SubBlockSpec> {
         // Horizontal rule
         if trimmed == "---" || trimmed == "***" || trimmed == "___" {
             out.push(SubBlockSpec {
+                id: None,
                 kind: "divider".into(),
                 title: String::new(),
                 props: json!({}),
@@ -472,6 +486,7 @@ pub fn parse_markdown_to_sub_blocks(md: &str) -> Vec<SubBlockSpec> {
             {
                 let text = trimmed[level + 1..].trim();
                 out.push(SubBlockSpec {
+                    id: None,
                     kind: "heading".into(),
                     title: String::new(),
                     props: json!({ "level": level.min(3), "text": text }),
@@ -491,13 +506,19 @@ pub fn parse_markdown_to_sub_blocks(md: &str) -> Vec<SubBlockSpec> {
             let uri = uri_part.trim();
             let blob_h = uri
                 .strip_prefix("blob://")
-                .and_then(|s| s.split('?').next())
-                .map(|s| s.strip_prefix("blake3_").unwrap_or(s).to_owned());
+                .and_then(|s| s.split(['?', '#']).next())
+                .map(|s| s.strip_prefix("blake3_").unwrap_or(s).to_owned())
+                .or_else(|| {
+                    uri.split_once("#blob=")
+                        .map(|(_, b)| b.split(['&', '?']).next().unwrap_or(b))
+                        .map(|s| s.strip_prefix("blake3_").unwrap_or(s).to_owned())
+                });
             let vfs_p = uri
                 .strip_prefix("vfs://")
-                .and_then(|s| s.split('?').next())
+                .and_then(|s| s.split(['?', '#']).next())
                 .map(str::to_owned);
             out.push(SubBlockSpec {
+                id: None,
                 kind: "embed".into(),
                 title: alt_part.to_owned(),
                 props: json!({ "caption": alt_part, "uri": uri }),
@@ -513,6 +534,7 @@ pub fn parse_markdown_to_sub_blocks(md: &str) -> Vec<SubBlockSpec> {
             .or_else(|| trimmed.strip_prefix("* [ ] "))
         {
             out.push(SubBlockSpec {
+                id: None,
                 kind: "todo".into(),
                 title: String::new(),
                 props: json!({ "checked": false, "text": rest }),
@@ -528,6 +550,7 @@ pub fn parse_markdown_to_sub_blocks(md: &str) -> Vec<SubBlockSpec> {
             .or_else(|| trimmed.strip_prefix("* [x] "))
         {
             out.push(SubBlockSpec {
+                id: None,
                 kind: "todo".into(),
                 title: String::new(),
                 props: json!({ "checked": true, "text": rest }),
@@ -543,6 +566,7 @@ pub fn parse_markdown_to_sub_blocks(md: &str) -> Vec<SubBlockSpec> {
             .or_else(|| trimmed.strip_prefix("* "))
         {
             out.push(SubBlockSpec {
+                id: None,
                 kind: "list_item".into(),
                 title: String::new(),
                 props: json!({ "style": "bullet", "text": rest }),
@@ -559,6 +583,7 @@ pub fn parse_markdown_to_sub_blocks(md: &str) -> Vec<SubBlockSpec> {
             && trimmed[..dot_pos].bytes().all(|b| b.is_ascii_digit())
         {
             out.push(SubBlockSpec {
+                id: None,
                 kind: "list_item".into(),
                 title: String::new(),
                 props: json!({ "style": "numbered", "text": &trimmed[dot_pos + 2..] }),
@@ -581,6 +606,7 @@ pub fn parse_markdown_to_sub_blocks(md: &str) -> Vec<SubBlockSpec> {
                 }
             }
             out.push(SubBlockSpec {
+                id: None,
                 kind: "quote".into(),
                 title: String::new(),
                 props: json!({ "text": q.join("\n") }),
@@ -609,6 +635,7 @@ pub fn parse_markdown_to_sub_blocks(md: &str) -> Vec<SubBlockSpec> {
             i += 1;
         }
         out.push(SubBlockSpec {
+            id: None,
             kind: "paragraph".into(),
             title: String::new(),
             props: json!({ "text": para.join("\n") }),
@@ -742,7 +769,7 @@ pub fn render_sub_block_markdown_checked(conn: &Connection, b: &BlockView) -> St
 }
 
 pub fn render_doc_markdown(conn: &Connection, doc_id: BlockId) -> Result<String> {
-    let children = list_blocks(conn, Some(Some(doc_id)), None, None, false)?;
+    let children = list_blocks(conn, Some(Some(doc_id)), None, None, false, true)?;
     let parts: Vec<String> = children
         .iter()
         .map(|b| render_sub_block_markdown_checked(conn, b))
@@ -881,6 +908,7 @@ pub fn list_blocks(
     kind_filter: Option<&str>,
     query_filter: Option<&str>,
     recursive: bool,
+    include_sub_blocks: bool,
 ) -> Result<Vec<BlockView>> {
     let mut comment_counts: HashMap<BlockId, (usize, usize)> = HashMap::new();
     {
@@ -977,6 +1005,12 @@ pub fn list_blocks(
         if let Some(kf) = kind_filter
             && !kf.is_empty()
             && b.kind != kf
+        {
+            continue;
+        }
+        if !include_sub_blocks
+            && kind_filter.is_none_or(|kf| !SUB_BLOCK_KINDS.contains(&kf))
+            && SUB_BLOCK_KINDS.contains(&b.kind.as_str())
         {
             continue;
         }
@@ -1118,15 +1152,27 @@ pub struct CreateBlockParams {
 }
 
 pub fn create_block(tx: &mut DbTx<'_>, params_in: CreateBlockParams) -> Result<BlockView> {
+    create_block_inner(tx, params_in, true, None)
+}
+
+fn create_block_inner(
+    tx: &mut DbTx<'_>,
+    params_in: CreateBlockParams,
+    init_artifact: bool,
+    explicit_order_key: Option<String>,
+) -> Result<BlockView> {
     validate_block_kind(&params_in.kind)?;
     let id = BlockId::new()?;
     let now = crate::utc::now_ms();
-    let order_key = resolve_order_key_for_parent(
-        tx.conn,
-        params_in.parent_id,
-        params_in.after_id,
-        params_in.before_id,
-    )?;
+    let order_key = match explicit_order_key {
+        Some(k) => k,
+        None => resolve_order_key_for_parent(
+            tx.conn,
+            params_in.parent_id,
+            params_in.after_id,
+            params_in.before_id,
+        )?,
+    };
 
     let mut props_obj = match params_in.props {
         Value::Object(m) => m,
@@ -1151,27 +1197,29 @@ pub fn create_block(tx: &mut DbTx<'_>, params_in: CreateBlockParams) -> Result<B
         props_obj.insert("artifact_type".into(), json!(art_type));
         props_obj.insert("vfs_dir".into(), json!(dir));
         vfs_path_opt = Some(dir);
-        if initial_artifact_files.is_empty() {
-            let (entry, starter) = starter_artifact_files(&art_type, &params_in.title);
-            props_obj
-                .entry("entry".to_owned())
-                .or_insert_with(|| json!(entry));
-            initial_artifact_files = starter;
-        } else if !props_obj.contains_key("entry") {
-            let default_entry = if initial_artifact_files.contains_key("index.html") {
-                "index.html".to_owned()
-            } else if initial_artifact_files.contains_key("deck.json") {
-                "deck.json".to_owned()
-            } else if initial_artifact_files.contains_key("README.md") {
-                "README.md".to_owned()
-            } else {
-                initial_artifact_files
-                    .keys()
-                    .next()
-                    .cloned()
-                    .unwrap_or_else(|| "index.html".into())
-            };
-            props_obj.insert("entry".into(), json!(default_entry));
+        if init_artifact {
+            if initial_artifact_files.is_empty() {
+                let (entry, starter) = starter_artifact_files(&art_type, &params_in.title);
+                props_obj
+                    .entry("entry".to_owned())
+                    .or_insert_with(|| json!(entry));
+                initial_artifact_files = starter;
+            } else if !props_obj.contains_key("entry") {
+                let default_entry = if initial_artifact_files.contains_key("index.html") {
+                    "index.html".to_owned()
+                } else if initial_artifact_files.contains_key("deck.json") {
+                    "deck.json".to_owned()
+                } else if initial_artifact_files.contains_key("README.md") {
+                    "README.md".to_owned()
+                } else {
+                    initial_artifact_files
+                        .keys()
+                        .next()
+                        .cloned()
+                        .unwrap_or_else(|| "index.html".into())
+                };
+                props_obj.insert("entry".into(), json!(default_entry));
+            }
         }
     } else if params_in.kind == "file" {
         let fname = params_in
@@ -1252,10 +1300,28 @@ pub fn create_block(tx: &mut DbTx<'_>, params_in: CreateBlockParams) -> Result<B
         props_obj
             .entry("mime_type".to_owned())
             .or_insert_with(|| json!(mime));
-    } else if let Some(ref hex) = params_in.blob_hash
-        && let Ok(h) = blobs::hex_decode_32(hex)
-    {
-        blob_hash_bytes = Some(h);
+    } else {
+        if params_in.kind == "embed" && vfs_path_opt.is_none()
+            && let Some(uri) = props_obj.get("uri").and_then(Value::as_str)
+            && let Some(raw_vp) = uri.strip_prefix("vfs://").and_then(|s| s.split(['?', '#']).next())
+            && !raw_vp.trim().is_empty()
+            && let Ok(norm) = vfs::normalize_path(raw_vp)
+        {
+            vfs_path_opt = Some(norm);
+        }
+        if let Some(ref hex) = params_in.blob_hash
+            && let Ok(h) = blobs::hex_decode_32(hex)
+        {
+            blob_hash_bytes = Some(h);
+        } else if params_in.kind == "embed"
+            && let Some(ref vp) = vfs_path_opt
+            && let Ok(Some(info)) = vfs::stat(tx.conn, vp)
+            && info.entry_type == "file"
+            && let Some(hex) = info.content_hash.as_deref()
+            && let Ok(h) = blobs::hex_decode_32(hex)
+        {
+            blob_hash_bytes = Some(h);
+        }
     }
 
     let title = if params_in.title.trim().is_empty() && params_in.kind == "file" {
@@ -1301,7 +1367,7 @@ pub fn create_block(tx: &mut DbTx<'_>, params_in: CreateBlockParams) -> Result<B
         srev
     ])?;
 
-    if params_in.kind == "artifact" {
+    if params_in.kind == "artifact" && init_artifact {
         let dir = vfs_path_opt
             .as_deref()
             .unwrap_or("")
@@ -1518,95 +1584,199 @@ pub fn update_block(
         None
     };
     if let Some(specs) = next_children {
-        // In-place diff update so existing doc sub-block IDs stay stable across edits (preserving paragraph comment anchors).
-        let old_children = list_blocks(tx.conn, Some(Some(id)), None, None, false)?;
-        let shared_len = old_children.len().min(specs.len());
-        let mut prev_order: Option<String> = None;
+        // Stable ID-preserving diff update: match by explicit `spec.id` (same kind), then
+        // positional same-kind fallback, then content-equal unclaimed fallback. `blocks.kind`
+        // remains immutable — a kind change replaces the sub-block with a fresh ID.
+        let old_children = list_blocks(tx.conn, Some(Some(id)), None, None, false, true)?;
+        let old_by_id: HashMap<BlockId, usize> = old_children
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
+        let mut claimed = vec![false; old_children.len()];
+        let mut matched: Vec<Option<usize>> = vec![None; specs.len()];
 
-        for idx in 0..shared_len {
-            let old = &old_children[idx];
-            let spec = &specs[idx];
-            validate_block_kind(&spec.kind)?;
-            let next_order = if prev_order
-                .as_deref()
-                .is_none_or(|p| p < old.order_key.as_str())
+        // Pass 1: explicit spec.id with matching kind
+        for (si, spec) in specs.iter().enumerate() {
+            if let Some(sid) = spec.id
+                && let Some(&oi) = old_by_id.get(&sid)
+                && !claimed[oi]
+                && old_children[oi].kind == spec.kind
             {
-                old.order_key.clone()
+                claimed[oi] = true;
+                matched[si] = Some(oi);
+            }
+        }
+        // Pass 2: exact content match for unclaimed same-kind specs (preserves IDs on top-insert in Markdown!)
+        for (si, spec) in specs.iter().enumerate() {
+            if matched[si].is_some() || spec.id.is_some() {
+                continue;
+            }
+            let norm_props = if spec.props.is_object() {
+                &spec.props
             } else {
-                order_between(prev_order.as_deref(), None)
+                &Value::Null
             };
-            prev_order = Some(next_order.clone());
+            if let Some(oi) = old_children.iter().enumerate().position(|(i, old)| {
+                !claimed[i]
+                    && old.kind == spec.kind
+                    && old.title == spec.title.trim()
+                    && (norm_props.is_object() && &old.props == norm_props
+                        || (!norm_props.is_object() && old.props == json!({})))
+            }) {
+                claimed[oi] = true;
+                matched[si] = Some(oi);
+            }
+        }
+        // Pass 3: positional same-kind fallback
+        for (si, spec) in specs.iter().enumerate() {
+            if matched[si].is_some() {
+                continue;
+            }
+            if si < old_children.len() && !claimed[si] && old_children[si].kind == spec.kind {
+                claimed[si] = true;
+                matched[si] = Some(si);
+            }
+        }
 
-            let encoded_props = serde_json::to_string(&spec.props)
-                .map_err(|e| Error::bad(e.to_string()))?;
-            let blob_bytes = match spec.blob_hash.as_deref() {
-                Some(h) if !h.trim().is_empty() => Some(blobs::hex_decode_32(h)?),
-                _ => None,
+        let mut prev_order: Option<String> = None;
+        let mut any_child_changed = false;
+
+        for (si, spec) in specs.into_iter().enumerate() {
+            validate_block_kind(&spec.kind)?;
+            let norm_props = if spec.props.is_object() {
+                spec.props
+            } else {
+                json!({})
             };
-            let vfs_opt = match spec.vfs_path.as_deref() {
+            let mut vfs_opt = match spec.vfs_path.as_deref() {
                 Some(vp) if !vp.trim().is_empty() => Some(vfs::normalize_path(vp)?),
                 _ => None,
             };
-            let need_update = old.kind != spec.kind
-                || old.title != spec.title
-                || old.props != spec.props
-                || old.blob_hash != spec.blob_hash
-                || old.vfs_path != vfs_opt
-                || old.order_key != next_order;
-            if need_update {
-                let ts = tx.tick_hlc()?;
-                let srev = next_catalog_rev(tx.conn)?;
-                tx.prepare_cached(
-                    "UPDATE blocks
-                     SET kind=?2, title=?3, title_ts=?4, props_json=?5, props_ts=?4,
-                         blob_hash=?6, vfs_path=?7, order_key=?8, order_ts=?4,
-                         updated_at=?9, sync_rev=?10
-                     WHERE id=?1 AND deleted=0",
-                )?
-                .execute(params![
-                    old.id,
-                    &spec.kind,
-                    spec.title.trim(),
-                    &ts,
-                    &encoded_props,
-                    blob_bytes.as_ref().map(|b| b.as_slice()),
-                    vfs_opt.as_deref(),
-                    &next_order,
-                    now,
-                    srev
-                ])?;
-                recompute_and_store_block_hash(tx, old.id)?;
+            if spec.kind == "embed"
+                && vfs_opt.is_none()
+                && let Some(uri) = norm_props.get("uri").and_then(Value::as_str)
+                && let Some(raw_vp) =
+                    uri.strip_prefix("vfs://").and_then(|s| s.split(['?', '#']).next())
+                && !raw_vp.trim().is_empty()
+                && let Ok(norm) = vfs::normalize_path(raw_vp)
+            {
+                vfs_opt = Some(norm);
+            }
+
+            // Look ahead for the next matched old child whose order_key is strictly after prev_order
+            let next_anchor: Option<&str> = matched[si + 1..]
+                .iter()
+                .flatten()
+                .map(|&oi| old_children[oi].order_key.as_str())
+                .find(|k| prev_order.as_deref().is_none_or(|p| p < *k));
+
+            if let Some(oi) = matched[si] {
+                let old = &old_children[oi];
+                let mut blob_bytes = match spec.blob_hash.as_deref() {
+                    Some(h) if !h.trim().is_empty() => Some(blobs::hex_decode_32(h)?),
+                    _ => None,
+                };
+                if blob_bytes.is_none() && spec.kind == "embed" {
+                    if let Some(ref vp) = vfs_opt
+                        && let Ok(Some(info)) = vfs::stat(tx.conn, vp)
+                        && info.entry_type == "file"
+                        && let Some(hex) = info.content_hash.as_deref()
+                        && let Ok(h) = blobs::hex_decode_32(hex)
+                    {
+                        blob_bytes = Some(h);
+                    } else if old.vfs_path == vfs_opt
+                        && let Some(ref old_h) = old.blob_hash
+                        && let Ok(h) = blobs::hex_decode_32(old_h)
+                    {
+                        // Preserve frozen blob_hash fallback if the VFS file was deleted
+                        blob_bytes = Some(h);
+                    }
+                }
+                let norm_blob_hex = blob_bytes.as_ref().map(|b| blobs::hex_encode(b));
+
+                let can_keep_order = prev_order
+                    .as_deref()
+                    .is_none_or(|p| p < old.order_key.as_str())
+                    && next_anchor.is_none_or(|hi| old.order_key.as_str() < hi);
+                let next_order = if can_keep_order {
+                    old.order_key.clone()
+                } else {
+                    order_between(prev_order.as_deref(), next_anchor)
+                };
+                prev_order = Some(next_order.clone());
+
+                let clean_title = spec.title.trim();
+                let need_update = old.title != clean_title
+                    || old.props != norm_props
+                    || old.blob_hash != norm_blob_hex
+                    || old.vfs_path != vfs_opt
+                    || old.order_key != next_order;
+                if need_update {
+                    let encoded_props = serde_json::to_string(&norm_props)
+                        .map_err(|e| Error::bad(e.to_string()))?;
+                    let ts = tx.tick_hlc()?;
+                    let srev = next_catalog_rev(tx.conn)?;
+                    tx.prepare_cached(
+                        "UPDATE blocks
+                         SET title=?2, title_ts=?3, props_json=?4, props_ts=?3,
+                             blob_hash=?5, vfs_path=?6, order_key=?7, order_ts=?3,
+                             updated_at=?8, sync_rev=?9
+                         WHERE id=?1 AND deleted=0",
+                    )?
+                    .execute(params![
+                        old.id,
+                        clean_title,
+                        &ts,
+                        &encoded_props,
+                        blob_bytes.as_ref().map(|b| b.as_slice()),
+                        vfs_opt.as_deref(),
+                        &next_order,
+                        now,
+                        srev
+                    ])?;
+                    recompute_and_store_block_hash(tx, old.id)?;
+                    any_child_changed = true;
+                }
+            } else {
+                let next_order = order_between(prev_order.as_deref(), next_anchor);
+                prev_order = Some(next_order.clone());
+                create_block_inner(
+                    tx,
+                    CreateBlockParams {
+                        kind: spec.kind,
+                        title: spec.title,
+                        parent_id: Some(id),
+                        after_id: None,
+                        before_id: None,
+                        props: norm_props,
+                        markdown: None,
+                        children: Vec::new(),
+                        file_bytes: None,
+                        blob_hash: spec.blob_hash,
+                        filename: None,
+                        mime_type: None,
+                        vfs_path: vfs_opt,
+                        files: BTreeMap::new(),
+                        layout: None,
+                        branch_id: None,
+                    },
+                    true,
+                    Some(next_order),
+                )?;
+                any_child_changed = true;
             }
         }
-        // Append extra new sub-blocks if specs grew
-        for spec in specs.into_iter().skip(shared_len) {
-            create_block(
-                tx,
-                CreateBlockParams {
-                    kind: spec.kind,
-                    title: spec.title,
-                    parent_id: Some(id),
-                    after_id: None,
-                    before_id: None,
-                    props: spec.props,
-                    markdown: None,
-                    children: Vec::new(),
-                    file_bytes: None,
-                    blob_hash: spec.blob_hash,
-                    filename: None,
-                    mime_type: None,
-                    vfs_path: spec.vfs_path,
-                    files: BTreeMap::new(),
-                    layout: None,
-                    branch_id: None,
-                },
-            )?;
+        // Soft-delete any unclaimed old sub-blocks
+        for (oi, old) in old_children.into_iter().enumerate() {
+            if !claimed[oi] {
+                delete_block(tx, old.id)?;
+                any_child_changed = true;
+            }
         }
-        // Soft-delete surplus old sub-blocks if specs shrank
-        for old in old_children.into_iter().skip(shared_len) {
-            delete_block(tx, old.id)?;
+        if any_child_changed {
+            changed = true;
         }
-        changed = true;
     }
 
     if changed {
@@ -1721,6 +1891,10 @@ pub fn delete_block(tx: &mut DbTx<'_>, id: BlockId) -> Result<bool> {
         return Ok(false);
     };
 
+    if root_blk.kind == "canvas" && root_blk.parent_id.is_none() {
+        return Err(Error::conflict("cannot delete the root canvas"));
+    }
+
     // Recursively collect the full descendant subtree (sub-canvases, docs, files, doc sub-blocks).
     let mut subtree: Vec<(BlockId, String, Option<String>)> =
         vec![(root_blk.id, root_blk.kind.clone(), root_blk.vfs_path.clone())];
@@ -1742,7 +1916,44 @@ pub fn delete_block(tx: &mut DbTx<'_>, id: BlockId) -> Result<bool> {
         }
     }
 
+    let deleted_canvases: Vec<BlockId> = subtree
+        .iter()
+        .filter(|(_, k, _)| k == "canvas")
+        .map(|(bid, _, _)| *bid)
+        .collect();
+    if !deleted_canvases.is_empty() {
+        let total_canvases: i64 = tx
+            .prepare_cached("SELECT count(*) FROM blocks WHERE kind='canvas' AND deleted=0")?
+            .query_row([], |r| r.get(0))?;
+        if total_canvases <= deleted_canvases.len() as i64 {
+            return Err(Error::conflict("cannot delete the last active canvas"));
+        }
+    }
+
     let now = crate::utc::now_ms();
+    if !deleted_canvases.is_empty() {
+        let fallback_canvas = match root_blk.parent_id {
+            Some(pid) => pid,
+            None => ensure_default_canvas(tx)?,
+        };
+        for cid in &deleted_canvases {
+            let ts = tx.tick_hlc()?;
+            let srev = next_catalog_rev(tx.conn)?;
+            tx.prepare_cached(
+                "UPDATE branches
+                 SET canvas_id=?2, canvas_ts=?3, updated_at=max(updated_at,?4), sync_rev=?5
+                 WHERE canvas_id=?1 AND deleted=0",
+            )?
+            .execute(params![
+                cid.as_str(),
+                fallback_canvas.as_str(),
+                &ts,
+                now,
+                srev
+            ])?;
+        }
+    }
+
     let mut any_deleted = false;
     for (bid, kind, vfs_path) in &subtree {
         let ts = tx.tick_hlc()?;
@@ -1824,6 +2035,20 @@ pub fn fork_block(
     new_props.insert("forked_from".into(), json!(src_id));
     let src_vfs_dir = src.vfs_path.clone();
 
+    // For `file` blocks, snapshot the live VFS blob hash (falling back to stored blob_hash) and
+    // detach `vfs_path` so the forked variant never aliases or overwrites the source's VFS path.
+    let mut resolved_blob_hash = src.blob_hash.clone();
+    if src.kind == "file"
+        && let Some(ref vp) = src.vfs_path
+        && let Ok(Some(info)) = vfs::stat(tx.conn, vp)
+        && info.entry_type == "file"
+        && let Some(ref live_h) = info.content_hash
+    {
+        resolved_blob_hash = Some(live_h.clone());
+        new_props.insert("byte_len".into(), json!(info.byte_len));
+        new_props.insert("mime_type".into(), json!(info.mime_type));
+    }
+
     // Place forked variant side-by-side next to the source card on the canvas when a source placement exists.
     let side_layout: Option<PlacementInput> = target_parent.and_then(|cid| {
         tx.conn
@@ -1852,7 +2077,7 @@ pub fn fork_block(
             .flatten()
     });
 
-    let new_block = create_block(
+    let new_block = create_block_inner(
         tx,
         CreateBlockParams {
             kind: src.kind.clone(),
@@ -1864,10 +2089,10 @@ pub fn fork_block(
             markdown: None,
             children: Vec::new(),
             file_bytes: None,
-            blob_hash: src.blob_hash.clone(),
+            blob_hash: resolved_blob_hash,
             filename: None,
             mime_type: None,
-            vfs_path: if src.kind == "artifact" {
+            vfs_path: if src.kind == "artifact" || src.kind == "file" {
                 None
             } else {
                 src.vfs_path.clone()
@@ -1876,8 +2101,11 @@ pub fn fork_block(
             layout: side_layout,
             branch_id,
         },
+        src.kind != "artifact",
+        None,
     )?;
 
+    let mut child_id_map: HashMap<BlockId, BlockId> = HashMap::new();
     if src.kind == "artifact" {
         let src_dir = src_vfs_dir.unwrap_or_else(|| format!("/artifacts/{src_id}"));
         let dst_dir = format!("/artifacts/{}", new_block.id);
@@ -1891,11 +2119,22 @@ pub fn fork_block(
                 branch_id,
                 &format!("Forked from {}", src.title),
             )?;
+        } else {
+            vfs::mkdir(tx, &dst_dir)?;
+            vfs::create_snapshot(
+                tx,
+                &dst_dir,
+                None,
+                branch_id,
+                &format!("Forked from {}", src.title),
+            )?;
         }
+        recompute_and_store_block_hash(tx, new_block.id)?;
     } else if src.kind == "doc" {
-        let children = list_blocks(tx.conn, Some(Some(src_id)), None, None, false)?;
+        let children = list_blocks(tx.conn, Some(Some(src_id)), None, None, false, true)?;
         for child in children {
-            create_block(
+            let old_cid = child.id;
+            let new_child = create_block(
                 tx,
                 CreateBlockParams {
                     kind: child.kind,
@@ -1916,13 +2155,47 @@ pub fn fork_block(
                     branch_id,
                 },
             )?;
+            child_id_map.insert(old_cid, new_child.id);
         }
         recompute_and_store_block_hash(tx, new_block.id)?;
     }
 
     if copy_comments {
         for c in list_comments(tx.conn, src_id, Some("open"))? {
-            add_comment(tx, new_block.id, &c.author, c.anchor, &c.body)?;
+            let mut anchor = c.anchor;
+            if let Some(obj) = anchor.as_object_mut() {
+                for key in ["sub_block_id", "block_id"] {
+                    if let Some(s) = obj.get(key).and_then(Value::as_str)
+                        && let Ok(parsed) = s.parse::<BlockId>()
+                    {
+                        if let Some(&mapped) = child_id_map.get(&parsed) {
+                            obj.insert(key.into(), json!(mapped));
+                        } else if parsed == src_id {
+                            obj.insert(key.into(), json!(new_block.id));
+                        }
+                    }
+                }
+            }
+            add_comment(tx, new_block.id, &c.author, anchor, &c.body)?;
+        }
+        for (&old_cid, &new_cid) in &child_id_map {
+            for c in list_comments(tx.conn, old_cid, Some("open"))? {
+                let mut anchor = c.anchor;
+                if let Some(obj) = anchor.as_object_mut() {
+                    for key in ["sub_block_id", "block_id"] {
+                        if let Some(s) = obj.get(key).and_then(Value::as_str)
+                            && let Ok(parsed) = s.parse::<BlockId>()
+                        {
+                            if let Some(&mapped) = child_id_map.get(&parsed) {
+                                obj.insert(key.into(), json!(mapped));
+                            } else if parsed == src_id {
+                                obj.insert(key.into(), json!(new_block.id));
+                            }
+                        }
+                    }
+                }
+                add_comment(tx, new_cid, &c.author, anchor, &c.body)?;
+            }
         }
     }
     get_block(tx.conn, new_block.id)
@@ -2597,7 +2870,7 @@ pub fn build_block_snapshot_payload(
                 body
             }
             "canvas" => {
-                let kids = list_blocks(conn, Some(Some(block_id)), None, None, false)?;
+                let kids = list_blocks(conn, Some(Some(block_id)), None, None, false, false)?;
                 let mut body = format!("Canvas \"{}\" ({} child blocks)\n", block.title, kids.len());
                 for k in kids.iter().take(40) {
                     body.push_str(&format!("- [{} {}] {}\n", k.kind, k.id, k.title));
@@ -2637,39 +2910,67 @@ pub fn build_block_snapshot_payload(
         )
     })];
 
-    // If a file block holds image/audio/video bytes, include a media block (gracefully degraded if model doesn't support it!)
-    if block.kind == "file"
-        && let Some(mime) = block.props.get("mime_type").and_then(Value::as_str)
-        && let Some(ref bhash) = block.blob_hash
-    {
-        let media_kind = if mime.starts_with("image/") {
-            Some("image")
-        } else if mime.starts_with("audio/") {
-            Some("audio")
-        } else if mime.starts_with("video/") {
-            Some("video")
+    // Collect all referenced blob hashes for GC pinning (so frozen pointer assets survive VFS/doc edits).
+    let mut pinned_blobs: Vec<String> = Vec::new();
+    let mut resolved_block_blob = block.blob_hash.clone();
+
+    // If a file block holds image/audio/video bytes, prefer live VFS file over cached `block.blob_hash`.
+    if block.kind == "file" {
+        let (live_hash_opt, live_mime, live_fname) = if let Some(ref vp) = vfs_path
+            && let Ok(Some(info)) = vfs::stat(conn, vp)
+            && info.entry_type == "file"
+            && info.content_hash.is_some()
+        {
+            (info.content_hash, info.mime_type, info.name)
         } else {
-            None
+            (
+                block.blob_hash.clone(),
+                block
+                    .props
+                    .get("mime_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                block
+                    .props
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&block.title)
+                    .to_owned(),
+            )
         };
-        if let Some(mk) = media_kind {
-            content_blocks.push(json!({
-                "type": mk,
-                "blob_hash": bhash,
-                "mime_type": mime,
-                "filename": block.props.get("filename").and_then(Value::as_str).unwrap_or(&block.title),
-                "vfs_path": vfs_path,
-            }));
+        if let Some(ref bhash) = live_hash_opt {
+            resolved_block_blob = Some(bhash.clone());
+            if !pinned_blobs.contains(bhash) {
+                pinned_blobs.push(bhash.clone());
+            }
+            let media_kind = if live_mime.starts_with("image/") {
+                Some("image")
+            } else if live_mime.starts_with("audio/") {
+                Some("audio")
+            } else if live_mime.starts_with("video/") {
+                Some("video")
+            } else {
+                None
+            };
+            if let Some(mk) = media_kind {
+                content_blocks.push(json!({
+                    "type": mk,
+                    "blob_hash": bhash,
+                    "mime_type": live_mime,
+                    "filename": live_fname,
+                    "vfs_path": vfs_path,
+                }));
+            }
         }
     }
 
-    // Also extract embedded image/audio/video sub-blocks inside `doc` blocks (capped at 6) so vision models see doc images.
+    // Also extract embedded image/audio/video sub-blocks inside `doc` blocks (inline vision capped at 6,
+    // while ALL referenced blobs are recorded in `pinned_blobs` for GC retention).
     if block.kind == "doc" {
-        let children = list_blocks(conn, Some(Some(block.id)), None, None, false)?;
+        let children = list_blocks(conn, Some(Some(block.id)), None, None, false, true)?;
         let mut added = 0usize;
         for ch in children {
-            if added >= 6 {
-                break;
-            }
             if ch.kind != "embed" && ch.kind != "file" {
                 continue;
             }
@@ -2707,6 +3008,12 @@ pub fn build_block_snapshot_payload(
             let Some(bhash) = resolved_hash else {
                 continue;
             };
+            if !pinned_blobs.contains(&bhash) {
+                pinned_blobs.push(bhash.clone());
+            }
+            if added >= 6 {
+                continue;
+            }
             let media_kind = if resolved_mime.starts_with("image/") {
                 Some("image")
             } else if resolved_mime.starts_with("audio/") {
@@ -2739,7 +3046,8 @@ pub fn build_block_snapshot_payload(
         "comments_hash": c_hash,
         "open_comment_count": open_comments.len(),
         "vfs_path": vfs_path,
-        "blob_hash": block.blob_hash,
+        "blob_hash": resolved_block_blob,
+        "pinned_blobs": pinned_blobs,
         "content": content_blocks,
     });
     Ok((payload, live_hash, c_hash))
@@ -2760,16 +3068,22 @@ pub fn insert_context_pointer(
     snapshot_payload: &Value,
     snapshot_hash: &str,
     comments_hash: &str,
+    watch_muted: bool,
 ) -> Result<()> {
     let seq = next_origin_seq(tx, GRAPH_SCOPE, tx.node_id)?;
     let encoded =
         serde_json::to_string(snapshot_payload).map_err(|e| Error::internal(e.to_string()))?;
+    let watch_ts = if watch_muted {
+        tx.tick_hlc()?
+    } else {
+        String::new()
+    };
     tx.prepare_cached(
         "INSERT INTO context_pointers(
             id, commit_id, direction, target_block_id, target_kind, target_title,
             snapshot_payload, snapshot_hash, comments_hash,
             watch_muted, watch_ts, origin_node_id, origin_seq, mut_node_id, mut_seq
-         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,0,'',?10,?11,'',0)",
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'',0)",
     )?
     .execute(params![
         ptr_id,
@@ -2781,6 +3095,8 @@ pub fn insert_context_pointer(
         &encoded,
         snapshot_hash,
         comments_hash,
+        i64::from(watch_muted),
+        &watch_ts,
         tx.node_id,
         seq
     ])?;
@@ -2807,16 +3123,17 @@ pub fn record_commit_observation(
     comments_hash: &str,
     meta: &Value,
 ) -> Result<()> {
-    let existing: Option<(String, String)> = tx
+    // Strictly append-only per (commit_id, scope, target_key): never overwrite an existing
+    // GRAPH_SCOPE origin_seq or cluster graph sync's gapless sequence verification will deadlock.
+    let exists: bool = tx
         .prepare_cached(
-            "SELECT seen_hash, comments_hash FROM commit_observations
-             WHERE commit_id=?1 AND scope=?2 AND target_key=?3",
+            "SELECT EXISTS(
+                SELECT 1 FROM commit_observations
+                WHERE commit_id=?1 AND scope=?2 AND target_key=?3
+             )",
         )?
-        .query_row(params![commit_id, scope, target_key], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .optional()?;
-    if existing.as_ref().is_some_and(|(sh, ch)| sh == seen_hash && ch == comments_hash) {
+        .query_row(params![commit_id, scope, target_key], |r| r.get(0))?;
+    if exists {
         return Ok(());
     }
     let seq = next_origin_seq(tx, GRAPH_SCOPE, tx.node_id)?;
@@ -2825,12 +3142,7 @@ pub fn record_commit_observation(
         "INSERT INTO commit_observations(
             commit_id, scope, target_key, seen_hash, comments_hash, meta_json, origin_node_id, origin_seq
          ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
-         ON CONFLICT(commit_id, scope, target_key) DO UPDATE SET
-            seen_hash=excluded.seen_hash,
-            comments_hash=excluded.comments_hash,
-            meta_json=excluded.meta_json,
-            origin_node_id=excluded.origin_node_id,
-            origin_seq=excluded.origin_seq",
+         ON CONFLICT(commit_id, scope, target_key) DO NOTHING",
     )?
     .execute(params![
         commit_id,
@@ -3153,6 +3465,8 @@ struct ListBlocksQuery {
     q: Option<String>,
     #[serde(default)]
     recursive: bool,
+    #[serde(default)]
+    include_sub_blocks: Option<bool>,
 }
 
 async fn api_list_blocks(
@@ -3167,6 +3481,9 @@ async fn api_list_blocks(
                 .map_err(|e| Error::bad(format!("invalid parent_id: {e}")))?,
         )),
     };
+    let include_sub = q
+        .include_sub_blocks
+        .unwrap_or_else(|| q.recursive || matches!(parent_filter, Some(Some(_))));
     let blocks = app
         .db
         .call(move |s| {
@@ -3176,6 +3493,7 @@ async fn api_list_blocks(
                 q.kind.as_deref(),
                 q.q.as_deref(),
                 q.recursive,
+                include_sub,
             )
         })
         .await?;
@@ -3325,7 +3643,7 @@ async fn api_get_block(State(app): State<App>, Path(id): Path<BlockId>) -> Resul
         .db
         .call(move |s| {
             let block = get_block(&s.conn, id)?;
-            let children = list_blocks(&s.conn, Some(Some(id)), None, None, false)?;
+            let children = list_blocks(&s.conn, Some(Some(id)), None, None, false, true)?;
             let comments = list_comments(&s.conn, id, None)?;
             let placement = match block.parent_id {
                 Some(pid) => get_block_placement(&s.conn, pid.as_str(), id)?,

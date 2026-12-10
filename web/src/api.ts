@@ -431,7 +431,8 @@ export async function importNodeFsToVfs(
 
 /** Save a live non-VFS `file` block into `/files/<filename>` (zero-copy via backend blob_hash). */
 export async function saveBlockToVfs(blockId: string, filename: string): Promise<string> {
-  const safe = (filename || blockId).replace(/[/\\]+/g, "_").trim() || `${blockId}.bin`;
+  const stripped = (filename || blockId).trim().replace(/^\/?files\//, "");
+  const safe = stripped.replace(/[/\\]+/g, "_").trim() || `${blockId}.bin`;
   const target = `/files/${safe}`;
   await apiFetch(`/blocks/${encodeURIComponent(blockId)}`, {
     method: "PATCH",
@@ -459,9 +460,9 @@ export async function saveBlobToVfs(
       bin += String.fromCharCode(...buf.subarray(i, i + CHUNK));
     }
     const b64 = btoa(bin);
-    await apiFetch(`/vfs/file?path=${encodeURIComponent(dest)}`, {
+    await apiFetch(`/vfs/file`, {
       method: "PUT",
-      body: { content_base64: b64, mime_type: mimeType || "application/octet-stream" },
+      body: { path: dest, content_base64: b64, mime_type: mimeType || "application/octet-stream" },
     });
     return dest;
   } finally {

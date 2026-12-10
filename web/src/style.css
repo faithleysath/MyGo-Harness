@@ -5104,8 +5104,9 @@ dialog.ui-dialog[open]:not([data-closing])::backdrop {
 .live-att-preview { display: flex; flex-direction: column; gap: 8px; }
 .live-att-img {
   width: 100%;
-  max-height: 200px;
-  object-fit: cover;
+  max-height: 160px;
+  object-fit: contain;
+  background: var(--surface-2);
   border-radius: var(--r-sm);
   border: var(--hairline) solid var(--border);
 }
@@ -5118,7 +5119,7 @@ dialog.ui-dialog[open]:not([data-closing])::backdrop {
   background: var(--surface-2);
   border: var(--hairline) solid var(--border);
 }
-.live-att-replace { align-self: flex-end; }
+.live-att-replace { flex-shrink: 0; }
 
 /* Plugin Card */
 .live-plugin-body {
@@ -7307,6 +7308,14 @@ th[aria-sort] .vfs-th-btn { color: var(--ink); }
   height: 34px;
   margin-top: 6px;
 }
+.md-embed-pdf {
+  width: 100%;
+  height: 380px;
+  border: 0;
+  border-top: var(--hairline) solid var(--border);
+  background: var(--surface-2);
+  display: block;
+}
 .md-embed-caption {
   display: flex;
   align-items: center;
@@ -7667,11 +7676,21 @@ th[aria-sort] .vfs-th-btn { color: var(--ink); }
   gap: 5px;
   padding: 4px 8px;
   margin: 4px 0 6px;
+  border: 0;
   border-left: 2px solid var(--accent);
   border-radius: 0 var(--r-sm) var(--r-sm) 0;
   background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface-2));
   color: var(--ink);
   font-style: italic;
+  width: 100%;
+  text-align: left;
+}
+.doc-comment-anchor.is-clickable {
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+.doc-comment-anchor.is-clickable:hover {
+  background: color-mix(in srgb, var(--accent-soft) 85%, var(--surface-2));
 }
 .doc-comment-anchor-draft {
   justify-content: space-between;

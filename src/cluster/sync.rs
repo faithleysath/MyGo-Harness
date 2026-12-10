@@ -430,6 +430,11 @@ impl SyncEngine {
                         .iter()
                         .map(|p| p.snapshot_payload.len())
                         .sum::<usize>()
+                    + d.attachments
+                        .iter()
+                        .filter_map(|a| a.blob_data.as_ref())
+                        .map(Vec::len)
+                        .sum::<usize>()
                     > OFFLOAD_BYTES_THRESHOLD
             }
             RpcResp::OAuthRefreshResult {
@@ -904,10 +909,10 @@ impl SyncEngine {
                 Ok(())
             }
         };
+        let can_blob_sessions = peer_gov.acl.data.sessions_read && self_acl.data.sessions_read;
+        let can_blob_catalog = peer_gov.acl.data.catalog_read && self_acl.data.catalog_read;
         let require_blob_read = || {
-            let can_sessions = peer_gov.acl.data.sessions_read && self_acl.data.sessions_read;
-            let can_catalog = peer_gov.acl.data.catalog_read && self_acl.data.catalog_read;
-            if !can_sessions && !can_catalog {
+            if !can_blob_sessions && !can_blob_catalog {
                 Err(Error::forbidden("peer lacks blob read permission"))
             } else {
                 Ok(())
@@ -1112,9 +1117,22 @@ impl SyncEngine {
                         let values = std::iter::repeat_n("(?)", hashes.len())
                             .collect::<Vec<_>>()
                             .join(",");
+                        let scope_clause = match (can_blob_sessions, can_blob_catalog) {
+                            (true, true) => "",
+                            (false, true) => {
+                                " AND EXISTS(SELECT 1 FROM extension_files WHERE content_hash=hash AND deleted=0)"
+                            }
+                            (true, false) => {
+                                " AND (NOT EXISTS(SELECT 1 FROM extension_files WHERE content_hash=hash)
+                                       OR EXISTS(SELECT 1 FROM attachments WHERE content_hash=hash)
+                                       OR EXISTS(SELECT 1 FROM vfs_entries WHERE content_hash=hash)
+                                       OR EXISTS(SELECT 1 FROM blocks WHERE blob_hash=lower(hex(hash))))"
+                            }
+                            (false, false) => " AND 0",
+                        };
                         let sql = format!(
                             "WITH requested(hash) AS (VALUES {values}) SELECT hash FROM requested
-                             WHERE EXISTS(SELECT 1 FROM blobs WHERE content_hash=hash)"
+                             WHERE EXISTS(SELECT 1 FROM blobs WHERE content_hash=hash){scope_clause}"
                         );
                         let mut stmt = s.conn.prepare_cached(&sql)?;
                         let rows =
@@ -1129,6 +1147,14 @@ impl SyncEngine {
                 let byte_len = self
                     .db
                     .call(move |s| {
+                        if !blob_hash_allowed_for_scope(
+                            &s.conn,
+                            &content_hash,
+                            can_blob_sessions,
+                            can_blob_catalog,
+                        )? {
+                            return Err(Error::forbidden("blob hash outside peer data scope"));
+                        }
                         Ok(s.conn
                             .prepare_cached("SELECT byte_len FROM blobs WHERE content_hash=?1")?
                             .query_row([content_hash.as_slice()], |r| r.get::<_, i64>(0))?)
@@ -1149,6 +1175,14 @@ impl SyncEngine {
                 let chunk = self
                     .db
                     .call(move |s| {
+                        if !blob_hash_allowed_for_scope(
+                            &s.conn,
+                            &content_hash,
+                            can_blob_sessions,
+                            can_blob_catalog,
+                        )? {
+                            return Err(Error::forbidden("blob hash outside peer data scope"));
+                        }
                         let (rowid, byte_len): (i64, i64) = s
                             .conn
                             .prepare_cached(
@@ -1788,34 +1822,6 @@ impl SyncEngine {
                     need_graph = true;
                 }
             }
-            if outcome.extensions_changed {
-                // Proactively pull any missing >64 KiB synced extension files so non-HTTP loaders never hit HashMismatch.
-                let missing_ext_blobs: Vec<([u8; 32], i64)> = self
-                    .db
-                    .call(|s| {
-                        let mut st = s.conn.prepare_cached(
-                            "SELECT DISTINCT content_hash, byte_len FROM extension_files
-                             WHERE deleted = 0 AND local_present = 0",
-                        )?;
-                        let rows = st.query_map([], |r| {
-                            let hv: Vec<u8> = r.get(0)?;
-                            let bl: i64 = r.get(1)?;
-                            Ok((hv, bl))
-                        })?;
-                        let mut out = Vec::new();
-                        for row in rows.flatten() {
-                            if let Ok(h) = <[u8; 32]>::try_from(row.0) {
-                                out.push((h, row.1));
-                            }
-                        }
-                        Ok(out)
-                    })
-                    .await
-                    .unwrap_or_default();
-                for (h, bl) in missing_ext_blobs {
-                    let _ = self.ensure_blob_data(h, Some(bl)).await;
-                }
-            }
             if outcome.changed {
                 total_rows += row_count;
             }
@@ -1831,6 +1837,34 @@ impl SyncEngine {
                 break;
             }
             prev_cursor = Some(cur_key);
+        }
+
+        // Self-healing pull: always check for any missing >64 KiB synced extension files after a
+        // catalog sync pass so a transient failure never leaves non-HTTP loaders stuck in HashMismatch.
+        let missing_ext_blobs: Vec<([u8; 32], i64)> = self
+            .db
+            .call(|s| {
+                let mut st = s.conn.prepare_cached(
+                    "SELECT DISTINCT content_hash, byte_len FROM extension_files
+                     WHERE deleted = 0 AND local_present = 0",
+                )?;
+                let rows = st.query_map([], |r| {
+                    let hv: Vec<u8> = r.get(0)?;
+                    let bl: i64 = r.get(1)?;
+                    Ok((hv, bl))
+                })?;
+                let mut out = Vec::new();
+                for row in rows.flatten() {
+                    if let Ok(h) = <[u8; 32]>::try_from(row.0) {
+                        out.push((h, row.1));
+                    }
+                }
+                Ok(out)
+            })
+            .await
+            .unwrap_or_default();
+        for (h, bl) in missing_ext_blobs {
+            let _ = self.ensure_blob_data(h, Some(bl)).await;
         }
 
         Ok((total_rows, caught_up, need_graph))
@@ -2602,6 +2636,13 @@ impl SyncEngine {
         for ids in missing.chunks(ATTACHMENT_HASH_BATCH) {
             self.ensure_attachment_batch(ids).await?;
         }
+        let missing_blobs = self
+            .db
+            .call(move |s| crate::media::missing_branch_context_blobs(&s.conn, bid))
+            .await?;
+        for (h, bl) in missing_blobs {
+            let _ = self.ensure_blob_data(h, bl).await;
+        }
         Ok(())
     }
 
@@ -2904,6 +2945,31 @@ fn publish_catalog_merge(s: &mut Store, outcome: &ledger::CatalogMergeOutcome) -
         s.publish_global("graph.changed", json!({}));
     }
     Ok(())
+}
+
+fn blob_hash_allowed_for_scope(
+    conn: &rusqlite::Connection,
+    content_hash: &[u8; 32],
+    can_sessions: bool,
+    can_catalog: bool,
+) -> Result<bool> {
+    match (can_sessions, can_catalog) {
+        (true, true) => Ok(true),
+        (false, false) => Ok(false),
+        (false, true) => Ok(conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM extension_files WHERE content_hash=?1 AND deleted=0)",
+            )?
+            .query_row([content_hash.as_slice()], |r| r.get(0))?),
+        (true, false) => Ok(conn
+            .prepare_cached(
+                "SELECT NOT EXISTS(SELECT 1 FROM extension_files WHERE content_hash=?1)
+                     OR EXISTS(SELECT 1 FROM attachments WHERE content_hash=?1)
+                     OR EXISTS(SELECT 1 FROM vfs_entries WHERE content_hash=?1)
+                     OR EXISTS(SELECT 1 FROM blocks WHERE blob_hash=lower(hex(?1)))",
+            )?
+            .query_row([content_hash.as_slice()], |r| r.get(0))?),
+    }
 }
 
 fn publish_graph_merge(s: &mut Store, outcome: &ledger::GraphMergeOutcome) -> Result<()> {

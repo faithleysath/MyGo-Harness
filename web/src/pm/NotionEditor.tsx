@@ -1,7 +1,7 @@
 import { toggleMark } from "prosemirror-commands";
 import type { Node as PMNode } from "prosemirror-model";
-import { EditorState, TextSelection } from "prosemirror-state";
-import { EditorView } from "prosemirror-view";
+import { EditorState, Plugin, PluginKey, TextSelection } from "prosemirror-state";
+import { Decoration, DecorationSet, EditorView } from "prosemirror-view";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { apiFetch, errorMessage } from "../api.ts";
 import { useI18n } from "../i18n.ts";
@@ -32,6 +32,40 @@ import {
 } from "./plugins.ts";
 import { notionSchema as S } from "./schema.ts";
 
+const anchorHighlightKey = new PluginKey<{ from: number; to: number } | null>("anchorHighlight");
+
+function buildAnchorHighlightPlugin(): Plugin {
+  return new Plugin<{ from: number; to: number } | null>({
+    key: anchorHighlightKey,
+    state: {
+      init: () => null,
+      apply(tr, prev) {
+        const meta = tr.getMeta(anchorHighlightKey);
+        if (meta !== undefined) return meta;
+        if (!prev) return null;
+        if (tr.docChanged) {
+          const from = tr.mapping.map(prev.from);
+          const to = tr.mapping.map(prev.to);
+          return to > from ? { from, to } : null;
+        }
+        return prev;
+      },
+    },
+    props: {
+      decorations(state) {
+        const range = anchorHighlightKey.getState(state);
+        if (!range) return null;
+        if (range.from < 0 || range.to > state.doc.content.size || range.to <= range.from) {
+          return null;
+        }
+        return DecorationSet.create(state.doc, [
+          Decoration.node(range.from, range.to, { class: "is-jump-highlight" }),
+        ]);
+      },
+    },
+  });
+}
+
 export interface PmMentionSignal {
   kind: "/" | "@";
   from: number;
@@ -54,9 +88,20 @@ export interface NotionEditorHandle {
     vfsPath?: string | null;
     blobHash?: string | null;
   }) => void;
+  replaceRangeWithEmbed: (
+    from: number,
+    to: number,
+    attrs: {
+      uri: string;
+      caption: string;
+      vfsPath?: string | null;
+      blobHash?: string | null;
+    }
+  ) => void;
   replaceRange: (from: number, to: number, text: string) => void;
   insertAtCaret: (text: string) => void;
   openInsertMenu: (anchorRect?: DOMRect) => void;
+  scrollToAnchor: (opts: { subBlockId?: string; blockIndex?: number; quote?: string }) => boolean;
 }
 
 export interface NotionEditorProps {
@@ -88,6 +133,7 @@ export interface NotionEditorProps {
     type: "text" | "block";
     quote?: string;
     block_index?: number;
+    sub_block_id?: string;
   }) => void;
   editorRef?: { current: NotionEditorHandle | null };
   onToast?: (text: string, tone?: "default" | "ok" | "danger") => void;
@@ -472,15 +518,18 @@ export function NotionEditor({
         const end = $from.after(1);
         const para = S.nodes.paragraph.create();
         tr.replaceWith(start, end, [node, para]);
-        tr.setSelection(TextSelection.create(tr.doc, Math.min(start + node.nodeSize + 1, tr.doc.content.size)));
+        const targetPos = Math.min(start + node.nodeSize + 1, tr.doc.content.size);
+        tr.setSelection(TextSelection.near(tr.doc.resolve(targetPos), 1));
       } else {
         const insertPos = $from.depth >= 1 ? $from.after(1) : state.doc.content.size;
         tr.insert(insertPos, node);
         const afterEmbed = insertPos + node.nodeSize;
-        if (afterEmbed >= tr.doc.content.size) {
+        const nextNode = afterEmbed < tr.doc.content.size ? tr.doc.nodeAt(afterEmbed) : null;
+        if (!nextNode || !nextNode.isTextblock) {
           tr.insert(afterEmbed, S.nodes.paragraph.create());
         }
-        tr.setSelection(TextSelection.create(tr.doc, Math.min(afterEmbed + 1, tr.doc.content.size)));
+        const targetPos = Math.min(afterEmbed + 1, tr.doc.content.size);
+        tr.setSelection(TextSelection.near(tr.doc.resolve(targetPos), 1));
       }
       view.dispatch(tr.scrollIntoView());
       view.focus();
@@ -765,6 +814,7 @@ export function NotionEditor({
             ? () => (localeRef.current === "zh" ? "输入 '/' 插入块…" : "Type '/' for commands…")
             : undefined
         ),
+        buildAnchorHighlightPlugin(),
       ],
     });
 
@@ -894,6 +944,7 @@ export function NotionEditor({
         const files = e.dataTransfer?.files;
         if (files && files.length > 0) {
           e.preventDefault();
+          e.stopPropagation();
           void uploadAndInsertFiles(Array.from(files), null);
           return true;
         }
@@ -937,6 +988,39 @@ export function NotionEditor({
         view.updateState(view.state.apply(tr));
       },
       insertEmbed: (attrs) => insertEmbedNode(attrs, null),
+      replaceRangeWithEmbed: (from, to, attrs) => {
+        const view = viewRef.current;
+        if (!view) return;
+        const safeFrom = Math.max(0, Math.min(from, view.state.doc.content.size));
+        const safeTo = Math.max(safeFrom, Math.min(to, view.state.doc.content.size));
+        const tr = view.state.tr.delete(safeFrom, safeTo);
+        const node = S.nodes.embed.create({
+          uri: attrs.uri,
+          caption: attrs.caption,
+          vfsPath: attrs.vfsPath ?? null,
+          blobHash: attrs.blobHash ?? null,
+        });
+        const $pos = tr.doc.resolve(Math.min(safeFrom, tr.doc.content.size));
+        if ($pos.parent.type === S.nodes.paragraph && $pos.parent.content.size === 0 && $pos.depth === 1) {
+          const start = $pos.before(1);
+          const end = $pos.after(1);
+          tr.replaceWith(start, end, [node, S.nodes.paragraph.create()]);
+          const selPos = Math.min(start + node.nodeSize + 1, tr.doc.content.size);
+          tr.setSelection(TextSelection.near(tr.doc.resolve(selPos), 1));
+        } else {
+          const insertPos = $pos.depth >= 1 ? $pos.after(1) : tr.doc.content.size;
+          tr.insert(insertPos, node);
+          const afterEmbed = insertPos + node.nodeSize;
+          const nextNode = afterEmbed < tr.doc.content.size ? tr.doc.nodeAt(afterEmbed) : null;
+          if (!nextNode || !nextNode.isTextblock) {
+            tr.insert(afterEmbed, S.nodes.paragraph.create());
+          }
+          const selPos = Math.min(afterEmbed + 1, tr.doc.content.size);
+          tr.setSelection(TextSelection.near(tr.doc.resolve(selPos), 1));
+        }
+        view.dispatch(tr.scrollIntoView());
+        view.focus();
+      },
       replaceRange: (from, to, text) => {
         const view = viewRef.current;
         if (!view) return;
@@ -952,6 +1036,58 @@ export function NotionEditor({
         const tr = view.state.tr.insertText(text);
         view.dispatch(tr.scrollIntoView());
         view.focus();
+      },
+      scrollToAnchor: ({ subBlockId, blockIndex, quote }) => {
+        const view = viewRef.current;
+        if (!view) return false;
+        let matchRange: { from: number; to: number } | null = null;
+        if (subBlockId) {
+          view.state.doc.descendants((node, pos) => {
+            if (matchRange) return false;
+            if (node.attrs && node.attrs.blockId === subBlockId) {
+              matchRange = { from: pos, to: pos + node.nodeSize };
+              return false;
+            }
+            return true;
+          });
+        }
+        if (!matchRange && quote && quote.trim()) {
+          const needle = quote.trim().toLowerCase();
+          view.state.doc.forEach((node, offset) => {
+            if (matchRange) return;
+            if (node.textContent.toLowerCase().includes(needle)) {
+              matchRange = { from: offset, to: offset + node.nodeSize };
+            }
+          });
+        }
+        if (!matchRange && typeof blockIndex === "number" && blockIndex >= 0 && blockIndex < view.state.doc.childCount) {
+          let idx = 0;
+          view.state.doc.forEach((node, offset) => {
+            if (idx === blockIndex) {
+              matchRange = { from: offset, to: offset + node.nodeSize };
+            }
+            idx += 1;
+          });
+        }
+        if (!matchRange) return false;
+        const { from, to } = matchRange as { from: number; to: number };
+        const tr = view.state.tr.setMeta(anchorHighlightKey, { from, to }).setMeta("addToHistory", false);
+        view.dispatch(tr);
+        const domNode = view.nodeDOM(from);
+        if (domNode instanceof HTMLElement) {
+          domNode.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+        window.setTimeout(() => {
+          const curView = viewRef.current;
+          if (!curView) return;
+          const curRange = anchorHighlightKey.getState(curView.state);
+          if (curRange && curRange.from === from && curRange.to === to) {
+            curView.dispatch(
+              curView.state.tr.setMeta(anchorHighlightKey, null).setMeta("addToHistory", false)
+            );
+          }
+        }, 2000);
+        return true;
       },
       openInsertMenu: (anchorRect?: DOMRect) => {
         const view = viewRef.current;
@@ -1435,10 +1571,16 @@ export function NotionEditor({
                       const { from, to, $from } = v.state.selection;
                       const quote = v.state.doc.textBetween(from, to, " ").trim().slice(0, 180);
                       const blockIndex = $from.depth >= 1 ? $from.index(0) : 0;
+                      const topNode = $from.depth >= 1 ? $from.node(1) : null;
+                      const subBlockId =
+                        typeof topNode?.attrs?.blockId === "string" && topNode.attrs.blockId
+                          ? topNode.attrs.blockId
+                          : undefined;
                       onCommentAnchor({
                         type: "text",
                         quote: quote || undefined,
                         block_index: blockIndex,
+                        ...(subBlockId ? { sub_block_id: subBlockId } : {}),
                       });
                     }}
                   >
@@ -1524,14 +1666,20 @@ export function NotionEditor({
                 const v = viewRef.current;
                 const idx = blockMenu.idx;
                 let quote = "";
+                let subBlockId: string | undefined;
                 if (v && idx >= 0 && idx < v.state.doc.childCount) {
-                  quote = v.state.doc.child(idx).textContent.trim().slice(0, 180);
+                  const child = v.state.doc.child(idx);
+                  quote = child.textContent.trim().slice(0, 180);
+                  if (typeof child.attrs?.blockId === "string" && child.attrs.blockId) {
+                    subBlockId = child.attrs.blockId;
+                  }
                 }
                 setBlockMenu(null);
                 onCommentAnchor({
                   type: "block",
                   quote: quote || undefined,
                   block_index: idx,
+                  ...(subBlockId ? { sub_block_id: subBlockId } : {}),
                 });
               }}
             >

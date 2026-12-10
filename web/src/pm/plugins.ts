@@ -918,7 +918,14 @@ export function duplicateTopLevelBlock(view: EditorView, idx: number): boolean {
   if (idx < 0 || idx >= doc.childCount) return false;
   let pos = 0;
   for (let i = 0; i <= idx; i++) pos += doc.child(i).nodeSize;
-  const clone = doc.child(idx).copy(doc.child(idx).content);
+  const orig = doc.child(idx);
+  const stripBlockIds = (n: typeof orig): typeof orig => {
+    const nextAttrs = "blockId" in n.attrs ? { ...n.attrs, blockId: null } : n.attrs;
+    const kids: typeof orig[] = [];
+    n.forEach((c) => kids.push(c.isLeaf ? c : stripBlockIds(c)));
+    return n.type.create(nextAttrs, kids.length ? kids : n.content, n.marks);
+  };
+  const clone = stripBlockIds(orig);
   view.dispatch(view.state.tr.insert(pos, clone).scrollIntoView());
   return true;
 }

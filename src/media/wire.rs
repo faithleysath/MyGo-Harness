@@ -368,6 +368,7 @@ pub(super) struct Page {
     attachments: AttachmentLookups,
     pub(super) json: Vec<u8>,
     pub(super) blobs: Vec<(usize, AttachmentBlob)>,
+    pub(super) degraded_missing_blob: bool,
     pub(super) defer_cache_marks: bool,
     pub(super) cache_marks: Vec<usize>,
     pub(super) last_mark_suffix_len: usize,
@@ -379,6 +380,7 @@ impl Page {
             json,
             attachments: AttachmentLookups::default(),
             blobs: Vec::new(),
+            degraded_missing_blob: false,
             defer_cache_marks,
             cache_marks: Vec::new(),
             last_mark_suffix_len: 0,
@@ -1075,7 +1077,10 @@ impl History {
              WHERE c.branch_id=? AND c.position>? AND c.position<=? ORDER BY c.position LIMIT (?+0)",
         )?;
         loop {
-            if !page.blobs.is_empty() || base_len + page.json.len() >= MAX_MEMO_BRANCH_BYTES {
+            if !page.blobs.is_empty()
+                || page.degraded_missing_blob
+                || base_len + page.json.len() >= MAX_MEMO_BRANCH_BYTES
+            {
                 // Publish only a complete, media-free Items boundary, never the middle of a tool turn.
                 let checkpoint = if let Some((end, bytes, messages)) = safe {
                     let head = conn
@@ -1136,6 +1141,7 @@ impl History {
                     batch_end,
                     MAX_MEMO_BRANCH_BYTES - base_len,
                 )? || !page.blobs.is_empty()
+                    || page.degraded_missing_blob
                     || base_len + page.json.len() >= MAX_MEMO_BRANCH_BYTES
                 {
                     break;
@@ -1485,6 +1491,7 @@ pub(crate) async fn messages_input(db: Db, mut req: WireRequest) -> Result<Built
                 defer_cache_marks: false,
                 cache_marks: Vec::new(),
                 last_mark_suffix_len: 0,
+                degraded_missing_blob: delta_page.degraded_missing_blob,
             };
             let verified_base = Arc::downgrade(&next.base_hashes);
             let next = Some(*next);

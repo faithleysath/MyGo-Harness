@@ -169,6 +169,10 @@ export function DocPageView({
     setSaveState("idle");
     setLoading(true);
     setErr("");
+    setPendingAnchor(null);
+    setCommentDraft("");
+    setReplyingId(null);
+    setReplyDraft("");
 
     apiFetch<BlockDetailResp>(`/blocks/${encodeURIComponent(docId)}`)
       .then((res) => {
@@ -211,19 +215,18 @@ export function DocPageView({
   }, [docId]);
 
   // External sync (e.g., AI updated this doc, or another peer synced it) — NEVER echoes our own save!
+  // Always refresh comments even when the doc body has unsaved local edits.
   useEffect(() => {
     if (refreshNonce <= 0) return;
-    if (savingRef.current || editSeqRef.current > savedSeqRef.current) return;
 
     let alive = true;
     apiFetch<BlockDetailResp>(`/blocks/${encodeURIComponent(docId)}`)
       .then((res) => {
         if (!alive) return;
         setComments(res.comments || []);
+        if (savingRef.current || editSeqRef.current > savedSeqRef.current) return;
         // Self-echo guard: if hash matches what we already have, DO NOT touch ProseMirror or cursor!
         if (res.block.content_hash === lastSyncedHashRef.current) return;
-        // Double-check user didn't start typing while GET was in flight
-        if (savingRef.current || editSeqRef.current > savedSeqRef.current) return;
 
         lastSyncedHashRef.current = res.block.content_hash;
         const pmDoc = childrenToPmDoc(res.children || [], res.markdown || "");
@@ -584,10 +587,36 @@ export function DocPageView({
                         <span class="xs muted">{formatRelTimeLoc(c.created_at, locale)}</span>
                       </div>
                       {anchorLabel && (
-                        <div class="doc-comment-anchor xs" title={anchorQuote || anchorLabel}>
+                        <button
+                          type="button"
+                          class="doc-comment-anchor xs is-clickable"
+                          title={zh ? `定位到锚点：${anchorQuote || anchorLabel}` : `Jump to anchor: ${anchorQuote || anchorLabel}`}
+                          onClick={() => {
+                            const anchorObj = c.anchor as Record<string, unknown> | undefined;
+                            const subBlockId =
+                              typeof anchorObj?.sub_block_id === "string"
+                                ? anchorObj.sub_block_id
+                                : typeof anchorObj?.block_id === "string"
+                                  ? anchorObj.block_id
+                                  : undefined;
+                            const doJump = () => {
+                              editorRef.current?.scrollToAnchor({
+                                subBlockId,
+                                blockIndex: anchorBlkIdx ?? undefined,
+                                quote: anchorQuote || undefined,
+                              });
+                            };
+                            if (editorTab !== "blocks") {
+                              handleSwitchTab("blocks");
+                              window.setTimeout(doJump, 60);
+                            } else {
+                              doJump();
+                            }
+                          }}
+                        >
                           <Icon n="quote" s={10} />
                           <span class="truncate">{anchorLabel}</span>
-                        </div>
+                        </button>
                       )}
                       <div class="wb-comment-body">{c.body}</div>
                       {c.reply && (

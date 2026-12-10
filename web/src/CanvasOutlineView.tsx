@@ -675,9 +675,8 @@ export function CanvasOutlineView({
                             title={zh ? "保存到 VFS（自动集群同步）" : "Save to VFS (cluster-synced)"}
                             onClick={async () => {
                               const cleanName = (fileName || blk.title || `file-${blk.id.slice(-6)}`).replace(/[/\\]/g, "_");
-                              const dest = `/files/${cleanName}`;
                               try {
-                                await saveBlockToVfs(blk.id, dest);
+                                const dest = await saveBlockToVfs(blk.id, cleanName);
                                 onRefreshGraph();
                                 onToast(zh ? `已保存到 VFS: ${dest}` : `Saved to VFS: ${dest}`, "ok");
                               } catch (err) {

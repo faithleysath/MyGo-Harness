@@ -22,7 +22,7 @@ export interface CommandPaletteProps {
   actions: CommandPaletteAction[];
   onSelectBranch: (branchId: string) => void;
   onLocateNode: (nodeId: string) => void;
-  onLocateCommit: (cardId: string, commitId?: string | null) => void;
+  onLocateCommit: (cardId: string, commitId?: string | null, canvasId?: string | null) => void;
   onOpenSkill: (skillName: string) => void;
   onClose: () => void;
 }
@@ -201,7 +201,7 @@ export function CommandPalette({
           if (item.type === "block") {
             onLocateNode(item.block_id || item.id);
           } else {
-            onLocateCommit(item.card_id || item.id, item.commit_id);
+            onLocateCommit(item.card_id || item.id, item.commit_id, item.canvas_id);
           }
         },
       });

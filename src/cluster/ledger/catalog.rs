@@ -702,6 +702,15 @@ fn merge_hlc_ext_child<V: rusqlite::ToSql>(
 }
 
 pub fn merge_extension_file_wire(tx: &mut DbTx<'_>, w: &ExtensionFileWire) -> Result<bool> {
+    let ext_scope: Option<String> = tx
+        .prepare_cached("SELECT scope FROM extensions WHERE id=?1")?
+        .query_row([&w.ext_id], |r| r.get(0))
+        .optional()?;
+    if ext_scope.as_deref() == Some("local")
+        || (ext_scope.is_none() && crate::extensions::builtin::find_builtin(&w.ext_id).is_some())
+    {
+        return Ok(false);
+    }
     tx.observe_hlc(&w.hlc_ts)?;
     if let Some(bytes) = &w.data
         && bytes.len() <= blobs::MAX_BLOB_BYTES
@@ -743,6 +752,15 @@ pub fn merge_extension_file_wire(tx: &mut DbTx<'_>, w: &ExtensionFileWire) -> Re
 }
 
 pub fn merge_ext_kv_wire(tx: &mut DbTx<'_>, w: &ExtKvWire) -> Result<bool> {
+    let ext_scope: Option<String> = tx
+        .prepare_cached("SELECT scope FROM extensions WHERE id=?1")?
+        .query_row([&w.ext_id], |r| r.get(0))
+        .optional()?;
+    if ext_scope.as_deref() == Some("local")
+        || (ext_scope.is_none() && crate::extensions::builtin::find_builtin(&w.ext_id).is_some())
+    {
+        return Ok(false);
+    }
     merge_hlc_ext_child(
         tx,
         "SELECT hlc_ts FROM ext_kv WHERE ext_id=?1 AND key=?2",
@@ -1038,6 +1056,10 @@ fn merge_llm_call_row(conn: &Connection, w: &LlmCallWire) -> Result<bool> {
 }
 
 fn merge_vfs_entry_wire(tx: &mut DbTx<'_>, w: &VfsEntryWire) -> Result<bool> {
+    let norm = crate::vfs::normalize_path(&w.path)?;
+    if norm != w.path {
+        return Err(Error::bad(format!("unnormalized VFS wire path: {}", w.path)));
+    }
     tx.observe_hlc(&w.hlc_ts)?;
     if let (Some(hash), Some(bytes)) = (&w.content_hash, &w.data)
         && bytes.len() <= crate::vfs::MAX_VFS_FILE_BYTES
@@ -1093,6 +1115,13 @@ fn merge_vfs_entry_wire(tx: &mut DbTx<'_>, w: &VfsEntryWire) -> Result<bool> {
 }
 
 fn merge_vfs_snapshot_wire(tx: &mut DbTx<'_>, w: &VfsSnapshotWire) -> Result<bool> {
+    let norm_root = crate::vfs::normalize_path(&w.root_path)?;
+    if norm_root != w.root_path {
+        return Err(Error::bad(format!(
+            "unnormalized VFS snapshot root_path: {}",
+            w.root_path
+        )));
+    }
     id::observe_id(w.id);
     if let Some(c) = w.commit_id {
         id::observe_id(c);
@@ -1190,6 +1219,7 @@ fn merge_block_wire(tx: &mut DbTx<'_>, w: &BlockWire) -> Result<bool> {
     );
     changed |= lww_take(&mut cur.title, &mut cur.title_ts, w.title.clone(), &w.title_ts);
     if w.props_ts > cur.props_ts {
+        cur.kind = w.kind.clone();
         cur.props_json = w.props_json.clone();
         cur.props_ts = w.props_ts.clone();
         cur.blob_hash = w.blob_hash;
@@ -1218,14 +1248,15 @@ fn merge_block_wire(tx: &mut DbTx<'_>, w: &BlockWire) -> Result<bool> {
     let srev = next_catalog_rev(tx.conn)?;
     tx.prepare_cached(
         "UPDATE blocks
-         SET parent_id=?2, parent_ts=?3, order_key=?4, order_ts=?5,
-             title=?6, title_ts=?7, props_json=?8, props_ts=?9,
-             blob_hash=?10, vfs_path=?11, content_hash=?12,
-             updated_at=?13, deleted=?14, deleted_ts=?15, sync_rev=?16
+         SET kind=?2, parent_id=?3, parent_ts=?4, order_key=?5, order_ts=?6,
+             title=?7, title_ts=?8, props_json=?9, props_ts=?10,
+             blob_hash=?11, vfs_path=?12, content_hash=?13,
+             updated_at=?14, deleted=?15, deleted_ts=?16, sync_rev=?17
          WHERE id=?1",
     )?
     .execute(params![
         w.id,
+        &cur.kind,
         cur.parent_id,
         &cur.parent_ts,
         &cur.order_key,

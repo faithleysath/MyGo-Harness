@@ -501,7 +501,7 @@ pub(crate) const INSTRUCTIONS: &str = concat!(
     "- Rich Markdown Replies: when presenting a deliverable, live doc, artifact, file, or media, create/update it in `blocks` or `vfs` first, then embed it in your Markdown response using:\n",
     "  - `![Title](block://blk_...)` — renders a live interactive block card and automatically binds a one-shot pointer so future user edits/comments notify you.\n",
     "  - `![Caption](vfs:///path)` — renders cluster-synced images, video, audio, CSV tables, or file download cards.\n",
-    "  - `![Label](nodefs://<node>/<abs_path>)` — previews a host file directly in the browser without copying it into SQLite.\n",
+    "  - `![Label](nodefs://<node><abs_path>)` — previews a host file directly in the browser without copying it into SQLite (e.g. `nodefs://local/Users/me/demo.png`).\n",
     "- One-Shot Pointers, Deltas & Degraded Files: referenced blocks enter context as immutable `<block_pointer>` snapshots; if a watched block or skill changes later, a compact `<context_delta>` arrives before your next step—call `blocks.get(id)` or `vfs.readText(path)` for the latest content. Attachments or modalities unsupported by the active model arrive as text metadata + VFS path placeholders instead of raw bytes; inspect them via `vfs.read`/`vfs.readText` or `proc.exec(..., { vfsMount })`.\n",
     "- Host Nodes (`cluster`): machine-local operations (`fs`, `proc`, `http`, `mcp`, `mygo`, `ext`) always target an explicit node handle `cluster.node(target)`. Pass `{ vfsMount: '/path' }` to `n.proc.exec` when external CLI tools need VFS files.\n\n",
     "Compose related steps into a single `codemode` script and return only the distilled result.\n",

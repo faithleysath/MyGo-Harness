@@ -100,8 +100,13 @@ pub async fn kv_set(db: &Db, ext_id: String, key: String, value: Value) -> Resul
     }
     db.write(
         move |tx| {
+            let scope: Option<String> = tx
+                .prepare_cached("SELECT scope FROM extensions WHERE id=?1")?
+                .query_row([&ext_id], |r| r.get(0))
+                .optional()?;
+            let is_cluster = scope.as_deref() == Some("cluster");
             let ts = tx.tick_hlc()?;
-            let rev = next_catalog_rev(tx)?;
+            let rev = if is_cluster { next_catalog_rev(tx)? } else { 0 };
             tx.prepare_cached(
                 "INSERT INTO ext_kv(ext_id, key, value_json, deleted, hlc_ts, sync_rev)
                  VALUES(?1, ?2, ?3, 0, ?4, ?5)
@@ -112,7 +117,9 @@ pub async fn kv_set(db: &Db, ext_id: String, key: String, value: Value) -> Resul
                    sync_rev=excluded.sync_rev",
             )?
             .execute(params![ext_id, key, encoded, ts, rev])?;
-            tx.stage_catalog();
+            if is_cluster {
+                tx.stage_catalog();
+            }
             Ok(())
         },
         |_, ()| Ok(()),
@@ -123,8 +130,13 @@ pub async fn kv_set(db: &Db, ext_id: String, key: String, value: Value) -> Resul
 pub async fn kv_delete(db: &Db, ext_id: String, key: String) -> Result<()> {
     db.write(
         move |tx| {
+            let scope: Option<String> = tx
+                .prepare_cached("SELECT scope FROM extensions WHERE id=?1")?
+                .query_row([&ext_id], |r| r.get(0))
+                .optional()?;
+            let is_cluster = scope.as_deref() == Some("cluster");
             let ts = tx.tick_hlc()?;
-            let rev = next_catalog_rev(tx)?;
+            let rev = if is_cluster { next_catalog_rev(tx)? } else { 0 };
             tx.prepare_cached(
                 "INSERT INTO ext_kv(ext_id, key, value_json, deleted, hlc_ts, sync_rev)
                  VALUES(?1, ?2, 'null', 1, ?3, ?4)
@@ -135,7 +147,9 @@ pub async fn kv_delete(db: &Db, ext_id: String, key: String) -> Result<()> {
                    sync_rev=excluded.sync_rev",
             )?
             .execute(params![ext_id, key, ts, rev])?;
-            tx.stage_catalog();
+            if is_cluster {
+                tx.stage_catalog();
+            }
             Ok(())
         },
         |_, ()| Ok(()),

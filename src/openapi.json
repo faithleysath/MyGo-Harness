@@ -114,6 +114,16 @@
               "schema": {
                 "$ref": "#/components/schemas/AttachmentBytes"
               }
+            },
+            "application/octet-stream": {
+              "schema": {
+                "$ref": "#/components/schemas/AttachmentBytes"
+              }
+            },
+            "*/*": {
+              "schema": {
+                "$ref": "#/components/schemas/AttachmentBytes"
+              }
             }
           },
           "required": true
@@ -225,6 +235,16 @@
                 }
               },
               "video/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachmentBytes"
+                }
+              },
+              "application/octet-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachmentBytes"
+                }
+              },
+              "*/*": {
                 "schema": {
                   "$ref": "#/components/schemas/AttachmentBytes"
                 }
@@ -2684,6 +2704,133 @@
         }
       }
     },
+    "/ext/{ext_id}/api": {
+      "get": {
+        "tags": [
+          "扩展"
+        ],
+        "summary": "调用全栈扩展根接口（GET）",
+        "operationId": "ext_api_root_get",
+        "parameters": [
+          {
+            "name": "ext_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "扩展自定义响应"
+          },
+          "403": {
+            "description": "扩展未授信或无 http.routes 权限"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "扩展"
+        ],
+        "summary": "调用全栈扩展根接口（POST）",
+        "operationId": "ext_api_root_post",
+        "parameters": [
+          {
+            "name": "ext_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "扩展自定义响应"
+          },
+          "403": {
+            "description": "扩展未授信或无 http.routes 权限"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "扩展"
+        ],
+        "summary": "调用全栈扩展根接口（PUT）",
+        "operationId": "ext_api_root_put",
+        "parameters": [
+          {
+            "name": "ext_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "扩展自定义响应"
+          },
+          "403": {
+            "description": "扩展未授信或无 http.routes 权限"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "扩展"
+        ],
+        "summary": "调用全栈扩展根接口（PATCH）",
+        "operationId": "ext_api_root_patch",
+        "parameters": [
+          {
+            "name": "ext_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "扩展自定义响应"
+          },
+          "403": {
+            "description": "扩展未授信或无 http.routes 权限"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "扩展"
+        ],
+        "summary": "调用全栈扩展根接口（DELETE）",
+        "operationId": "ext_api_root_delete",
+        "parameters": [
+          {
+            "name": "ext_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "扩展自定义响应"
+          },
+          "403": {
+            "description": "扩展未授信或无 http.routes 权限"
+          }
+        }
+      }
+    },
     "/ext/{ext_id}/api/{path}": {
       "get": {
         "tags": [
@@ -2862,6 +3009,60 @@
           },
           "403": {
             "description": "扩展未授信或无 http.routes 权限"
+          }
+        }
+      }
+    },
+    "/ext/{ext_id}/ui": {
+      "get": {
+        "tags": [
+          "扩展"
+        ],
+        "summary": "获取全栈扩展静态前端入口页（index.html）",
+        "operationId": "ext_ui_root",
+        "parameters": [
+          {
+            "name": "ext_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "静态前端入口页"
+          },
+          "403": {
+            "description": "扩展未授信或无 ui.panel 权限"
+          }
+        }
+      }
+    },
+    "/ext/{ext_id}/ui/": {
+      "get": {
+        "tags": [
+          "扩展"
+        ],
+        "summary": "获取全栈扩展静态前端入口页（带尾斜杠）",
+        "operationId": "ext_ui_root_slash",
+        "parameters": [
+          {
+            "name": "ext_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "静态前端入口页"
+          },
+          "403": {
+            "description": "扩展未授信或无 ui.panel 权限"
           }
         }
       }
@@ -6042,6 +6243,16 @@
           "canvas"
         ],
         "summary": "List freeform spatial links between canvas nodes",
+        "parameters": [
+          {
+            "name": "canvas_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Links"
@@ -6053,6 +6264,35 @@
           "canvas"
         ],
         "summary": "Create or update a freeform spatial link between canvas nodes",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "canvas_id",
+                  "from_id",
+                  "to_id"
+                ],
+                "properties": {
+                  "canvas_id": {
+                    "type": "string"
+                  },
+                  "from_id": {
+                    "type": "string"
+                  },
+                  "to_id": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "204": {
             "description": "Upserted"
@@ -6064,6 +6304,35 @@
           "canvas"
         ],
         "summary": "Remove a freeform spatial link",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "canvas_id",
+                  "from_id",
+                  "to_id"
+                ],
+                "properties": {
+                  "canvas_id": {
+                    "type": "string"
+                  },
+                  "from_id": {
+                    "type": "string"
+                  },
+                  "to_id": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "204": {
             "description": "Deleted"
@@ -6084,6 +6353,30 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "mime",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filename",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "download",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -6161,11 +6454,11 @@
           {
             "name": "path",
             "in": "query",
-            "required": false,
+            "required": true,
             "schema": {
               "type": "string"
             },
-            "description": "Optional root VFS path filter"
+            "description": "Root VFS path to list snapshots for"
           }
         ],
         "responses": {
@@ -6297,6 +6590,14 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "recursive",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           },
           {
@@ -6894,6 +7195,22 @@
           },
           "mime_type": {
             "type": "string"
+          },
+          "filename": {
+            "type": "string"
+          },
+          "byte_len": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "content_hash": {
+            "type": "string"
+          },
+          "vfs_path": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -7000,6 +7317,9 @@
       "BranchCreate": {
         "type": "object",
         "properties": {
+          "canvas_id": {
+            "type": "string"
+          },
           "model_id": {
             "type": "string"
           },
@@ -7020,7 +7340,9 @@
           },
           "extensions": {
             "type": "array",
-            "items": {}
+            "items": {
+              "type": "string"
+            }
           },
           "head_commit_id": {
             "type": [
@@ -7118,6 +7440,9 @@
       "BranchPatch": {
         "type": "object",
         "properties": {
+          "canvas_id": {
+            "type": "string"
+          },
           "title": {
             "type": "string"
           },
@@ -7138,7 +7463,9 @@
           },
           "extensions": {
             "type": "array",
-            "items": {}
+            "items": {
+              "type": "string"
+            }
           },
           "head_commit_id": {
             "type": "string"
@@ -8798,7 +9125,6 @@
           "kind": {
             "type": "string",
             "enum": [
-              "message_item",
               "context_snapshot",
               "checkpoint",
               "meta_marker"
@@ -8828,35 +9154,6 @@
           },
           "y": {
             "type": "number"
-          }
-        }
-      },
-      "CommitEdgeRequest": {
-        "type": "object",
-        "required": [
-          "child_id",
-          "parent_id"
-        ],
-        "properties": {
-          "child_id": {
-            "type": "string"
-          },
-          "parent_id": {
-            "type": "string"
-          },
-          "ord": {
-            "type": "integer"
-          }
-        }
-      },
-      "CommitPatchRequest": {
-        "type": "object",
-        "properties": {
-          "payload": {
-            "type": "object"
-          },
-          "send_to_llm": {
-            "type": "boolean"
           }
         }
       },
@@ -8896,21 +9193,35 @@
           {
             "type": "object",
             "required": [
-              "type",
-              "attachment_id"
+              "type"
             ],
             "properties": {
+              "type": {
+                "$ref": "#/components/schemas/MediaKind"
+              },
               "attachment_id": {
                 "type": "string"
               },
-              "type": {
-                "$ref": "#/components/schemas/MediaKind"
+              "blob_hash": {
+                "type": "string"
+              },
+              "vfs_path": {
+                "type": "string"
+              },
+              "filename": {
+                "type": "string"
+              },
+              "mime_type": {
+                "type": "string"
+              },
+              "byte_len": {
+                "type": "integer",
+                "format": "int64"
               }
-            },
-            "maxProperties": 2
+            }
           }
         ],
-        "description": "消息内容块。媒体引用通过附件上传接口取得的 ID。"
+        "description": "消息内容块。支持文本、附件 ID、BLAKE3 blob_hash 或 VFS 路径引用（图片/音频/视频/通用文件）。"
       },
       "ContextItem": {
         "type": "object",
@@ -9524,6 +9835,15 @@
           "mime_type": {
             "type": "string"
           },
+          "filename": {
+            "type": "string"
+          },
+          "vfs_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "byte_len": {
             "type": "integer",
             "format": "int64",
@@ -9955,7 +10275,8 @@
         "enum": [
           "image",
           "audio",
-          "video"
+          "video",
+          "file"
         ]
       },
       "Message": {
@@ -9972,6 +10293,12 @@
             "minItems": 1
           },
           "parent_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "block_ids": {
             "type": "array",
             "items": {
               "type": "string"
@@ -11522,30 +11849,6 @@
               "string",
               "null"
             ]
-          }
-        }
-      },
-      "ReplaceCommitRequest": {
-        "type": "object",
-        "required": [
-          "target_commit_id",
-          "payload"
-        ],
-        "properties": {
-          "target_commit_id": {
-            "type": "string"
-          },
-          "payload": {
-            "type": "object"
-          },
-          "reason": {
-            "type": "string"
-          },
-          "x": {
-            "type": "number"
-          },
-          "y": {
-            "type": "number"
           }
         }
       },

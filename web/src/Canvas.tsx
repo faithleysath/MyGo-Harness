@@ -51,7 +51,7 @@ interface LocalDraftNode {
 
 interface WireDragState {
   fromType: "commit" | "live_node";
-  fromId: string; // card_id or cnd_id
+  fromId: string; // card_id or blk_id
   fromCommitId?: string;
   startX: number;
   startY: number;
@@ -76,8 +76,8 @@ interface PaletteDragState {
 }
 
 interface PendingArtifactDrop {
-  x: number;
-  y: number;
+  x?: number;
+  y?: number;
 }
 
 interface ArtifactStarter {
@@ -263,14 +263,14 @@ function estDraftHeight(d: LocalDraftNode): number {
   return 216 + chipRows * 16;
 }
 
-function bezierEdgePath(
+function bezierEdgeGeom(
   fromPos: { x: number; y: number },
   fromW: number,
   fromH: number,
   toPos: { x: number; y: number },
   toW: number,
   toH: number
-): string {
+): { d: string; mx: number; my: number } {
   const bx = fromPos.x + fromW / 2;
   const by = fromPos.y + fromH;
   const tx = toPos.x + toW / 2;
@@ -278,7 +278,12 @@ function bezierEdgePath(
 
   if (ty >= by + 12) {
     const ctrl = Math.max(36, Math.min(180, (ty - by) * 0.48));
-    return `M ${bx} ${by} C ${bx} ${by + ctrl}, ${tx} ${ty - ctrl}, ${tx} ${ty}`;
+    // Cubic Bezier midpoint at t=0.5: 0.125*P0 + 0.375*P1 + 0.375*P2 + 0.125*P3
+    return {
+      d: `M ${bx} ${by} C ${bx} ${by + ctrl}, ${tx} ${ty - ctrl}, ${tx} ${ty}`,
+      mx: (bx + tx) / 2,
+      my: (by + ty) / 2,
+    };
   }
 
   const leftToRight = toPos.x >= fromPos.x;
@@ -289,7 +294,24 @@ function bezierEdgePath(
   const dx = Math.abs(ex - sx);
   const hCtrl = Math.max(44, Math.min(160, dx * 0.48));
   const dir = leftToRight ? 1 : -1;
-  return `M ${sx} ${sy} C ${sx + dir * hCtrl} ${sy}, ${ex - dir * hCtrl} ${ey}, ${ex} ${ey}`;
+  const c1x = sx + dir * hCtrl;
+  const c2x = ex - dir * hCtrl;
+  return {
+    d: `M ${sx} ${sy} C ${c1x} ${sy}, ${c2x} ${ey}, ${ex} ${ey}`,
+    mx: 0.125 * sx + 0.375 * c1x + 0.375 * c2x + 0.125 * ex,
+    my: (sy + ey) / 2,
+  };
+}
+
+function bezierEdgePath(
+  fromPos: { x: number; y: number },
+  fromW: number,
+  fromH: number,
+  toPos: { x: number; y: number },
+  toW: number,
+  toH: number
+): string {
+  return bezierEdgeGeom(fromPos, fromW, fromH, toPos, toW, toH).d;
 }
 
 function wireBezierPath(x1: number, y1: number, x2: number, y2: number): string {
@@ -298,7 +320,11 @@ function wireBezierPath(x1: number, y1: number, x2: number, y2: number): string 
   return `M ${x1} ${y1} C ${x1} ${y1 + ctrl}, ${x2} ${y2 - ctrl}, ${x2} ${y2}`;
 }
 
-function computeAutoLayout(cards: GraphCardView[], edges: GraphEdgeView[]): Map<string, { x: number; y: number }> {
+function computeAutoLayout(
+  cards: GraphCardView[],
+  edges: GraphEdgeView[],
+  liveRects?: Array<{ x: number; y: number; w: number; h: number }>
+): Map<string, { x: number; y: number }> {
   const result = new Map<string, { x: number; y: number }>();
   if (cards.length === 0) return result;
 
@@ -386,6 +412,39 @@ function computeAutoLayout(cards: GraphCardView[], edges: GraphEdgeView[]): Map<
     });
     curY += maxRowH + ROW_GAP;
   }
+
+  // Keep auto-laid-out Turn DAG cards clear of live blocks (shift right of colliding live blocks).
+  if (liveRects && liveRects.length > 0 && result.size > 0) {
+    const PAD = 48;
+    let collides = false;
+    let minCardX = Infinity;
+    for (const [cid, pos] of result.entries()) {
+      minCardX = Math.min(minCardX, pos.x);
+      const card = byId.get(cid);
+      const ch = card ? estCardHeight(card) : 160;
+      for (const r of liveRects) {
+        if (
+          pos.x < r.x + r.w + PAD &&
+          pos.x + CARD_W + PAD > r.x &&
+          pos.y < r.y + r.h + PAD &&
+          pos.y + ch + PAD > r.y
+        ) {
+          collides = true;
+          break;
+        }
+      }
+      if (collides) break;
+    }
+    if (collides) {
+      const maxLiveRight = Math.max(...liveRects.map((r) => r.x + r.w));
+      const shiftX = Math.max(0, Math.round(maxLiveRight + 96 - minCardX));
+      if (shiftX > 0) {
+        for (const [cid, pos] of result.entries()) {
+          result.set(cid, { x: pos.x + shiftX, y: pos.y });
+        }
+      }
+    }
+  }
   return result;
 }
 
@@ -443,6 +502,7 @@ export interface CanvasViewProps {
   onEnterCanvas?: (canvasId: string) => void;
   onOpenBranchChat?: (bid: string) => void;
   onOpenDoc?: (docId: string) => void;
+  onLocateNode?: (nodeId: string) => void;
   onReferenceBlock?: (block: BlockView) => void;
   onCreateBranch: (opts?: { title?: string; canvas_id?: string | null; from_branch_id?: string; head_commit_id?: string; select?: boolean }) => Promise<BranchInfo | null>;
   onOpenModels: () => void;
@@ -468,6 +528,7 @@ export function CanvasView({
   onEnterCanvas,
   onOpenBranchChat,
   onOpenDoc,
+  onLocateNode,
   onReferenceBlock,
   onCreateBranch,
   onOpenModels,
@@ -726,7 +787,23 @@ export function CanvasView({
     return m;
   }, [edges]);
 
-  const autoLayoutMap = useMemo(() => computeAutoLayout(cards, edges), [cards, edges]);
+  const liveRectsForLayout = useMemo(() => {
+    return liveNodes.map((n) => {
+      const pl = placementByTarget.get(`block:${n.id}`);
+      const d = descriptorByKind.get(n.kind);
+      const p = livePos[n.id] ?? (pl ? { x: pl.x, y: pl.y } : { x: 0, y: 0 });
+      const s = liveSize[n.id] ?? {
+        w: Math.max(240, pl?.w || d?.default_w || 340),
+        h: Math.max(140, pl?.h || d?.default_h || 240),
+      };
+      return { x: p.x, y: p.y, w: s.w, h: s.h };
+    });
+  }, [liveNodes, placementByTarget, descriptorByKind, livePos, liveSize]);
+
+  const autoLayoutMap = useMemo(
+    () => computeAutoLayout(cards, edges, liveRectsForLayout),
+    [cards, edges, liveRectsForLayout]
+  );
 
   const getServerPos = useCallback(
     (card: GraphCardView) => {
@@ -820,17 +897,30 @@ export function CanvasView({
         setCam({ tx: vw / 2 - 180, ty: 100, scale: 1 });
         return;
       }
-      const fallbackLayout = targetCards ? computeAutoLayout(targetCards, edges) : autoLayoutMap;
+      const targetLiveRects = targetLive
+        ? targetLive.map((n) => {
+            const p = getLivePos(n);
+            const s = getLiveSize(n);
+            return { x: p.x, y: p.y, w: s.w, h: s.h };
+          })
+        : liveRectsForLayout;
+      const fallbackLayout = targetCards
+        ? computeAutoLayout(targetCards, edges, targetLiveRects)
+        : autoLayoutMap;
       let minX = Infinity;
       let minY = Infinity;
       let maxX = -Infinity;
       let maxY = -Infinity;
       for (const c of list) {
-        const p =
-          localPos[c.card_id] ??
-          (c.layout?.pinned
-            ? { x: c.layout.x, y: c.layout.y }
-            : (fallbackLayout.get(c.card_id) ?? { x: c.layout?.x ?? 0, y: c.layout?.y ?? 0 }));
+        const p = targetCards
+          ? (localPos[c.card_id] ??
+            placementByTarget.get(`turn:${c.card_id}`) ??
+            placementByTarget.get(`commit:${c.root_commit_id}`) ??
+            placementByTarget.get(`commit:${c.card_id}`) ??
+            (c.layout?.pinned
+              ? { x: c.layout.x, y: c.layout.y }
+              : (fallbackLayout.get(c.card_id) ?? { x: c.layout?.x ?? 0, y: c.layout?.y ?? 0 })))
+          : getServerPos(c);
         const h = cardHeightsRef.current.get(c.card_id) ?? estCardHeight(c);
         minX = Math.min(minX, p.x);
         minY = Math.min(minY, p.y);
@@ -865,14 +955,14 @@ export function CanvasView({
       const ty = padY + (availH - bh * s) / 2 - minY * s;
       setCam({ tx, ty, scale: Number(s.toFixed(3)) });
     },
-    [cards, liveNodes, edges, autoLayoutMap, localPos, getLivePos, getLiveSize, vpSize.h, vpSize.w]
+    [cards, liveNodes, edges, autoLayoutMap, liveRectsForLayout, localPos, placementByTarget, getServerPos, getLivePos, getLiveSize, vpSize.h, vpSize.w]
   );
 
   useEffect(() => {
-    if (!graph || didInitialFitRef.current) return;
+    if (!graph || didInitialFitRef.current || canvasSubMode !== "board") return;
     didInitialFitRef.current = true;
     fitView(graph.cards, graph.blocks || []);
-  }, [graph, fitView]);
+  }, [graph, fitView, canvasSubMode]);
 
   const flyToPosition = useCallback(
     (x: number, y: number, w = CARD_W, h = 180, highlightId?: string) => {
@@ -1086,7 +1176,7 @@ export function CanvasView({
   const createLiveNodeAt = useCallback(
     async (
       paletteKind: string,
-      worldPos: { x: number; y: number },
+      worldPos: { x: number; y: number } | null,
       opts?: {
         title?: string;
         props?: Record<string, unknown>;
@@ -1098,7 +1188,7 @@ export function CanvasView({
         openWorkbench?: boolean;
       }
     ) => {
-      const pos = findFreePos(worldPos.x, worldPos.y);
+      const pos = worldPos ? findFreePos(worldPos.x, worldPos.y) : null;
       const actualKind = paletteKind === "csv" || paletteKind === "tsv" ? "file" : paletteKind;
       const desc = descriptorByKind.get(actualKind);
       let title = opts?.title;
@@ -1157,8 +1247,7 @@ export function CanvasView({
             ...(filename ? { filename } : {}),
             ...(mimeType ? { mime_type: mimeType } : {}),
             layout: {
-              x: pos.x,
-              y: pos.y,
+              ...(pos ? { x: pos.x, y: pos.y } : {}),
               w: desc?.default_w,
               h: desc?.default_h,
             },
@@ -1203,9 +1292,13 @@ export function CanvasView({
   );
 
   const handlePickArtifactStarter = async (starter: ArtifactStarter) => {
-    const drop = pendingArtifactDrop || { x: 120, y: 120 };
+    const drop = pendingArtifactDrop;
+    const dropPos =
+      drop && typeof drop.x === "number" && typeof drop.y === "number"
+        ? { x: drop.x, y: drop.y }
+        : null;
     setPendingArtifactDrop(null);
-    const created = await createLiveNodeAt("artifact", drop, {
+    const created = await createLiveNodeAt("artifact", dropPos, {
       title: starter.title,
       props: { artifact_type: starter.type, entry: starter.entry },
       files: starter.files,
@@ -2223,10 +2316,10 @@ export function CanvasView({
           }}
           onCreateBlock={(kind) => {
             if (kind === "artifact") {
-              setPendingArtifactDrop({ x: 160, y: 120 });
+              setPendingArtifactDrop({});
               return;
             }
-            void createLiveNodeAt(kind, { x: 160, y: 120 }).then((created) => {
+            void createLiveNodeAt(kind, null).then((created) => {
               if (created && kind === "doc" && onOpenDoc) {
                 onOpenDoc(created.id);
               }
@@ -2305,18 +2398,11 @@ export function CanvasView({
               const bh = getHeight(liveBlk.id, bs.h);
               const cp = getServerPos(card);
               const ch = getHeight(card.card_id, estCardHeight(card));
-              const d =
+              const geom =
                 pe.direction === "out"
-                  ? bezierEdgePath(cp, CARD_W, ch, bp, bs.w, bh)
-                  : bezierEdgePath(bp, bs.w, bh, cp, CARD_W, ch);
-              const mx =
-                pe.direction === "out"
-                  ? (cp.x + CARD_W / 2 + bp.x + bs.w / 2) / 2
-                  : (bp.x + bs.w / 2 + cp.x + CARD_W / 2) / 2;
-              const my =
-                pe.direction === "out"
-                  ? (cp.y + ch + bp.y) / 2
-                  : (bp.y + bh + cp.y) / 2;
+                  ? bezierEdgeGeom(cp, CARD_W, ch, bp, bs.w, bh)
+                  : bezierEdgeGeom(bp, bs.w, bh, cp, CARD_W, ch);
+              const { d, mx, my } = geom;
               const badgeText = pe.target_deleted
                 ? locale === "zh" ? "已冻结" : "Frozen"
                 : pe.stale
@@ -2324,6 +2410,7 @@ export function CanvasView({
                   : pe.watch_muted
                     ? locale === "zh" ? "已静音" : "Muted"
                     : "";
+              const badgeW = Math.max(58, Math.round(badgeText.length * (locale === "zh" ? 13 : 7.5) + 18));
               const badgeCls = pe.target_deleted
                 ? "is-frozen"
                 : pe.stale
@@ -2358,7 +2445,7 @@ export function CanvasView({
                         setInspectPointerId(pe.pointer_id);
                       }}
                     >
-                      <rect x={-26} y={-10} width={52} height={20} rx={10} />
+                      <rect x={-badgeW / 2} y={-10} width={badgeW} height={20} rx={10} />
                       <text text-anchor="middle" dy="0.35em" font-size="10">
                         {badgeText}
                       </text>
@@ -3518,8 +3605,12 @@ export function CanvasView({
       <PointerInspectorModal
         pointerId={inspectPointerId}
         onJumpToBlock={(bid) => {
-          flyToAny(bid);
-          setSelectedCardId(bid);
+          if (liveNodeById.has(bid)) {
+            flyToAny(bid);
+            setSelectedCardId(bid);
+          } else if (onLocateNode) {
+            onLocateNode(bid);
+          }
         }}
         onChanged={onRefreshGraph}
         onToast={onToast}

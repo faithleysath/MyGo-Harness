@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -42,7 +42,7 @@ fn opt_block_id(args: &Value, field: &str) -> Result<Option<BlockId>, HostError>
     }
 }
 
-fn record_observation(
+pub(crate) fn record_observation(
     tx: &mut DbTx<'_>,
     bid: BranchId,
     scope: &str,
@@ -50,6 +50,9 @@ fn record_observation(
     seen_hash: &str,
     comments_hash: &str,
 ) -> crate::Result<()> {
+    // Update the branch's local working observation watermark. When the current tool step commits
+    // its immutable `function_call_output` / event commit, `append_commit_items_at` flushes changed
+    // working watermarks onto that brand-new commit (preserving append-only GRAPH_SCOPE seqs).
     tx.prepare_cached(
         "INSERT INTO branch_observations(branch_id, scope, target_key, seen_hash, comments_hash, meta_json)
          VALUES(?1, ?2, ?3, ?4, ?5, '{}')
@@ -58,20 +61,54 @@ fn record_observation(
            comments_hash=excluded.comments_hash",
     )?
     .execute(params![bid, scope, target_key, seen_hash, comments_hash])?;
-    if let Ok(br) = crate::store::branch(tx.conn, bid)
-        && let Some(head) = br.head_commit_id
-    {
-        blocks::record_commit_observation(
-            tx,
-            head,
-            scope,
-            target_key,
-            seen_hash,
-            comments_hash,
-            &json!({}),
-        )?;
-    }
     Ok(())
+}
+
+fn observe_block_now(tx: &mut DbTx<'_>, bid: BranchId, blk_id: BlockId) {
+    if let Ok(Some(live_hash)) = blocks::compute_live_block_hash(tx.conn, blk_id) {
+        let chash = blocks::list_comments(tx.conn, blk_id, Some("open"))
+            .map(|c| blocks::comments_fingerprint(&c))
+            .unwrap_or_default();
+        let _ = record_observation(tx, bid, "block", blk_id.as_str(), &live_hash, &chash);
+    }
+}
+
+fn observe_vfs_mutation(tx: &mut DbTx<'_>, bid: BranchId, paths: &[&str]) {
+    let mut seen_blocks: HashSet<BlockId> = HashSet::new();
+    let mut touched_skills = false;
+    for &p in paths {
+        if let Some(aid) = vfs::artifact_block_id_for_path(p)
+            && seen_blocks.insert(aid)
+        {
+            observe_block_now(tx, bid, aid);
+        }
+        let linked_ids: Vec<BlockId> = tx
+            .prepare_cached("SELECT id FROM blocks WHERE vfs_path=?1 AND deleted=0")
+            .and_then(|mut st| {
+                st.query_map([p], |r| r.get::<_, BlockId>(0))
+                    .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        for id in linked_ids {
+            if seen_blocks.insert(id) {
+                observe_block_now(tx, bid, id);
+            }
+        }
+        if p.starts_with("/skills/") {
+            touched_skills = true;
+            if let Ok(Some(info)) = vfs::stat(tx.conn, p)
+                && let Some(ref h) = info.content_hash
+            {
+                let _ = record_observation(tx, bid, "skill_file", &info.path, h, "");
+            }
+        } else if p == "/skills" {
+            touched_skills = true;
+        }
+    }
+    if touched_skills && let Ok(skills) = vfs::list_skills(tx.conn) {
+        let fp = vfs::skills_catalog_fingerprint(&skills);
+        let _ = record_observation(tx, bid, "skills_catalog", "", &fp, "");
+    }
 }
 
 pub async fn execute(
@@ -135,11 +172,16 @@ pub async fn execute(
             };
             let norm = vfs::normalize_path(&path).map_err(|e| HostError::from(e.to_string()))?;
             let art_id = vfs::artifact_block_id_for_path(&norm);
+            let bid = host.bid;
             let info = host
                 .app
                 .db
                 .write(
-                    move |tx| vfs::write_file(tx, &norm, &bytes, mime.as_deref()),
+                    move |tx| {
+                        let info = vfs::write_file(tx, &norm, &bytes, mime.as_deref())?;
+                        observe_vfs_mutation(tx, bid, &[&info.path]);
+                        Ok(info)
+                    },
                     move |s, info| {
                         s.publish_global(
                             "vfs.updated",
@@ -230,11 +272,18 @@ pub async fn execute(
             let norm = vfs::normalize_path(&path).map_err(|e| HostError::from(e.to_string()))?;
             let art_id = vfs::artifact_block_id_for_path(&norm);
             let norm_evt = norm.clone();
+            let bid = host.bid;
             let removed = host
                 .app
                 .db
                 .write(
-                    move |tx| vfs::remove(tx, &norm, recursive),
+                    move |tx| {
+                        let removed = vfs::remove(tx, &norm, recursive)?;
+                        if removed > 0 {
+                            observe_vfs_mutation(tx, bid, &[&norm]);
+                        }
+                        Ok(removed)
+                    },
                     move |s, removed| {
                         if removed > 0 {
                             s.publish_global(
@@ -259,23 +308,42 @@ pub async fn execute(
             let from = req_str(&args, "from")?.to_owned();
             let to = req_str(&args, "to")?.to_owned();
             let is_move = op == "vfs.move";
+            let from_norm =
+                vfs::normalize_path(&from).map_err(|e| HostError::from(e.to_string()))?;
             let to_evt = vfs::normalize_path(&to).map_err(|e| HostError::from(e.to_string()))?;
+            let from_evt = from_norm.clone();
+            let to_obs = to_evt.clone();
+            let bid = host.bid;
             let count = host
                 .app
                 .db
                 .write(
                     move |tx| {
-                        if is_move {
-                            vfs::move_tree(tx, &from, &to)
+                        let c = if is_move {
+                            vfs::move_tree(tx, &from, &to)?
                         } else {
-                            vfs::copy_tree(tx, &from, &to)
+                            vfs::copy_tree(tx, &from, &to)?
+                        };
+                        if c > 0 {
+                            observe_vfs_mutation(tx, bid, &[&from_norm, &to_obs]);
                         }
+                        Ok(c)
                     },
                     move |s, count| {
                         s.publish_global(
                             "vfs.updated",
                             json!({ "path": &to_evt, "op": if is_move { "move" } else { "copy" }, "count": count }),
                         );
+                        if count > 0 {
+                            for p in [&from_evt, &to_evt] {
+                                if let Some(bid_art) = vfs::artifact_block_id_for_path(p) {
+                                    s.publish_global("block.updated", json!({ "block_id": bid_art }));
+                                }
+                                if p.starts_with("/skills/") || p == "/skills" {
+                                    s.publish_global("skills.updated", json!({ "path": p }));
+                                }
+                            }
+                        }
                         Ok(count)
                     },
                 )
@@ -343,11 +411,16 @@ pub async fn execute(
                         .map_err(|e| HostError::from(e.to_string()))?;
                 }
             }
+            let bid = host.bid;
             let snap = host
                 .app
                 .db
                 .write(
-                    move |tx| vfs::restore_snapshot(tx, None, snap_id),
+                    move |tx| {
+                        let snap = vfs::restore_snapshot(tx, None, snap_id)?;
+                        observe_vfs_mutation(tx, bid, &[&snap.root_path]);
+                        Ok(snap)
+                    },
                     |s, snap| {
                         s.publish_global(
                             "vfs.updated",
@@ -355,6 +428,9 @@ pub async fn execute(
                         );
                         if let Some(bid_art) = vfs::artifact_block_id_for_path(&snap.root_path) {
                             s.publish_global("block.updated", json!({ "block_id": bid_art }));
+                        }
+                        if snap.root_path.starts_with("/skills") {
+                            s.publish_global("skills.updated", json!({ "path": &snap.root_path }));
                         }
                         Ok(snap)
                     },
@@ -385,23 +461,42 @@ pub async fn execute(
                         .map_err(|e| HostError::from(e.to_string()))?;
                 }
             }
-            let dest_c = dest_path.clone();
+            let dest_norm = vfs::normalize_path(&dest_path)
+                .map_err(|e| HostError::coded("EINVAL", e.to_string()))?;
+            let raw_dest = dest_path.clone();
+            let dest_evt = dest_norm.clone();
+            let dest_obs = dest_norm.clone();
+            let bid = host.bid;
             let count = host
                 .app
                 .db
                 .write(
-                    move |tx| vfs::fork_snapshot(tx, snap_id, &dest_c),
+                    move |tx| {
+                        let n = vfs::fork_snapshot(tx, snap_id, &raw_dest)?;
+                        if n > 0 {
+                            observe_vfs_mutation(tx, bid, &[&dest_obs]);
+                        }
+                        Ok(n)
+                    },
                     move |s, n| {
                         s.publish_global(
                             "vfs.updated",
-                            json!({ "path": &dest_path, "op": "fork", "snapshot_id": snap_id }),
+                            json!({ "path": &dest_evt, "op": "fork", "snapshot_id": snap_id }),
                         );
+                        if let Some(bid_art) = vfs::artifact_block_id_for_path(&dest_evt) {
+                            s.publish_global("block.updated", json!({ "block_id": bid_art }));
+                        }
+                        if dest_evt.starts_with("/skills") {
+                            s.publish_global("skills.updated", json!({ "path": &dest_evt }));
+                        }
                         Ok(n)
                     },
                 )
                 .await
                 .map_err(|e| HostError::from(e.to_string()))?;
-            Ok(Reply::value(json!({ "snapshot_id": snap_id, "count": count })))
+            Ok(Reply::value(
+                json!({ "snapshot_id": snap_id, "dest_path": dest_norm, "count": count }),
+            ))
         }
 
         // =====================================================================
@@ -446,6 +541,7 @@ pub async fn execute(
                         kind.as_deref(),
                         q.as_deref(),
                         include_sub,
+                        include_sub,
                     )
                 })
                 .await
@@ -466,7 +562,7 @@ pub async fn execute(
                     .call(move |s| {
                         let block = blocks::get_block(&s.conn, id)?;
                         let children =
-                            blocks::list_blocks(&s.conn, Some(Some(id)), None, None, true)?;
+                            blocks::list_blocks(&s.conn, Some(Some(id)), None, None, true, true)?;
                         let markdown = if block.kind == "doc" {
                             Some(blocks::render_doc_markdown(&s.conn, id)?)
                         } else {
@@ -498,8 +594,12 @@ pub async fn execute(
                         } else {
                             (Vec::new(), Vec::new())
                         };
-                        let placement = if !canvas_id.is_empty() {
-                            blocks::get_block_placement(&s.conn, &canvas_id, id)?
+                        let placement_canvas = block
+                            .parent_id
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| canvas_id.clone());
+                        let placement = if !placement_canvas.is_empty() {
+                            blocks::get_block_placement(&s.conn, &placement_canvas, id)?
                         } else {
                             None
                         };
@@ -827,7 +927,16 @@ pub async fn execute(
                 .db
                 .write(
                     move |tx| {
-                        blocks::fork_block(tx, id, title, parent_id, Some(bid), copy_comments)
+                        let b = blocks::fork_block(
+                            tx,
+                            id,
+                            title,
+                            parent_id,
+                            Some(bid),
+                            copy_comments,
+                        )?;
+                        observe_block_now(tx, bid, b.id);
+                        Ok(b)
                     },
                     |s, b| {
                         s.publish_global(
@@ -849,11 +958,16 @@ pub async fn execute(
                 .map_err(|_| HostError::coded("EINVAL", "invalid blk_ block id"))?;
             let markdown = req_str(&args, "markdown")?.to_owned();
             let after_id = opt_block_id(&args, "afterId")?;
+            let bid = host.bid;
             let created = host
                 .app
                 .db
                 .write(
-                    move |tx| blocks::append_markdown_to_doc(tx, id, &markdown, after_id),
+                    move |tx| {
+                        let list = blocks::append_markdown_to_doc(tx, id, &markdown, after_id)?;
+                        observe_block_now(tx, bid, id);
+                        Ok(list)
+                    },
                     move |s, list| {
                         s.publish_global("block.updated", json!({ "block_id": id }));
                         Ok(list)
@@ -914,7 +1028,7 @@ pub async fn execute(
                     },
                     move |s, p| {
                         s.publish_global(
-                            "canvas.updated",
+                            "canvas.placements_updated",
                             json!({ "canvas_id": &cid_evt, "target_id": id }),
                         );
                         Ok(p)
@@ -942,7 +1056,10 @@ pub async fn execute(
                 .write(
                     move |tx| blocks::put_canvas_link(tx, &canvas_id, &from_id, &to_id, &label),
                     move |s, ()| {
-                        s.publish_global("canvas.updated", json!({ "canvas_id": &cid_evt }));
+                        s.publish_global(
+                            "canvas.links_updated",
+                            json!({ "canvas_id": &cid_evt }),
+                        );
                         Ok(())
                     },
                 )
@@ -969,7 +1086,10 @@ pub async fn execute(
                     move |tx| blocks::delete_canvas_link(tx, &canvas_id, &from_id, &to_id),
                     move |s, deleted| {
                         if deleted {
-                            s.publish_global("canvas.updated", json!({ "canvas_id": &cid_evt }));
+                            s.publish_global(
+                                "canvas.links_updated",
+                                json!({ "canvas_id": &cid_evt }),
+                            );
                         }
                         Ok(deleted)
                     },
@@ -1000,11 +1120,16 @@ pub async fn execute(
             let body = req_str(&args, "body")?.to_owned();
             let anchor = args.get("anchor").cloned().unwrap_or_else(|| json!({}));
             let author = opt_str(&args, "author").unwrap_or("agent").to_owned();
+            let bid = host.bid;
             let c = host
                 .app
                 .db
                 .write(
-                    move |tx| blocks::add_comment(tx, id, &author, anchor, &body),
+                    move |tx| {
+                        let c = blocks::add_comment(tx, id, &author, anchor, &body)?;
+                        observe_block_now(tx, bid, id);
+                        Ok(c)
+                    },
                     |s, c| {
                         s.publish_global(
                             "block.updated",
@@ -1031,7 +1156,16 @@ pub async fn execute(
                 .write(
                     move |tx| {
                         let head = crate::store::branch(tx.conn, bid)?.head_commit_id;
-                        blocks::patch_comment(tx, cid, None, Some("resolved".into()), reply, head)
+                        let c = blocks::patch_comment(
+                            tx,
+                            cid,
+                            None,
+                            Some("resolved".into()),
+                            reply,
+                            head,
+                        )?;
+                        observe_block_now(tx, bid, c.block_id);
+                        Ok(c)
                     },
                     |s, c| {
                         s.publish_global(
@@ -1104,12 +1238,13 @@ pub async fn execute(
                     .filter(|v| v.is_object())
                     .cloned();
                 if title_upd.is_some() || props_upd.is_some() {
+                    let bid = host.bid;
                     let updated = host
                         .app
                         .db
                         .write(
                             move |tx| {
-                                blocks::update_block(
+                                let b = blocks::update_block(
                                     tx,
                                     id,
                                     UpdateBlockParams {
@@ -1117,7 +1252,9 @@ pub async fn execute(
                                         props: props_upd,
                                         ..Default::default()
                                     },
-                                )
+                                )?;
+                                observe_block_now(tx, bid, b.id);
+                                Ok(b)
                             },
                             |s, b| {
                                 s.publish_global(

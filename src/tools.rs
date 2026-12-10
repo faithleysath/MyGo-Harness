@@ -26,7 +26,7 @@ const CODEMODE_DESCRIPTION: &str = concat!(
     "- Exactly 5 top-level namespaces exist: vfs, blocks, branch, task, and cluster.\n\n",
     "Distributed VFS (vfs — global, cluster-synced via content-addressed blobs):\n",
     "- await vfs.readText(path) / vfs.read(path,{encoding?}) / vfs.write(path,textOrUint8Array,{mimeType?}) / vfs.list(dir?,{recursive?}) / vfs.glob(pattern) / vfs.stat(path) / vfs.mkdir(path) / vfs.remove(path,{recursive?}) / vfs.copy(from,to) / vfs.move(from,to).\n",
-    "- Manual immutable snapshots (any file or directory): await vfs.snapshot(path,label?), await vfs.snapshots(path?), await vfs.restore(snapshotId).\n",
+    "- Manual immutable snapshots (any file or directory): await vfs.snapshot(path,label?), await vfs.snapshots(path?), await vfs.restore(snapshotId), await vfs.fork(snapshotId,destPath).\n",
     "- Path conventions: /skills/<name>/SKILL.md (read on demand when a skill from <skills_catalog> applies; reads track hash changes), /artifacts/<blk_id>/, /files/, /tmp/uploads/.\n\n",
     "Live Workspace Blocks (blocks — Notion block tree + infinite canvas, global & cluster-synced):\n",
     "- Top kinds: 'canvas' (nested sub-canvas), 'doc' (ordered Notion sub-blocks: paragraph, heading, code, quote, callout, list_item, todo, divider, embed, file), 'artifact' (VFS-backed HTML/Slides/SVG/Markdown app), 'file' (image/video/audio/PDF/CSV/binary; CSV tables live here as text/csv), plus plugin kinds 'ext:<ext_id>:<sub_kind>'.\n",

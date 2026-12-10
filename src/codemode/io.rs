@@ -500,7 +500,7 @@ async fn local_request(
     let prep = if op == "http.request" {
         execute_http_prepared(&host.client, args, upload, data, stream_mode).await?
     } else {
-        execute_mygo_prepared(&host.app, args, upload, data, stream_mode).await?
+        execute_mygo_prepared(&host.app, args, upload, data, stream_mode, true).await?
     };
     deliver_prepared_http(op, prep, slot).await
 }
@@ -675,6 +675,7 @@ pub(crate) async fn execute_mygo_prepared(
     upload: Option<(BoxUploadStream, Option<CancellationToken>)>,
     data: Option<Vec<u8>>,
     stream_mode: bool,
+    from_sandbox: bool,
 ) -> Result<PreparedHttpResponse, HostError> {
     let pre = HttpCtx::new("mygo.request", None);
     let path = string(args, "path").map_err(|e| pre.validate(&e))?;
@@ -692,11 +693,17 @@ pub(crate) async fn execute_mygo_prepared(
     }
     let target = sanitize_mygo_path(path);
     let ctx = HttpCtx::new("mygo.request", Some(&target));
-    let mut builder = Request::builder()
-        .method(parse_method(&ctx, args)?)
-        .uri(uri)
-        .header(crate::extensions::runtime::SANDBOX_HEADER, "1");
+    let mut builder = Request::builder().method(parse_method(&ctx, args)?).uri(uri);
+    if from_sandbox {
+        builder = builder.header(crate::extensions::runtime::SANDBOX_HEADER, "1");
+    }
     for (name, value) in parse_req_headers(&ctx, args, true)? {
+        if name
+            .as_str()
+            .eq_ignore_ascii_case(crate::extensions::runtime::SANDBOX_HEADER)
+        {
+            continue;
+        }
         builder = builder.header(name, value);
     }
     let deadline = timeout(args)
@@ -1183,12 +1190,21 @@ pub(crate) async fn prepare_vfs_mount(
     let tmp_dir = std::env::temp_dir().join(format!("mygo-vfsmount-{uniq}"));
     let cleanup = TempDirCleanup(tmp_dir.clone());
     let export_path = norm.clone();
-    let export_dir = tmp_dir.clone();
-    let baseline = app
+    let exported = app
         .db
-        .call(move |s| crate::vfs::export_tree_to_dir(&s.conn, &export_path, &export_dir))
+        .call(move |s| crate::vfs::collect_tree_for_export(&s.conn, &export_path))
         .await
         .map_err(|e| e.to_string())?;
+    let export_dir = tmp_dir.clone();
+    let dirs = exported.dirs;
+    let files = exported.files;
+    let baseline = exported.baseline;
+    tokio::task::spawn_blocking(move || {
+        crate::vfs::write_exported_tree_to_dir(&export_dir, &dirs, &files)
+    })
+    .await
+    .map_err(|e| format!("vfsMount checkout task failed: {e}"))?
+    .map_err(|e| e.to_string())?;
     if args
         .get("cwd")
         .and_then(Value::as_str)
@@ -1218,6 +1234,7 @@ pub(crate) async fn finalize_vfs_mount(
     app: &crate::App,
     mount_ctx: Option<VfsMountGuard>,
     out: &mut Value,
+    host_bid: Option<crate::id::BranchId>,
 ) -> Result<(), String> {
     let Some(VfsMountGuard {
         vfs_path,
@@ -1228,14 +1245,67 @@ pub(crate) async fn finalize_vfs_mount(
     else {
         return Ok(());
     };
-    if sync_back {
+    let interrupted = out
+        .get("timed_out")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || out.get("signal").is_some_and(|v| !v.is_null());
+    if sync_back && interrupted {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "vfs_sync".into(),
+                json!({ "written": 0, "deleted": 0, "skipped": 0, "skipped_reason": "command_interrupted" }),
+            );
+        }
+    } else if sync_back {
         let sync_dir = cleanup.0.clone();
+        let scan = tokio::task::spawn_blocking(move || {
+            crate::vfs::scan_local_dir_for_sync(&sync_dir, &baseline)
+        })
+        .await
+        .map_err(|e| format!("vfsMount sync-back scan failed: {e}"))?
+        .map_err(|e| e.to_string())?;
         let art_id = crate::vfs::artifact_block_id_for_path(&vfs_path);
         let vp_evt = vfs_path.clone();
         let report = app
             .db
             .write(
-                move |tx| crate::vfs::sync_dir_back_to_vfs(tx, &vfs_path, &sync_dir, &baseline),
+                move |tx| {
+                    let rep = crate::vfs::apply_scanned_sync_back(tx, &vfs_path, scan)?;
+                    if (rep.written > 0 || rep.deleted > 0)
+                        && let Some(bid) = host_bid
+                    {
+                        if let Some(blk_id) = art_id
+                            && let Ok(blk) = crate::blocks::get_block(tx.conn, blk_id)
+                        {
+                            let chash = crate::blocks::list_comments(tx.conn, blk_id, Some("open"))
+                                .map(|c| crate::blocks::comments_fingerprint(&c))
+                                .unwrap_or_default();
+                            let _ = crate::codemode::vfs_ops::record_observation(
+                                tx,
+                                bid,
+                                "block",
+                                blk_id.as_str(),
+                                &blk.content_hash,
+                                &chash,
+                            );
+                        }
+                        if vfs_path.starts_with("/skills")
+                            && let Ok(skills) = crate::vfs::list_skills(tx.conn)
+                        {
+                            let fp = crate::vfs::skills_catalog_fingerprint(&skills);
+                            let _ = crate::codemode::vfs_ops::record_observation(
+                                tx,
+                                bid,
+                                "skills_catalog",
+                                "",
+                                &fp,
+                                "",
+                            );
+                        }
+                    }
+                    Ok(rep)
+                },
                 move |s, rep| {
                     if rep.written > 0 || rep.deleted > 0 {
                         s.publish_global(
@@ -1288,7 +1358,7 @@ async fn command_local(
     )
     .await?;
 
-    finalize_vfs_mount(&host.app, mount_ctx, &mut out).await?;
+    finalize_vfs_mount(&host.app, mount_ctx, &mut out, Some(host.bid)).await?;
     Ok(out)
 }
 

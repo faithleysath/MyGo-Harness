@@ -974,8 +974,9 @@ pub fn read_graph_delta(
         }
     }
 
+    const MAX_INLINE_ATT_PAGE_BYTES: usize = 512 * 1024;
     let ids: Vec<_> = referenced_attachments.into_iter().collect();
-    delta.attachments = page_rows(
+    let mut attachments = page_rows(
         conn,
         "SELECT a.id,a.mime_type,a.filename,a.content_hash,a.byte_len,a.vfs_path,
                 CASE WHEN a.byte_len <= 65536 THEN b.data ELSE NULL END,
@@ -996,6 +997,17 @@ pub fn read_graph_delta(
             })
         },
     )?;
+    let mut inline_total: usize = 0;
+    for att in &mut attachments {
+        if let Some(ref bytes) = att.blob_data {
+            if inline_total.saturating_add(bytes.len()) > MAX_INLINE_ATT_PAGE_BYTES {
+                att.blob_data = None;
+            } else {
+                inline_total += bytes.len();
+            }
+        }
+    }
+    delta.attachments = attachments;
 
     Ok(delta)
 }

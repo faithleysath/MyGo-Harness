@@ -103,7 +103,9 @@ export function ContextXRayModal({
       : segments.filter((s) =>
           filterCat === "pointers"
             ? s.category === "pointer" || s.category === "delta" || s.category === "skills"
-            : s.category === filterCat
+            : filterCat === "history"
+              ? s.category === "history" || s.category === "user" || s.category === "checkpoint"
+              : s.category === filterCat
         );
 
   const cacheBreakIdx = budget?.cache_breakpoint_index ?? null;

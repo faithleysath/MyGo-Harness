@@ -934,13 +934,21 @@ pub fn fork_snapshot(
     raw_dest: &str,
 ) -> Result<usize> {
     let snap = get_snapshot(tx.conn, snap_id)?;
+    let dest_wants_dir = raw_dest.trim().ends_with('/');
     let dest = normalize_path(raw_dest)?;
     if dest == "/" {
         return Err(Error::bad("cannot fork snapshot directly onto '/'"));
     }
-    let single_file = snap.files.len() == 1
+    // Remove any existing destination tree/file first so fork never leaves stale merged files.
+    if stat(tx.conn, &dest)?.is_some() {
+        remove(tx, &dest, true)?;
+    }
+    let root_is_file = stat(tx.conn, &snap.root_path)?
+        .is_some_and(|e| e.entry_type == "file");
+    let single_file = !dest_wants_dir
+        && snap.files.len() == 1
         && snap.files[0].path == base_name(&snap.root_path)
-        && !dest.ends_with('/');
+        && (root_is_file || snap.root_path.contains('.'));
     let mut count = 0usize;
     if single_file {
         let f = &snap.files[0];
@@ -963,39 +971,94 @@ pub fn fork_snapshot(
 // Host `proc.exec(..., { vfsMount })` Checkout & Diff Sync-Back
 // =============================================================================
 
-pub fn export_tree_to_dir(
-    conn: &Connection,
-    raw_vfs_dir: &str,
-    local_dir: &Path,
-) -> Result<BTreeMap<String, [u8; 32]>> {
+pub const MAX_VFS_MOUNT_SYNC_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_VFS_MOUNT_SYNC_FILES: usize = 4096;
+
+pub struct ExportedTreeData {
+    pub dirs: Vec<String>,
+    pub files: Vec<(String, [u8; 32], Vec<u8>)>,
+    pub baseline: BTreeMap<String, [u8; 32]>,
+}
+
+/// Pure DB read: gathers directories and file blobs under `raw_vfs_dir` without doing host disk I/O
+/// on the SQLite thread. Rejects single-file paths (only directories can be mounted).
+pub fn collect_tree_for_export(conn: &Connection, raw_vfs_dir: &str) -> Result<ExportedTreeData> {
     let vfs_dir = normalize_path(raw_vfs_dir)?;
-    fs::create_dir_all(local_dir).map_err(|e| Error::internal(format!("mkdir vfsMount: {e}")))?;
-    let mut baseline = BTreeMap::new();
+    if let Some(info) = stat(conn, &vfs_dir)?
+        && info.entry_type == "file"
+    {
+        return Err(Error::bad(format!(
+            "vfsMount path '{vfs_dir}' is a file; mount its parent directory instead"
+        )));
+    }
     let entries = list(conn, &vfs_dir, true)?;
     let prefix = if vfs_dir == "/" {
         "/".to_owned()
     } else {
         format!("{vfs_dir}/")
     };
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    let mut baseline = BTreeMap::new();
     for e in entries {
         let Some(rel) = e.path.strip_prefix(&prefix) else {
             continue;
         };
-        let target = local_dir.join(rel);
+        if rel.is_empty()
+            || !Path::new(rel)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
         if e.entry_type == "dir" {
-            fs::create_dir_all(&target).map_err(|err| Error::internal(err.to_string()))?;
+            dirs.push(rel.to_owned());
         } else if let Some(hex) = e.content_hash.as_deref() {
             let hash = blobs::hex_decode_32(hex)?;
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|err| Error::internal(err.to_string()))?;
-            }
             if let Some(bytes) = blobs::read_bytes(conn, &hash)? {
-                fs::write(&target, &bytes).map_err(|err| Error::internal(err.to_string()))?;
                 baseline.insert(rel.to_owned(), hash);
+                files.push((rel.to_owned(), hash, bytes));
             }
         }
     }
-    Ok(baseline)
+    Ok(ExportedTreeData {
+        dirs,
+        files,
+        baseline,
+    })
+}
+
+/// Pure host filesystem write (designed to run inside `tokio::task::spawn_blocking`).
+pub fn write_exported_tree_to_dir(
+    local_dir: &Path,
+    dirs: &[String],
+    files: &[(String, [u8; 32], Vec<u8>)],
+) -> Result<()> {
+    fs::create_dir_all(local_dir).map_err(|e| Error::internal(format!("mkdir vfsMount: {e}")))?;
+    for rel in dirs {
+        if !Path::new(rel)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
+        fs::create_dir_all(local_dir.join(rel))
+            .map_err(|err| Error::internal(err.to_string()))?;
+    }
+    for (rel, _, bytes) in files {
+        if !Path::new(rel)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
+        let target = local_dir.join(rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|err| Error::internal(err.to_string()))?;
+        }
+        fs::write(&target, bytes).map_err(|err| Error::internal(err.to_string()))?;
+    }
+    Ok(())
 }
 
 /// Async version that ensures any missing remote VFS blobs are pulled before checking out.
@@ -1024,67 +1087,180 @@ pub async fn ensure_subtree_blobs(app: &App, raw_vfs_dir: &str) -> Result<()> {
     Ok(())
 }
 
-fn walk_local_dir(
+pub struct ScannedSyncBack {
+    pub changed_files: Vec<(String, Vec<u8>)>,
+    pub empty_dirs: Vec<String>,
+    pub deleted_files: Vec<String>,
+    pub skipped: usize,
+}
+
+fn rel_posix_of(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    if !rel
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let s = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    (!s.is_empty()).then_some(s)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_local_dir_bounded(
     root: &Path,
     dir: &Path,
-    out: &mut BTreeMap<String, Vec<u8>>,
+    baseline: &BTreeMap<String, [u8; 32]>,
+    seen_files: &mut std::collections::HashSet<String>,
+    skipped_prefixes: &mut Vec<String>,
+    changed_files: &mut Vec<(String, Vec<u8>)>,
+    empty_dirs: &mut Vec<String>,
+    total_bytes: &mut usize,
+    total_files: &mut usize,
     skipped: &mut usize,
 ) -> Result<()> {
     let Ok(rd) = fs::read_dir(dir) else {
         return Ok(());
     };
+    let mut had_child = false;
     for entry in rd.flatten() {
+        had_child = true;
         let path = entry.path();
         let name = entry.file_name();
         let name_s = name.to_string_lossy();
+        let rel_opt = rel_posix_of(root, &path);
         if matches!(
             name_s.as_ref(),
             ".git" | "node_modules" | ".DS_Store" | "__pycache__"
         ) {
+            if let Some(rel) = rel_opt {
+                skipped_prefixes.push(rel);
+            }
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
         if meta.file_type().is_symlink() {
             *skipped += 1;
+            if let Some(rel) = rel_opt {
+                skipped_prefixes.push(rel);
+            }
             continue;
         }
         if meta.is_dir() {
-            walk_local_dir(root, &path, out, skipped)?;
+            walk_local_dir_bounded(
+                root,
+                &path,
+                baseline,
+                seen_files,
+                skipped_prefixes,
+                changed_files,
+                empty_dirs,
+                total_bytes,
+                total_files,
+                skipped,
+            )?;
         } else if meta.is_file() {
-            if meta.len() as usize > MAX_VFS_FILE_BYTES {
+            let Some(rel) = rel_opt else {
+                continue;
+            };
+            let flen = meta.len() as usize;
+            if flen > MAX_VFS_FILE_BYTES || *total_files >= MAX_VFS_MOUNT_SYNC_FILES {
                 *skipped += 1;
+                skipped_prefixes.push(rel);
                 continue;
             }
-            if let Ok(rel) = path.strip_prefix(root) {
-                let rel_posix = rel
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                if !rel_posix.is_empty()
-                    && let Ok(bytes) = fs::read(&path)
-                {
-                    out.insert(rel_posix, bytes);
+            *total_files += 1;
+            seen_files.insert(rel.clone());
+            let Ok(bytes) = fs::read(&path) else {
+                *skipped += 1;
+                skipped_prefixes.push(rel);
+                continue;
+            };
+            let h = *blake3::hash(&bytes).as_bytes();
+            if baseline.get(&rel) != Some(&h) {
+                if total_bytes.saturating_add(bytes.len()) > MAX_VFS_MOUNT_SYNC_BYTES {
+                    *skipped += 1;
+                    skipped_prefixes.push(rel);
+                    continue;
                 }
+                *total_bytes += bytes.len();
+                changed_files.push((rel, bytes));
             }
         }
+    }
+    if !had_child && dir != root
+        && let Some(rel) = rel_posix_of(root, dir)
+    {
+        empty_dirs.push(rel);
     }
     Ok(())
 }
 
-pub fn sync_dir_back_to_vfs(
-    tx: &mut DbTx<'_>,
-    raw_vfs_dir: &str,
+/// Pure host filesystem scan & hash (designed to run inside `tokio::task::spawn_blocking`
+/// OUTSIDE SQLite's writer lock). Tracks skipped paths/prefixes so ignored or oversized files
+/// are NEVER mistakenly deleted from VFS.
+pub fn scan_local_dir_for_sync(
     local_dir: &Path,
     baseline: &BTreeMap<String, [u8; 32]>,
+) -> Result<ScannedSyncBack> {
+    let mut seen_files = std::collections::HashSet::new();
+    let mut skipped_prefixes = Vec::new();
+    let mut changed_files = Vec::new();
+    let mut empty_dirs = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut total_files = 0usize;
+    let mut skipped = 0usize;
+
+    walk_local_dir_bounded(
+        local_dir,
+        local_dir,
+        baseline,
+        &mut seen_files,
+        &mut skipped_prefixes,
+        &mut changed_files,
+        &mut empty_dirs,
+        &mut total_bytes,
+        &mut total_files,
+        &mut skipped,
+    )?;
+
+    let is_skipped = |rel: &str| {
+        skipped_prefixes.iter().any(|p| {
+            rel == p
+                || (rel.len() > p.len()
+                    && rel.starts_with(p.as_str())
+                    && rel.as_bytes()[p.len()] == b'/')
+        })
+    };
+
+    let mut deleted_files = Vec::new();
+    for rel in baseline.keys() {
+        if !seen_files.contains(rel) && !is_skipped(rel) {
+            deleted_files.push(rel.clone());
+        }
+    }
+    Ok(ScannedSyncBack {
+        changed_files,
+        empty_dirs,
+        deleted_files,
+        skipped,
+    })
+}
+
+/// Applies a pre-scanned diff into VFS inside a DB write transaction.
+/// Runs deletions BEFORE writes so replacing a file with a directory (or vice-versa) succeeds cleanly.
+pub fn apply_scanned_sync_back(
+    tx: &mut DbTx<'_>,
+    raw_vfs_dir: &str,
+    scan: ScannedSyncBack,
 ) -> Result<VfsSyncBackReport> {
     let vfs_dir = normalize_path(raw_vfs_dir)?;
-    let mut current = BTreeMap::new();
-    let mut report = VfsSyncBackReport::default();
-    walk_local_dir(local_dir, local_dir, &mut current, &mut report.skipped)?;
-
     let join_vfs = |rel: &str| {
         if vfs_dir == "/" {
             format!("/{rel}")
@@ -1092,19 +1268,33 @@ pub fn sync_dir_back_to_vfs(
             format!("{vfs_dir}/{rel}")
         }
     };
-
-    for (rel, bytes) in &current {
-        let h = *blake3::hash(bytes).as_bytes();
-        if baseline.get(rel) != Some(&h) {
-            write_file(tx, &join_vfs(rel), bytes, None)?;
-            report.written += 1;
+    let mut report = VfsSyncBackReport {
+        written: 0,
+        deleted: 0,
+        skipped: scan.skipped,
+    };
+    // 1. Apply deletions FIRST to avoid file <-> dir path collisions.
+    for rel in &scan.deleted_files {
+        remove(tx, &join_vfs(rel), false)?;
+        report.deleted += 1;
+    }
+    // 2. Materialize newly created empty directories.
+    for rel in &scan.empty_dirs {
+        let p = join_vfs(rel);
+        if stat(tx.conn, &p)?.is_none() {
+            mkdir(tx, &p)?;
         }
     }
-    for rel in baseline.keys() {
-        if !current.contains_key(rel) {
-            remove(tx, &join_vfs(rel), false)?;
-            report.deleted += 1;
+    // 3. Apply changed/new files (resolving any remaining file<->dir collision cleanly).
+    for (rel, bytes) in &scan.changed_files {
+        let p = join_vfs(rel);
+        if let Some(existing) = stat(tx.conn, &p)?
+            && existing.entry_type == "dir"
+        {
+            remove(tx, &p, true)?;
         }
+        write_file(tx, &p, bytes, None)?;
+        report.written += 1;
     }
     Ok(report)
 }
@@ -1690,6 +1880,12 @@ async fn api_vfs_restore_snapshot(
                     "vfs.updated",
                     json!({ "path": &snap.root_path, "op": "restore", "snapshot_id": snap.id }),
                 );
+                if let Some(bid_art) = artifact_block_id_for_path(&snap.root_path) {
+                    s.publish_global("block.updated", json!({ "block_id": bid_art }));
+                }
+                if snap.root_path.starts_with("/skills") {
+                    s.publish_global("skills.updated", json!({ "path": &snap.root_path }));
+                }
                 Ok(snap)
             },
         )
@@ -1717,23 +1913,30 @@ async fn api_vfs_fork_snapshot(
         app.cluster.ensure_blob_data(h, Some(f.byte_len)).await?;
     }
     let dest = normalize_path(&req.dest_path)?;
-    let dest_c = dest.clone();
+    let raw_dest = req.dest_path.clone();
+    let dest_evt = dest.clone();
     let count = app
         .db
         .write(
-            move |tx| fork_snapshot(tx, snap_id, &dest_c),
+            move |tx| fork_snapshot(tx, snap_id, &raw_dest),
             move |s, n| {
                 s.publish_global(
                     "vfs.updated",
-                    json!({ "path": &dest, "op": "fork", "snapshot_id": snap_id }),
+                    json!({ "path": &dest_evt, "op": "fork", "snapshot_id": snap_id }),
                 );
+                if let Some(bid_art) = artifact_block_id_for_path(&dest_evt) {
+                    s.publish_global("block.updated", json!({ "block_id": bid_art }));
+                }
+                if dest_evt.starts_with("/skills") {
+                    s.publish_global("skills.updated", json!({ "path": &dest_evt }));
+                }
                 Ok(n)
             },
         )
         .await?;
     Ok((
         StatusCode::CREATED,
-        Json(json!({ "snapshot_id": snap_id, "dest_path": req.dest_path, "count": count })),
+        Json(json!({ "snapshot_id": snap_id, "dest_path": dest, "count": count })),
     ))
 }
 
@@ -1779,6 +1982,7 @@ async fn api_vfs_import_nodefs(
 }
 
 async fn api_list_skills(State(app): State<App>) -> Result<Json<Value>> {
+    ensure_skills_md_blobs(&app).await;
     let skills = app.db.call(|s| list_skills(&s.conn)).await?;
     let fingerprint = skills_catalog_fingerprint(&skills);
     Ok(Json(

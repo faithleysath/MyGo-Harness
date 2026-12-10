@@ -429,6 +429,33 @@ export function ContentBlocks({
         .map((b) => b.text || "")
         .join("\n")
     : "";
+  const combinedLower = combinedText.toLowerCase();
+  const isEmbeddedInline = (vfsPath?: string | null, blobHash?: string | null): boolean => {
+    if (!markdown || !combinedText) return false;
+    if (vfsPath) {
+      const cleanVp = vfsPath.replace(/^\/+/, "");
+      if (
+        combinedText.includes(`vfs:///${cleanVp}`) ||
+        combinedText.includes(`vfs://${cleanVp}`) ||
+        combinedText.includes(`vfs://${vfsPath}`)
+      ) {
+        return true;
+      }
+    }
+    if (blobHash) {
+      const cleanBh = blobHash.replace(/^blake3_/i, "").toLowerCase();
+      if (
+        cleanBh &&
+        (combinedLower.includes(`blob://${cleanBh}`) ||
+          combinedLower.includes(`blob://blake3_${cleanBh}`) ||
+          combinedLower.includes(`#blob=${cleanBh}`) ||
+          combinedLower.includes(`#blob=blake3_${cleanBh}`))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   return (
     <div class="blocks">
@@ -453,10 +480,7 @@ export function ContentBlocks({
           );
         }
         if (b.type === "file") {
-          if (markdown && b.vfs_path && combinedText.includes(`vfs://${b.vfs_path}`)) {
-            return null;
-          }
-          if (markdown && b.blob_hash && combinedText.includes(`blob://${b.blob_hash}`)) {
+          if (isEmbeddedInline(b.vfs_path, b.blob_hash)) {
             return null;
           }
           return <AuthFileCard key={i} block={b} />;
@@ -465,10 +489,7 @@ export function ContentBlocks({
           (b.type === "image" || b.type === "audio" || b.type === "video") &&
           (b.attachment_id || b.blob_hash || b.vfs_path)
         ) {
-          if (markdown && b.vfs_path && combinedText.includes(`vfs://${b.vfs_path}`)) {
-            return null;
-          }
-          if (markdown && b.blob_hash && combinedText.includes(`blob://${b.blob_hash}`)) {
+          if (isEmbeddedInline(b.vfs_path, b.blob_hash)) {
             return null;
           }
           return (
@@ -667,6 +688,7 @@ function ToolCard({
     <details
       class="card tool-card"
       data-item-id={callItem.id}
+      data-output-item-id={outputItem?.id}
       open={open}
       onToggle={(e) => setOpen(e.currentTarget.open)}
     >
@@ -784,7 +806,12 @@ function ReasoningBlock({
   };
 
   return (
-    <details class="thought" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
+    <details
+      class="thought"
+      data-item-id={item?.id}
+      open={open}
+      onToggle={(e) => setOpen(e.currentTarget.open)}
+    >
       <summary>
         <Icon n="chevron" s={13} cls="chev" />
         {streaming ? <span class="pulse-dot" /> : <Icon n="spark" s={13} />}
@@ -909,11 +936,17 @@ function ProcessGroup({
   draftSteps,
   isLive,
   onPreviewImage,
+  contextBeforeItem,
+  onOpenBlock,
+  highlightItem,
 }: {
   entries: ProcessHistoryEntry[];
   draftSteps?: DraftItem[];
   isLive: boolean;
   onPreviewImage?: (attachmentId: string) => void;
+  contextBeforeItem?: Map<string, ContextPreviewSegment[]>;
+  onOpenBlock?: (blockId: string) => void;
+  highlightItem?: { id: string; nonce: number } | null;
 }) {
   const { locale, t } = useI18n();
   const [open, setOpen] = useState(isLive);
@@ -922,6 +955,21 @@ function ProcessGroup({
   const userToggledRef = useRef(false);
   const userPinnedRef = useRef(false);
   const prevLiveRef = useRef(isLive);
+
+  // Auto-expand when X-Ray jumps to an item inside this collapsed ProcessGroup
+  useEffect(() => {
+    if (!highlightItem) return;
+    const hit = entries.some(
+      (entry) =>
+        entry.item.id === highlightItem.id ||
+        (entry.kind === "function_call" && entry.outputItem?.id === highlightItem.id)
+    );
+    if (hit) {
+      expectedOpenRef.current = true;
+      setOpen(true);
+      setEverOpened(true);
+    }
+  }, [highlightItem?.id, highlightItem?.nonce, entries]);
 
   useEffect(() => {
     const wasLive = prevLiveRef.current;
@@ -1039,6 +1087,19 @@ function ProcessGroup({
   );
   const dur = stats.totalDurationMs > 0 ? formatDuration(stats.totalDurationMs) : "";
 
+  const innerCtxCount = useMemo(() => {
+    if (!contextBeforeItem) return 0;
+    let count = 0;
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (i > 0) count += contextBeforeItem.get(entry.item.id)?.length || 0;
+      if (entry.kind === "function_call" && entry.outputItem) {
+        count += contextBeforeItem.get(entry.outputItem.id)?.length || 0;
+      }
+    }
+    return count;
+  }, [entries, contextBeforeItem]);
+
   return (
     <details class="step-group" open={open} onToggle={onToggle}>
       <summary class="step-group-head">
@@ -1052,6 +1113,9 @@ function ProcessGroup({
             </Fragment>
           ))}
         </span>
+        {!open && innerCtxCount > 0 && (
+          <span class="pill xs mono tone-delta">+{innerCtxCount} ctx</span>
+        )}
         {!open && stats.preview && (
           <span class="step-group-preview muted truncate">{stats.preview}</span>
         )}
@@ -1076,7 +1140,39 @@ function ProcessGroup({
       </summary>
       {everOpened && (
         <div class="step-group-body" onClick={onBodyClick}>
-          {entries.map((entry) => renderProcessHistoryEntry(entry, onPreviewImage))}
+          {entries.flatMap((entry, idx) => {
+            const out: VNode[] = [];
+            if (idx > 0 && contextBeforeItem) {
+              const pre = contextBeforeItem.get(entry.item.id);
+              if (pre) {
+                for (const cs of pre) {
+                  out.push(
+                    <ContextSegmentCapsule
+                      key={`ctx-in-${cs.index}-${cs.commit_id || cs.category}`}
+                      seg={cs}
+                      onOpenBlock={onOpenBlock}
+                    />
+                  );
+                }
+              }
+            }
+            out.push(renderProcessHistoryEntry(entry, onPreviewImage));
+            if (entry.kind === "function_call" && entry.outputItem && contextBeforeItem) {
+              const mid = contextBeforeItem.get(entry.outputItem.id);
+              if (mid) {
+                for (const cs of mid) {
+                  out.push(
+                    <ContextSegmentCapsule
+                      key={`ctx-out-${cs.index}-${cs.commit_id || cs.category}`}
+                      seg={cs}
+                      onOpenBlock={onOpenBlock}
+                    />
+                  );
+                }
+              }
+            }
+            return out;
+          })}
           {draftSteps?.map((d) =>
             d.kind === "reasoning" ? (
               <ReasoningBlock key={`d-${d.output_index}`} streaming text={d.reasoning} />
@@ -1427,15 +1523,31 @@ export function Timeline({
     if (!highlightItem) return;
     const container = scrollRef.current;
     if (!container) return;
-    const el = container.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(highlightItem.id)}"]`);
-    if (!el) return;
-    stickRef.current = false;
-    el.scrollIntoView({ behavior: "smooth", block: "center" });
-    el.classList.add("is-jump-highlight");
-    const timer = window.setTimeout(() => el.classList.remove("is-jump-highlight"), 2000);
+    const esc = CSS.escape(highlightItem.id);
+    const selector = `[data-item-id="${esc}"], [data-output-item-id="${esc}"]`;
+    let timer = 0;
+    let raf = 0;
+    let highlightedEl: HTMLElement | null = null;
+    const apply = () => {
+      const el = container.querySelector<HTMLElement>(selector);
+      if (!el) return false;
+      highlightedEl = el;
+      stickRef.current = false;
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      el.classList.add("is-jump-highlight");
+      timer = window.setTimeout(() => el.classList.remove("is-jump-highlight"), 2000);
+      return true;
+    };
+    if (!apply()) {
+      // Wait one frame for collapsed ProcessGroup auto-expand to mount its children
+      raf = window.requestAnimationFrame(() => {
+        apply();
+      });
+    }
     return () => {
-      window.clearTimeout(timer);
-      el.classList.remove("is-jump-highlight");
+      if (raf) window.cancelAnimationFrame(raf);
+      if (timer) window.clearTimeout(timer);
+      highlightedEl?.classList.remove("is-jump-highlight");
     };
   }, [highlightItem?.id, highlightItem?.nonce]);
 
@@ -1473,6 +1585,9 @@ export function Timeline({
           before.set(seg.item_id, [...prev, ...pending]);
           pending = [];
         }
+      } else {
+        // Older-page item not yet loaded (pagination): drop its preceding capsules so they don't pile up.
+        pending = [];
       }
     }
     if (pending.length > 0) {
@@ -1506,6 +1621,9 @@ export function Timeline({
                 entries={seg.entries}
                 isLive={false}
                 onPreviewImage={setLightboxId}
+                contextBeforeItem={contextBeforeItem}
+                onOpenBlock={onOpenBlock}
+                highlightItem={highlightItem}
               />
             );
           return [...preNodes, node];
@@ -1721,6 +1839,7 @@ export function Timeline({
       onForkFromItem,
       onPinToCanvas,
       onToast,
+      highlightItem,
     ]
   );
 
@@ -1747,6 +1866,20 @@ export function Timeline({
   const isTailLive =
     draftAfter.length === 0 && (isRunning || hasRunningTool || draftLeadingSteps.length > 0);
 
+  const tailLeadItemId = tailHistoryEntries[0]?.item.id;
+  const tailPreCtx = tailLeadItemId ? contextBeforeItem.get(tailLeadItemId) : undefined;
+  if (tailPreCtx && tailPreCtx.length > 0) {
+    for (const cs of tailPreCtx) {
+      tailNodes.push(
+        <ContextSegmentCapsule
+          key={`ctx-tpre-${cs.index}-${cs.commit_id || cs.category}`}
+          seg={cs}
+          onOpenBlock={onOpenBlock}
+        />
+      );
+    }
+  }
+
   if (totalTailSteps >= 2) {
     const groupKey = trailingProcessSegment
       ? `grp-${trailingProcessSegment.key}`
@@ -1758,6 +1891,9 @@ export function Timeline({
         draftSteps={draftLeadingSteps.length > 0 ? draftLeadingSteps : undefined}
         isLive={isTailLive}
         onPreviewImage={setLightboxId}
+        contextBeforeItem={contextBeforeItem}
+        onOpenBlock={onOpenBlock}
+        highlightItem={highlightItem}
       />
     );
   } else if (tailHistoryEntries.length === 1) {

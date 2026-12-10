@@ -717,6 +717,16 @@ async fn http_put_files(
     validate_ext_id(&id)?;
     let from_sandbox = headers.contains_key(SANDBOX_HEADER);
     let existing = load_ext_or_404(&app, &id).await?;
+    if from_sandbox
+        && (existing.enabled
+            || existing.is_trusted()
+            || existing.scope == "cluster"
+            || builtin::find_builtin(&id).is_some())
+    {
+        return Err(Error::forbidden(
+            "sandbox cannot modify an enabled, trusted, cluster-scoped, or built-in extension",
+        ));
+    }
     let (manifest, manifest_json) = match req.manifest {
         Some(m_val) => {
             let m_json = serde_json::to_string_pretty(&m_val)
@@ -837,6 +847,18 @@ async fn http_install(
         .transpose()
         .map_err(|e| Error::bad(format!("invalid config JSON: {e}")))?;
     let ext_id = manifest.id.clone();
+    if from_sandbox {
+        if req.scope != "local" {
+            return Err(Error::forbidden(
+                "sandbox can only install local-scoped extensions (human promotion required for cluster scope)",
+            ));
+        }
+        if builtin::find_builtin(&ext_id).is_some() {
+            return Err(Error::forbidden(
+                "sandbox cannot overwrite a built-in extension",
+            ));
+        }
+    }
     let ceiling = app.cluster.net.local_cap_ceiling().clone();
     // Sandbox-created extensions are ALWAYS installed disabled & untrusted.
     let want_enabled = if from_sandbox {
@@ -847,11 +869,18 @@ async fn http_install(
     let want_auto_attach = req.auto_attach.unwrap_or(manifest.auto_attach);
     let auto_trust_local = !from_sandbox && req.scope == "local" && want_enabled;
 
-    app.extensions.runner.reset_ext(&ext_id);
     let summary = app
         .db
         .write(
             move |tx| {
+                if from_sandbox
+                    && let Some(existing) = load_extension(tx, &ext_id, &ceiling)?
+                    && (existing.enabled || existing.is_trusted() || existing.scope == "cluster")
+                {
+                    return Err(Error::forbidden(
+                        "sandbox cannot overwrite an enabled, trusted, or cluster-scoped extension",
+                    ));
+                }
                 let hash = upsert_extension(
                     tx,
                     &manifest,
@@ -891,6 +920,7 @@ async fn http_install(
             },
         )
         .await?;
+    app.extensions.runner.reset_ext(&summary.id);
     Ok((StatusCode::CREATED, Json(summary)))
 }
 
@@ -1314,9 +1344,11 @@ async fn http_reset_builtin(
 
 async fn http_dispatch_event(
     State(app): State<App>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(event): Json<Value>,
 ) -> Result<Json<Value>> {
+    reject_if_sandbox(&headers)?;
     validate_ext_id(&id)?;
     let res = app.extensions.dispatch_event(&app, &id, event).await?;
     Ok(Json(res))
@@ -1334,9 +1366,11 @@ async fn http_list_services(
 
 async fn http_start_service(
     State(app): State<App>,
+    headers: HeaderMap,
     AxumPath((id, name)): AxumPath<(String, String)>,
     Json(spec): Json<StartServiceSpec>,
 ) -> Result<Json<Value>> {
+    reject_if_sandbox(&headers)?;
     validate_ext_id(&id)?;
     let ext = load_trusted_ext(&app, &id, "proc.service").await?;
     let res = app
@@ -1349,8 +1383,10 @@ async fn http_start_service(
 
 async fn http_stop_service(
     State(app): State<App>,
+    headers: HeaderMap,
     AxumPath((id, name)): AxumPath<(String, String)>,
 ) -> Result<Json<Value>> {
+    reject_if_sandbox(&headers)?;
     validate_ext_id(&id)?;
     let stopped = app.extensions.services.stop(&id, &name);
     Ok(Json(json!({ "stopped": stopped })))

@@ -1307,7 +1307,6 @@ export async function patchBranch(
       | "cache_ttl"
       | "head_commit_id"
       | "extensions"
-      | "attached_extensions"
     >
   >
 ): Promise<void> {
@@ -1564,7 +1563,7 @@ export async function onSubmitComposer(targetBid: string, startRun: boolean): Pr
   const branchObj = state.branches.find((b) => b.id === targetBid);
   const isRunning = branchObj?.status === "running" || branchObj?.status === "pausing";
   const hasInlineBlockLink = /block:\/\/blk_[a-z0-9]+/i.test(cur.text || "");
-  const useTurnWithBlocks = (nodeRefs.length > 0 || hasInlineBlockLink) && !isRunning;
+  const useTurnWithBlocks = startRun && (nodeRefs.length > 0 || hasInlineBlockLink) && !isRunning;
   const content =
     baseContent.length > 0
       ? baseContent
@@ -1579,7 +1578,7 @@ export async function onSubmitComposer(targetBid: string, startRun: boolean): Pr
         ];
 
   const finalContent =
-    nodeRefs.length > 0 && isRunning
+    nodeRefs.length > 0 && !useTurnWithBlocks
       ? [
           {
             type: "text",

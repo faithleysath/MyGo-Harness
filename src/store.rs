@@ -27,8 +27,9 @@ use crate::{
         ClusterSignal, WeakMap,
         exec::{BranchOccupancy, PresenceState},
         ledger::{
-            AttachmentRef, CALLS_SCOPE, GRAPH_SCOPE, HlcClock, StagedSignals, append_commit_items,
-            append_commit_items_at, merge_attachment_refs, next_catalog_rev, next_origin_seq,
+            AttachmentRef, CALLS_SCOPE, GRAPH_SCOPE, HlcClock, StagedSignals,
+            append_commit_items_at, append_commit_items_with_extra_parents, merge_attachment_refs,
+            next_catalog_rev, next_origin_seq,
             on_item_inserted, touch_branch_body,
         },
     },
@@ -664,7 +665,8 @@ fn send_erased_reply(
 }
 
 impl Enqueue {
-    fn insert(self, tx: &mut DbTx<'_>) -> Result<Enqueued> {
+    fn insert(mut self, tx: &mut DbTx<'_>) -> Result<Enqueued> {
+        crate::media::pin_vfs_media_parts(tx, &mut self.content);
         if let Some(key) = &self.key {
             let mut lookup = tx.prepare_cached(
                 "SELECT id,json_extract(payload,'$.content') FROM items
@@ -1545,16 +1547,82 @@ pub fn max_context_position(conn: &Connection, bid: BranchId) -> Result<i64> {
 }
 
 pub fn take_pending(tx: &mut DbTx<'_>, bid: BranchId) -> Result<()> {
-    let ids = {
+    let rows: Vec<(ItemId, String, String)> = {
         let mut stmt = tx.prepare_cached(
-            "SELECT item_id FROM pending_inputs WHERE branch_id=?1 ORDER BY item_id",
+            "SELECT p.item_id, i.kind, i.payload
+             FROM pending_inputs p
+             JOIN items i ON i.id = p.item_id
+             WHERE p.branch_id=?1
+             ORDER BY p.item_id",
         )?;
-        stmt.query_map([bid], |r| r.get::<_, ItemId>(0))?
+        stmt.query_map([bid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    if !ids.is_empty() {
-        append_commit_items(tx, bid, &ids, None)?;
+    if rows.is_empty() {
+        return Ok(());
     }
+    let mut entries: Vec<(ItemId, Vec<CommitId>)> = Vec::with_capacity(rows.len());
+    for (item_id, kind, payload_str) in rows {
+        let mut extra_parents = Vec::new();
+        if kind == "user_message"
+            && let Ok(val) = serde_json::from_str::<Value>(&payload_str)
+        {
+            let mut referenced = Vec::new();
+            if let Some(arr) = val.get("content").and_then(Value::as_array) {
+                for part in arr {
+                    if let Some(txt) = part.get("text").and_then(Value::as_str) {
+                        for blk_id in crate::blocks::extract_markdown_block_ids(txt) {
+                            if !referenced.contains(&blk_id) {
+                                referenced.push(blk_id);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(txt) = val.get("content").and_then(Value::as_str) {
+                for blk_id in crate::blocks::extract_markdown_block_ids(txt) {
+                    if !referenced.contains(&blk_id) {
+                        referenced.push(blk_id);
+                    }
+                }
+            }
+            for blk_id in referenced {
+                let Ok(blk) = crate::blocks::get_block(tx.conn, blk_id) else {
+                    continue;
+                };
+                let ptr_id = crate::id::PointerId::new()?;
+                let Ok((snap_payload, snap_hash, chash)) =
+                    crate::blocks::build_block_snapshot_payload(tx.conn, blk.id, ptr_id, None)
+                else {
+                    continue;
+                };
+                let snap_cid = crate::graph::insert_commit(
+                    tx,
+                    "context_snapshot",
+                    &[],
+                    &snap_payload,
+                    true,
+                    None,
+                    None,
+                )?;
+                crate::blocks::insert_context_pointer(
+                    tx,
+                    ptr_id,
+                    snap_cid,
+                    "in",
+                    blk.id,
+                    &blk.kind,
+                    &blk.title,
+                    &snap_payload,
+                    &snap_hash,
+                    &chash,
+                    false,
+                )?;
+                extra_parents.push(snap_cid);
+            }
+        }
+        entries.push((item_id, extra_parents));
+    }
+    append_commit_items_with_extra_parents(tx, bid, &entries, None, None)?;
     Ok(())
 }
 

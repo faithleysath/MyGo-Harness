@@ -281,7 +281,7 @@ async fn get_info(State(app): State<App>) -> Result<Json<SystemInfo>> {
         .db
         .call(|s| {
             let count: i64 = s.conn.query_row(
-                "SELECT count(*) FROM branches WHERE deleted=0 AND status IN ('running', 'pausing')",
+                "SELECT count(*) FROM branches WHERE deleted=0 AND coalesce(local_status, status) IN ('running', 'pausing')",
                 [],
                 |r| r.get(0),
             )?;

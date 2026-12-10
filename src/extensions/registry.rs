@@ -364,7 +364,7 @@ fn apply_local_ceiling(perms: &mut HashSet<String>, ceiling: &LocalCapCeiling) {
         perms.remove("http.routes");
     }
     if !ceiling.allowed_provide.ext {
-        perms.remove("codemode.module");
+        perms.clear();
     }
 }
 

@@ -15,7 +15,12 @@ import {
 } from "./api.ts";
 import { useI18n } from "./i18n.ts";
 import { Icon, type IconName } from "./Icons.tsx";
-import { collectEmbeddedVfsPaths } from "./pm/codec.ts";
+import {
+  collectEmbeddedRefs,
+  markdownToPmDoc,
+  normalizeBlobKey,
+  normalizeVfsKey,
+} from "./pm/codec.ts";
 import {
   NotionEditor,
   type NotionEditorHandle,
@@ -186,7 +191,10 @@ export function Composer({
   const pmEditorRef = useRef<NotionEditorHandle | null>(null);
   const lastEmittedMdRef = useRef<string>(draft.text || "");
   const [pmMention, setPmMention] = useState<PmMentionSignal | null>(null);
-  const [inlineVfsPaths, setInlineVfsPaths] = useState<Set<string>>(() => new Set());
+  const [inlineRefs, setInlineRefs] = useState<{ vfsPaths: Set<string>; blobHashes: Set<string> }>(
+    () => collectEmbeddedRefs(markdownToPmDoc(draft.text || ""))
+  );
+  const prevInlineRefsRef = useRef(inlineRefs);
   const [dismissedSig, setDismissedSig] = useState("");
   const [mentionIdx, setMentionIdx] = useState(0);
   const [skillsCache, setSkillsCache] = useState<{ nonce: number; list: SkillSummary[] }>({
@@ -213,6 +221,14 @@ export function Composer({
   const error = draft.error || "";
   const hasPayload = Boolean(text.trim() || attachments.length > 0 || nodeRefs.length > 0);
   const busy = uploading || sending;
+  const hasUnansweredUserInput = useMemo(() => {
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const k = items[i]?.kind;
+      if (!k || k === "withdrawal") continue;
+      return k === "user_message" || k === "codemode_event" || k === "external_event";
+    }
+    return false;
+  }, [items]);
 
   // Sync ProseMirror view ONLY on external resets (clear after send, branch switch) — NEVER overwrite while user is typing!
   const prevBranchIdRef = useRef(branch.id);
@@ -224,13 +240,17 @@ export function Composer({
       lastEmittedMdRef.current = text;
       pmEditorRef.current?.setMarkdown(text);
       const doc = pmEditorRef.current?.getDoc();
-      setInlineVfsPaths(doc ? collectEmbeddedVfsPaths(doc) : new Set());
+      const refs = collectEmbeddedRefs(doc || markdownToPmDoc(text));
+      prevInlineRefsRef.current = refs;
+      setInlineRefs(refs);
       return;
     }
     if (text === "" && lastEmittedMdRef.current !== "") {
       lastEmittedMdRef.current = "";
       pmEditorRef.current?.setMarkdown("");
-      setInlineVfsPaths(new Set());
+      const emptyRefs = { vfsPaths: new Set<string>(), blobHashes: new Set<string>() };
+      prevInlineRefsRef.current = emptyRefs;
+      setInlineRefs(emptyRefs);
     }
   }, [branch.id, text, composerMode]);
 
@@ -243,6 +263,9 @@ export function Composer({
       setPmMention(null);
       if (next === "blocks") {
         lastEmittedMdRef.current = text;
+        const refs = collectEmbeddedRefs(markdownToPmDoc(text));
+        prevInlineRefsRef.current = refs;
+        setInlineRefs(refs);
         requestAnimationFrame(() => pmEditorRef.current?.focus());
       } else {
         requestAnimationFrame(() => taRef.current?.focus());
@@ -271,9 +294,15 @@ export function Composer({
   const visibleAttachments = useMemo(
     () =>
       composerMode === "blocks"
-        ? attachments.filter((a) => !a.vfs_path || !inlineVfsPaths.has(a.vfs_path))
+        ? attachments.filter((a) => {
+            const vp = normalizeVfsKey(a.vfs_path);
+            if (vp && inlineRefs.vfsPaths.has(vp)) return false;
+            const bh = normalizeBlobKey(a.blob_hash);
+            if (bh && inlineRefs.blobHashes.has(bh)) return false;
+            return true;
+          })
         : attachments,
-    [composerMode, attachments, inlineVfsPaths]
+    [composerMode, attachments, inlineRefs]
   );
 
   const mentionTrigger = useMemo<MentionTrigger | null>(() => {
@@ -423,8 +452,7 @@ export function Composer({
         return;
       }
       if (opt.kind === "file") {
-        pmEditorRef.current?.replaceRange(pmMention.from, pmMention.to, "");
-        pmEditorRef.current?.insertEmbed({
+        pmEditorRef.current?.replaceRangeWithEmbed(pmMention.from, pmMention.to, {
           uri: `vfs://${opt.path}`,
           caption: opt.name || opt.path.split("/").pop() || "file",
           vfsPath: opt.path,
@@ -757,9 +785,10 @@ export function Composer({
   };
 
   const onDrop = (e: TargetedDragEvent<HTMLDivElement>) => {
-    e.preventDefault();
     dragDepthRef.current = 0;
     setDragging(false);
+    if (e.defaultPrevented) return;
+    e.preventDefault();
     if (e.dataTransfer?.files?.length) {
       if (composerMode === "blocks") {
         void uploadIntoPm(e.dataTransfer.files).then((embeds) => {
@@ -1064,7 +1093,24 @@ export function Composer({
               editorRef={pmEditorRef}
               onChange={(pmDoc, md) => {
                 lastEmittedMdRef.current = md;
-                setInlineVfsPaths(collectEmbeddedVfsPaths(pmDoc));
+                const nextRefs = collectEmbeddedRefs(pmDoc);
+                const prevRefs = prevInlineRefsRef.current;
+                // If an inline embed was deleted via Backspace/Cut/Undo, prune its backing draft attachment too.
+                if (attachments.length > 0) {
+                  for (const a of attachments) {
+                    const vp = normalizeVfsKey(a.vfs_path);
+                    const bh = normalizeBlobKey(a.blob_hash);
+                    const wasVfs = Boolean(vp && prevRefs.vfsPaths.has(vp));
+                    const stillVfs = Boolean(vp && nextRefs.vfsPaths.has(vp));
+                    const wasBlob = Boolean(bh && prevRefs.blobHashes.has(bh));
+                    const stillBlob = Boolean(bh && nextRefs.blobHashes.has(bh));
+                    if ((wasVfs && !stillVfs) || (wasBlob && !stillBlob)) {
+                      onRemoveAttachment(branch.id, a.id);
+                    }
+                  }
+                }
+                prevInlineRefsRef.current = nextRefs;
+                setInlineRefs(nextRefs);
                 onChangeText(branch.id, md);
               }}
               onSubmit={() => {
@@ -1072,13 +1118,14 @@ export function Composer({
               }}
               onUploadFiles={(files) => uploadIntoPm(files)}
               onRemoveEmbed={(attrs) => {
-                const vp =
-                  attrs.vfsPath ||
-                  (attrs.uri?.startsWith("vfs://") ? attrs.uri.slice("vfs://".length).split(/[?#]/)[0] : null);
-                if (vp) {
-                  const matched = attachments.find((a) => a.vfs_path === vp);
-                  if (matched) onRemoveAttachment(branch.id, matched.id);
-                }
+                const vp = normalizeVfsKey(attrs.vfsPath || (attrs.uri?.startsWith("vfs://") ? attrs.uri : null));
+                const bh = normalizeBlobKey(attrs.blobHash || (attrs.uri?.startsWith("blob://") ? attrs.uri : null));
+                const matched = attachments.find(
+                  (a) =>
+                    (vp && normalizeVfsKey(a.vfs_path) === vp) ||
+                    (bh && normalizeBlobKey(a.blob_hash) === bh)
+                );
+                if (matched) onRemoveAttachment(branch.id, matched.id);
               }}
               onMentionChange={(sig) => {
                 setPmMention(sig);
@@ -1381,7 +1428,7 @@ export function Composer({
               <button
                 type="button"
                 class="send-circle"
-                disabled={busy || (branch.status !== "paused" && queuedCount === 0)}
+                disabled={busy || (branch.status !== "paused" && queuedCount === 0 && !hasUnansweredUserInput)}
                 title={branch.status === "paused" ? t("Resume") : t("Run")}
                 aria-label={branch.status === "paused" ? t("Resume") : t("Run")}
                 onClick={() => onSubmit(branch.id, true)}

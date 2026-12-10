@@ -74,6 +74,7 @@ function CsvFileBody({
   const [rows, setRows] = useState<string[][]>([["", ""]]);
   const [dirty, setDirty] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [savingVfs, setSavingVfs] = useState(false);
 
   useEffect(() => {
     if (!node.blob_hash && !node.vfs_path) return;
@@ -222,11 +223,53 @@ function CsvFileBody({
             <span>{t("Col")}</span>
           </button>
         </div>
-        {dirty && (
-          <button type="button" class="btn-primary btn-xs" onClick={() => void saveCsv(cols, rows)}>
-            {t("Save")}
+        <div class="row gap-1">
+          {node.blob_hash && !node.vfs_path && (
+            <button
+              type="button"
+              class="btn-ghost btn-xs"
+              disabled={savingVfs}
+              title={locale === "zh" ? "保存到 VFS（自动集群同步）" : "Save to VFS (cluster-synced)"}
+              onClick={async (e) => {
+                e.stopPropagation();
+                if (savingVfs) return;
+                const cleanName = (fileName || `table-${node.id.slice(-6)}.${fmt.label.toLowerCase()}`).replace(/[/\\]/g, "_");
+                setSavingVfs(true);
+                try {
+                  const dest = await saveBlockToVfs(node.id, cleanName);
+                  onSaved();
+                  onToast(locale === "zh" ? `已保存到 VFS: ${dest}` : `Saved to VFS: ${dest}`, "ok");
+                } catch (err) {
+                  onToast(errorMessage(err), "danger");
+                } finally {
+                  setSavingVfs(false);
+                }
+              }}
+            >
+              <Icon n="folderPlus" s={11} />
+              <span>{savingVfs ? (locale === "zh" ? "保存中…" : "Saving…") : (locale === "zh" ? "存到 VFS" : "VFS")}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            class="btn-ghost btn-xs"
+            title={locale === "zh" ? "下载表格文件" : "Download table file"}
+            onClick={(e) => {
+              e.stopPropagation();
+              void downloadAuthPath(
+                `/blocks/${encodeURIComponent(node.id)}/file`,
+                fileName || `table.${fmt.label.toLowerCase()}`
+              ).catch((err) => onToast(errorMessage(err), "danger"));
+            }}
+          >
+            <Icon n="download" s={11} />
           </button>
-        )}
+          {dirty && (
+            <button type="button" class="btn-primary btn-xs" onClick={() => void saveCsv(cols, rows)}>
+              {t("Save")}
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -409,10 +452,9 @@ function FileBlockBody({
                   e.stopPropagation();
                   if (savingVfs) return;
                   const cleanName = (filename || node.title || `file-${node.id.slice(-6)}`).replace(/[/\\]/g, "_");
-                  const dest = `/files/${cleanName}`;
                   setSavingVfs(true);
                   try {
-                    await saveBlockToVfs(node.id, dest);
+                    const dest = await saveBlockToVfs(node.id, cleanName);
                     onUploaded();
                     onToast(locale === "zh" ? `已保存到 VFS: ${dest}` : `Saved to VFS: ${dest}`, "ok");
                   } catch (err) {
@@ -595,7 +637,7 @@ export function LiveNodeCard({
       data-card-id={node.id}
       data-live-node="1"
       class={`canvas-card live-node-card live-kind-${node.kind.replace(/[^a-z0-9_-]/gi, "-")} ${isSelected ? "is-selected" : ""} ${isDragging ? "is-dragging" : ""} ${dropCls} ${isLod ? "is-lod" : ""} ${isFlashing ? "is-flash" : ""}`}
-      style={`width:${size.w}px;${node.kind === "artifact" || isPlugin ? `height:${size.h}px;` : `min-height:${Math.min(size.h, 136)}px;`}transform:translate3d(${pos.x}px,${pos.y}px,0);`}
+      style={`width:${size.w}px;${node.kind === "artifact" || isPlugin ? `height:${size.h}px;` : `min-height:${Math.max(136, size.h)}px;`}transform:translate3d(${pos.x}px,${pos.y}px,0);`}
       onPointerDown={(e) => {
         onSelect();
         onStartDrag(e);

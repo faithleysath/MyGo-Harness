@@ -495,7 +495,6 @@ export interface BranchInfo {
   cache_ttl?: string | null;
   last_error: string;
   model_id: string;
-  attached_extensions?: BranchExtensionEntry[];
   extensions?: BranchExtensionEntry[];
   head_commit_id: string | null;
   runner_node_id: string | null;

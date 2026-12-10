@@ -137,6 +137,8 @@ enum CapReq {
         has_data: bool,
         has_upload: bool,
         stream_response: bool,
+        #[serde(default)]
+        human_proxy: bool,
     },
 }
 
@@ -181,6 +183,8 @@ enum CapServerMsg {
         stdout_len: usize,
         stderr_len: usize,
         truncated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vfs_sync: Option<Value>,
     },
     Reply {
         value: Value,
@@ -589,10 +593,10 @@ impl CapServer {
                 let local = crate::cluster::identity::load_local_node(&s.conn)?;
                 let Some(caller_gov) = crate::cluster::gov::load_gov_node(&s.conn, &caller_id)?
                 else {
-                    return Ok((false, false));
+                    return Ok((false, false, false, false));
                 };
                 if !caller_gov.is_active() {
-                    return Ok((false, false));
+                    return Ok((false, false, false, false));
                 }
                 let self_acl = crate::cluster::gov::self_effective_acl(&s.conn, &ceiling)?;
                 let eff = crate::cluster::gov::effective_remote_capabilities(
@@ -602,12 +606,18 @@ impl CapServer {
                     &local.node_id,
                     &ceiling,
                 );
-                Ok((eff.allows(prim), caller_gov.acl.data.sessions_read))
+                let is_admin = matches!(caller_gov.preset, crate::cluster::gov::AclPreset::Admin);
+                Ok((
+                    eff.allows(prim),
+                    caller_gov.acl.data.sessions_read && self_acl.data.sessions_read,
+                    caller_gov.acl.data.sessions_write && self_acl.data.sessions_write,
+                    is_admin,
+                ))
             })
             .await;
-        let caller_sessions_r = match auth {
-            Ok((true, sessions_r)) => sessions_r,
-            Ok((false, _)) => {
+        let (caller_sessions_r, caller_sessions_w, caller_is_admin) = match auth {
+            Ok((true, sessions_r, sessions_w, is_admin)) => (sessions_r, sessions_w, is_admin),
+            Ok((false, _, _, _)) => {
                 Self::send_err(
                     &mut send,
                     HostError::coded(
@@ -640,7 +650,9 @@ impl CapServer {
                     has_data.then_some(req_body),
                     bid,
                     origin,
+                    from_peer,
                     caller_sessions_r,
+                    caller_sessions_w,
                     send,
                     recv,
                     call_cancel,
@@ -665,6 +677,7 @@ impl CapServer {
                 has_data,
                 has_upload,
                 stream_response,
+                human_proxy,
             } => {
                 self.handle_http_stream(
                     method,
@@ -672,6 +685,7 @@ impl CapServer {
                     (has_data && !has_upload).then_some(req_body),
                     has_upload,
                     stream_response,
+                    !(human_proxy && caller_is_admin),
                     send,
                     recv,
                     call_cancel,
@@ -714,7 +728,9 @@ impl CapServer {
         data: Option<PermittedBytes>,
         bid: Option<String>,
         origin: Option<String>,
+        from_peer: String,
         caller_sessions_r: bool,
+        caller_sessions_w: bool,
         mut send: SendStream,
         recv: RecvStream,
         call_cancel: CancellationToken,
@@ -724,8 +740,17 @@ impl CapServer {
             return;
         }
         if method == "proc.exec" {
-            self.handle_proc_call(args, data, send, recv, call_cancel)
-                .await;
+            self.handle_proc_call(
+                args,
+                data,
+                from_peer,
+                caller_sessions_r,
+                caller_sessions_w,
+                send,
+                recv,
+                call_cancel,
+            )
+            .await;
             return;
         }
         let (data_vec, _data_permit) = unzip_permitted(data);
@@ -757,7 +782,7 @@ impl CapServer {
                     let prep = if method == "http.request" {
                         cm_io::execute_http_prepared(self.app.codemode.client(), &args, None, data_vec, false).await?
                     } else {
-                        cm_io::execute_mygo_prepared(&self.app, &args, None, data_vec, false).await?
+                        cm_io::execute_mygo_prepared(&self.app, &args, None, data_vec, false, true).await?
                     };
                     cm_io::collect_http_body(&method, prep).await
                 } => res,
@@ -780,10 +805,14 @@ impl CapServer {
         Self::send_reply(&mut send, reply).await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_proc_call(
         &self,
         args: Value,
         stdin: Option<PermittedBytes>,
+        from_peer: String,
+        caller_sessions_r: bool,
+        caller_sessions_w: bool,
         mut send: SendStream,
         mut recv: RecvStream,
         call_cancel: CancellationToken,
@@ -796,6 +825,37 @@ impl CapServer {
                 return;
             }
         };
+        let wants_vfs_mount = args.get("vfsMount").is_some_and(|v| !v.is_null());
+        if wants_vfs_mount {
+            if self.app.cluster.net.local_cap_ceiling().worker_mode {
+                Self::send_err(
+                    &mut send,
+                    HostError::coded("EACCES", "vfsMount is not supported on worker-mode nodes"),
+                )
+                .await;
+                return;
+            }
+            let wants_sync_back = match args.get("vfsMount") {
+                Some(Value::Object(obj)) => obj
+                    .get("syncBack")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                _ => true,
+            };
+            if !caller_sessions_r || (wants_sync_back && !caller_sessions_w) {
+                Self::send_err(
+                    &mut send,
+                    HostError::coded(
+                        "EACCES",
+                        "remote vfsMount requires sessions_read (and sessions_write when syncBack is enabled)",
+                    ),
+                )
+                .await;
+                return;
+            }
+            // Pull latest VFS catalog from the calling peer before mounting so recent writes are visible.
+            let _ = self.app.cluster.sync.sync_with_peers(Some(&from_peer)).await;
+        }
         let mut effective_args = args.clone();
         let mount_ctx =
             match cm_io::prepare_vfs_mount(&self.app, &args, &mut cwd, &mut effective_args).await {
@@ -896,7 +956,7 @@ impl CapServer {
             Err(e) => Err(HostError::from(format!("proc.exec worker panicked: {e}"))),
         };
         if let Ok(ref mut val) = result {
-            if let Err(e) = cm_io::finalize_vfs_mount(&self.app, mount_ctx, val).await {
+            if let Err(e) = cm_io::finalize_vfs_mount(&self.app, mount_ctx, val, None).await {
                 result = Err(HostError::from(e));
             }
         } else {
@@ -933,6 +993,7 @@ impl CapServer {
                         .get("truncated")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
+                    vfs_sync: val.get("vfs_sync").cloned(),
                 };
                 if write_cap_frame(&mut send, &msg, Some(body.into()))
                     .await
@@ -1154,6 +1215,7 @@ impl CapServer {
         data: Option<PermittedBytes>,
         has_upload: bool,
         stream_response: bool,
+        from_sandbox: bool,
         mut send: SendStream,
         mut recv: RecvStream,
         call_cancel: CancellationToken,
@@ -1261,7 +1323,14 @@ impl CapServer {
                     )
                     .await
                 } else {
-                    cm_io::execute_mygo_prepared(&self.app, &args, upload, data_vec, stream_response)
+                    cm_io::execute_mygo_prepared(
+                        &self.app,
+                        &args,
+                        upload,
+                        data_vec,
+                        stream_response,
+                        from_sandbox,
+                    )
                         .await
                 }
             } => res,
@@ -1750,6 +1819,7 @@ async fn execute_remote_proc(
                             stdout_len,
                             stderr_len,
                             truncated,
+                            vfs_sync,
                         },
                         body,
                     )) => {
@@ -1767,9 +1837,25 @@ async fn execute_remote_proc(
                         let stdout = String::from_utf8_lossy(&bytes[..stdout_len]).into_owned();
                         let stderr =
                             String::from_utf8_lossy(&bytes[stdout_len..expected_total]).into_owned();
-                        return Ok(Reply::value(cm_io::command_output(
+                        let mut out_val = cm_io::command_output(
                             exit_code, signal, timed_out, stdout, stderr, truncated,
-                        )));
+                        );
+                        if let Some(vs) = vfs_sync {
+                            let changed = vs.get("written").and_then(Value::as_u64).unwrap_or(0) > 0
+                                || vs.get("deleted").and_then(Value::as_u64).unwrap_or(0) > 0;
+                            if changed {
+                                let _ = host
+                                    .app
+                                    .cluster
+                                    .sync
+                                    .sync_with_peers(Some(&peer.node_id))
+                                    .await;
+                            }
+                            if let Some(obj) = out_val.as_object_mut() {
+                                obj.insert("vfs_sync".into(), vs);
+                            }
+                        }
+                        return Ok(Reply::value(out_val));
                     }
                     Ok((CapServerMsg::Reply { value, has_data }, body)) => {
                         finish_opt_send(send.take());
@@ -1859,6 +1945,7 @@ async fn execute_remote_http_stream(
         has_data: inline.is_some(),
         has_upload,
         stream_response,
+        human_proxy: false,
     };
     let (_conn, peer_cancel, send, mut recv) = open_and_send_cap(
         &host.app.cluster.net,
@@ -2171,6 +2258,7 @@ pub(crate) async fn proxy_remote_http(
         has_data,
         has_upload,
         stream_response: true,
+        human_proxy: true,
     };
     let inline_bytes = has_data.then(|| Bytes::from(inline_buf.clone()));
     let (_conn, peer_cancel, send, recv) =

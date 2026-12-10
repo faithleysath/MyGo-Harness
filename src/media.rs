@@ -74,6 +74,12 @@ pub enum MediaKind {
     Video,
 }
 
+#[derive(serde::Serialize)]
+pub enum FileKind {
+    #[serde(rename = "file")]
+    File,
+}
+
 /// 消息内容块。支持文本、图片/音频/视频、以及任意文件（不支持的模态在发送给模型时自动优雅降级为文本元数据 + VFS 路径）。
 #[derive(serde::Serialize)]
 #[serde(untagged)]
@@ -98,6 +104,8 @@ pub enum ContentBlock<'a> {
         vfs_path: Option<&'a str>,
     },
     File {
+        #[serde(rename = "type")]
+        kind: FileKind,
         #[serde(skip_serializing_if = "Option::is_none")]
         attachment_id: Option<AttachmentId>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1014,7 +1022,18 @@ impl<'a> ContentBlock<'a> {
                 Some(s)
             }
         };
-        let vfs_path = part.get("vfs_path").and_then(Value::as_str);
+        let vfs_path = match part.get("vfs_path") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::bad("vfs_path must be a nonempty string"))?;
+                let _ = crate::vfs::normalize_path(s)?;
+                Some(s)
+            }
+        };
         if attachment_id.is_none() && blob_hash.is_none() && vfs_path.is_none() {
             return Err(Error::bad(
                 "media/file block requires attachment_id, blob_hash, or vfs_path",
@@ -1048,6 +1067,7 @@ impl<'a> ContentBlock<'a> {
                 vfs_path,
             }),
             _ => Ok(Self::File {
+                kind: FileKind::File,
                 attachment_id,
                 blob_hash,
                 filename,
@@ -1495,6 +1515,147 @@ async fn delete_attachment(
 
 pub(crate) fn has_missing_attachments(conn: &Connection) -> rusqlite::Result<bool> {
     blobs::has_missing_blobs(conn)
+}
+
+/// Pins immutable `blob_hash`, `mime_type`, and `byte_len` onto any `vfs_path`-only media/file
+/// content parts at message ingest so subsequent VFS edits or deletions cannot retroactively
+/// mutate historical messages, break Prompt Cache prefixes, or let GC drop the backing blob.
+pub fn pin_vfs_media_parts(conn: &Connection, content: &mut Value) {
+    let Some(parts) = content.as_array_mut() else {
+        return;
+    };
+    for part in parts {
+        let Some(obj) = part.as_object_mut() else {
+            continue;
+        };
+        let is_media = matches!(
+            obj.get("type").and_then(Value::as_str),
+            Some("image" | "audio" | "video" | "file")
+        );
+        if !is_media {
+            continue;
+        }
+        let has_hash = obj
+            .get("blob_hash")
+            .and_then(Value::as_str)
+            .is_some_and(|s| parse_hex_32(s).is_some());
+        if has_hash {
+            continue;
+        }
+        let Some(raw_vp) = obj
+            .get("vfs_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Ok(vp) = crate::vfs::normalize_path(raw_vp) else {
+            continue;
+        };
+        if let Ok(Some((hash_hex, mime, blen))) = conn
+            .prepare_cached(
+                "SELECT lower(hex(content_hash)), mime_type, byte_len
+                 FROM vfs_entries
+                 WHERE path=?1 AND entry_type='file' AND deleted=0 AND content_hash IS NOT NULL",
+            )
+            .and_then(|mut st| {
+                st.query_row([&vp], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
+                .optional()
+            })
+        {
+            obj.insert("blob_hash".into(), Value::String(hash_hex));
+            if !mime.is_empty()
+                && obj
+                    .get("mime_type")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                obj.insert("mime_type".into(), Value::String(mime));
+            }
+            if obj.get("byte_len").and_then(Value::as_i64).is_none() {
+                obj.insert("byte_len".into(), Value::from(blen));
+            }
+            if obj
+                .get("filename")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                let bn = crate::vfs::base_name(&vp);
+                if !bn.is_empty() {
+                    obj.insert("filename".into(), Value::String(bn));
+                }
+            }
+        }
+    }
+}
+
+pub fn missing_branch_context_blobs(
+    conn: &Connection,
+    bid: BranchId,
+) -> Result<Vec<([u8; 32], Option<i64>)>> {
+    use std::collections::BTreeMap;
+    let mut needed: BTreeMap<[u8; 32], Option<i64>> = BTreeMap::new();
+    let collect_parts = |val: &Value, needed: &mut BTreeMap<[u8; 32], Option<i64>>| {
+        let Some(parts) = val
+            .get("content")
+            .or_else(|| val.get("output"))
+            .and_then(Value::as_array)
+        else {
+            return;
+        };
+        for part in parts {
+            let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
+            if !matches!(kind, "image" | "audio" | "video" | "file") {
+                continue;
+            }
+            let meta = resolve_part_media_meta(conn, part);
+            if let Some(ref h_hex) = meta.blob_hash
+                && let Some(h) = parse_hex_32(h_hex)
+            {
+                needed.entry(h).or_insert(meta.byte_len);
+            }
+        }
+    };
+
+    {
+        let mut st = conn.prepare_cached(
+            "SELECT CASE c.kind WHEN 'message_item' THEN i.payload ELSE n.payload END
+             FROM branch_context c
+             LEFT JOIN items i ON i.id = c.item_id
+             LEFT JOIN commits n ON n.id = c.commit_id
+             WHERE c.branch_id = ?1
+             UNION ALL
+             SELECT i.payload
+             FROM pending_inputs p
+             JOIN items i ON i.id = p.item_id
+             WHERE p.branch_id = ?1",
+        )?;
+        let mut rows = st.query([bid])?;
+        while let Some(r) = rows.next()? {
+            let raw: Option<String> = r.get(0)?;
+            if let Some(s) = raw
+                && (s.contains("blob_hash") || s.contains("vfs_path"))
+                && let Ok(val) = serde_json::from_str::<Value>(&s)
+            {
+                collect_parts(&val, &mut needed);
+            }
+        }
+    }
+
+    let mut missing = Vec::new();
+    for (h, bl) in needed {
+        if !blobs::blob_present(conn, &h, bl)? {
+            missing.push((h, bl));
+        }
+    }
+    Ok(missing)
 }
 
 pub fn missing_branch_context_attachments(

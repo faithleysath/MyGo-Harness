@@ -216,6 +216,7 @@ pub(crate) fn project_branch_loaded(
     // Ancestors masked by `active_checkpoint`.
     let mut covered_commits = HashSet::new();
     let mut insert_checkpoint_before: Option<CommitId> = None;
+    let mut kept_root_snapshots: HashSet<CommitId> = HashSet::new();
     if let Some(cp_id) = active_checkpoint {
         let cp_payload: Value =
             serde_json::from_str(&graph.commits[&cp_id].payload).unwrap_or_else(|_| json!({}));
@@ -233,7 +234,21 @@ pub(crate) fn project_branch_loaded(
             }
             None => cp_id,
         };
-        let mut queue: VecDeque<CommitId> = graph.parents_of(mask_anchor).into();
+        let mut queue: VecDeque<CommitId> = VecDeque::new();
+        for p in graph.parents_of(mask_anchor) {
+            if kept_from.is_some()
+                && graph
+                    .commits
+                    .get(&p)
+                    .is_some_and(|raw| raw.kind == "context_snapshot")
+                && graph.parents_of(p).is_empty()
+            {
+                // Preserve root `<block_pointer>` snapshots attached directly to the kept turn.
+                kept_root_snapshots.insert(p);
+                continue;
+            }
+            queue.push_back(p);
+        }
         while let Some(cur) = queue.pop_front() {
             if covered_commits.insert(cur) {
                 for p in graph.parents_of(cur) {
@@ -258,7 +273,7 @@ pub(crate) fn project_branch_loaded(
         }
         if let Some(cp_id) = active_checkpoint
             && !checkpoint_emitted
-            && insert_checkpoint_before == Some(cid)
+            && (insert_checkpoint_before == Some(cid) || kept_root_snapshots.contains(&cid))
         {
             entries.push(ActiveEntry::Checkpoint { commit_id: cp_id });
             checkpoint_emitted = true;
@@ -848,15 +863,62 @@ pub fn insert_commit(
     Ok(cid)
 }
 
+/// Checks if `(branch_id, idempotency_key)` already exists; returns `Ok(Some((item_id, commit_id)))`
+/// when content matches, `Err(Conflict)` when content differs, or `Ok(None)` if unseen.
+pub fn lookup_idempotent_turn(
+    conn: &Connection,
+    bid: BranchId,
+    key: &str,
+    content: &Value,
+) -> Result<Option<(ItemId, Option<CommitId>)>> {
+    let mut lookup = conn.prepare_cached(
+        "SELECT i.id, json_extract(i.payload, '$.content'),
+                (SELECT c.id FROM commits c WHERE c.item_id = i.id ORDER BY c.id ASC LIMIT 1)
+         FROM items i
+         WHERE i.branch_id = ?1 AND i.idempotency_key = ?2
+         ORDER BY i.id ASC LIMIT 1",
+    )?;
+    if let Some((id, existing_content, existing_cid)) = lookup
+        .query_row(params![bid, key], |r| {
+            Ok((
+                r.get::<_, ItemId>(0)?,
+                r.get::<_, Value>(1)?,
+                r.get::<_, Option<CommitId>>(2)?,
+            ))
+        })
+        .optional()?
+    {
+        if &existing_content != content {
+            return Err(Error::conflict(
+                "idempotency key reused with different content",
+            ));
+        }
+        return Ok(Some((id, existing_cid)));
+    }
+    Ok(None)
+}
+
 /// Inserts a new user message attached to explicit ordered `parent_ids` on an idle branch.
 pub fn enqueue_turn_with_parents(
     tx: &mut DbTx<'_>,
     bid: BranchId,
-    content: Value,
+    mut content: Value,
     parent_ids: &[CommitId],
     idempotency_key: Option<String>,
     layout: Option<(f64, f64)>,
 ) -> Result<(ItemId, CommitId)> {
+    crate::media::pin_vfs_media_parts(tx, &mut content);
+    if let Some(ref key) = idempotency_key
+        && let Some((existing_item, existing_cid)) =
+            lookup_idempotent_turn(tx.conn, bid, key, &content)?
+    {
+        let Some(cid) = existing_cid else {
+            return Err(Error::conflict(
+                "idempotency key already belongs to a queued message",
+            ));
+        };
+        return Ok((existing_item, cid));
+    }
     let cur = branch(tx, bid)?;
     if matches!(cur.status, BranchStatus::Running | BranchStatus::Pausing) {
         return Err(Error::conflict(
@@ -940,7 +1002,11 @@ pub fn enqueue_turn_with_parents(
 }
 
 /// Reclaims unreachable orphan commits, pointers, observations & items from deleted branches.
+/// Skipped while joined to a P2P cluster so GRAPH_SCOPE origin_seq remains gapless for lagging/new peers.
 pub fn run_orphan_gc(tx: &mut DbTx<'_>) -> Result<usize> {
+    if crate::cluster::identity::load_local_node(tx.conn)?.is_clustered() {
+        return Ok(0);
+    }
     let graph = LoadedGraph::load(tx.conn)?;
     let heads: Vec<CommitId> = tx
         .prepare_cached(
@@ -1067,7 +1133,11 @@ pub fn build_context_preview(
     let (system_segments, full_system) = system_prompt_segments(conn, bid, ceiling)?;
     let system_tokens = full_system.len().div_ceil(4);
 
-    let tool_defs = crate::tools::definitions();
+    let tool_defs = if matches!(protocol, crate::model::Protocol::OpenaiResponses) {
+        crate::tools::strict_definitions()
+    } else {
+        crate::tools::definitions()
+    };
     let mut tools_summary = Vec::new();
     let mut tools_tokens = 0usize;
     if let Some(arr) = tool_defs.as_array() {
@@ -1084,21 +1154,31 @@ pub fn build_context_preview(
         }
     }
 
-    // Last succeeded call end position marks the Prompt Cache breakpoint
+    // Last succeeded call end position on the same model whose commit still matches branch_context
     let cached_end_pos: i64 = conn
         .prepare_cached(
-            "SELECT coalesce(input_end_position, 0)
-             FROM llm_calls WHERE branch_id=?1 AND status='succeeded'
-             ORDER BY id DESC LIMIT 1",
+            "SELECT lc.input_end_position
+             FROM llm_calls lc
+             JOIN branch_context ac
+               ON ac.branch_id = lc.branch_id
+              AND ac.position = lc.input_end_position
+              AND (lc.input_head IS NULL OR ac.commit_id = lc.input_head)
+             WHERE lc.branch_id = ?1
+               AND lc.model_id = ?2
+               AND lc.status = 'succeeded'
+               AND lc.input_end_position IS NOT NULL
+               AND lc.input_end_position > 0
+             ORDER BY lc.id DESC
+             LIMIT 1",
         )?
-        .query_row([bid], |r| r.get(0))
+        .query_row(params![bid, br.model_id], |r| r.get(0))
         .optional()?
         .unwrap_or(0);
 
     let mut segments: Vec<ContextPreviewSegment> = Vec::new();
     let mut history_tokens = 0usize;
     let mut pointers_deltas_tokens = 0usize;
-    // Only count system + tools in cached prefix if there was a prior succeeded call
+    // Only count system + tools in cached prefix if there was a prior succeeded call matching this prefix
     let mut cached_prefix_tokens = if cached_end_pos > 0 {
         system_tokens + tools_tokens
     } else {
@@ -1128,18 +1208,21 @@ pub fn build_context_preview(
         let is_cached = cached_end_pos > 0 && pos <= cached_end_pos;
 
         let idx = segments.len();
-        if is_cached {
-            cache_breakpoint_index = Some(idx);
-        }
 
         match bc_kind.as_str() {
             "checkpoint" => {
                 let cp: Value = serde_json::from_str(&c_payload_str).unwrap_or_else(|_| json!({}));
-                let text = cp.get("summary").and_then(Value::as_str).unwrap_or("");
+                let raw_summary = cp.get("summary").and_then(Value::as_str).unwrap_or("").trim();
+                let text = if raw_summary.is_empty() {
+                    String::new()
+                } else {
+                    format!("[Compaction Checkpoint]\n{raw_summary}")
+                };
                 let est = text.len().div_ceil(4);
                 history_tokens += est;
                 if is_cached {
                     cached_prefix_tokens += est;
+                    cache_breakpoint_index = Some(idx);
                 }
                 segments.push(ContextPreviewSegment {
                     index: idx,
@@ -1153,7 +1236,7 @@ pub fn build_context_preview(
                     turn_id: None,
                     est_tokens: est,
                     cached: is_cached,
-                    content_preview: text.to_owned(),
+                    content_preview: text,
                     media_items: Vec::new(),
                 });
             }
@@ -1183,6 +1266,7 @@ pub fn build_context_preview(
                 pointers_deltas_tokens += est;
                 if is_cached {
                     cached_prefix_tokens += est;
+                    cache_breakpoint_index = Some(idx);
                 }
                 segments.push(ContextPreviewSegment {
                     index: idx,
@@ -1214,12 +1298,18 @@ pub fn build_context_preview(
                     .unwrap_or_else(|| json!({}));
                 match ik {
                     "reasoning" => {
-                        let replay = crate::media::reasoning_replayable(
+                        let mut replay = crate::media::reasoning_replayable(
                             protocol,
                             provider_id,
                             &model_key,
                             &ip,
                         );
+                        if replay && matches!(protocol, crate::model::Protocol::OpenaiResponses) {
+                            replay = ip
+                                .get("encrypted_content")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.is_empty());
+                        }
                         let (text, _) =
                             summarize_content_for_xray(conn, &ip["summary"], protocol, &modalities);
                         let est = if replay { text.len().div_ceil(4) } else { 0 };
@@ -1227,6 +1317,7 @@ pub fn build_context_preview(
                             history_tokens += est;
                             if is_cached {
                                 cached_prefix_tokens += est;
+                                cache_breakpoint_index = Some(idx);
                             }
                         }
                         segments.push(ContextPreviewSegment {
@@ -1260,6 +1351,7 @@ pub fn build_context_preview(
                         history_tokens += est;
                         if is_cached {
                             cached_prefix_tokens += est;
+                            cache_breakpoint_index = Some(idx);
                         }
                         segments.push(ContextPreviewSegment {
                             index: idx,
@@ -1285,6 +1377,7 @@ pub fn build_context_preview(
                         history_tokens += est;
                         if is_cached {
                             cached_prefix_tokens += est;
+                            cache_breakpoint_index = Some(idx);
                         }
                         segments.push(ContextPreviewSegment {
                             index: idx,
@@ -1309,6 +1402,7 @@ pub fn build_context_preview(
                         history_tokens += est;
                         if is_cached {
                             cached_prefix_tokens += est;
+                            cache_breakpoint_index = Some(idx);
                         }
                         segments.push(ContextPreviewSegment {
                             index: idx,
@@ -1327,13 +1421,21 @@ pub fn build_context_preview(
                         });
                     }
                     _ => {
-                        let (text, media) =
+                        let (mut text, media) =
                             summarize_content_for_xray(conn, &ip["content"], protocol, &modalities);
+                        if let Some(hdr) = format_event_wire_header(ik, &ip) {
+                            text = if text.is_empty() {
+                                hdr
+                            } else {
+                                format!("{hdr}\n{text}")
+                            };
+                        }
                         let est = text.len().div_ceil(4)
                             + media.iter().filter(|m| !m.degraded).count() * 256;
                         history_tokens += est;
                         if is_cached {
                             cached_prefix_tokens += est;
+                            cache_breakpoint_index = Some(idx);
                         }
                         let label = match ik {
                             "user_message" => "User".into(),
@@ -1370,17 +1472,150 @@ pub fn build_context_preview(
         }
     }
 
-    // Preview pending dynamic observations (skills catalog / deltas) that WILL be injected before next LLM call!
+    // Tail order matches real execution wire order:
+    // 1) pending_inputs (drained via take_pending, including queued <block_pointer> parent snapshots)
+    {
+        let mut p_stmt = conn.prepare_cached(
+            "SELECT p.item_id, i.kind, i.payload
+             FROM pending_inputs p
+             JOIN items i ON i.id = p.item_id
+             WHERE p.branch_id = ?1
+             ORDER BY p.item_id ASC",
+        )?;
+        let mut prows = p_stmt.query([bid])?;
+        while let Some(r) = prows.next()? {
+            let pid: ItemId = r.get(0)?;
+            let ik: String = r.get(1)?;
+            let raw: String = r.get(2)?;
+            let val: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+
+            // Preview <block_pointer> snapshots that take_pending will attach before this queued user message
+            if ik == "user_message" {
+                let mut ref_ids = Vec::new();
+                if let Some(arr) = val.get("content").and_then(Value::as_array) {
+                    for part in arr {
+                        if let Some(txt) = part.get("text").and_then(Value::as_str) {
+                            for b_id in blocks::extract_markdown_block_ids(txt) {
+                                if !ref_ids.contains(&b_id) {
+                                    ref_ids.push(b_id);
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(txt) = val.get("content").and_then(Value::as_str) {
+                    for b_id in blocks::extract_markdown_block_ids(txt) {
+                        if !ref_ids.contains(&b_id) {
+                            ref_ids.push(b_id);
+                        }
+                    }
+                }
+                for b_id in ref_ids {
+                    if let Ok(dummy_ptr) = PointerId::new()
+                        && let Ok((sp, _, _)) =
+                            blocks::build_block_snapshot_payload(conn, b_id, dummy_ptr, None)
+                    {
+                        let (ptext, pmedia) =
+                            summarize_content_for_xray(conn, &sp["content"], protocol, &modalities);
+                        let est = ptext.len().div_ceil(4)
+                            + pmedia.iter().filter(|m| !m.degraded).count() * 256;
+                        pointers_deltas_tokens += est;
+                        let idx = segments.len();
+                        segments.push(ContextPreviewSegment {
+                            index: idx,
+                            role: "user".into(),
+                            category: "pointer".into(),
+                            source_label: format!(
+                                "Pointer: {} (queued)",
+                                sp.get("title")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Live Block")
+                            ),
+                            commit_id: None,
+                            item_id: None,
+                            block_id: Some(b_id.to_string()),
+                            pointer_id: None,
+                            turn_id: None,
+                            est_tokens: est,
+                            cached: false,
+                            content_preview: ptext,
+                            media_items: pmedia,
+                        });
+                    }
+                }
+            }
+
+            let (mut preview, media_items) = summarize_content_for_xray(
+                conn,
+                val.get("content").unwrap_or(&Value::Null),
+                protocol,
+                &modalities,
+            );
+            if let Some(hdr) = format_event_wire_header(&ik, &val) {
+                preview = if preview.is_empty() {
+                    hdr
+                } else {
+                    format!("{hdr}\n{preview}")
+                };
+            }
+            let est = preview.len().div_ceil(4)
+                + media_items.iter().filter(|m| !m.degraded).count() * 256;
+            history_tokens += est;
+            let source_label = match ik.as_str() {
+                "user_message" => "Queued User Message (pending)".into(),
+                "codemode_event" => format!(
+                    "Queued Task Event ({}) (pending)",
+                    val.get("event").and_then(Value::as_str).unwrap_or("event")
+                ),
+                "external_event" => format!(
+                    "Queued External Event ({}) (pending)",
+                    val.get("source")
+                        .and_then(Value::as_str)
+                        .unwrap_or("external")
+                ),
+                other => format!("Queued {other} (pending)"),
+            };
+            let idx = segments.len();
+            segments.push(ContextPreviewSegment {
+                index: idx,
+                role: "user".into(),
+                category: "user".into(),
+                source_label,
+                commit_id: None,
+                item_id: Some(pid),
+                block_id: None,
+                pointer_id: None,
+                turn_id: None,
+                est_tokens: est,
+                cached: false,
+                content_preview: preview,
+                media_items,
+            });
+        }
+    }
+
+    // 2) pending dynamic observations (skills catalog / merged <context_delta>)
     let pending_notes = crate::agent::preview_dynamic_observations(conn, bid)?;
-    for (cat, label, text) in pending_notes {
-        let est = text.len().div_ceil(4);
+    if pending_notes.len() > 1 && pending_notes.iter().all(|(c, _, _)| c == "delta") {
+        let inner = pending_notes
+            .iter()
+            .map(|(_, _, t)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let combined = format!(
+            "<context_delta merged=\"{}\">\n{inner}\n</context_delta>",
+            pending_notes.len()
+        );
+        let est = combined.len().div_ceil(4);
         pointers_deltas_tokens += est;
         let idx = segments.len();
         segments.push(ContextPreviewSegment {
             index: idx,
             role: "user".into(),
-            category: cat,
-            source_label: format!("{label} (next-step pending)"),
+            category: "delta".into(),
+            source_label: format!(
+                "Live Context Delta ({} merged, next-step pending)",
+                pending_notes.len()
+            ),
             commit_id: None,
             item_id: None,
             block_id: None,
@@ -1388,23 +1623,39 @@ pub fn build_context_preview(
             turn_id: None,
             est_tokens: est,
             cached: false,
-            content_preview: text,
+            content_preview: combined,
             media_items: Vec::new(),
         });
+    } else {
+        for (cat, label, text) in pending_notes {
+            let est = text.len().div_ceil(4);
+            pointers_deltas_tokens += est;
+            let idx = segments.len();
+            segments.push(ContextPreviewSegment {
+                index: idx,
+                role: "user".into(),
+                category: cat,
+                source_label: format!("{label} (next-step pending)"),
+                commit_id: None,
+                item_id: None,
+                block_id: None,
+                pointer_id: None,
+                turn_id: None,
+                est_tokens: est,
+                cached: false,
+                content_preview: text,
+                media_items: Vec::new(),
+            });
+        }
     }
 
-    // Preview ephemeral tail from transform_context hooks
+    // 3) ephemeral tail from transform_context hooks (matches wire extract_ephemeral_text)
     let mut ephemeral_tokens = 0usize;
     if let Some(tail) = ephemeral_tail {
         for item in tail {
-            let txt = item
-                .as_str()
-                .or_else(|| item.get("text").and_then(Value::as_str))
-                .unwrap_or("")
-                .trim();
-            if txt.is_empty() {
+            let Some(txt) = extract_ephemeral_text_xray(&item) else {
                 continue;
-            }
+            };
             let est = txt.len().div_ceil(4);
             ephemeral_tokens += est;
             let idx = segments.len();
@@ -1420,49 +1671,8 @@ pub fn build_context_preview(
                 turn_id: None,
                 est_tokens: est,
                 cached: false,
-                content_preview: txt.to_owned(),
+                content_preview: txt,
                 media_items: Vec::new(),
-            });
-        }
-    }
-
-    // Include queued pending_inputs so Context X-Ray reflects messages waiting in inbox
-    {
-        let mut p_stmt = conn.prepare_cached(
-            "SELECT p.item_id, i.payload
-             FROM pending_inputs p
-             JOIN items i ON i.id = p.item_id
-             WHERE p.branch_id = ?1
-             ORDER BY p.item_id ASC",
-        )?;
-        let mut prows = p_stmt.query([bid])?;
-        while let Some(r) = prows.next()? {
-            let pid: ItemId = r.get(0)?;
-            let raw: String = r.get(1)?;
-            let val: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
-            let (preview, media_items) = summarize_content_for_xray(
-                conn,
-                val.get("content").unwrap_or(&Value::Null),
-                protocol,
-                &modalities,
-            );
-            let est = preview.len().div_ceil(4) + media_items.iter().filter(|m| !m.degraded).count() * 256;
-            history_tokens += est;
-            let idx = segments.len();
-            segments.push(ContextPreviewSegment {
-                index: idx,
-                role: "user".into(),
-                category: "user".into(),
-                source_label: "Queued User Message (pending)".into(),
-                commit_id: None,
-                item_id: Some(pid),
-                block_id: None,
-                pointer_id: None,
-                turn_id: None,
-                est_tokens: est,
-                cached: false,
-                content_preview: preview,
-                media_items,
             });
         }
     }
@@ -1491,6 +1701,73 @@ pub fn build_context_preview(
         "tools_summary": tools_summary,
         "segments": segments,
     }))
+}
+
+fn format_event_wire_header(kind: &str, payload: &Value) -> Option<String> {
+    match kind {
+        "codemode_event" => {
+            let ev = payload.get("event").and_then(Value::as_str).unwrap_or("event");
+            let tid = payload.get("task_id").and_then(Value::as_str).unwrap_or("task");
+            let seq = payload.get("sequence").and_then(Value::as_i64).unwrap_or(0);
+            Some(format!("Codemode {ev} event from {tid} (sequence {seq})."))
+        }
+        "external_event" => {
+            let src = payload
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or("external");
+            let et = payload
+                .get("event_type")
+                .and_then(Value::as_str)
+                .unwrap_or("event");
+            if let Some(group) = payload
+                .get("group_key")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                Some(format!(
+                    "External event [source={src}, type={et}, group={group}]."
+                ))
+            } else {
+                Some(format!("External event [source={src}, type={et}]."))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn extract_ephemeral_text_xray(v: &Value) -> Option<String> {
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        return (!t.is_empty()).then(|| t.to_owned());
+    }
+    if let Some(obj) = v.as_object() {
+        if let Some(s) = obj.get("text").and_then(Value::as_str) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_owned());
+            }
+        }
+        if let Some(c) = obj.get("content") {
+            if let Some(s) = c.as_str() {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return Some(t.to_owned());
+                }
+            } else if let Some(arr) = c.as_array() {
+                let joined: Vec<&str> = arr
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !joined.is_empty() {
+                    return Some(joined.join("\n"));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn summarize_content_for_xray(
@@ -1532,29 +1809,52 @@ fn summarize_content_for_xray(
                     .as_deref()
                     .filter(|p| vfs::stat(conn, p).ok().flatten().is_some())
                     .map(str::to_owned);
-                let note = if supported {
-                    live_vfs
-                        .as_deref()
-                        .map(|p| format!("Sent inline + VFS hint: {p}"))
-                        .or_else(|| Some("Sent inline".into()))
+                let blob_available = if !supported {
+                    false
+                } else if let Some(ref bh) = info.blob_hash
+                    && let Ok(h) = crate::blobs::hex_decode_32(bh)
+                {
+                    crate::blobs::blob_present(conn, &h, None).unwrap_or(false)
+                } else if let Some(ref aid) = info.attachment_id {
+                    conn.prepare_cached(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM attachments a
+                            LEFT JOIN blobs b ON b.content_hash = a.content_hash
+                            WHERE a.id=?1 AND (b.data IS NOT NULL OR a.data IS NOT NULL)
+                         )",
+                    )
+                    .and_then(|mut s| s.query_row([aid], |r| r.get::<_, bool>(0)))
+                    .unwrap_or(false)
                 } else {
-                    Some(crate::media::format_degraded_file_placeholder(
+                    false
+                };
+                let sent_inline = supported && blob_available;
+                let note = if sent_inline {
+                    if let Some(ref vp) = live_vfs {
+                        texts.push(format!("[Attached file also saved in VFS: `{vp}`]"));
+                        Some(format!("Sent inline + VFS hint: {vp}"))
+                    } else {
+                        Some("Sent inline".into())
+                    }
+                } else {
+                    let placeholder = crate::media::format_degraded_file_placeholder(
                         info.filename.as_deref(),
                         &info.mime_type,
                         info.byte_len,
                         live_vfs.as_deref(),
-                    ))
+                    );
+                    texts.push(placeholder.clone());
+                    Some(if supported && !blob_available {
+                        format!("Blob unavailable locally — degraded: {placeholder}")
+                    } else {
+                        placeholder
+                    })
                 };
-                if !supported
-                    && let Some(ref n) = note
-                {
-                    texts.push(n.clone());
-                }
                 media.push(ContextPreviewMedia {
                     kind: kind.to_owned(),
                     filename: info.filename,
                     mime_type: info.mime_type,
-                    degraded: !supported,
+                    degraded: !sent_inline,
                     vfs_path: live_vfs,
                     blob_hash: info.blob_hash,
                     attachment_id: info.attachment_id,
@@ -1968,9 +2268,22 @@ fn build_global_graph_view(
     let mut head_status: HashMap<CommitId, BranchStatus> = HashMap::new();
     for br in &branches_list {
         if let Some(h) = br.head_commit_id {
-            let entry = head_status.entry(h).or_insert_with(|| br.status.clone());
-            if matches!(br.status, BranchStatus::Running | BranchStatus::Pausing) {
-                *entry = br.status.clone();
+            let mut cur = h;
+            for _ in 0..64 {
+                if let Some(raw) = graph.commits.get(&cur)
+                    && matches!(raw.kind.as_str(), "context_snapshot" | "meta_marker")
+                    && let Some(p) = graph.parents_of(cur).into_iter().next()
+                {
+                    cur = p;
+                    continue;
+                }
+                break;
+            }
+            for target in [h, cur] {
+                let entry = head_status.entry(target).or_insert_with(|| br.status.clone());
+                if matches!(br.status, BranchStatus::Running | BranchStatus::Pausing) {
+                    *entry = br.status.clone();
+                }
             }
         }
     }
@@ -2168,7 +2481,7 @@ fn build_global_graph_view(
 
     // Live blocks directly on this canvas (including nested sub-canvas portal cards!)
     let mut live_blocks = match canvas_id {
-        Some(cid) => blocks::list_blocks(conn, Some(Some(cid)), None, None, false)?,
+        Some(cid) => blocks::list_blocks(conn, Some(Some(cid)), None, None, false, false)?,
         None => Vec::new(),
     };
     for blk in &mut live_blocks {
@@ -2463,12 +2776,9 @@ async fn search_graph(State(app): State<App>, Query(q): Query<SearchQuery>) -> R
                 .collect();
             let mut results = Vec::new();
             // 1. Live Blocks (Canvas, Doc, Artifact, File, Plugin)
-            for b in blocks::list_blocks(&s.conn, None, None, Some(&needle), false)? {
+            for b in blocks::list_blocks(&s.conn, None, None, Some(&needle), false, false)? {
                 if results.len() >= limit {
                     break;
-                }
-                if blocks::SUB_BLOCK_KINDS.contains(&b.kind.as_str()) {
-                    continue;
                 }
                 results.push(json!({
                     "type": "block",
@@ -2514,9 +2824,13 @@ async fn search_graph(State(app): State<App>, Query(q): Query<SearchQuery>) -> R
                     }));
                 }
             }
+            let branch_canvas: HashMap<BranchId, String> = branches
+                .iter()
+                .map(|b| (b.id, b.canvas_id.clone()))
+                .collect();
             // 4. History Commits
             let mut stmt = s.conn.prepare_cached(
-                "SELECT c.id, c.kind, c.turn_id, c.payload, i.kind, i.payload
+                "SELECT c.id, c.kind, c.turn_id, c.payload, i.kind, i.payload, i.branch_id
                  FROM commits c
                  LEFT JOIN items i ON i.id = c.item_id
                  WHERE c.kind != 'meta_marker'
@@ -2534,6 +2848,7 @@ async fn search_graph(State(app): State<App>, Query(q): Query<SearchQuery>) -> R
                 let cpayload: String = r.get(3)?;
                 let ikind: Option<String> = r.get(4)?;
                 let ipayload: Option<String> = r.get(5)?;
+                let item_bid: Option<BranchId> = r.get(6)?;
                 let card_id = turn_id.clone().unwrap_or_else(|| cid.to_string());
                 let hay = format!(
                     "{} {} {} {}",
@@ -2561,11 +2876,15 @@ async fn search_graph(State(app): State<App>, Query(q): Query<SearchQuery>) -> R
                     } else {
                         String::new()
                     };
+                    let commit_canvas = item_bid
+                        .and_then(|bid| branch_canvas.get(&bid).cloned())
+                        .filter(|c| !c.is_empty());
                     results.push(json!({
                         "type": "commit",
                         "id": cid,
                         "card_id": card_id,
                         "commit_id": cid,
+                        "canvas_id": commit_canvas,
                         "kind": ikind.unwrap_or(ckind),
                         "label": if preview.is_empty() { cid.to_string() } else { preview.clone() },
                         "sub": cid.to_string(),
@@ -2585,6 +2904,7 @@ async fn post_gc(State(app): State<App>) -> Result<Json<Value>> {
             |tx| {
                 let c = run_orphan_gc(tx)?;
                 let cutoff = crate::utc::now_ms() - crate::media::ATTACHMENT_GC_GRACE_MS;
+                let _ = crate::media::gc_orphan_attachments(tx, cutoff, 256)?;
                 let b = crate::blobs::gc_orphan_blobs(tx, cutoff, 256)?;
                 Ok((c, b))
             },
@@ -2657,6 +2977,11 @@ async fn delete_commit(State(app): State<App>, Path(cid): Path<CommitId>) -> Res
     app.db
         .write(
             move |tx| {
+                if crate::cluster::identity::load_local_node(tx.conn)?.is_clustered() {
+                    return Err(Error::conflict(
+                        "deleting individual commits is disabled while joined to a cluster to preserve causal sync continuity",
+                    ));
+                }
                 let exists: bool = tx
                     .prepare_cached("SELECT EXISTS(SELECT 1 FROM commits WHERE id=?1)")?
                     .query_row([cid], |r| r.get(0))?;
@@ -2673,6 +2998,12 @@ async fn delete_commit(State(app): State<App>, Path(cid): Path<CommitId>) -> Res
                         "commit is attached to an active branch; fork or rewind the branch head instead",
                     ));
                 }
+                tx.prepare_cached(
+                    "DELETE FROM canvas_placements WHERE target_kind IN ('commit','turn') AND target_id=?1",
+                )?
+                .execute([cid.as_str()])?;
+                tx.prepare_cached("DELETE FROM canvas_links WHERE from_id=?1 OR to_id=?1")?
+                    .execute([cid.as_str()])?;
                 tx.prepare_cached("DELETE FROM commit_edges WHERE child_id=?1 OR parent_id=?1")?
                     .execute([cid])?;
                 tx.prepare_cached("DELETE FROM context_pointers WHERE commit_id=?1")?
@@ -2687,7 +3018,10 @@ async fn delete_commit(State(app): State<App>, Path(cid): Path<CommitId>) -> Res
                     .execute([cid])?;
                 if let Some(iid) = item_id {
                     let still_used: bool = tx
-                        .prepare_cached("SELECT EXISTS(SELECT 1 FROM commits WHERE item_id=?1)")?
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM commits WHERE item_id=?1)
+                               OR EXISTS(SELECT 1 FROM pending_inputs WHERE item_id=?1)",
+                        )?
                         .query_row([iid], |r| r.get(0))?;
                     if !still_used {
                         tx.prepare_cached("DELETE FROM item_attachments WHERE item_id=?1")?

@@ -317,19 +317,22 @@ pub(super) fn on_commit_inserted(
     Ok(())
 }
 
-pub fn append_commit_items(
-    tx: &mut DbTx<'_>,
-    bid: BranchId,
-    item_ids: &[ItemId],
-    touch_updated_at: Option<i64>,
-) -> Result<Vec<CommitId>> {
-    append_commit_items_at(tx, bid, item_ids, None, touch_updated_at)
-}
-
 pub fn append_commit_items_at(
     tx: &mut DbTx<'_>,
     bid: BranchId,
     item_ids: &[ItemId],
+    expected_head: Option<Option<CommitId>>,
+    touch_updated_at: Option<i64>,
+) -> Result<Vec<CommitId>> {
+    let entries: Vec<(ItemId, Vec<CommitId>)> =
+        item_ids.iter().map(|&id| (id, Vec::new())).collect();
+    append_commit_items_with_extra_parents(tx, bid, &entries, expected_head, touch_updated_at)
+}
+
+pub fn append_commit_items_with_extra_parents(
+    tx: &mut DbTx<'_>,
+    bid: BranchId,
+    items_with_extra: &[(ItemId, Vec<CommitId>)],
     expected_head: Option<Option<CommitId>>,
     touch_updated_at: Option<i64>,
 ) -> Result<Vec<CommitId>> {
@@ -343,7 +346,7 @@ pub fn append_commit_items_at(
     {
         return Err(Error::conflict("branch head changed during execution"));
     }
-    if item_ids.is_empty() {
+    if items_with_extra.is_empty() {
         return Ok(Vec::new());
     }
     let mut depth: i64 = match parent_id {
@@ -353,9 +356,10 @@ pub fn append_commit_items_at(
         None => 0,
     };
 
-    let mut created = Vec::with_capacity(item_ids.len());
+    let mut created = Vec::with_capacity(items_with_extra.len());
     let edge_ts = tx.tick_hlc()?;
-    for &item_id in item_ids {
+    for (item_id, extra_parents) in items_with_extra {
+        let item_id = *item_id;
         let cid = CommitId::new()?;
         depth += 1;
         let origin_seq = next_origin_seq(tx, GRAPH_SCOPE, tx.node_id)?;
@@ -365,21 +369,84 @@ pub fn append_commit_items_at(
              VALUES(?1, ?2, 'message_item', ?3, ?4, '{}', 1, ?5, ?6)",
         )?
         .execute(params![cid, depth, item_id, turn_id, tx.node_id, origin_seq])?;
+        let mut ord = 0i64;
         if let Some(pid) = parent_id {
             let eseq = next_origin_seq(tx, GRAPH_MUT_SCOPE, tx.node_id)?;
             tx.prepare_cached(
                 "INSERT INTO commit_edges(child_id, parent_id, ord, deleted, hlc_ts, origin_node_id, origin_seq)
-                 VALUES(?1, ?2, 0, 0, ?3, ?4, ?5)",
+                 VALUES(?1, ?2, ?3, 0, ?4, ?5, ?6)",
             )?
-            .execute(params![cid, pid, edge_ts, tx.node_id, eseq])?;
+            .execute(params![cid, pid, ord, edge_ts, tx.node_id, eseq])?;
+            ord += 1;
+        }
+        for &extra in extra_parents {
+            if Some(extra) == parent_id {
+                continue;
+            }
+            let eseq = next_origin_seq(tx, GRAPH_MUT_SCOPE, tx.node_id)?;
+            tx.prepare_cached(
+                "INSERT INTO commit_edges(child_id, parent_id, ord, deleted, hlc_ts, origin_node_id, origin_seq)
+                 VALUES(?1, ?2, ?3, 0, ?4, ?5, ?6)",
+            )?
+            .execute(params![cid, extra, ord, edge_ts, tx.node_id, eseq])?;
+            ord += 1;
         }
         on_commit_inserted(tx, Some(item_id), &mut PendingKeys::Immediate)?;
         parent_id = Some(cid);
         created.push(cid);
     }
 
+    // Snapshot any working observations recorded by codemode tools during this step before
+    // `advance_branch_head` rematerializes `branch_observations` from the causal commit DAG.
+    let working_obs: Vec<(String, String, String, String, String)> = {
+        let mut st = tx.prepare_cached(
+            "SELECT scope, target_key, seen_hash, comments_hash, meta_json
+             FROM branch_observations WHERE branch_id=?1",
+        )?;
+        st.query_map([bid], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
     let last_head = *created.last().unwrap();
     advance_branch_head(tx, bid, last_head, touch_updated_at)?;
+
+    if !working_obs.is_empty() {
+        let mut flushed = false;
+        for (scope, target_key, seen_hash, comments_hash, meta_raw) in working_obs {
+            let cur: Option<(String, String)> = tx
+                .prepare_cached(
+                    "SELECT seen_hash, comments_hash FROM branch_observations
+                     WHERE branch_id=?1 AND scope=?2 AND target_key=?3",
+                )?
+                .query_row(params![bid, &scope, &target_key], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?;
+            if cur
+                .as_ref()
+                .is_some_and(|(sh, ch)| sh == &seen_hash && ch == &comments_hash)
+            {
+                continue;
+            }
+            let meta: serde_json::Value =
+                serde_json::from_str(&meta_raw).unwrap_or_else(|_| serde_json::json!({}));
+            crate::blocks::record_commit_observation(
+                tx,
+                last_head,
+                &scope,
+                &target_key,
+                &seen_hash,
+                &comments_hash,
+                &meta,
+            )?;
+            flushed = true;
+        }
+        if flushed {
+            crate::graph::rematerialize_branch_observations(tx.conn, bid, last_head)?;
+        }
+    }
     Ok(created)
 }
 

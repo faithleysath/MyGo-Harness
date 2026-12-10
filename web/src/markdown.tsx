@@ -119,7 +119,10 @@ function parseEmbedUri(rawUri: string):
   return null;
 }
 
-function inferKindFromNameOrMime(name: string, mime?: string): "image" | "video" | "audio" | "csv" | "file" {
+function inferKindFromNameOrMime(
+  name: string,
+  mime?: string
+): "image" | "video" | "audio" | "pdf" | "csv" | "file" {
   const m = (mime || "").toLowerCase().split(";")[0].trim();
   const ext = name.includes(".") ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "";
   if (m.startsWith("image/") || ["png", "jpg", "jpeg", "webp", "gif", "svg", "avif", "bmp"].includes(ext)) {
@@ -130,6 +133,9 @@ function inferKindFromNameOrMime(name: string, mime?: string): "image" | "video"
   }
   if (m.startsWith("audio/") || ["mp3", "wav", "ogg", "m4a", "flac", "aac"].includes(ext)) {
     return "audio";
+  }
+  if (m === "application/pdf" || ext === "pdf") {
+    return "pdf";
   }
   if (isTabularFile(name, m)) return "csv";
   return "file";
@@ -207,6 +213,7 @@ function InlineAuthResource({
   fallbackSource,
   fallbackNotice,
   label,
+  filePath,
   subtitle,
   downloadPath,
   extraAction,
@@ -217,6 +224,7 @@ function InlineAuthResource({
   fallbackSource?: () => Promise<{ url: string; mimeType: string; release: () => void }>;
   fallbackNotice?: string;
   label: string;
+  filePath?: string;
   subtitle?: string;
   downloadPath?: string;
   extraAction?: ComponentChildren;
@@ -230,6 +238,7 @@ function InlineAuthResource({
   const [csvText, setCsvText] = useState<string | null>(null);
   const [err, setErr] = useState<string>("");
   const [usedFallback, setUsedFallback] = useState(false);
+  const kindTarget = filePath || label;
 
   useEffect(() => {
     let alive = true;
@@ -247,7 +256,7 @@ function InlineAuthResource({
       setUrl(res.url);
       setMime(res.mimeType);
       setUsedFallback(fb);
-      if (inferKindFromNameOrMime(label, res.mimeType) === "csv") {
+      if (inferKindFromNameOrMime(kindTarget, res.mimeType) === "csv") {
         void fetch(res.url)
           .then((r) => r.text())
           .then((txt) => alive && setCsvText(txt))
@@ -273,13 +282,13 @@ function InlineAuthResource({
       alive = false;
       releaseFn?.();
     };
-  }, [source, fallbackSource, label, locale, isNodeFs]);
+  }, [source, fallbackSource, kindTarget, locale, isNodeFs]);
 
   const effectiveSubtitle = usedFallback && fallbackNotice
     ? `${fallbackNotice}${subtitle ? ` · ${subtitle}` : ""}`
     : subtitle;
 
-  const kind = inferKindFromNameOrMime(label, mime);
+  const kind = inferKindFromNameOrMime(kindTarget, mime);
   const onDownload = () => {
     if (downloadPath && !usedFallback) {
       void downloadAuthPath(downloadPath, label).catch((e) => showToast(errorMessage(e), "danger"));
@@ -381,8 +390,35 @@ function InlineAuthResource({
     );
   }
 
+  if (kind === "pdf") {
+    return (
+      <div class="md-embed-block-card">
+        <div class="md-embed-block-head">
+          <span class="row gap-1 truncate">
+            <Icon n="fileText" s={13} />
+            <strong class="truncate">{label}</strong>
+            <span class="pill xs">PDF</span>
+          </span>
+          <span class="row gap-1">
+            {extraAction}
+            {url && (
+              <button type="button" class="btn-ghost btn-xs" onClick={onDownload}>
+                <Icon n="download" s={12} /> {locale === "zh" ? "下载" : "Download"}
+              </button>
+            )}
+          </span>
+        </div>
+        {url ? (
+          <iframe src={url} title={label} class="md-embed-pdf" />
+        ) : (
+          <div class="md-embed-loading">{locale === "zh" ? "加载 PDF 中…" : "Loading PDF…"}</div>
+        )}
+      </div>
+    );
+  }
+
   if (kind === "csv" && csvText !== null) {
-    const fmt = tabularFormatMeta(label, mime);
+    const fmt = tabularFormatMeta(kindTarget, mime);
     return (
       <div class="md-embed-block-card">
         <div class="md-embed-block-head">
@@ -445,6 +481,7 @@ function InlineVfsEmbed({
       fallbackSource={fbLoader}
       fallbackNotice={locale === "zh" ? "原 VFS 已删 · 底片保底" : "VFS deleted · blob fallback"}
       label={name}
+      filePath={path}
       subtitle={path}
     />
   );
@@ -527,6 +564,7 @@ function InlineNodeFsEmbed({ node, path, alt }: { node: string; path: string; al
     <InlineAuthResource
       source={loader}
       label={name}
+      filePath={path}
       subtitle={`nodefs://${node}${path}`}
       hideExtraOnError
       isNodeFs
@@ -554,6 +592,45 @@ function InlineNodeFsEmbed({ node, path, alt }: { node: string; path: string; al
                 : "Save to VFS"}
         </button>
       }
+    />
+  );
+}
+
+function InlineAttachmentEmbed({ id, alt }: { id: string; alt: string }) {
+  const loader = useMemo(() => () => acquireMediaUrl(id), [id]);
+  return (
+    <InlineAuthResource
+      source={loader}
+      label={alt || id}
+      downloadPath={`/attachments/${encodeURIComponent(id)}`}
+    />
+  );
+}
+
+function InlineBlockFileResource({
+  blockId,
+  contentHash,
+  label,
+  filePath,
+  subtitle,
+  extraAction,
+}: {
+  blockId: string;
+  contentHash: string;
+  label: string;
+  filePath?: string;
+  subtitle?: string;
+  extraAction?: ComponentChildren;
+}) {
+  const loader = useMemo(() => () => acquireBlockFileUrl(blockId, contentHash), [blockId, contentHash]);
+  return (
+    <InlineAuthResource
+      source={loader}
+      label={label}
+      filePath={filePath}
+      subtitle={subtitle}
+      downloadPath={`/blocks/${encodeURIComponent(blockId)}/file`}
+      extraAction={extraAction}
     />
   );
 }
@@ -732,9 +809,11 @@ function InlineBlockEmbed({ blockId, alt }: { blockId: string; alt: string }) {
 
       {blk.kind === "file" && (
         <div class="md-embed-block-body">
-          <InlineAuthResource
-            source={() => acquireBlockFileUrl(blk.id, blk.content_hash)}
+          <InlineBlockFileResource
+            blockId={blk.id}
+            contentHash={blk.content_hash}
             label={fileName}
+            filePath={blk.vfs_path || fileName}
             subtitle={[
               fileMime || null,
               fileBytes !== null ? formatBytesCompact(fileBytes) : null,
@@ -742,7 +821,6 @@ function InlineBlockEmbed({ blockId, alt }: { blockId: string; alt: string }) {
             ]
               .filter(Boolean)
               .join(" · ")}
-            downloadPath={`/blocks/${encodeURIComponent(blk.id)}/file`}
             extraAction={
               !blk.vfs_path && !savedVfsPath && blk.blob_hash ? (
                 <button
@@ -805,14 +883,7 @@ function renderEmbed(alt: string, rawUri: string, key: string, inline = false): 
     return <InlineBlobEmbed key={key} hash={parsed.hash} alt={alt} />;
   }
   if (parsed.kind === "attachment") {
-    return (
-      <InlineAuthResource
-        key={key}
-        source={() => acquireMediaUrl(parsed.id)}
-        label={alt || parsed.id}
-        downloadPath={`/attachments/${encodeURIComponent(parsed.id)}`}
-      />
-    );
+    return <InlineAttachmentEmbed key={key} id={parsed.id} alt={alt} />;
   }
   return (
     <img

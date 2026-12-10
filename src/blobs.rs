@@ -225,8 +225,8 @@ pub fn gc_orphan_blobs(tx: &mut DbTx<'_>, cutoff_ms: i64, limit: usize) -> Resul
     for sql in [
         "SELECT snapshot_payload FROM context_pointers",
         "SELECT props_json FROM blocks WHERE deleted=0 AND props_json LIKE '%\"%'",
-        "SELECT payload FROM items WHERE payload LIKE '%blob_hash%' OR payload LIKE '%blob://%'",
-        "SELECT payload FROM commits WHERE payload IS NOT NULL AND (payload LIKE '%blob_hash%' OR payload LIKE '%blob://%')",
+        "SELECT payload FROM items WHERE payload LIKE '%blob_hash%' OR payload LIKE '%blob://%' OR payload LIKE '%content_hash%' OR payload LIKE '%blobHash%'",
+        "SELECT payload FROM commits WHERE payload IS NOT NULL AND (payload LIKE '%blob_hash%' OR payload LIKE '%blob://%' OR payload LIKE '%content_hash%' OR payload LIKE '%blobHash%')",
     ] {
         let mut stmt = tx.prepare_cached(sql)?;
         let mut rows = stmt.query([])?;

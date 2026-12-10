@@ -481,55 +481,64 @@ fn materialize_checked(
                 }
                 Part::BlockRef { kind, block_id } => {
                     let blk = crate::blocks::get_block(tx.conn, *block_id)?;
-                    let (hash, byte_len, mime, fname, vp) = if let Some(ref hex) = blk.blob_hash {
-                        let h = crate::blobs::hex_decode_32(hex)?;
-                        let len = blk
-                            .props
-                            .get("byte_len")
-                            .and_then(Value::as_i64)
-                            .or_else(|| {
-                                crate::blobs::lookup_blob_meta(tx.conn, &h)
-                                    .ok()
-                                    .flatten()
-                                    .map(|(_, l)| l as i64)
-                            })
-                            .unwrap_or(0);
-                        let mime = blk
-                            .props
-                            .get("mime_type")
-                            .and_then(Value::as_str)
-                            .unwrap_or("application/octet-stream")
-                            .to_owned();
-                        let fname = blk
-                            .props
-                            .get("filename")
-                            .and_then(Value::as_str)
-                            .unwrap_or(&blk.title)
-                            .to_owned();
-                        (h, len, mime, fname, blk.vfs_path.clone())
-                    } else if let Some(ref vp) = blk.vfs_path {
-                        let row: Option<(Vec<u8>, String, i64)> = tx
-                            .prepare_cached(
+                    // Prefer live VFS file over cached `blk.blob_hash` (matches read_file_block_bytes).
+                    let live_vfs_row: Option<(Vec<u8>, String, i64, String)> =
+                        if let Some(ref vp) = blk.vfs_path {
+                            tx.prepare_cached(
                                 "SELECT content_hash, mime_type, byte_len FROM vfs_entries
                                  WHERE path=?1 AND entry_type='file' AND deleted=0 AND content_hash IS NOT NULL",
                             )?
                             .query_row([vp], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                            .optional()?;
-                        let Some((hv, mime, len)) = row else {
-                            return Err(Error::not_found(format!(
-                                "block {block_id} has no binary blob or VFS file"
+                            .optional()?
+                            .map(|(hv, mime, len)| (hv, mime, len, vp.clone()))
+                        } else {
+                            None
+                        };
+                    let (hash, byte_len, mime, fname, vp) =
+                        if let Some((hv, mime, len, vp_str)) = live_vfs_row {
+                            let h: [u8; 32] = hv
+                                .as_slice()
+                                .try_into()
+                                .map_err(|_| Error::internal("corrupt VFS content_hash"))?;
+                            let fname = blk
+                                .props
+                                .get("filename")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| crate::vfs::base_name(&vp_str));
+                            (h, len, mime, fname, Some(vp_str))
+                        } else if let Some(ref hex) = blk.blob_hash {
+                            let h = crate::blobs::hex_decode_32(hex)?;
+                            let len = blk
+                                .props
+                                .get("byte_len")
+                                .and_then(Value::as_i64)
+                                .or_else(|| {
+                                    crate::blobs::lookup_blob_meta(tx.conn, &h)
+                                        .ok()
+                                        .flatten()
+                                        .map(|(_, l)| l as i64)
+                                })
+                                .unwrap_or(0);
+                            let mime = blk
+                                .props
+                                .get("mime_type")
+                                .and_then(Value::as_str)
+                                .unwrap_or("application/octet-stream")
+                                .to_owned();
+                            let fname = blk
+                                .props
+                                .get("filename")
+                                .and_then(Value::as_str)
+                                .unwrap_or(&blk.title)
+                                .to_owned();
+                            (h, len, mime, fname, blk.vfs_path.clone())
+                        } else {
+                            return Err(Error::bad(format!(
+                                "block {block_id} does not reference a binary blob or VFS file"
                             )));
                         };
-                        let h: [u8; 32] = hv
-                            .as_slice()
-                            .try_into()
-                            .map_err(|_| Error::internal("corrupt VFS content_hash"))?;
-                        (h, len, mime, crate::vfs::base_name(vp), Some(vp.clone()))
-                    } else {
-                        return Err(Error::bad(format!(
-                            "block {block_id} does not reference a binary blob or VFS file"
-                        )));
-                    };
                     let id = media::save_attachment_from_hash(
                         tx,
                         &mime,
