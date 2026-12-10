@@ -12,6 +12,7 @@ use crate::{Error, Result, cluster::ledger::next_catalog_rev, id::BranchId, stor
 
 const MAX_SCRATCH_ENTRY_BYTES: usize = 64 * 1024;
 const MAX_SCRATCH_KEYS_PER_BUCKET: usize = 128;
+const MAX_QUERY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_EXT_DB_ROWS: usize = 10_000;
 const MAX_EXT_DB_BYTES: u64 = 256 * 1024 * 1024;
 const EXT_DB_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -164,18 +165,17 @@ pub async fn kv_list(
 ) -> Result<Vec<(String, Value)>> {
     db.call(move |s| {
         let mut out = Vec::new();
+        let prefix = prefix.unwrap_or_default();
+        // Keys are UTF-8 TEXT with BINARY collation. FF sorts after every UTF-8 suffix.
+        let mut end = prefix.as_bytes().to_vec();
+        end.push(0xff);
         let mut stmt = s.conn.prepare_cached(
-            "SELECT key, value_json FROM ext_kv
-             WHERE ext_id=?1 AND deleted=0 ORDER BY key ASC LIMIT 1000",
+            "SELECT key, value_json FROM ext_kv WHERE ext_id=?1 AND deleted=0
+             AND key>=?2 AND key<CAST(?3 AS TEXT) ORDER BY key LIMIT 1000",
         )?;
-        let mut rows = stmt.query([&ext_id])?;
+        let mut rows = stmt.query(params![ext_id, prefix, end])?;
         while let Some(r) = rows.next()? {
             let k: String = r.get(0)?;
-            if let Some(ref p) = prefix
-                && !k.starts_with(p.as_str())
-            {
-                continue;
-            }
             let raw: String = r.get(1)?;
             let val: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
             out.push((k, val));
@@ -259,14 +259,21 @@ impl PrivateDbManager {
                 MAX_EXT_DB_BYTES / (1024 * 1024)
             )));
         }
-        let conn = Connection::open(&path)?;
+        let mut conn = Connection::open(&path)?;
         conn.busy_timeout(EXT_DB_QUERY_TIMEOUT)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
-             PRAGMA max_page_count = 65536;",
+             PRAGMA trusted_schema = OFF;",
         )?;
+        let page_size: i64 = conn.pragma_query_value(None, "page_size", |r| r.get(0))?;
+        conn.pragma_update(None, "max_page_count", MAX_EXT_DB_BYTES as i64 / page_size)?;
+        use rusqlite::limits::Limit;
+        conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
+        conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_QUERY_BYTES as i32)?;
+        conn.set_limit(Limit::SQLITE_LIMIT_COLUMN, 256)?;
+        conn.authorizer(Some(private_db_authorizer))?;
         Ok(conn)
     }
 
@@ -318,13 +325,28 @@ impl PrivateDbManager {
             let bound = json_params_to_sql(params_json);
             let mut rows = stmt.query(rusqlite::params_from_iter(bound))?;
             let mut out = Vec::new();
+            let mut remaining = MAX_QUERY_BYTES - 2;
             while let Some(r) = rows.next()? {
                 if out.len() >= MAX_EXT_DB_ROWS {
                     break;
                 }
+                let too_large = || {
+                    rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_TOOBIG),
+                        Some("ext.db query exceeds 4 MiB".into()),
+                    )
+                };
+                remaining = remaining
+                    .checked_sub(2 + usize::from(!out.is_empty()))
+                    .ok_or_else(too_large)?;
                 let mut obj = Map::with_capacity(col_names.len());
                 for (i, name) in col_names.iter().enumerate() {
                     let v = sql_to_json(r.get_ref(i)?);
+                    let size = v.to_string().len()
+                        + serde_json::Value::String(name.clone()).to_string().len()
+                        + 1
+                        + usize::from(i != 0);
+                    remaining = remaining.checked_sub(size).ok_or_else(too_large)?;
                     obj.insert(name.clone(), v);
                 }
                 out.push(Value::Object(obj));
@@ -333,6 +355,90 @@ impl PrivateDbManager {
         })();
         timer.abort();
         res.map_err(|e| Error::bad(format!("ext.db query failed: {e}")))
+    }
+}
+
+fn private_db_authorizer(ctx: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization {
+    use rusqlite::hooks::{AuthAction::*, Authorization};
+    let allowed = match ctx.action {
+        Select
+        | Recursive
+        | CreateTable { .. }
+        | CreateIndex { .. }
+        | DropTable { .. }
+        | DropIndex { .. }
+        | CreateTrigger { .. }
+        | DropTrigger { .. }
+        | CreateView { .. }
+        | DropView { .. }
+        | Insert { .. }
+        | Delete { .. }
+        | Update { .. }
+        | AlterTable { .. }
+        | Transaction { .. }
+        | Savepoint { .. }
+        | Reindex { .. } => true,
+        Read { table_name, .. } => !table_name.to_ascii_lowercase().starts_with("pragma_"),
+        Function { function_name } => matches!(
+            function_name.to_ascii_lowercase().as_str(),
+            "abs"
+                | "avg"
+                | "char"
+                | "coalesce"
+                | "concat"
+                | "count"
+                | "date"
+                | "datetime"
+                | "format"
+                | "glob"
+                | "group_concat"
+                | "hex"
+                | "ifnull"
+                | "iif"
+                | "instr"
+                | "json"
+                | "json_array"
+                | "json_array_length"
+                | "json_extract"
+                | "json_object"
+                | "json_set"
+                | "json_type"
+                | "json_valid"
+                | "julianday"
+                | "length"
+                | "like"
+                | "likely"
+                | "lower"
+                | "ltrim"
+                | "max"
+                | "min"
+                | "nullif"
+                | "printf"
+                | "quote"
+                | "random"
+                | "randomblob"
+                | "replace"
+                | "round"
+                | "rtrim"
+                | "strftime"
+                | "substr"
+                | "substring"
+                | "sum"
+                | "time"
+                | "total"
+                | "trim"
+                | "typeof"
+                | "unicode"
+                | "unixepoch"
+                | "upper"
+                | "zeroblob"
+        ),
+        _ => false,
+    };
+    if allowed {
+        Authorization::Allow
+    } else {
+        Authorization::Deny
     }
 }
 

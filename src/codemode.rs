@@ -250,6 +250,7 @@ pub struct Job {
 
 #[derive(Clone)]
 pub struct Host {
+    delegation: Arc<crate::delegation::DelegationContext>,
     pub(crate) live: Arc<Mutex<LiveState>>,
     pub(crate) app: App,
     pub(crate) bid: BranchId,
@@ -275,6 +276,7 @@ impl Host {
         observations: Observations,
     ) -> Self {
         Self {
+            delegation: call.delegation.clone(),
             live: Arc::default(),
             app: app.clone(),
             client: app.codemode.client.clone(),
@@ -411,6 +413,7 @@ impl Host {
 
 #[derive(Clone)]
 pub struct Call {
+    pub delegation: Arc<crate::delegation::DelegationContext>,
     pub bid: BranchId,
     pub id: MessageId,
     pub call: String,
@@ -1137,7 +1140,9 @@ pub async fn run(app: App, call: Call, script: Script, hard: CancellationToken) 
             done,
         });
         let tracker = app.workers.clone();
-        tracker.spawn(supervise(app, id, changed, finish, submitted));
+        tracker.spawn(crate::delegation::inherit(supervise(
+            app, id, changed, finish, submitted,
+        )));
         Ok(())
     })
     .await?;

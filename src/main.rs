@@ -9,6 +9,7 @@ mod cluster;
 mod cluster_cli;
 mod codemode;
 mod daemon;
+mod delegation;
 mod docs;
 mod events;
 mod exec_cli;

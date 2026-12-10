@@ -264,6 +264,21 @@ fn insert_input(tx: &mut DbTx<'_>, input: Input<'_>) -> Result<Enqueued> {
     }
     let mut delegation =
         json!({"principal":principal,"payload_hash":digest,"payload_bytes":body.len()});
+    if kind == "codemode_event"
+        && let Some(id) = principal.strip_prefix("codemode:")
+    {
+        // A result resumes the model run that issued the tool, even after daemon restart.
+        let raw: Option<String> = tx.query_row("SELECT json_extract(r.delegation_json,'$.context') FROM messages m JOIN runs r ON r.id=m.run_id WHERE m.id=?1 AND m.branch_origin_id=?2 AND m.kind='tool_call'", (id,bid), |row|row.get(0)).optional()?.flatten();
+        if let Some(raw) = raw {
+            delegation["context"] = serde_json::from_str(&raw)
+                .map_err(|_| Error::forbidden("invalid issuing run delegation"))?;
+        }
+        if let Ok(ctx) = crate::delegation::current() {
+            delegation["task_context"] = json!(&*ctx);
+        }
+    } else if let Ok(ctx) = crate::delegation::current() {
+        delegation["context"] = json!(&*ctx);
+    }
     if reserve {
         delegation["terminal_reserved"] = Value::Bool(true);
     }

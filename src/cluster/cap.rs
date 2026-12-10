@@ -112,6 +112,35 @@ impl From<HostErrorWire> for HostError {
 }
 
 #[derive(Serialize, Deserialize)]
+struct DelegatedRequest<T> {
+    target: String,
+    delegation: crate::delegation::DelegationContext,
+    operation: T,
+}
+
+async fn write_request(
+    send: &mut SendStream,
+    peer: &PeerInfo,
+    req: &CapReq,
+    body: Option<Bytes>,
+) -> std::result::Result<(), String> {
+    let ctx = crate::delegation::current().map_err(|e| e.to_string())?;
+    if ctx.is_remote() {
+        return Err("multi-hop capabilities are forbidden".into());
+    }
+    write_cap_frame(
+        send,
+        &DelegatedRequest {
+            target: peer.node_id.clone(),
+            delegation: (*ctx).clone(),
+            operation: req,
+        },
+        body,
+    )
+    .await
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum CapReq {
     Call {
@@ -545,7 +574,7 @@ impl CapServer {
         let _cancel_on_exit = call_cancel.clone().drop_guard();
         let req = match tokio::time::timeout(
             CAP_REQ_READ_TIMEOUT,
-            read_cap_frame::<CapReq>(
+            read_cap_frame::<DelegatedRequest<CapReq>>(
                 &mut recv,
                 CAP_REQ_HEADER_MAX,
                 CAP_REQ_BODY_MAX,
@@ -562,7 +591,8 @@ impl CapServer {
             Ok(Err(ReadFrameErr::Transport(_))) | Err(_) => return,
         };
 
-        let (req, req_body) = req;
+        let (envelope, req_body) = req;
+        let req = envelope.operation;
         let prim = match &req {
             CapReq::Call { method, .. } => crate::cluster::gov::CapPrimitive::from_method(method),
             CapReq::FsReadStream { .. }
@@ -587,31 +617,30 @@ impl CapServer {
             .db
             .call(move |s| {
                 let local = crate::cluster::identity::load_local_node(&s.conn)?;
-                let Some(caller_gov) = crate::cluster::gov::load_gov_node(&s.conn, &caller_id)?
-                else {
-                    return Ok((false, false, false));
-                };
-                if !caller_gov.is_active() {
-                    return Ok((false, false, false));
+                if envelope.target != local.node_id
+                    || envelope.delegation.target_node_id != caller_id
+                    || envelope.delegation.is_remote()
+                {
+                    return Err(crate::Error::forbidden(
+                        "invalid capability delegation target",
+                    ));
                 }
-                let self_acl = crate::cluster::gov::self_effective_acl(&s.conn, &ceiling)?;
-                let eff = crate::cluster::gov::effective_remote_capabilities(
-                    &caller_gov.acl,
-                    &self_acl,
+                let mut restrictions = envelope.delegation;
+                restrictions.target_node_id = local.node_id.clone();
+                let authenticated = crate::delegation::DelegationContext::remote(
+                    &s.conn,
                     &caller_id,
                     &local.node_id,
                     &ceiling,
-                );
-                Ok((
-                    eff.allows(prim),
-                    caller_gov.acl.data.sessions_read && self_acl.data.sessions_read,
-                    caller_gov.acl.data.sessions_write && self_acl.data.sessions_write,
-                ))
+                )?;
+                restrictions.intersect(&authenticated)?;
+                restrictions.refresh(&s.conn, &ceiling)?;
+                Ok(restrictions)
             })
             .await;
-        let (caller_sessions_r, caller_sessions_w) = match auth {
-            Ok((true, sessions_r, sessions_w)) => (sessions_r, sessions_w),
-            Ok((false, _, _)) => {
+        let delegation = match auth {
+            Ok(ctx) if ctx.effective_caps.allows(prim) => ctx,
+            Ok(_) => {
                 Self::send_err(
                     &mut send,
                     HostError::coded(
@@ -630,62 +659,67 @@ impl CapServer {
                 return;
             }
         };
-        match req {
-            CapReq::Call {
-                method,
-                args,
-                has_data,
-                bid,
-                origin,
-            } => {
-                self.handle_call(
+        let caller_sessions_r = delegation.data_scopes.sessions_read;
+        let caller_sessions_w = delegation.data_scopes.sessions_write;
+        crate::delegation::scope(Arc::new(delegation), async {
+            match req {
+                CapReq::Call {
                     method,
                     args,
-                    has_data.then_some(req_body),
+                    has_data,
                     bid,
                     origin,
-                    from_peer,
-                    caller_sessions_r,
-                    caller_sessions_w,
-                    send,
-                    recv,
-                    call_cancel,
-                )
-                .await;
-            }
-            CapReq::FsReadStream { path } => {
-                self.spawn_passive_cancel_watcher(&send, recv, call_cancel.clone());
-                self.handle_fs_read_stream(path, send, call_cancel).await;
-            }
-            CapReq::FsWriteStream { path, append } => {
-                self.handle_fs_write_stream(path, append, send, recv, call_cancel)
+                } => {
+                    self.handle_call(
+                        method,
+                        args,
+                        has_data.then_some(req_body),
+                        bid,
+                        origin,
+                        from_peer,
+                        caller_sessions_r,
+                        caller_sessions_w,
+                        send,
+                        recv,
+                        call_cancel,
+                    )
                     .await;
-            }
-            CapReq::FsReadDir { path } => {
-                self.spawn_passive_cancel_watcher(&send, recv, call_cancel.clone());
-                self.handle_fs_read_dir(path, send, call_cancel).await;
-            }
-            CapReq::HttpStream {
-                method,
-                args,
-                has_data,
-                has_upload,
-                stream_response,
-            } => {
-                self.handle_http_stream(
-                    super::peer_media_principal(&from_peer),
+                }
+                CapReq::FsReadStream { path } => {
+                    self.spawn_passive_cancel_watcher(&send, recv, call_cancel.clone());
+                    self.handle_fs_read_stream(path, send, call_cancel).await;
+                }
+                CapReq::FsWriteStream { path, append } => {
+                    self.handle_fs_write_stream(path, append, send, recv, call_cancel)
+                        .await;
+                }
+                CapReq::FsReadDir { path } => {
+                    self.spawn_passive_cancel_watcher(&send, recv, call_cancel.clone());
+                    self.handle_fs_read_dir(path, send, call_cancel).await;
+                }
+                CapReq::HttpStream {
                     method,
                     args,
-                    (has_data && !has_upload).then_some(req_body),
+                    has_data,
                     has_upload,
                     stream_response,
-                    send,
-                    recv,
-                    call_cancel,
-                )
-                .await;
+                } => {
+                    self.handle_http_stream(
+                        super::peer_media_principal(&from_peer),
+                        method,
+                        args,
+                        (has_data && !has_upload).then_some(req_body),
+                        has_upload,
+                        stream_response,
+                        send,
+                        recv,
+                        call_cancel,
+                    )
+                    .await;
+                }
             }
-        }
+        })
+        .await;
     }
 
     fn spawn_passive_cancel_watcher(
@@ -733,6 +767,10 @@ impl CapServer {
             return;
         }
         if method == "proc.exec" {
+            if let Err(e) = crate::delegation::require_proc_spawn(&self.app).await {
+                Self::send_err(&mut send, HostError::coded("EACCES", e.1)).await;
+                return;
+            }
             self.handle_proc_call(
                 args,
                 data,
@@ -1469,7 +1507,7 @@ async fn open_and_send_cap(
     body: Option<Bytes>,
 ) -> std::result::Result<(Connection, CancellationToken, SendStream, RecvStream), HostError> {
     let (conn, peer_cancel, mut send, mut recv) = open_cap_bi(net, peer, cancel).await?;
-    if let Err(e) = write_cap_frame(&mut send, req, body).await {
+    if let Err(e) = write_request(&mut send, peer, req, body).await {
         let _ = send.reset(1u32.into());
         let _ = recv.stop(1u32.into());
         return Err(HostError::coded("ENODEUNREACH", e));
@@ -1615,7 +1653,7 @@ async fn execute_remote_mcp(
         bid: Some(host.bid.as_str().to_owned()),
         origin: Some(host.origin.as_str().to_owned()),
     };
-    if let Err(e) = write_cap_frame(&mut send, &req, None).await {
+    if let Err(e) = write_request(&mut send, peer, &req, None).await {
         let _ = send.reset(1u32.into());
         let _ = recv.stop(1u32.into());
         return Err(disconnect_mcp_error(op, &peer.name, &e));

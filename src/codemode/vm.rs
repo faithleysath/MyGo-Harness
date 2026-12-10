@@ -296,10 +296,18 @@ impl Scope {
             .upgrade()
             .ok_or_else(|| Exception::throw_message(ctx, "codemode task closed"))?;
         let (promise, yes, no) = Promise::new(ctx)?;
-        let task = self
-            .jobs
-            .borrow_mut()
-            .spawn_on(async move { (future.await, permit) }, &self.host.executor);
+        let delegation = self.host.delegation.clone();
+        let app = self.host.app.clone();
+        let task = self.jobs.borrow_mut().spawn_on(
+            async move {
+                let result = match delegation.checked(&app).await {
+                    Ok(ctx) => crate::delegation::scope(std::sync::Arc::new(ctx), future).await,
+                    Err(e) => Err(HostError::coded("EACCES", e.1)),
+                };
+                (result, permit)
+            },
+            &self.host.executor,
+        );
         resolvers.borrow_mut().insert(
             task.id(),
             (

@@ -142,6 +142,13 @@ pub async fn execute(
             super::native::dispatch_local(host, &name, cap, op, args, data).await
         }
         ResolvedNode::Remote(peer) => {
+            let ctx = crate::delegation::current().map_err(|e| HostError::coded("EACCES", e.1))?;
+            if ctx.is_remote() {
+                return Err(HostError::coded(
+                    "EACCES",
+                    "multi-hop capability access denied",
+                ));
+            }
             crate::cluster::cap::execute_remote(host, peer, op, args, data).await
         }
     }
@@ -697,7 +704,9 @@ pub(crate) async fn execute_mygo_prepared(
     }
     let target = sanitize_mygo_path(path);
     let ctx = HttpCtx::new("mygo.request", Some(&target));
+    let delegation = crate::delegation::current().map_err(|e| HostError::coded("EACCES", e.1))?;
     let mut builder = Request::builder()
+        .extension((*delegation).clone())
         .extension(principal)
         .method(parse_method(&ctx, args)?)
         .uri(uri);

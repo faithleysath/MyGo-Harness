@@ -22,7 +22,7 @@ pub fn routes() -> Router<App> {
             "/mcp/servers/{id}",
             get(get_server).patch(patch_server).delete(delete_server),
         )
-        .merge(oauth::routes())
+        .merge(crate::delegation::Domain::Secrets.protect(oauth::routes()))
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
@@ -451,6 +451,13 @@ fn save(
 ) -> Result<(McpServerInfo, bool)> {
     if fields.is_empty() {
         return Err(Error::bad("expected MCP configuration fields"));
+    }
+    if ["headers", "env", "oauth"]
+        .iter()
+        .any(|key| fields.contains_key(*key))
+        && !crate::delegation::current()?.data_scopes.secrets_write
+    {
+        return Err(Error::forbidden("MCP credentials require secrets_write"));
     }
     let id = update.as_ref().map(|(id, _)| *id);
     let old = id.map(|id| load(tx, id)).transpose()?;

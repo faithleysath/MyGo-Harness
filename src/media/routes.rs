@@ -25,11 +25,23 @@ pub(crate) struct MediaPrincipal(pub String);
 impl<S: Sync> FromRequestParts<S> for MediaPrincipal {
     type Rejection = Error;
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self> {
-        match parts.extensions.get::<Self>() {
-            Some(p) if p.0.is_empty() => Err(Error::forbidden("missing caller principal")),
-            Some(p) => Ok(p.clone()),
-            None => Ok(Self(LOCAL_PRINCIPAL.into())),
+        let ctx = crate::delegation::current()?;
+        let actor = parts
+            .extensions
+            .get::<Self>()
+            .map(|p| p.0.as_str())
+            .unwrap_or(LOCAL_PRINCIPAL);
+        if actor.is_empty() {
+            return Err(Error::forbidden("missing caller principal"));
         }
+        if let crate::delegation::OriginPrincipal::RemoteNode { node_id } = &ctx.origin {
+            let peer = format!("peer:{node_id}");
+            if actor != peer && actor != LOCAL_PRINCIPAL {
+                return Ok(Self(format!("{peer}/{actor}")));
+            }
+            return Ok(Self(peer));
+        }
+        Ok(Self(actor.to_owned()))
     }
 }
 

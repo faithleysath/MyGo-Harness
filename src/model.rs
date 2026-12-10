@@ -1374,7 +1374,21 @@ impl App {
             if hard.is_cancelled() {
                 return Ok(());
             }
-            let call_ctx = crate::codemode::Call { bid, id, call };
+            let parent = crate::delegation::current()?;
+            let delegated = parent.narrow(
+                crate::delegation::ActorKind::Codemode {
+                    branch_id: Some(bid),
+                    run_id: Some(llm_call_id.to_string()),
+                },
+                &self.cluster.net.local_cap_ceiling().allowed_provide,
+                None,
+            )?;
+            let call_ctx = crate::codemode::Call {
+                bid,
+                id,
+                call,
+                delegation: std::sync::Arc::new(delegated),
+            };
             if name == "codemode_wait" {
                 out.deferred_waits.push((call_ctx, args));
                 return Ok(());

@@ -327,7 +327,10 @@ pub(super) fn replace_files(
 }
 
 pub(super) fn check_file_reader(conn: &Connection, principal: &str, scope: &str) -> Result<()> {
-    if principal.starts_with("peer:") && scope != "cluster" {
+    if (principal.starts_with("peer:")
+        || crate::delegation::current().is_ok_and(|ctx| ctx.is_remote()))
+        && scope != "cluster"
+    {
         return Err(Error::forbidden("extension files are local to this node"));
     }
     blobs::require_catalog_read(conn, principal)

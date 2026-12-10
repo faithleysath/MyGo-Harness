@@ -594,6 +594,8 @@ impl ExtRunner {
         timeout: Duration,
         depth: u8,
     ) -> Result<Value> {
+        let parent = crate::delegation::current()?;
+        let depth = depth.max(parent.recursion_depth);
         if depth >= MAX_RECURSION_DEPTH {
             return Err(Error::bad("extension recursion depth limit exceeded"));
         }
@@ -604,10 +606,42 @@ impl ExtRunner {
             )));
         }
 
-        let _permit = tokio::time::timeout(timeout, self.semaphore.clone().acquire_owned())
-            .await
-            .map_err(|_| Error::internal("extension worker pool timed out"))?
-            .map_err(|_| Error::internal("extension worker pool closed"))?;
+        parent.require_cap(crate::cluster::gov::CapPrimitive::Ext)?;
+        let caps = crate::delegation::extension_caps(ext);
+        let mut perms: Vec<_> = ext.effective_perms.iter().cloned().collect();
+        perms.sort_unstable();
+        let delegated = parent
+            .narrow(
+                crate::delegation::ActorKind::Extension {
+                    ext_id: ext.id.clone(),
+                    content_hash: ext.actual_hash.clone(),
+                    approved_perms: perms,
+                },
+                &caps,
+                Some(crate::utc::now_ms() + timeout.as_millis() as i64),
+            )?
+            .checked(app)
+            .await?;
+        let timeout = Duration::from_millis(
+            delegated
+                .deadline_ms
+                .unwrap()
+                .saturating_sub(crate::utc::now_ms())
+                .max(0) as u64,
+        );
+        let _permit = if depth > 0 {
+            self.semaphore.clone().try_acquire_owned().map_err(|_| {
+                Error::new(
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "extension worker pool busy".into(),
+                )
+            })?
+        } else {
+            tokio::time::timeout(timeout, self.semaphore.clone().acquire_owned())
+                .await
+                .map_err(|_| Error::internal("extension worker pool timed out"))?
+                .map_err(|_| Error::internal("extension worker pool closed"))?
+        };
 
         let (nid, name) = app.cluster.presence.local_node_identity();
         let meta_json = serde_json::to_string(&json!({
@@ -643,13 +677,14 @@ impl ExtRunner {
             bid,
             scratch: Arc::clone(&app.extensions.scratch),
             private_db: Arc::clone(&app.extensions.private_db),
-            depth,
+            delegation: delegated,
         });
         let handle = tokio::runtime::Handle::current();
         let cancel = app.stopping.clone();
         let deadline = Instant::now() + timeout;
 
         tokio::task::spawn_blocking(move || -> Result<Value> {
+            let _permit = _permit;
             let rt = Runtime::new()
                 .map_err(|e| Error::internal(format!("QuickJS runtime init failed: {e}")))?;
             rt.set_memory_limit(EXT_JS_MEMORY_LIMIT);
@@ -688,8 +723,15 @@ impl ExtRunner {
                                 .to_string();
                         }
                         let res = handle_c.block_on(async {
-                            tokio::time::timeout(remain, dispatch_host_op(&host_c, &op, args_val))
+                            tokio::time::timeout(remain, async {
+                                let current = host_c.delegation.checked(&host_c.app).await?;
+                                crate::delegation::scope(
+                                    Arc::new(current),
+                                    dispatch_host_op(&host_c, &op, args_val),
+                                )
                                 .await
+                            })
+                            .await
                         });
                         match res {
                             Ok(Ok(val)) => json!({ "ok": val }).to_string(),
@@ -841,11 +883,7 @@ struct ExtHostContext {
     bid: Option<BranchId>,
     scratch: Arc<ScratchStore>,
     private_db: Arc<PrivateDbManager>,
-    #[allow(
-        dead_code,
-        reason = "tracked in host context for re-entrant extension invocation depth limiting"
-    )]
-    depth: u8,
+    delegation: crate::delegation::DelegationContext,
 }
 
 impl ExtHostContext {
@@ -891,6 +929,22 @@ fn opt_message_id(args: &Value, field: &str) -> Result<Option<MessageId>> {
 }
 
 async fn dispatch_host_op(ctx: &ExtHostContext, op: &str, args: Value) -> Result<Value> {
+    let auth = crate::delegation::current()?;
+    let d = &auth.data_scopes;
+    let allowed = match op {
+        "kv.get" | "kv.list" => d.catalog_read,
+        "kv.set" | "kv.delete" => d.catalog_write,
+        "branch.readMessages" | "branch.readCustomMessages" | "branch.readHistory" => {
+            d.sessions_read
+        }
+        "branch.writeCheckpoint" | "branch.writeCustom" | "branch.emitEvent" => d.sessions_write,
+        _ => true,
+    };
+    if !allowed {
+        return Err(Error::forbidden(
+            "extension operation outside delegated data scope",
+        ));
+    }
     match op {
         "log" => {
             let level = args.get("level").and_then(Value::as_str).unwrap_or("info");
@@ -1213,18 +1267,38 @@ async fn dispatch_ext_http_request(ctx: &ExtHostContext, args: Value) -> Result<
             req = req.header("content-type", "application/json").body(encoded);
         }
     }
-    let resp = req
+    crate::delegation::current()?.require_cap(crate::cluster::gov::CapPrimitive::Http)?;
+    let mut resp = req
         .send()
         .await
         .map_err(|e| Error::bad(format!("http.request failed: {e}")))?;
     let status = resp.status().as_u16();
     let ok = resp.status().is_success();
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| Error::bad(format!("http.request body read failed: {e}")))?;
-    if bytes.len() > 2 * 1024 * 1024 {
+    if resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("text/event-stream"))
+    {
+        return Err(Error::bad(
+            "extension requests cannot consume text/event-stream",
+        ));
+    }
+    const LIMIT: usize = 2 * 1024 * 1024;
+    if resp.content_length().is_some_and(|len| len > LIMIT as u64) {
         return Err(Error::bad("http.request response exceeds 2 MiB"));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| Error::bad(format!("http.request body read failed: {e}")))?
+    {
+        if chunk.len() > LIMIT - bytes.len() {
+            return Err(Error::bad("http.request response exceeds 2 MiB"));
+        }
+        bytes.extend_from_slice(&chunk);
     }
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let parsed_json = serde_json::from_str::<Value>(&text).ok();
@@ -1240,8 +1314,19 @@ async fn dispatch_ext_http_request(ctx: &ExtHostContext, args: Value) -> Result<
 async fn dispatch_mygo_request(ctx: &ExtHostContext, args: Value) -> Result<Value> {
     ctx.require_perm("mygo.api")?;
     let path = req_str(&args, "path", "mygo.request")?;
-    if !path.starts_with('/') {
-        return Err(Error::bad("mygo.request path must start with '/'"));
+    crate::delegation::current()?.require_cap(crate::cluster::gov::CapPrimitive::MygoApi)?;
+    let uri: axum::http::Uri = path
+        .parse()
+        .map_err(|_| Error::bad("invalid mygo.request path"))?;
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || path.bytes().any(|b| b.is_ascii_control() || b == b' ')
+        || uri.scheme().is_some()
+        || uri.authority().is_some()
+    {
+        return Err(Error::bad(
+            "mygo.request requires a relative path starting with '/'",
+        ));
     }
     let method_str = args
         .get("method")
@@ -1258,7 +1343,8 @@ async fn dispatch_mygo_request(ctx: &ExtHostContext, args: Value) -> Result<Valu
         .ok_or_else(|| Error::internal("internal router unavailable"))?;
     let mut builder = Request::builder()
         .method(method)
-        .uri(path)
+        .uri(uri)
+        .extension((*crate::delegation::current()?).clone())
         .extension(crate::media::MediaPrincipal(ctx.principal()));
     if let Some(hdrs) = args.get("headers").and_then(Value::as_object) {
         for (k, v) in hdrs {
@@ -1273,7 +1359,12 @@ async fn dispatch_mygo_request(ctx: &ExtHostContext, args: Value) -> Result<Valu
         None | Some(Value::Null) => Vec::new(),
         Some(Value::String(s)) => s.as_bytes().to_vec(),
         Some(other) => {
-            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            if !builder
+                .headers_ref()
+                .is_some_and(|h| h.contains_key(header::CONTENT_TYPE))
+            {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+            }
             serde_json::to_vec(other)
                 .map_err(|e| Error::bad(format!("serialize request body failed: {e}")))?
         }
@@ -1287,6 +1378,17 @@ async fn dispatch_mygo_request(ctx: &ExtHostContext, args: Value) -> Result<Valu
         .oneshot(req)
         .await
         .unwrap_or_else(|e| match e {});
+    if resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("text/event-stream"))
+    {
+        return Err(Error::bad(
+            "extension requests cannot consume text/event-stream",
+        ));
+    }
     let status = resp.status().as_u16();
     let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
         .await

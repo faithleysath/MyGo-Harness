@@ -436,6 +436,9 @@ async fn create_turn(
     headers: HeaderMap,
     Json(req): Json<TurnRequest>,
 ) -> Result<(StatusCode, Json<TurnResponse>)> {
+    if req.auto_run {
+        crate::delegation::current()?.require_exec()?;
+    }
     let key = idempotency_key(&headers)?;
     require_local_writer(&app, bid).await?;
     let digest = request_digest(

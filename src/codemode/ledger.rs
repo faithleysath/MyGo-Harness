@@ -74,6 +74,7 @@ pub fn tool(
     background: bool,
 ) -> Result<MessageId> {
     let call = Call {
+        delegation: crate::delegation::current()?,
         bid,
         id: original,
         call: call.to_owned(),

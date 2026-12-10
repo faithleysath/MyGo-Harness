@@ -482,11 +482,14 @@ impl Db {
         f: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let (send, recv) = oneshot::channel();
+        let delegation = crate::delegation::current().ok();
         let cmd = Command::Call(Box::new(move |store| {
-            send_erased_reply(
-                send,
-                f(store).map(|v| Box::new(v) as Box<dyn std::any::Any + Send>),
-            )
+            crate::delegation::sync_with(delegation, || {
+                send_erased_reply(
+                    send,
+                    f(store).map(|v| Box::new(v) as Box<dyn std::any::Any + Send>),
+                )
+            })
         }));
         let boxed = self.submit_erased(cmd, recv).await?;
         Ok(*boxed.downcast::<T>().expect("Db::call reply type"))
@@ -537,17 +540,24 @@ impl Db {
         publish: impl FnOnce(&mut Store, T) -> Result<R> + Send + 'static,
     ) -> Result<R> {
         let (send, recv) = oneshot::channel();
+        let delegation = crate::delegation::current().ok();
         let cmd = Command::Write(Write {
             start_branch,
             expected_run_gen,
             apply: Box::new(move |tx, active| {
-                let result = tx.and_then(|tx| apply(tx, active));
+                let result = crate::delegation::sync_with(delegation.clone(), || {
+                    tx.and_then(|tx| apply(tx, active))
+                });
                 (
                     result.is_ok(),
                     Box::new(move |store, committed| {
                         let result = match committed {
                             Ok(()) => result
-                                .and_then(|value| publish(store, value))
+                                .and_then(|value| {
+                                    crate::delegation::sync_with(delegation, || {
+                                        publish(store, value)
+                                    })
+                                })
                                 .map(|v| Box::new(v) as Box<dyn std::any::Any + Send>),
                             Err(error) => Err(error.clone()),
                         };

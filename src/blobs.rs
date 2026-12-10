@@ -376,7 +376,22 @@ fn peer_scopes(
     if principal.is_empty() || principal.len() > 1024 || principal.chars().any(char::is_control) {
         return Err(Error::forbidden("invalid caller principal"));
     }
-    let Some(peer) = principal.strip_prefix("peer:") else {
+    let delegated = crate::delegation::current().ok();
+    if delegated
+        .as_ref()
+        .is_some_and(|ctx| !permits(&ctx.data_scopes))
+    {
+        return Err(Error::forbidden("blob outside delegated scope"));
+    }
+    let origin = delegated.as_ref().and_then(|ctx| match &ctx.origin {
+        crate::delegation::OriginPrincipal::RemoteNode { node_id } => Some(node_id.as_str()),
+        _ => None,
+    });
+    let Some(peer) = origin.or_else(|| {
+        principal
+            .strip_prefix("peer:")
+            .map(|p| p.split('/').next().unwrap_or_default())
+    }) else {
         return Ok(());
     };
     let local = conn

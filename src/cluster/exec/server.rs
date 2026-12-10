@@ -147,10 +147,16 @@ impl ExecServer {
                     .filter(crate::cluster::gov::GovNodeRecord::is_active)
                     .ok_or_else(|| Error::forbidden("peer is not active in governance"))?;
                 let self_acl = crate::cluster::gov::self_effective_acl(&s.conn, &ceiling)?;
-                Ok((peer_gov.acl, self_acl))
+                let ctx = crate::delegation::DelegationContext::remote(
+                    &s.conn,
+                    &caller_id,
+                    &s.local_node_id,
+                    &ceiling,
+                )?;
+                Ok((peer_gov.acl, self_acl, ctx))
             })
             .await;
-        let (peer_acl, self_acl) = match auth_info {
+        let (peer_acl, self_acl, ctx) = match auth_info {
             Ok(pair) => pair,
             Err(err) => {
                 Self::send_reply(&mut send, &Self::to_wire_err(err)).await;
@@ -158,197 +164,205 @@ impl ExecServer {
             }
         };
 
-        match req {
-            ExecReq::PresenceSync {
-                mut presence,
-                want_reply,
-            } => {
-                if !peer_acl.exec.run {
-                    presence.branches.clear();
-                }
-                self.app.exec.apply_remote_presence(&from_peer, presence);
-                let resp = if want_reply {
-                    let mut reply_presence = self.app.exec.presence().local_snapshot();
-                    if !peer_acl.data.sessions_read && !peer_acl.exec.control {
-                        reply_presence.branches.clear();
+        crate::delegation::scope(std::sync::Arc::new(ctx), async {
+            match req {
+                ExecReq::PresenceSync {
+                    mut presence,
+                    want_reply,
+                } => {
+                    if !peer_acl.exec.run {
+                        presence.branches.clear();
                     }
-                    ExecResp::Presence {
-                        presence: reply_presence,
+                    self.app.exec.apply_remote_presence(&from_peer, presence);
+                    let resp = if want_reply {
+                        let mut reply_presence = self.app.exec.presence().local_snapshot();
+                        if !peer_acl.data.sessions_read && !peer_acl.exec.control {
+                            reply_presence.branches.clear();
+                        }
+                        ExecResp::Presence {
+                            presence: reply_presence,
+                        }
+                    } else {
+                        ExecResp::Ack
+                    };
+                    Self::send_reply(&mut send, &resp).await;
+                }
+                ExecReq::CheckOccupancy { branch_id, claim } => {
+                    if !peer_acl.exec.run && !peer_acl.exec.control {
+                        Self::send_err(&mut send, 403, "peer lacks exec permission").await;
+                        return;
                     }
-                } else {
-                    ExecResp::Ack
-                };
-                Self::send_reply(&mut send, &resp).await;
-            }
-            ExecReq::CheckOccupancy { branch_id, claim } => {
-                if !peer_acl.exec.run && !peer_acl.exec.control {
-                    Self::send_err(&mut send, 403, "peer lacks exec permission").await;
-                    return;
-                }
-                let resp = self
-                    .handle_check_occupancy(
-                        &from_peer,
-                        branch_id,
-                        claim,
-                        peer_acl.data.sessions_read && self_acl.data.sessions_read,
-                    )
-                    .await;
-                Self::send_reply(&mut send, &resp).await;
-            }
-            ExecReq::ReleaseClaim {
-                branch_id,
-                holder_node_id,
-                claim_id,
-            } => {
-                if !peer_acl.exec.run && !peer_acl.exec.control {
-                    Self::send_err(&mut send, 403, "peer lacks exec permission").await;
-                    return;
-                }
-                if holder_node_id != from_peer {
-                    Self::send_err(
-                        &mut send,
-                        403,
-                        "claim owner differs from authenticated peer",
-                    )
-                    .await;
-                    return;
-                }
-                self.app.exec.presence().release_remote_claim(
-                    branch_id,
-                    &holder_node_id,
-                    &claim_id,
-                );
-                Self::send_reply(&mut send, &ExecResp::Ack).await;
-            }
-            ExecReq::PauseRun { branch_id, hard } => {
-                if !peer_acl.exec.control {
-                    Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
-                    return;
-                }
-                let res = self.handle_pause_local(branch_id, hard).await;
-                Self::send_result(&mut send, res, |branch| ExecResp::Branch {
-                    branch: json!(branch),
-                })
-                .await;
-            }
-            ExecReq::EnqueueMessage {
-                branch_id,
-                content,
-                idempotency_key,
-                entry_ids,
-            } => {
-                if !peer_acl.exec.control
-                    || !peer_acl.data.sessions_read
-                    || !self_acl.data.sessions_read
-                {
-                    Self::send_err(
-                        &mut send,
-                        403,
-                        "enqueue requires branch control and workspace read access",
-                    )
-                    .await;
-                    return;
-                }
-                let res = match self.prepare_local_write(branch_id) {
-                    Ok(()) => {
-                        crate::api::enqueue_user_local(
-                            &self.app,
+                    let resp = self
+                        .handle_check_occupancy(
+                            &from_peer,
                             branch_id,
-                            content,
-                            entry_ids,
-                            idempotency_key,
-                            peer_media_principal(&from_peer).0,
+                            claim,
+                            peer_acl.data.sessions_read && self_acl.data.sessions_read,
                         )
-                        .await
+                        .await;
+                    Self::send_reply(&mut send, &resp).await;
+                }
+                ExecReq::ReleaseClaim {
+                    branch_id,
+                    holder_node_id,
+                    claim_id,
+                } => {
+                    if !peer_acl.exec.run && !peer_acl.exec.control {
+                        Self::send_err(&mut send, 403, "peer lacks exec permission").await;
+                        return;
                     }
-                    Err(err) => Err(err),
-                };
-                Self::send_result(&mut send, res, |(created, id)| ExecResp::MessageEnqueued {
-                    id,
-                    created,
-                })
-                .await;
-            }
-            ExecReq::WithdrawMessage {
-                branch_id,
-                inbox_id,
-            } => {
-                if !peer_acl.exec.control {
-                    Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
-                    return;
-                }
-                let res = self.handle_withdraw_local(branch_id, inbox_id).await;
-                Self::send_result(&mut send, res, |()| ExecResp::Ack).await;
-            }
-            ExecReq::PatchBranch { branch_id, fields } => {
-                if !peer_acl.exec.control {
-                    Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
-                    return;
-                }
-                let res = self.handle_patch_local(branch_id, fields).await;
-                Self::send_result(&mut send, res, |branch| ExecResp::Branch {
-                    branch: json!(branch),
-                })
-                .await;
-            }
-            ExecReq::ListTasks {
-                branch_id,
-                include_output,
-            } => {
-                if !peer_acl.exec.control && !peer_acl.data.sessions_read {
-                    Self::send_err(&mut send, 403, "peer lacks branch read/control permission")
+                    if holder_node_id != from_peer {
+                        Self::send_err(
+                            &mut send,
+                            403,
+                            "claim owner differs from authenticated peer",
+                        )
                         .await;
-                    return;
+                        return;
+                    }
+                    self.app.exec.presence().release_remote_claim(
+                        branch_id,
+                        &holder_node_id,
+                        &claim_id,
+                    );
+                    Self::send_reply(&mut send, &ExecResp::Ack).await;
                 }
-                let res = db_list_tasks(&self.app.db, branch_id, include_output).await;
-                Self::send_result(&mut send, res, |tasks| ExecResp::Tasks { tasks }).await;
-            }
-            ExecReq::GetTask { branch_id, task_id } => {
-                if !peer_acl.exec.control && !peer_acl.data.sessions_read {
-                    Self::send_err(&mut send, 403, "peer lacks branch read/control permission")
-                        .await;
-                    return;
-                }
-                let res = db_get_task(&self.app.db, branch_id, &task_id).await;
-                Self::send_result(&mut send, res, |task| ExecResp::Task { task }).await;
-            }
-            ExecReq::KillTask { branch_id, task_id } => {
-                if !peer_acl.exec.control {
-                    Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
-                    return;
-                }
-                let res = db_kill_task(&self.app.db, branch_id, &task_id).await;
-                Self::send_result(&mut send, res, |result| ExecResp::TaskKilled { result }).await;
-            }
-            ExecReq::SubscribeBranchEvents { branch_id } => {
-                if !peer_acl.data.sessions_read && !peer_acl.exec.control {
-                    Self::send_err(&mut send, 403, "peer lacks sessions_read permission").await;
-                    return;
-                }
-                let Ok(_sse_permit) = self.sse_sem.try_acquire() else {
-                    Self::send_err(&mut send, 429, "remote SSE relay limit reached").await;
-                    return;
-                };
-                let peer_sse_sem = self.peer_sse_sem(&from_peer);
-                let Ok(_peer_sse_permit) = peer_sse_sem.try_acquire() else {
-                    Self::send_err(&mut send, 429, "remote SSE relay per-peer limit reached").await;
-                    return;
-                };
-                // Long-lived SSE streams use their own semaphores and must not hold short-RPC permits.
-                drop(peer_permit);
-                drop(global_permit);
-                self.handle_subscribe_events(branch_id, send, peer_cancel)
+                ExecReq::PauseRun { branch_id, hard } => {
+                    if !peer_acl.exec.control {
+                        Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
+                        return;
+                    }
+                    let res = self.handle_pause_local(branch_id, hard).await;
+                    Self::send_result(&mut send, res, |branch| ExecResp::Branch {
+                        branch: json!(branch),
+                    })
                     .await;
-            }
-            ExecReq::OAuthCallback { server_id, url } => {
-                if !peer_acl.data.secrets_write || !self_acl.data.secrets_write {
-                    Self::send_err(&mut send, 403, "peer lacks secrets_write permission").await;
-                    return;
                 }
-                let res = crate::mcp::oauth::complete_local(&self.app.db, server_id, &url).await;
-                Self::send_result(&mut send, res, |()| ExecResp::Ack).await;
+                ExecReq::EnqueueMessage {
+                    branch_id,
+                    content,
+                    idempotency_key,
+                    entry_ids,
+                } => {
+                    if !peer_acl.exec.control
+                        || !peer_acl.data.sessions_write
+                        || !self_acl.data.sessions_write
+                        || !peer_acl.data.sessions_read
+                        || !self_acl.data.sessions_read
+                    {
+                        Self::send_err(
+                            &mut send,
+                            403,
+                            "enqueue requires branch control and workspace read access",
+                        )
+                        .await;
+                        return;
+                    }
+                    let res = match self.prepare_local_write(branch_id) {
+                        Ok(()) => {
+                            crate::api::enqueue_user_local(
+                                &self.app,
+                                branch_id,
+                                content,
+                                entry_ids,
+                                idempotency_key,
+                                peer_media_principal(&from_peer).0,
+                            )
+                            .await
+                        }
+                        Err(err) => Err(err),
+                    };
+                    Self::send_result(&mut send, res, |(created, id)| ExecResp::MessageEnqueued {
+                        id,
+                        created,
+                    })
+                    .await;
+                }
+                ExecReq::WithdrawMessage {
+                    branch_id,
+                    inbox_id,
+                } => {
+                    if !peer_acl.exec.control {
+                        Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
+                        return;
+                    }
+                    let res = self.handle_withdraw_local(branch_id, inbox_id).await;
+                    Self::send_result(&mut send, res, |()| ExecResp::Ack).await;
+                }
+                ExecReq::PatchBranch { branch_id, fields } => {
+                    if !peer_acl.exec.control {
+                        Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
+                        return;
+                    }
+                    let res = self.handle_patch_local(branch_id, fields).await;
+                    Self::send_result(&mut send, res, |branch| ExecResp::Branch {
+                        branch: json!(branch),
+                    })
+                    .await;
+                }
+                ExecReq::ListTasks {
+                    branch_id,
+                    include_output,
+                } => {
+                    if !peer_acl.exec.control && !peer_acl.data.sessions_read {
+                        Self::send_err(&mut send, 403, "peer lacks branch read/control permission")
+                            .await;
+                        return;
+                    }
+                    let res = db_list_tasks(&self.app.db, branch_id, include_output).await;
+                    Self::send_result(&mut send, res, |tasks| ExecResp::Tasks { tasks }).await;
+                }
+                ExecReq::GetTask { branch_id, task_id } => {
+                    if !peer_acl.exec.control && !peer_acl.data.sessions_read {
+                        Self::send_err(&mut send, 403, "peer lacks branch read/control permission")
+                            .await;
+                        return;
+                    }
+                    let res = db_get_task(&self.app.db, branch_id, &task_id).await;
+                    Self::send_result(&mut send, res, |task| ExecResp::Task { task }).await;
+                }
+                ExecReq::KillTask { branch_id, task_id } => {
+                    if !peer_acl.exec.control {
+                        Self::send_err(&mut send, 403, "peer lacks exec.control permission").await;
+                        return;
+                    }
+                    let res = db_kill_task(&self.app.db, branch_id, &task_id).await;
+                    Self::send_result(&mut send, res, |result| ExecResp::TaskKilled { result })
+                        .await;
+                }
+                ExecReq::SubscribeBranchEvents { branch_id } => {
+                    if !peer_acl.data.sessions_read && !peer_acl.exec.control {
+                        Self::send_err(&mut send, 403, "peer lacks sessions_read permission").await;
+                        return;
+                    }
+                    let Ok(_sse_permit) = self.sse_sem.try_acquire() else {
+                        Self::send_err(&mut send, 429, "remote SSE relay limit reached").await;
+                        return;
+                    };
+                    let peer_sse_sem = self.peer_sse_sem(&from_peer);
+                    let Ok(_peer_sse_permit) = peer_sse_sem.try_acquire() else {
+                        Self::send_err(&mut send, 429, "remote SSE relay per-peer limit reached")
+                            .await;
+                        return;
+                    };
+                    // Long-lived SSE streams use their own semaphores and must not hold short-RPC permits.
+                    drop(peer_permit);
+                    drop(global_permit);
+                    self.handle_subscribe_events(branch_id, send, peer_cancel)
+                        .await;
+                }
+                ExecReq::OAuthCallback { server_id, url } => {
+                    if !peer_acl.data.secrets_write || !self_acl.data.secrets_write {
+                        Self::send_err(&mut send, 403, "peer lacks secrets_write permission").await;
+                        return;
+                    }
+                    let res =
+                        crate::mcp::oauth::complete_local(&self.app.db, server_id, &url).await;
+                    Self::send_result(&mut send, res, |()| ExecResp::Ack).await;
+                }
             }
-        }
+        })
+        .await;
     }
 
     async fn handle_check_occupancy(

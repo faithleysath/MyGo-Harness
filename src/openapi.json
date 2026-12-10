@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "MyGo Harness API",
-    "description": "输入服务的 Bearer token，即可在本页试调接口。",
+    "description": "TCP 请求使用 Bearer token。业务操作沿调用链校验数据域和能力，超出委托权限时返回 403。宿主代理 iframe 请求时配对发送 X-MyGo-Extension-Id 与 X-MyGo-Extension-Hash。服务端检查已启用的精确版本、ui.panel 和 mygo.api 权限。" ,
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -3836,17 +3836,30 @@
         "tags": [
           "Extensions"
         ],
-        "summary": "Enable an extension",
+        "summary": "Enable an approved package or approve its reviewed version",
+        "description": "An empty request enables an already trusted package. Approval requires the reviewed content_hash and an explicit subset of manifest permissions. Local approval requires a direct administrator. Cluster approval requires the Admin passphrase. The package scope determines the approval mode.",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "type": "object",
+                "additionalProperties": false,
+                "dependentRequired": {"content_hash": ["permissions"], "permissions": ["content_hash"]},
+                "properties": {
+                  "content_hash": {"type": "string"},
+                  "permissions": {"type": "array", "items": {"type": "string"}},
+                  "mode": {"enum": ["local", "cluster"]},
+                  "admin_passphrase": {"type": "string", "writeOnly": true}
+                }
               }
             }
           }
         },
         "responses": {
+          "403": {
+            "description": "Caller lacks approval authority or selected a different package scope.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorBody"}}}
+          },
           "200": {
             "description": "Enabled extension",
             "content": {
@@ -4013,6 +4026,7 @@
           "Extensions"
         ],
         "summary": "Save extension manifest and source files into SQLite",
+        "description": "Changing the package digest disables it and invalidates its previous local approval. The response contains the digest to review.",
         "requestBody": {
           "required": true,
           "content": {

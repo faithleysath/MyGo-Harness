@@ -114,6 +114,16 @@ pub(crate) async fn dispatch_local(
             format!("native capability {op} is not supported on this platform"),
         ));
     }
+    let permission = crate::cluster::gov::CapPrimitive::from_method(op)
+        .ok_or_else(|| HostError::coded("EINVAL", "unknown capability"))?;
+    let ctx = crate::delegation::current().map_err(|e| HostError::coded("EACCES", e.1))?;
+    ctx.require_cap(permission)
+        .map_err(|e| HostError::coded("EACCES", e.1))?;
+    if permission == crate::cluster::gov::CapPrimitive::Proc {
+        crate::delegation::require_proc_spawn(&host.app)
+            .await
+            .map_err(|e| HostError::coded("EACCES", e.1))?;
+    }
     match cap {
         NativeCapability::Proc => io::execute_local_proc(host, node_name, &args, data).await,
         NativeCapability::Fs => io::execute_local_fs_cancellable(host, op, &args, data).await,

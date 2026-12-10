@@ -51,6 +51,10 @@ tokio::task_local! {static START_INTENT:StartIntent;}
 ///
 /// 分支需要可用模型；没有待处理工作时返回当前分支。
 pub async fn start_branch(app: &App, bid: BranchId, node: Option<String>) -> Result<Branch> {
+    crate::delegation::current()?
+        .checked(app)
+        .await?
+        .require_exec()?;
     if node.is_none() && app.exec.presence().known_peer_count() == 0 {
         match app.start_local_checked(bid, true).await {
             Err(err) if crate::cluster::exec::is_membership_changed_err(&err) => {}
@@ -130,7 +134,7 @@ pub async fn start(
 impl App {
     pub fn wake(&self, bid: BranchId, ticket: MessageId) {
         let app = self.clone();
-        self.workers.spawn(async move {
+        self.workers.spawn(crate::delegation::inherit(async move {
             loop {
                 let result = app.exec.start_wake_run(&app, bid, ticket).await;
                 let stopping = app.stopping.is_cancelled();
@@ -177,7 +181,7 @@ impl App {
                 }).await;
                 if !matches!(again, Ok(true)) { break; }
             }
-        });
+        }));
     }
 
     pub async fn start_local_checked(
@@ -204,6 +208,10 @@ impl App {
         ticket: Option<MessageId>,
         verify_standalone: bool,
     ) -> Result<Branch> {
+        crate::delegation::current()?
+            .checked(self)
+            .await?
+            .require_exec()?;
         let automatic = ticket.is_some();
         if automatic && self.exec.presence().remote_owner(bid).is_some() {
             return self
@@ -363,7 +371,12 @@ impl App {
                             s.publish_global("graph.changed", json!({"branch_id": bid}));
                             let tracker = worker.workers.clone();
                             // A committed start owns a worker even if the client left or a notice failed.
-                            tracker.spawn(worker.run(bid, control, first.map(|v| *v), principal));
+                            tracker.spawn(crate::delegation::inherit(worker.run(
+                                bid,
+                                control,
+                                first.map(|v| *v),
+                                principal,
+                            )));
                         }
                     }
                     Ok(s.branch_view(current))
@@ -637,7 +650,7 @@ impl App {
 
     fn spawn_handoff(&self, bid: BranchId, target_node: String) {
         let app = self.clone();
-        self.workers.spawn(async move {
+        self.workers.spawn(crate::delegation::inherit(async move {
             // Let the settling run frame drop its RunClaim and let PresenceSync propagate
             // before asking the remote peer to acquire occupancy for this branch.
             let backoffs = [120u64, 250, 450, 800, 1200];
@@ -664,7 +677,7 @@ impl App {
                     }
                 }
             }
-        });
+        }));
     }
 
     async fn run(
@@ -793,6 +806,22 @@ impl App {
             let input_head = input.head;
             attempt += 1;
             let call_id = input.call_id;
+            let context = self
+                .db
+                .call(move |s| {
+                    let raw: String = s.conn.query_row(
+                        "SELECT json_extract(delegation_json,'$.context') FROM runs WHERE id=?",
+                        [call_id],
+                        |r| r.get(0),
+                    )?;
+                    serde_json::from_str::<crate::delegation::DelegationContext>(&raw)
+                        .map_err(|_| Error::forbidden("invalid run delegation"))
+                })
+                .await?
+                .checked(self)
+                .await?;
+            context.require_exec()?;
+            crate::delegation::restrict_worker(context)?;
             let attempt_started = std::time::Instant::now();
             self.streams.start_call(bid, call_id);
             let mut output = model::Output {

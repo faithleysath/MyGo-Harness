@@ -1280,14 +1280,14 @@ pub fn resolve_node_target(
         return Ok(ResolvedNode::Remote(peer));
     }
     let mut stmt = conn
-        .prepare_cached("SELECT node_id FROM cluster_peers WHERE name=?1 LIMIT 2")
+        .prepare_cached("SELECT node_id FROM cluster_peers WHERE name=?1 COLLATE NOCASE LIMIT 2")
         .map_err(|e| ("EIO", e.to_string()))?;
     let mut ids = stmt
         .query_map([target], |r| r.get::<_, String>(0))
         .map_err(|e| ("EIO", e.to_string()))?;
     let first = ids.next().transpose().map_err(|e| ("EIO", e.to_string()))?;
     if let Some(id) = first {
-        if target == local_name
+        if target.eq_ignore_ascii_case(&local_name)
             || ids
                 .next()
                 .transpose()
@@ -1302,7 +1302,7 @@ pub fn resolve_node_target(
         if let Some(peer) = by_id(&id)? {
             return Ok(ResolvedNode::Remote(peer));
         }
-    } else if target == local_name {
+    } else if target.eq_ignore_ascii_case(&local_name) {
         return Ok(ResolvedNode::Local { name: local_name });
     }
     Err(("ENODENOTFOUND", format!("node not found: {target}")))

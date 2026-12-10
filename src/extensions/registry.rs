@@ -352,6 +352,9 @@ pub(super) fn encode_file_value(bytes: &[u8]) -> Value {
 }
 
 pub(super) fn scope_sync_rev(conn: &Connection, scope: &str) -> Result<i64> {
+    if scope == "local" && crate::delegation::current().is_ok_and(|ctx| ctx.is_remote()) {
+        return Err(Error::forbidden("local package is outside peer scope"));
+    }
     if scope == "cluster" {
         next_catalog_rev(conn)
     } else {
@@ -419,6 +422,9 @@ pub fn resolve_trust(
         }
     }
 
+    if scope != "local" {
+        return Ok((TrustStatus::PendingApproval, HashSet::new(), false));
+    }
     // 4. Check local-only user approval (`local_ext_trust`).
     let local_row: Option<(String, String)> = conn
         .prepare_cached(

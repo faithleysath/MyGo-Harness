@@ -95,6 +95,7 @@ fn list_error(error: McpError) -> String {
 }
 
 async fn test_server(State(app): State<App>, Path(id): Path<McpServerId>) -> Result<Json<Probe>> {
+    crate::delegation::current()?.require_cap(crate::cluster::gov::CapPrimitive::Mcp)?;
     let endpoint = app
         .db
         .call(move |s| {
@@ -102,6 +103,7 @@ async fn test_server(State(app): State<App>, Path(id): Path<McpServerId>) -> Res
             config::endpoint_by_id(&s.conn, id)
         })
         .await?;
+    super::require_endpoint(&app, &endpoint).await?;
     let endpoint_revision = endpoint.revision;
     let _permit = app.mcp_probes.try_acquire().map_err(|_| {
         crate::Error::new(

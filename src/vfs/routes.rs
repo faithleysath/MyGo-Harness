@@ -456,8 +456,9 @@ async fn import_nodefs(
             join("/files", name)
         }
     };
-    let (mime, bytes) = crate::api::read_host_node_file(&app, &req.node, &req.source_path).await?;
-    let b = prepare_file(bytes).await?;
+    let file = crate::api::read_host_node_file(&app, &req.node, &req.source_path).await?;
+    let mime = file.mime;
+    let b = prepare_file(file.bytes).await?;
     let e = app
         .db
         .write(

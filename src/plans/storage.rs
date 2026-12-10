@@ -115,6 +115,42 @@ pub(crate) fn expire_staged(tx: &mut DbTx<'_>, now: i64, limit: usize) -> Result
     Ok(ids.len())
 }
 
+pub(super) fn input_authority(
+    conn: &rusqlite::Connection,
+    bid: BranchId,
+    base: &source::Base,
+    ceiling: &LocalCapCeiling,
+) -> Result<(crate::delegation::DelegationContext, BTreeSet<String>)> {
+    let mut ctx = (*crate::delegation::current()?).clone();
+    let mut contributors = BTreeSet::new();
+    let mut stmt=conn.prepare_cached("SELECT json_extract(delegation_json,'$.principal'),json_extract(delegation_json,'$.context') FROM inbox WHERE branch_id=? AND id=?")?;
+    for inbox_id in &base.inbox {
+        let (who, proof): (Option<String>, Option<String>) =
+            stmt.query_row((bid, inbox_id), |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let proof = proof.ok_or_else(|| Error::forbidden("queued input lacks delegation"))?;
+        ctx.intersect(
+            &serde_json::from_str(&proof)
+                .map_err(|_| Error::forbidden("invalid queued delegation"))?,
+        )?;
+        if let Some(who) = who {
+            contributors.insert(who);
+        }
+    }
+    if base.inbox.is_empty()
+        && let Some(head) = base.head
+    {
+        let proof: Option<String> = conn.query_row("SELECT coalesce(json_extract(i.delegation_json,'$.context'),json_extract(r.delegation_json,'$.context')) FROM messages m LEFT JOIN inbox i ON i.id=?2 LEFT JOIN runs r ON r.id=m.run_id WHERE m.id=?1", (head,crate::store::message_inbox_id(head)),|r|r.get(0)).optional()?.flatten();
+        if let Some(raw) = proof {
+            ctx.intersect(
+                &serde_json::from_str(&raw)
+                    .map_err(|_| Error::forbidden("invalid prior step delegation"))?,
+            )?;
+        }
+    }
+    ctx.refresh(conn, ceiling)?;
+    Ok((ctx, contributors))
+}
+
 pub(crate) fn begin_attempt(
     tx: &mut DbTx<'_>,
     bid: BranchId,
@@ -150,7 +186,8 @@ pub(crate) fn begin_attempt(
             if frozen.state.as_deref() != Some("committed") {
                 return Err(Error::conflict("staged plan was already sent"));
             }
-            return retry_with(tx, bid, id, doc, principal).map(|input| (input, Vec::new()));
+            return retry_with(tx, bid, id, doc, principal, ceiling)
+                .map(|input| (input, Vec::new()));
         }
     }
     let media = doc.verify(tx, bid, ceiling)?;
@@ -163,13 +200,8 @@ pub(crate) fn begin_attempt(
         insert_plan(tx, bid, &frozen, &media, None, now)?;
     }
     let run = RunId::new()?;
-    let mut contributors = BTreeSet::new();
-    for inbox_id in &doc.base.inbox {
-        let p:Option<String>=tx.prepare_cached("SELECT json_extract(delegation_json,'$.principal') FROM inbox WHERE branch_id=? AND id=?")?.query_row((bid,inbox_id),|r|r.get(0))?;
-        if let Some(p) = p {
-            contributors.insert(p);
-        }
-    }
+    let (ctx, contributors) = input_authority(tx, bid, &doc.base, ceiling)?;
+    ctx.require_exec()?;
     crate::store::consume_inbox(tx, bid, &doc.base.inbox)?;
     let mut saved = doc
         .base
@@ -204,7 +236,7 @@ pub(crate) fn begin_attempt(
         )?;
         saved.push(mid);
     }
-    let delegation = json!({"principal":principal,"executor_node_id":tx.node_id,"input_principals":contributors});
+    let delegation = json!({"context":ctx,"principal":principal,"executor_node_id":tx.node_id,"input_principals":contributors});
     Ok((open(tx, bid, id, doc, run, 1, &delegation)?, saved))
 }
 
@@ -215,11 +247,12 @@ pub(crate) async fn retry(
     generation: u64,
 ) -> Result<model::Input> {
     let frozen = load(app, pid).await?;
+    let ceiling = app.cluster.net.local_cap_ceiling().clone();
     app.db
         .write_for_run(
             bid,
             generation,
-            move |tx| retry_with(tx, bid, pid, &frozen.doc, "automatic_retry"),
+            move |tx| retry_with(tx, bid, pid, &frozen.doc, "automatic_retry", &ceiling),
             |_, v| Ok(v),
         )
         .await
@@ -230,6 +263,7 @@ fn retry_with(
     pid: PlanId,
     d: &Document,
     principal: &str,
+    ceiling: &LocalCapCeiling,
 ) -> Result<model::Input> {
     let (no,outcome,mut delegation):(i64,String,Value)=tx.prepare_cached("SELECT attempt_no,outcome,delegation_json FROM runs WHERE branch_id=? AND plan_id=? ORDER BY attempt_no DESC LIMIT 1")?.query_row((bid,pid),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
     if !matches!(outcome.as_str(), "unknown" | "error" | "cancelled") {
@@ -240,6 +274,14 @@ fn retry_with(
             "branch advanced after this attempt; retry would duplicate or overwrite its outputs",
         ));
     }
+    let mut ctx = (*crate::delegation::current()?).clone();
+    ctx.intersect(
+        &serde_json::from_value(delegation["context"].clone())
+            .map_err(|_| Error::forbidden("invalid original run delegation"))?,
+    )?;
+    ctx.refresh(tx, ceiling)?;
+    ctx.require_exec()?;
+    delegation["context"] = json!(ctx);
     if let Some(obj) = delegation.as_object_mut() {
         obj.insert("retried_by".into(), json!(principal));
     }

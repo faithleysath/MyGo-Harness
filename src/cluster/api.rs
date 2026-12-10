@@ -613,6 +613,7 @@ struct RootGrantAdminBody {
 }
 
 async fn root_grant_admin(
+    _: crate::delegation::DirectAdmin,
     State(app): State<App>,
     Json(body): Json<RootGrantAdminBody>,
 ) -> Result<Json<Value>> {
@@ -637,6 +638,7 @@ struct RootRevokeAdminBody {
 }
 
 async fn root_revoke_admin(
+    _: crate::delegation::DirectAdmin,
     State(app): State<App>,
     Json(body): Json<RootRevokeAdminBody>,
 ) -> Result<Json<Value>> {
@@ -675,6 +677,7 @@ struct RootOverrideNodeBody {
 }
 
 async fn root_override_node(
+    _: crate::delegation::DirectAdmin,
     State(app): State<App>,
     Json(body): Json<RootOverrideNodeBody>,
 ) -> Result<Json<Value>> {
@@ -780,17 +783,6 @@ async fn proxy_node_api(
         || clean_rest.split('/').any(|seg| seg == "..")
     {
         return Err(Error::bad("invalid proxied API path"));
-    }
-    if clean_rest == "nodes" || clean_rest.starts_with("nodes/") {
-        return Err(Error::forbidden("nested node proxying is not allowed"));
-    }
-    if clean_rest == "_runtime" || clean_rest.starts_with("_runtime/") {
-        return Err(Error::forbidden("local runtime endpoint cannot be proxied"));
-    }
-    if clean_rest == "cluster/root" || clean_rest.starts_with("cluster/root/") {
-        return Err(Error::forbidden(
-            "Root recovery operations cannot be proxied; switch back to your local node",
-        ));
     }
 
     let query = request.uri().query();

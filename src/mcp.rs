@@ -375,6 +375,17 @@ pub async fn reap_idle(db: Db, stop: CancellationToken) {
     }
 }
 
+async fn require_endpoint(app: &App, endpoint: &config::Endpoint) -> Result<()> {
+    crate::delegation::current()?
+        .checked(app)
+        .await?
+        .require_cap(crate::cluster::gov::CapPrimitive::Mcp)?;
+    if matches!(endpoint.transport, config::Transport::Stdio(_)) {
+        crate::delegation::require_proc_spawn(app).await?;
+    }
+    Ok(())
+}
+
 async fn connect(app: &App, endpoint: config::Endpoint) -> std::result::Result<Client, String> {
     let client = match endpoint.transport {
         config::Transport::Http {
@@ -619,6 +630,9 @@ pub async fn execute(
             }
             Ok((s.mcp.acquire(bid, endpoint.id)?, endpoint))
         })
+        .await
+        .map_err(|e| e.to_string())?;
+    require_endpoint(app, &endpoint)
         .await
         .map_err(|e| e.to_string())?;
     let server_id = endpoint.id;

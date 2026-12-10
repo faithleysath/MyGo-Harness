@@ -185,6 +185,7 @@ impl ServiceManager {
         name: String,
         spec: StartServiceSpec,
     ) -> Result<Value> {
+        crate::delegation::require_proc_spawn(app).await?;
         if name.is_empty() || name.len() > 64 {
             return Err(Error::bad("service name must be 1..=64 bytes"));
         }

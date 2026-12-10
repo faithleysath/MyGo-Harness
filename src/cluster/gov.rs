@@ -86,6 +86,16 @@ pub struct DataScopes {
 }
 
 impl DataScopes {
+    pub fn intersect(&self, other: &Self) -> Self {
+        Self {
+            catalog_read: self.catalog_read && other.catalog_read,
+            catalog_write: self.catalog_write && other.catalog_write,
+            secrets_read: self.secrets_read && other.secrets_read,
+            secrets_write: self.secrets_write && other.secrets_write,
+            sessions_read: self.sessions_read && other.sessions_read,
+            sessions_write: self.sessions_write && other.sessions_write,
+        }
+    }
     pub fn full() -> Self {
         Self {
             catalog_read: true,

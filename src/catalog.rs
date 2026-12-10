@@ -388,6 +388,9 @@ fn save_provider(
     let has_name = fields.contains_key("name");
     let has_base_url = fields.contains_key("base_url");
     let has_api_key = fields.contains_key("api_key");
+    if has_api_key && !crate::delegation::current()?.data_scopes.secrets_write {
+        return Err(Error::forbidden("provider key requires secrets_write"));
+    }
     let has_protocol = fields.contains_key("protocol");
     let provider = document(old.as_ref(), fields)?;
     let url =

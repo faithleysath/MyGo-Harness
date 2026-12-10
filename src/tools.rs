@@ -191,18 +191,22 @@ pub async fn execute(
     if hard.is_cancelled() {
         return Ok(());
     }
-    match action(name, arguments) {
-        Ok(Action::Run(script)) => codemode::run(app, call, script, hard).await,
-        Ok(Action::Wait(code)) => codemode::wait(app, call, code, hard).await,
-        Err(e) => {
-            app.db
-                .call(move |s| {
-                    if hard.is_cancelled() {
-                        return Ok(());
-                    }
-                    call.reply(s, json!({"status":"error","error":e}))
-                })
-                .await
+    let ctx = call.delegation.checked(&app).await?;
+    crate::delegation::scope(std::sync::Arc::new(ctx), async {
+        match action(name, arguments) {
+            Ok(Action::Run(script)) => codemode::run(app, call, script, hard).await,
+            Ok(Action::Wait(code)) => codemode::wait(app, call, code, hard).await,
+            Err(e) => {
+                app.db
+                    .call(move |s| {
+                        if hard.is_cancelled() {
+                            return Ok(());
+                        }
+                        call.reply(s, json!({"status":"error","error":e}))
+                    })
+                    .await
+            }
         }
-    }
+    })
+    .await
 }

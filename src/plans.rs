@@ -419,12 +419,26 @@ async fn compile(
     if let Some(expected) = expected {
         check(expected, &preview_fp)?;
     }
+    let authority = if !preview && (base.hooks || !materials.formatters.is_empty()) {
+        let frozen_base = base.base.clone();
+        let ceiling = app.cluster.net.local_cap_ceiling().clone();
+        Arc::new(
+            app.db
+                .call(move |s| {
+                    Ok(storage::input_authority(&s.conn, bid, &frozen_base, &ceiling)?.0)
+                })
+                .await?,
+        )
+    } else {
+        crate::delegation::current()?
+    };
     if before_step && !preview && base.hooks {
-        app.extensions.run_before_step(app, bid).await?;
+        crate::delegation::scope(authority.clone(), app.extensions.run_before_step(app, bid))
+            .await?;
     }
     let estimated_resource = preview && !materials.formatters.is_empty();
     if !preview && !materials.formatters.is_empty() {
-        materials.evaluate(app).await?;
+        crate::delegation::scope(authority.clone(), materials.evaluate(app)).await?;
         let delta = materials
             .delta
             .as_ref()
@@ -448,9 +462,12 @@ async fn compile(
     } = materials;
     let fp = fingerprint(&base.base, &witness, &media)?;
     let tail = if !preview && base.hooks {
-        app.extensions
-            .run_transform_context(app, bid, &base.settings.model)
-            .await?
+        crate::delegation::scope(
+            authority,
+            app.extensions
+                .run_transform_context(app, bid, &base.settings.model),
+        )
+        .await?
     } else {
         None
     };

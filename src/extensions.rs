@@ -116,24 +116,27 @@ impl ExtensionManager {
     /// honoring `pin_node_id`, deletions, revocations, and tamper fail-closed rules.
     pub fn start_cron_loop(&self, app: App) {
         let cancel = app.stopping.clone();
-        app.workers.clone().spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(1));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut ticks: u64 = 0;
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => break,
-                    _ = ticker.tick() => {
-                        app.extensions.reconcile_services(&app).await;
-                        if ticks.is_multiple_of(10) {
-                            app.extensions.tick_crons(&app).await;
+        let scheduler = Arc::new(crate::delegation::DelegationContext::direct(&app));
+        app.workers
+            .clone()
+            .spawn(crate::delegation::scope(scheduler, async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut ticks: u64 = 0;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        _ = ticker.tick() => {
+                            app.extensions.reconcile_services(&app).await;
+                            if ticks.is_multiple_of(10) {
+                                app.extensions.tick_crons(&app).await;
+                            }
+                            ticks = ticks.wrapping_add(1);
                         }
-                        ticks = ticks.wrapping_add(1);
                     }
                 }
-            }
-        });
+            }));
     }
 
     /// Stops any locally running managed child process whose extension was deleted,
@@ -215,7 +218,7 @@ impl ExtensionManager {
                 let app_c = app.clone();
                 let ext_c = ext.clone();
                 let cname = cron.name.clone();
-                tokio::spawn(async move {
+                tokio::spawn(crate::delegation::inherit(async move {
                     let arg = json!({
                         "cron": cname,
                         "timestamp_ms": crate::utc::now_ms(),
@@ -226,7 +229,7 @@ impl ExtensionManager {
                         .runner
                         .call_hook(&app_c, &ext_c, "on_cron", arg, None, DEFAULT_HOOK_TIMEOUT)
                         .await;
-                });
+                }));
             }
         }
     }
@@ -446,18 +449,20 @@ impl ExtensionManager {
     }
 
     pub fn spawn_after_turn(&self, app: App, bid: BranchId, summary: Value) {
-        app.workers.clone().spawn(async move {
-            let _ = app
-                .extensions
-                .run_branch_hooks(
-                    &app,
-                    bid,
-                    "hooks.lifecycle",
-                    "after_turn",
-                    Some(("turn", summary)),
-                )
-                .await;
-        });
+        app.workers
+            .clone()
+            .spawn(crate::delegation::inherit(async move {
+                let _ = app
+                    .extensions
+                    .run_branch_hooks(
+                        &app,
+                        bid,
+                        "hooks.lifecycle",
+                        "after_turn",
+                        Some(("turn", summary)),
+                    )
+                    .await;
+            }));
     }
 
     pub async fn dispatch_event(&self, app: &App, ext_id: &str, event: Value) -> Result<Value> {
@@ -498,7 +503,9 @@ pub(super) async fn load_ext_for_reader(
     let principal = principal.to_owned();
     app.db
         .call(move |s| {
-            if principal.starts_with("peer:") {
+            if principal.starts_with("peer:")
+                || crate::delegation::current().is_ok_and(|ctx| ctx.is_remote())
+            {
                 crate::blobs::require_catalog_read(&s.conn, &principal)?;
                 let scope: String = s
                     .conn
@@ -735,15 +742,8 @@ async fn http_put_files(
     let scope = existing.scope.clone();
     let cur_pin = existing.pin_node_id.clone();
     let cur_cfg_json = serde_json::to_string(&existing.config).unwrap_or_else(|_| "{}".into());
-    // Local extension edits keep their enabled state and refresh local trust to the new hash;
-    // cluster extension edits disable until re-enabled with Admin PQ signature.
-    let next_enabled = if scope == "cluster" {
-        false
-    } else {
-        existing.enabled
-    };
+    let next_enabled = existing.enabled && package.hash == existing.actual_hash;
     let next_auto_attach = existing.auto_attach;
-    let refresh_local_trust = scope == "local" && next_enabled;
     let ceiling = app.cluster.net.local_cap_ceiling().clone();
     let eid = id.clone();
 
@@ -751,8 +751,12 @@ async fn http_put_files(
         .db
         .write(
             move |tx| {
-                if !tx.prepare_cached("SELECT 1 FROM extensions WHERE id=?1 AND deleted=0 AND hlc_ts=?2")?
-                    .exists(params![eid,existing.hlc_ts])? {
+                if !tx
+                    .prepare_cached(
+                        "SELECT 1 FROM extensions WHERE id=?1 AND deleted=0 AND hlc_ts=?2",
+                    )?
+                    .exists(params![eid, existing.hlc_ts])?
+                {
                     return Err(Error::conflict("extension changed while preparing files"));
                 }
                 upsert_extension(
@@ -764,20 +768,8 @@ async fn http_put_files(
                     Some(&cur_pin),
                     Some(&cur_cfg_json),
                 )?;
-                if refresh_local_trust {
-                    let perms_json = serde_json::to_string(&package.manifest.permissions)
-                        .unwrap_or_else(|_| "[]".into());
-                    let now = crate::utc::now_ms();
-                    tx.prepare_cached(
-                        "INSERT INTO local_ext_trust(ext_id, content_hash, approved_perms_json, approved_at, approved_by)
-                         VALUES(?1, ?2, ?3, ?4, 'local_user')
-                         ON CONFLICT(ext_id) DO UPDATE SET
-                           content_hash=excluded.content_hash,
-                           approved_perms_json=excluded.approved_perms_json,
-                           approved_at=excluded.approved_at,
-                           approved_by='local_user'",
-                    )?
-                    .execute(params![eid, package.hash, perms_json, now])?;
+                if package.hash != existing.actual_hash {
+                    tx.execute("DELETE FROM local_ext_trust WHERE ext_id=?1", [&eid])?;
                 }
                 let loaded = load_extension(tx, &eid, &ceiling)?
                     .ok_or_else(|| Error::internal("extension vanished after file update"))?;
@@ -834,38 +826,36 @@ async fn http_install(
     let ceiling = app.cluster.net.local_cap_ceiling().clone();
     let want_enabled = req.enabled.unwrap_or(false);
     let want_auto_attach = req.auto_attach.unwrap_or(package.manifest.auto_attach);
-    let auto_trust_local = req.scope == "local" && want_enabled;
 
     let summary = app
         .db
         .write(
             move |tx| {
+                if let Some(previous) = load_extension(tx, &ext_id, &ceiling)? {
+                    if previous.scope != req.scope {
+                        return Err(Error::conflict(
+                            "extension scope cannot change on reinstall",
+                        ));
+                    }
+                    if previous.actual_hash != package.hash {
+                        tx.execute("DELETE FROM local_ext_trust WHERE ext_id=?1", [&ext_id])?;
+                    }
+                }
                 upsert_extension(
                     tx,
                     &package,
                     &req.scope,
-                    Some(want_enabled),
+                    Some(false),
                     Some(want_auto_attach),
                     req.pin_node_id.as_deref(),
                     cfg_json.as_deref(),
                 )?;
-                if auto_trust_local {
-                    let perms_json = serde_json::to_string(&package.manifest.permissions)
-                        .unwrap_or_else(|_| "[]".into());
-                    let now = crate::utc::now_ms();
-                    tx.prepare_cached(
-                        "INSERT INTO local_ext_trust(ext_id, content_hash, approved_perms_json, approved_at, approved_by)
-                         VALUES(?1, ?2, ?3, ?4, 'local_user')
-                         ON CONFLICT(ext_id) DO UPDATE SET
-                           content_hash=excluded.content_hash,
-                           approved_perms_json=excluded.approved_perms_json,
-                           approved_at=excluded.approved_at,
-                           approved_by='local_user'",
-                    )?
-                    .execute(params![ext_id, package.hash, perms_json, now])?;
-                }
-                let loaded = load_extension(tx, &ext_id, &ceiling)?
+                let mut loaded = load_extension(tx, &ext_id, &ceiling)?
                     .ok_or_else(|| Error::internal("installed extension missing"))?;
+                if want_enabled && loaded.is_trusted() {
+                    tx.execute("UPDATE extensions SET enabled=1 WHERE id=?1", [&ext_id])?;
+                    loaded.enabled = true;
+                }
                 Ok(ExtensionSummary::from(&loaded))
             },
             |s, summary| {
@@ -875,6 +865,7 @@ async fn http_install(
         )
         .await?;
     app.extensions.runner.reset_ext(&summary.id);
+    app.extensions.services.stop_ext(&summary.id);
     Ok((StatusCode::CREATED, Json(summary)))
 }
 
@@ -929,30 +920,7 @@ async fn http_patch(
                     None => cur_cfg,
                 };
                 if next_enabled && !loaded_pre.is_trusted() {
-                    if loaded_pre.content_hash != loaded_pre.actual_hash {
-                        return Err(Error::conflict(
-                            "extension files do not match declared content_hash; refusing enable",
-                        ));
-                    }
-                    if scope == "cluster" {
-                        return Err(Error::bad(
-                            "cluster-scoped extension requires POST /extensions/{id}/enable with admin_passphrase",
-                        ));
-                    }
-                    // Local human toggle OFF -> ON records local trust for current hash.
-                    let perms_json = serde_json::to_string(&loaded_pre.manifest.permissions)
-                        .unwrap_or_else(|_| "[]".into());
-                    let now = crate::utc::now_ms();
-                    tx.prepare_cached(
-                        "INSERT INTO local_ext_trust(ext_id, content_hash, approved_perms_json, approved_at, approved_by)
-                         VALUES(?1, ?2, ?3, ?4, 'local_user')
-                         ON CONFLICT(ext_id) DO UPDATE SET
-                           content_hash=excluded.content_hash,
-                           approved_perms_json=excluded.approved_perms_json,
-                           approved_at=excluded.approved_at,
-                           approved_by='local_user'",
-                    )?
-                    .execute(params![eid, loaded_pre.actual_hash, perms_json, now])?;
+                    return Err(Error::forbidden("extension requires explicit approval for this content hash"));
                 }
                 let ts = tx.tick_hlc()?;
                 let rev = scope_sync_rev(tx, &scope)?;
@@ -1024,13 +992,40 @@ async fn http_enable(
             "content_hash mismatch: extension changed since review",
         ));
     }
+    let mode = req.mode.unwrap_or_else(|| loaded.scope.clone());
+    if mode != loaded.scope {
+        return Err(Error::forbidden("approval mode must match package scope"));
+    }
+    if req.content_hash.is_none() && req.permissions.is_none() && loaded.is_trusted() {
+        return http_patch(
+            State(app),
+            AxumPath(id),
+            Json(PatchExtReq {
+                enabled: Some(true),
+                auto_attach: None,
+                pin_node_id: None,
+                config: None,
+            }),
+        )
+        .await;
+    }
+    if req.content_hash.is_none() {
+        return Err(Error::bad("approval requires exact content_hash"));
+    }
     let perms = req
         .permissions
-        .unwrap_or_else(|| loaded.manifest.permissions.clone());
-    let mode = req.mode.unwrap_or_else(|| loaded.scope.clone());
+        .ok_or_else(|| Error::bad("approval requires explicit permissions"))?;
+    if perms
+        .iter()
+        .any(|p| !loaded.manifest.permissions.contains(p))
+    {
+        return Err(Error::bad("permission was not requested by this package"));
+    }
+    let reviewed_version = loaded.hlc_ts.clone();
 
     match mode.as_str() {
         "local" => {
+            crate::delegation::current()?.require_local_admin()?;
             let hash = loaded.actual_hash.clone();
             let perms_json = serde_json::to_string(&perms)
                 .map_err(|e| Error::bad(format!("invalid permissions: {e}")))?;
@@ -1052,13 +1047,7 @@ async fn http_enable(
                         .execute(params![eid2, hash, perms_json, now])?;
                         let ts = tx.tick_hlc()?;
                         let rev = scope_sync_rev(tx, &scope)?;
-                        tx.prepare_cached(
-                            "UPDATE extensions SET enabled=1, hlc_ts=?2, sync_rev=?3 WHERE id=?1",
-                        )?
-                        .execute(params![eid2, ts, rev])?;
-                        if scope == "cluster" {
-                            tx.stage_catalog();
-                        }
+                        if tx.execute("UPDATE extensions SET enabled=1, hlc_ts=?2, sync_rev=?3 WHERE id=?1 AND deleted=0 AND scope='local' AND hlc_ts=?4 AND content_hash=?5",params![eid2,ts,rev,reviewed_version,hash])? != 1 { return Err(Error::conflict("extension changed during approval")); }
                         Ok(())
                     },
                     |_, ()| Ok(()),
@@ -1086,10 +1075,7 @@ async fn http_enable(
                     move |tx| {
                         let ts = tx.tick_hlc()?;
                         let rev = scope_sync_rev(tx, "cluster")?;
-                        tx.prepare_cached(
-                            "UPDATE extensions SET enabled=1, hlc_ts=?2, sync_rev=?3 WHERE id=?1",
-                        )?
-                        .execute(params![eid2, ts, rev])?;
+                        if tx.execute("UPDATE extensions SET enabled=1, hlc_ts=?2, sync_rev=?3 WHERE id=?1 AND deleted=0 AND scope='cluster' AND hlc_ts=?4", params![eid2,ts,rev,reviewed_version])? != 1 { return Err(Error::conflict("extension changed during approval")); }
                         tx.stage_catalog();
                         Ok(())
                     },
@@ -1232,7 +1218,10 @@ async fn http_delete(
     app.extensions.scratch.clear_ext(&id);
     app.extensions.runner.reset_ext(&id);
     if q.purge_db {
-        app.extensions.private_db.remove_db(&id);
+        let manager = Arc::clone(&app.extensions.private_db);
+        tokio::task::spawn_blocking(move || manager.remove_db(&id))
+            .await
+            .map_err(|e| Error::internal(e.to_string()))?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
